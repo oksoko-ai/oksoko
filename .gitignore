@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local runtime state & secrets (never commit)
+.oksoko/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+.env
+.env.*
+*.pem
+*.p12
+*.key
+.secrets
+.secrets.*
+id_rsa
+id_ed25519
+credentials.json
+token.json
+devam.oksoko-checkpoint.md
+# Local handover notes for this repository (personal paths; not published)
+/devam.md
+
+# Release & audit archives
+*.zip
+*.bundle
+
+# OS / Editors
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Agent tool scratch (never create .claude/ in this repository)
+/.claude/

@@ -1,0 +1,146 @@
+[
+  {
+    "name": "json",
+    "input": "{\"api_key\": \"synthetic_json_private\"}",
+    "rc8_output": "{\"api_key\": [REDACTED]}",
+    "absent": [
+      "synthetic_json_private"
+    ]
+  },
+  {
+    "name": "ini",
+    "input": "CLIENT_SECRET=synthetic_ini_private",
+    "rc8_output": "CLIENT_SECRET=[REDACTED]",
+    "absent": [
+      "synthetic_ini_private"
+    ]
+  },
+  {
+    "name": "url",
+    "input": "https://sample:synthetic_url_private@example.invalid/path",
+    "rc8_output": "https://[REDACTED_USER]:[REDACTED]@example.invalid/path",
+    "absent": [
+      "sample:synthetic_url_private"
+    ]
+  },
+  {
+    "name": "basic",
+    "input": "Authorization: Basic Zml4dHVyZQ==",
+    "rc8_output": "Authorization: [REDACTED]",
+    "absent": [
+      "Zml4dHVyZQ=="
+    ]
+  },
+  {
+    "name": "bearer",
+    "input": "authenticate with Bearer syntheticbeareropaque",
+    "rc8_output": "authenticate with Bearer [REDACTED]",
+    "absent": [
+      "syntheticbeareropaque"
+    ]
+  },
+  {
+    "name": "jwt",
+    "input": "fixture eyJabcdefghijk.abcdefghijklmnop.abcdefghijklmnop",
+    "rc8_output": "fixture [REDACTED_JWT]",
+    "absent": [
+      "eyJabcdefghijk.abcdefghijklmnop.abcdefghijklmnop"
+    ]
+  },
+  {
+    "name": "key",
+    "input": "-----BEGIN RSA PRIVATE KEY-----\nZml4dHVyZQ==\n-----END RSA PRIVATE KEY-----",
+    "rc8_output": "[REDACTED_PRIVATE_KEY]",
+    "absent": [
+      "Zml4dHVyZQ=="
+    ]
+  },
+  {
+    "name": "github",
+    "input": "token=ghp_a2a2a2a2a2a2a2a2a2a2a2a2",
+    "rc8_output": "token=[REDACTED_GH_TOKEN]",
+    "absent": [
+      "ghp_a2a2a2a2a2a2a2a2a2a2a2a2"
+    ]
+  },
+  {
+    "name": "anthropic",
+    "input": "branch/sk-ant-b3b3b3b3b3b3b3b3b3b3b3b3",
+    "rc8_output": "branch/[REDACTED_ANTHROPIC_KEY]",
+    "absent": [
+      "sk-ant-b3b3b3b3b3b3b3b3b3b3b3b3"
+    ]
+  },
+  {
+    "name": "pypi",
+    "input": "user pypi-c4c4c4c4c4c4c4c4c4c4c4c4",
+    "rc8_output": "user [REDACTED_PYPI_TOKEN]",
+    "absent": [
+      "pypi-c4c4c4c4c4c4c4c4c4c4c4c4"
+    ]
+  },
+  {
+    "name": "hf",
+    "input": "token hf_d5d5d5d5d5d5d5d5d5d5d5d5",
+    "rc8_output": "token [REDACTED_HF_TOKEN]",
+    "absent": [
+      "hf_d5d5d5d5d5d5d5d5d5d5d5d5"
+    ]
+  },
+  {
+    "name": "xai",
+    "input": "token xai-e6e6e6e6e6e6e6e6e6e6e6e6",
+    "rc8_output": "token [REDACTED_XAI_KEY]",
+    "absent": [
+      "xai-e6e6e6e6e6e6e6e6e6e6e6e6"
+    ]
+  },
+  {
+    "name": "groq",
+    "input": "token gsk_f7f7f7f7f7f7f7f7f7f7f7f7",
+    "rc8_output": "token [REDACTED_GROQ_KEY]",
+    "absent": [
+      "gsk_f7f7f7f7f7f7f7f7f7f7f7f7"
+    ]
+  },
+  {
+    "name": "stripe",
+    "input": "token sk_test_a8a8a8a8a8a8a8a8a8a8a8a8",
+    "rc8_output": "token [REDACTED_STRIPE_KEY]",
+    "absent": [
+      "sk_test_a8a8a8a8a8a8a8a8a8a8a8a8"
+    ]
+  },
+  {
+    "name": "google",
+    "input": "token AIzaa9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9",
+    "rc8_output": "token [REDACTED_GOOGLE_KEY]",
+    "absent": [
+      "AIzaa9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9"
+    ]
+  },
+  {
+    "name": "aws",
+    "input": "token AKIAA9A9A9A9A9A9A9A9",
+    "rc8_output": "token [REDACTED_AWS_KEY]",
+    "absent": [
+      "AKIAA9A9A9A9A9A9A9A9"
+    ]
+  },
+  {
+    "name": "slack",
+    "input": "token xoxb-b0b0b0b0b0b0b0b0",
+    "rc8_output": "token [REDACTED_SLACK_TOKEN]",
+    "absent": [
+      "xoxb-b0b0b0b0b0b0b0b0"
+    ]
+  },
+  {
+    "name": "opaque auth",
+    "input": "Proxy-Authorization: Custom fixture-opaque-value",
+    "rc8_output": "Proxy-Authorization: [REDACTED]",
+    "absent": [
+      "fixture-opaque-value"
+    ]
+  }
+]

@@ -1,0 +1,453 @@
+"""XDG-compliant global and per-project configuration management for Oksoko."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Any
+
+from oksoko.auth_profiles import AuthProfileError, parse_auth_profiles
+from oksoko.models import MAX_SQLITE_INTEGER, RoutingPolicy, validate_worker_limit
+from oksoko.platform import PlatformAdapter, configured_xdg_path, get_platform
+from oksoko.security import SecurityError, validate_option_operand
+from oksoko.state_ownership import ensure_roots, inspect_roots, runtime_guard
+
+DEFAULT_PROVIDERS = ["claude", "codex"]
+DEFAULT_SENSITIVE_EXCLUDES = [
+    ".oksoko-restore",
+    ".env",
+    ".env.*",
+    "*.pem",
+    "*.p12",
+    "credentials.json",
+    ".secrets",
+    ".secrets.*",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    ".ssh",
+    "*.pfx",
+    "*.jks",
+    "*.kdbx",
+    "*.pkcs12",
+    ".npmrc",
+    ".pypirc",
+    ".netrc",
+    ".git-credentials",
+    ".pgpass",
+    ".aws/credentials",
+    "*/.aws/credentials",
+    ".docker/config.json",
+    "*/.docker/config.json",
+    ".kube/config",
+    "*/.kube/config",
+]
+
+
+@dataclass(frozen=True)
+class OksokoPaths:
+    config_dir: Path
+    data_dir: Path
+    state_dir: Path
+
+    def __post_init__(self) -> None:
+        # Resolve configured aliases before constructing any private child paths.
+        for name in ("config_dir", "data_dir", "state_dir"):
+            directory = getattr(self, name)
+            object.__setattr__(self, name, directory.parent.resolve() / directory.name)
+
+    def delivery_location(self, project_id: str, task_id: str | None = None,
+                          *, recorded: Path | None = None) -> Path:
+        """Accept aliases for the configured state root, with no links below it."""
+        parts = ("deliverables", project_id) if task_id is None else ("deliverables", project_id, task_id)
+        for part in parts:
+            if not part or Path(part).name != part or part in (".", ".."):
+                raise ValueError("Invalid delivery location")
+        target = self.state_dir.joinpath(*parts)
+        if recorded is not None and (not recorded.is_absolute() or recorded.parts[-len(parts):] != parts
+                                     or recorded.parents[len(parts) - 1].resolve() != self.state_dir):
+            raise ValueError("Recorded delivery is outside its task location")
+        for directory in (self.state_dir, *(self.state_dir.joinpath(*parts[:i]) for i in range(1, len(parts) + 1))):
+            try:
+                mode = directory.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISDIR(mode):
+                raise ValueError("Unsafe delivery directory")
+        return target
+
+    @property
+    def config_file(self) -> Path:
+        return self.config_dir / "config.json"
+
+    @property
+    def db_file(self) -> Path:
+        return self.data_dir / "state.db"
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.state_dir / "logs"
+
+    @property
+    def locks_dir(self) -> Path:
+        return self.state_dir / "locks"
+
+    @property
+    def worktrees_dir(self) -> Path:
+        return self.state_dir / "worktrees"
+
+    @property
+    def deliverables_dir(self) -> Path:
+        return self.state_dir / "deliverables"
+
+    def ensure_all(self) -> None:
+        ensure_roots(self)
+
+    def describe(self) -> list[dict[str, Any]]:
+        env_names = {"config": "XDG_CONFIG_HOME", "data": "XDG_DATA_HOME", "state": "XDG_STATE_HOME"}
+        return [root.to_dict(
+            "OKSOKO_HOME" if os.environ.get("OKSOKO_HOME") else
+            env_names[root.kind] if configured_xdg_path(os.environ, env_names[root.kind]) else "platform",
+        ) for root in inspect_roots(self)]
+
+
+def resolve_paths(
+    base_dir: Path | None = None,
+    *,
+    platform_adapter: PlatformAdapter | None = None,
+) -> OksokoPaths:
+    """Resolve OS-appropriate directories via PlatformAdapter, honoring OKSOKO_HOME."""
+    if base_dir is not None:
+        root = base_dir.resolve()
+        return OksokoPaths(
+            config_dir=root / "config",
+            data_dir=root / "data",
+            state_dir=root / "state",
+        )
+
+    override = os.environ.get("OKSOKO_HOME")
+    if override:
+        root = Path(override).expanduser().resolve()
+        return OksokoPaths(
+            config_dir=root / "config",
+            data_dir=root / "data",
+            state_dir=root / "state",
+        )
+
+    plat = platform_adapter or get_platform()
+    config_dir, data_dir, state_dir = plat.resolve_dirs(Path.home(), os.environ)
+    return OksokoPaths(config_dir=config_dir, data_dir=data_dir, state_dir=state_dir)
+
+
+@dataclass
+class GlobalConfig:
+    allowed_providers: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDERS))
+    provider_priority: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDERS))
+    routing_policy: str = "MAX_QUOTA"
+    auto_failover: bool = True
+    auto_resume_default: bool = False
+    allow_paid_api_fallback: bool = False
+    quota_reserves: dict[str, float] = field(default_factory=dict)
+    proactive_warn_pct: float = 20.0
+    proactive_soft_stop_pct: float = 10.0
+    proactive_handover_pct: float = 5.0
+    default_timeout_seconds: int = 600
+    max_retries: int = 2
+    max_delegation_depth: int = 1
+    max_concurrent_tasks: int = 2
+    max_output_bytes: int = 262_144  # 256 KiB per stream
+    sensitive_excludes: list[str] = field(default_factory=lambda: list(DEFAULT_SENSITIVE_EXCLUDES))
+    disabled_adapters: list[str] = field(default_factory=list)
+    adapter_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    billing_acks: dict[str, dict[str, str]] = field(default_factory=dict)
+    # v0.2 multi-profile auth binding (docs/design/MULTI_PROFILE_AUTH_BINDING.md).
+    auth_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
+    cross_account_failover: bool = False
+    route_named_accounts: bool = False
+    agy_model: str = "default"
+    max_parallel_workers: int = 2
+    max_parallel_workers_per_pool: int = 1
+
+    def __post_init__(self) -> None:
+        validate_worker_limit(self.max_parallel_workers, "max_parallel_workers")
+        validate_worker_limit(self.max_parallel_workers_per_pool, "max_parallel_workers_per_pool")
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @staticmethod
+    def _strict_bool(data: dict[str, Any], key: str, default: bool) -> bool:
+        if key not in data:
+            return default
+        val = data[key]
+        if not isinstance(val, bool):
+            raise ValueError(
+                f"Config field {key!r} must be a boolean (true/false), got {type(val).__name__}"
+            )
+        return val
+
+    @staticmethod
+    def _strict_float(data: dict[str, Any], key: str, default: float) -> float:
+        if key not in data:
+            return default
+        val = data[key]
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError(
+                f"Config field {key!r} must be a finite number, got {val!r}"
+            )
+        return float(val)
+
+    @staticmethod
+    def _strict_int(data: dict[str, Any], key: str, default: int) -> int:
+        if key not in data:
+            return default
+        val = data[key]
+        if type(val) is not int or not 0 <= val <= MAX_SQLITE_INTEGER:
+            raise ValueError(f"Config field {key!r} must be a nonnegative, signed 64-bit integer")
+        return val
+
+    @staticmethod
+    def _strict_str_list(data: dict[str, Any], key: str, default: list[str]) -> list[str]:
+        if key not in data:
+            return list(default)
+        val = data[key]
+        if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+            raise ValueError(
+                f"Config field {key!r} must be a JSON array of strings, got {type(val).__name__}"
+            )
+        return list(val)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> GlobalConfig:
+        unknown = data.keys() - {item.name for item in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown global configuration fields: {', '.join(sorted(unknown))}")
+        defaults = cls()
+        agy_model = _validate_agy_model(data.get("agy_model", defaults.agy_model))
+        reserves_raw = data.get("quota_reserves", {})
+        if not isinstance(reserves_raw, dict):
+            raise ValueError("Config field 'quota_reserves' must be a JSON object")
+        reserves: dict[str, float] = {}
+        for k, v in reserves_raw.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                raise ValueError(f"Quota reserve for {k!r} must be a finite number")
+            reserves[str(k)] = max(0.0, min(95.0, float(v)))
+        adapter_cfgs_raw = data.get("adapter_configs", {})
+        if not isinstance(adapter_cfgs_raw, dict) or not all(
+            isinstance(v, dict) for v in adapter_cfgs_raw.values()
+        ):
+            raise ValueError("Config field 'adapter_configs' must be a JSON object of objects")
+        acknowledgements = data.get("billing_acks", {})
+        if not isinstance(acknowledgements, dict) or any(
+            not isinstance(key, str) or not isinstance(value, dict)
+            or set(value) != {"binding", "confirmed_at"}
+            or any(not isinstance(field, str) for field in value.values())
+            for key, value in acknowledgements.items()
+        ):
+            raise ValueError("Config field 'billing_acks' must contain scoped acknowledgement records")
+        try:
+            profiles = parse_auth_profiles(data.get("auth_profiles", {}))
+        except AuthProfileError as exc:
+            raise ValueError(str(exc)) from exc
+        routing_raw = data.get("routing_policy", defaults.routing_policy)
+        if not isinstance(routing_raw, str):
+            raise ValueError("Config field 'routing_policy' must be a string")
+        try:
+            RoutingPolicy(routing_raw)
+        except ValueError as exc:
+            raise ValueError(f"Invalid routing_policy: {routing_raw!r}") from exc
+        if cls._strict_bool(data, "allow_paid_api_fallback", False):
+            raise ValueError("Config field 'allow_paid_api_fallback' must be false in v0.1")
+        timeout_s = cls._strict_int(data, "default_timeout_seconds", defaults.default_timeout_seconds)
+        max_ret = cls._strict_int(data, "max_retries", defaults.max_retries)
+        max_depth = cls._strict_int(data, "max_delegation_depth", defaults.max_delegation_depth)
+        max_conc = cls._strict_int(data, "max_concurrent_tasks", defaults.max_concurrent_tasks)
+        max_out = cls._strict_int(data, "max_output_bytes", defaults.max_output_bytes)
+        if timeout_s <= 0 or max_ret < 0 or max_depth < 0 or max_conc <= 0 or max_out <= 0:
+            raise ValueError("Numeric config limits must be positive (max_retries/max_delegation_depth >= 0)")
+        return cls(
+            allowed_providers=cls._strict_str_list(data, "allowed_providers", defaults.allowed_providers),
+            provider_priority=cls._strict_str_list(data, "provider_priority", defaults.provider_priority),
+            routing_policy=routing_raw,
+            auto_failover=cls._strict_bool(data, "auto_failover", defaults.auto_failover),
+            auto_resume_default=cls._strict_bool(
+                data, "auto_resume_default", defaults.auto_resume_default
+            ),
+            allow_paid_api_fallback=False,
+            quota_reserves=reserves,
+            proactive_warn_pct=cls._strict_float(data, "proactive_warn_pct", defaults.proactive_warn_pct),
+            proactive_soft_stop_pct=cls._strict_float(
+                data, "proactive_soft_stop_pct", defaults.proactive_soft_stop_pct
+            ),
+            proactive_handover_pct=cls._strict_float(
+                data, "proactive_handover_pct", defaults.proactive_handover_pct
+            ),
+            default_timeout_seconds=timeout_s,
+            max_retries=max_ret,
+            max_delegation_depth=max_depth,
+            max_concurrent_tasks=max_conc,
+            max_output_bytes=max_out,
+            sensitive_excludes=cls._strict_str_list(data, "sensitive_excludes", defaults.sensitive_excludes),
+            disabled_adapters=cls._strict_str_list(data, "disabled_adapters", []),
+            adapter_configs=dict(adapter_cfgs_raw),
+            billing_acks=dict(acknowledgements),
+            auth_profiles={name: spec.to_dict() for name, spec in profiles.items()},
+            cross_account_failover=cls._strict_bool(
+                data, "cross_account_failover", defaults.cross_account_failover
+            ),
+            route_named_accounts=cls._strict_bool(
+                data, "route_named_accounts", defaults.route_named_accounts
+            ),
+            agy_model=agy_model,
+            max_parallel_workers=data.get("max_parallel_workers", defaults.max_parallel_workers),
+            max_parallel_workers_per_pool=data.get(
+                "max_parallel_workers_per_pool", defaults.max_parallel_workers_per_pool
+            ),
+        )
+
+
+def load_global_config(paths: OksokoPaths) -> GlobalConfig:
+    if not paths.config_file.exists():
+        return GlobalConfig()
+    try:
+        data = json.loads(paths.config_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read Oksoko configuration at {paths.config_file}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Oksoko configuration must be a JSON object")
+    return GlobalConfig.from_dict(data)
+
+
+@contextmanager
+def global_config_lock(paths: OksokoPaths):
+    with runtime_guard(paths):
+        paths.ensure_all()
+        plat = get_platform()
+        lock_path = paths.config_dir / ".config.lock"
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        with os.fdopen(fd, "r+") as lock_fh:
+            if not stat.S_ISREG(os.fstat(lock_fh.fileno()).st_mode):
+                raise ValueError("Oksoko configuration lock is not a regular file")
+            plat.lock_file(lock_fh)
+            try:
+                yield
+            finally:
+                plat.unlock_file(lock_fh)
+
+
+def _write_global_config(paths: OksokoPaths, config: GlobalConfig) -> None:
+    if config.allow_paid_api_fallback is not False:
+        raise ValueError("Config field 'allow_paid_api_fallback' must be false in v0.1")
+    fd, tmp_name = tempfile.mkstemp(dir=paths.config_dir, prefix=".config-", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(json.dumps(config.to_dict(), indent=2, sort_keys=True) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, paths.config_file)
+        directory = os.open(paths.config_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def save_global_config(paths: OksokoPaths, config: GlobalConfig) -> None:
+    validated = GlobalConfig.from_dict(config.to_dict())
+    with global_config_lock(paths):
+        _write_global_config(paths, validated)
+
+
+def set_route_named_accounts(paths: OksokoPaths, enabled: bool) -> None:
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        config.route_named_accounts = enabled
+        _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
+
+
+def set_worker_limits(paths: OksokoPaths, **limits: int) -> dict[str, int]:
+    with global_config_lock(paths):
+        data = load_global_config(paths).to_dict()
+        data.update(limits)
+        _write_global_config(paths, GlobalConfig.from_dict(data))
+    return limits
+
+
+def set_cross_account_failover(paths: OksokoPaths, enabled: bool) -> None:
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        config.cross_account_failover = enabled
+        _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
+
+
+def _validate_agy_model(model: Any) -> str:
+    if not isinstance(model, str):
+        raise ValueError("Config field 'agy_model' must be a string")
+    try:
+        validate_option_operand(model, "Antigravity model")
+    except SecurityError as exc:
+        raise ValueError(str(exc)) from exc
+    return model
+
+
+def set_agy_model(paths: OksokoPaths, model: str) -> None:
+    model = _validate_agy_model(model)
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        config.agy_model = model
+        _write_global_config(paths, config)
+
+
+def set_adapter_enabled(paths: OksokoPaths, name: str, enabled: bool) -> None:
+    with global_config_lock(paths):
+        current = load_global_config(paths)
+        disabled = set(current.disabled_adapters)
+        if enabled:
+            disabled.discard(name)
+        else:
+            disabled.add(name)
+        current.disabled_adapters = sorted(disabled)
+        _write_global_config(paths, current)
+
+
+
+def set_billing_ack(paths: OksokoPaths, provider: str, ack: dict[str, str] | None, *,
+                    expected: dict[str, str] | None = None) -> None:
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        current = config.billing_acks.get(provider)
+        if current == ack or (expected is not None and current != expected):
+            return
+        if ack is None:
+            config.billing_acks.pop(provider, None)
+        else:
+            config.billing_acks[provider] = ack
+        _write_global_config(paths, config)
+
+
+@contextmanager
+def edit_auth_profiles(paths: OksokoPaths) -> Iterator[dict[str, dict[str, str]]]:
+    """Keep checks against the current profiles and the resulting write under one lock."""
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        yield config.auth_profiles
+        _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
+
+
+def set_auth_profile(paths: OksokoPaths, name: str, spec: dict[str, str] | None) -> None:
+    with edit_auth_profiles(paths) as profiles:
+        if spec is None:
+            profiles.pop(name, None)
+        else:
+            profiles[name] = spec

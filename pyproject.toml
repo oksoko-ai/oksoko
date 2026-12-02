@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oksoko"
+version = "0.2.0"
+description = "Self-hosted, provider-independent, quota-aware multi-agent orchestration platform."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Oksoko Contributors" }
+]
+keywords = ["ai", "agents", "orchestration", "cli", "mcp", "quota", "failover"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Software Development :: Build Tools",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/oksoko-ai/oksoko"
+Repository = "https://github.com/oksoko-ai/oksoko"
+Issues = "https://github.com/oksoko-ai/oksoko/issues"
+
+[project.scripts]
+oksoko = "oksoko.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

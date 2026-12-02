@@ -1,0 +1,95 @@
+# Changelog
+
+Notable changes to Oksoko are documented here.
+
+## [0.2.0] — Unreleased
+
+- Candidate for the first public release. See the installation guide for verification scope.
+- Telegram quota alternatives use Antigravity model-group capacity for the selected starting role. The confirmation describes configured failover and changes to the native account within a profile. Telegram closes SQLite connections on setup and shutdown.
+
+- Named auth profiles support Antigravity. `oksoko agents profile-add agy-2 --provider agy --config-root ~/agy-2 --confirm` registers a second account whose root is the `HOME` that `agy` runs with (state in `<root>/.gemini`; `~/.gemini` stays reserved). Discovery, `/usage` and `/credits` probes and managed runs use that `HOME` without explicit XDG data roots, quota pools are keyed `agy:agy-2:<group>`, and launch-time quota observations are recorded under the profile instead of the default `agy` row. The default account's `~/.gemini` in the user's home no longer blocks the profile's context check. Slash-prompt exclusions and MCP director refusal cover every Antigravity profile.
+- Telegram write jobs show the director's summary, in the language of the request, before the approval card. A reply to either message continues the job. A write job without changes says so instead of reporting a missing deliverable. Every Telegram job prompt says the job is one-shot, so agents stop promising to start a server after the owner approves. Workers are told not to install dependencies, start servers or copy environment files, and a deliverable blocked by such files is explained in Turkish.
+- Telegram follow-ups: replying to a job's result message, or choosing [↩️ #N işinin devamı] in the project picker, starts a job in the same project whose prompt carries the earlier requests and answers. Before, a follow-up such as "1, 2 ve 4" became a new job without context. Answers longer than one Telegram message are split into up to four messages instead of being cut off.
+- `oksoko run --json` returns the last agent message as `final_message`. Codex runs now include it too; the Codex adapter extracted it but did not pass it on. The Telegram bot shows it whole; before, it showed only its last paragraph, so lists in multi-paragraph answers were lost.
+- An empty provider directory such as `/tmp/.codex` or `/tmp/.agents` in a project ancestor no longer blocks managed runs when this user owns it and nobody else can write to it. Adding an entry before launch still fails verification.
+- A routing refusal names the reason for every allowed agent, for example `codex: unavailable (auth_required)`, instead of a generic "No eligible agent available" message.
+- The Telegram Mini App shows the last Claude status-line reading, marked as stale, after it expires. Routing still treats it as stale.
+- Managed Claude runs in projects that have their own Claude setup. Claude starts with `--setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'`. Project `.claude/settings.json` and `settings.local.json` (hooks, permissions), `.claude/hooks/`, `launch.json`, `CLAUDE.md` and `.mcp.json` no longer block it. Plain-instruction `skills/`, `commands/` and `rules/` are also allowed. Credential or billing keys in project settings still block. So do skill or command frontmatter that changes tools, models or hooks, shell injection, and any other `.claude` entry. The refusal names the path. Codex and Antigravity project-context refusals are unchanged.
+- TEAM runs support bounded parallel workers with global, project, and quota-pool caps. Results stay in delegation order, and parent cancellation stops all active worker process groups.
+
+- Antigravity (`agy`) participates in automatic selection, quota failover, handover, and resume for projects that include it in their provider allowlist. Set `oksoko config --agy-model NAME` for model-group quota routing or use `default` to let the CLI choose with unknown quota. Managed runs keep fail-closed billing probes, isolated Git worktrees, and verified write deliverables. Handover and resume start fresh Antigravity turns from Oksoko checkpoints. MCP director registration remains unavailable.
+
+- `oksoko config --route-named-accounts on` opts into initial `MAX_QUOTA` routing for named auth profiles.
+- `oksoko config --cross-account-failover on` gives eligible accounts of the same agent priority on quota failover. The default is off. Routing honors quota windows, reserves, and shared pools, and records account switches in task status and the journal.
+- Claude subscription quota can use opt-in, per-profile status-line snapshots for 5-hour and 7-day routing. `oksoko doctor` prints interactive setup snippets.
+- Claude discovery and managed runs accept the Oksoko quota status-line command in Claude settings. `oksoko doctor` uses the absolute wrapper path when available.
+
+- The **Telegram phase 3c Mini App ("İşlerim")** adds an optional read-only localhost HTTP panel (`miniapp_port` / `miniapp_url` in `telegram.json`) meant to be exposed over a tailnet via `tailscale serve`. It verifies Telegram WebApp `initData` (HMAC-SHA256, 24 h `auth_date`, allowlisted user ID), enforces `Host` header, header-size, CSP/security-header, and `GET`-only checks, renders jobs, per-project queues, and quotas in a Turkish phone-first UI with 10 s auto-refresh, and adds an `[İşlerim]` button to bot greeting and status replies when `miniapp_url` is set.
+- Telegram reconciles the exact job after restart and approves a fresh job on a selected profile and role separately from the paused job. The original and its retained work remain available. Media jobs enter the queue after their attachments are saved. Write jobs use digest-bound deliverable approvals.
+- Telegram jobs can now accept a photo or document with a caption: downloads happen only after pressing a start button, enforce the 20 MB Bot API size limit with bounded reads and sanitized filenames, store files privately under `<state>/telegram/inbox/<job_id>/` with 24-hour cleanup, reuse intact files on rerun, and pass the read-only path to Oksoko while keeping the caption as the stored job text.
+- Telegram final answers can offer up to four project files as downloadable documents, with path and size checks repeated when the owner taps a button.
+- Telegram reports the file behind a deliverable restore conflict, offers a fresh run of the original request, and logs failed apply commands with redacted diagnostics.
+- TEAM write runs keep the director read-only across initial launch, failover, and resume. Workers make changes in isolated worktrees and return verified deliverables for explicit application.
+- Deliverable inspection reports `manifest_sha256`. Apply requires the approved digest with `--expect-manifest-sha256`.
+
+- **Telegram bot preview (phase 3a):** optional `oksoko bot setup|run|status`. Plain sentences become a confirmation card; [Başlat] starts a read-only `oksoko run`; finish, review and failure messages are redacted; "durum", "#n dur" and [Durdur] work; one job per project, two at once. One allowlisted user in private chats, card-bound single-use expiring buttons, forwarded messages ignored, token stored `0600` and never logged. Reviewed by Codex Account 1 through Oksoko; all seven findings fixed with tests.
+- **Refusals name the blocking path** for ancestor provider settings and project `.mcp.json` files.
+- **`oksoko run --timeout` applies to `--delegate` subtasks** as well as the director.
+
+## [0.1.0] — 2026-11-30 — Private personal-use release
+
+- Released from `release/0.1` for the owner's personal use in a private repository. **Not independently audited:** the last independent audit covered RC13; `0.1.0rc14` and the changes below were not re-audited. The owner moved the next independent audit, public visibility and brand clearance to v0.2.
+- **Localized Git fallback:** On Git older than 2.40 (no `check-attr --source`), the committed-attribute check now falls back to the private-index check on any `--source` failure instead of matching English error text, and Git subprocesses run with `LC_ALL=C`. A Turkish-locale Mac with Git 2.33.1 previously failed every isolated worktree.
+- **Process-group guard:** Oksoko never signals its own process group (`e729eb8`).
+- **CI and macOS portability:** GitHub Actions CI (Linux Python 3.11/3.12/3.13; macOS on demand). Test fixtures use canonical temporary paths, case-insensitive aliases, the suite interpreter for installer tests, and isolated homes; the heartbeat contention test synchronizes with real writer-lock contention.
+- **Verification:** Linux CI and macOS CI green (run 46479029398). Physical Apple Silicon Mac (macOS 27.2.1, Git 2.33.1, Python 3.13.2 and 3.11.11): 398 tests OK (1 expected skip) on both interpreters; install, update, uninstall and clean-venv wheel install passed.
+
+## [0.1.0rc14] — Independent RC13 Audit Remediation
+
+- **Git Partial-Clone & Promisor Hardening (`RC13-01`):** `_run_git()` disables `protocol.allow`, `core.sshCommand`, `credential.helper`, and `GIT_NO_LAZY_FETCH=1`, and `create_isolated_worktree()` fails closed on partial/promisor clones.
+- **SQLite Contention & Read-Only MCP Enforcement (`RC13-02`, `RC13-04`):** All `core.py` and `mcp_server.py` session releases route through `_release_session()` retries; `StateStore` supports `read_only=True` (`?mode=ro` + `PRAGMA query_only = ON`) and `--read-only` MCP `oksoko_quota` merges probes in memory with zero SQLite writes.
+- **Probe & Wrapper Security (`RC13-03`, `RC13-08`):** `run_probe_cmd()` isolates probes in their own process group (`start_new_session=True`), reaps/terminates stragglers, and bounds output; `NativeContext` pins MCP managed wrapper interpreter symlink chains.
+- **Redaction, Quota Bounds, TEAM Rebind & MCP Edges (`RC13-05`–`RC13-10`):** Added AWS `ASIA*`, `passphrase`, `*_cookie`, short `Basic`, `@` in URL passwords, and nested JSON `Authorization`/`Cookie` object redaction; bounded `next_retry_at_iso()` to 24h and ignored past windows; updated `director_provider`/`assigned_provider` on TEAM rebind; enforced RFC 8259 JSON constants, `-32603` on non-tool RPC errors, `-32602` on empty/NUL `project_path`, and `0.1.0rc14` metadata/docs sync.
+
+## [0.1.0rc13] — Independent Audit Follow-up
+
+- Hardened executable and checkout verification, session release, and process logs. Kept verified read-only MCP available from a wheel installation.
+- Masked complete diff previews before truncation and covered additional credential formats.
+- Reconciled abandoned tasks during stale handover and kept unsupported paid-fallback recipes from blocking later queue entries. Restored safe replay of legacy recipes and handled incomplete provider output.
+- Aligned the package and CLI on the PEP 440 prerelease version.
+
+## [0.1.0-rc12] — Root Cause Stabilization
+
+- **Provider Context, MCP Compatibility & Billing (`F-01`–`F-05`, `F-07`, `F-10`, `F-11`, `F-14`, `F-17`):** Accepted verified read-only Oksoko MCP entries (`SOURCE_MCP_LAUNCHER` and intact `# OKSOKO-MANAGED-WRAPPER`) for the bound project and active state while failing closed on foreign/writable/tampered/cross-project entries; canonicalized `~/.claude.json["projects"]` keys; fixed `$HOME/.claude` / `$HOME/.codex` false blocks under explicit `CLAUDE_CONFIG_DIR` / `CODEX_HOME`; fixed `resume_project()` execution-plan validation and clean peer failover; preserved global `billing_acks` on project-scoped blocks and stopped pre-launch denials from poisoning global `quota_snapshots`; expanded Claude/Codex config & env guards; added semantic projection for benign `numStartups` / same-account OAuth refreshes; hardened multiline `codex_billing()` classification; stripped relative `XDG_STATE_HOME` and pinned symlink shim chains while preserving `argv[0]`.
+- **Lease, Cancellation & Launch Atomicity (`F-06`, `F-12`, `F-18`, `F-19`):** Guaranteed director lease release across cached-task and cancellation-failure paths with bounded SQLite contention retries; made terminal tasks immutable to subsequent cancel requests; wired filesystem-only `context.verify` into `authorize_attempt_launch(..., pre_commit_check=...)` prior to committing `launch_authorized = 1`.
+- **Redaction, Worktree Smudge Guard & Shell Hygiene (`F-08`, `F-13`, `F-19`, `F-20a`):** Replaced PEM scanning with O(N) disjoint-window detection covering raw, JSON-escaped, inline, and unclosed private keys while preserving header-only docs; separated `ya29.` and `1//` token redaction and added `cookie`/`set_cookie` key masking; blocked active external Git checkout filters (`filter.<name>.smudge` / `process`) and disabled submodule recursion before worktree creation; cleared `CDPATH` in `scripts/install.sh` and `scripts/uninstall.sh`.
+- **MCP Stdin Isolation, Read-Only State & Edge Hardening (`F-09`, `F-15`, `F-16`, `F-20b`, `F-20c`, `F-20d`):** Isolated `stdin=subprocess.DEVNULL` across Git and `/bin/ps` subprocesses; prevented `mcp-serve --read-only` from creating missing `logs/` or `locks/` directories (`0700` on normal creation); enforced signed 64-bit SQLite integer bounds in MCP validation (`-32602`); escaped TOML DEL (`\x7f`) and safely wrapped `=`-containing commands under `/usr/bin/env` in `render_integration_dry_run()`; aligned `summarize_quota_pools()` / `quota_summary()` with `_pool_capacity` exhaustion holds across remapped pools; hardened Codex `app-server` quota IPC (`stderr=DEVNULL` + `selectors.DefaultSelector`) and parent `.git` detection; synchronized documentation and release limits.
+
+## [0.1.0-rc11] — Source Stabilization and Scope Freeze
+
+- Froze v0.1 managed execution to Claude Code and OpenAI Codex, with both directions of automatic failover verified offline. Antigravity remains discoverable with fail-closed dispatch, explicit capability reporting and optional read-only MCP preview. Its managed execution is outside the release gates.
+
+- Bound managed Claude and Codex billing probes to the effective executable, canonical working directory and sanitized settings context. Unsafe project settings and settings changes during admission fail closed. Antigravity remains discovery-only.
+- Isolated noninteractive probe stdin from MCP requests while retaining Codex's dedicated quota IPC.
+- Kept test subprocesses, source-copy fixtures and SQLite connections isolated. The test command and CI template keep warnings visible across the supported Python matrix.
+- Expanded high-specificity credential redaction and protected exact credential paths in deliveries. Ignored relative XDG overrides consistently and published first-boot ownership markers atomically where supported.
+- Corrected the Claude MCP proposal location, Codex unauthenticated status parsing, handover guidance and billing acknowledgement documentation.
+
+## [0.1.0-rc10] — Targeted Stabilization
+
+### Security & Policy
+- **F-02 (Git hook safety):** Added `-c core.hooksPath=/dev/null` alongside `-c core.fsmonitor=false` in `git_utils._run_git()` so default `.git/hooks/`, repository `core.hooksPath`, and global `core.hooksPath` hooks never execute during Oksoko-managed Git operations without modifying user Git configuration, hook files, or `.git/index`.
+- **F-03 / F-10d (Paid billing admission):** Hardened `billing.claude_billing()` to inspect `apiProvider`, `provider`, `billingProvider`, `billing`, `apiKeySource`, nested structures, and cloud boolean flags (`useBedrock`, `useVertex`, `useFoundry`). Paid/cloud/Console indicators always override subscription markers and operator acknowledgements; conflicting or unknown provider schemas fail closed to `unknown`. Hardened `billing.codex_billing()` against paid API/Console suffixes on login lines. Expanded post-`env_overrides` environment stripping in `runner.build_sanitized_env()` and adapters (`claude`, `codex`, `agy`) to strip Foundry, Bedrock, Vertex, ADC, and base-URL routing variables.
+- **F-04 (Secret redaction):** Extended linear-time text redaction in `security.py` to mask hyphenated secret keys (`X-Api-Key:`, `api-key`, `private-key`, `access-key`, `auth-key`), `authorization=` / `PROXY_AUTHORIZATION=` assignments, and quoted multi-word secret headers while keeping `authorization_url` intact and preserving O(N) timing and idempotence.
+- **F-08 (Worker control-plane isolation):** Added strictly read-only `store.is_managed_worker_readonly()` so `oksoko paths` and `oksoko integrate --dry-run` block managed workers even if `OKSOKO_MANAGED_ROLE` is unset, without creating state directories or SQLite databases.
+
+### Correctness & Lifecycle
+- **F-01 / F-10b (Python 3.11 compatibility):** Removed Python 3.12-only PEP 701 f-string nesting in `scripts/uninstall.sh` and aligned its Python version check to use `python3 -I -B -c`.
+- **F-05 (Structural working paths):** Added `store.sanitize_execution_spec()` so `working_dir` and `working_subdir` remain consistent structural execution paths separate from free-text redaction across TEAM, replay, and resume, while corrupted or inconsistent stored paths are safely rejected before provider launch and user-facing outputs remain redacted.
+- **F-07 (Side-effect-free dry-run):** Handled `oksoko integrate --dry-run` before `OksokoEngine` instantiation so uninitialized `OKSOKO_HOME` receives zero filesystem or database side effects.
+- **F-09 (Split-XDG purge & lock safety):** Updated `state_ownership.runtime_guard()` to acquire locks on all relevant state-root parent directories in deterministic `(st_dev, st_ino)` order, allowing split-XDG `purge_state()` to succeed when `data_dir.parent` is absent while preserving active-runtime mutual exclusion with zero lock-path bypass.
+- **F-10c (`ctypes` ABI safety):** Explicitly configured `argtypes` and `restype` for `renameat2`/`renameatx_np` in `git_utils._restore_move()`.
+- **F-10e (CLI consistency):** Made `oksoko agents capabilities <unknown>` raise `KeyError` consistently with `enable`/`disable`/`inspect`.
+
+### Product Integrity & Documentation
+- **F-06 (Antigravity `agy` status):** Retained fail-closed billing admission in `AgyAdapter` (no fabricated account ID or gate bypass) because upstream `agy` exposes no documented headless account/billing status CLI; updated `README.md`, `AI_INSTALL.md`, `docs/ADAPTERS.md`, `docs/USAGE.md`, `docs/INSTALLATION.md`, `docs/ADAPTER_SDK.md`, `KNOWN_LIMITATIONS.md`, `ARCHITECTURAL_INVARIANTS.md`, and `LIVE_SMOKE_TEST_PLAN.md` to clearly separate discovery/capability coverage from live-executable providers.

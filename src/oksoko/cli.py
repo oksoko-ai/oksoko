@@ -1,0 +1,863 @@
+"""Oksoko command-line interface (`oksoko`)."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sqlite3
+import math
+import os
+import sys
+import traceback
+from pathlib import Path
+from typing import Any
+
+from oksoko import __version__
+from oksoko.adapters.registry import AdapterContractError
+from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
+from oksoko.claude_statusline import write_statusline
+from oksoko.config import (
+    resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
+)
+from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
+from oksoko.git_utils import GitError
+from oksoko.memory import MemoryConflictError
+from oksoko.mcp_server import OksokoMCPServer, render_integration_dry_run
+from oksoko.models import Mode, PermissionScope, TaskPriority, TaskStatus, WorkspaceType
+from oksoko.security import SecurityError, redact_data, redact_secrets
+from oksoko.store import (
+    FencingTokenError, LeaseConflictError, StoreError, is_managed_worker_readonly, sqlite_error_message,
+)
+
+
+def _parse_reserves(items: list[str] | None) -> dict[str, float]:
+    reserves: dict[str, float] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"Reserve must be in provider=percent format (got {item!r})")
+        prov, val = item.split("=", 1)
+        num = float(val.strip())
+        if not math.isfinite(num):
+            raise ValueError(f"Reserve for {prov.strip()!r} must be a finite number")
+        reserves[prov.strip()] = max(0.0, min(95.0, num))
+    return reserves
+
+
+def _account_binding(engine: OksokoEngine, name: str) -> str | None:
+    """Identify the configured account without reading its credential files."""
+    profile = engine.registry.get_profile(name)
+    adapter = engine.registry.get(name)
+    if profile is None or adapter is None:
+        return None
+    root = adapter.config_root
+    identity = None
+    if root is not None:
+        try:
+            stat_result = root.stat()
+        except OSError:
+            return None
+        identity = (str(root), stat_result.st_dev, stat_result.st_ino)
+    data = (profile.provider, profile.auth_profile, profile.effective_quota_pool, identity)
+    return hashlib.sha256(json.dumps(data).encode()).hexdigest()
+
+
+def _parse_bool_flag(val: str) -> bool:
+    low = val.strip().lower()
+    if low in ("1", "true", "on", "yes"):
+        return True
+    if low in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(f"Expected on/off or true/false, got {val!r}")
+
+
+def _print_output(data: Any, as_json: bool, human_fn=None) -> None:
+    safe_data = redact_data(data)
+    if as_json or human_fn is None:
+        print(json.dumps(safe_data, indent=2, sort_keys=True, default=str))
+    else:
+        human_fn(safe_data)
+
+
+class _RedactingArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        super().error(redact_secrets(message))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _RedactingArgumentParser(
+        prog="oksoko",
+        description="Oksoko — Self-hosted, provider-independent, quota-aware multi-agent orchestration.",
+    )
+    parser.add_argument("--version", action="version", version=f"oksoko {__version__}")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    parser.add_argument(
+        "--project",
+        type=Path,
+        default=None,
+        help="Target project directory (defaults to current working directory)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="Register the current project safely with Oksoko")
+    p_init.add_argument("--allow", help="Comma-separated provider allowlist (e.g. claude,codex)")
+    p_init.add_argument("--auto-failover", choices=["on", "off"], default=None)
+    p_init.add_argument("--auto-resume", choices=["on", "off"], default=None)
+    p_init.add_argument(
+        "--workspace-type",
+        choices=[wt.value for wt in WorkspaceType],
+        default=None,
+        help="Workspace category (default: development, or preserved on re-init)",
+    )
+    p_init.add_argument(
+        "--reserve",
+        action="append",
+        help="Quota reserve percentage for critical tasks (repeatable, e.g. --reserve claude=20)",
+    )
+
+    # config
+    p_cfg = sub.add_parser("config", help="Update project or global settings")
+    p_cfg.add_argument("--allow", help="Comma-separated provider allowlist")
+    p_cfg.add_argument("--auto-failover", choices=["on", "off"])
+    p_cfg.add_argument("--auto-resume", choices=["on", "off"])
+    p_cfg.add_argument("--reserve", action="append", help="Set quota reserve (e.g. --reserve claude=20)")
+    p_cfg.add_argument("--agy-model", metavar="NAME|default", help="Set the global Antigravity model")
+    p_cfg.add_argument("--max-parallel-workers", type=int, metavar="N", help="Set the global worker cap (1–8)")
+    p_cfg.add_argument(
+        "--max-parallel-workers-per-pool", type=int, metavar="N", help="Set the worker cap per quota pool (1–8)",
+    )
+    p_cfg.add_argument(
+        "--project-max-parallel-workers", metavar="N|default", help="Set the current project's worker cap (1–8)",
+    )
+    p_cfg.add_argument(
+        "--route-named-accounts", choices=["on", "off"],
+        help="Set global named-account eligibility for initial automatic routing",
+    )
+    p_cfg.add_argument(
+        "--cross-account-failover", choices=["on", "off"],
+        help="Set global automatic account switching on quota failover",
+    )
+
+    # doctor / agents / adapters / quota / status
+    sub.add_parser("paths", help="Describe Oksoko state directories without creating them")
+    sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
+
+    p_statusline = sub.add_parser("claude-statusline", help="Save Claude Code status-line quota telemetry")
+    p_statusline.add_argument("--profile", required=True, help="Claude auth profile ID")
+    p_statusline.add_argument("--passthrough", action="store_true", help="Pass the status-line JSON through unchanged")
+
+    p_agents = sub.add_parser(
+        "agents",
+        help="Manage and inspect registered agents, billing acknowledgements, and named auth profiles",
+        epilog="Auth profiles use profile-list, profile-add NAME --provider PROVIDER --config-root DIR "
+               "[--label TEXT] --confirm, and profile-remove NAME --confirm.",
+    )
+    p_agents.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=[
+            "list", "inspect", "capabilities", "enable", "disable", "doctor", "billing-ack",
+            "profile-list", "profile-add", "profile-remove",
+        ],
+        help="Sub-action (default: list)",
+    )
+    p_agents.add_argument("target", nargs="?", default=None, help="Target agent/profile name")
+    confirmation = p_agents.add_mutually_exclusive_group()
+    confirmation.add_argument(
+        "--confirm", action="store_true",
+        help="Confirm adding or removing an auth profile, or confirm subscription use and disabled overage",
+    )
+    confirmation.add_argument("--revoke", action="store_true", help="Revoke this provider's billing acknowledgement")
+    p_agents.add_argument("--provider", choices=AUTH_PROFILE_PROVIDERS, help="Provider for profile-add")
+    p_agents.add_argument(
+        "--config-root", metavar="DIR",
+        help="Absolute CLI configuration directory for profile-add (for agy, the HOME the CLI runs with)",
+    )
+    p_agents.add_argument("--label", metavar="TEXT", help="Optional account label for profile-add")
+
+
+    p_adapters = sub.add_parser(
+        "adapters", help="Inspect and validate Universal Agent Adapter SDK registrations"
+    )
+    p_adapters.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=["list", "validate"],
+        help="Sub-action (default: list)",
+    )
+    p_adapters.add_argument("target", nargs="?", default=None, help="Optional adapter name")
+
+    p_quota = sub.add_parser(
+        "quota", help="Show normalized quota pools/reserves, set reserves, or manually recover exhausted providers"
+    )
+    p_quota.add_argument(
+        "action",
+        nargs="?",
+        default="show",
+        choices=["show", "reserve", "recover"],
+        help="Sub-action (default: show)",
+    )
+    p_quota.add_argument(
+        "spec",
+        nargs="*",
+        help="For `quota reserve`: provider=percent specs; for `quota recover`: provider name",
+    )
+    p_quota.add_argument(
+        "--confirm",
+        action="store_true",
+        default=False,
+        help="Explicitly confirm manual quota recovery for a runtime-exhausted provider",
+    )
+    p_quota.add_argument(
+        "--reason",
+        default="manual_user_confirmation",
+        help="Audit reason recorded for manual quota recovery",
+    )
+
+    sub.add_parser("status", help="Show registered project, active director lease, tasks, and checkpoint")
+    p_task_status = sub.add_parser("task-status", help="Look up an exact project task by idempotency key")
+    p_task_status.add_argument("idempotency_key")
+    p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
+
+    # run
+    p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
+    p_run.add_argument("prompt", help="Task prompt (may start with SOLO: or TEAM:)")
+    p_run.add_argument("--agent", help="Explicit starting director provider (e.g. claude, codex, agy)")
+    p_run.add_argument("--mode", choices=["chat", "solo", "team"], help="Execution mode")
+    p_run.add_argument("--priority", choices=["low", "normal", "critical"], default="normal")
+    p_run.add_argument(
+        "--scope",
+        choices=["chat_only", "read_only", "workspace_write"],
+        default="read_only",
+        help="Permission scope for the run (default: read_only)",
+    )
+    p_run.add_argument(
+        "--delegate",
+        action="append",
+        help="Optional worker subtask in `[provider:]description` format (implies TEAM mode)",
+    )
+    p_run.add_argument("--delegate-agent", help="Explicit starting provider for a single --delegate subtask")
+    p_run.add_argument("--account-binding", help="Require a matching account binding for the explicit provider")
+    p_run.add_argument("--timeout", type=int, default=None, help="Timeout in seconds for the director and for each --delegate subtask")
+    p_run.add_argument("--model", default=None, help="Optional model override")
+    p_run.add_argument("--subdir", default=None, help="Optional subdirectory within the project")
+    p_run.add_argument("--idempotency-key", default=None, help="Idempotency key to prevent duplicate execution")
+    p_run.add_argument(
+        "--has-external-side-effects",
+        action="store_true",
+        default=False,
+        help="Mark task as having external side effects (blocks blind automatic replay on failover)",
+    )
+    p_run.add_argument(
+        "--idempotent",
+        action="store_true",
+        default=False,
+        help="Explicitly declare a workspace_write task safe for automatic failover replay",
+    )
+
+    # handover / resume / pause / cancel / logs
+    p_ho = sub.add_parser("handover", help="Safely transfer director leadership to another agent")
+    p_ho.add_argument("--to", required=True, help="Target provider (e.g. claude or codex)")
+    p_ho.add_argument("--reason", default="manual_handover", help="Reason recorded in checkpoint/journal")
+
+    p_res = sub.add_parser("resume", help="Resume queued or paused tasks from durable checkpoint")
+    p_res.add_argument("--agent", default=None, help="Optional preferred provider")
+    p_res.add_argument("--auto", action="store_true", help="Respect project auto_resume opt-in flag")
+    p_res.add_argument("--force", action="store_true", help="Resume immediately ignoring next_retry_at backoff")
+
+    sub.add_parser("pause", help="Disable auto-resume for this project")
+
+    p_can = sub.add_parser("cancel", help="Cancel a pending, paused, or running task")
+    p_can.add_argument("task_id", help="Task ID to cancel")
+
+    p_logs = sub.add_parser("logs", help="Show filtered, secret-redacted event journal")
+    p_logs.add_argument("--limit", type=int, default=30)
+    p_logs.add_argument("--type", dest="event_type", default=None)
+    p_logs.add_argument(
+        "--all-projects",
+        action="store_true",
+        default=False,
+        help="Explicitly list events across all registered projects",
+    )
+
+    # deliverables (list / inspect / user-confirmed apply)
+    p_deliv = sub.add_parser(
+        "deliverables", help="List, inspect, or apply verified worker deliverables safely"
+    )
+    p_deliv.add_argument(
+        "action",
+        nargs="?",
+        default="list",
+        choices=["list", "inspect", "apply"],
+        help="Sub-action (default: list)",
+    )
+    p_deliv.add_argument("task_id", nargs="?", default=None, help="Deliverable task ID (for inspect/apply)")
+    p_deliv.add_argument(
+        "--confirm",
+        action="store_true",
+        default=False,
+        help="Explicitly confirm applying a verified deliverable to the project working tree",
+    )
+    p_deliv.add_argument(
+        "--expect-manifest-sha256", metavar="HEX",
+        help="Required for apply. Use the approved manifest SHA-256 (64 lowercase hexadecimal characters)",
+    )
+
+    # mcp-serve & integrate
+    p_mcp = sub.add_parser("mcp-serve", help="Run the local JSON-RPC 2.0 MCP server over stdio (read-only by default)")
+    p_mcp.add_argument(
+        "--read-only",
+        action="store_true",
+        default=False,
+        help="Expose only read-only MCP tools (default unless --allow-write is passed)",
+    )
+    p_mcp.add_argument(
+        "--allow-write",
+        action="store_true",
+        default=False,
+        help="Enable write MCP tools (session registration, checkpoints, read-only worker delegation)",
+    )
+    p_mcp.add_argument(
+        "--allow-workspace-write",
+        action="store_true",
+        default=False,
+        help="Authorize workspace_write sessions/delegation over MCP (requires --allow-write)",
+    )
+
+    p_bot = sub.add_parser(
+        "bot", help="Optional Telegram bot for managing jobs from a phone (setup, run, status)"
+    )
+    p_bot.add_argument("action", choices=["setup", "run", "status"], help="Bot action")
+
+    p_int = sub.add_parser(
+        "integrate", help="Inspect non-invasive MCP integration snippets for native CLIs"
+    )
+    p_int.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=True,
+        help="Print snippets without modifying any existing CLI configuration (default)",
+    )
+
+    return parser
+
+
+def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "claude-statusline":
+        stdout = sys.stdout.buffer
+        # Avoid a second flush at interpreter shutdown if a downstream pipe closes.
+        return write_statusline(args.profile, args.passthrough, sys.stdin.buffer, getattr(stdout, "raw", stdout))
+    try:
+        project_path = (args.project or Path.cwd()).resolve()
+        if args.command in ("paths", "integrate"):
+            if engine is not None:
+                engine.require_control_context()
+            elif is_managed_worker_readonly(resolve_paths().db_file):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            if args.command == "paths":
+                _print_output({"paths": (engine.paths if engine is not None else resolve_paths()).describe()}, args.json)
+                return 0
+            _print_output(render_integration_dry_run(project_path=str(project_path)), args.json)
+            return 0
+        if args.command == "bot":
+            bot_paths = engine.paths if engine is not None else resolve_paths()
+            if os.environ.get("OKSOKO_MANAGED_ROLE") or is_managed_worker_readonly(bot_paths.db_file):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            from oksoko import telegram_bot
+
+            try:
+                if args.action == "setup":
+                    return telegram_bot.setup(bot_paths)
+                if args.action == "run":
+                    return telegram_bot.run(bot_paths)
+                _print_output(telegram_bot.status(bot_paths), args.json)
+                return 0
+            except telegram_bot.BotError as exc:
+                print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
+                return 1
+        if args.command == "mcp-serve":
+            if args.allow_workspace_write and not args.allow_write:
+                raise PolicyViolationError("--allow-workspace-write requires --allow-write")
+            if args.read_only and args.allow_write:
+                raise ValueError("Cannot combine --read-only with --allow-write")
+        eng = engine or OksokoEngine(
+            require_existing=args.command == "mcp-serve",
+            read_only=args.command == "mcp-serve" and not args.allow_write,
+        )
+        eng.require_control_context()
+        if args.command == "doctor":
+            data = eng.doctor()
+            _print_output(
+                data,
+                args.json,
+                lambda d: _print_doctor(d),
+            )
+            return 0
+
+        if args.command == "agents":
+            action = args.action
+            if args.revoke and action != "billing-ack":
+                raise ValueError("--revoke requires agents billing-ack")
+            if args.confirm and action not in ("billing-ack", "profile-add", "profile-remove"):
+                raise ValueError("--confirm requires agents billing-ack, profile-add, or profile-remove")
+            if action != "profile-add" and any(
+                value is not None for value in (args.provider, args.config_root, args.label)
+            ):
+                raise ValueError("--provider, --config-root, and --label require agents profile-add")
+            if action == "profile-list":
+                _print_output({"auth_profiles": eng.list_auth_profiles()}, args.json, _print_auth_profiles)
+                return 0
+            if action == "doctor":
+                data = eng.doctor()
+                _print_output(data, args.json, lambda d: _print_doctor(d))
+                return 0
+            if action == "list":
+                adapters = []
+                for name in eng.registry.names():
+                    discovery = eng.registry.safe_discover(name)
+                    info = discovery.to_dict()
+                    info["billing_ack"] = eng.billing_acknowledged(name, discovery)
+                    info["enabled"] = eng.registry.is_enabled(name)
+                    info["account_binding"] = _account_binding(eng, name)
+                    adapters.append(info)
+                _print_output({"adapters": adapters}, args.json, lambda d: _print_agents(d["adapters"]))
+                return 0
+            if not args.target:
+                raise ValueError(f"`oksoko agents {action}` requires a target agent/profile name")
+            if action == "profile-add":
+                if args.provider is None or args.config_root is None:
+                    raise ValueError("agents profile-add requires --provider and --config-root")
+                data = eng.add_auth_profile(
+                    args.target, provider=args.provider, config_root=args.config_root,
+                    label=args.label or "", confirm=args.confirm,
+                )
+                _print_output(data, args.json)
+                return 0
+            if action == "profile-remove":
+                _print_output(eng.remove_auth_profile(args.target, confirm=args.confirm), args.json)
+                return 0
+            if action == "billing-ack":
+                _print_output(eng.acknowledge_billing(args.target, confirm=args.confirm, revoke=args.revoke), args.json)
+                return 0
+            if action == "inspect":
+                data = eng.inspect_adapter(args.target)
+                _print_output(data, args.json)
+                return 0
+            if action == "capabilities":
+                if eng.registry.get(args.target) is None:
+                    raise KeyError(f"Unknown agent/adapter: {args.target}")
+                caps = eng.registry.safe_capabilities(args.target).to_dict()
+                _print_output({"agent": args.target, "capabilities": caps}, args.json)
+                return 0
+            if action == "enable":
+                eng.enable_adapter(args.target)
+                _print_output({"agent": args.target, "enabled": True}, args.json)
+                return 0
+            if action == "disable":
+                eng.disable_adapter(args.target)
+                _print_output({"agent": args.target, "enabled": False}, args.json)
+                return 0
+
+        if args.command == "adapters":
+            if args.target:
+                items = [eng.registry.validate_adapter(args.target)]
+            else:
+                items = eng.validate_adapters()
+            _print_output({"adapters": items}, args.json)
+            return 0 if all(i["valid"] for i in items) else 1
+
+        if args.command == "quota":
+            if args.action == "reserve":
+                reserves = _parse_reserves(args.spec)
+                if not reserves:
+                    raise ValueError("Provide at least one provider=percent reserve (e.g. claude=20)")
+                proj = eng.update_project_config(project_path, quota_reserves=reserves)
+                _print_output(
+                    {"project_id": proj.project_id, "quota_reserves": proj.quota_reserves},
+                    args.json,
+                )
+                return 0
+            if args.action == "recover":
+                if len(args.spec) != 1:
+                    raise ValueError("Usage: oksoko quota recover <provider> --confirm")
+                data = eng.recover_quota(args.spec[0], confirmed=args.confirm, reason=args.reason)
+                _print_output(data, args.json)
+                return 0
+            data = eng.quota_summary(project_path)
+            _print_output(data, args.json, lambda d: _print_quota(d))
+            return 0
+
+        if args.command == "init":
+            allowed = [x.strip() for x in args.allow.split(",") if x.strip()] if args.allow else None
+            proj = eng.init_project(
+                project_path,
+                allowed_providers=allowed,
+                auto_failover=_parse_bool_flag(args.auto_failover) if args.auto_failover else None,
+                auto_resume=_parse_bool_flag(args.auto_resume) if args.auto_resume else None,
+                quota_reserves=_parse_reserves(args.reserve) if args.reserve else None,
+                workspace_type=WorkspaceType(args.workspace_type) if args.workspace_type else None,
+            )
+            protected_source = eng.project_overlaps_installed_source(Path(proj.canonical_path))
+            if protected_source and not args.json:
+                print("Running Oksoko source is protected. Use a separate development checkout for writes.",
+                      file=sys.stderr)
+            data = {
+                "installed_source_overlap": protected_source,
+                "project_id": proj.project_id,
+                "canonical_path": proj.canonical_path,
+                "allowed_providers": proj.allowed_providers,
+                "auto_failover": proj.auto_failover,
+                "auto_resume": proj.auto_resume,
+                "quota_reserves": proj.quota_reserves,
+            }
+            _print_output(
+                data,
+                args.json,
+                lambda d: print(
+                    f"Registered project {d['project_id']} ({d['canonical_path']})\n"
+                    f"  allowed={','.join(d['allowed_providers'])} auto_failover={d['auto_failover']} "
+                    f"auto_resume={d['auto_resume']} reserves={d['quota_reserves']}"
+                ),
+            )
+            return 0
+
+        if args.command == "config":
+            worker_limits = {
+                name: value for name in ("max_parallel_workers", "max_parallel_workers_per_pool")
+                if (value := getattr(args, name)) is not None
+            }
+            project_settings = (
+                args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
+            )
+            if worker_limits:
+                if any((*project_settings, args.agy_model, args.route_named_accounts,
+                         args.cross_account_failover)):
+                    raise ValueError("Set global worker limits separately from other settings")
+                _print_output(set_worker_limits(eng.paths, **worker_limits), args.json)
+                for name, value in worker_limits.items():
+                    setattr(eng.config, name, value)
+                return 0
+            if args.agy_model is not None:
+                if any((*project_settings, args.route_named_accounts, args.cross_account_failover)):
+                    raise ValueError("Use --agy-model separately from other settings")
+                set_agy_model(eng.paths, args.agy_model)
+                eng.config.agy_model = args.agy_model
+                _print_output({"agy_model": args.agy_model}, args.json)
+                return 0
+            if args.route_named_accounts is not None:
+                if any((*project_settings, args.cross_account_failover)):
+                    raise ValueError("Use --route-named-accounts separately from other settings")
+                enabled = _parse_bool_flag(args.route_named_accounts)
+                set_route_named_accounts(eng.paths, enabled)
+                eng.config.route_named_accounts = enabled
+                _print_output({"route_named_accounts": enabled}, args.json)
+                return 0
+            if args.cross_account_failover is not None:
+                if any(project_settings):
+                    raise ValueError("Use --cross-account-failover separately from project settings")
+                enabled = _parse_bool_flag(args.cross_account_failover)
+                set_cross_account_failover(eng.paths, enabled)
+                eng.config.cross_account_failover = enabled
+                _print_output({"cross_account_failover": enabled}, args.json)
+                return 0
+            allowed = [x.strip() for x in args.allow.split(",") if x.strip()] if args.allow else None
+            project_cap = args.project_max_parallel_workers
+            if project_cap is not None and project_cap != "default":
+                project_cap = int(project_cap)
+            proj = eng.update_project_config(
+                project_path,
+                allowed_providers=allowed,
+                auto_failover=_parse_bool_flag(args.auto_failover) if args.auto_failover else None,
+                auto_resume=_parse_bool_flag(args.auto_resume) if args.auto_resume else None,
+                quota_reserves=_parse_reserves(args.reserve) if args.reserve else None,
+                max_parallel_workers=project_cap,
+            )
+            data = {
+                "project_id": proj.project_id,
+                "allowed_providers": proj.allowed_providers,
+                "auto_failover": proj.auto_failover,
+                "auto_resume": proj.auto_resume,
+                "quota_reserves": proj.quota_reserves,
+                "max_parallel_workers": proj.max_parallel_workers,
+            }
+            _print_output(data, args.json)
+            return 0
+
+        if args.command == "status":
+            data = eng.get_status(project_path)
+            _print_output(data, args.json, lambda d: _print_status(d))
+            return 0
+
+        if args.command == "task-status":
+            _print_output(eng.get_task_status(project_path, args.idempotency_key, reconcile=args.reconcile), args.json)
+            return 0
+
+        if args.command == "run":
+            subtasks: list[SubtaskSpec] = []
+            if args.delegate_agent and len(args.delegate or []) != 1:
+                raise ValueError("--delegate-agent requires exactly one --delegate subtask")
+            if args.account_binding is not None:
+                if bool(args.agent) == bool(args.delegate_agent):
+                    raise ValueError("--account-binding requires exactly one explicit director or worker provider")
+                if args.account_binding != _account_binding(eng, args.agent or args.delegate_agent):
+                    raise PolicyViolationError("The confirmed provider account binding changed")
+            for raw in args.delegate or []:
+                provider, description = args.delegate_agent, raw
+                if provider is None and ":" in raw and raw.split(":", 1)[0].strip() in eng.registry.names():
+                    provider, description = raw.split(":", 1)
+                subtasks.append(SubtaskSpec(
+                    description=description.strip(), provider=provider.strip() if provider else None,
+                    permission_scope=PermissionScope(args.scope), idempotent=args.idempotent,
+                    has_external_side_effects=args.has_external_side_effects,
+                    timeout_seconds=args.timeout,
+                ))
+
+            outcome = eng.run_managed_task(
+                project_path=project_path,
+                prompt=args.prompt,
+                director_provider=args.agent,
+                mode=Mode(args.mode) if args.mode else None,
+                priority=TaskPriority(args.priority),
+                permission_scope=PermissionScope(args.scope),
+                subtasks=subtasks or None,
+                timeout_seconds=args.timeout,
+                model=args.model,
+                working_subdir=args.subdir,
+                idempotency_key=args.idempotency_key,
+                has_external_side_effects=args.has_external_side_effects,
+                idempotent=args.idempotent,
+            )
+            data = {
+                "task_id": outcome.task.task_id,
+                "status": outcome.task.status.value,
+                "director": outcome.director_provider,
+                "fencing_token": outcome.session.fencing_token,
+                "checkpoint_id": outcome.checkpoint_id,
+                "failovers": outcome.failovers,
+                "worker_results": outcome.worker_results,
+                "output": outcome.final_output,
+                **({"final_message": outcome.final_message} if outcome.final_message else {}),
+                "needs_human_action": outcome.needs_human_action,
+                **({"deliverable_path": outcome.task.deliverable_path} if outcome.task.deliverable_path else {}),
+            }
+            routing_reason = (
+                outcome.routing_decision.reason
+                if outcome.routing_decision is not None
+                else f"Explicitly requested director {outcome.director_provider!r}"
+            )
+            _print_output(
+                data,
+                args.json,
+                lambda d: print(
+                    f"[{d['status']}] task={d['task_id']} director={d['director']} "
+                    f"failovers={len(d['failovers'])}\n"
+                    f"Selection: {redact_secrets(routing_reason)}\n"
+                    f"{d['output'] or d['needs_human_action'] or ''}"
+                    + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
+                ),
+            )
+            return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
+
+        if args.command == "handover":
+            data = eng.handover(project_path, args.to, reason=args.reason)
+            _print_output(
+                data,
+                args.json,
+                lambda d: print(
+                    f"Handover complete: {d['from_provider']} -> {d['to_provider']} "
+                    f"(fencing_token={d['fencing_token']}, checkpoint={d['checkpoint_id']})"
+                ),
+            )
+            return 0
+
+        if args.command == "resume":
+            outcomes = eng.resume_project(
+                project_path,
+                preferred_provider=args.agent,
+                triggered_by_auto=args.auto,
+                force=args.force,
+            )
+            reviews = eng.prompt_review_tasks(project_path)
+            data = {
+                "requires_original_prompt": reviews,
+                "resumed_count": len(outcomes),
+                "results": [
+                    {
+                        "task_id": o.task.task_id,
+                        "status": o.task.status.value,
+                        "director": o.director_provider,
+                    }
+                    for o in outcomes
+                ],
+            }
+            _print_output(data, args.json)
+            if not args.json:
+                for task in reviews:
+                    print(redact_secrets(f"[blocked] {task['task_id']}: {task['message']}"), file=sys.stderr)
+            return 0 if not reviews and all(o.task.status == TaskStatus.SUCCEEDED for o in outcomes) else 2
+
+        if args.command == "pause":
+            proj = eng.pause_project(project_path)
+            _print_output({"project_id": proj.project_id, "auto_resume": proj.auto_resume}, args.json)
+            return 0
+
+        if args.command == "cancel":
+            task = eng.cancel_task(args.task_id, project_path=project_path)
+            _print_output({"task_id": task.task_id, "status": task.status.value}, args.json)
+            return 0
+
+        if args.command == "logs":
+            events = eng.list_events(
+                project_path=None if args.all_projects else project_path,
+                event_type=args.event_type,
+                limit=args.limit,
+            )
+            _print_output({"events": events}, args.json)
+            return 0
+
+        if args.command == "deliverables":
+            if args.action == "list":
+                items = eng.list_deliverables(project_path)
+                _print_output({"deliverables": items}, args.json)
+                return 0
+            if not args.task_id:
+                raise ValueError(f"`oksoko deliverables {args.action}` requires a task_id")
+            if args.action == "inspect":
+                data = eng.inspect_deliverable(project_path, args.task_id)
+                _print_output(data, args.json)
+                return 0
+            if args.action == "apply":
+                data = eng.apply_deliverable(
+                    project_path, args.task_id, confirm=args.confirm,
+                    expected_manifest_sha256=args.expect_manifest_sha256,
+                )
+                _print_output(data, args.json)
+                return 0
+
+        if args.command == "mcp-serve":
+            effective_read_only = not args.allow_write
+            eng.require_project(project_path)
+            server = OksokoMCPServer(
+                eng,
+                bound_project_path=project_path,
+                read_only=effective_read_only,
+                allow_workspace_write=args.allow_workspace_write,
+            )
+            server.serve_stdio()
+            return 0
+
+        return 1
+    except sqlite3.DatabaseError as exc:
+        print(f"oksoko error: {sqlite_error_message(exc)}", file=sys.stderr)
+        return 1
+    except (
+        StoreError,
+        LeaseConflictError,
+        FencingTokenError,
+        PolicyViolationError,
+        SecurityError,
+        GitError,
+        AdapterContractError,
+        MemoryConflictError,
+        KeyError,
+        ValueError,
+    ) as exc:
+        print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 1
+    except Exception:
+        print(redact_secrets(traceback.format_exc().rstrip()), file=sys.stderr)
+        return 1
+
+
+def _print_doctor(data: dict[str, Any]) -> None:
+    plat = data.get("platform") or {}
+    print("Oksoko Doctor — Many minds. One will.")
+    if plat:
+        print(
+            f"  Host:   {plat.get('os_family')} ({plat.get('arch')}), "
+            f"service_manager={plat.get('service_manager')}"
+        )
+    print(f"  DB:     {data['paths']['db_file']}")
+    print(f"  Policy: {data['policy']['routing_policy']} (paid_api_fallback={data['policy']['allow_paid_api_fallback']})")
+    print("  Adapters:")
+    for a in data["adapters"]:
+        status = "installed" if a["installed"] else "missing"
+        auth = "authenticated" if a["authenticated"] else ("unauthenticated" if a["authenticated"] is False else "unknown")
+        scope = "discovery-only" if a.get("managed_execution_block") else "managed-capable"
+        detail = redact_secrets(str(a["auth_method"] or a["notes"] or "-"))
+        print(f"    - {a['provider']:8s} {status:10s} {auth:15s} {scope} version={a['version'] or '-'} ({detail})")
+
+    for profile, snippet in data.get("claude_statusline", {}).items():
+        print(f"  Claude status line ({profile}, interactive settings)")
+        print(f"    {json.dumps(snippet)}")
+
+
+def _print_agents(adapters: list[dict[str, Any]]) -> None:
+    for a in adapters:
+        enabled = a.get("enabled", True)
+        prof = a.get("profile") or {}
+        pool = prof.get("quota_pool", "-")
+        scope = "discovery-only" if a.get("managed_execution_block") else "managed-capable"
+        caps = ", ".join(f"{k}={v}" for k, v in a["capabilities"].items())
+        print(
+            f"{a['provider']:10s} enabled={enabled} installed={a['installed']} "
+            f"auth={a['authenticated']} scope={scope} pool={pool} | {caps}"
+        )
+
+
+def _print_auth_profiles(data: dict[str, Any]) -> None:
+    profiles = data["auth_profiles"]
+    if not profiles:
+        print("No named auth profiles configured.")
+    for profile in profiles:
+        label = f" ({profile['label']})" if profile["label"] else ""
+        print(f"{profile['name']}{label} [{profile['provider']}] {profile['config_root']} — {profile['root_status']}")
+
+
+def _print_quota(data: dict[str, Any]) -> None:
+    print(f"Routing Policy: {data['routing_policy']} | Reserves: {data['reserves']}")
+    for prov, snap in data["quotas"].items():
+        windows = snap.get("windows") or []
+        win_str = ", ".join(
+            f"{w['name']}={w['remaining_pct']}%" for w in windows if w.get("remaining_pct") is not None
+        ) or "unknown"
+        print(
+            f"  - {prov:10s} pool={snap.get('quota_pool', '-'):18s} "
+            f"availability={snap['availability']:13s} confidence={snap['confidence']:8s} "
+            f"windows=[{win_str}] source={snap['source']}"
+        )
+    pools = data.get("quota_pools") or {}
+    if pools:
+        print("  Deduplicated Quota Pools:")
+        for pool_id, info in pools.items():
+            print(
+                f"    * {pool_id:18s} members={','.join(info['members'])} "
+                f"availability={info['availability']} bottleneck_pct={info['bottleneck_remaining_pct']}"
+            )
+            for window in info.get("windows", []):
+                print(f"      {window['name']}: {window['remaining_pct']}% remaining, "
+                      f"reset={window.get('reset_at') or 'unknown'}")
+
+
+def _print_status(data: dict[str, Any]) -> None:
+    p = data["project"]
+    lease = data["lease"]
+    print(f"Project: {p['name']} ({p['project_id']})")
+    print(f"  Path:    {p['canonical_path']}")
+    print(f"  Policy:  {p['routing_policy']} | allow={p['allowed_providers']} | auto_failover={p['auto_failover']} | auto_resume={p['auto_resume']}")
+    print(f"  Reserve: {p['quota_reserves']}")
+    if lease:
+        print(f"  Lease:   active={lease['active']} director={lease['provider']}")
+    else:
+        print("  Lease:   none")
+    print(f"  Tasks:   {len(data['tasks'])} recent")
+    for t in data["tasks"][:5]:
+        print(f"    - {t['task_id']} [{t['status']}] dir={t['director']} assigned={t['assigned']} {t['description']}")
+        if switch := t.get("account_switch"):
+            print(f"      Account switch {switch['from']} -> {switch['to']}")

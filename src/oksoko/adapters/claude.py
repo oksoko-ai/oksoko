@@ -1,0 +1,213 @@
+"""Claude Code CLI adapter (`claude`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from oksoko.adapters.base import (
+    AdapterCapabilities,
+    AdapterDiscovery,
+    BaseAdapter,
+    BoundedJsonObserver,
+    RunRequest,
+    RunResult,
+    parse_json_terminal,
+    run_probe_cmd,
+)
+from oksoko.adapters.context import NativeContext
+from oksoko.billing import BillingEvidence, claude_billing
+from oksoko.claude_statusline import read_quota
+from oksoko.config import resolve_paths
+from oksoko.models import AgentProfile, Availability, CapabilitySupport, PermissionScope, QuotaSnapshot
+from oksoko.runner import ProcessResult
+from oksoko.security import validate_option_operand
+
+# Load only user settings (project and local settings.json stay unread) and no MCP server
+# except the empty set given here (project .mcp.json and ~/.claude.json servers stay unread).
+# NativeContext relies on these flags when it allows a project .claude directory or .mcp.json.
+CLAUDE_ISOLATION_ARGS = (
+    "--setting-sources", "user",
+    "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+)
+
+
+class ClaudeAdapter(BaseAdapter):
+    name = "claude"
+    binary_name = "claude"
+    provider_name = "anthropic"
+    uses_native_context = True
+    _config_root_env_key = "CLAUDE_CONFIG_DIR"
+
+    def __init__(self, *, config_root: Path | None = None) -> None:
+        self.config_root = config_root
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            headless_exec=CapabilitySupport.SUPPORTED,
+            interactive_exec=CapabilitySupport.SUPPORTED,
+            streaming=CapabilitySupport.SUPPORTED,
+            structured_json=CapabilitySupport.SUPPORTED,
+            session_resume=CapabilitySupport.SUPPORTED,
+            readonly_sandbox=CapabilitySupport.PARTIAL,
+            workspace_isolation=CapabilitySupport.PARTIAL,
+            mcp_client=CapabilitySupport.SUPPORTED,
+            acp_support=CapabilitySupport.UNSUPPORTED,
+            lifecycle_hooks=CapabilitySupport.SUPPORTED,
+            quota_telemetry=CapabilitySupport.PARTIAL,
+            reset_time_reporting=CapabilitySupport.PARTIAL,
+            file_editing=CapabilitySupport.SUPPORTED,
+            tool_execution=CapabilitySupport.SUPPORTED,
+            director_capable=CapabilitySupport.SUPPORTED,
+            worker_capable=CapabilitySupport.SUPPORTED,
+        )
+
+    def strip_env_keys(self, allow_paid_api_fallback: bool) -> tuple[str, ...]:
+        if allow_paid_api_fallback:
+            return ()
+        return (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_PROFILE",
+            "ANTHROPIC_CONFIG_DIR",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "ANTHROPIC_VERTEX_BASE_URL",
+            "ANTHROPIC_VERTEX_PROJECT_ID",
+            "ANTHROPIC_FOUNDRY_API_KEY",
+            "ANTHROPIC_FOUNDRY_BASE_URL",
+            "ANTHROPIC_FOUNDRY_RESOURCE",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLOUD_ML_REGION",
+        )
+
+    def discover(self) -> AdapterDiscovery:
+        return self.discover_for(Path("/"))
+
+    def discover_for(
+        self,
+        cwd: Path,
+        *,
+        project_root: Path | None = None,
+        expected_state_roots: tuple[Path, Path, Path] | None = None,
+    ) -> AdapterDiscovery:
+        return self.discover_native(
+            self.native_context(cwd, project_root=project_root, expected_state_roots=expected_state_roots)
+        )
+
+    def discover_native(self, context: NativeContext | None) -> AdapterDiscovery:
+        if context is None:
+            return AdapterDiscovery(
+                provider=self.name,
+                installed=False,
+                binary_path=None,
+                version=None,
+                authenticated=False,
+                auth_method=None,
+                capabilities=self.capabilities(),
+                notes="claude CLI not found in PATH or ~/.local/bin",
+            )
+
+        binary = context.binary
+        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context)
+        version = out_v.splitlines()[0] if rc_v == 0 and out_v else None
+
+        rc_a, out_a, err_a = run_probe_cmd(
+            [binary, "auth", "status"], context=context
+        )
+        status_ok = rc_a == 0 and bool(out_a)
+        authenticated: bool | None = None if status_ok else False
+        auth_method: str | None = None
+        notes = ""
+        billing = BillingEvidence(provenance="claude auth status")
+        if not status_ok:
+            notes = err_a[:200] if err_a and self.config_root is None else "Not logged in"
+        if out_a and (status_ok or self.config_root is not None):
+            try:
+                data = json.loads(out_a)
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid Claude auth status")
+                if (self.config_root is not None and "configDirectory" in data
+                        and not _config_directory_matches(data["configDirectory"], self.config_root)):
+                    authenticated = False
+                    notes = "Claude config directory does not match the bound auth profile"
+                elif status_ok:
+                    authenticated = data.get("loggedIn") is True
+                    billing = claude_billing(data)
+                    method = data.get("authMethod") or "unknown"
+                    tier = data.get("planTier") or data.get("subscriptionType") or ""
+                    auth_method = f"{method} ({tier})" if tier else str(method)
+            except (ValueError, RecursionError):
+                if status_ok:
+                    notes = "Could not parse `claude auth status` JSON"
+
+        context.verify()
+        return AdapterDiscovery(
+            provider=self.name,
+            installed=True,
+            binary_path=binary,
+            version=version,
+            authenticated=authenticated,
+            auth_method=billing.summary if billing.mode == "paid_api" else auth_method,
+            billing=billing.for_context(context.account_context),
+            capabilities=self.capabilities(),
+            notes=notes,
+            healthy=version is not None,
+        )
+
+    def probe_quota(self) -> QuotaSnapshot:
+        return self.probe_quota_for()
+
+    def probe_quota_for(
+        self,
+        *,
+        expected_state_roots: tuple[Path, Path, Path] | None = None,
+        profile: AgentProfile | None = None,
+    ) -> QuotaSnapshot:
+        profile = profile or self.default_profile()
+        discovery = (
+            self.discover() if expected_state_roots is None
+            else self.discover_for(Path("/"), expected_state_roots=expected_state_roots)
+        )
+        if not discovery.installed or discovery.authenticated is not True or discovery.billing.mode == "paid_api":
+            availability = (
+                Availability.AUTH_REQUIRED if discovery.installed else Availability.OFFLINE
+            )
+            return QuotaSnapshot(
+                profile.profile_id, availability, source="discovery", confidence="unknown",
+                quota_pool=profile.effective_quota_pool, auth_profile=profile.auth_profile,
+                account_scope=profile.auth_profile,
+            )
+        state_dir = expected_state_roots[2] if expected_state_roots is not None else resolve_paths().state_dir
+        return read_quota(state_dir, profile)
+
+    def build_command(self, request: RunRequest) -> list[str]:
+        validate_option_operand(request.model, "model")
+        validate_option_operand(request.resume_session_id, "session ID")
+        binary = request.binary_path or self._find_binary() or self.binary_name
+        argv = [binary, "-p", "--output-format", "json", *CLAUDE_ISOLATION_ARGS]
+        if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
+            argv.extend(["--permission-mode", "plan"])
+        else:
+            argv.extend(["--permission-mode", "acceptEdits"])
+        if request.model:
+            argv.extend(["--model", request.model])
+        if request.resume_session_id:
+            argv.extend(["--resume", request.resume_session_id])
+        argv.extend(["--", request.prompt])
+        return argv
+
+    def stdout_observer(self) -> BoundedJsonObserver:
+        return BoundedJsonObserver("claude")
+
+    def parse_output(self, proc: ProcessResult) -> RunResult:
+        return parse_json_terminal(proc, self.name)
+
+
+def _config_directory_matches(directory: object, root: Path) -> bool:
+    try:
+        return isinstance(directory, str) and bool(directory) and Path(directory).resolve() == root.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return False

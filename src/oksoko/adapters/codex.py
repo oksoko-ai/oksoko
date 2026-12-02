@@ -1,0 +1,586 @@
+"""OpenAI Codex CLI adapter (`codex`)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import selectors
+import subprocess
+import time
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from oksoko import __version__
+from oksoko.adapters.base import (
+    AdapterCapabilities,
+    AdapterDiscovery,
+    BaseAdapter,
+    RunRequest,
+    RunResult,
+    BoundedJsonObserver,
+    classify_terminal_result,
+    extract_retry_after_seconds,
+    run_probe_cmd,
+)
+from oksoko.adapters.context import NativeContext
+from oksoko.billing import codex_billing
+from oksoko.models import (
+    Availability,
+    CapabilitySupport,
+    ErrorKind,
+    PermissionScope,
+    QuotaModelType,
+    QuotaSnapshot,
+    QuotaWindow,
+    utc_now_iso,
+)
+from oksoko.platform import get_platform
+from oksoko.security import sanitize_persisted_text
+from oksoko.runner import (
+    DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
+    JsonTerminalOutput, ProcessResult, build_sanitized_env,
+)
+from oksoko.security import validate_option_operand
+
+
+def _format_window_name(duration_mins: int | None, fallback: str) -> str:
+    if not isinstance(duration_mins, int) or duration_mins <= 0:
+        return fallback
+    if duration_mins % 1440 == 0:
+        return f"{duration_mins // 1440}d"
+    if duration_mins % 60 == 0:
+        return f"{duration_mins // 60}h"
+    return f"{duration_mins}m"
+
+
+def _unix_to_iso(ts: Any) -> str | None:
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    if not 0 < ts < 253402300800:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def parse_codex_rate_limits_response(
+    result: dict[str, Any],
+    *,
+    provider: str = "codex",
+    quota_pool: str = "openai:default",
+) -> QuotaSnapshot:
+    """Parse an official `codex app-server` `account/rateLimits/read` result into a QuotaSnapshot."""
+    rl = result.get("rateLimits")
+    if not isinstance(rl, dict):
+        by_id = result.get("rateLimitsByLimitId")
+        if isinstance(by_id, dict):
+            rl = by_id.get("codex") or next((v for v in by_id.values() if isinstance(v, dict)), None)
+    has_payload = isinstance(rl, dict)
+    if not has_payload:
+        rl = {}
+
+    windows: list[QuotaWindow] = []
+    for key in ("primary", "secondary"):
+        raw_win = rl.get(key)
+        if not isinstance(raw_win, dict):
+            continue
+        used_pct = raw_win.get("usedPercent")
+        if isinstance(used_pct, bool) or not isinstance(used_pct, (int, float)):
+            continue
+        if not 0 <= used_pct <= 100:
+            continue
+        rem_pct = 100.0 - used_pct
+        name = _format_window_name(raw_win.get("windowDurationMins"), key)
+        windows.append(
+            QuotaWindow(
+                name=name,
+                remaining_pct=rem_pct,
+                used=float(used_pct),
+                limit=100.0,
+                unit="percent",
+                reset_at=_unix_to_iso(raw_win.get("resetsAt")),
+            )
+        )
+
+    individual = rl.get("individualLimit") or result.get("individualLimit")
+    if isinstance(individual, dict):
+        remaining = individual.get("remainingPercent")
+        if type(remaining) in (int, float) and 0 <= remaining <= 100:
+            windows.append(QuotaWindow(
+                name="individual", remaining_pct=float(remaining), used=100.0 - remaining,
+                limit=100.0, unit="percent", reset_at=_unix_to_iso(individual.get("resetsAt")),
+            ))
+    permission_present = "ordinaryUsageAllowed" in result or "ordinaryUsageAllowed" in rl
+    permissions = (result.get("ordinaryUsageAllowed"), rl.get("ordinaryUsageAllowed"))
+    permission = False if any(item is False for item in permissions) else next(
+        (item for item in permissions if type(item) is bool), None,
+    )
+    ordinary = permission if type(permission) is bool else None
+    reached_type = rl.get("rateLimitReachedType") or result.get("rateLimitReachedType")
+    spend_reached = any(source.get("spendControlReached") is True for source in (rl, result))
+    plan_type = rl.get("planType")
+    account_ids = [obj.get("accountId") for obj in (result, rl) if obj.get("accountId") is not None]
+    account_scope = "unknown"
+    if (account_ids and all(isinstance(item, str) and item.strip() and item == account_ids[0]
+                            for item in account_ids)):
+        account_scope = "codex:" + hashlib.sha256(account_ids[0].encode("utf-8", errors="surrogatepass")).hexdigest()
+    model_ids = [obj[key] for obj in (result, rl) for key in ("modelId", "model")
+                 if obj.get(key) is not None]
+    model_scope = "default"
+    if model_ids:
+        model_scope = (model_ids[0] if all(isinstance(item, str) and item.strip() and item == model_ids[0]
+                                          for item in model_ids) else "unknown")
+
+    provider_denied = ordinary is False or spend_reached or bool(reached_type)
+    if provider_denied or any(
+        w.remaining_pct is not None and w.remaining_pct <= 0.0 for w in windows
+    ):
+        availability = Availability.EXHAUSTED
+        confidence = "high"
+    elif windows and (not permission_present or ordinary is True):
+        availability = Availability.AVAILABLE
+        confidence = "high"
+    else:
+        availability = Availability.UNKNOWN
+        confidence = "unknown"
+
+    return QuotaSnapshot(
+        provider=provider,
+        availability=availability,
+        observed_at=utc_now_iso(),
+        ttl_seconds=300,
+        source="codex_app_server:account/rateLimits/read",
+        confidence=confidence,
+        account_scope=account_scope,
+        model_scope=model_scope,
+        quota_pool=quota_pool,
+        subscription_plan=plan_type if isinstance(plan_type, str) and plan_type else None,
+        quota_model=QuotaModelType.SUBSCRIPTION,
+        ordinary_usage_allowed=ordinary,
+        provider_denied=provider_denied,
+        windows=tuple(windows),
+        error_message=(
+            str(reached_type) if reached_type else
+            "Missing rateLimits payload in app-server response"
+            if not has_payload and availability == Availability.UNKNOWN else None
+        ),
+    )
+
+
+def _query_codex_app_server_rate_limits(
+    binary: str,
+    *,
+    timeout_seconds: float = 8.0,
+    strip_env_keys: tuple[str, ...] = (),
+    context: NativeContext | None = None,
+) -> dict[str, Any] | None:
+    """Query `codex app-server` `account/rateLimits/read` over stdio with zero model calls."""
+    if context is not None:
+        context.verify()
+    proc = subprocess.Popen(
+        [binary, "app-server"],
+        cwd=context.cwd if context else Path("/"),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=context.env if context else build_sanitized_env(strip_env_keys=strip_env_keys),
+        start_new_session=True,
+    )
+    pgid: int | None = None
+    sel: selectors.BaseSelector | None = None
+    try:
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:
+            pgid = None
+
+        assert proc.stdin is not None and proc.stdout is not None
+        deadline = time.monotonic() + timeout_seconds
+        fd = proc.stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+
+        def _send(obj: dict[str, Any]) -> None:
+            proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+            proc.stdin.flush()
+
+        def _read_until_id(target_id: int) -> dict[str, Any] | None:
+            buf = b""
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                events = sel.select(min(0.25, remaining))
+                if not events:
+                    if proc.poll() is not None:
+                        return None
+                    continue
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    return None
+                if len(buf) + len(chunk) > 1_048_576:
+                    return None
+                buf += chunk
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(msg, dict) and msg.get("id") == target_id:
+                        return msg
+
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"clientInfo": {"name": "oksoko", "version": __version__}},
+            }
+        )
+        init_resp = _read_until_id(1)
+        if not init_resp or "error" in init_resp or "result" not in init_resp:
+            return None
+
+        _send({"jsonrpc": "2.0", "method": "initialized"})
+        _send(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "account/rateLimits/read",
+                "params": {"excludeResetCreditDetails": True},
+            }
+        )
+        rl_resp = _read_until_id(2)
+        if not rl_resp or "error" in rl_resp:
+            return None
+        res = rl_resp.get("result")
+        return res if isinstance(res, dict) else None
+    except (OSError, BrokenPipeError, ValueError):
+        return None
+    finally:
+        if sel is not None:
+            try:
+                sel.close()
+            except OSError:
+                pass
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if pgid is not None:
+            get_platform().terminate_process_group(pgid, grace_seconds=1.0)
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except OSError:
+                pass
+
+
+class CodexTurnEvidence:
+    """Track one complete JSONL turn without retaining the transcript."""
+
+    def __init__(self) -> None:
+        self.valid = True
+        self.completed = False
+        self.error: str | None = None
+        self.session_id: str | None = None
+        self._messages: deque[bytes] = deque()
+        self._message_bytes = 0
+        self._dropped_messages = False
+
+    def feed(self, line: bytes | str | None) -> None:
+        if line is None:
+            self.valid = False
+            return
+        raw = line.encode("utf-8", errors="replace") if isinstance(line, str) else line
+        if len(raw) > MAX_RECORD_BYTES:
+            self.valid = False
+            return
+        if not line.strip():
+            return
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            self.valid = False
+            return
+        kind = event.get("type") if isinstance(event, dict) else None
+        if not isinstance(kind, str) or not (kind == "error" or kind.startswith(("thread.", "turn.", "item.", "error."))):
+            self.valid = False
+            return
+        session = event.get("thread_id") or event.get("session_id")
+        if self.session_id is None and isinstance(session, str):
+            self.session_id = session
+        if kind == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                text = item["text"].encode("utf-8", errors="replace")
+                if text:
+                    self._messages.append(text)
+                    self._message_bytes += len(text)
+                    while self._message_bytes > MAX_RECORD_BYTES or len(self._messages) > 64:
+                        self._message_bytes -= len(self._messages.popleft())
+                        self._dropped_messages = True
+        elif kind == "turn.completed":
+            self.valid = self.valid and not self.completed and isinstance(event.get("usage"), dict)
+            self.completed = True
+        elif kind in ("turn.failed", "error") or kind.startswith("error."):
+            detail = event.get("error")
+            message = " ".join(filter(None, (
+                BoundedJsonObserver._error_text(detail),
+                BoundedJsonObserver._error_text({key: event.get(key) for key in ("code", "message")}),
+            )))
+            self.error = " ".join(filter(None, (self.error, message)))[:4096]
+
+    def result(self) -> tuple[bool, str | None]:
+        return self.valid and self.completed and self.error is None, self.error
+
+    def output_summary(self, max_bytes: int) -> JsonTerminalOutput:
+        output: list[bytes] = []
+        used = 0
+        for text in reversed(self._messages):
+            required = len(text) + bool(output)
+            if max_bytes - used < required:
+                if not output:
+                    output.append(text[:max_bytes])
+                break
+            output.append(text)
+            used += required
+        text = b"\n".join(reversed(output)).decode("utf-8", errors="ignore").strip()
+        if (self._dropped_messages or len(output) < len(self._messages)
+                or (self._messages and len(self._messages[-1]) > max_bytes)):
+            text += OUTPUT_TRUNCATION_MARKER
+        metadata = {}
+        if self._messages:
+            # The last agent message is the answer; earlier ones are progress notes.
+            metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
+        return JsonTerminalOutput(text, self.session_id, metadata)
+
+
+class CodexAdapter(BaseAdapter):
+    name = "codex"
+    binary_name = "codex"
+    provider_name = "openai"
+    uses_native_context = True
+    _config_root_env_key = "CODEX_HOME"
+
+    def __init__(self, *, config_root: Path | None = None) -> None:
+        self.config_root = config_root
+
+    def capabilities(self) -> AdapterCapabilities:
+        return AdapterCapabilities(
+            headless_exec=CapabilitySupport.SUPPORTED,
+            interactive_exec=CapabilitySupport.SUPPORTED,
+            streaming=CapabilitySupport.SUPPORTED,
+            structured_json=CapabilitySupport.SUPPORTED,
+            session_resume=CapabilitySupport.SUPPORTED,
+            readonly_sandbox=CapabilitySupport.SUPPORTED,
+            workspace_isolation=CapabilitySupport.SUPPORTED,
+            mcp_client=CapabilitySupport.SUPPORTED,
+            acp_support=CapabilitySupport.UNSUPPORTED,
+            lifecycle_hooks=CapabilitySupport.UNSUPPORTED,
+            quota_telemetry=CapabilitySupport.PARTIAL,
+            reset_time_reporting=CapabilitySupport.PARTIAL,
+            file_editing=CapabilitySupport.SUPPORTED,
+            tool_execution=CapabilitySupport.SUPPORTED,
+            director_capable=CapabilitySupport.SUPPORTED,
+            worker_capable=CapabilitySupport.SUPPORTED,
+        )
+
+    def probe_quota(self) -> QuotaSnapshot:
+        """Read official Codex rate-limit windows via `codex app-server` (`account/rateLimits/read`)."""
+        return self.probe_quota_for()
+
+    def probe_quota_for(
+        self,
+        *,
+        expected_state_roots: tuple[Path, Path, Path] | None = None,
+    ) -> QuotaSnapshot:
+        """Read official Codex rate-limit windows via `codex app-server` (`account/rateLimits/read`)."""
+        context = self.native_context(Path("/"), expected_state_roots=expected_state_roots)
+        disc = self.discover_native(context)
+        if not disc.installed or not disc.binary_path:
+            return QuotaSnapshot(
+                provider=self.name,
+                availability=Availability.OFFLINE,
+                observed_at=utc_now_iso(),
+                source="discovery",
+                confidence="high",
+                quota_pool=self.default_profile().effective_quota_pool,
+                quota_model=self.quota_model,
+                error_message=f"{self.binary_name} binary not found",
+            )
+        if not disc.healthy or disc.authenticated is False or disc.billing.mode == "paid_api":
+            return QuotaSnapshot(
+                provider=self.name,
+                availability=Availability.AUTH_REQUIRED,
+                observed_at=utc_now_iso(),
+                source="discovery",
+                confidence="high",
+                quota_pool=self.default_profile().effective_quota_pool,
+                quota_model=self.quota_model,
+                error_message="Official Codex CLI session not authenticated",
+            )
+
+        payload = _query_codex_app_server_rate_limits(
+            disc.binary_path,
+            timeout_seconds=8.0,
+            context=context,
+        )
+        if payload is not None:
+            return parse_codex_rate_limits_response(
+                payload,
+                provider=self.name,
+                quota_pool=self.default_profile().effective_quota_pool,
+            )
+
+        return QuotaSnapshot(
+            provider=self.name,
+            availability=Availability.UNKNOWN,
+            observed_at=utc_now_iso(),
+            source="codex_app_server:unavailable",
+            confidence="unknown",
+            quota_pool=self.default_profile().effective_quota_pool,
+            quota_model=self.quota_model,
+            error_message="codex app-server account/rateLimits/read unavailable or timed out",
+        )
+
+    def strip_env_keys(self, allow_paid_api_fallback: bool) -> tuple[str, ...]:
+        if allow_paid_api_fallback:
+            return ()
+        return ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+
+    def discover(self) -> AdapterDiscovery:
+        return self.discover_for(Path("/"))
+
+    def discover_for(
+        self,
+        cwd: Path,
+        *,
+        project_root: Path | None = None,
+        expected_state_roots: tuple[Path, Path, Path] | None = None,
+    ) -> AdapterDiscovery:
+        return self.discover_native(
+            self.native_context(cwd, project_root=project_root, expected_state_roots=expected_state_roots)
+        )
+
+    def discover_native(self, context: NativeContext | None) -> AdapterDiscovery:
+        if context is None:
+            return AdapterDiscovery(
+                provider=self.name,
+                installed=False,
+                binary_path=None,
+                version=None,
+                authenticated=False,
+                auth_method=None,
+                capabilities=self.capabilities(),
+                notes="codex CLI not found in PATH or ~/.local/bin",
+            )
+
+        binary = context.binary
+        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context)
+        version = out_v.splitlines()[0] if rc_v == 0 and out_v else None
+
+        rc_a, out_a, err_a = run_probe_cmd(
+            [binary, "login", "status"], context=context
+        )
+        status_text = "\n".join(part.strip() for part in (out_a, err_a) if part.strip())
+        lines = [" ".join(line.lower().split()) for line in status_text.splitlines()]
+        authenticated = (rc_a == 0 and any(line == "logged in" or line.startswith("logged in using ") for line in lines)
+                         and not any(line.startswith(("not logged in", "logged out")) for line in lines))
+        auth_method = status_text.splitlines()[0] if authenticated and status_text else None
+        billing = codex_billing(status_text, authenticated)
+
+        context.verify()
+        return AdapterDiscovery(
+            provider=self.name,
+            installed=True,
+            binary_path=binary,
+            version=version,
+            authenticated=authenticated,
+            auth_method=billing.summary if billing.mode == "paid_api" else auth_method,
+            billing=billing.for_context(context.account_context),
+            capabilities=self.capabilities(),
+            notes="" if authenticated else status_text[:200],
+            healthy=version is not None,
+        )
+
+    def build_command(self, request: RunRequest) -> list[str]:
+        validate_option_operand(request.model, "model")
+        validate_option_operand(request.resume_session_id, "session ID")
+        binary = request.binary_path or self._find_binary() or self.binary_name
+        argv = [binary, "exec", "-c", "mcp_servers={}", "--json"]
+        if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
+            argv.extend(["-s", "read-only"])
+        else:
+            argv.extend(["-s", "workspace-write"])
+        has_git_root = any(
+            (parent / ".git").exists()
+            for parent in (request.working_dir, *request.working_dir.parents)
+        )
+        if not has_git_root:
+            argv.append("--skip-git-repo-check")
+        if request.model:
+            argv.extend(["-m", request.model])
+        if request.resume_session_id:
+            argv.extend(["resume", request.resume_session_id, "--", request.prompt])
+        else:
+            argv.extend(["--", request.prompt])
+        return argv
+
+    def stdout_observer(self) -> CodexTurnEvidence:
+        return CodexTurnEvidence()
+
+    def parse_output(self, proc: ProcessResult) -> RunResult:
+        metadata: dict[str, object] = {}
+        validation = proc.stdout_validation
+        summary = proc.stdout_json
+        if summary is None or validation is None:
+            evidence = CodexTurnEvidence()
+            for line in proc.stdout.splitlines():
+                evidence.feed(line)
+            summary = summary or evidence.output_summary(DEFAULT_MAX_OUTPUT_BYTES)
+            if validation is None:
+                validation = (False, None) if proc.stdout_truncated else evidence.result()
+        completed, terminal_error = validation
+        err_kind = classify_terminal_result(proc, terminal_error)
+        if err_kind == ErrorKind.NONE and not completed:
+            err_kind = ErrorKind.PROCESS_ERROR
+            metadata["parse_error"] = "Missing or invalid Codex turn completion"
+
+        if isinstance(final := summary.metadata.get("final_message"), str) and final:
+            metadata["final_message"] = final
+        output_text = summary.text or proc.stdout.strip()
+        evidence_text = terminal_error or f"{proc.stderr}\n{output_text}"
+        retry_after = extract_retry_after_seconds(evidence_text) if err_kind == ErrorKind.QUOTA_EXHAUSTED else None
+        ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
+        err_msg = None if ok else sanitize_persisted_text(
+            terminal_error or proc.stderr.strip() or output_text or f"exit code {proc.returncode}"
+        )
+
+        return RunResult(
+            provider=self.name,
+            ok=ok,
+            output_text=output_text,
+            error_kind=err_kind,
+            error_message=err_msg,
+            returncode=proc.returncode,
+            provider_session_id=summary.session_id,
+            retry_after_seconds=retry_after,
+            duration_seconds=proc.duration_seconds,
+            pid=proc.pid,
+            log_path=proc.log_path,
+            raw_metadata=metadata,
+        )

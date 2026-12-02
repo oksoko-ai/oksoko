@@ -1,0 +1,108 @@
+# Oksoko — Multi-Agent Orchestration & AI Operating Platform
+
+> **Many minds. One will.**
+> *Your AI subscriptions. Your team. Your rules.*
+> *Complexity is our responsibility, not the user's.*
+
+**Oksoko** is an open-source, self-hosted, provider-independent AI operating platform that unifies agents, conversations, memory, tools, and automation — starting with a rock-solid, quota-aware multi-agent orchestration Core.
+
+Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic tradition. Its many heads symbolize independent agents working toward a shared goal. Leadership can change, but the mission and project memory remain.
+
+---
+
+## Core Principles
+
+- **Provider-Independent & Hermes-Free Core:** Oksoko Core is a deterministic Python 3.11+ runtime with zero external runtime dependencies. It does not depend on any single AI provider, paid API key, or external orchestrator (such as Hermes Agent).
+- **Dynamic Leadership:** Whichever supported agent receives a user's task becomes the session's `DIRECTOR`. Other agents act as bounded `WORKER`s. No provider is permanently hardcoded as boss.
+- **Quota-Aware Routing (`MAX_QUOTA`):** Routes and fails over to the authorized, capable agent with the highest normalized available capacity — supporting **Quota Reserve** for critical tasks, **Proactive Handover** thresholds, and honest handling of `unknown` quotas.
+- **Safe Automatic Failover:** Stops the active process, advances a fencing/generation lease in SQLite, preserves dirty Git changes and checkpoints, and hands a structured bundle to the next leader.
+- **Human-Readable Shared Memory (`devam.md`):** Reads human notes from the project and combines them with the latest committed SQLite checkpoint.
+- **No Silent Paid Fallbacks:** Uses the official provider CLIs with subscription admission. Oksoko strips API keys and paid cloud routing variables, blocks known paid sessions, and disables paid API fallback.
+
+## Implementation Status
+
+Version 0.2.0 is the candidate for the first public release. The previous 0.1.0 release was private. See the [installation guide](docs/INSTALLATION.md) for verified platform coverage.
+
+### Implemented in v0.2
+- Deterministic Core state machine and SQLite (WAL) authoritative state store with append-only event journal
+- Project registration and cross-project isolation (canonical path + stable `project_id`)
+- Dynamic `DIRECTOR` / `WORKER` role enforcement, single-writer project lease with fencing tokens, and delegation depth limits
+- `MAX_QUOTA` routing policy with per-agent **Quota Reserve**, **Proactive Handover** readiness checks, and unknown/stale quota fallback
+- Safe managed failover (`oksoko run --agent ...`), manual handover (`oksoko handover`), persistent quota queue (`paused_quota`), `pause`/`cancel`, and project-level persistent `auto_resume`
+- Read-only project notes with fenced SQLite checkpoints and secret redaction
+- Safe subprocess runner (`shell=False`, process groups, graceful cancel, timeouts, bounded output) and Git worktree isolation for parallel writes without touching dirty user working trees
+- **Managed providers:** Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`). Antigravity requires an allowlisted profile, an isolated Git worktree, and fail-closed usage and credit checks. See [provider setup and constraints](docs/USAGE.md#antigravity).
+- Zero-dependency local MCP stdio server (`oksoko mcp-serve`, read-only by default) and non-invasive dry-run integration helper (`oksoko integrate --dry-run`)
+- Explicit user-confirmed manual quota recovery (`oksoko quota recover <provider> --confirm`) and worker deliverable inspection and application with explicit digest-bound approval.
+- Bounded parallel TEAM workers under global, project, and quota-pool limits.
+- Optional [Telegram bot](docs/USAGE.md#9-telegram-bot-optional) for read-only and write jobs across projects, with deliverable approval and a tailnet Mini App for job and quota status.
+
+### Planned (Roadmap)
+- `SMART_ROUTING`, Paid API Fallback opt-in, Native Web UI, Out-of-Process Adapter Host, Failure Memory, Smart Context, and `COUNCIL` mode
+- Provider-independent `EXTERNAL_DIRECTOR`, provider policy research and optional Hermes integration are roadmap items.
+- `COURT`, `TOURNAMENT`, and read-only `Shadow Agent` (v0.3)
+- Flight Recorder, Time Machine, and performance-based routing (v0.4)
+- Adapter SDK test kit, Project Guardian, and optional local web dashboard (v1.0)
+
+
+See [ROADMAP.md](ROADMAP.md) for full details.
+
+## Quick Start
+
+Prerequisites are Python 3.11+, Git, and `~/.local/bin` on your `PATH` (or another way to invoke the installed wrapper). Run the installer from the Oksoko checkout.
+
+```bash
+# Install the user-local CLI wrapper (no sudo required)
+./scripts/install.sh
+
+# Verify local installation without provider calls
+oksoko --version
+oksoko paths
+
+# Switch to your target project directory and register it
+cd /path/to/your/project
+oksoko init
+
+# Inspect available agents and quota state (runs provider probes)
+oksoko agents
+oksoko quota
+
+# Run a managed TEAM task with automatic failover support and one or more --delegate options
+oksoko run --agent codex --mode team \
+  --delegate "claude:Review the authentication module's input validation" \
+  "Review the authentication module and summarize risks"
+
+# Check status, resume from checkpoint, or manually transfer leadership
+oksoko status
+oksoko handover --to claude
+oksoko resume
+```
+
+## AI-Assisted Installation
+
+Give a terminal-enabled assistant this repository URL and ask it to install Oksoko. It should follow the bilingual [AI installation guide](AI_INSTALL.md) to install, update, verify or remove Oksoko on Linux or macOS. The guide uses the existing user-local scripts, detects supported CLIs locally and proposes read-only MCP configuration for approval. Home and configured state paths may use symlinked ancestors.
+
+Linux veya macOS’ta kurulum, güncelleme, doğrulama ve kaldırma için bir yapay zekâ ajanıyla [Türkçe kurulum kılavuzunu](AI_INSTALL.md#türkçe) izleyin. Kılavuz mevcut ajanları yerel olarak saptar ve salt okunur MCP yapılandırmasını onayınıza sunar. Ev ve durum dizinlerine sembolik bağlantı içeren üst yollardan erişilebilir.
+
+## Safe local operation
+
+Use `oksoko paths` and `scripts/uninstall.sh --purge-state --dry-run` to inspect state before removal. Install from a reviewed commit in a separate checkout. Use the development checkout for direct writes, applying deliverables and running tests. Reinstall from a reviewed commit when updating the running source.
+
+Known paid sessions are blocked. `oksoko agents billing-ack <provider> --confirm` requires a verified account and an explicit subscription and disabled-overage confirmation. Status and resume report blocked prompt reviews when stored text cannot authenticate the original request.
+
+## Documentation
+
+- [Product Vision](docs/PRODUCT_VISION.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Universal Adapter SDK](docs/ADAPTER_SDK.md)
+- [Built-in Adapters & Capabilities](docs/ADAPTERS.md)
+- [Quota & Failover Semantics](docs/QUOTA_AND_FAILOVER.md)
+- [Security & Threat Model](docs/SECURITY.md)
+- [Installation & Rollback](docs/INSTALLATION.md)
+- [Usage Guide](docs/USAGE.md)
+- [Brand & Sources](docs/BRAND.md)
+- [v0.1 Release Acceptance](LIVE_SMOKE_TEST_PLAN.md#v01-release-acceptance)
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).

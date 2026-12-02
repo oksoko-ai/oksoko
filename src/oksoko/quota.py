@@ -1,0 +1,581 @@
+"""Quota normalization, shared Quota Pool deduplication, MAX_QUOTA routing with Quota Reserve, and Proactive Handover."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from oksoko.adapters.base import AdapterCapabilities
+from oksoko.config import GlobalConfig
+from oksoko.models import (
+    Availability,
+    ProactiveDecision,
+    QuotaSnapshot,
+    RoutingDecision,
+    RoutingPolicy,
+    TaskPriority,
+    parse_iso,
+)
+
+
+def quota_identity(snapshot: QuotaSnapshot) -> tuple[str, str, str, str, str] | None:
+    """Return an explicit account and registered profile scope suitable for recovery."""
+    account = snapshot.account_scope
+    if (
+        account in ("", "default", "unknown") or not snapshot.auth_profile or snapshot.model_scope == "unknown"
+        or (snapshot.source.startswith("codex_app_server:") and not account.startswith("codex:"))
+    ):
+        return None
+    return (snapshot.provider, snapshot.auth_profile, account, snapshot.model_scope, snapshot.effective_quota_pool)
+
+
+def _quota_hold(snapshot: QuotaSnapshot) -> bool:
+    return snapshot.availability == Availability.EXHAUSTED or snapshot.has_provider_denial
+
+
+def _admission_observation(snapshot: QuotaSnapshot, now: datetime) -> bool:
+    observed = parse_iso(snapshot.observed_at)
+    return observed is not None and (
+        observed <= now or _quota_hold(snapshot) or (snapshot.source == "claude_statusline" and snapshot.is_fresh(now))
+    )
+
+
+def _no_eligible_reason(candidates: list[dict[str, Any]]) -> str:
+    """Explain a refusal with the reason recorded for every allowed agent."""
+    if not candidates:
+        return "No eligible agent available: no agent is allowed for this project or task."
+    details = "; ".join(
+        f"{c['provider']}: {c.get('note') or c.get('status') or 'unknown'}" for c in candidates
+    )
+    return f"No eligible agent available ({details})."
+
+
+def clock_skew_suspected(snapshots: list[QuotaSnapshot], now: datetime | None = None) -> bool:
+    reference = now or datetime.now(timezone.utc)
+    return any((timestamp - reference).total_seconds() > 300
+               for snap in snapshots if (timestamp := parse_iso(snap.observed_at)) is not None)
+
+
+def merge_quota_observation(
+    current: QuotaSnapshot | None, probed: QuotaSnapshot, now: datetime,
+) -> QuotaSnapshot:
+    """Replace a hold only with evidence at least as authoritative as the hold."""
+    observed = parse_iso(probed.observed_at)
+    passive_probe = probed.source == "claude_statusline" and probed.is_fresh(now)
+    if observed is None or (observed > now and not passive_probe):
+        return current or QuotaSnapshot(probed.provider, Availability.UNKNOWN, source="invalid_probe")
+    probed = probed.statusline_at(now)
+    if current is None:
+        return probed
+    if current.source.startswith("claude_statusline"):
+        # The latest file read or discovery failure supersedes passive data.
+        if probed.source.startswith("claude_statusline") or probed.source in ("discovery", "adapter_fault_isolated"):
+            return probed
+        if probed.source == "runtime_error_signal" and probed.availability == Availability.EXHAUSTED:
+            return probed
+    if (current.source == "runtime_error_signal" and current.availability == Availability.EXHAUSTED
+            and not current.has_provider_denial and passive_probe
+            and current.auth_profile == probed.auth_profile
+            and current.effective_quota_pool == probed.effective_quota_pool
+            and (reset := current.earliest_reset_at()) is not None and reset <= now):
+        return probed
+    current = current.statusline_at(now)
+    current_observed = parse_iso(current.observed_at)
+    if current_observed is None or (current_observed > now and not _quota_hold(current)):
+        return probed
+    registry_was_offline = current.source == "registry" and current.availability == Availability.OFFLINE
+    if (current_observed <= now and observed < current_observed
+            and not (registry_was_offline and probed.is_fresh(now))
+            and not (current.source == "discovery" and probed.source == "claude_statusline")):
+        return current
+    if probed.source == "agy /usage" and not current.has_provider_denial:
+        # Antigravity reports group counters but exposes no stable native account ID.
+        # Match holds by auth profile and group, or by the requested model when its group is unknown.
+        if not _quota_hold(current):
+            return probed
+        groups_bound = (current.effective_quota_pool in current.model_pools
+                        and probed.confidence == "high" and probed.effective_quota_pool in probed.model_pools)
+        same_scope = (current.effective_quota_pool == probed.effective_quota_pool if groups_bound
+                      else current.model_scope == probed.model_scope)
+        if current.auth_profile != probed.auth_profile or not same_scope:
+            return probed
+        if probed.availability == Availability.EXHAUSTED:
+            return probed
+        resets = [parse_iso(window.reset_at) for window in current.windows if window.remaining_pct == 0]
+        if any(reset is not None and reset > now for reset in resets):
+            return replace(current, model_scope=probed.model_scope)
+        if (probed.availability == Availability.AVAILABLE
+                or (current.source == "runtime_error_signal" and probed.availability == Availability.UNKNOWN
+                    and resets and all(reset is not None and reset <= now for reset in resets))):
+            return probed
+        return current
+    if _quota_hold(current):
+        same_identity = quota_identity(current) is not None and quota_identity(current) == quota_identity(probed)
+        same_source = current.source == probed.source
+        if probed.has_provider_denial:
+            if current.has_provider_denial:
+                return probed if same_identity and same_source else current
+            if same_identity:
+                return probed
+            # Preserve the prior hold's scope and the provider prohibition when
+            # a single profile has conflicting identities.
+            return replace(current, account_scope="unknown", ordinary_usage_allowed=False,
+                           provider_denied=True)
+        if probed.availability == Availability.EXHAUSTED:
+            if (same_identity and not current.has_provider_denial
+                    and current.source.startswith("codex_app_server:") and current.bottleneck_remaining_pct() == 0
+                    and probed.source == "runtime_error_signal"):
+                return replace(current, observed_at=probed.observed_at)
+            # A newer rejection may extend a known hold. It cannot erase a stronger denial.
+            if same_identity and not current.has_provider_denial and (
+                same_source or probed.source == "runtime_error_signal"
+            ):
+                return probed
+            return current
+        affirmative = (
+            same_identity and probed.confidence == "high" and probed.availability == Availability.AVAILABLE
+            and probed.is_fresh(now) and (probed.bottleneck_remaining_pct() or 0) > 0
+        )
+        if current.has_provider_denial:
+            return probed if affirmative and same_source and probed.ordinary_usage_allowed is True else current
+        if current.source.startswith("codex_app_server:"):
+            affirmative = affirmative and same_source and (
+                probed.ordinary_usage_allowed is True or current.bottleneck_remaining_pct() == 0
+            )
+        elif current.source == "runtime_error_signal":
+            if probed.source.startswith("codex_app_server:"):
+                affirmative = affirmative and probed.ordinary_usage_allowed is True
+        else:
+            affirmative = affirmative and same_source
+        return probed if affirmative else current
+    if (probed.availability == Availability.UNKNOWN and current.is_fresh(now)
+            and current.bottleneck_remaining_pct() is not None):
+        return current
+    return probed
+
+
+class QuotaRouter:
+    """Deterministic, transparent, pool-aware and capability-aware quota router."""
+
+    def __init__(self, config: GlobalConfig) -> None:
+        self.config = config
+
+    def effective_reserve_pct(
+        self, provider: str, project_reserves: dict[str, float] | None = None
+    ) -> float:
+        if project_reserves and provider in project_reserves:
+            return max(0.0, min(95.0, float(project_reserves[provider])))
+        return max(0.0, min(95.0, float(self.config.quota_reserves.get(provider, 0.0))))
+
+    @staticmethod
+    def _pool_capacity(snapshots: dict[str, QuotaSnapshot], pool_map: dict[str, str],
+                       now: datetime) -> tuple[set[str], dict[str, float]]:
+        exhausted: set[str] = set()
+        capacity: dict[str, float] = {}
+        for provider, snap in snapshots.items():
+            snap = snap.statusline_at(now)
+            if not _admission_observation(snap, now):
+                continue
+            pool = pool_map.get(provider) or snap.effective_quota_pool
+            if _quota_hold(snap):
+                exhausted.update((pool, snap.effective_quota_pool))
+            elif (snap.quota_pool is None or pool == snap.effective_quota_pool) and snap.is_fresh(now):
+                raw = snap.bottleneck_remaining_pct()
+                if raw is not None:
+                    capacity[pool] = min(capacity.get(pool, raw), raw)
+        return exhausted, capacity
+
+    @staticmethod
+    def _usable_capacity(raw: float | None, priority: TaskPriority, reserve: float) -> float | None:
+        if raw is None:
+            return None
+        return raw if priority == TaskPriority.CRITICAL else max(0.0, raw - reserve)
+
+    def compute_usable_pct(
+        self, snapshot: QuotaSnapshot, *, priority: TaskPriority, reserve_pct: float, now: datetime | None = None,
+    ) -> tuple[float | None, float | None, bool]:
+        """Return (usable_pct, raw_bottleneck_pct, is_fresh_known)."""
+        now = now or datetime.now(timezone.utc)
+        snapshot = snapshot.statusline_at(now)
+        raw = snapshot.bottleneck_remaining_pct() if snapshot.is_fresh(now) else None
+        return self._usable_capacity(raw, priority, reserve_pct), raw, raw is not None
+
+    def summarize_quota_pools(
+        self,
+        *,
+        providers: list[str],
+        snapshots: dict[str, QuotaSnapshot],
+        quota_pools: dict[str, str] | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Deduplicate shared quota pools so sibling profiles never double-count capacity."""
+        ref_now = now or datetime.now(timezone.utc)
+        pool_map = quota_pools or {}
+        exhausted_pools, _ = self._pool_capacity(snapshots, pool_map, ref_now)
+        pools: dict[str, dict[str, Any]] = {}
+        for prov in providers:
+            snap = snapshots.get(prov)
+            if snap is not None:
+                snap = snap.statusline_at(ref_now)
+            pool_id = (
+                pool_map.get(prov)
+                or (snap.effective_quota_pool if snap else f"{prov}:default")
+            )
+            entry = pools.setdefault(
+                pool_id,
+                {
+                    "quota_pool": pool_id,
+                    "members": [],
+                    "availability": Availability.UNKNOWN.value,
+                    "bottleneck_remaining_pct": None,
+                    "fresh": False,
+                    "independent_capacity_units": 1,
+                },
+            )
+            entry["members"].append(prov)
+            if snap is None or not _admission_observation(snap, ref_now):
+                continue
+            # Worst/tightest status wins within a shared pool (exhausted/auth/offline overrides available).
+            rank = {
+                Availability.EXHAUSTED.value: 5,
+                Availability.AUTH_REQUIRED.value: 4,
+                Availability.OFFLINE.value: 3,
+                Availability.LIMITED.value: 2,
+                Availability.AVAILABLE.value: 1,
+                Availability.UNKNOWN.value: 0,
+            }
+            availability = Availability.EXHAUSTED if snap.has_provider_denial else snap.availability
+            pool_matches = snap.quota_pool is None or pool_id == snap.effective_quota_pool
+            if availability == Availability.EXHAUSTED:
+                entry["availability"] = Availability.EXHAUSTED.value
+                entry["bottleneck_remaining_pct"] = 0.0
+                continue
+            if not pool_matches:
+                continue
+            if rank[availability.value] > rank[entry["availability"]]:
+                entry["availability"] = availability.value
+            if snap.is_fresh(ref_now):
+                entry["fresh"] = True
+                raw = snap.bottleneck_remaining_pct()
+                if raw is not None:
+                    cur = entry["bottleneck_remaining_pct"]
+                    entry["bottleneck_remaining_pct"] = raw if cur is None else min(cur, raw)
+        for pool_id, entry in pools.items():
+            if pool_id in exhausted_pools:
+                entry["availability"] = Availability.EXHAUSTED.value
+                entry["bottleneck_remaining_pct"] = 0.0
+        return pools
+
+    def evaluate_proactive_handover(
+        self,
+        provider: str,
+        snapshot: QuotaSnapshot | None = None,
+        *,
+        snapshots: dict[str, QuotaSnapshot] | None = None,
+        quota_pools: dict[str, str] | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        project_reserves: dict[str, float] | None = None,
+        now: datetime | None = None,
+    ) -> ProactiveDecision:
+        """Evaluate the same pool capacity used by dispatch admission."""
+        ref_now = now or datetime.now(timezone.utc)
+        pool_map = quota_pools or {}
+        observations = dict(snapshots or {})
+        if snapshot is not None:
+            observations[provider] = snapshot
+        own = observations.get(provider)
+        pool = pool_map.get(provider) or (own.effective_quota_pool if own else f"{provider}:default")
+        reserve = self.effective_reserve_pct(provider, project_reserves)
+        exhausted, capacity = self._pool_capacity(observations, pool_map, ref_now)
+        if pool in exhausted:
+            return ProactiveDecision("unavailable", 0.0, 0.0, reserve, f"Quota pool {pool} is exhausted",
+                                     quota_limited=True)
+        if own and own.has_occurred(ref_now) and own.availability in (Availability.AUTH_REQUIRED, Availability.OFFLINE):
+            return ProactiveDecision("unavailable", 0.0, 0.0, reserve, f"Provider {provider} is {own.availability.value}")
+
+        raw = capacity.get(pool)
+        usable = self._usable_capacity(raw, priority, reserve)
+        if usable is None:
+            return ProactiveDecision(
+                "unknown", None, None, reserve, "Quota telemetry is unknown or stale; using reactive checkpoint mode",
+            )
+
+        if usable <= self.config.proactive_handover_pct:
+            return ProactiveDecision(
+                action="prepare_handover",
+                usable_pct=usable,
+                raw_pct=raw,
+                reserve_pct=reserve,
+                reason=(
+                    f"Usable capacity {usable:.1f}% (raw {raw:.1f}%, reserve {reserve:.1f}%) "
+                    f"<= handover threshold {self.config.proactive_handover_pct:.1f}%"
+                ),
+                quota_limited=True,
+            )
+        if usable <= self.config.proactive_soft_stop_pct:
+            return ProactiveDecision(
+                action="soft_stop",
+                usable_pct=usable,
+                raw_pct=raw,
+                reserve_pct=reserve,
+                reason=(
+                    f"Usable capacity {usable:.1f}% <= soft-stop threshold "
+                    f"{self.config.proactive_soft_stop_pct:.1f}%"
+                ),
+            )
+        if usable <= self.config.proactive_warn_pct:
+            return ProactiveDecision(
+                action="warn",
+                usable_pct=usable,
+                raw_pct=raw,
+                reserve_pct=reserve,
+                reason=(
+                    f"Usable capacity {usable:.1f}% <= warning threshold "
+                    f"{self.config.proactive_warn_pct:.1f}%"
+                ),
+            )
+        return ProactiveDecision(
+            action="ok",
+            usable_pct=usable,
+            raw_pct=raw,
+            reserve_pct=reserve,
+            reason=f"Usable capacity {usable:.1f}% is healthy",
+        )
+
+    def select_provider(
+        self,
+        *,
+        allowed_providers: list[str],
+        available_adapters: set[str],
+        snapshots: dict[str, QuotaSnapshot],
+        active_loads: dict[str, int] | None = None,
+        preferred_providers: set[str] | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        project_reserves: dict[str, float] | None = None,
+        exclude_providers: set[str] | None = None,
+        exclude_quota_pools: set[str] | None = None,
+        quota_pools: dict[str, str] | None = None,
+        capabilities_map: dict[str, AdapterCapabilities] | None = None,
+        required_capabilities: set[str] | None = None,
+        enabled_adapters: set[str] | None = None,
+        discovery_only: dict[str, str] | None = None,
+        billing_denials: dict[str, tuple[str, str]] | None = None,
+        policy: RoutingPolicy = RoutingPolicy.MAX_QUOTA,
+        now: datetime | None = None,
+    ) -> RoutingDecision:
+        """Select the best eligible agent under MAX_QUOTA with Quota Reserve, shared Quota Pools, and capabilities."""
+        ref_now = now or datetime.now(timezone.utc)
+        snapshots = {provider: snap.statusline_at(ref_now) for provider, snap in snapshots.items()
+                     if _admission_observation(snap, ref_now)}
+        loads = active_loads or {}
+        excluded = exclude_providers or set()
+        excluded_pools = set(exclude_quota_pools or set())
+        pool_map = quota_pools or {}
+        caps_map = capabilities_map or {}
+        req_caps = required_capabilities or set()
+        priority_order = {p: idx for idx, p in enumerate(self.config.provider_priority)}
+
+        exhausted_pools, pool_min_raw = self._pool_capacity(snapshots, pool_map, ref_now)
+
+        known_candidates: list[dict[str, Any]] = []
+        unknown_candidates: list[dict[str, Any]] = []
+        report_candidates: list[dict[str, Any]] = []
+
+        for provider in allowed_providers:
+            snap = snapshots.get(provider)
+            pool_id = pool_map.get(provider) or (
+                snap.effective_quota_pool if snap else f"{provider}:default"
+            )
+            entry: dict[str, Any] = {
+                "provider": provider,
+                "quota_pool": pool_id,
+                "eligible": False,
+                "usable_pct": None,
+                "raw_pct": None,
+                "reserve_pct": self.effective_reserve_pct(provider, project_reserves),
+                "load": loads.get(provider, 0),
+                "reset_at": None,
+                "status": "unknown",
+                "note": "",
+            }
+            if enabled_adapters is not None and provider not in enabled_adapters:
+                entry["status"] = "disabled"
+                entry["note"] = "adapter is disabled"
+                report_candidates.append(entry)
+                continue
+            if provider in excluded:
+                entry["status"] = "excluded"
+                entry["note"] = "explicitly excluded"
+                report_candidates.append(entry)
+                continue
+            if pool_id in excluded_pools:
+                entry["status"] = "shared_pool_excluded"
+                entry["note"] = f"shares excluded quota pool {pool_id}"
+                report_candidates.append(entry)
+                continue
+            if discovery_only and provider in discovery_only:
+                entry["status"] = "discovery_only"
+                entry["note"] = discovery_only[provider]
+                report_candidates.append(entry)
+                continue
+            if provider not in available_adapters:
+                entry["status"] = "not_installed"
+                entry["note"] = "adapter not registered or unavailable"
+                report_candidates.append(entry)
+                continue
+
+            if billing_denials and provider in billing_denials:
+                entry["status"], entry["note"] = billing_denials[provider]
+                report_candidates.append(entry)
+                continue
+
+            if req_caps:
+                caps = caps_map.get(provider)
+                missing_caps = [c for c in sorted(req_caps) if caps is None or not caps.supports(c)]
+                if missing_caps:
+                    entry["status"] = "unsupported_capability"
+                    entry["note"] = f"missing required capabilities: {', '.join(missing_caps)}"
+                    report_candidates.append(entry)
+                    continue
+
+            if pool_id in exhausted_pools:
+                entry["status"] = "shared_pool_exhausted"
+                entry["note"] = f"shared quota pool {pool_id} is exhausted"
+                report_candidates.append(entry)
+                continue
+
+            earliest_reset = snap.earliest_reset_at() if snap else None
+            entry["reset_at"] = earliest_reset.strftime("%Y-%m-%dT%H:%M:%SZ") if earliest_reset else None
+            if snap and snap.availability in (Availability.AUTH_REQUIRED, Availability.OFFLINE):
+                entry["status"] = snap.availability.value
+                entry["note"] = f"unavailable ({snap.availability.value})"
+                report_candidates.append(entry)
+                continue
+
+            raw = pool_min_raw.get(pool_id)
+            usable = self._usable_capacity(raw, priority, entry["reserve_pct"])
+            entry["usable_pct"] = usable
+            entry["raw_pct"] = raw
+
+            if usable is not None:
+                if usable <= 0.0:
+                    entry["status"] = "reserved_for_critical"
+                    entry["note"] = (
+                        f"raw {raw:.1f}% held by {entry['reserve_pct']:.1f}% quota reserve "
+                        f"for critical tasks"
+                    )
+                    report_candidates.append(entry)
+                    continue
+                entry["eligible"] = True
+                entry["status"] = "known_fresh"
+                entry["note"] = (
+                    f"usable={usable:.1f}% (raw={raw:.1f}%, reserve={entry['reserve_pct']:.1f}%, pool={pool_id})"
+                )
+                entry["_reset_dt"] = earliest_reset
+                known_candidates.append(entry)
+                report_candidates.append(entry)
+            else:
+                entry["eligible"] = True
+                entry["status"] = "stale_or_unknown"
+                entry["note"] = "quota telemetry unknown or stale (not treated as unlimited)"
+                unknown_candidates.append(entry)
+                report_candidates.append(entry)
+
+        preferred = preferred_providers or set()
+        use_preferred = any(c["eligible"] and c["provider"] in preferred for c in report_candidates)
+        if use_preferred:
+            known_candidates = [c for c in known_candidates if c["provider"] in preferred]
+            unknown_candidates = [c for c in unknown_candidates if c["provider"] in preferred]
+
+        if known_candidates:
+            known_candidates.sort(
+                key=lambda c: (
+                    -float(c["usable_pct"]),
+                    0 if c["_reset_dt"] is not None else 1,
+                    c["_reset_dt"].timestamp() if c["_reset_dt"] is not None else float("inf"),
+                    int(c["load"]),
+                    priority_order.get(c["provider"], 999),
+                    c["provider"],
+                )
+            )
+            winner = known_candidates[0]
+            for c in report_candidates:
+                c.pop("_reset_dt", None)
+            distinct_pools = {c["quota_pool"] for c in known_candidates}
+            selection_note = "within eligible accounts of the previous agent, " if use_preferred else ""
+            return RoutingDecision(
+                selected_provider=winner["provider"],
+                policy=policy,
+                reason=(
+                    f"Selected {winner['provider']} (pool={winner['quota_pool']}) via {policy.value}: "
+                    f"{selection_note}highest normalized usable capacity ({winner['usable_pct']:.1f}%, "
+                    f"raw {winner['raw_pct']:.1f}%, reserve {winner['reserve_pct']:.1f}%, "
+                    f"priority={priority.value}). Cross-provider percentages are normalized estimates."
+                ),
+                estimated_comparison=len(distinct_pools) > 1,
+                confidence="normalized_known",
+                candidates=report_candidates,
+            )
+
+        if unknown_candidates:
+            for c in report_candidates:
+                c.pop("_reset_dt", None)
+            unknown_candidates.sort(
+                key=lambda c: (
+                    int(c["load"]),
+                    priority_order.get(c["provider"], 999),
+                    c["provider"],
+                )
+            )
+            winner = unknown_candidates[0]
+            telemetry_note = ("no eligible account of the previous agent had fresh known quota telemetry"
+                              if use_preferred else "no agent had fresh known quota telemetry")
+            return RoutingDecision(
+                selected_provider=winner["provider"],
+                policy=policy,
+                reason=(
+                    f"Selected {winner['provider']} via unknown-quota fallback "
+                    f"({telemetry_note}; unknown capacity is not assumed unlimited)."
+                ),
+                estimated_comparison=True,
+                confidence="unknown_fallback",
+                candidates=report_candidates,
+            )
+
+        return RoutingDecision(
+            selected_provider=None,
+            policy=policy,
+            reason=_no_eligible_reason(report_candidates),
+            estimated_comparison=False,
+            confidence="none",
+            candidates=report_candidates,
+        )
+
+    @staticmethod
+    def next_retry_at_iso(
+        snapshots: dict[str, QuotaSnapshot],
+        allowed_providers: list[str],
+        default_backoff_seconds: int = 300,
+        now: datetime | None = None,
+    ) -> str:
+        """Compute next bounded retry time from earliest reset_at or retry_after."""
+        ref = now or datetime.now(timezone.utc)
+        max_target = ref + timedelta(seconds=86400)
+        candidates: list[datetime] = []
+        for provider in allowed_providers:
+            snap = snapshots.get(provider)
+            if not snap or not _admission_observation(snap, ref):
+                continue
+            if snap.source == "claude_statusline":
+                snap = snap.statusline_at(ref)
+                if snap.retry_after_seconds:
+                    candidates.append(min(ref + timedelta(seconds=snap.retry_after_seconds), max_target))
+                continue
+            reset = snap.earliest_reset_at(after=ref)
+            if reset is not None:
+                candidates.append(min(reset, max_target))
+            elif snap.retry_after_seconds and snap.retry_after_seconds > 0:
+                candidates.append(min(ref + timedelta(seconds=snap.retry_after_seconds), max_target))
+        target = min(candidates) if candidates else (ref + timedelta(seconds=default_backoff_seconds))
+        return target.strftime("%Y-%m-%dT%H:%M:%SZ")

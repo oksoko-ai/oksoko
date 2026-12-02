@@ -1,0 +1,3378 @@
+"""Authoritative SQLite WAL state store for Oksoko Core.
+
+Enforces single-writer project leases with monotonic fencing tokens, separates
+supervisor owner PID/start-id from child execution PID/PGID, enforces fencing on
+durable writes, redacts secrets BEFORE JSON serialization, and recovers stale
+leases + orphaned sessions/tasks/attempts atomically.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import stat
+import uuid
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from oksoko.models import (
+    MAX_SQLITE_INTEGER,
+    CheckpointRecord,
+    ErrorKind,
+    LeaseRecord,
+    Mode,
+    PermissionScope,
+    ProjectRecord,
+    QuotaSnapshot,
+    Role,
+    RoutingPolicy,
+    SessionRecord,
+    TaskPriority,
+    TaskRecord,
+    TaskStatus,
+    VALID_TASK_TRANSITIONS,
+    WorkspaceType,
+    Availability,
+    parse_iso,
+    scope_allows,
+    utc_now_iso,
+    team_recipe,
+    team_worker_gate,
+    team_worker_key,
+    validate_task_timeout,
+    validate_worker_limit,
+)
+from oksoko.auth_profiles import is_agy_provider_name
+from oksoko.platform import ProcessIdentity, compare_process_identity, get_platform
+from oksoko.quota import quota_identity
+from oksoko.security import (
+    MAX_PERSISTED_TEXT_CHARS, REDACTION_PREFIX, redact_data, redact_secrets, sanitize_persisted_text,
+)
+
+
+class StoreError(Exception):
+    """Base error for state store failures."""
+
+
+class LeaseConflictError(StoreError):
+    """Raised when a second writer attempts to acquire an active project lease."""
+
+
+class TaskAdmissionError(StoreError):
+    """A durable execution recipe conflicts with another task or cannot be verified."""
+
+
+class ProjectIdentityError(StoreError):
+    """The requested project cannot be safely identified."""
+
+
+class CheckpointEvidenceError(StoreError):
+    """A staged or cached completion needs review."""
+
+
+class FencingTokenError(StoreError):
+    """Raised when a stale or unauthorized session attempts a privileged write."""
+
+
+class TaskCanceledError(StoreError):
+    """Task admission stopped after a durable cancellation request."""
+
+
+class WorkerCapacityFull(StoreError):
+    """A worker session or quota pool is at its concurrency limit."""
+
+
+class InvalidTransitionError(StoreError):
+    """Raised on an illegal task state machine transition."""
+
+
+def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskStatus:
+    current = TaskStatus(row["status"])
+    if new_status != current and new_status not in VALID_TASK_TRANSITIONS[current]:
+        raise InvalidTransitionError(
+            f"Invalid task transition for {row['task_id']}: {current.value} -> {new_status.value}"
+        )
+    return current
+
+
+SCHEMA_VERSION = 2
+SQLITE_BUSY_TIMEOUT_MS = 5000
+HEARTBEAT_BUSY_TIMEOUT_MS = 200
+
+SCHEMA_SQL = """
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    canonical_path TEXT NOT NULL UNIQUE,
+    workspace_type TEXT NOT NULL DEFAULT 'development',
+    allowed_providers_json TEXT NOT NULL,
+    auto_failover INTEGER NOT NULL DEFAULT 1,
+    auto_resume INTEGER NOT NULL DEFAULT 0,
+    routing_policy TEXT NOT NULL DEFAULT 'MAX_QUOTA',
+    quota_reserves_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    provider TEXT NOT NULL,
+    role TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    parent_session_id TEXT,
+    delegation_depth INTEGER NOT NULL DEFAULT 0,
+    fencing_token INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    pid INTEGER,
+    owner_pid INTEGER,
+    owner_start_id TEXT,
+    child_pid INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+    project_id TEXT PRIMARY KEY REFERENCES projects(project_id),
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    fencing_token INTEGER NOT NULL,
+    pid INTEGER,
+    owner_pid INTEGER,
+    owner_start_id TEXT,
+    child_pid INTEGER,
+    heartbeat_at TEXT,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT,
+    active INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    parent_task_id TEXT,
+    director_provider TEXT NOT NULL,
+    assigned_provider TEXT NOT NULL,
+    role TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    priority TEXT NOT NULL,
+    permission_scope TEXT NOT NULL,
+    description TEXT NOT NULL,
+    acceptance_criteria TEXT NOT NULL DEFAULT '',
+    working_dir TEXT NOT NULL,
+    status TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    timeout_seconds INTEGER NOT NULL,
+    retry_budget INTEGER NOT NULL,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    has_external_side_effects INTEGER NOT NULL DEFAULT 0,
+    idempotent INTEGER NOT NULL DEFAULT 0,
+    mandatory INTEGER NOT NULL DEFAULT 1,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    execution_spec_json TEXT,
+    deliverable_path TEXT,
+    account_switch_json TEXT,
+    next_retry_at TEXT,
+    result_summary TEXT,
+    error_kind TEXT NOT NULL DEFAULT 'none',
+    error_message TEXT,
+    worktree_path TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(project_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    attempt_number INTEGER NOT NULL,
+    pid INTEGER,
+    pgid INTEGER,
+    status TEXT NOT NULL,
+    error_kind TEXT NOT NULL DEFAULT 'none',
+    error_message TEXT,
+    output_summary TEXT,
+    log_path TEXT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS team_key_claims (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    idempotency_key TEXT NOT NULL,
+    parent_task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    PRIMARY KEY (project_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    provider TEXT PRIMARY KEY,
+    snapshot_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    session_id TEXT NOT NULL,
+    task_id TEXT,
+    director_provider TEXT NOT NULL,
+    workers_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    completed_json TEXT NOT NULL,
+    pending_json TEXT NOT NULL,
+    decisions_json TEXT NOT NULL,
+    test_evidence_json TEXT NOT NULL,
+    failed_attempts_json TEXT NOT NULL,
+    open_issues_json TEXT NOT NULL,
+    next_step TEXT NOT NULL,
+    git_snapshot_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id TEXT,
+    session_id TEXT,
+    task_id TEXT,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
+CREATE INDEX IF NOT EXISTS idx_events_project_id ON events(project_id, event_id DESC);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, created_at DESC);
+"""
+
+
+def is_sqlite_contention(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(exc).lower().startswith(("database is locked", "database table is locked"))
+
+
+def sqlite_error_message(exc: sqlite3.DatabaseError) -> str:
+    if is_sqlite_contention(exc):
+        return "State database is busy. Another Oksoko process may hold the writer lock. Retry shortly."
+    return "State database is unavailable. Check its location, ownership and integrity."
+
+
+def default_pid_alive(pid: int | None) -> bool:
+    return get_platform().is_pid_alive(pid)
+
+
+def make_project_id(canonical_path: Path) -> str:
+    digest = hashlib.sha256(str(canonical_path).encode("utf-8")).hexdigest()[:12]
+    slug = "".join(ch if ch.isalnum() else "-" for ch in canonical_path.name.lower()).strip("-")
+    slug = slug[:24] or "project"
+    return f"{slug}-{digest}"
+
+
+_STRUCTURAL_SPEC_PATH_KEYS = frozenset({"working_dir", "working_subdir"})
+
+
+def _safe_json_dumps(obj: Any, *, text_limit: int | None = None) -> str:
+    """Redact secrets BEFORE JSON serialization so output is always valid JSON (P2-06)."""
+    return json.dumps(redact_data(obj, text_limit=text_limit), sort_keys=True)
+
+
+def sanitize_execution_spec(
+    execution_spec: dict[str, Any] | None,
+    *,
+    working_dir: str | None = None,
+) -> dict[str, Any] | None:
+    """Redact free-text spec fields while preserving validated structural working paths verbatim."""
+    if execution_spec is None:
+        return None
+    if not isinstance(execution_spec, dict):
+        raise TaskAdmissionError("Execution spec must be a JSON object")
+    sanitized: dict[str, Any] = {}
+    for key, value in execution_spec.items():
+        if key in _STRUCTURAL_SPEC_PATH_KEYS:
+            if value is not None and (not isinstance(value, str) or "\x00" in value):
+                raise TaskAdmissionError(f"Invalid structural path field in execution spec: {key}")
+            sanitized[key] = value
+        else:
+            sanitized[redact_secrets(str(key))] = redact_data(value)
+    spec_wd = sanitized.get("working_dir")
+    if working_dir is not None and spec_wd is not None and spec_wd != working_dir:
+        raise TaskAdmissionError("Execution spec working_dir does not match task working_dir")
+    return sanitized
+
+
+def _execution_spec_free_text_json(spec: dict[str, Any] | None) -> str | None:
+    """Serialize only non-path fields of execution_spec for prompt-redaction review checks."""
+    if not isinstance(spec, dict):
+        return None
+    non_path = {k: v for k, v in spec.items() if k not in _STRUCTURAL_SPEC_PATH_KEYS}
+    return json.dumps(non_path, sort_keys=True)
+
+
+def _legacy_director_recipe(spec: dict[str, Any], task: sqlite3.Row) -> dict[str, Any]:
+    recipe = {
+        "version": 1, "working_subdir": None, "model": None, "allow_paid_api_fallback": False, **spec,
+    }
+    if recipe.get("working_dir") is None:
+        recipe["working_dir"] = task["working_dir"]
+    # Older recipes can duplicate fields already bound by the task row. Keep
+    # inconsistent data in the comparison so that replay fails closed.
+    row_fields = {
+        "mode": task["mode"], "permission_scope": task["permission_scope"],
+        "prompt": task["description"], "description": task["description"],
+        "acceptance_criteria": task["acceptance_criteria"], "preferred_provider": None,
+        "priority": task["priority"], "timeout_seconds": task["timeout_seconds"],
+    }
+    for key, expected in row_fields.items():
+        if key in recipe and recipe[key] == expected:
+            del recipe[key]
+    return recipe
+
+
+def is_managed_worker_readonly(db_path: Path) -> bool:
+    """Detect managed WORKER context strictly read-only without creating state dirs or DB files."""
+    if os.environ.get("OKSOKO_MANAGED_ROLE", "").strip().lower() == Role.WORKER.value:
+        return True
+    try:
+        parent_info = db_path.parent.lstat()
+        info = db_path.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISDIR(parent_info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return False
+
+    pids = get_platform().ancestor_pids()
+    try:
+        pids.append(os.getpgrp())
+    except OSError:
+        pass
+    clean = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
+    if not clean:
+        return False
+
+    ph = ",".join("?" for _ in clean)
+    sql = (
+        f"SELECT 1 FROM attempts a "
+        f"JOIN sessions s ON s.session_id = a.session_id "
+        f"WHERE a.status = 'running' AND s.role = 'worker' "
+        f"AND (a.pid IN ({ph}) OR a.pgid IN ({ph})) LIMIT 1"
+    )
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    base_uri = db_path.absolute().as_uri()
+
+    def _query(uri: str) -> bool:
+        conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+        try:
+            row = conn.execute(sql, (*clean, *clean)).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def _is_missing_schema(exc: sqlite3.DatabaseError) -> bool:
+        return "no such table" in str(exc).lower()
+
+    if wal_path.exists():
+        try:
+            return _query(base_uri + "?mode=ro")
+        except sqlite3.DatabaseError as exc:
+            if _is_missing_schema(exc):
+                return False
+            raise
+
+    # Avoid creating transient -shm files on quiescent WAL databases while falling back safely on concurrent writes.
+    try:
+        found = _query(base_uri + "?mode=ro&immutable=1")
+    except sqlite3.DatabaseError as exc:
+        if _is_missing_schema(exc):
+            return False
+        try:
+            return _query(base_uri + "?mode=ro")
+        except sqlite3.DatabaseError as retry_exc:
+            if _is_missing_schema(retry_exc):
+                return False
+            raise
+    if not found and wal_path.exists():
+        try:
+            return _query(base_uri + "?mode=ro")
+        except sqlite3.DatabaseError as exc:
+            if _is_missing_schema(exc):
+                return False
+            raise
+    return found
+
+
+class StateStore:
+    """Thread/process-safe transactional SQLite store."""
+
+    def __init__(
+        self, db_path: Path, *, verify_delivery: Callable[[TaskRecord], Callable[[], None]] | None = None,
+        create: bool = True, read_only: bool = False,
+    ) -> None:
+        self.db_path = db_path
+        self._verify_delivery = verify_delivery
+        self._read_only = bool(read_only)
+        if self._read_only:
+            create = False
+        self._create = create
+        if create:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
+        try:
+            info = self.db_path.lstat()
+        except FileNotFoundError as exc:
+            raise StoreError(f"State database is missing: {self.db_path}") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise StoreError("Unsafe state database path")
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._read_only:
+            database = self.db_path.absolute().as_uri() + "?mode=ro"
+            use_uri = True
+        elif self._create:
+            database = str(self.db_path)
+            use_uri = False
+        else:
+            database = self.db_path.absolute().as_uri() + "?mode=rw"
+            use_uri = True
+        conn = sqlite3.connect(database, uri=use_uri,
+                               timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            if self._read_only:
+                conn.execute("PRAGMA query_only = ON")
+            else:
+                conn.execute("PRAGMA synchronous = FULL")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
+    def _ensure_column(
+        self, conn: sqlite3.Connection, table: str, column: str, definition: str
+    ) -> None:
+        cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in cols:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+    def _init_schema(self) -> None:
+        conn = self._connect()
+        try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version > SCHEMA_VERSION:
+                raise StoreError("State database was created by a newer version of Oksoko")
+            if self._read_only:
+                raise StoreError("State database requires schema initialization or migration before read-only access")
+
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise StoreError("State database was created by a newer version of Oksoko")
+                if version == SCHEMA_VERSION:
+                    conn.commit()
+                    return
+                for statement in SCHEMA_SQL.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                self._ensure_column(conn, "projects", "directory_identity", "TEXT")
+                self._ensure_column(conn, "projects", "workspace_type", "TEXT NOT NULL DEFAULT 'development'")
+                self._ensure_column(conn, "projects", "max_parallel_workers", "INTEGER")
+                self._ensure_column(conn, "sessions", "owner_pid", "INTEGER")
+                self._ensure_column(conn, "sessions", "owner_start_id", "TEXT")
+                self._ensure_column(conn, "sessions", "child_pid", "INTEGER")
+                self._ensure_column(conn, "sessions", "permission_scope", "TEXT NOT NULL DEFAULT 'read_only'")
+                self._ensure_column(conn, "attempts", "process_start_id", "TEXT")
+                self._ensure_column(conn, "leases", "owner_pid", "INTEGER")
+                self._ensure_column(conn, "leases", "owner_start_id", "TEXT")
+                self._ensure_column(conn, "leases", "child_pid", "INTEGER")
+                self._ensure_column(conn, "leases", "heartbeat_at", "TEXT")
+                self._ensure_column(conn, "tasks", "idempotent", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "tasks", "mandatory", "INTEGER NOT NULL DEFAULT 1")
+                self._ensure_column(conn, "tasks", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "tasks", "execution_spec_json", "TEXT")
+                self._ensure_column(conn, "tasks", "deliverable_path", "TEXT")
+                self._ensure_column(conn, "tasks", "account_switch_json", "TEXT")
+                self._ensure_column(conn, "attempts", "pgid", "INTEGER")
+                self._ensure_column(conn, "attempts", "worker_quota_pool", "TEXT")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_worker_sessions_active ON sessions(project_id) "
+                    "WHERE role = 'worker' AND status = 'active'"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_attempts_running_pool ON attempts(worker_quota_pool, provider) "
+                    "WHERE status = 'running'"
+                )
+                self._ensure_column(conn, "attempts", "completion_verified", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "attempts", "launch_authorized", "INTEGER NOT NULL DEFAULT 0")
+                if not any(row["name"] == "launch_acknowledged" for row in conn.execute("PRAGMA table_info(attempts)")):
+                    self._ensure_column(conn, "attempts", "launch_acknowledged", "INTEGER NOT NULL DEFAULT 0")
+                    # Earlier versions set the flag only after receiving the acknowledgement.
+                    conn.execute("UPDATE attempts SET launch_acknowledged = launch_authorized")
+                self._ensure_column(conn, "checkpoints", "pending_publication", "INTEGER NOT NULL DEFAULT 0")
+                self._ensure_column(conn, "checkpoints", "publication_issue", "TEXT")
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                conn.commit()
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
+        conn = self._connect()
+        try:
+            if busy_timeout_ms is not None:
+                conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms:d}")
+            conn.execute("BEGIN IMMEDIATE;")
+            yield conn
+            if conn.in_transaction:
+                conn.execute("COMMIT;")
+        except Exception:
+            # P3-01: Guard ROLLBACK so lock contention errors on BEGIN IMMEDIATE are never masked!
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _startup_lock(self, project_id: str) -> Iterator[None]:
+        """Serialize gate release and cancellation without holding a SQLite writer."""
+        folder = self.db_path.parent / ".startup-locks"
+        folder.mkdir(mode=0o700, exist_ok=True)
+        key = hashlib.sha256(project_id.encode()).hexdigest()
+        fd = os.open(folder / key, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "rb+") as lock:
+            platform = get_platform()
+            platform.lock_file(lock)
+            try:
+                yield
+            finally:
+                platform.unlock_file(lock)
+
+    @staticmethod
+    def _uncertain_launch_tx(tx: sqlite3.Connection, task_id: str) -> bool:
+        return tx.execute(
+            """SELECT 1 FROM attempts WHERE task_id = ? AND launch_authorized = 1
+               AND (launch_acknowledged = 0 OR status = 'launch_uncertain') LIMIT 1""",
+            (task_id,),
+        ).fetchone() is not None
+
+    def has_uncertain_launch(self, task_id: str) -> bool:
+        conn = self._connect()
+        try:
+            return self._uncertain_launch_tx(conn, task_id)
+        finally:
+            conn.close()
+
+    # --- Internal Fencing & Stale Lease Helpers ---
+
+    @staticmethod
+    def _verify_fencing_tx(
+        tx: sqlite3.Connection,
+        project_id: str,
+        expected_session_id: str,
+        expected_fencing_token: int,
+    ) -> None:
+        sess = tx.execute(
+            "SELECT role, status FROM sessions WHERE session_id = ? AND project_id = ?",
+            (expected_session_id, project_id),
+        ).fetchone()
+        if not sess or sess["role"] != Role.DIRECTOR.value or sess["status"] != "active":
+            raise FencingTokenError(f"Session {expected_session_id} is not an active DIRECTOR")
+        lease = tx.execute(
+            "SELECT session_id, fencing_token, active FROM leases WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if (
+            not lease
+            or int(lease["active"]) != 1
+            or lease["session_id"] != expected_session_id
+            or int(lease["fencing_token"]) != expected_fencing_token
+        ):
+            raise FencingTokenError(
+                f"Stale fencing token {expected_fencing_token} for session {expected_session_id}"
+            )
+
+    @staticmethod
+    def _check_task_not_canceled_tx(tx: sqlite3.Connection, task: sqlite3.Row) -> None:
+        parent = None
+        if task["parent_task_id"]:
+            parent = tx.execute("SELECT cancel_requested, status FROM tasks WHERE task_id = ?",
+                                (task["parent_task_id"],)).fetchone()
+        if any(row and (row["cancel_requested"] or row["status"] == TaskStatus.CANCELED.value)
+               for row in (task, parent)):
+            raise TaskCanceledError(f"Task {task['task_id']} is canceled")
+
+    def _verify_execution_session_tx(self, tx: sqlite3.Connection, session_id: str) -> sqlite3.Row:
+        session = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        if not session or session["status"] != "active":
+            raise FencingTokenError(f"Execution session {session_id} is inactive")
+        director_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session_id
+        self._verify_fencing_tx(tx, session["project_id"], director_id, session["fencing_token"])
+        return session
+
+    @staticmethod
+    def _is_lease_stale(
+        lease_row: sqlite3.Row,
+        pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+        *,
+        session_owner_pid: int | None = None,
+    ) -> tuple[bool, str]:
+        """Check owner identity; a delayed heartbeat cannot revoke a live owner's lease."""
+        owner_pid = lease_row["owner_pid"] or lease_row["pid"] or session_owner_pid
+        if owner_pid is None and "session_owner_pid" in lease_row.keys():
+            owner_pid = lease_row["session_owner_pid"]
+        if owner_pid is None:
+            # Legacy broken NULL-PID active lease -> stale if no active heartbeat or expired
+            return True, "missing_owner_pid"
+
+        if not pid_alive_fn(owner_pid):
+            return True, "owner_process_dead"
+
+        identity = compare_process_identity(lease_row["owner_start_id"], get_platform().process_start_id(owner_pid))
+        if identity is ProcessIdentity.REUSED:
+            return True, "owner_pid_reused_or_rebooted"
+        return False, "alive" if identity is ProcessIdentity.MATCH else "owner_identity_uncertain"
+
+    @staticmethod
+    def _stop_attempt_group(attempt: sqlite3.Row, grace_seconds: float, *, verify_only: bool = False) -> None:
+        pgid = attempt["pgid"] or attempt["pid"]
+        if not pgid:
+            return
+        platform = get_platform()
+        if not platform.is_process_group_alive(pgid):
+            return
+        identity = compare_process_identity(attempt["process_start_id"], platform.process_start_id(pgid))
+        if identity is ProcessIdentity.REUSED:
+            return
+        if identity is not ProcessIdentity.MATCH or attempt["pid"] != pgid:
+            # The runner may have drained the group while cancellation was reading its identity.
+            if not platform.is_process_group_alive(pgid):
+                return
+            raise LeaseConflictError(f"Cannot verify ownership of live process group {pgid}")
+        if verify_only:
+            raise LeaseConflictError(f"Process group {pgid} is still active")
+        if (not platform.terminate_process_group(pgid, grace_seconds=grace_seconds)
+                or platform.is_process_group_alive(pgid)):
+            raise LeaseConflictError(f"Cannot verify termination of process group {pgid}")
+
+    def _stop_attempt_groups(self, attempts: list[sqlite3.Row], grace_seconds: float) -> None:
+        failure = None
+        for attempt in attempts:
+            try:
+                self._stop_attempt_group(attempt, grace_seconds)
+            except LeaseConflictError as exc:
+                if failure is None:
+                    failure = exc
+        if failure is not None:
+            raise failure
+
+    def _stop_session_groups(self, conn: sqlite3.Connection, session_id: str) -> None:
+        attempts = conn.execute(
+            """SELECT a.* FROM attempts a JOIN sessions s ON s.session_id = a.session_id
+               WHERE (s.session_id = ? OR s.parent_session_id = ?) AND a.status = 'running'""",
+            (session_id, session_id),
+        ).fetchall()
+        self._stop_attempt_groups(attempts, 0.5)
+
+    def _stop_session_attempts_tx(self, tx: sqlite3.Connection, session_ids: list[str], *, verify_only: bool = False) -> None:
+        placeholders = ",".join("?" for _ in session_ids)
+        attempts = tx.execute(
+            f"SELECT * FROM attempts WHERE session_id IN ({placeholders}) AND status = 'running'",
+            session_ids,
+        ).fetchall()
+        for attempt in attempts:
+            self._stop_attempt_group(attempt, 0.5, verify_only=verify_only)
+        recorded_groups = {attempt["pgid"] or attempt["pid"] for attempt in attempts}
+        children = tx.execute(
+            f"SELECT child_pid FROM sessions WHERE session_id IN ({placeholders}) AND child_pid IS NOT NULL",
+            session_ids,
+        ).fetchall()
+        for child in children:
+            pid = child["child_pid"]
+            if pid not in recorded_groups and get_platform().is_process_group_alive(pid):
+                raise LeaseConflictError(f"Cannot verify ownership of legacy process group {pid}")
+
+    def _reclaim_session_orphans_tx(
+        self,
+        tx: sqlite3.Connection,
+        project_id: str,
+        director_session_id: str,
+        now: str,
+        reason: str,
+        *,
+        verify_only: bool = False,
+    ) -> list[str]:
+        """Atomically close dead director + child worker sessions, open attempts, and running tasks."""
+        # Collect director session + any child worker sessions
+        sess_rows = tx.execute(
+            "SELECT session_id FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
+            (project_id, director_session_id, director_session_id),
+        ).fetchall()
+        session_ids = [r["session_id"] for r in sess_rows] or [director_session_id]
+        placeholders = ",".join("?" for _ in session_ids)
+        self._stop_session_attempts_tx(tx, session_ids, verify_only=verify_only)
+        lease = tx.execute("SELECT child_pid FROM leases WHERE session_id = ?", (director_session_id,)).fetchone()
+        if lease and lease["child_pid"] and get_platform().is_process_group_alive(lease["child_pid"]):
+            known = tx.execute(
+                "SELECT 1 FROM attempts WHERE session_id = ? AND pgid = ? AND process_start_id IS NOT NULL",
+                (director_session_id, lease["child_pid"]),
+            ).fetchone()
+            if not known:
+                raise LeaseConflictError("Cannot verify ownership of legacy lease child")
+
+        tx.execute(
+            f"UPDATE sessions SET status = 'failed', child_pid = NULL, updated_at = ? "
+            f"WHERE session_id IN ({placeholders}) AND status = 'active'",
+            (now, *session_ids),
+        )
+
+        # Close any still-running attempts belonging to those sessions
+        tx.execute(
+            f"UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
+            f"error_kind = 'process_error', "
+            f"error_message = ?, finished_at = ? "
+            f"WHERE session_id IN ({placeholders}) AND status = 'running'",
+            (f"Reconciled after stale lease ({reason})", now, *session_ids),
+        )
+
+        # Transition orphaned running/leased tasks safely
+        orphaned = tx.execute(
+            f"SELECT task_id, has_external_side_effects, permission_scope, idempotent, worktree_path, cancel_requested "
+            f"FROM tasks WHERE session_id IN ({placeholders}) AND status IN ('running', 'leased')",
+            tuple(session_ids),
+        ).fetchall()
+        orphaned_ids: list[str] = []
+        for task in orphaned:
+            is_risky = (
+                self._uncertain_launch_tx(tx, task["task_id"])
+                or self._verified_attempt_tx(tx, task["task_id"])
+                or task["worktree_path"] is not None or int(task["has_external_side_effects"]) == 1
+                or (
+                    task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                    and int(task["idempotent"]) == 0
+                )
+            )
+            new_status = (TaskStatus.CANCELED.value if task["cancel_requested"] else
+                          TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
+            tx.execute(
+                "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
+                (
+                    new_status,
+                    f"Recovered after unexpected process termination ({reason})",
+                    now,
+                    task["task_id"],
+                ),
+            )
+            orphaned_ids.append(task["task_id"])
+        return orphaned_ids
+
+    # --- Events ---
+
+    def append_event(
+        self,
+        event_type: str,
+        actor: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        project_id: str | None = None,
+        session_id: str | None = None,
+        task_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
+        safe_json = _safe_json_dumps(payload or {}, text_limit=MAX_PERSISTED_TEXT_CHARS)
+        now = utc_now_iso()
+        sql = (
+            "INSERT INTO events(project_id, session_id, task_id, event_type, actor, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)"
+        )
+        params = (project_id, session_id, task_id, event_type, actor, safe_json, now)
+        if conn is not None:
+            cur = conn.execute(sql, params)
+            return int(cur.lastrowid)
+        with self.transaction() as tx:
+            cur = tx.execute(sql, params)
+            return int(cur.lastrowid)
+
+    def list_events(
+        self,
+        *,
+        project_id: str | None = None,
+        event_type: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM events {where} ORDER BY event_id DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                try:
+                    parsed_payload = json.loads(r["payload_json"])
+                except json.JSONDecodeError:
+                    # Quarantine any legacy malformed event record instead of crashing queries
+                    parsed_payload = {"_corrupt_payload_quarantined": True}
+                out.append(
+                    {
+                        "event_id": r["event_id"],
+                        "project_id": r["project_id"],
+                        "session_id": r["session_id"],
+                        "task_id": r["task_id"],
+                        "event_type": r["event_type"],
+                        "actor": r["actor"],
+                        "payload": parsed_payload,
+                        "created_at": r["created_at"],
+                    }
+                )
+            return out
+        finally:
+            conn.close()
+
+    def delivery_applied(
+        self, session: SessionRecord, task_id: str, manifest_sha256: str, applied_files: list[str] | None,
+    ) -> bool:
+        """Check for a receipt or record a committed restore under the current fence."""
+        with self.transaction() as tx:
+            self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token)
+            rows = tx.execute(
+                """SELECT payload_json FROM events
+                   WHERE project_id = ? AND task_id = ? AND event_type = 'deliverable.applied'""",
+                (session.project_id, task_id),
+            )
+            for row in rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                except json.JSONDecodeError:
+                    return True
+                previous = payload.get("manifest_sha256") if isinstance(payload, dict) else None
+                # Pre-v0.2 application events did not record a digest. Retain their replay protection.
+                if previous is None or previous == manifest_sha256:
+                    return True
+            if applied_files is not None:
+                self.append_event(
+                    "deliverable.applied", "oksoko.user",
+                    {"task_id": task_id, "manifest_sha256": manifest_sha256, "applied_files": applied_files},
+                    project_id=session.project_id, task_id=task_id, session_id=session.session_id, conn=tx,
+                )
+            return False
+
+    # --- Projects ---
+
+    def _row_to_project(self, row: sqlite3.Row) -> ProjectRecord:
+        wt_raw = row["workspace_type"] if "workspace_type" in row.keys() else "development"
+        try:
+            wt = WorkspaceType(wt_raw)
+        except ValueError:
+            wt = WorkspaceType.DEVELOPMENT
+        return ProjectRecord(
+            project_id=row["project_id"],
+            name=row["name"],
+            canonical_path=row["canonical_path"],
+            allowed_providers=json.loads(row["allowed_providers_json"]),
+            auto_failover=bool(row["auto_failover"]),
+            auto_resume=bool(row["auto_resume"]),
+            routing_policy=row["routing_policy"],
+            quota_reserves=json.loads(row["quota_reserves_json"]),
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            workspace_type=wt,
+            max_parallel_workers=row["max_parallel_workers"],
+        )
+
+    @staticmethod
+    def _directory_identity(path: Path) -> str | None:
+        """Use the directory reached by the OS, without folding path text."""
+        try:
+            info = path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+            return None
+        return f"{info.st_dev}:{info.st_ino}"
+
+    @classmethod
+    def _identify_project(cls, path: Path) -> tuple[Path, str]:
+        try:
+            resolved = path.resolve(strict=True)
+            identity = cls._directory_identity(resolved)
+        except (OSError, RuntimeError) as exc:
+            raise ProjectIdentityError("Cannot verify the requested project directory") from exc
+        if identity is None:
+            raise ProjectIdentityError("Cannot verify the requested project directory")
+        return resolved, identity
+
+    def _project_aliases(self, conn: sqlite3.Connection, resolved: Path, identity: str,
+                         *, for_dispatch: bool = False) -> list[sqlite3.Row]:
+        aliases = []
+        for row in conn.execute(
+            """SELECT p.*, COALESCE(l.active, 0) AS lease_active FROM projects p
+               LEFT JOIN leases l ON p.project_id = l.project_id"""
+        ):
+            path = Path(row["canonical_path"])
+            if path == resolved:
+                aliases.append(row)
+                continue
+            try:
+                current_identity = self._directory_identity(path)
+            except OSError:
+                current_identity = None
+            if current_identity == identity:
+                aliases.append(row)
+                continue
+            if not for_dispatch or not row["lease_active"]:
+                continue
+            recorded = row["directory_identity"]
+            if recorded == identity or (recorded is None and current_identity is None):
+                raise LeaseConflictError("Cannot rule out an existing active lease for the project directory")
+        return aliases
+
+    def _verify_project_identity_tx(self, tx: sqlite3.Connection, project_id: str, *, record: bool = True) -> None:
+        row = tx.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+        if row is None:
+            raise StoreError("Project does not exist")
+        path, identity = self._identify_project(Path(row["canonical_path"]))
+        alias = self._single_project_alias(self._project_aliases(tx, path, identity, for_dispatch=True))
+        if alias is None or alias["project_id"] != project_id or (
+            row["directory_identity"] not in (None, identity)
+        ):
+            raise ProjectIdentityError("Registered project directory identity has changed")
+        if record and row["directory_identity"] is None:
+            tx.execute("UPDATE projects SET directory_identity = ? WHERE project_id = ?", (identity, project_id))
+
+    @staticmethod
+    def _single_project_alias(rows: list[sqlite3.Row]) -> sqlite3.Row | None:
+        if len(rows) > 1:
+            raise LeaseConflictError(
+                "Multiple existing registrations refer to the same physical project. "
+                "Resolve the duplicate registrations before dispatch; all history has been retained."
+            )
+        return rows[0] if rows else None
+
+    def register_project(
+        self,
+        canonical_path: Path,
+        *,
+        allowed_providers: list[str],
+        auto_failover: bool = True,
+        auto_resume: bool = False,
+        routing_policy: str = "MAX_QUOTA",
+        quota_reserves: dict[str, float] | None = None,
+        workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT,
+    ) -> ProjectRecord:
+        resolved, identity = self._identify_project(canonical_path)
+        project_id = make_project_id(resolved)
+        now = utc_now_iso()
+        try:
+            RoutingPolicy(routing_policy)
+        except ValueError as exc:
+            raise ValueError(f"Invalid routing_policy: {routing_policy!r}") from exc
+        reserves: dict[str, float] = {}
+        for k, v in (quota_reserves or {}).items():
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise ValueError(f"Quota reserve for {k!r} must be a finite number")
+            reserves[str(k)] = max(0.0, min(95.0, fv))
+        with self.transaction() as tx:
+            existing = self._single_project_alias(self._project_aliases(tx, resolved, identity, for_dispatch=True))
+            if existing:
+                if existing["directory_identity"] not in (None, identity):
+                    raise ProjectIdentityError("Registered project directory identity has changed")
+                tx.execute(
+                    """
+                    UPDATE projects
+                    SET workspace_type = ?, allowed_providers_json = ?, auto_failover = ?, auto_resume = ?,
+                        routing_policy = ?, quota_reserves_json = ?, updated_at = ?, directory_identity = ?
+                    WHERE project_id = ?
+                    """,
+                    (
+                        workspace_type.value,
+                        json.dumps(allowed_providers),
+                        int(auto_failover),
+                        int(auto_resume),
+                        routing_policy,
+                        json.dumps(reserves),
+                        now,
+                        identity,
+                        existing["project_id"],
+                    ),
+                )
+                row = tx.execute(
+                    "SELECT * FROM projects WHERE project_id = ?", (existing["project_id"],)
+                ).fetchone()
+            else:
+                tx.execute(
+                    """
+                    INSERT INTO projects(
+                        project_id, name, canonical_path, workspace_type, allowed_providers_json,
+                        auto_failover, auto_resume, routing_policy, quota_reserves_json,
+                        created_at, updated_at, directory_identity
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        project_id,
+                        resolved.name,
+                        str(resolved),
+                        workspace_type.value,
+                        json.dumps(allowed_providers),
+                        int(auto_failover),
+                        int(auto_resume),
+                        routing_policy,
+                        json.dumps(reserves),
+                        now,
+                        now,
+                        identity,
+                    ),
+                )
+                row = tx.execute(
+                    "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+                ).fetchone()
+                self.append_event(
+                    "project.registered",
+                    "oksoko.core",
+                    {
+                        "canonical_path": str(resolved),
+                        "workspace_type": workspace_type.value,
+                        "allowed_providers": allowed_providers,
+                    },
+                    project_id=project_id,
+                    conn=tx,
+                )
+        return self._row_to_project(row)
+
+    def get_project_by_path(self, path: Path) -> ProjectRecord | None:
+        resolved, identity = self._identify_project(path)
+        conn = self._connect()
+        try:
+            row = self._single_project_alias(self._project_aliases(conn, resolved, identity))
+            if row and row["directory_identity"] not in (None, identity):
+                raise ProjectIdentityError("Registered project directory identity has changed")
+            return self._row_to_project(row) if row else None
+        finally:
+            conn.close()
+
+    def registered_directory_identity(self, canonical_path: Path) -> str | None:
+        """Return the recorded identity for an exact, still-valid registration."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT project_id, directory_identity FROM projects WHERE canonical_path = ?",
+                (str(canonical_path),),
+            ).fetchone()
+            if row is None or row["directory_identity"] is None:
+                return None
+            self._verify_project_identity_tx(conn, row["project_id"], record=False)
+            return row["directory_identity"]
+        finally:
+            conn.close()
+
+    def get_project(self, project_id: str) -> ProjectRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            return self._row_to_project(row) if row else None
+        finally:
+            conn.close()
+
+    def list_projects(self) -> list[ProjectRecord]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
+            return [self._row_to_project(r) for r in rows]
+        finally:
+            conn.close()
+
+    def update_project_settings(
+        self,
+        project_id: str,
+        *,
+        allowed_providers: list[str] | None = None,
+        auto_failover: bool | None = None,
+        auto_resume: bool | None = None,
+        routing_policy: str | None = None,
+        quota_reserves: dict[str, float] | None = None,
+        max_parallel_workers: int | str | None = None,
+    ) -> ProjectRecord:
+        if max_parallel_workers is not None and max_parallel_workers != "default":
+            validate_worker_limit(max_parallel_workers, "Project max_parallel_workers")
+        with self.transaction() as tx:
+            row = tx.execute(
+                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if not row:
+                raise StoreError(f"Project not found: {project_id}")
+            proj = self._row_to_project(row)
+            new_allowed = allowed_providers if allowed_providers is not None else proj.allowed_providers
+            new_failover = auto_failover if auto_failover is not None else proj.auto_failover
+            new_resume = auto_resume if auto_resume is not None else proj.auto_resume
+            new_policy = routing_policy if routing_policy is not None else proj.routing_policy
+            try:
+                RoutingPolicy(new_policy)
+            except ValueError as exc:
+                raise ValueError(f"Invalid routing_policy: {new_policy!r}") from exc
+            if quota_reserves is not None:
+                new_reserves = {}
+                for k, v in quota_reserves.items():
+                    fv = float(v)
+                    if not math.isfinite(fv):
+                        raise ValueError(f"Quota reserve for {k!r} must be a finite number")
+                    new_reserves[str(k)] = max(0.0, min(95.0, fv))
+            else:
+                new_reserves = proj.quota_reserves
+            worker_limit = proj.max_parallel_workers if max_parallel_workers is None else max_parallel_workers
+            if worker_limit == "default":
+                worker_limit = None
+            now = utc_now_iso()
+            tx.execute(
+                """
+                UPDATE projects
+                SET allowed_providers_json = ?, auto_failover = ?, auto_resume = ?,
+                    routing_policy = ?, quota_reserves_json = ?, max_parallel_workers = ?, updated_at = ?
+                WHERE project_id = ?
+                """,
+                (
+                    json.dumps(new_allowed),
+                    int(new_failover),
+                    int(new_resume),
+                    new_policy,
+                    json.dumps(new_reserves),
+                    worker_limit,
+                    now,
+                    project_id,
+                ),
+            )
+            self.append_event(
+                "project.config_updated",
+                "oksoko.core",
+                {
+                    "allowed_providers": new_allowed,
+                    "auto_failover": new_failover,
+                    "auto_resume": new_resume,
+                    "routing_policy": new_policy,
+                    "quota_reserves": new_reserves,
+                    "max_parallel_workers": worker_limit,
+                },
+                project_id=project_id,
+                conn=tx,
+            )
+            updated = tx.execute(
+                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
+            ).fetchone()
+        return self._row_to_project(updated)
+
+    # --- Sessions & Single-Writer Leases with Fencing Tokens ---
+
+    def _row_to_session(self, row: sqlite3.Row) -> SessionRecord:
+        return SessionRecord(
+            session_id=row["session_id"],
+            project_id=row["project_id"],
+            provider=row["provider"],
+            role=Role(row["role"]),
+            mode=Mode(row["mode"]),
+            parent_session_id=row["parent_session_id"],
+            delegation_depth=int(row["delegation_depth"]),
+            fencing_token=int(row["fencing_token"]),
+            status=row["status"],
+            pid=row["owner_pid"] if row["owner_pid"] is not None else row["pid"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            permission_scope=PermissionScope(row["permission_scope"]),
+        )
+
+    def _row_to_lease(self, row: sqlite3.Row) -> LeaseRecord:
+        owner_pid = row["owner_pid"] if row["owner_pid"] is not None else row["pid"]
+        return LeaseRecord(
+            project_id=row["project_id"],
+            session_id=row["session_id"],
+            provider=row["provider"],
+            fencing_token=int(row["fencing_token"]),
+            pid=owner_pid,
+            acquired_at=row["acquired_at"],
+            expires_at=row["expires_at"],
+            active=bool(row["active"]),
+            owner_pid=owner_pid,
+            owner_start_id=row["owner_start_id"],
+            child_pid=row["child_pid"],
+            heartbeat_at=row["heartbeat_at"],
+        )
+
+    def get_lease(self, project_id: str) -> LeaseRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM leases WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            return self._row_to_lease(row) if row else None
+        finally:
+            conn.close()
+
+    def create_director_session(
+        self,
+        project_id: str,
+        provider: str,
+        mode: Mode,
+        *,
+        pid: int | None = None,
+        lease_ttl_seconds: int = 3600,
+        permission_scope: PermissionScope = PermissionScope.READ_ONLY,
+        pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+    ) -> SessionRecord:
+        """Create a DIRECTOR session and acquire the exclusive project write lease."""
+        session_id = f"ses-{uuid.uuid4().hex[:12]}"
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now_dt + timedelta(seconds=lease_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        owner_pid = pid if pid is not None else os.getpid()
+        owner_start_id = get_platform().process_start_id(owner_pid)
+
+        conn = self._connect()
+        try:
+            self._verify_project_identity_tx(conn, project_id, record=False)
+            incumbent = conn.execute(
+                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+                   LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ? AND l.active = 1""",
+                (project_id,),
+            ).fetchone()
+            if incumbent is not None and self._is_lease_stale(incumbent, pid_alive_fn)[0]:
+                self._stop_session_groups(conn, incumbent["session_id"])
+        finally:
+            conn.close()
+
+        with self.transaction() as tx:
+            self._verify_project_identity_tx(tx, project_id)
+            lease_row = tx.execute(
+                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+                   LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ?""", (project_id,),
+            ).fetchone()
+
+            next_token = 1
+            if lease_row:
+                next_token = int(lease_row["fencing_token"]) + 1
+                if int(lease_row["active"]) == 1:
+                    is_stale, stale_reason = self._is_lease_stale(
+                        lease_row, pid_alive_fn=pid_alive_fn
+                    )
+                    if not is_stale:
+                        raise LeaseConflictError(
+                            f"Project {project_id} already has active director session "
+                            f"{lease_row['session_id']} ({lease_row['provider']})"
+                        )
+                    # P1-03: Reclaim stale lease AND recover its orphaned sessions/tasks/attempts atomically!
+                    orphans = self._reclaim_session_orphans_tx(
+                        tx, project_id, lease_row["session_id"], now, stale_reason, verify_only=True,
+                    )
+                    self.append_event(
+                        "lease.stale_reclaimed",
+                        "oksoko.core",
+                        {
+                            "stale_session_id": lease_row["session_id"],
+                            "stale_owner_pid": lease_row["owner_pid"] or lease_row["pid"],
+                            "reason": stale_reason,
+                            "orphaned_tasks": orphans,
+                            "new_fencing_token": next_token,
+                        },
+                        project_id=project_id,
+                        session_id=session_id,
+                        conn=tx,
+                    )
+
+            tx.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, project_id, provider, role, mode, parent_session_id,
+                    delegation_depth, fencing_token, status, pid, owner_pid, owner_start_id,
+                    child_pid, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, NULL, 0, ?, 'active', ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    session_id,
+                    project_id,
+                    provider,
+                    Role.DIRECTOR.value,
+                    mode.value,
+                    next_token,
+                    owner_pid,
+                    owner_pid,
+                    owner_start_id,
+                    now,
+                    now,
+                ),
+            )
+            tx.execute("UPDATE sessions SET permission_scope = ? WHERE session_id = ?",
+                       ((PermissionScope.CHAT_ONLY if mode == Mode.CHAT else permission_scope).value,
+                        session_id))
+            tx.execute(
+                """
+                INSERT INTO leases(
+                    project_id, session_id, provider, fencing_token, pid,
+                    owner_pid, owner_start_id, child_pid, heartbeat_at,
+                    acquired_at, expires_at, active
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    session_id = excluded.session_id,
+                    provider = excluded.provider,
+                    fencing_token = excluded.fencing_token,
+                    pid = excluded.pid,
+                    owner_pid = excluded.owner_pid,
+                    owner_start_id = excluded.owner_start_id,
+                    child_pid = NULL,
+                    heartbeat_at = excluded.heartbeat_at,
+                    acquired_at = excluded.acquired_at,
+                    expires_at = excluded.expires_at,
+                    active = 1
+                """,
+                (
+                    project_id,
+                    session_id,
+                    provider,
+                    next_token,
+                    owner_pid,
+                    owner_pid,
+                    owner_start_id,
+                    now,
+                    now,
+                    expires,
+                ),
+            )
+            self.append_event(
+                "session.director_started",
+                provider,
+                {"mode": mode.value, "fencing_token": next_token, "owner_pid": owner_pid},
+                project_id=project_id,
+                session_id=session_id,
+                conn=tx,
+            )
+            row = tx.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._row_to_session(row)
+
+    def create_worker_session(
+        self,
+        project_id: str,
+        parent_session_id: str,
+        parent_fencing_token: int,
+        provider: str,
+        max_delegation_depth: int = 1,
+        *,
+        permission_scope: PermissionScope = PermissionScope.READ_ONLY,
+        parent_task_id: str | None = None,
+        max_parallel_workers: int | None = None,
+    ) -> SessionRecord:
+        """Create a bounded WORKER session strictly authorized by the active DIRECTOR lease."""
+        session_id = f"wrk-{uuid.uuid4().hex[:12]}"
+        now = utc_now_iso()
+        with self.transaction() as tx:
+            parent = tx.execute(
+                "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
+                (parent_session_id, project_id),
+            ).fetchone()
+            if not parent:
+                raise FencingTokenError(f"Parent session not found in project: {parent_session_id}")
+            if parent["role"] != Role.DIRECTOR.value:
+                raise FencingTokenError(
+                    f"Session {parent_session_id} has role={parent['role']}; WORKER cannot delegate"
+                )
+            if int(parent["delegation_depth"]) + 1 > max_delegation_depth:
+                raise FencingTokenError(
+                    f"Delegation depth limit ({max_delegation_depth}) exceeded"
+                )
+            self._verify_fencing_tx(tx, project_id, parent_session_id, parent_fencing_token)
+            if parent["mode"] != Mode.TEAM.value or not scope_allows(
+                PermissionScope(parent["permission_scope"]), permission_scope
+            ):
+                raise FencingTokenError("Worker scope exceeds its director authorization")
+            if parent_task_id is not None:
+                parent_task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (parent_task_id,)).fetchone()
+                if (not parent_task or parent_task["session_id"] != parent_session_id
+                        or parent_task["role"] != Role.DIRECTOR.value):
+                    raise FencingTokenError("Worker parent task does not belong to the active director")
+                if not scope_allows(PermissionScope(parent_task["permission_scope"]), permission_scope):
+                    raise FencingTokenError("Worker scope exceeds its parent task authorization")
+                self._check_task_not_canceled_tx(tx, parent_task)
+            if max_parallel_workers is not None:
+                workers = tx.execute(
+                    """SELECT COUNT(*), COUNT(CASE WHEN project_id = ? THEN 1 END)
+                       FROM sessions WHERE role = 'worker' AND status = 'active'""", (project_id,),
+                ).fetchone()
+                project_limit = tx.execute(
+                    "SELECT max_parallel_workers FROM projects WHERE project_id = ?", (project_id,),
+                ).fetchone()[0]
+                if workers[0] >= max_parallel_workers or workers[1] >= (project_limit or max_parallel_workers):
+                    raise WorkerCapacityFull("Worker session limit reached")
+
+            tx.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, project_id, provider, role, mode, parent_session_id,
+                    delegation_depth, fencing_token, status, pid, owner_pid, owner_start_id,
+                    child_pid, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    session_id,
+                    project_id,
+                    provider,
+                    Role.WORKER.value,
+                    parent["mode"],
+                    parent_session_id,
+                    int(parent["delegation_depth"]) + 1,
+                    parent_fencing_token,
+                    parent["owner_pid"],
+                    parent["owner_start_id"],
+                    now,
+                    now,
+                ),
+            )
+            tx.execute("UPDATE sessions SET permission_scope = ? WHERE session_id = ?",
+                       (permission_scope.value, session_id))
+            self.append_event(
+                "session.worker_created",
+                parent["provider"],
+                {
+                    "worker_provider": provider,
+                    "parent_session_id": parent_session_id,
+                    "delegation_depth": int(parent["delegation_depth"]) + 1,
+                },
+                project_id=project_id,
+                session_id=session_id,
+                conn=tx,
+            )
+            row = tx.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._row_to_session(row)
+
+    def transfer_director_lease(
+        self,
+        project_id: str,
+        old_session_id: str,
+        new_provider: str,
+        reason: str,
+        *,
+        new_pid: int | None = None,
+        require_old_stopped: bool = True,
+        rebind_task_id: str | None = None,
+        rebind_error_kind: ErrorKind | None = None,
+        rebind_error_message: str | None = None,
+        rebind_increment_retry: bool = False,
+        account_switch: bool = False,
+        pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+    ) -> SessionRecord:
+        """Atomically fence out old director, transfer lease, and optionally rebind active task."""
+        new_session_id = f"ses-{uuid.uuid4().hex[:12]}"
+        now_dt = datetime.now(timezone.utc)
+        now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        expires = (now_dt + timedelta(seconds=3600)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        owner_pid = new_pid if new_pid is not None else os.getpid()
+        owner_start_id = get_platform().process_start_id(owner_pid)
+
+        reason = sanitize_persisted_text(reason)
+        rebind_error_message = sanitize_persisted_text(rebind_error_message)
+
+        with self.transaction() as tx:
+            old_session = tx.execute(
+                "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
+                (old_session_id, project_id),
+            ).fetchone()
+            if not old_session:
+                raise StoreError(f"Old session not found: {old_session_id}")
+
+            lease = tx.execute(
+                "SELECT * FROM leases WHERE project_id = ?", (project_id,)
+            ).fetchone()
+            if not lease or lease["session_id"] != old_session_id:
+                raise FencingTokenError(
+                    f"Cannot transfer lease: {old_session_id} does not hold the current lease"
+                )
+
+            self._verify_fencing_tx(tx, project_id, old_session_id, int(lease["fencing_token"]))
+            if old_session["provider"] == "deliverable-restore":
+                raise LeaseConflictError("Refusing handover while deliverable restore is active")
+            if tx.execute(
+                "SELECT 1 FROM attempts WHERE session_id = ? AND status = 'running'", (old_session_id,)
+            ).fetchone() or tx.execute(
+                "SELECT 1 FROM sessions WHERE parent_session_id = ? AND role = 'worker' AND status = 'active'",
+                (old_session_id,),
+            ).fetchone():
+                raise LeaseConflictError("Refusing handover while an attempt or worker is active")
+            # Check both old child process AND (if different supervisor) old owner process!
+            old_child = lease["child_pid"] or old_session["child_pid"]
+            session_owner_pid = old_session["owner_pid"] or old_session["pid"]
+            old_owner = lease["owner_pid"] or lease["pid"] or session_owner_pid
+            if old_child is not None and get_platform().is_process_group_alive(old_child):
+                raise LeaseConflictError("Refusing handover while the previous child group is live")
+            self._verify_project_identity_tx(tx, project_id)
+            stale, stale_reason = self._is_lease_stale(lease, pid_alive_fn, session_owner_pid=session_owner_pid)
+            if not stale and not (
+                old_owner == os.getpid() == owner_pid
+                and compare_process_identity(lease["owner_start_id"], owner_start_id) is ProcessIdentity.MATCH
+            ):
+                raise LeaseConflictError("Refusing handover while director ownership is live or uncertain")
+
+            if stale and rebind_task_id is None:
+                self._reclaim_session_orphans_tx(tx, project_id, old_session_id, now, stale_reason, verify_only=True)
+
+            next_token = int(lease["fencing_token"]) + 1
+            tx.execute(
+                "UPDATE sessions SET status = 'handed_over', child_pid = NULL, updated_at = ? WHERE session_id = ?",
+                (now, old_session_id),
+            )
+            tx.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, project_id, provider, role, mode, parent_session_id,
+                    delegation_depth, fencing_token, status, pid, owner_pid, owner_start_id,
+                    child_pid, created_at, updated_at
+                ) VALUES (?, ?, ?, 'director', ?, ?, 0, ?, 'active', ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    new_session_id,
+                    project_id,
+                    new_provider,
+                    old_session["mode"],
+                    old_session_id,
+                    next_token,
+                    owner_pid,
+                    owner_pid,
+                    owner_start_id,
+                    now,
+                    now,
+                ),
+            )
+            tx.execute(
+                """
+                UPDATE leases
+                SET session_id = ?, provider = ?, fencing_token = ?, pid = ?,
+                    owner_pid = ?, owner_start_id = ?, child_pid = NULL,
+                    heartbeat_at = ?, acquired_at = ?, expires_at = ?, active = 1
+                WHERE project_id = ?
+                """,
+                (
+                    new_session_id,
+                    new_provider,
+                    next_token,
+                    owner_pid,
+                    owner_pid,
+                    owner_start_id,
+                    now,
+                    now,
+                    expires,
+                    project_id,
+                ),
+            )
+
+            tx.execute("UPDATE sessions SET permission_scope = ? WHERE session_id = ?",
+                       (old_session["permission_scope"], new_session_id))
+
+            # P1-03: Atomically rebind the task to the new session inside the SAME transaction!
+            if rebind_task_id is not None:
+                t_row = tx.execute(
+                    "SELECT * FROM tasks WHERE task_id = ? AND project_id = ?",
+                    (rebind_task_id, project_id),
+                ).fetchone()
+                if not t_row or t_row["session_id"] != old_session_id or t_row["role"] != Role.DIRECTOR.value:
+                    raise FencingTokenError("Transfer requires a director task owned by the previous lease")
+                self._check_task_not_canceled_tx(tx, t_row)
+                _validate_task_transition(t_row, TaskStatus.PENDING)
+                new_retry = int(t_row["retry_count"]) + (1 if rebind_increment_retry else 0)
+                tx.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'pending', session_id = ?, director_provider = ?,
+                        assigned_provider = ?, error_kind = COALESCE(?, error_kind),
+                        error_message = COALESCE(?, error_message), retry_count = ?, updated_at = ?
+                    WHERE task_id = ?
+                    """,
+                    (
+                        new_session_id,
+                        new_provider,
+                        new_provider,
+                        rebind_error_kind.value if rebind_error_kind else None,
+                        rebind_error_message or None,
+                        new_retry,
+                        now,
+                        rebind_task_id,
+                    ),
+                )
+                if account_switch:
+                    self._record_account_switch_tx(tx, t_row, new_provider, new_session_id)
+
+            self.append_event(
+                "lease.transferred",
+                "oksoko.core",
+                {
+                    "from_session": old_session_id,
+                    "from_provider": old_session["provider"],
+                    "to_session": new_session_id,
+                    "to_provider": new_provider,
+                    "fencing_token": next_token,
+                    "rebind_task_id": rebind_task_id,
+                    "reason": reason,
+                },
+                project_id=project_id,
+                session_id=new_session_id,
+                task_id=rebind_task_id,
+                conn=tx,
+            )
+            row = tx.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (new_session_id,)
+            ).fetchone()
+        return self._row_to_session(row)
+
+    def verify_director_lease(
+        self, project_id: str, session_id: str, fencing_token: int
+    ) -> None:
+        conn = self._connect()
+        try:
+            self._verify_fencing_tx(conn, project_id, session_id, fencing_token)
+        finally:
+            conn.close()
+
+    def release_session(self, session_id: str, status: str = "completed") -> None:
+        session = self.get_session(session_id)
+        if session is None or session.status != "active":
+            return
+        with self._startup_lock(session.project_id):
+            conn = self._connect()
+            try:
+                # Fence-check the session before sending signals. The writer
+                # transaction below rechecks which groups are still open.
+                row = conn.execute("SELECT status FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if row is None or row["status"] != "active":
+                    return
+                self._verify_execution_session_tx(conn, session_id)
+                self._stop_session_groups(conn, session_id)
+            finally:
+                conn.close()
+            self._release_stopped_session(session_id, status)
+
+    def _release_stopped_session(self, session_id: str, status: str) -> None:
+        now = utc_now_iso()
+        with self.transaction() as tx:
+            sess = tx.execute(
+                "SELECT project_id, role, status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if not sess or sess["status"] != "active":
+                return
+            self._verify_execution_session_tx(tx, session_id)
+            children = tx.execute(
+                "SELECT session_id FROM sessions WHERE parent_session_id = ? AND status = 'active'",
+                (session_id,),
+            ).fetchall()
+            session_ids = [session_id, *(child["session_id"] for child in children)]
+            self._stop_session_attempts_tx(tx, session_ids, verify_only=True)
+            for active_id in session_ids:
+                if active_id != session_id:
+                    tx.execute(
+                        "UPDATE sessions SET status = 'failed', child_pid = NULL, updated_at = ? WHERE session_id = ?",
+                        (now, active_id),
+                    )
+                tx.execute(
+                    "UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
+                    "finished_at = ? WHERE session_id = ? AND status = 'running'",
+                    (now, active_id),
+                )
+            placeholders = ",".join("?" for _ in session_ids)
+            open_tasks = tx.execute(
+                f"SELECT task_id, has_external_side_effects, permission_scope, idempotent, "
+                f"worktree_path, cancel_requested FROM tasks "
+                f"WHERE session_id IN ({placeholders}) AND status IN ('running', 'leased')",
+                tuple(session_ids),
+            ).fetchall()
+            for open_task in open_tasks:
+                had_attempt = tx.execute(
+                    "SELECT 1 FROM attempts WHERE task_id = ? LIMIT 1", (open_task["task_id"],)
+                ).fetchone() is not None
+                is_risky = (
+                    self._uncertain_launch_tx(tx, open_task["task_id"])
+                    or self._verified_attempt_tx(tx, open_task["task_id"])
+                    or open_task["worktree_path"] is not None
+                    or (
+                        had_attempt
+                        and (
+                            int(open_task["has_external_side_effects"]) == 1
+                            or (
+                                open_task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                                and int(open_task["idempotent"]) == 0
+                            )
+                        )
+                    )
+                )
+                closed_task_status = (
+                    TaskStatus.CANCELED.value
+                    if open_task["cancel_requested"]
+                    else TaskStatus.NEEDS_REVIEW.value
+                    if is_risky
+                    else TaskStatus.FAILED.value
+                )
+                tx.execute(
+                    "UPDATE tasks SET status = ?, error_kind = CASE WHEN error_kind = 'none' THEN 'process_error' ELSE error_kind END, "
+                    "error_message = COALESCE(error_message, ?), updated_at = ? WHERE task_id = ?",
+                    (closed_task_status, f"Session closed ({status}) while task was active", now, open_task["task_id"]),
+                )
+            tx.execute(
+                "UPDATE sessions SET status = ?, child_pid = NULL, updated_at = ? WHERE session_id = ?",
+                (status, now, session_id),
+            )
+            if sess["role"] == Role.DIRECTOR.value:
+                tx.execute(
+                    "UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ? AND session_id = ?",
+                    (sess["project_id"], session_id),
+                )
+            self.append_event(
+                "session.closed",
+                "oksoko.core",
+                {"status": status},
+                project_id=sess["project_id"],
+                session_id=session_id,
+                conn=tx,
+            )
+
+    def renew_execution_lease(self, session_id: str, ttl_seconds: int = 3600) -> None:
+        with self.transaction(busy_timeout_ms=HEARTBEAT_BUSY_TIMEOUT_MS) as tx:
+            session = self._verify_execution_session_tx(tx, session_id)
+            director_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session_id
+            now = datetime.now(timezone.utc)
+            expires = now + timedelta(seconds=ttl_seconds)
+            tx.execute(
+                "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE session_id = ?",
+                (now.strftime("%Y-%m-%dT%H:%M:%SZ"), expires.strftime("%Y-%m-%dT%H:%M:%SZ"), director_id),
+            )
+
+    def update_session_child_pid(self, session_id: str, child_pid: int | None) -> None:
+        """Compatibility entry point; only registered process groups may be attached."""
+        with self.transaction() as tx:
+            self._verify_execution_session_tx(tx, session_id)
+            running = tx.execute(
+                "SELECT * FROM attempts WHERE session_id = ? AND status = 'running' AND pid IS NOT NULL",
+                (session_id,),
+            ).fetchall()
+            if child_pid is not None:
+                if not any(attempt["pid"] == child_pid and attempt["process_start_id"] for attempt in running):
+                    raise FencingTokenError("A child process must be registered to an active attempt")
+            elif any(get_platform().is_process_group_alive(attempt["pgid"]) for attempt in running):
+                raise LeaseConflictError("Cannot clear a live child process")
+            tx.execute("UPDATE sessions SET child_pid = ? WHERE session_id = ?", (child_pid, session_id))
+            tx.execute("UPDATE leases SET child_pid = ? WHERE session_id = ?", (child_pid, session_id))
+
+    def update_session_pid(self, session_id: str, pid: int | None) -> None:
+        self.update_session_child_pid(session_id, pid)
+
+    def get_session(self, session_id: str) -> SessionRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            return self._row_to_session(row) if row else None
+        finally:
+            conn.close()
+
+    def reconcile_stale_leases(
+        self, pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+        *, project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Reconcile stale/expired leases AND orphaned running tasks/attempts per project without holding a global write lock during process termination."""
+        recovered: list[dict[str, Any]] = []
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        requested_project = project_id
+        conn = self._connect()
+        try:
+            active_leases = conn.execute(
+                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+                   LEFT JOIN sessions s ON s.session_id = l.session_id
+                   WHERE l.active = 1 AND (? IS NULL OR l.project_id = ?)""",
+                (requested_project, requested_project),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for lease in active_leases:
+            is_stale, reason = self._is_lease_stale(lease, pid_alive_fn=pid_alive_fn)
+            if not is_stale:
+                continue
+            project_id = lease["project_id"]
+            session_id = lease["session_id"]
+            # Stop running process groups outside the SQLite write lock first.
+            conn = self._connect()
+            try:
+                sess_rows = conn.execute(
+                    "SELECT session_id FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
+                    (project_id, session_id, session_id),
+                ).fetchall()
+                sids = [r["session_id"] for r in sess_rows] or [session_id]
+                ph = ",".join("?" for _ in sids)
+                running_atts = conn.execute(
+                    f"SELECT * FROM attempts WHERE session_id IN ({ph}) AND status = 'running'",
+                    sids,
+                ).fetchall()
+            finally:
+                conn.close()
+            try:
+                self._stop_attempt_groups(running_atts, 0.5)
+                with self.transaction() as tx:
+                    cur_lease = tx.execute(
+                        """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+                           LEFT JOIN sessions s ON s.session_id = l.session_id
+                           WHERE l.project_id = ? AND l.session_id = ? AND l.active = 1""",
+                        (project_id, session_id),
+                    ).fetchone()
+                    if not cur_lease:
+                        continue
+                    cur_stale, cur_reason = self._is_lease_stale(cur_lease, pid_alive_fn=pid_alive_fn)
+                    if not cur_stale:
+                        continue
+                    orphans = self._reclaim_session_orphans_tx(tx, project_id, session_id, now, cur_reason, verify_only=True)
+                    tx.execute(
+                        "UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ?",
+                        (project_id,),
+                    )
+                    info = {
+                        "project_id": project_id,
+                        "session_id": session_id,
+                        "stale_owner_pid": cur_lease["owner_pid"] or cur_lease["pid"],
+                        "reason": cur_reason,
+                        "orphaned_tasks": orphans,
+                    }
+                    recovered.append(info)
+                    self.append_event(
+                        "recovery.stale_lease_reconciled",
+                        "oksoko.core",
+                        info,
+                        project_id=project_id,
+                        session_id=session_id,
+                        conn=tx,
+                    )
+            except LeaseConflictError as exc:
+                self.append_event(
+                    "recovery.stale_lease_skipped",
+                    "oksoko.core",
+                    {"project_id": project_id, "session_id": session_id, "error": str(exc)},
+                    project_id=project_id,
+                    session_id=session_id,
+                )
+
+        # Reconcile any orphaned running tasks whose session is already closed/failed (per task)
+        conn = self._connect()
+        try:
+            stray_tasks = conn.execute(
+                """
+                SELECT t.task_id, t.project_id, t.session_id, t.has_external_side_effects,
+                       t.permission_scope, t.idempotent, t.worktree_path, t.cancel_requested
+                FROM tasks t
+                JOIN sessions s ON s.session_id = t.session_id
+                WHERE t.status IN ('running', 'leased') AND s.status != 'active'
+                  AND (? IS NULL OR t.project_id = ?)
+                """, (requested_project, requested_project),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        for st in stray_tasks:
+            conn = self._connect()
+            try:
+                stray_atts = conn.execute(
+                    "SELECT * FROM attempts WHERE session_id = ? AND status = 'running'",
+                    (st["session_id"],),
+                ).fetchall()
+            finally:
+                conn.close()
+            try:
+                for att in stray_atts:
+                    self._stop_attempt_group(att, 0.5)
+                with self.transaction() as tx:
+                    row = tx.execute(
+                        """
+                        SELECT t.task_id, t.project_id, t.session_id, t.has_external_side_effects,
+                               t.permission_scope, t.idempotent, t.worktree_path, t.cancel_requested
+                        FROM tasks t
+                        JOIN sessions s ON s.session_id = t.session_id
+                        WHERE t.task_id = ? AND t.session_id = ? AND t.status IN ('running', 'leased') AND s.status != 'active'
+                        """,
+                        (st["task_id"], st["session_id"]),
+                    ).fetchone()
+                    if not row:
+                        continue
+                    self._stop_session_attempts_tx(tx, [row["session_id"]], verify_only=True)
+                    is_risky = (
+                        self._uncertain_launch_tx(tx, row["task_id"])
+                        or self._verified_attempt_tx(tx, row["task_id"])
+                        or tx.execute(
+                            "SELECT 1 FROM attempts WHERE task_id = ? AND status = 'running' AND launch_authorized = 1",
+                            (row["task_id"],),
+                        ).fetchone()
+                        or row["worktree_path"] is not None or int(row["has_external_side_effects"]) == 1
+                        or (
+                            row["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                            and int(row["idempotent"]) == 0
+                        )
+                    )
+                    new_status = (TaskStatus.CANCELED.value if row["cancel_requested"] else
+                                  TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
+                    tx.execute(
+                        "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
+                        (new_status, "Recovered orphaned task from closed session", now, row["task_id"]),
+                    )
+                    tx.execute(
+                        "UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
+                        "error_kind = 'process_error', finished_at = ? WHERE task_id = ? AND status = 'running'",
+                        (now, row["task_id"]),
+                    )
+                    recovered.append(
+                        {
+                            "project_id": row["project_id"],
+                            "session_id": row["session_id"],
+                            "reason": "orphaned_task_closed_session",
+                            "orphaned_tasks": [row["task_id"]],
+                        }
+                    )
+            except LeaseConflictError as exc:
+                self.append_event(
+                    "recovery.orphan_task_skipped",
+                    "oksoko.core",
+                    {"task_id": st["task_id"], "session_id": st["session_id"], "error": str(exc)},
+                    project_id=st["project_id"],
+                    session_id=st["session_id"],
+                    task_id=st["task_id"],
+                )
+        return recovered
+
+    # --- Tasks, Cross-Process Cancel & Attempts ---
+
+    @staticmethod
+    def _decode_execution_spec(raw: str | None) -> dict[str, Any] | None:
+        try:
+            spec = json.loads(raw) if raw else None
+        except (ValueError, RecursionError):
+            return None
+        return spec if isinstance(spec, dict) else None
+
+    @staticmethod
+    def _verified_attempt_tx(tx: sqlite3.Connection, task_id: str) -> bool:
+        attempt = tx.execute(
+            """SELECT a.status, a.completion_verified FROM attempts a
+               JOIN tasks t ON t.task_id = a.task_id AND t.session_id = a.session_id
+                          AND t.assigned_provider = a.provider
+               WHERE a.task_id = ? ORDER BY a.rowid DESC LIMIT 1""",
+            (task_id,),
+        ).fetchone()
+        return bool(attempt and attempt["status"] == "succeeded" and attempt["completion_verified"])
+
+    def _team_evidence_tx(
+        self, tx: sqlite3.Connection, task: sqlite3.Row,
+    ) -> list[tuple[dict[str, Any], sqlite3.Row | None]] | None:
+        spec = self._decode_execution_spec(task["execution_spec_json"])
+        plan = team_recipe(spec)
+        if plan is None or spec is None or spec["allow_paid_api_fallback"] or (
+            spec["idempotent"] != bool(task["idempotent"])
+            or spec["has_external_side_effects"] != bool(task["has_external_side_effects"])
+            or (spec.get("working_dir") is not None and spec["working_dir"] != task["working_dir"])
+            or (
+                spec.get("working_subdir") is not None
+                and (not isinstance(spec["working_subdir"], str) or "\x00" in spec["working_subdir"])
+            )
+        ):
+            return None
+        children = tx.execute("SELECT * FROM tasks WHERE parent_task_id = ?", (task["task_id"],)).fetchall()
+        if any(child["role"] != Role.WORKER.value or child["mode"] != Mode.TEAM.value
+               or child["project_id"] != task["project_id"] for child in children):
+            return None
+        by_key = {child["idempotency_key"]: child for child in children}
+        recipe = {team_worker_key(task["task_id"], index, item.get("idempotency_key")): item
+                  for index, item in enumerate(plan)}
+        if len(recipe) != len(plan) or by_key.keys() - recipe.keys():
+            return None
+        for key, item in recipe.items():
+            child = by_key.get(key)
+            if not scope_allows(PermissionScope(task["permission_scope"]), PermissionScope(item["permission_scope"])):
+                return None
+            if child is None:
+                continue
+            child_spec = self._decode_execution_spec(child["execution_spec_json"])
+            requested = (child_spec.get("requested_provider") if child_spec is not None else
+                         child["assigned_provider"] if item.get("provider") is not None else None)
+            if (
+                (child_spec and (child_spec.get("allow_paid_api_fallback") or child_spec.get("subtasks")))
+                or child["description"] != item["description"] or child["permission_scope"] != item["permission_scope"]
+                or bool(child["mandatory"]) != item["mandatory"]
+                or bool(child["idempotent"]) != item["idempotent"]
+                or bool(child["has_external_side_effects"]) != (
+                    item["has_external_side_effects"] or bool(task["has_external_side_effects"])
+                )
+                or child["acceptance_criteria"] != (item.get("acceptance_criteria") or "")
+                or child["working_dir"] != task["working_dir"] or child["priority"] != task["priority"]
+                or requested != item.get("provider")
+                or (item.get("timeout_seconds") is not None and child["timeout_seconds"] != item["timeout_seconds"])
+            ):
+                return None
+        if any(child["status"] == TaskStatus.SUCCEEDED.value
+               and not self._verified_attempt_tx(tx, child["task_id"]) for child in children):
+            return None
+        return [(item, by_key.get(key)) for key, item in recipe.items()]
+
+    def _team_ready_tx(self, tx: sqlite3.Connection, task: sqlite3.Row) -> bool:
+        if task["role"] != Role.DIRECTOR.value or task["mode"] != Mode.TEAM.value:
+            return True
+        evidence = self._team_evidence_tx(tx, task)
+        return evidence is not None and all(
+            not item["mandatory"] if child is None else team_worker_gate(
+                TaskStatus(child["status"]), mandatory=item["mandatory"], retained=bool(child["worktree_path"]),
+            ) is None for item, child in evidence
+        )
+
+    def settle_interrupted_team(self, project_id: str, task_id: str) -> TaskRecord | None:
+        """Project a persisted child stop onto an idle director without dispatching anything."""
+        with self.transaction() as tx:
+            task = tx.execute(
+                """SELECT t.* FROM tasks t JOIN sessions s ON s.session_id = t.session_id
+                   WHERE t.task_id = ? AND t.project_id = ? AND t.role = 'director' AND t.mode = 'team'
+                     AND t.status IN ('pending', 'paused_quota', 'blocked') AND t.cancel_requested = 0
+                     AND s.status != 'active'
+                     AND NOT EXISTS (SELECT 1 FROM leases WHERE project_id = t.project_id AND active = 1)
+                     AND NOT EXISTS (SELECT 1 FROM attempts WHERE task_id = t.task_id AND status = 'running')""",
+                (task_id, project_id),
+            ).fetchone()
+            if task is None:
+                return None
+            evidence = self._team_evidence_tx(tx, task)
+            if evidence is None:
+                status, error = TaskStatus.NEEDS_REVIEW, ErrorKind.PROCESS_ERROR
+                reason = "TEAM recipe or worker completion requires manual review"
+            else:
+                for item, child in evidence:
+                    if child is None:
+                        if item["mandatory"]:
+                            return None
+                        continue
+                    state = TaskStatus(child["status"])
+                    status = team_worker_gate(state, mandatory=item["mandatory"], retained=bool(child["worktree_path"]))
+                    if status is None:
+                        continue
+                    if (state in (TaskStatus.PENDING, TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED)
+                            and not child["worktree_path"]):
+                        return None
+                    error = ErrorKind.CANCELED if status == TaskStatus.CANCELED else ErrorKind(child["error_kind"])
+                    if error == ErrorKind.NONE:
+                        error = ErrorKind.PROCESS_ERROR
+                    reason = f"Recovered persisted worker outcome: {child['task_id']}={state.value}"
+                    break
+                else:
+                    return None
+            tx.execute(
+                "UPDATE tasks SET status = ?, error_kind = ?, error_message = ?, next_retry_at = NULL, updated_at = ? "
+                "WHERE task_id = ?", (status.value, error.value, reason, utc_now_iso(), task_id),
+            )
+            self.append_event(
+                "recovery.team_settled", "oksoko.core", {"status": status.value, "reason": reason},
+                project_id=project_id, session_id=task["session_id"], task_id=task_id, conn=tx,
+            )
+            return self._row_to_task(tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone())
+
+    def completion_verified(self, task_id: str, *, before_dispatch: bool = False) -> bool:
+        with self.transaction() as tx:
+            task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return bool(task and self._team_ready_tx(tx, task)
+                        and (before_dispatch or self._verified_attempt_tx(tx, task_id)))
+
+    def block_prompt_replay(self, project_id: str, task_id: str, *, reason: str) -> None:
+        """Record prompt review on an idle director before any new dispatch."""
+        clean_reason = sanitize_persisted_text(reason)
+        with self.transaction() as tx:
+            row = tx.execute(
+                """SELECT t.* FROM tasks t JOIN sessions s ON s.session_id = t.session_id
+                   WHERE t.project_id = ? AND t.task_id = ? AND t.role = 'director'
+                     AND t.status IN ('pending', 'paused_quota', 'blocked') AND t.cancel_requested = 0
+                     AND s.status != 'active'
+                     AND NOT EXISTS (SELECT 1 FROM leases WHERE project_id = t.project_id AND active = 1)
+                     AND NOT EXISTS (SELECT 1 FROM attempts WHERE task_id = t.task_id AND status = 'running')""",
+                (project_id, task_id),
+            ).fetchone()
+            if row is None or (row["status"] == TaskStatus.BLOCKED.value and row["error_message"] == clean_reason):
+                return
+            _validate_task_transition(row, TaskStatus.BLOCKED)
+            tx.execute(
+                """UPDATE tasks SET status = 'blocked', error_kind = 'process_error', error_message = ?,
+                   next_retry_at = NULL, updated_at = ? WHERE task_id = ?""",
+                (clean_reason, utc_now_iso(), task_id),
+            )
+            self.append_event(
+                "recovery.prompt_resubmission_required", "oksoko.core", {"reason": clean_reason},
+                project_id=project_id, task_id=task_id, session_id=row["session_id"], conn=tx,
+            )
+
+    def quarantine_legacy_team(
+        self, task_id: str, project_id: str, *,
+        reason: str = "TEAM recipe or worker completion requires manual review",
+    ) -> TaskRecord | None:
+        """Record review for an idle director without changing active or terminal work."""
+        reason = sanitize_persisted_text(reason)
+        with self.transaction() as tx:
+            updated = tx.execute(
+                """UPDATE tasks SET status = 'needs_review', error_kind = 'process_error',
+                   error_message = ?, next_retry_at = NULL, updated_at = ?
+                   WHERE task_id = ? AND project_id = ? AND role = 'director' AND mode = 'team'
+                     AND status IN ('pending', 'paused_quota', 'blocked') AND cancel_requested = 0
+                     AND session_id NOT IN (SELECT session_id FROM sessions WHERE status = 'active')
+                     AND NOT EXISTS (SELECT 1 FROM leases WHERE project_id = tasks.project_id AND active = 1)
+                     AND NOT EXISTS (SELECT 1 FROM attempts WHERE task_id = tasks.task_id AND status = 'running')""",
+                (reason, utc_now_iso(), task_id, project_id),
+            )
+            if not updated.rowcount:
+                return None
+            row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            self.append_event(
+                "recovery.team_review", "oksoko.core", {"reason": reason},
+                project_id=project_id, task_id=task_id, session_id=row["session_id"], conn=tx,
+            )
+            return self._row_to_task(row)
+
+    def _row_to_task(self, row: sqlite3.Row) -> TaskRecord:
+        spec_raw = row["execution_spec_json"] if "execution_spec_json" in row.keys() else None
+        spec = self._decode_execution_spec(spec_raw)
+        return TaskRecord(
+            task_id=row["task_id"],
+            project_id=row["project_id"],
+            session_id=row["session_id"],
+            parent_task_id=row["parent_task_id"],
+            director_provider=row["director_provider"],
+            assigned_provider=row["assigned_provider"],
+            role=Role(row["role"]),
+            mode=Mode(row["mode"]),
+            priority=TaskPriority(row["priority"]),
+            permission_scope=PermissionScope(row["permission_scope"]),
+            description=row["description"],
+            acceptance_criteria=row["acceptance_criteria"],
+            working_dir=row["working_dir"],
+            status=TaskStatus(row["status"]),
+            idempotency_key=row["idempotency_key"],
+            timeout_seconds=int(row["timeout_seconds"]),
+            retry_budget=int(row["retry_budget"]),
+            retry_count=int(row["retry_count"]),
+            has_external_side_effects=bool(row["has_external_side_effects"]),
+            next_retry_at=row["next_retry_at"],
+            result_summary=row["result_summary"],
+            error_kind=ErrorKind(row["error_kind"]),
+            error_message=row["error_message"],
+            worktree_path=row["worktree_path"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            cancel_requested=bool(row["cancel_requested"]) if "cancel_requested" in row.keys() else False,
+            execution_spec=spec,
+            idempotent=bool(row["idempotent"]) if "idempotent" in row.keys() else False,
+            mandatory=bool(row["mandatory"]) if "mandatory" in row.keys() else True,
+            deliverable_path=row["deliverable_path"] if "deliverable_path" in row.keys() else None,
+            account_switch=json.loads(row["account_switch_json"]) if row["account_switch_json"] else None,
+        )
+
+    def find_task_by_idempotency_key(
+        self, project_id: str, idempotency_key: str
+    ) -> TaskRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND idempotency_key = ?",
+                (project_id, idempotency_key),
+            ).fetchone()
+            return self._row_to_task(row) if row else None
+        finally:
+            conn.close()
+
+    def task_status_by_key(self, project_id: str, key: str) -> tuple[TaskRecord | None, bool]:
+        """Read the exact task alongside its current fenced owner in one snapshot."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """SELECT t.*, l.active AS lease_active, l.owner_pid, l.owner_start_id, l.pid,
+                          COALESCE(d.owner_pid, d.pid) AS session_owner_pid
+                   FROM tasks t
+                   JOIN sessions s ON s.session_id = t.session_id
+                   LEFT JOIN leases l ON l.project_id = t.project_id AND s.status = 'active'
+                     AND l.session_id = COALESCE(s.parent_session_id, s.session_id)
+                     AND l.fencing_token = s.fencing_token AND l.active = 1
+                   LEFT JOIN sessions d ON d.session_id = l.session_id
+                   WHERE t.project_id = ? AND t.idempotency_key = ?""", (project_id, key),
+            ).fetchone()
+            if row is None:
+                return None, False
+            return self._row_to_task(row), bool(row["lease_active"] and not self._is_lease_stale(row)[0])
+        finally:
+            conn.close()
+
+    def _claim_team_keys(self, tx: sqlite3.Connection, project_id: str, parent_id: str,
+                         parent_key: str, execution_spec: dict[str, Any] | None) -> None:
+        recipe = team_recipe(execution_spec)
+        if recipe is None:
+            raise TaskAdmissionError("Invalid TEAM execution recipe")
+        keys = [team_worker_key(parent_id, index, item.get("idempotency_key"))
+                for index, item in enumerate(recipe)]
+        if parent_key in keys or len(set(keys)) != len(keys):
+            raise TaskAdmissionError("TEAM task idempotency keys must be distinct")
+        for key in keys:
+            task = tx.execute(
+                "SELECT role, parent_task_id FROM tasks WHERE project_id = ? AND idempotency_key = ?",
+                (project_id, key),
+            ).fetchone()
+            if task is not None and (task["role"] != Role.WORKER.value or task["parent_task_id"] != parent_id):
+                raise TaskAdmissionError("TEAM worker idempotency key belongs to a different task")
+            tx.execute("INSERT INTO team_key_claims VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                       (project_id, key, parent_id))
+            claim = tx.execute(
+                "SELECT parent_task_id FROM team_key_claims WHERE project_id = ? AND idempotency_key = ?",
+                (project_id, key),
+            ).fetchone()
+            if claim["parent_task_id"] != parent_id:
+                raise TaskAdmissionError("TEAM worker idempotency key is reserved by a different task")
+
+    def create_task(
+        self,
+        *,
+        project_id: str,
+        session_id: str,
+        director_provider: str,
+        assigned_provider: str,
+        role: Role,
+        mode: Mode,
+        description: str,
+        working_dir: str,
+        parent_task_id: str | None = None,
+        priority: TaskPriority = TaskPriority.NORMAL,
+        permission_scope: PermissionScope = PermissionScope.READ_ONLY,
+        acceptance_criteria: str = "",
+        idempotency_key: str | None = None,
+        timeout_seconds: int = 600,
+        retry_budget: int = 2,
+        has_external_side_effects: bool = False,
+        idempotent: bool = False,
+        mandatory: bool = True,
+        execution_spec: dict[str, Any] | None = None,
+        worktree_path: str | None = None,
+    ) -> tuple[TaskRecord, bool]:
+        """Create a task idempotently. Returns (task, created_new)."""
+        validate_task_timeout(timeout_seconds)
+        if timeout_seconds is None or type(retry_budget) is not int or not 0 <= retry_budget <= MAX_SQLITE_INTEGER:
+            raise ValueError("Invalid task timeout or retry budget")
+        if not isinstance(working_dir, str) or not working_dir or "\x00" in working_dir:
+            raise TaskAdmissionError("Invalid task working directory")
+        idem = idempotency_key or f"idem-{uuid.uuid4().hex[:16]}"
+        task_id = f"tsk-{uuid.uuid4().hex[:12]}"
+        now = utc_now_iso()
+        safe_desc = redact_secrets(description)
+        safe_criteria = redact_secrets(acceptance_criteria)
+        clean_spec = sanitize_execution_spec(execution_spec, working_dir=working_dir)
+        spec_json = json.dumps(clean_spec, sort_keys=True) if clean_spec is not None else None
+
+        with self.transaction() as tx:
+            session = self._verify_execution_session_tx(tx, session_id)
+            if session["project_id"] != project_id or session["role"] != role.value:
+                raise FencingTokenError("Task does not match its execution session")
+            if not scope_allows(PermissionScope(session["permission_scope"]), permission_scope):
+                raise FencingTokenError("Task scope exceeds its execution session authorization")
+            if role == Role.DIRECTOR and parent_task_id is not None:
+                raise FencingTokenError("Director task cannot have a worker parent")
+            if role == Role.WORKER and parent_task_id is not None:
+                parent = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (parent_task_id,)).fetchone()
+                if (not parent or parent["session_id"] != session["parent_session_id"]
+                        or parent["role"] != Role.DIRECTOR.value):
+                    raise FencingTokenError("Worker task is not bound to the active parent")
+                self._check_task_not_canceled_tx(tx, parent)
+                if not scope_allows(PermissionScope(parent["permission_scope"]), permission_scope):
+                    raise FencingTokenError("Worker scope exceeds its parent task authorization")
+                if parent["has_external_side_effects"] and not has_external_side_effects:
+                    raise FencingTokenError("Worker side-effect policy is weaker than its parent")
+            claim = tx.execute(
+                "SELECT parent_task_id FROM team_key_claims WHERE project_id = ? AND idempotency_key = ?",
+                (project_id, idem),
+            ).fetchone()
+            if claim is not None and (role != Role.WORKER or claim["parent_task_id"] != parent_task_id):
+                raise TaskAdmissionError("Idempotency key is reserved for a TEAM worker")
+            recipe = self._decode_execution_spec(spec_json)
+            is_team_recipe = role == Role.DIRECTOR and mode == Mode.TEAM and team_recipe(recipe) is not None
+            existing = tx.execute(
+                "SELECT * FROM tasks WHERE project_id = ? AND idempotency_key = ?",
+                (project_id, idem),
+            ).fetchone()
+            if existing:
+                existing_spec = self._decode_execution_spec(existing["execution_spec_json"])
+                fields = (
+                    safe_desc,
+                    safe_criteria,
+                    _execution_spec_free_text_json(recipe),
+                    existing["description"],
+                    existing["acceptance_criteria"],
+                    _execution_spec_free_text_json(existing_spec),
+                )
+                if any(field and REDACTION_PREFIX in field for field in fields):
+                    raise TaskAdmissionError("Stored prompt needs manual review before another execution")
+                compatible_spec = existing_spec == recipe
+                if (role == Role.DIRECTOR and existing_spec is not None and recipe is not None
+                        and recipe.get("version") == 1 and existing_spec.get("version", 1) == 1):
+                    compatible_spec = compatible_spec or _legacy_director_recipe(existing_spec, existing) == recipe
+                elif role == Role.WORKER and existing_spec is None and recipe is not None:
+                    compatible_spec = recipe in (
+                        {"requested_provider": None}, {"requested_provider": existing["assigned_provider"]},
+                    )
+                if (existing["role"] != role.value or existing["parent_task_id"] != parent_task_id
+                    or existing["mode"] != mode.value or existing["permission_scope"] != permission_scope.value
+                    or existing["description"] != safe_desc or existing["acceptance_criteria"] != safe_criteria
+                    or existing["priority"] != priority.value or existing["working_dir"] != working_dir
+                    or existing["timeout_seconds"] != timeout_seconds
+                    or (existing["execution_spec_json"] is not None and existing_spec is None)
+                    or not compatible_spec
+                    or bool(existing["has_external_side_effects"]) != has_external_side_effects
+                    or bool(existing["idempotent"]) != idempotent
+                    or bool(existing["mandatory"]) != mandatory):
+                    raise TaskAdmissionError("Idempotency key is bound to a different task")
+                if is_team_recipe:
+                    self._claim_team_keys(tx, project_id, existing["task_id"], idem, recipe)
+                return self._row_to_task(existing), False
+
+            tx.execute(
+                """
+                INSERT INTO tasks(
+                    task_id, project_id, session_id, parent_task_id, director_provider,
+                    assigned_provider, role, mode, priority, permission_scope,
+                    description, acceptance_criteria, working_dir, status,
+                    idempotency_key, timeout_seconds, retry_budget, retry_count,
+                    has_external_side_effects, idempotent, mandatory, cancel_requested,
+                    execution_spec_json, deliverable_path,
+                    next_retry_at, result_summary,
+                    error_kind, error_message, worktree_path, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, 0, ?, NULL, NULL, NULL, 'none', NULL, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    project_id,
+                    session_id,
+                    parent_task_id,
+                    director_provider,
+                    assigned_provider,
+                    role.value,
+                    mode.value,
+                    priority.value,
+                    permission_scope.value,
+                    safe_desc,
+                    safe_criteria,
+                    working_dir,
+                    TaskStatus.PENDING.value,
+                    idem,
+                    timeout_seconds,
+                    retry_budget,
+                    int(has_external_side_effects),
+                    int(idempotent),
+                    int(mandatory),
+                    spec_json,
+                    worktree_path,
+                    now,
+                    now,
+                ),
+            )
+            if is_team_recipe:
+                self._claim_team_keys(tx, project_id, task_id, idem, recipe)
+            self.append_event(
+                "task.created",
+                director_provider,
+                {
+                    "assigned_provider": assigned_provider,
+                    "role": role.value,
+                    "mode": mode.value,
+                    "priority": priority.value,
+                    "permission_scope": permission_scope.value,
+                    "idempotency_key": idem,
+                    "mandatory": mandatory,
+                },
+                project_id=project_id,
+                session_id=session_id,
+                task_id=task_id,
+                conn=tx,
+            )
+            row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_task(row), True
+
+    def transition_task(
+        self,
+        task_id: str,
+        new_status: TaskStatus,
+        *,
+        assigned_provider: str | None = None,
+        session_id: str | None = None,
+        director_provider: str | None = None,
+        result_summary: str | None = None,
+        error_kind: ErrorKind | None = None,
+        error_message: str | None = None,
+        next_retry_at: str | None = None,
+        increment_retry: bool = False,
+        account_switch: bool = False,
+        worktree_path: str | None = None,
+        clear_worktree: bool = False,
+        completion_checkpoint: CheckpointRecord | None = None,
+        deliverable_path: str | None = None,
+        expected_session_id: str | None = None,
+        expected_fencing_token: int | None = None,
+    ) -> TaskRecord:
+        now = utc_now_iso()
+        clean_result = sanitize_persisted_text(result_summary)
+        clean_error = sanitize_persisted_text(error_message)
+        checkpoint_values = self._checkpoint_values(completion_checkpoint) if completion_checkpoint else None
+        with self.transaction() as tx:
+            row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                raise StoreError(f"Task not found: {task_id}")
+            if expected_session_id is None or expected_fencing_token is None:
+                raise FencingTokenError("Task transition requires director fencing credentials")
+            self._verify_fencing_tx(tx, row["project_id"], expected_session_id, expected_fencing_token)
+            execution = self._verify_execution_session_tx(tx, session_id or row["session_id"])
+            director_id = (execution["parent_session_id"] if execution["role"] == Role.WORKER.value
+                           else execution["session_id"])
+            if director_id != expected_session_id or execution["role"] != row["role"]:
+                raise FencingTokenError("Task transition targets another execution session")
+            current = TaskStatus(row["status"])
+            if session_id and session_id != row["session_id"]:
+                previous = tx.execute("SELECT status FROM sessions WHERE session_id = ?",
+                                      (row["session_id"],)).fetchone()
+                if (previous and previous["status"] == "active") or current not in (
+                    TaskStatus.PENDING, TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED,
+                ):
+                    raise FencingTokenError("Task cannot be rebound from its current execution")
+            if new_status != TaskStatus.CANCELED:
+                self._check_task_not_canceled_tx(tx, row)
+            _validate_task_transition(row, new_status)
+            if current == new_status and not VALID_TASK_TRANSITIONS[current]:
+                return self._row_to_task(row)
+            if tx.execute(
+                "SELECT 1 FROM attempts WHERE task_id = ? AND status = 'running'", (task_id,),
+            ).fetchone():
+                raise LeaseConflictError("Task has an open execution attempt")
+            if new_status == TaskStatus.SUCCEEDED and (
+                not self._verified_attempt_tx(tx, task_id) or not self._team_ready_tx(tx, row)
+            ):
+                raise StoreError("Task lacks verified completion evidence")
+            discarded_agy_worktree = (
+                clear_worktree and current == new_status == TaskStatus.RUNNING
+                and is_agy_provider_name(row["assigned_provider"]) and row["worktree_path"] is not None
+                and not os.path.lexists(row["worktree_path"])
+                and not self._uncertain_launch_tx(tx, task_id)
+            )
+            if clear_worktree and not discarded_agy_worktree and (
+                                   new_status not in (TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED)
+                                   or tx.execute(
+                                       "SELECT 1 FROM attempts WHERE task_id = ? AND launch_authorized = 1",
+                                       (task_id,),
+                                   ).fetchone()):
+                raise StoreError("Cannot clear the path of a retained or launched worktree")
+            if completion_checkpoint is not None:
+                cp = completion_checkpoint
+                if (new_status != TaskStatus.SUCCEEDED or row["role"] != Role.DIRECTOR.value
+                        or cp.project_id != row["project_id"] or cp.task_id != task_id
+                        or cp.session_id != expected_session_id or cp.director_provider != row["assigned_provider"]):
+                    raise FencingTokenError("Completion checkpoint is outside the executing task")
+                self._insert_checkpoint_tx(tx, checkpoint_values, pending=True)
+            new_retry = int(row["retry_count"]) + (1 if increment_retry else 0)
+            tx.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    assigned_provider = COALESCE(?, assigned_provider),
+                    session_id = COALESCE(?, session_id),
+                    director_provider = COALESCE(?, director_provider),
+                    result_summary = COALESCE(?, result_summary),
+                    error_kind = COALESCE(?, error_kind),
+                    error_message = ?,
+                    next_retry_at = ?,
+                    retry_count = ?,
+                    worktree_path = CASE WHEN ? THEN NULL ELSE COALESCE(?, worktree_path) END,
+                    deliverable_path = COALESCE(?, deliverable_path),
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    new_status.value,
+                    assigned_provider,
+                    session_id,
+                    director_provider,
+                    clean_result,
+                    error_kind.value if error_kind is not None else None,
+                    None if new_status == TaskStatus.SUCCEEDED else (
+                        clean_error if clean_error is not None else row["error_message"]
+                    ),
+                    next_retry_at,
+                    new_retry,
+                    clear_worktree,
+                    worktree_path,
+                    deliverable_path,
+                    now,
+                    task_id,
+                ),
+            )
+            self.append_event(
+                "task.transitioned",
+                assigned_provider or row["assigned_provider"],
+                {
+                    "from": current.value,
+                    "to": new_status.value,
+                    "error_kind": error_kind.value if error_kind else row["error_kind"],
+                    "retry_count": new_retry,
+                },
+                project_id=row["project_id"],
+                session_id=session_id or row["session_id"],
+                task_id=task_id,
+                conn=tx,
+            )
+            if account_switch and assigned_provider and assigned_provider != row["assigned_provider"]:
+                self._record_account_switch_tx(tx, row, assigned_provider, session_id or row["session_id"])
+            updated = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_task(updated)
+
+    def _record_account_switch_tx(
+        self, tx: sqlite3.Connection, task: sqlite3.Row, target: str, session_id: str,
+    ) -> None:
+        switch = {"from": task["assigned_provider"], "to": target}
+        tx.execute("UPDATE tasks SET account_switch_json = ? WHERE task_id = ?",
+                   (json.dumps(switch), task["task_id"]))
+        self.append_event(
+            "task.account_switched", "oksoko.core", switch, project_id=task["project_id"],
+            session_id=session_id, task_id=task["task_id"], conn=tx,
+        )
+
+    def request_task_cancel(self, task_id: str, *, project_id: str | None = None) -> TaskRecord:
+        """Order durable cancellation against the project's pending gate release."""
+        task = self.get_task(task_id)
+        if task is None:
+            raise StoreError(f"Task not found: {task_id}")
+        if project_id is not None and task.project_id != project_id:
+            raise FencingTokenError(f"Task {task_id} does not belong to project {project_id}")
+        with self._startup_lock(task.project_id):
+            return self._request_task_cancel_locked(task_id, project_id=project_id)
+
+    def _request_task_cancel_locked(self, task_id: str, *, project_id: str | None) -> TaskRecord:
+        now = utc_now_iso()
+        with self.transaction() as tx:
+            row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not row:
+                raise StoreError(f"Task not found: {task_id}")
+            if project_id is not None and row["project_id"] != project_id:
+                raise FencingTokenError(
+                    f"Task {task_id} does not belong to project {project_id}"
+                )
+            if row["status"] in (
+                TaskStatus.SUCCEEDED.value,
+                TaskStatus.FAILED.value,
+                TaskStatus.CANCELED.value,
+            ):
+                return self._row_to_task(row)
+            tx.execute(
+                """UPDATE tasks SET cancel_requested = 1, updated_at = ?
+                   WHERE (task_id = ? OR parent_task_id = ?)
+                     AND status NOT IN ('succeeded', 'failed', 'canceled')""",
+                (now, task_id, task_id),
+            )
+            self.append_event(
+                "task.cancel_requested",
+                "oksoko.cli",
+                {"task_id": task_id},
+                project_id=row["project_id"],
+                session_id=row["session_id"],
+                task_id=task_id,
+                conn=tx,
+            )
+            updated = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+        return self._row_to_task(updated)
+
+    def finalize_task_cancel(self, task_id: str) -> TaskRecord:
+        now = utc_now_iso()
+        with self.transaction() as tx:
+            task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not task or not task["cancel_requested"]:
+                raise StoreError("Task cancellation was not requested")
+            attempts = tx.execute(
+                """SELECT a.* FROM attempts a JOIN tasks t ON t.task_id = a.task_id
+                   WHERE (t.task_id = ? OR t.parent_task_id = ?) AND a.status = 'running'
+                     AND t.cancel_requested = 1""",
+                (task_id, task_id),
+            ).fetchall()
+            for attempt in attempts:
+                self._stop_attempt_group(attempt, 0, verify_only=True)
+            groups = {attempt["pgid"] or attempt["pid"] for attempt in attempts}
+            children = tx.execute(
+                """SELECT DISTINCT s.child_pid FROM sessions s JOIN tasks t ON s.session_id = t.session_id
+                   WHERE (t.task_id = ? OR t.parent_task_id = ?) AND t.cancel_requested = 1
+                     AND s.child_pid IS NOT NULL""", (task_id, task_id),
+            ).fetchall()
+            for row in children:
+                pid = row["child_pid"]
+                if pid not in groups and get_platform().is_process_group_alive(pid):
+                    raise LeaseConflictError(f"Cannot verify ownership of legacy process group {pid}")
+            for attempt in attempts:
+                tx.execute(
+                    """UPDATE attempts SET status = 'canceled', error_kind = 'canceled',
+                       completion_verified = 0, finished_at = ? WHERE attempt_id = ?""",
+                    (now, attempt["attempt_id"]),
+                )
+                group = attempt["pgid"] or attempt["pid"]
+                tx.execute("UPDATE sessions SET child_pid = NULL WHERE session_id = ? AND child_pid = ?",
+                           (attempt["session_id"], group))
+                tx.execute("UPDATE leases SET child_pid = NULL WHERE session_id = ? AND child_pid = ?",
+                           (attempt["session_id"], group))
+            tx.execute(
+                """UPDATE tasks SET status = 'canceled', error_kind = 'canceled',
+                   error_message = 'Canceled by user', updated_at = ?
+                   WHERE (task_id = ? OR parent_task_id = ?)
+                     AND cancel_requested = 1
+                     AND status IN ('pending', 'leased', 'running', 'paused_quota', 'blocked', 'needs_review')""",
+                (now, task_id, task_id),
+            )
+            return self._row_to_task(tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone())
+
+    def is_task_cancel_requested(self, task_id: str) -> bool:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT cancel_requested, status, parent_task_id FROM tasks WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return False
+            if int(row["cancel_requested"]) == 1 or row["status"] == TaskStatus.CANCELED.value:
+                return True
+            if row["parent_task_id"]:
+                prow = conn.execute(
+                    "SELECT cancel_requested, status FROM tasks WHERE task_id = ?",
+                    (row["parent_task_id"],),
+                ).fetchone()
+                if prow and (
+                    int(prow["cancel_requested"]) == 1 or prow["status"] == TaskStatus.CANCELED.value
+                ):
+                    return True
+            return False
+        finally:
+            conn.close()
+
+    def stop_canceled_task_processes(self, task_id: str, grace_seconds: float) -> None:
+        conn = self._connect()
+        try:
+            attempts = conn.execute(
+                """SELECT a.* FROM attempts a JOIN tasks t ON a.task_id = t.task_id
+                   WHERE (t.task_id = ? OR t.parent_task_id = ?) AND a.status = 'running'
+                     AND t.cancel_requested = 1""",
+                (task_id, task_id),
+            ).fetchall()
+        finally:
+            conn.close()
+        self._stop_attempt_groups(attempts, grace_seconds)
+
+    def is_pid_in_active_worker_tree(self, pids: list[int]) -> bool:
+        """Return True if any PID/PGID in `pids` matches an active running WORKER attempt."""
+        clean = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
+        if not clean:
+            return False
+        ph = ",".join("?" for _ in clean)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                f"""SELECT 1 FROM attempts a
+                    JOIN sessions s ON s.session_id = a.session_id
+                    WHERE a.status = 'running' AND s.role = 'worker'
+                      AND (a.pid IN ({ph}) OR a.pgid IN ({ph}))
+                    LIMIT 1""",
+                (*clean, *clean),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def get_active_attempt_pgids(self, task_id: str) -> list[int]:
+        """Return all active running PGIDs/PIDs for `task_id` and its child tasks."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT a.pgid, a.pid
+                FROM attempts a
+                JOIN tasks t ON t.task_id = a.task_id
+                WHERE (t.task_id = ? OR t.parent_task_id = ?) AND a.status = 'running'
+                """,
+                (task_id, task_id),
+            ).fetchall()
+            pgids: list[int] = []
+            for r in rows:
+                g = r["pgid"] if r["pgid"] is not None else r["pid"]
+                if g is not None and g > 0 and g not in pgids:
+                    pgids.append(int(g))
+            return pgids
+        finally:
+            conn.close()
+
+    def get_task(self, task_id: str) -> TaskRecord | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            return self._row_to_task(row) if row else None
+        finally:
+            conn.close()
+
+    def list_child_tasks(self, parent_task_id: str) -> list[TaskRecord]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE parent_task_id = ? ORDER BY rowid ASC",
+                (parent_task_id,),
+            ).fetchall()
+            return [self._row_to_task(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_tasks(
+        self,
+        *,
+        project_id: str | None = None,
+        statuses: list[TaskStatus] | None = None,
+        role: Role | None = None,
+        due_before: str | None = None,
+        limit: int = 50,
+    ) -> list[TaskRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if project_id:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if statuses:
+            placeholders = ",".join("?" for _ in statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(s.value for s in statuses)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role.value)
+        if due_before is not None:
+            clauses.append("(next_retry_at IS NULL OR next_retry_at <= ?)")
+            params.append(due_before)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tasks {where} ORDER BY rowid DESC LIMIT ?"
+        params.append(limit)
+        conn = self._connect()
+        try:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._row_to_task(r) for r in rows]
+        finally:
+            conn.close()
+
+    def iter_resume_candidates(self, project_id: str) -> Iterator[TaskRecord]:
+        """Scan oldest first with bounded pages and a fixed upper bound for this pass."""
+        conn = self._connect()
+        try:
+            last = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM tasks").fetchone()[0]
+        finally:
+            conn.close()
+        after = 0
+        while after < last:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """SELECT t.rowid AS queue_position, t.* FROM tasks t
+                       JOIN sessions s ON s.session_id = t.session_id
+                       WHERE t.project_id = ? AND t.role = 'director' AND t.cancel_requested = 0
+                         AND t.status IN ('pending', 'paused_quota', 'blocked') AND s.status != 'active'
+                         AND t.rowid > ? AND t.rowid <= ?
+                       ORDER BY t.rowid LIMIT 64""", (project_id, after, last),
+                ).fetchall()
+            finally:
+                conn.close()
+            if not rows:
+                return
+            after = rows[-1]["queue_position"]
+            yield from (self._row_to_task(row) for row in rows)
+
+    def count_active_tasks_by_provider(self) -> dict[str, int]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT assigned_provider, COUNT(*) AS cnt FROM tasks WHERE status IN ('leased', 'running') GROUP BY assigned_provider"
+            ).fetchall()
+            return {r["assigned_provider"]: int(r["cnt"]) for r in rows}
+        finally:
+            conn.close()
+
+    def record_attempt_start(
+        self,
+        task_id: str,
+        session_id: str,
+        provider: str,
+        attempt_number: int,
+        pid: int | None,
+        *,
+        pgid: int | None = None,
+        worker_quota_pool: str | None = None,
+        max_parallel_workers_per_pool: int = 1,
+    ) -> str:
+        attempt_id = f"att-{uuid.uuid4().hex[:12]}"
+        now = utc_now_iso()
+        eff_pgid = pgid if pgid is not None else pid
+        with self.transaction() as tx:
+            self._verify_execution_session_tx(tx, session_id)
+            task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            if not task or task["session_id"] != session_id or task["status"] != TaskStatus.RUNNING.value:
+                raise FencingTokenError("Attempt is not bound to a running task")
+            self._check_task_not_canceled_tx(tx, task)
+            if provider != task["assigned_provider"]:
+                raise FencingTokenError("Attempt provider does not match the assigned task")
+            if tx.execute(
+                "SELECT 1 FROM attempts WHERE session_id = ? AND status = 'running'", (session_id,),
+            ).fetchone():
+                raise LeaseConflictError("Execution session already has an open attempt")
+            if not self._team_ready_tx(tx, task):
+                raise StoreError("Mandatory worker completion is unverified")
+            if worker_quota_pool is not None:
+                in_pool = tx.execute(
+                    """SELECT COUNT(*) FROM attempts a JOIN sessions s USING (session_id)
+                       WHERE a.status = 'running' AND s.role = 'worker'
+                         AND (a.worker_quota_pool = ? OR (a.worker_quota_pool IS NULL AND a.provider = ?))""",
+                    (worker_quota_pool, provider),
+                ).fetchone()[0]
+                if in_pool >= max_parallel_workers_per_pool:
+                    raise WorkerCapacityFull("Worker quota pool limit reached")
+            tx.execute(
+                """
+                INSERT INTO attempts(
+                    attempt_id, task_id, session_id, provider, attempt_number,
+                    pid, pgid, process_start_id, status, error_kind, started_at, worker_quota_pool
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 'none', ?, ?)
+                """,
+                (attempt_id, task_id, session_id, provider, attempt_number, pid, eff_pgid,
+                 get_platform().process_start_id(pid), now, worker_quota_pool),
+            )
+        return attempt_id
+
+    def update_attempt_pid(self, attempt_id: str, pid: int, pgid: int | None = None) -> None:
+        eff_pgid = pgid if pgid is not None else pid
+        start_id = get_platform().process_start_id(pid)
+        if not start_id or eff_pgid != pid or os.getsid(pid) != pid:
+            raise StoreError("Cannot identify managed child process group")
+        with self.transaction() as tx:
+            attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if not attempt or attempt["status"] != "running" or attempt["pid"] is not None:
+                raise FencingTokenError("Attempt cannot register a process")
+            session = self._verify_execution_session_tx(tx, attempt["session_id"])
+            task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (attempt["task_id"],)).fetchone()
+            self._check_task_not_canceled_tx(tx, task)
+            if task["session_id"] != session["session_id"]:
+                raise FencingTokenError("Attempt lost task ownership")
+            tx.execute("UPDATE attempts SET pid = ?, pgid = ?, process_start_id = ? WHERE attempt_id = ?",
+                       (pid, eff_pgid, start_id, attempt_id))
+            tx.execute("UPDATE sessions SET child_pid = ? WHERE session_id = ?", (pid, session["session_id"]))
+            tx.execute("UPDATE leases SET child_pid = ? WHERE session_id = ? AND active = 1",
+                       (pid, session["session_id"]))
+
+    def authorize_attempt_launch(
+        self, attempt_id: str, launch: Callable[[], None],
+        admit: Callable[[dict[str, QuotaSnapshot], ProjectRecord], None],
+        *, admission_lock: AbstractContextManager[None] | None = None,
+        pre_commit_check: Callable[[], None] | None = None,
+    ) -> None:
+        """Durably admit a launch before releasing its pipe gate."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """SELECT t.project_id FROM attempts a JOIN tasks t ON a.task_id = t.task_id
+                   WHERE a.attempt_id = ?""", (attempt_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise FencingTokenError("Unknown attempt")
+        with self._startup_lock(row["project_id"]):
+            with (admission_lock if admission_lock is not None else nullcontext()), self.transaction() as tx:
+                attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+                if (not attempt or attempt["status"] != "running" or not attempt["process_start_id"]
+                        or attempt["launch_authorized"]):
+                    raise FencingTokenError("Attempt is no longer eligible to launch")
+                self._verify_execution_session_tx(tx, attempt["session_id"])
+                task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (attempt["task_id"],)).fetchone()
+                self._check_task_not_canceled_tx(tx, task)
+                if (task["session_id"] != attempt["session_id"] or task["status"] != TaskStatus.RUNNING.value
+                        or task["assigned_provider"] != attempt["provider"] or not self._team_ready_tx(tx, task)):
+                    raise FencingTokenError("Attempt no longer matches an admitted task")
+                project = tx.execute("SELECT * FROM projects WHERE project_id = ?",
+                                     (task["project_id"],)).fetchone()
+                self._verify_project_identity_tx(tx, task["project_id"])
+                admit(self.list_quota_snapshots(conn=tx), self._row_to_project(project))
+                if pre_commit_check is not None:
+                    pre_commit_check()
+                tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
+            # This callback may wait for a child. The grant has committed and
+            # unrelated projects remain free to write to SQLite.
+            launch()
+            with self.transaction() as tx:
+                updated = tx.execute(
+                    """UPDATE attempts SET launch_acknowledged = 1
+                       WHERE attempt_id = ? AND status = 'running' AND launch_authorized = 1""",
+                    (attempt_id,),
+                )
+                if not updated.rowcount:
+                    raise FencingTokenError("Launch acknowledgement no longer belongs to an open attempt")
+
+    def record_attempt_finish(
+        self,
+        attempt_id: str,
+        *,
+        status: str,
+        error_kind: ErrorKind = ErrorKind.NONE,
+        error_message: str | None = None,
+        output_summary: str | None = None,
+        log_path: str | None = None,
+        completion_verified: bool = False,
+    ) -> bool:
+        now = utc_now_iso()
+        clean_error = sanitize_persisted_text(error_message)
+        clean_output = sanitize_persisted_text(output_summary)
+        with self.transaction() as tx:
+            attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            if attempt and attempt["status"] == "canceled":
+                task = tx.execute("SELECT cancel_requested FROM tasks WHERE task_id = ?",
+                                  (attempt["task_id"],)).fetchone()
+                if task and task["cancel_requested"]:
+                    return bool(attempt["launch_authorized"])
+            if not attempt or attempt["status"] != "running":
+                raise FencingTokenError("Attempt is inactive")
+            session = self._verify_execution_session_tx(tx, attempt["session_id"])
+            if attempt["launch_authorized"] and not attempt["launch_acknowledged"] and status != "canceled":
+                status = "launch_uncertain"
+            elif status == "not_started" and attempt["launch_authorized"]:
+                status = "failed"
+            self._stop_attempt_group(attempt, 0, verify_only=True)
+            tx.execute("UPDATE sessions SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
+            tx.execute("UPDATE leases SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
+            tx.execute(
+                """
+                UPDATE attempts
+                SET status = ?, error_kind = ?, error_message = ?,
+                    output_summary = ?, log_path = ?, finished_at = ?, completion_verified = ?
+                WHERE attempt_id = ?
+                """,
+                (
+                    status,
+                    error_kind.value,
+                    clean_error or None,
+                    clean_output or None,
+                    log_path,
+                    now,
+                    int(status == "succeeded" and completion_verified and bool(attempt["launch_authorized"])),
+                    attempt_id,
+                ),
+            )
+            return bool(attempt["launch_authorized"])
+
+    def list_attempts(self, task_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM attempts WHERE task_id = ? ORDER BY attempt_number ASC, rowid ASC",
+                (task_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    def count_attempts(self, task_id: str) -> int:
+        """Count actual authorized launches, independent of gate diagnostics."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM attempts WHERE task_id = ? AND launch_authorized = 1", (task_id,)
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+        finally:
+            conn.close()
+
+    def last_attempt_number(self, task_id: str) -> int:
+        conn = self._connect()
+        try:
+            return conn.execute(
+                "SELECT COALESCE(MAX(attempt_number), 0) FROM attempts WHERE task_id = ?", (task_id,),
+            ).fetchone()[0]
+        finally:
+            conn.close()
+
+    # --- Quota Snapshots ---
+
+    def quota_snapshot_records(
+        self, *, conn: sqlite3.Connection | None = None,
+    ) -> dict[str, tuple[str, str]]:
+        """Return raw observations and write timestamps for optimistic revalidation."""
+        connection = conn or self._connect()
+        try:
+            return {row["provider"]: (row["snapshot_json"], row["updated_at"])
+                    for row in connection.execute("SELECT * FROM quota_snapshots")}
+        finally:
+            if conn is None:
+                connection.close()
+
+    @staticmethod
+    def _write_quota_snapshot(tx: sqlite3.Connection, snapshot: QuotaSnapshot) -> None:
+        tx.execute(
+            """
+            INSERT INTO quota_snapshots(provider, snapshot_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(provider) DO UPDATE SET
+                snapshot_json = excluded.snapshot_json,
+                updated_at = excluded.updated_at
+            """,
+            (snapshot.provider, _safe_json_dumps(snapshot.to_dict()),
+             datetime.now(timezone.utc).isoformat(timespec="microseconds")),
+        )
+
+    def save_quota_snapshot(
+        self, snapshot: QuotaSnapshot, *,
+        merge: Callable[[QuotaSnapshot | None], QuotaSnapshot] | None = None,
+    ) -> QuotaSnapshot:
+        with self.transaction() as tx:
+            if merge is not None:
+                row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
+                                 (snapshot.provider,)).fetchone()
+                current = self._decode_quota_snapshot(snapshot.provider, row[0]) if row else None
+                candidate = merge(current)
+                if candidate is current:
+                    return candidate
+                snapshot = candidate
+            self._write_quota_snapshot(tx, snapshot)
+        return snapshot
+
+    def recover_runtime_quota_pool(
+        self, provider: str, pool: str, registered_pools: dict[str, str],
+        expected: dict[str, tuple[str, str]], live: dict[str, QuotaSnapshot], reason: str,
+    ) -> list[str]:
+        """Compare and reset the complete pool in one writer transaction."""
+        def members(records: dict[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
+            return {name: raw for name, raw in records.items()
+                    if (registered_pools.get(name) == pool or
+                        self._decode_quota_snapshot(name, raw[0]).effective_quota_pool == pool)}
+
+        with self.transaction() as tx:
+            current = members(self.quota_snapshot_records(conn=tx))
+            if current != members(expected):
+                raise StoreError("Quota pool changed during live checks. Review telemetry before confirming again")
+            recovered = []
+            for name, (raw, _) in current.items():
+                snapshot = self._decode_quota_snapshot(name, raw)
+                if snapshot.availability != Availability.EXHAUSTED and not snapshot.has_provider_denial:
+                    continue
+                if snapshot.source != "runtime_error_signal" or snapshot.has_provider_denial:
+                    raise StoreError("Quota pool still has an authoritative exhaustion hold")
+                observed = live.get(name)
+                identity = quota_identity(snapshot)
+                if (observed is None or snapshot.effective_quota_pool != pool
+                        or observed.effective_quota_pool != pool or observed.source == "scope_mismatch"
+                        or observed.has_provider_denial or observed.availability in
+                            (Availability.EXHAUSTED, Availability.AUTH_REQUIRED, Availability.OFFLINE)
+                        or (snapshot.auth_profile and observed.auth_profile != snapshot.auth_profile)
+                        or (snapshot.model_scope not in ("default", "unknown") and
+                            observed.model_scope != snapshot.model_scope)
+                        or (observed.availability == Availability.AVAILABLE and observed.confidence != "high")
+                        or (identity is not None and (quota_identity(observed) != identity
+                            or observed.confidence != "high" or not observed.is_fresh()))):
+                    raise StoreError("Live verification cannot confirm the scope of the runtime quota hold")
+                self._write_quota_snapshot(tx, QuotaSnapshot(
+                    provider=name, availability=Availability.UNKNOWN, source="manual_user_recovery",
+                    confidence="unknown", quota_pool=pool, quota_model=snapshot.quota_model,
+                ))
+                recovered.append(name)
+            self.append_event(
+                "quota.manual_recovered", "oksoko.user",
+                {"provider": provider, "quota_pool": pool, "recovered_members": recovered, "reason": reason},
+                conn=tx,
+            )
+            return recovered
+
+    @staticmethod
+    def _decode_quota_snapshot(provider: str, payload: str) -> QuotaSnapshot:
+        try:
+            snapshot = QuotaSnapshot.from_dict(json.loads(payload))
+            if snapshot.provider != provider:
+                raise ValueError("Quota profile mismatch")
+            return snapshot
+        except (ValueError, AttributeError, TypeError, KeyError, OverflowError):
+            return QuotaSnapshot(
+                provider=provider, availability=Availability.UNKNOWN,
+                source="store", error_message="Stored quota snapshot is invalid",
+            )
+
+    def get_quota_snapshot(self, provider: str) -> QuotaSnapshot | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT snapshot_json FROM quota_snapshots WHERE provider = ?", (provider,),
+            ).fetchone()
+            return self._decode_quota_snapshot(provider, row["snapshot_json"]) if row else None
+        finally:
+            conn.close()
+
+    def list_quota_snapshots(self, *, conn: sqlite3.Connection | None = None) -> dict[str, QuotaSnapshot]:
+        connection = conn or self._connect()
+        try:
+            rows = connection.execute("SELECT provider, snapshot_json FROM quota_snapshots").fetchall()
+            return {r["provider"]: self._decode_quota_snapshot(r["provider"], r["snapshot_json"]) for r in rows}
+        finally:
+            if conn is None:
+                connection.close()
+
+    # --- Checkpoints ---
+
+    @staticmethod
+    def _checkpoint_values(checkpoint: CheckpointRecord) -> tuple[Any, ...]:
+        def encode(value: Any) -> str:
+            return _safe_json_dumps(value, text_limit=MAX_PERSISTED_TEXT_CHARS)
+
+        return (
+            checkpoint.checkpoint_id, checkpoint.project_id, checkpoint.session_id, checkpoint.task_id,
+            checkpoint.director_provider, encode(checkpoint.workers), sanitize_persisted_text(checkpoint.summary),
+            encode(checkpoint.completed_items), encode(checkpoint.pending_items), encode(checkpoint.decisions),
+            encode(checkpoint.test_evidence), encode(checkpoint.failed_attempts), encode(checkpoint.open_issues),
+            sanitize_persisted_text(checkpoint.next_step), encode(checkpoint.git_snapshot), checkpoint.created_at,
+        )
+
+    @staticmethod
+    def _insert_checkpoint_tx(tx: sqlite3.Connection, values: tuple[Any, ...], *, pending: bool = False) -> None:
+        tx.execute(
+            """
+            INSERT INTO checkpoints(
+                checkpoint_id, project_id, session_id, task_id, director_provider,
+                workers_json, summary, completed_json, pending_json, decisions_json,
+                test_evidence_json, failed_attempts_json, open_issues_json, next_step,
+                git_snapshot_json, created_at, pending_publication
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (*values, pending),
+        )
+
+    def save_checkpoint(
+        self,
+        checkpoint: CheckpointRecord,
+        *,
+        expected_session_id: str | None = None,
+        expected_fencing_token: int | None = None,
+    ) -> CheckpointRecord:
+        if expected_session_id != checkpoint.session_id or expected_fencing_token is None:
+            raise FencingTokenError("Checkpoint requires its director's fencing credentials")
+        credentials = (expected_session_id, expected_fencing_token)
+        values = self._checkpoint_values(checkpoint)
+        clean_next_step = sanitize_persisted_text(checkpoint.next_step)
+        with self.transaction() as tx:
+            self._verify_fencing_tx(tx, checkpoint.project_id, *credentials)
+            existing = tx.execute(
+                """SELECT pending_publication FROM checkpoints WHERE checkpoint_id = ? AND project_id = ?
+                   AND session_id = ? AND task_id IS ?""",
+                (checkpoint.checkpoint_id, checkpoint.project_id, checkpoint.session_id, checkpoint.task_id),
+            ).fetchone()
+            if existing is None:
+                task = tx.execute("SELECT status FROM tasks WHERE task_id = ? AND project_id = ?",
+                                  (checkpoint.task_id, checkpoint.project_id)).fetchone()
+                if task and task["status"] == TaskStatus.SUCCEEDED.value:
+                    raise CheckpointEvidenceError("Completion checkpoint must be staged by verified execution")
+                self._insert_checkpoint_tx(tx, values)
+                self.append_event(
+                    "checkpoint.saved", checkpoint.director_provider,
+                    {"checkpoint_id": checkpoint.checkpoint_id, "next_step": clean_next_step},
+                    project_id=checkpoint.project_id, session_id=checkpoint.session_id,
+                    task_id=checkpoint.task_id, conn=tx,
+                )
+                return checkpoint
+            if not existing["pending_publication"]:
+                return checkpoint
+        self._publish_completion(checkpoint.project_id, checkpoint.task_id, checkpoint.checkpoint_id,
+                                 credentials=credentials)
+        return checkpoint
+
+    def _completion_evidence(self, tx: sqlite3.Connection, project_id: str, task_id: str | None,
+                             checkpoint: sqlite3.Row | None) -> tuple[sqlite3.Row, ...]:
+        task = tx.execute(
+            "SELECT * FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, task_id),
+        ).fetchone()
+        if (task is None or task["role"] != Role.DIRECTOR.value or task["status"] != TaskStatus.SUCCEEDED.value
+                or (checkpoint is not None and (checkpoint["session_id"] != task["session_id"]
+                    or checkpoint["director_provider"] != task["director_provider"]))
+                or not self._verified_attempt_tx(tx, task_id) or not self._team_ready_tx(tx, task)):
+            raise CheckpointEvidenceError("Completion checkpoint lacks verified task evidence and requires manual review")
+        if checkpoint is not None:
+            try:
+                collections = [json.loads(checkpoint[key]) for key in (
+                    "workers_json", "completed_json", "pending_json", "decisions_json",
+                    "test_evidence_json", "failed_attempts_json", "open_issues_json",
+                )]
+                snapshot = json.loads(checkpoint["git_snapshot_json"])
+            except (ValueError, TypeError, RecursionError) as exc:
+                raise CheckpointEvidenceError("Completion checkpoint contains malformed data") from exc
+            if (not isinstance(snapshot, dict)
+                    or any(not isinstance(items, list) or any(not isinstance(item, str) for item in items)
+                           for items in collections)
+                    or any(not isinstance(checkpoint[key], str) for key in ("summary", "next_step", "created_at"))):
+                raise CheckpointEvidenceError("Completion checkpoint contains invalid data")
+        children = tx.execute(
+            """SELECT * FROM tasks WHERE parent_task_id = ? AND role = 'worker' AND status = 'succeeded'
+               AND permission_scope = 'workspace_write' ORDER BY task_id""", (task_id,),
+        ).fetchall()
+        if any(child["project_id"] != project_id or not self._verified_attempt_tx(tx, child["task_id"])
+               for child in children):
+            raise CheckpointEvidenceError("Completion checkpoint has unverified worker evidence")
+        return task, *children
+
+    def _publish_completion(self, project_id: str, task_id: str | None, checkpoint_id: str | None = None, *,
+                            credentials: tuple[str, int] | None = None) -> str | None:
+        row = None
+        try:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN")
+                if checkpoint_id is None:
+                    row = conn.execute(
+                        """SELECT c.* FROM checkpoints c JOIN tasks t ON c.task_id = t.task_id
+                             AND c.project_id = t.project_id
+                           WHERE c.project_id = ? AND c.task_id = ? AND (c.pending_publication = 1
+                             OR (c.session_id = t.session_id AND c.director_provider = t.director_provider))
+                           ORDER BY c.rowid DESC LIMIT 1""", (project_id, task_id),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT * FROM checkpoints WHERE project_id = ? AND checkpoint_id = ? AND task_id IS ?",
+                        (project_id, checkpoint_id, task_id),
+                    ).fetchone()
+                    if row is None:
+                        raise CheckpointEvidenceError("Staged checkpoint disappeared")
+                evidence = self._completion_evidence(conn, project_id, task_id, row)
+            finally:
+                conn.close()
+
+            guards = []
+            for worker in evidence[1:]:
+                if self._verify_delivery is None:
+                    raise CheckpointEvidenceError("Delivery verifier unavailable for checkpoint publication")
+                guards.append(self._verify_delivery(self._row_to_task(worker)))
+
+            with self.transaction() as tx:
+                if credentials is not None:
+                    self._verify_fencing_tx(tx, project_id, *credentials)
+                current = tx.execute(
+                    "SELECT * FROM checkpoints WHERE checkpoint_id = ? AND project_id = ?",
+                    (row["checkpoint_id"], project_id),
+                ).fetchone() if row is not None else None
+                if (row is not None and (current is None or any(
+                    current[key] != row[key] for key in row.keys() if key not in ("pending_publication", "publication_issue")
+                ))) or evidence != self._completion_evidence(tx, project_id, task_id, current):
+                    raise CheckpointEvidenceError("Checkpoint or task evidence changed during verification")
+                for guard in guards:
+                    guard()
+                if current is None:
+                    return None
+                if current["pending_publication"]:
+                    tx.execute(
+                        """UPDATE checkpoints SET pending_publication = 0, publication_issue = NULL
+                           WHERE checkpoint_id = ?""", (current["checkpoint_id"],),
+                    )
+                    self.append_event(
+                        "checkpoint.saved" if credentials else "checkpoint.recovered", current["director_provider"],
+                        {"checkpoint_id": current["checkpoint_id"]}, project_id=project_id,
+                        session_id=current["session_id"], task_id=task_id, conn=tx,
+                    )
+                return current["checkpoint_id"]
+        except CheckpointEvidenceError as exc:
+            if row is not None and row["pending_publication"]:
+                reason = sanitize_persisted_text(str(exc))
+                with self.transaction() as tx:
+                    result = tx.execute(
+                        """UPDATE checkpoints SET publication_issue = ? WHERE checkpoint_id = ?
+                           AND project_id = ? AND pending_publication = 1 AND publication_issue IS NULL""",
+                        (reason, row["checkpoint_id"], project_id),
+                    )
+                    if result.rowcount:
+                        self.append_event(
+                            "checkpoint.review_required", "oksoko.core",
+                            {"checkpoint_id": row["checkpoint_id"], "reason": reason}, project_id=project_id,
+                            session_id=row["session_id"], task_id=task_id, conn=tx,
+                        )
+            raise
+
+    def repair_completion_checkpoint(self, project_id: str, task_id: str) -> str | None:
+        """Validate cached completion and recover its staged checkpoint without a new execution."""
+        return self._publish_completion(project_id, task_id)
+
+    def repair_project_checkpoints(self, project_id: str) -> None:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """SELECT checkpoint_id, task_id FROM checkpoints WHERE project_id = ? AND pending_publication = 1
+                   AND publication_issue IS NULL ORDER BY rowid""", (project_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        for row in rows:
+            try:
+                self._publish_completion(project_id, row["task_id"], row["checkpoint_id"])
+            except CheckpointEvidenceError:
+                continue
+
+    def get_latest_checkpoint(self, project_id: str) -> CheckpointRecord | None:
+        conn = self._connect()
+        try:
+            # P1-11: Order by monotonic rowid DESC so same-second checkpoints ALWAYS return the newest!
+            row = conn.execute(
+                "SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0 ORDER BY rowid DESC LIMIT 1",
+                (project_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return CheckpointRecord(
+                checkpoint_id=row["checkpoint_id"],
+                project_id=row["project_id"],
+                session_id=row["session_id"],
+                task_id=row["task_id"],
+                director_provider=row["director_provider"],
+                workers=json.loads(row["workers_json"]),
+                summary=row["summary"],
+                completed_items=json.loads(row["completed_json"]),
+                pending_items=json.loads(row["pending_json"]),
+                decisions=json.loads(row["decisions_json"]),
+                test_evidence=json.loads(row["test_evidence_json"]),
+                failed_attempts=json.loads(row["failed_attempts_json"]),
+                open_issues=json.loads(row["open_issues_json"]),
+                next_step=row["next_step"],
+                git_snapshot=json.loads(row["git_snapshot_json"]),
+                created_at=row["created_at"],
+            )
+        finally:
+            conn.close()
