@@ -12,7 +12,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -295,9 +295,13 @@ class RC14StabilizationTests(unittest.TestCase):
         self.assertIn("agents", help_text)
         cli_src = (Path(__file__).resolve().parents[1] / "src" / "oksoko" / "cli.py").read_text(encoding="utf-8")
         self.assertIn("billing-ack", cli_src)
-        self.assertEqual(__version__, "0.3.0")
         pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], __version__)
+        version_out = io.StringIO()
+        with self.assertRaises(SystemExit) as exc, redirect_stdout(version_out):
+            build_parser().parse_args(["--version"])
+        self.assertEqual(exc.exception.code, 0)
+        self.assertEqual(version_out.getvalue().strip(), f"oksoko {__version__}")
 
     def test_codex_user_mcp_servers_isolated_at_exec_while_preserving_guards(self):
         # (a) User-level MCP servers are disabled for `codex exec` at launch time.

@@ -152,8 +152,8 @@ class RC13StabilizationTests(unittest.TestCase):
 
     def test_package_and_runtime_share_the_rc13_version(self):
         metadata = Path(__file__).resolve().parents[1] / "pyproject.toml"
-        self.assertEqual(tomllib.loads(metadata.read_text())["project"]["version"], __version__)
-        self.assertEqual(__version__, "0.3.0")
+        package_version = tomllib.loads(metadata.read_text(encoding="utf-8"))["project"]["version"]
+        self.assertEqual(package_version, __version__)
 
     def test_successful_delivery_retries_lease_release_without_reapplying(self):
         engine = self.engine(FakeAdapter("d"))
