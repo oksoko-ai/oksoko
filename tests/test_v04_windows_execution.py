@@ -5,25 +5,181 @@ from __future__ import annotations
 import csv
 import ctypes
 import os
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import tomllib
 import unittest
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from oksoko import _windows, git_utils
+from oksoko import platform as platform_module
 from oksoko.adapters import context
 from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
 from oksoko.git_utils import GitError, capture_worktree_deliverable, create_isolated_worktree, restore_deliverable
 from oksoko.mcp_server import _windows_mcp_command, render_integration_dry_run
-from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity
+from oksoko.platform import ProcessIdentity, UnsafePathError, WindowsPlatform, compare_process_identity
 from oksoko.runner import ProcessRunner, _spawn_windows_gate
 from oksoko.state_ownership import classify_state_root
 from oksoko.store import LeaseConflictError, StateStore
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a test tree, clearing read-only attributes that block deletion on Windows."""
+
+    def retry(function, target, error):
+        error = error if isinstance(error, BaseException) else error[1]
+        if not isinstance(error, PermissionError):
+            raise error
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        function(target)
+
+    if not os.path.lexists(path):
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=retry)
+
+
+def _address(value) -> int:
+    if isinstance(value, int):
+        return value
+    if isinstance(value, ctypes.c_void_p):
+        return value.value
+    return ctypes.addressof(value)
+
+
+class WindowsAclTests(unittest.TestCase):
+    """Simulated Win32 security calls; the real ACL test only runs on Windows."""
+
+    def setUp(self) -> None:
+        names = ("user", "token_owner", "system", "admins", "installer", "everyone")
+        # 8-byte stand-ins for SIDs; an ACCESS_ALLOWED_ACE is then exactly 16 bytes.
+        self.sids = {name: ctypes.create_string_buffer(bytes([index + 1]) * 8, 8) for index, name in enumerate(names)}
+        self.addr = {name: ctypes.addressof(sid) for name, sid in self.sids.items()}
+
+    def check(self, owner: str, grants: list[str], *, ancestor: bool, mask: int = 0x001F01FF) -> bytes:
+        aces = b"".join(
+            bytes([0, 0]) + (16).to_bytes(2, "little") + mask.to_bytes(4, "little") + self.sids[name].raw
+            for name in grants
+        )
+        acl = ctypes.create_string_buffer(
+            bytes([2, 0]) + (8 + len(aces)).to_bytes(2, "little") + len(grants).to_bytes(2, "little") + b"\0\0" + aces,
+        )
+        base = ctypes.addressof(acl)
+        freed = []
+
+        def security_api(name, _result, *_arguments):
+            def invoke(*args):
+                if name == "GetSecurityInfo":
+                    self.assertEqual(args[1:3], (1, 5))  # SE_FILE_OBJECT, OWNER | DACL
+                    args[3]._obj.value = self.addr[owner]
+                    args[5]._obj.value = base
+                    args[7]._obj.value = base
+                    return 0
+                if name == "EqualSid":
+                    return ctypes.string_at(_address(args[0]), 8) == ctypes.string_at(_address(args[1]), 8)
+                if name == "GetAce":
+                    args[2]._obj.value = base + 8 + 16 * args[1]
+                    return 1
+                raise AssertionError(name)
+            return invoke
+
+        def kernel(name, _result, *_arguments):
+            self.assertEqual(name, "LocalFree")
+            return lambda descriptor: freed.append(descriptor.value)
+
+        @contextmanager
+        def trusted_sids():
+            leaf = [self.addr["user"], self.addr["token_owner"]]
+            trusted = [*leaf, self.sids["system"], self.sids["admins"]]
+            yield leaf, trusted, [*trusted, self.addr["installer"]]
+
+        try:
+            with patch.object(_windows, "_security_api", side_effect=security_api), \
+                    patch.object(_windows, "kernel", side_effect=kernel), \
+                    patch.object(_windows, "_trusted_sids", trusted_sids):
+                return _windows._private_acl(99, ancestor=ancestor)
+        finally:
+            self.assertEqual(freed, [base])
+
+    def test_elevated_leaf_owner_and_trusted_installer_ancestor(self) -> None:
+        acl = self.check("token_owner", ["user", "token_owner", "system", "admins"], ancestor=False)
+        self.assertEqual(len(acl), 64)
+        self.check("user", ["token_owner"], ancestor=False)
+        self.check("installer", ["installer", "system", "admins"], ancestor=True)
+        self.check("admins", ["installer"], ancestor=True)
+        # Ancestors may let others create siblings and traverse.
+        self.check("installer", ["everyone"], ancestor=True, mask=0x001200A9 | 0x4)
+
+    def test_unverified_owners_and_principals_are_rejected(self) -> None:
+        for owner, grants, ancestor, message in (
+            ("installer", ["user"], False, "unverified owner"),
+            ("system", ["user"], False, "unverified owner"),
+            ("everyone", ["user"], True, "unverified owner"),
+            ("user", ["installer"], False, "unverified principal"),
+            ("user", ["everyone"], False, "unverified principal"),
+            ("installer", ["everyone"], True, "unverified principal"),
+        ):
+            with self.subTest(owner=owner, grants=grants, ancestor=ancestor), \
+                    self.assertRaisesRegex(UnsafePathError, message):
+                self.check(owner, grants, ancestor=ancestor)
+
+    def test_trusted_sids_query_user_owner_and_trusted_installer(self) -> None:
+        token_sids = {1: self.addr["user"], 4: self.addr["token_owner"]}
+        installer = self.addr["installer"]
+        calls = []
+
+        def security_api(name, _result, *_arguments):
+            def invoke(*args):
+                calls.append((name, args[0] if name != "OpenProcessToken" else args[1]))
+                if name == "OpenProcessToken":
+                    self.assertEqual(args[1], 0x0008)
+                    args[2]._obj.value = 77
+                    return 1
+                if name == "GetTokenInformation":
+                    self.assertEqual(args[0].value, 77)
+                    if args[2] is None:
+                        args[4]._obj.value = 16
+                        return 0
+                    ctypes.c_void_p.from_buffer(args[2]).value = token_sids[args[1]]
+                    return 1
+                if name == "CreateWellKnownSid":
+                    args[2].value = bytes([args[0]])
+                    return 1
+                if name == "ConvertStringSidToSidW":
+                    args[1]._obj.value = installer
+                    return 1
+                raise AssertionError(name)
+            return invoke
+
+        def kernel(name, _result, *_arguments):
+            def invoke(*args):
+                calls.append((name, args[0] if args else None))
+                return 1
+            return invoke
+
+        with patch.object(_windows, "_security_api", side_effect=security_api), \
+                patch.object(_windows, "kernel", side_effect=kernel):
+            with _windows._trusted_sids() as (leaf, trusted, ancestor):
+                self.assertEqual(leaf, [self.addr["user"], self.addr["token_owner"]])
+                self.assertEqual(trusted[:2], leaf)
+                self.assertEqual([sid.value for sid in trusted[2:]], [bytes([22]), bytes([26])])
+                self.assertEqual(ancestor, [*trusted, installer])
+            self.assertNotIn(installer, leaf + trusted)
+        self.assertIn(("ConvertStringSidToSidW", _windows.TRUSTED_INSTALLER_SID), calls)
+        self.assertEqual([call[0] for call in calls if call[0] == "GetTokenInformation"], ["GetTokenInformation"] * 4)
+        local_free = [call for call in calls if call[0] == "LocalFree"]
+        self.assertEqual(len(local_free), 1)
+        self.assertEqual(local_free[0][1].value, installer)
+        self.assertEqual(calls[-1][0], "CloseHandle")
 
 
 class WindowsJobTests(unittest.TestCase):
@@ -55,6 +211,100 @@ class WindowsJobTests(unittest.TestCase):
             ("AssignProcessToJobObject", (42, 51)), ("QueryInformationJobObject", (42, 1)),
             ("TerminateJobObject", (42, 125)), ("CloseHandle", (42,)),
         ])
+
+    def test_job_process_id_list_grows_on_more_data(self) -> None:
+        item = ctypes.sizeof(ctypes.c_size_t)
+        sizes = []
+
+        def api(name, _result, *_arguments):
+            def invoke(*args):
+                if name == "CreateJobObjectW":
+                    return 42
+                if name != "QueryInformationJobObject" or args[1] != 3:
+                    return 1
+                buffer = args[2]
+                sizes.append(args[3])
+                self.assertEqual(args[3], len(buffer))
+                if len(sizes) == 1:
+                    ctypes.c_uint32.from_buffer(buffer, 0).value = 70  # NumberOfAssignedProcesses
+                    return 0
+                pids = [11, 22, 0xFFFFFFF0]
+                ctypes.c_uint32.from_buffer(buffer, 0).value = 3
+                ctypes.c_uint32.from_buffer(buffer, 4).value = 3
+                (ctypes.c_size_t * 3).from_buffer(buffer, 8)[:] = pids  # ProcessIdList at offset 8
+                return 1
+            return invoke
+
+        with patch.object(_windows, "kernel", side_effect=api), \
+                patch("ctypes.get_last_error", create=True, return_value=234):
+            self.assertEqual(_windows.Job().process_ids(), [11, 22, 0xFFFFFFF0])
+        self.assertEqual(sizes[0], 8 + 64 * item)
+        self.assertGreaterEqual(sizes[1], 8 + 70 * item)
+
+    def test_pid_liveness_falls_back_to_limited_query_on_access_denied(self) -> None:
+        platform = WindowsPlatform()
+
+        def simulate(open_results, errors, *, wait=0x102, exit_code=259):
+            calls = []
+            opens = iter(open_results)
+
+            def api(name, _result, *_arguments):
+                def invoke(*args):
+                    calls.append((name, args[0]))
+                    if name == "OpenProcess":
+                        self.assertEqual(args[1:], (False, 4321))
+                        return next(opens)
+                    if name == "WaitForSingleObject":
+                        self.assertEqual(args[1], 0)
+                        return wait
+                    if name == "GetExitCodeProcess":
+                        args[1]._obj.value = exit_code
+                    return 1
+                return invoke
+
+            with patch.object(_windows, "kernel", side_effect=api), \
+                    patch.object(platform_module, "os", SimpleNamespace(name="nt", getpid=lambda: 1)), \
+                    patch("ctypes.get_last_error", create=True, side_effect=errors):
+                return platform.is_pid_alive(4321), calls
+
+        def names(calls):
+            return [call for call in calls if call[0] in ("OpenProcess", "WaitForSingleObject",
+                                                         "GetExitCodeProcess", "CloseHandle")]
+
+        alive, calls = simulate([None, 70], [5])
+        self.assertTrue(alive)
+        self.assertEqual(names(calls), [
+            ("OpenProcess", 0x00101000), ("OpenProcess", 0x1000),
+            ("GetExitCodeProcess", 70), ("CloseHandle", 70),
+        ])
+        alive, calls = simulate([None, 70], [5], exit_code=1)
+        self.assertFalse(alive)
+        self.assertEqual(names(calls)[-1], ("CloseHandle", 70))
+        self.assertFalse(simulate([None, None], [5, 87])[0])
+        self.assertTrue(simulate([None, None], [5, 5])[0])
+        self.assertFalse(simulate([None], [87])[0])
+        # SYNCHRONIZE granted: a signaled handle means exited, otherwise consult the exit code.
+        alive, calls = simulate([80], [], wait=0)
+        self.assertFalse(alive)
+        self.assertEqual(names(calls), [
+            ("OpenProcess", 0x00101000), ("WaitForSingleObject", 80), ("CloseHandle", 80),
+        ])
+        self.assertTrue(simulate([80], [])[0])
+        self.assertFalse(simulate([80], [], exit_code=0)[0])
+
+    def test_termination_waits_for_tracked_job_descendants(self) -> None:
+        platform = WindowsPlatform()
+        job = Mock()
+        job.is_alive.side_effect = [True, False, False, False]
+        job.process_ids.side_effect = [[7, 8], [], [], []]
+        platform._jobs[7] = ("windows:filetime:1", job)
+        rundown = {7: [False], 8: [True, False]}
+        with patch.object(platform_module, "os", SimpleNamespace(name="nt", getpid=lambda: 1)), \
+                patch.object(platform, "is_pid_alive", side_effect=lambda pid: rundown[pid].pop(0)) as alive:
+            self.assertTrue(platform.terminate_process_group(7, 1))
+        job.terminate.assert_called_once()
+        self.assertEqual([call.args[0] for call in alive.call_args_list], [7, 8, 8])
+        self.assertEqual(rundown, {7: [], 8: []})
 
     def test_creation_identity_and_stale_attempt_refusal(self) -> None:
         platform = WindowsPlatform()
@@ -188,9 +438,11 @@ class WindowsPathTests(unittest.TestCase):
 
 class WindowsExecutionTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory(prefix="oksoko-windows-")
+        temporary = tempfile.TemporaryDirectory(prefix="oksoko-windows-", ignore_cleanup_errors=True)
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
+        # Runs first: Git marks .git/objects files read-only on Windows.
+        self.addCleanup(_remove_tree, self.root)
         self.platform = WindowsPlatform()
 
     @staticmethod

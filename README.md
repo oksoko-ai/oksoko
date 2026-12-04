@@ -21,7 +21,7 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.4.0 is in release preparation. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+Version 0.4.1 builds on v0.4.0 with cross-platform CI and Windows runtime fixes. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
 
 ### New in v0.4
 

@@ -240,9 +240,9 @@ class ACPCLIAndReleaseDocsTests(unittest.TestCase):
         def read(name):
             return (ROOT / name).read_text(encoding="utf-8")
 
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.4.1")
         self.assertEqual(tomllib.loads(read("pyproject.toml"))["project"]["version"], __version__)
-        self.assertRegex(read("CHANGELOG.md"), r"(?m)^## \[0\.4\.0\](?: - Unreleased)?$")
+        self.assertRegex(read("CHANGELOG.md"), r"(?m)^## \[0\.4\.1\](?: - Unreleased)?$")
         for name in ("README.md", "ROADMAP.md", "AI_INSTALL.md", "docs/INSTALLATION.md", "KNOWN_LIMITATIONS.md"):
             with self.subTest(document=name):
                 self.assertIn(__version__, read(name))

@@ -11,6 +11,8 @@ from pathlib import Path
 
 from oksoko.platform import UnsafePathError
 
+TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+
 
 def _api(dll: str, name: str, result, *arguments):
     function = getattr(ctypes.WinDLL(dll, use_last_error=True), name)
@@ -88,6 +90,27 @@ class Job:
             raise ctypes.WinError(ctypes.get_last_error())
         return accounting.active != 0
 
+    def process_ids(self) -> list[int]:
+        """Return the PIDs currently assigned to the job (JobObjectBasicProcessIdList)."""
+        query = kernel(
+            "QueryInformationJobObject", w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.c_void_p,
+        )
+        # JOBOBJECT_BASIC_PROCESS_ID_LIST: DWORD assigned, DWORD listed, then a
+        # ULONG_PTR array. Two DWORDs keep the array at offset 8 on 32 and 64 bit.
+        header, item = 8, ctypes.sizeof(ctypes.c_size_t)
+        capacity = 64
+        for _ in range(16):
+            buffer = ctypes.create_string_buffer(header + capacity * item)
+            if query(self.handle, 3, buffer, len(buffer), None):
+                listed = min(ctypes.c_uint32.from_buffer(buffer, 4).value, capacity)
+                return [int(pid) for pid in (ctypes.c_size_t * listed).from_buffer(buffer, header)]
+            error = ctypes.get_last_error()
+            if error != 234:  # ERROR_MORE_DATA: the job gained processes.
+                raise ctypes.WinError(error)
+            assigned = ctypes.c_uint32.from_buffer(buffer, 0).value
+            capacity = max(capacity * 2, assigned + 16)
+        raise ctypes.WinError(234)
+
     def terminate(self) -> None:
         if not kernel("TerminateJobObject", w.BOOL, w.HANDLE, w.UINT)(self.handle, 125):
             raise ctypes.WinError(ctypes.get_last_error())
@@ -123,20 +146,29 @@ def _trusted_sids():
         current_process, 0x0008, ctypes.byref(token),  # TOKEN_QUERY
     ):
         raise ctypes.WinError(ctypes.get_last_error())
+    installer = ctypes.c_void_p()
     try:
         get_token = _security_api(
             "GetTokenInformation", w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD),
         )
-        size = w.DWORD()
-        get_token(token, 1, None, 0, ctypes.byref(size))  # TokenUser
-        if not size.value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        info = ctypes.create_string_buffer(size.value)
-        if not get_token(token, 1, info, size, ctypes.byref(size)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        user = ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p))[0]  # TOKEN_USER starts with PSID
-        trusted = [user]
         buffers = []
+
+        def token_sid(info_class: int) -> int:
+            size = w.DWORD()
+            get_token(token, info_class, None, 0, ctypes.byref(size))
+            if not size.value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            info = ctypes.create_string_buffer(size.value)
+            if not get_token(token, info_class, info, size, ctypes.byref(size)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            buffers.append(info)  # Keep the SID memory alive while it is in use.
+            return ctypes.cast(info, ctypes.POINTER(ctypes.c_void_p))[0]
+
+        # TOKEN_USER and TOKEN_OWNER both start with a PSID. An elevated token
+        # creates new objects with its TokenOwner (often BUILTIN\Administrators).
+        user, token_owner = token_sid(1), token_sid(4)  # TokenUser, TokenOwner
+        leaf_owners = [user, token_owner]
+        trusted = [user, token_owner]
         make_sid = _security_api(
             "CreateWellKnownSid", w.BOOL, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(w.DWORD),
         )
@@ -147,9 +179,20 @@ def _trusted_sids():
                 raise ctypes.WinError(ctypes.get_last_error())
             buffers.append(sid)
             trusted.append(sid)
-        yield trusted
+        # NT SERVICE\TrustedInstaller owns system roots such as C:\. Trust it
+        # for ancestors only, never as the owner of private state.
+        if not _security_api("ConvertStringSidToSidW", w.BOOL, w.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))(
+            TRUSTED_INSTALLER_SID, ctypes.byref(installer),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ancestor_trusted = [*trusted, installer.value]
+        yield leaf_owners, trusted, ancestor_trusted
     finally:
-        close_handle(token)
+        try:
+            if installer.value:
+                kernel("LocalFree", ctypes.c_void_p, ctypes.c_void_p)(installer)
+        finally:
+            close_handle(token)
 
 
 def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -> bytes:
@@ -162,8 +205,9 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
         raise ctypes.WinError(result)
     try:
         equal_sid = _security_api("EqualSid", w.BOOL, ctypes.c_void_p, ctypes.c_void_p)
-        with _trusted_sids() as trusted:
-            allowed_owners = trusted if ancestor else trusted[:1]
+        with _trusted_sids() as (leaf_owners, trusted, ancestor_trusted):
+            allowed_owners = ancestor_trusted if ancestor else leaf_owners
+            allowed_ace_sids = ancestor_trusted if ancestor else trusted
             if not dacl or not owner or not any(equal_sid(owner, sid) for sid in allowed_owners):
                 raise UnsafePathError("Windows path has an unverified owner or DACL")
             # Reject grants to other principals. On ancestors, allow creation of
@@ -188,7 +232,7 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
                 if kind != 0 or size < 16:
                     raise UnsafePathError("Windows path has an unsupported access control entry")
                 mask = w.DWORD.from_address(ace.value + 4).value
-                if mask & forbidden and not any(equal_sid(ace.value + 8, sid) for sid in trusted):
+                if mask & forbidden and not any(equal_sid(ace.value + 8, sid) for sid in allowed_ace_sids):
                     raise UnsafePathError("Windows path grants access to an unverified principal")
             return b"".join(entries)
     finally:

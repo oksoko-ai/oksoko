@@ -16,7 +16,7 @@ from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine, PolicyViolationError
-from oksoko.git_utils import inspect_git
+from oksoko.git_utils import GitError, _rmtree_readonly, inspect_git
 from oksoko.guardian import inspect_project
 from oksoko.models import CheckpointRecord, Mode, Role
 from oksoko.store import StateStore
@@ -248,10 +248,30 @@ class GuardianTests(unittest.TestCase):
             {path.name: path.stat().st_mtime_ns for path in self.store.db_path.parent.iterdir()}, state_before,
         )
 
-    def test_external_filter_configuration_prevents_git_status(self):
+    def test_global_filter_configuration_is_ignored_by_guardian(self):
         self.enable()
         self.git_fixture()
-        self.git("config", "filter.fixture.clean", "false")
+        (Path(os.environ["HOME"]) / ".gitconfig").write_text(
+            '[filter "lfs"]\n\tclean = false\n\trequired = true\n', encoding="utf-8",
+        )
+        info = self.project / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("tracked.txt filter=lfs\n", encoding="utf-8")
+        tracked = self.project / "tracked.txt"
+        tracked.write_text("original\n", encoding="utf-8")
+        os.utime(tracked, (1_000_000_000, 1_000_000_000))
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            self.git("status", "--porcelain")
+        self.assertIn("lfs", error.exception.stderr)
+
+        self.assertEqual(self.check()["status"], "ok")
+
+    def test_local_filter_configuration_prevents_git_status(self):
+        self.enable()
+        self.git_fixture()
+        self.git("config", "--local", "filter.fixture.clean", "false")
+        with self.assertRaisesRegex(GitError, "filters"):
+            inspect_git(self.project, local_only=True)
         [finding] = self.check()["findings"]
         self.assertEqual(finding["kind"], "git_status_unavailable")
         self.assertIn("filters", finding["reason"])
@@ -279,3 +299,19 @@ class GuardianTests(unittest.TestCase):
             conn.close()
         self.enable()
         self.assertEqual(self.check()["status"], "ok")
+
+
+class ReadonlyCleanupTests(unittest.TestCase):
+    def test_removes_readonly_files_and_subdirectories(self):
+        with tempfile.TemporaryDirectory() as temp:
+            objects = Path(temp) / "objects"
+            subdirectory = objects / "ab"
+            subdirectory.mkdir(parents=True)
+            loose_object = subdirectory / "object"
+            loose_object.write_bytes(b"fixture")
+            loose_object.chmod(0o444)
+            subdirectory.chmod(0o555)
+
+            _rmtree_readonly(objects)
+
+            self.assertFalse(objects.exists())

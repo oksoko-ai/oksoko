@@ -831,30 +831,50 @@ class WindowsPlatform(PlatformAdapter):
         if os.name != "nt":
             raise PlatformUnsupportedError("Windows PID inspection requires Windows")
 
-        from ctypes import wintypes
+        from ctypes import wintypes as w
+        from oksoko._windows import kernel
 
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        kernel.OpenProcess.restype = wintypes.HANDLE
-        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-        kernel.WaitForSingleObject.restype = wintypes.DWORD
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
-        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        open_process = kernel("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+        close = kernel("CloseHandle", w.BOOL, w.HANDLE)
+
+        def still_active(process: int) -> bool:
+            code = w.DWORD()
+            if not kernel("GetExitCodeProcess", w.BOOL, w.HANDLE, ctypes.POINTER(w.DWORD))(
+                process, ctypes.byref(code),
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return code.value == 259  # STILL_ACTIVE
+
+        handle = open_process(0x00101000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
         if not handle:
             error = ctypes.get_last_error()
             if error == 87:  # ERROR_INVALID_PARAMETER: PID does not exist.
                 return False
-            if error == 5:  # ERROR_ACCESS_DENIED: assume the process is live.
-                return True
-            raise ctypes.WinError(error)
+            if error != 5:
+                raise ctypes.WinError(error)
+            # ERROR_ACCESS_DENIED: a protected or terminating process may still
+            # grant limited query access, so read its exit code instead.
+            handle = open_process(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                error = ctypes.get_last_error()
+                if error == 87:
+                    return False
+                if error == 5:  # Still denied: assume the process is live.
+                    return True
+                raise ctypes.WinError(error)
+            try:
+                return still_active(handle)
+            finally:
+                close(handle)
         try:
-            result = kernel.WaitForSingleObject(handle, 0)
+            result = kernel("WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)(handle, 0)
+            if result == 0:  # WAIT_OBJECT_0: process has exited.
+                return False
             if result == 0xFFFFFFFF:  # WAIT_FAILED
                 raise ctypes.WinError(ctypes.get_last_error())
-            return result != 0  # WAIT_OBJECT_0: process has exited.
+            return still_active(handle)
         finally:
-            kernel.CloseHandle(handle)
+            close(handle)
 
     def is_process_group_alive(self, pgid: int | None) -> bool:
         self.require_managed_process_groups()
@@ -886,15 +906,34 @@ class WindowsPlatform(PlatformAdapter):
             try:
                 if not job.is_alive():
                     return True
+                # The job's active count can reach zero before a terminated
+                # descendant finishes rundown, so also wait on the known PIDs.
+                tracked = self._job_process_ids(job)
                 job.terminate()
                 deadline = time.monotonic() + max(0.1, grace_seconds)
-                while job.is_alive():
+                while True:
+                    alive = job.is_alive()
+                    if os.name == "nt":
+                        tracked |= self._job_process_ids(job)
+                        tracked = {child for child in sorted(tracked) if self.is_pid_alive(child)}
+                        alive = alive or bool(tracked)
+                    if not alive:
+                        return True
                     if time.monotonic() >= deadline:
                         return False
                     time.sleep(0.05)
-                return True
             except OSError:
                 return False
+
+    @staticmethod
+    def _job_process_ids(job: Any) -> set[int]:
+        if os.name != "nt" or not callable(getattr(job, "process_ids", None)):
+            return set()
+        try:
+            raw = job.process_ids()
+        except OSError:
+            return set()  # Job accounting still decides; never skip termination.
+        return {int(pid) for pid in raw} if isinstance(raw, (list, tuple, set)) else set()
 
     @staticmethod
     def _file_lock(file_obj: Any, *, unlock: bool) -> None:

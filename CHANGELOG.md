@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.1]
+
+- Isolated system and global Git configuration (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=os.devnull`) during read-only `inspect_git(..., local_only=True)` checks so global filters such as `git-lfs` do not block Project Guardian, while repo-local clean/process filters still fail closed.
+- Added read-only-aware recursive cleanup for temporary Git object directories and restore staging areas so Windows deliverable capture and restore succeed on read-only `.git/objects` files.
+- Updated Windows ACL verification to accept the current process token's `TokenOwner` (supporting elevated Administrator shells) and to accept `NT SERVICE\TrustedInstaller` on system root ancestors only, while keeping strict foreign-principal rejection intact.
+- Updated Windows Job Object termination and PID liveness checks to query `JobObjectBasicProcessIdList` during teardown and fall back to `PROCESS_QUERY_LIMITED_INFORMATION` + `GetExitCodeProcess` when `SYNCHRONIZE` returns `ERROR_ACCESS_DENIED`.
+
 ## [0.4.0]
 
 - Added `oksoko setup check` for offline platform and provider executable discovery.

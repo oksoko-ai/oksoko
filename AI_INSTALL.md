@@ -38,7 +38,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-The version should match the approved source. For the v0.4.0 source, expect `oksoko 0.4.0`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
+The version should match the approved source. For the v0.4.1 source, expect `oksoko 0.4.1`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -87,7 +87,7 @@ Bu işlem Linux ve macOS’ta mevcut kullanıcı düzeyi kurulum betiğini kulla
 ### 2. Kur ve çevrimdışı doğrula
 
 1. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.4.0 kaynağı için `oksoko 0.4.0` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.4.1 kaynağı için `oksoko 0.4.1` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
 3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_read_memory` ve `oksoko_route_explain` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 3. Yerel MCP yapılandırmasını öner

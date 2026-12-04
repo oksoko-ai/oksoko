@@ -130,10 +130,14 @@ def _git_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
 def _run_git(
     args: list[str], cwd: Path, timeout: int = 15, text: bool = True,
     *, env: dict[str, str] | None = None, input_bytes: bytes | None = None,
+    isolated_config: bool = False,
 ) -> subprocess.CompletedProcess[Any]:
     io_kwargs: dict[str, Any] = {"input": input_bytes} if input_bytes is not None else {"stdin": subprocess.DEVNULL}
     run_env = _git_env(env)
     run_env["GIT_NO_LAZY_FETCH"] = "1"
+    if isolated_config:
+        run_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        run_env["GIT_CONFIG_GLOBAL"] = os.devnull
     run_env = strip_free_tier_credentials(run_env)
     try:
         return subprocess.run(
@@ -185,13 +189,15 @@ def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
     status_args = ["status", "--porcelain"]
     if local_only:
         # Status can invoke clean/process filters and recurse into submodule worktrees.
-        filters = _run_git(["config", "--get-regexp", r"^filter\..*\.(clean|process)$"], cwd=resolved)
+        filters = _run_git(
+            ["config", "--get-regexp", r"^filter\..*\.(clean|process)$"], cwd=resolved, isolated_config=True,
+        )
         if filters.returncode == 0:
             raise GitError("Git status was skipped because external clean or process filters are configured")
         if filters.returncode != 1:
             raise GitError("Cannot verify Git filter configuration")
         status_args.append("--ignore-submodules=dirty")
-    status_proc = _run_git(status_args, cwd=resolved)
+    status_proc = _run_git(status_args, cwd=resolved, isolated_config=local_only)
     if local_only and status_proc.returncode != 0:
         raise GitError("Cannot read Git working tree status")
     dirty_files: list[str] = []
@@ -622,6 +628,29 @@ def _bounded_blob(root: Path, oid: str, limit: int, env: dict[str, str]) -> byte
     return _capture_git(root, ["cat-file", "blob", oid], env=env)
 
 
+def _rmtree_readonly(path: Path) -> None:
+    """Remove a private tree that can contain read-only Git objects."""
+    def retry(func, name, exc):
+        if not isinstance(exc, PermissionError) or func not in (os.unlink, os.rmdir):
+            raise exc
+        target = Path(name)
+        info = target.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise exc
+        if os.name != "nt" and target != path:
+            # On POSIX, removing an entry requires write access to its parent.
+            parent_mode = target.parent.lstat().st_mode
+            if not parent_mode & stat.S_IWUSR and stat.S_ISDIR(parent_mode):
+                os.chmod(target.parent, stat.S_IMODE(parent_mode) | stat.S_IWUSR)
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        func(target)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=retry)
+    else:
+        shutil.rmtree(path, onerror=lambda func, name, exc_info: retry(func, name, exc_info[1]))
+
+
 def capture_worktree_deliverable(
     handle: WorktreeHandle,
     deliverables_root: Path,
@@ -718,91 +747,94 @@ def capture_worktree_deliverable(
         files.mkdir(mode=0o700)
         index = staging / "index"
         objects = staging / "objects"
-        env = _private_git_objects(wt, objects)
-        env["GIT_INDEX_FILE"] = str(index)
-        _capture_git(wt, ["read-tree", base], env=env)
-        updates = []
-        additions = []
-        for name in sorted(changed):
-            src = _safe_entry(wt, name)
-            try:
-                file_stat = src.lstat()
-            except (FileNotFoundError, NotADirectoryError):
-                file_stat = None
-            old_entry = base_entries.get(name)
-            old_mode = old_entry[0] if old_entry else None
-            if old_mode == "160000" or (file_stat and stat.S_ISDIR(file_stat.st_mode)
-                                        and (src / ".git").exists()):
-                raise GitError(f"Unsupported nested Git repository or gitlink: {name!r}")
-            if old_entry and old_mode in ("100644", "100755") and old_entry[1] not in secret_blobs:
-                oid = old_entry[1]
-                if int(_capture_git(wt, ["cat-file", "-s", oid])) > max_file_bytes:
-                    raise GitError(f"Base file exceeds sensitive-content scan limit: {name!r}")
-                if contains_private_key_content(_capture_git(wt, ["cat-file", "blob", oid])):
+        try:
+            env = _private_git_objects(wt, objects)
+            env["GIT_INDEX_FILE"] = str(index)
+            _capture_git(wt, ["read-tree", base], env=env)
+            updates = []
+            additions = []
+            for name in sorted(changed):
+                src = _safe_entry(wt, name)
+                try:
+                    file_stat = src.lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    file_stat = None
+                old_entry = base_entries.get(name)
+                old_mode = old_entry[0] if old_entry else None
+                if old_mode == "160000" or (file_stat and stat.S_ISDIR(file_stat.st_mode)
+                                            and (src / ".git").exists()):
+                    raise GitError(f"Unsupported nested Git repository or gitlink: {name!r}")
+                if old_entry and old_mode in ("100644", "100755") and old_entry[1] not in secret_blobs:
+                    oid = old_entry[1]
+                    if int(_capture_git(wt, ["cat-file", "-s", oid])) > max_file_bytes:
+                        raise GitError(f"Base file exceeds sensitive-content scan limit: {name!r}")
+                    if contains_private_key_content(_capture_git(wt, ["cat-file", "blob", oid])):
+                        secret_blobs.add(oid)
+                if old_entry and old_entry[1] in secret_blobs:
+                    sensitive.add(name)
+                    continue
+                if file_stat is None or stat.S_ISDIR(file_stat.st_mode):
+                    if old_mode is not None:
+                        updates.append(b"0 " + b"0" * len(base) + b"\t" + os.fsencode(name) + b"\0")
+                        records.append({"path": name, "status": "D", "size_bytes": 0, "sha256": None})
+                    elif file_stat is not None:
+                        raise GitError(f"Unsupported directory entry: {name!r}")
+                    continue
+                if file_stat.st_size > max_file_bytes:
+                    raise GitError(f"Deliverable file exceeds size limit: {name!r}")
+                if stat.S_ISLNK(file_stat.st_mode):
+                    target = os.readlink(src)
+                    _verify_link_target(name, target, lambda candidate: _read_link(wt, candidate), excludes, project)
+                    data = os.fsencode(target)
+                    mode = "120000"
+                elif stat.S_ISREG(file_stat.st_mode):
+                    data = _bounded_file(src, max_file_bytes)
+                    mode = _worktree_file_mode(file_stat, index_entries.get(name))
+                else:
+                    raise GitError(f"Unsupported deliverable file type: {name!r}")
+                if len(data) > max_file_bytes:
+                    raise GitError(f"Deliverable file exceeds size limit: {name!r}")
+                if mode == "120000":
+                    oid = _capture_git(wt, ["hash-object", "-w", "--stdin"], env=env, input_bytes=data).strip().decode("ascii")
+                    canonical = data
+                else:
+                    oid = _canonical_blob(wt, name, data, env=env)
+                    canonical = _bounded_blob(wt, oid, max_file_bytes, env)
+                if oid in secret_blobs or contains_private_key_content(data) or contains_private_key_content(canonical):
                     secret_blobs.add(oid)
-            if old_entry and old_entry[1] in secret_blobs:
-                sensitive.add(name)
-                continue
-            if file_stat is None or stat.S_ISDIR(file_stat.st_mode):
-                if old_mode is not None:
-                    updates.append(b"0 " + b"0" * len(base) + b"\t" + os.fsencode(name) + b"\0")
-                    records.append({"path": name, "status": "D", "size_bytes": 0, "sha256": None})
-                elif file_stat is not None:
-                    raise GitError(f"Unsupported directory entry: {name!r}")
-                continue
-            if file_stat.st_size > max_file_bytes:
-                raise GitError(f"Deliverable file exceeds size limit: {name!r}")
-            if stat.S_ISLNK(file_stat.st_mode):
-                target = os.readlink(src)
-                _verify_link_target(name, target, lambda candidate: _read_link(wt, candidate), excludes, project)
-                data = os.fsencode(target)
-                mode = "120000"
-            elif stat.S_ISREG(file_stat.st_mode):
-                data = _bounded_file(src, max_file_bytes)
-                mode = _worktree_file_mode(file_stat, index_entries.get(name))
-            else:
-                raise GitError(f"Unsupported deliverable file type: {name!r}")
-            if len(data) > max_file_bytes:
-                raise GitError(f"Deliverable file exceeds size limit: {name!r}")
-            if mode == "120000":
-                oid = _capture_git(wt, ["hash-object", "-w", "--stdin"], env=env, input_bytes=data).strip().decode("ascii")
-                canonical = data
-            else:
-                oid = _canonical_blob(wt, name, data, env=env)
-                canonical = _bounded_blob(wt, oid, max_file_bytes, env)
-            if oid in secret_blobs or contains_private_key_content(data) or contains_private_key_content(canonical):
-                secret_blobs.add(oid)
-                sensitive.add(name)
-                continue
-            if (mode, oid) == old_entry:
-                continue
-            dst = _safe_entry(files, name)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            _write_durable(dst, data)
-            additions.append(f"{mode} {oid}".encode() + b"\t" + os.fsencode(name) + b"\0")
-            records.append({
-                "path": name, "status": "M" if old_mode else "A", "size_bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(), "mode": mode, "canonical_oid": oid,
-            })
+                    sensitive.add(name)
+                    continue
+                if (mode, oid) == old_entry:
+                    continue
+                dst = _safe_entry(files, name)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _write_durable(dst, data)
+                additions.append(f"{mode} {oid}".encode() + b"\t" + os.fsencode(name) + b"\0")
+                records.append({
+                    "path": name, "status": "M" if old_mode else "A", "size_bytes": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(), "mode": mode, "canonical_oid": oid,
+                })
 
-        _capture_git(wt, ["update-index", "-z", "--index-info"], env=env,
-                     input_bytes=b"".join(updates + additions))
-        diff_args = ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv"]
-        actual_paths = _git_paths(_capture_git(wt, [*diff_args, "--name-only", "-z", base], env=env))
-        if actual_paths != {record["path"] for record in records}:
-            raise GitError("Patch and deliverable manifest disagree on the changed paths")
-        patch = _capture_git(wt, [*diff_args, "--binary", base], env=env)
-        summary = _capture_git(wt, [*diff_args, base], env=env)
-        _write_durable(staging / "changes.patch", patch)
-        manifest = {
-            "format_version": 3, "task_id": task_id, "created_at": utc_now_iso(), "base_ref": base,
-            "branch_name": handle.branch_name, "project_rel_path": handle.project_rel_path.as_posix(),
-            "main_tree_was_dirty": handle.main_tree_was_dirty, "files": records,
-            "skipped_sensitive_files": sorted(sensitive), "ignored_files": sorted(ignored - sensitive),
-            "patch_sha256": hashlib.sha256(patch).hexdigest(),
-        }
-        index.unlink()
-        shutil.rmtree(objects)
+            _capture_git(wt, ["update-index", "-z", "--index-info"], env=env,
+                         input_bytes=b"".join(updates + additions))
+            diff_args = ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv"]
+            actual_paths = _git_paths(_capture_git(wt, [*diff_args, "--name-only", "-z", base], env=env))
+            if actual_paths != {record["path"] for record in records}:
+                raise GitError("Patch and deliverable manifest disagree on the changed paths")
+            patch = _capture_git(wt, [*diff_args, "--binary", base], env=env)
+            summary = _capture_git(wt, [*diff_args, base], env=env)
+            _write_durable(staging / "changes.patch", patch)
+            manifest = {
+                "format_version": 3, "task_id": task_id, "created_at": utc_now_iso(), "base_ref": base,
+                "branch_name": handle.branch_name, "project_rel_path": handle.project_rel_path.as_posix(),
+                "main_tree_was_dirty": handle.main_tree_was_dirty, "files": records,
+                "skipped_sensitive_files": sorted(sensitive), "ignored_files": sorted(ignored - sensitive),
+                "patch_sha256": hashlib.sha256(patch).hexdigest(),
+            }
+            index.unlink()
+        finally:
+            if objects.exists():
+                _rmtree_readonly(objects)
         manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
         manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
         _write_durable(staging / "manifest.json", manifest_bytes)
@@ -1147,7 +1179,7 @@ def _retire_restore(journal: Path) -> None:
     garbage = journal.with_name("cleanup")
     _publish_move(journal, garbage)
     _sync_dir(journal.parent)
-    shutil.rmtree(garbage)
+    _rmtree_readonly(garbage)
 
 
 def _recover_restore(
@@ -1155,7 +1187,7 @@ def _recover_restore(
 ) -> tuple[str, str, list[str]] | None:
     garbage = state / "cleanup"
     if garbage.exists():
-        shutil.rmtree(garbage)
+        _rmtree_readonly(garbage)
     journal = state / "active"
     if not journal.exists():
         return None
@@ -1347,9 +1379,9 @@ def _stage_restore(
     for name, target in links.items():
         _verify_link_target(name, target, future_link, excludes, project)
     if env is not None:
-        shutil.rmtree(objects)
+        _rmtree_readonly(objects)
         if conversion_root != root:
-            shutil.rmtree(conversion_root)
+            _rmtree_readonly(conversion_root)
             (journal / "attributes.index").unlink()
     return plan
 
