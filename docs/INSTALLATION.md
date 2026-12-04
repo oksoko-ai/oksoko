@@ -49,8 +49,8 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.4.1 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.4.1`. The first writable state open migrates
+2. Install v0.4.2 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.4.2`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.

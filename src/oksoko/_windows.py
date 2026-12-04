@@ -12,6 +12,7 @@ from pathlib import Path
 from oksoko.platform import UnsafePathError
 
 TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+OWNER_RIGHTS_SID = "S-1-3-4"
 
 
 def _api(dll: str, name: str, result, *arguments):
@@ -147,6 +148,7 @@ def _trusted_sids():
     ):
         raise ctypes.WinError(ctypes.get_last_error())
     installer = ctypes.c_void_p()
+    owner_rights = ctypes.c_void_p()
     try:
         get_token = _security_api(
             "GetTokenInformation", w.BOOL, w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD, ctypes.POINTER(w.DWORD),
@@ -168,7 +170,7 @@ def _trusted_sids():
         # creates new objects with its TokenOwner (often BUILTIN\Administrators).
         user, token_owner = token_sid(1), token_sid(4)  # TokenUser, TokenOwner
         leaf_owners = [user, token_owner]
-        trusted = [user, token_owner]
+        trusted_owners = [*leaf_owners]
         make_sid = _security_api(
             "CreateWellKnownSid", w.BOOL, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(w.DWORD),
         )
@@ -178,19 +180,23 @@ def _trusted_sids():
             if not make_sid(kind, None, sid, ctypes.byref(size)):
                 raise ctypes.WinError(ctypes.get_last_error())
             buffers.append(sid)
-            trusted.append(sid)
+            trusted_owners.append(sid)
         # NT SERVICE\TrustedInstaller owns system roots such as C:\. Trust it
         # for ancestors only, never as the owner of private state.
-        if not _security_api("ConvertStringSidToSidW", w.BOOL, w.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))(
-            TRUSTED_INSTALLER_SID, ctypes.byref(installer),
-        ):
+        convert_sid = _security_api("ConvertStringSidToSidW", w.BOOL, w.LPCWSTR, ctypes.POINTER(ctypes.c_void_p))
+        if not convert_sid(TRUSTED_INSTALLER_SID, ctypes.byref(installer)):
             raise ctypes.WinError(ctypes.get_last_error())
-        ancestor_trusted = [*trusted, installer.value]
-        yield leaf_owners, trusted, ancestor_trusted
+        if not convert_sid(OWNER_RIGHTS_SID, ctypes.byref(owner_rights)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ancestor_owners = [*trusted_owners, installer.value]
+        trusted_aces = [*trusted_owners, owner_rights.value]
+        ancestor_aces = [*ancestor_owners, owner_rights.value]
+        yield leaf_owners, ancestor_owners, trusted_aces, ancestor_aces
     finally:
         try:
-            if installer.value:
-                kernel("LocalFree", ctypes.c_void_p, ctypes.c_void_p)(installer)
+            for sid in (installer, owner_rights):
+                if sid.value:
+                    kernel("LocalFree", ctypes.c_void_p, ctypes.c_void_p)(sid)
         finally:
             close_handle(token)
 
@@ -205,11 +211,12 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
         raise ctypes.WinError(result)
     try:
         equal_sid = _security_api("EqualSid", w.BOOL, ctypes.c_void_p, ctypes.c_void_p)
-        with _trusted_sids() as (leaf_owners, trusted, ancestor_trusted):
-            allowed_owners = ancestor_trusted if ancestor else leaf_owners
-            allowed_ace_sids = ancestor_trusted if ancestor else trusted
+        with _trusted_sids() as (leaf_owners, ancestor_owners, trusted_aces, ancestor_aces):
+            allowed_owners = ancestor_owners if ancestor else leaf_owners
             if not dacl or not owner or not any(equal_sid(owner, sid) for sid in allowed_owners):
                 raise UnsafePathError("Windows path has an unverified owner or DACL")
+            # OWNER RIGHTS applies to the object's verified owner.
+            allowed_ace_sids = ancestor_aces if ancestor else trusted_aces
             # Reject grants to other principals. On ancestors, allow creation of
             # siblings and traversal, but forbid modifying, deleting or redirecting
             # the directory or deleting its children. For private data also forbid

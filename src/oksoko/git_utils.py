@@ -364,13 +364,21 @@ def _sync_dir(path: Path) -> None:
         os.close(fd)
 
 
+def _mkdir_private(path: Path, *, exist_ok: bool = False) -> None:
+    if os.name == "nt":
+        # Let the directory inherit its parent's DACL on Python 3.12+.
+        path.mkdir(exist_ok=exist_ok)
+    else:
+        path.mkdir(mode=0o700, exist_ok=exist_ok)
+
+
 def _prepare_storage(path: Path) -> None:
     if path.is_dir():
         if os.name == "nt":
             get_platform().lstat(path)
         return
     _prepare_storage(path.parent)
-    path.mkdir(mode=0o700, exist_ok=True)
+    _mkdir_private(path, exist_ok=True)
     _sync_dir(path.parent)
 
 
@@ -1400,7 +1408,7 @@ def restore_deliverable(
     platform = get_platform()
     if os.name == "nt":
         platform.verified_acl(state.parent, private=False)
-        state.mkdir(mode=0o700, exist_ok=True)
+        _mkdir_private(state, exist_ok=True)
         platform.verified_acl(state)
         if not state.is_dir():
             raise GitError("Unsafe restore state directory")
@@ -1442,7 +1450,7 @@ def restore_deliverable(
                 if recovered is not None and recovered[:2] == (task_id, digest):
                     return recovered[2]
         journal = state / "active"
-        journal.mkdir(mode=0o700)
+        _mkdir_private(journal)
         _sync_dir(state)
         try:
             plan = _stage_restore(

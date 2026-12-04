@@ -2,6 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.2]
+
+- Windows deliverable restore staging preserves inherited repository DACLs on Python 3.12+.
+- Updated Windows ACL validation (`_windows._private_acl`) to accept `OWNER RIGHTS` (`S-1-3-4`) ACEs on leaf and ancestor paths after verifying the object's owner, supporting Python 3.12+ `0o700` private directories on Windows while continuing to reject `S-1-3-4` as an object owner and reject all unverified principals.
+
 ## [0.4.1]
 
 - Isolated system and global Git configuration (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=os.devnull`) during read-only `inspect_git(..., local_only=True)` checks so global filters such as `git-lfs` do not block Project Guardian, while repo-local clean/process filters still fail closed.

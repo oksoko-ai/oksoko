@@ -8,7 +8,7 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-v0.4.1 stabilizes the v0.4.0 feature program across Linux and Windows CI. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
+v0.4.2 stabilizes the v0.4.0 feature program across Linux and Windows CI. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
 ## v0.4 — Implemented for 0.4.0
 

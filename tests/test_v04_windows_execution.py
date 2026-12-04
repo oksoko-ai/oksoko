@@ -60,14 +60,14 @@ class WindowsAclTests(unittest.TestCase):
     """Simulated Win32 security calls; the real ACL test only runs on Windows."""
 
     def setUp(self) -> None:
-        names = ("user", "token_owner", "system", "admins", "installer", "everyone")
+        names = ("user", "token_owner", "system", "admins", "installer", "everyone", "owner_rights")
         # 8-byte stand-ins for SIDs; an ACCESS_ALLOWED_ACE is then exactly 16 bytes.
         self.sids = {name: ctypes.create_string_buffer(bytes([index + 1]) * 8, 8) for index, name in enumerate(names)}
         self.addr = {name: ctypes.addressof(sid) for name, sid in self.sids.items()}
 
-    def check(self, owner: str, grants: list[str], *, ancestor: bool, mask: int = 0x001F01FF) -> bytes:
+    def check(self, owner: str, grants: list[str], *, ancestor: bool, mask: int = 0x001F01FF, flags: int = 0) -> bytes:
         aces = b"".join(
-            bytes([0, 0]) + (16).to_bytes(2, "little") + mask.to_bytes(4, "little") + self.sids[name].raw
+            bytes([0, flags]) + (16).to_bytes(2, "little") + mask.to_bytes(4, "little") + self.sids[name].raw
             for name in grants
         )
         acl = ctypes.create_string_buffer(
@@ -98,9 +98,11 @@ class WindowsAclTests(unittest.TestCase):
 
         @contextmanager
         def trusted_sids():
-            leaf = [self.addr["user"], self.addr["token_owner"]]
-            trusted = [*leaf, self.sids["system"], self.sids["admins"]]
-            yield leaf, trusted, [*trusted, self.addr["installer"]]
+            leaf_owners = [self.addr["user"], self.addr["token_owner"]]
+            trusted_owners = [*leaf_owners, self.sids["system"], self.sids["admins"]]
+            ancestor_owners = [*trusted_owners, self.addr["installer"]]
+            owner_rights = self.addr["owner_rights"]
+            yield leaf_owners, ancestor_owners, [*trusted_owners, owner_rights], [*ancestor_owners, owner_rights]
 
         try:
             with patch.object(_windows, "_security_api", side_effect=security_api), \
@@ -119,11 +121,20 @@ class WindowsAclTests(unittest.TestCase):
         # Ancestors may let others create siblings and traverse.
         self.check("installer", ["everyone"], ancestor=True, mask=0x001200A9 | 0x4)
 
+    def test_owner_rights_grant_with_verified_owner(self) -> None:
+        for owner, ancestor in (("user", False), ("installer", True)):
+            with self.subTest(owner=owner, ancestor=ancestor):
+                acl = self.check(owner, ["owner_rights"], ancestor=ancestor, flags=0x03)
+                self.assertEqual(len(acl), 16)
+
     def test_unverified_owners_and_principals_are_rejected(self) -> None:
         for owner, grants, ancestor, message in (
             ("installer", ["user"], False, "unverified owner"),
             ("system", ["user"], False, "unverified owner"),
             ("everyone", ["user"], True, "unverified owner"),
+            ("everyone", ["owner_rights"], False, "unverified owner"),
+            ("owner_rights", ["owner_rights"], False, "unverified owner"),
+            ("owner_rights", ["owner_rights"], True, "unverified owner"),
             ("user", ["installer"], False, "unverified principal"),
             ("user", ["everyone"], False, "unverified principal"),
             ("installer", ["everyone"], True, "unverified principal"),
@@ -132,9 +143,11 @@ class WindowsAclTests(unittest.TestCase):
                     self.assertRaisesRegex(UnsafePathError, message):
                 self.check(owner, grants, ancestor=ancestor)
 
-    def test_trusted_sids_query_user_owner_and_trusted_installer(self) -> None:
+    def test_trusted_sids_query_token_and_free_converted_sids(self) -> None:
         token_sids = {1: self.addr["user"], 4: self.addr["token_owner"]}
         installer = self.addr["installer"]
+        owner_rights = self.addr["owner_rights"]
+        string_sids = {_windows.TRUSTED_INSTALLER_SID: installer, "S-1-3-4": owner_rights}
         calls = []
 
         def security_api(name, _result, *_arguments):
@@ -155,7 +168,7 @@ class WindowsAclTests(unittest.TestCase):
                     args[2].value = bytes([args[0]])
                     return 1
                 if name == "ConvertStringSidToSidW":
-                    args[1]._obj.value = installer
+                    args[1]._obj.value = string_sids[args[0]]
                     return 1
                 raise AssertionError(name)
             return invoke
@@ -168,17 +181,16 @@ class WindowsAclTests(unittest.TestCase):
 
         with patch.object(_windows, "_security_api", side_effect=security_api), \
                 patch.object(_windows, "kernel", side_effect=kernel):
-            with _windows._trusted_sids() as (leaf, trusted, ancestor):
-                self.assertEqual(leaf, [self.addr["user"], self.addr["token_owner"]])
-                self.assertEqual(trusted[:2], leaf)
-                self.assertEqual([sid.value for sid in trusted[2:]], [bytes([22]), bytes([26])])
-                self.assertEqual(ancestor, [*trusted, installer])
-            self.assertNotIn(installer, leaf + trusted)
-        self.assertIn(("ConvertStringSidToSidW", _windows.TRUSTED_INSTALLER_SID), calls)
+            with _windows._trusted_sids() as (leaf_owners, ancestor_owners, leaf_aces, ancestor_aces):
+                self.assertEqual(leaf_owners, [self.addr["user"], self.addr["token_owner"]])
+                self.assertEqual(ancestor_owners[:2], leaf_owners)
+                self.assertEqual([sid.value for sid in ancestor_owners[2:4]], [bytes([22]), bytes([26])])
+                self.assertEqual(ancestor_owners[4:], [installer])
+                self.assertEqual(leaf_aces, [*ancestor_owners[:4], owner_rights])
+                self.assertEqual(ancestor_aces, [*ancestor_owners, owner_rights])
+        self.assertCountEqual([sid for name, sid in calls if name == "ConvertStringSidToSidW"], string_sids)
         self.assertEqual([call[0] for call in calls if call[0] == "GetTokenInformation"], ["GetTokenInformation"] * 4)
-        local_free = [call for call in calls if call[0] == "LocalFree"]
-        self.assertEqual(len(local_free), 1)
-        self.assertEqual(local_free[0][1].value, installer)
+        self.assertCountEqual([sid.value for name, sid in calls if name == "LocalFree"], [installer, owner_rights])
         self.assertEqual(calls[-1][0], "CloseHandle")
 
 
@@ -378,6 +390,19 @@ class WindowsJobTests(unittest.TestCase):
 
 
 class WindowsPathTests(unittest.TestCase):
+    def test_mkdir_private_preserves_windows_inheritance_and_posix_mode(self) -> None:
+        for exist_ok in (False, True):
+            with self.subTest(exist_ok=exist_ok):
+                path = Mock(spec=Path)
+                with patch.object(git_utils, "os", SimpleNamespace(name="nt")):
+                    git_utils._mkdir_private(path, exist_ok=exist_ok)
+                path.mkdir.assert_called_once_with(exist_ok=exist_ok)
+
+                path.reset_mock()
+                with patch.object(git_utils, "os", SimpleNamespace(name="posix")):
+                    git_utils._mkdir_private(path, exist_ok=exist_ok)
+                path.mkdir.assert_called_once_with(mode=0o700, exist_ok=exist_ok)
+
     def test_windows_argument_rendering_and_manifest_paths(self) -> None:
         base = PureWindowsPath(r"C:\Users\Mücahit Demir\My Project")
         command = str(base / "Python" / "python.exe")
