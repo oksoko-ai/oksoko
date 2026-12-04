@@ -1,0 +1,124 @@
+"""Verified outcomes for comparable work, independent of routing and auth accounts."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, contextmanager
+from datetime import datetime, timedelta, timezone
+from functools import cache
+from pathlib import Path
+
+_VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 2}
+_PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 2 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
+
+
+def outcome_category(text: str, mode: str = "analysis") -> str:
+    folded = text.casefold()
+    if any(word in folded for word in ("karşılaştır", "kıyasla", "compare", "versus")):
+        return f"{mode}:comparison"
+    if any(word in folded for word in ("özet", "summary", "summarize")):
+        return f"{mode}:summary"
+    if any(word in folded for word in ("risk", "denetle", "audit", "review", "incele")):
+        return f"{mode}:review"
+    return f"{mode}:analysis"
+
+
+class OutcomeEvidence:
+    def __init__(
+        self,
+        database: Callable[[], AbstractContextManager[sqlite3.Connection]],
+        family_for: Callable[[str], str],
+    ) -> None:
+        self._database = database
+        self.family_for = family_for
+
+    @classmethod
+    def read_only(cls, path: Path, family_for: Callable[[str], str]) -> OutcomeEvidence:
+        @contextmanager
+        def database():
+            directory = path.parent.lstat()
+            info = path.lstat()
+            if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+                    or stat.S_IMODE(directory.st_mode) != 0o700 or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise OSError("Unsafe outcome evidence database")
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+                connection.execute("PRAGMA query_only = ON")
+                yield connection
+
+        return cls(database, family_for)
+
+    def record_verdict(
+        self,
+        connection: sqlite3.Connection,
+        attempt_id: str,
+        passed: bool,
+        *,
+        verifier: str | None = None,
+        verifier_provider: str | None = None,
+    ) -> None:
+        """Record a verdict inside the caller's write transaction."""
+        if verifier not in _VERIFIER_PRIORITY:
+            raise ValueError(f"Unknown outcome verifier: {verifier!r}")
+        if verifier == "independent_agent":
+            if not verifier_provider:
+                raise ValueError("An independent verdict requires the verifier's provider")
+        elif verifier_provider is not None:
+            raise ValueError("An agent verifier requires an independent_agent verdict")
+
+        row = connection.execute(
+            "SELECT provider FROM panel_work_metrics WHERE attempt_id = ?", (attempt_id,),
+        ).fetchone()
+        if row is None:
+            return
+        if verifier_provider is not None and self.family_for(row[0]) == self.family_for(verifier_provider):
+            raise ValueError("An agent family cannot verify its own output")
+        connection.execute(
+            f"""UPDATE panel_work_metrics SET verification = ?, verifier = ?
+                WHERE attempt_id = ? AND (verification IS NULL OR ({_PRIORITY_SQL}) <= ?)""",
+            (int(passed), verifier, attempt_id, _VERIFIER_PRIORITY[verifier]),
+        )
+
+    def lookup(
+        self, category: str, role: str, *, by: tuple[str, ...] = ("agent", "model", "effort"),
+        min_samples: int = 3, window_days: int = 60,
+    ) -> dict[tuple[str | None, ...], tuple[float, float, int]]:
+        """Return group keys mapped to (pass rate, mean seconds, distinct work count)."""
+        if not by or len(set(by)) != len(by) or set(by) - {"agent", "model", "effort"}:
+            raise ValueError("Group by distinct agent, model, or effort fields")
+        if min_samples < 1 or window_days < 0:
+            raise ValueError("min_samples must be positive and window_days must be nonnegative")
+        since = datetime.now(timezone.utc) - timedelta(days=window_days)
+        with self._database() as connection:
+            connection.create_function("agent_family", 1, cache(self.family_for), deterministic=True)
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
+            if not columns:
+                return {}
+            fields = {
+                "agent": "agent_family(provider)",
+                "model": "model" if "model" in columns else "NULL",
+                "effort": "effort" if "effort" in columns else "NULL",
+            }
+            selection = ", ".join(f"{fields[field]} AS {field}" for field in by)
+            groups = ", ".join(by)
+            priority = _PRIORITY_SQL if "verifier" in columns else "0"
+            rows = connection.execute(
+                f"""WITH evidence AS (
+                        SELECT {selection}, work_id, task_id, verification, duration_seconds, {priority} AS priority
+                        FROM panel_work_metrics WHERE category = ? AND role = ? AND verification IS NOT NULL
+                        AND julianday(created_at) >= julianday(?)
+                    ), ranked AS (
+                        SELECT *, MAX(priority) OVER (PARTITION BY {groups}, work_id, task_id) AS strongest
+                        FROM evidence
+                    ), jobs AS (
+                        SELECT {groups}, AVG(verification) AS success, AVG(duration_seconds) AS duration
+                        FROM ranked WHERE priority = strongest GROUP BY {groups}, work_id
+                    )
+                    SELECT {groups}, AVG(success), AVG(duration), COUNT(*) FROM jobs
+                    GROUP BY {groups} HAVING COUNT(*) >= ?""",
+                (category, role, since.isoformat(), min_samples),
+            )
+            return {tuple(row[:-3]): (row[-3], row[-2], row[-1]) for row in rows}

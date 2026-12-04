@@ -14,6 +14,8 @@ This procedure uses the existing user-local installer on Linux and macOS. Follow
 - If a prerequisite is missing, report it. Before any administrator action or system package change, name the proposed command and destination and wait for the user's explicit approval. The Oksoko installer runs as the current user without administrator privileges. A symlinked HOME or override ancestor is supported. Keep the final Oksoko state and its delivery directories as real directories.
 - Detect existing CLI executables without starting them. Claude Code, OpenAI Codex, and Antigravity can run managed tasks when admitted. Antigravity needs an allowlisted profile, a Git project, and passing usage and credit checks. Account access, billing and native MCP compatibility require separate checks.
 
+Run `PYTHONPATH="$SOURCE/src" python3 -B -m oksoko --json setup check` before installing, or `oksoko --json setup check` with an installed wrapper. It reports the OS, architecture, Python version, and tools found on PATH or in the providers' `~/.local/bin` launcher locations. Authentication, billing, and managed readiness remain unchecked. For older checkouts, use the executable check below.
+
 ```bash
 for agent in claude codex agy; do
   if path=$(command -v "$agent") && [ -f "$path" ] && [ -x "$path" ]; then
@@ -36,7 +38,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-The version should match the requested package version, including the release-candidate suffix where applicable. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
+The version should match the approved source. For the v0.4.0 source, expect `oksoko 0.4.0`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -52,7 +54,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
   "$OKSOKO" --project "$PROJECT" mcp-serve --read-only
 ```
 
-Run this block in a dedicated shell to keep its state override scoped to verification. Confirm the canonical project, zero tasks, inactive lease, and exactly `oksoko_status`, `oksoko_quota` and `oksoko_read_memory` in MCP discovery. Discovery lists tools without calling them. During this offline check use no `run`, `doctor`, `agents`, `quota` or MCP quota calls because those paths may launch provider CLIs or probe accounts. The allowlist above exercises local registration only. For a real project use only provider names explicitly approved by the user.
+Run this block in a dedicated shell to keep its state override scoped to verification. Confirm the canonical project, zero tasks, inactive lease, and exactly `oksoko_status`, `oksoko_quota`, `oksoko_read_memory`, and `oksoko_route_explain` in MCP discovery. Discovery lists tools without calling them. During this offline check use no `run`, `doctor`, `agents`, `quota` or MCP quota calls because those paths may launch provider CLIs or probe accounts. The allowlist above exercises local registration only. For a real project use only provider names explicitly approved by the user.
 
 ### 3. Propose native MCP configuration
 
@@ -66,7 +68,7 @@ For an explicitly approved read-only external delegation or shared workflow, fol
 
 ### 4. Update, verify, and uninstall
 
-- **Update.** Use an approved new checkout or archive in a separate directory. Record the old source and keep it available. Close the affected fixture or approved local sessions, then run `bash "$NEW_SOURCE/scripts/install.sh"`. Repeat the offline check against fresh temporary state before using the update on a real project. Reinstall from the previous approved source if the wrapper check fails. Review state compatibility separately before reopening older data with an older binary.
+- **Update.** Use an approved new checkout or archive in a separate directory. Record the old source and keep it available. Close the affected fixture or approved local sessions, then run `bash "$NEW_SOURCE/scripts/install.sh"`. Repeat the offline check against fresh temporary state before using the update on a real project. Reinstall from the previous approved source if the wrapper check fails. For v0.4.0, back up the existing state before its first writable open. The main database migrates to schema 7. Restore the matching backup before returning to v0.3.x. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x).
 - **Uninstall.** Run `bash "$SOURCE/scripts/uninstall.sh"` and confirm the managed wrapper at `$HOME/.local/bin/oksoko` is gone. The ordinary uninstall retains Oksoko state, projects and native client configuration. If a native MCP entry was added, show the exact entry to remove and obtain approval before changing that configuration.
 - **State removal.** Inspect the resolved directories with `oksoko paths`. Stop sessions, retain any needed backup and run `bash "$SOURCE/scripts/uninstall.sh" --purge-state --dry-run`. Present the plan and obtain explicit approval before running `--purge-state`. Purge accepts only independently verifiable unused state. Existing, mixed or uncertain content stays in place, including database files and populated runtime directories. Keep user projects outside Oksoko's managed state paths. See the [macOS state location and cleanup limitation](KNOWN_LIMITATIONS.md#10-rc9-operating-boundaries).
 
@@ -80,13 +82,13 @@ Bu işlem Linux ve macOS’ta mevcut kullanıcı düzeyi kurulum betiğini kulla
 - Kullanıcı bir sürüm etiketi veya GitHub sürüm sayfası paylaşırsa depoyu klonlayın ve kurulumdan önce belirtilen etikete geçin. `HEAD` ile etiketin commit’ini ve kurulum sonrası sürüm numarasını doğrulayın.
 - `uname -s`, `uname -m` ve `python3 --version` ile platformu ve Python’u kontrol edin. Yukarıdaki Python kontrol komutu en az 3.11 gerektirir. Linux varsayılan olarak kullanıcının XDG dizinlerini, macOS ise XDG veya `OKSOKO_HOME` ile değiştirilmedikçe `~/Library` altındaki dizinleri kullanır. Kurulum, sürüm denetimini geçen Python yorumlayıcısının mutlak yolunu kaydeder. Yürütülebilir dosya taşınırsa kurulum betiğini yeniden çalıştırın. Git çalışma alanları ve yazma yetkili worker teslimatları için Git gerekir. Çevrimdışı CHAT kontrolü Git olmadan yapılabilir.
 - Eksik gereksinimi bildirin. Yönetici yetkisi veya sistem paketi değişikliği gerektiren işlemden önce komutu ve hedefi gösterin, kullanıcının açık onayını bekleyin. Oksoko betiği mevcut kullanıcıyla, yönetici yetkisi gerektirmeden çalışır. HOME veya durum yolu için sembolik bağlantılı üst dizinler kullanılabilir. Oksoko durum ve teslimat dizinleri gerçek dizin olarak kalmalıdır.
-- Yukarıdaki `command -v` döngüsüyle `claude`, `codex` ve `agy` dosyalarını başlatmadan saptayın. Claude Code, OpenAI Codex ve Antigravity koşulları karşıladığında yönetilen görevleri çalıştırabilir. Antigravity için izinli profil, Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir. PATH eşleşmesi hesap, faturalama veya yerel istemci uyumluluğunu doğrulamaz.
+- Kurulumdan önce `PYTHONPATH="$SOURCE/src" python3 -B -m oksoko --json setup check`, kurulumdan sonra `oksoko --json setup check` çalıştırın. Komut işletim sistemini, mimariyi, Python sürümünü ve araçların konumunu bildirir. Mutlak PATH girdilerine ve sağlayıcıların `~/.local/bin` altındaki varsayılan konumlarına bakar. Eksik araçları çıktıda gösterir. Kimlik doğrulamayı, faturalamayı ve yönetilen görevler için hazır olma durumunu denetlemez ve Oksoko durum dosyaları oluşturmaz. Komut eski bir checkout’ta yoksa yukarıdaki `command -v` döngüsünü kullanın. Antigravity ile yönetilen görevler için izinli profil, Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir.
 
 ### 2. Kur ve çevrimdışı doğrula
 
 1. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. Sürüm adayıysa aday ekini de doğrulayın. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
-3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.4.0 kaynağı için `oksoko 0.4.0` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_read_memory` ve `oksoko_route_explain` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 3. Yerel MCP yapılandırmasını öner
 
@@ -100,6 +102,6 @@ Salt okunur görev devri veya ortak çalışma modları açıkça onaylandığı
 
 ### 4. Güncelle, doğrula ve kaldır
 
-- **Güncelleme.** Yeni onaylı kaynağı ayrı bir dizine açın. Önceki kaynağı kaydedin ve saklayın. Etkilenen oturumları kapattıktan sonra `bash "$NEW_SOURCE/scripts/install.sh"` çalıştırın. Gerçek projeye geçmeden önce yeni geçici durum diziniyle çevrimdışı doğrulamayı tekrarlayın. Komut doğrulanamazsa önceki onaylı kaynaktan yeniden kurun. Eski sürümle kayıtlı durumu açmadan önce uyumluluğunu ayrıca kontrol edin.
+- **Güncelleme.** Yeni onaylı kaynağı ayrı bir dizine açın. Önceki kaynağı kaydedin ve saklayın. Etkilenen oturumları kapattıktan sonra `bash "$NEW_SOURCE/scripts/install.sh"` çalıştırın. Gerçek projeye geçmeden önce yeni geçici durum diziniyle çevrimdışı doğrulamayı tekrarlayın. Komut doğrulanamazsa önceki onaylı kaynaktan yeniden kurun. İlk yazılabilir v0.4.0 açılışından önce durumu yedekleyin. Ana veritabanı şema 7’ye geçer. v0.3.x’e dönmeden önce o sürümün yedeğini geri yükleyin. [Güncelleme ve geri alma adımlarına](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x) bakın.
 - **Kaldırma.** `bash "$SOURCE/scripts/uninstall.sh"` çalıştırın ve yönetilen `$HOME/.local/bin/oksoko` dosyasının kaldırıldığını doğrulayın. Varsayılan kaldırma durumu, projeleri ve istemci ayarlarını korur. Eklenmiş MCP girdisini kaldırmak için tam girdiyi gösterip ayrıca onay isteyin.
 - **Durumu silme.** Önce `oksoko paths` ile çözümlenmiş dizinleri görün. Oturumları durdurup gerekli yedeği saklayın ve `bash "$SOURCE/scripts/uninstall.sh" --purge-state --dry-run` çalıştırın. Silme planını gösterip açık onay aldıktan sonra `--purge-state` kullanın. Purge yalnızca sahipliği kanıtlanan ve kullanılmamış durum dizinlerini kaldırır. Önceden var olan, karma veya belirsiz içerikler, veritabanı ve dolu çalışma dizinleri korunur. Kullanıcı projelerini Oksoko’nun yönettiği durum dizinleri dışında tutun. [macOS durum yolu ve temizleme sınırlamasına](KNOWN_LIMITATIONS.md#10-rc9-operating-boundaries) bakın.

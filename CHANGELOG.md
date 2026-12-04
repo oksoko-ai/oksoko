@@ -2,6 +2,23 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.0]
+
+- Added `oksoko setup check` for offline platform and provider executable discovery.
+- Shared workflows keep review-required outcomes visible and terminal across the panel, CLI, and local MCP.
+- Added `oksoko.adapter_kit`, offline `unittest` compatibility checks for third-party adapters, with a fake adapter example. See `docs/ADAPTER_SDK.md`.
+- Added task and session filters and an incremental cursor for the redacted event journal.
+
+- Added guided panel onboarding, explicit HTTPS remote-origin configuration, and Linux, macOS and Windows platform coverage. Windows fixtures cover state, process supervision and Git delivery. The physical Windows walkthrough is deferred.
+- Added Simple and Expert panel modes, English and Turkish localization, a read-only terminal dashboard, Social Media and Research workflows, and Telegram follow-up for explicitly shared panel reports.
+- Scoped conversation history by workspace and added owner-scoped Personal, Workspace, Conversation and Operational State memory, with consent and data controls. Added Smart Context bundles and scoped Failure Memory.
+- Added model and effort catalogs and run attribution, routing policy modes and passive route explanations, an offline handover plan, and verified outcome evidence with independent verifier precedence.
+- Aligned execution permissions across entry points. Added panel crash reconciliation, retained delivery preview and digest-gated apply, and an optional OS-level read-only sandbox.
+- Added the AI Flight Recorder across CLI, MCP and panel, task rerun previews and replay checks, redacted journal export and pruning, and opt-in local Project Guardian checks.
+- Added digest-verified, subprocess-isolated adapter registration, an approved Tool Connector SDK, and a project-scoped artifact registry. Added a loopback OpenAI-compatible adapter and an HTTPS free-tier path with a default-zero spend ledger.
+- Added MCP cancellation notifications and a project-bound ACP stdio bridge for text prompts, owner-scoped job receipts, duplicate suppression, and cancellation through the managed read-only job lifecycle.
+- Updated package metadata and offline packaging checks. The main SQLite database uses schema 7. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x) and the [v1.0 validation gates](docs/RELEASE_V1_CHECKLIST.md).
+
 ## [0.3.1]
 
 - Added opt-in local External Director over MCP. Claude Code, Codex, and Antigravity can submit a project-bound read-only job to an approved worker profile and retrieve or cancel its receipt after reconnecting. Request replay retains one authorized launch.

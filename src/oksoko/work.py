@@ -12,22 +12,30 @@ import re
 import shutil
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from oksoko.auth_profiles import PROFILE_NAME_RE
 from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
-from oksoko.models import parse_iso
+from oksoko.models import ProjectRecord, TaskStatus, parse_iso
+from oksoko.outcomes import OutcomeEvidence
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
-from oksoko.telegram_bot import BotError, TelegramAPI, load_config as load_telegram_config
+from oksoko.telegram_bot import (
+    BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
+)
 from oksoko.work_execution import (
-    INDEPENDENT_AGENT_COUNTS, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels, stage_key,
-    work_providers, work_workspace,
+    INDEPENDENT_AGENT_COUNTS, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels,
+    recovered_stage, stage_key, work_providers, work_workspace,
 )
 from oksoko.work_folders import FolderError, WorkFolders
 
@@ -42,6 +50,9 @@ IMAGE_MEDIA = {
 }
 PENDING = ("awaiting_approval", "scheduled", "queued", "running", "canceling")
 ACTIVE = ("running", "canceling")
+_RECOVERY_REVIEW = "Bu adımın sonucu insan incelemesi gerektiriyor."
+_RECOVERY_RUNNING = "Core bu adımı hâlâ çalıştırıyor. Sonuç yeniden kontrol edilecek."
+_RECOVERY_CANCELING = "Core bu adımı hâlâ çalıştırıyor. İptal doğrulanmalı."
 _FILE_REFERENCE = re.compile(r"\b[\w./-]+\.(?:md|txt|csv|json|ya?ml|py|tsx?|jsx?)\b", re.IGNORECASE)
 _DOCUMENT_COMMAND = re.compile(
     r"^\s*(?:please\s+)?(?:read|open|inspect|review)\b|\b(?:incele|oku|aç)(?=\s*(?:[,;:]|ve\b|ardından\b|$))",
@@ -85,6 +96,13 @@ CREATE TABLE IF NOT EXISTS panel_work_stages (
     result TEXT NOT NULL,
     PRIMARY KEY (work_id, stage)
 );
+CREATE TABLE IF NOT EXISTS panel_work_dispatches (
+    work_id TEXT NOT NULL REFERENCES panel_work(id),
+    stage TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    PRIMARY KEY (work_id, stage)
+);
 CREATE TABLE IF NOT EXISTS panel_work_metrics (
     attempt_id TEXT PRIMARY KEY,
     work_id TEXT NOT NULL REFERENCES panel_work(id),
@@ -97,15 +115,43 @@ CREATE TABLE IF NOT EXISTS panel_work_metrics (
     quota_points REAL,
     tokens INTEGER,
     verification INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    verifier TEXT
 );
 CREATE INDEX IF NOT EXISTS panel_work_metrics_category
     ON panel_work_metrics(category, role, created_at);
+CREATE TABLE IF NOT EXISTS telegram_thread_links (
+    chat_id INTEGER NOT NULL,
+    telegram_message_id INTEGER NOT NULL,
+    owner_user_id INTEGER NOT NULL,
+    bot_binding TEXT NOT NULL,
+    owner_scope TEXT,
+    workspace_id TEXT,
+    conversation_id TEXT NOT NULL REFERENCES chats(id),
+    work_job_id TEXT NOT NULL REFERENCES panel_work(id),
+    shared_digest TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (chat_id, telegram_message_id)
+);
+CREATE INDEX IF NOT EXISTS telegram_thread_links_by_job ON telegram_thread_links(work_job_id);
+CREATE TABLE IF NOT EXISTS telegram_thread_updates (
+    owner_user_id INTEGER NOT NULL,
+    update_id INTEGER NOT NULL,
+    chat_id INTEGER NOT NULL,
+    telegram_message_id INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (owner_user_id, update_id)
+);
 """
+TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
-    "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder"
+    "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id"
 )
+_METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort"
 
 
 def _digest(data: Any) -> str:
@@ -170,10 +216,13 @@ class WorkService:
     def __init__(self, conversations: ConversationService, *, start: bool = True) -> None:
         self.conversations = conversations
         self.engine = conversations.engine
+        self.outcomes = OutcomeEvidence(conversations._database, self._agent_family)
         self.folders = WorkFolders(self.engine.config.sensitive_excludes, self.engine._expected_state_roots())
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = threading.Thread(target=self._serve, name="oksoko-work")
+        if conversations.read_only:
+            return
         with conversations._database() as connection:
             connection.executescript(_SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
@@ -184,6 +233,13 @@ class WorkService:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_scope TEXT")
             if "owner_project_id" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_project_id TEXT")
+            metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
+            if "model" not in metric_columns:
+                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN model TEXT")
+            if "effort" not in metric_columns:
+                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN effort TEXT")
+            if "verifier" not in metric_columns:
+                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN verifier TEXT")
         if start:
             self._thread.start()
 
@@ -194,12 +250,16 @@ class WorkService:
             self._thread.join()
 
     @staticmethod
-    def _row(connection: sqlite3.Connection, job_id: str, owner_scope: str | None = None) -> sqlite3.Row:
+    def _row(
+        connection: sqlite3.Connection, job_id: str, owner_scope: str | None = None, *,
+        columns: str = _SUMMARY_COLUMNS,
+    ) -> sqlite3.Row:
         row = None
         if isinstance(job_id, str) and WORK_ID.fullmatch(job_id):
+            scope = " AND owner_scope = ?" if owner_scope is not None else ""
+            params = (job_id, owner_scope) if owner_scope is not None else (job_id,)
             row = connection.execute(
-                f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE id = ? AND (? IS NULL OR owner_scope = ?)",
-                (job_id, owner_scope, owner_scope),
+                f"SELECT {columns} FROM panel_work WHERE id = ?{scope}", params,
             ).fetchone()
         if row is None:
             raise ConversationError(404, "İş bulunamadı.")
@@ -212,7 +272,9 @@ class WorkService:
             "scope": "read_only", "runs": 1,
         }
 
-    def _public(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    def _public(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, *, metric_columns: str = _METRIC_COLUMNS,
+    ) -> dict[str, Any]:
         data = {key: row[key] for key in (
             "id", "chat_id", "title", "text", "mode", "status", "phase", "run_at",
             "result", "error", "selection", "share_state", "created_at", "updated_at",
@@ -223,10 +285,12 @@ class WorkService:
         data["attachment"] = {"name": row["attachment_name"]} if row["attachment_name"] else None
         data["folder"] = json.loads(row["folder"])["path"] if row["folder"] else None
         data["approval"] = self._approval(row) if row["status"] == "awaiting_approval" else None
-        data["metrics"] = [dict(item) for item in connection.execute(
-            """SELECT stage, role, provider, duration_seconds, quota_points, tokens, verification
-               FROM panel_work_metrics WHERE work_id = ? ORDER BY created_at, attempt_id""", (row["id"],),
-        )]
+        data["metrics"] = []
+        if metric_columns:
+            data["metrics"] = [dict(item) for item in connection.execute(
+                f"""SELECT {metric_columns} FROM panel_work_metrics
+                    WHERE work_id = ? ORDER BY created_at, attempt_id""", (row["id"],),
+            )]
         data["review"] = None
         if row["status"] == "succeeded" and row["mode"] not in ("court", "tournament"):
             data["review"] = {"digest": _digest(["review", row["id"], row["result"]]), "passed": row["review"]}
@@ -248,19 +312,90 @@ class WorkService:
             for index, child in enumerate(children, start=1)
         ]
 
-    def get(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
-        with self.conversations._database() as connection:
-            return self._public(connection, self._row(connection, job_id, owner_scope))
+    @staticmethod
+    def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
+        return {row["name"] for row in connection.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
-    def list(self, *, owner_scope: str | None = None) -> list[dict[str, Any]]:
-        with self.conversations._database() as connection:
+    @contextmanager
+    def _job_database(self, owner_scope: str | None) -> Iterator[tuple[sqlite3.Connection | None, str, str]]:
+        if not self.conversations.read_only:
+            with self.conversations._database() as connection:
+                yield connection, _SUMMARY_COLUMNS, _METRIC_COLUMNS
+            return
+        with self.conversations._read_database() as connection:
+            available = self._columns(connection, "panel_work") if connection is not None else set()
+            if not available or (owner_scope is not None and "owner_scope" not in available):
+                yield None, "", ""
+                return
+            columns = _SUMMARY_COLUMNS
+            if "folder" not in available:
+                columns = columns.replace(", folder", ", NULL AS folder")
+            if "owner_project_id" not in available:
+                columns = columns.replace(", owner_project_id", ", NULL AS owner_project_id")
+            available_metrics = self._columns(connection, "panel_work_metrics")
+            metrics = ", ".join(
+                column if column in available_metrics else f"NULL AS {column}"
+                for column in _METRIC_COLUMNS.split(", ")
+            ) if available_metrics else ""
+            yield connection, columns, metrics
+
+    def _folder_matches_project(
+        self, row: sqlite3.Row, project_id: str, projects: list[ProjectRecord],
+    ) -> bool:
+        if row["owner_project_id"] is not None and row["owner_project_id"] != project_id:
+            return False
+        if row["folder"] is None:
+            return True  # Folderless jobs are part of the shared operator queue.
+        folder = json.loads(row["folder"])
+        path = self.folders.root.resolve() / folder["path"]
+        project = self._project_for_folder(path, projects)
+        if project is None or project.project_id != project_id:
+            return False
+        try:
+            self.folders.check(folder)
+        except FolderError:
+            return False
+        return True
+
+    @staticmethod
+    def _project_for_folder(path: Path, projects: list[ProjectRecord]) -> ProjectRecord | None:
+        return max(
+            (project for project in projects if path.is_relative_to(project.canonical_path)),
+            key=lambda project: len(Path(project.canonical_path).parts),
+            default=None,
+        )
+
+    def get(
+        self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._job_database(owner_scope) as (connection, columns, metrics):
+            if connection is None:
+                raise ConversationError(404, "İş bulunamadı.")
+            row = self._row(connection, job_id, owner_scope, columns=columns)
+            if project_id is not None and not self._folder_matches_project(
+                row, project_id, self.engine.store.list_projects(),
+            ):
+                raise ConversationError(404, "İş bulunamadı.")
+            return self._public(connection, row, metric_columns=metrics)
+
+    def list(
+        self, *, owner_scope: str | None = None, project_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._job_database(owner_scope) as (connection, columns, metrics):
+            if connection is None:
+                return []
+            scope = "WHERE owner_scope = ?" if owner_scope is not None else ""
+            params = (owner_scope,) if owner_scope is not None else ()
+            limit = "LIMIT 100" if project_id is None else ""
             rows = connection.execute(
-                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE (? IS NULL OR owner_scope = ?) ORDER BY
+                f"""SELECT {columns} FROM panel_work {scope} ORDER BY
                    CASE WHEN status IN ('awaiting_approval','scheduled','queued','running','canceling')
-                        THEN 0 ELSE 1 END, created_at DESC LIMIT 100""",
-                (owner_scope, owner_scope),
-            ).fetchall()
-            return [self._public(connection, row) for row in rows]
+                        THEN 0 ELSE 1 END, created_at DESC, id {limit}""", params,
+            )
+            if project_id is not None:
+                projects = self.engine.store.list_projects()
+                rows = islice((row for row in rows if self._folder_matches_project(row, project_id, projects)), 100)
+            return [self._public(connection, row, metric_columns=metrics) for row in rows]
 
     def folder_policy(
         self, folder: dict[str, str] | None, owner_project_id: str | None = None,
@@ -271,13 +406,13 @@ class WorkService:
             if project is None or selected != Path(project.canonical_path):
                 raise ConversationError(409, "Project authorization changed for this workflow.")
             self.folders.check(folder)
+            project = self.engine.require_project(selected, expected_project_id=owner_project_id)
             return work_providers(self.engine, project.allowed_providers), project.quota_reserves
         if folder:
-            path = self.folders.root / folder["path"]
-            projects = [project for project in self.engine.store.list_projects()
-                        if path.is_relative_to(project.canonical_path)]
-            if projects:
-                project = max(projects, key=lambda item: len(Path(item.canonical_path).parts))
+            path = self.folders.root.resolve() / folder["path"]
+            project = self._project_for_folder(path, self.engine.store.list_projects())
+            if project is not None:
+                project = self.engine.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
                 return work_providers(self.engine, project.allowed_providers), project.quota_reserves
         return work_providers(self.engine), self.engine.config.quota_reserves
 
@@ -315,20 +450,22 @@ class WorkService:
         elif raw_time is not None:
             raise ConversationError(400, "Zamanlama yalnızca Autopilot için kullanılabilir.")
         attachment = _attachment(data.get("attachment"))
-        folder = None
-        if data.get("folder") is not None:
-            try:
-                folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
-            except FolderError as exc:
-                raise ConversationError(400, str(exc)) from None
-        if owner_project_id is not None:
-            self.folder_policy(folder, owner_project_id)
         key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
-        digest_inputs = [mode, text, stamp, attachment]
-        if folder:
-            digest_inputs.append(folder)
-        digest = _digest(digest_inputs)
         with self.conversations._database() as connection:
+            if chat_id is not None:
+                self.conversations._chat_row(connection, chat_id)
+            folder = None
+            if data.get("folder") is not None:
+                try:
+                    folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
+                except FolderError as exc:
+                    raise ConversationError(400, str(exc)) from None
+            if owner_project_id is not None:
+                self.folder_policy(folder, owner_project_id)
+            digest_inputs = [mode, text, stamp, attachment]
+            if folder:
+                digest_inputs.append(folder)
+            digest = _digest(digest_inputs)
             connection.execute("BEGIN IMMEDIATE")
             if chat_id is None:
                 prev = connection.execute(
@@ -336,7 +473,6 @@ class WorkService:
                          AND owner_scope IS ? LIMIT 1""", (key, owner_scope),
                 ).fetchone()
             else:
-                self.conversations._chat_row(connection, chat_id)
                 prev = connection.execute(
                     f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE chat_id = ? AND request_key = ?", (chat_id, key),
                 ).fetchone()
@@ -370,7 +506,8 @@ class WorkService:
             title = " ".join(text.split())[:80]
             if chat_id is None:
                 chat_id = uuid4().hex
-                connection.execute("INSERT INTO chats VALUES (?, ?, ?)", (chat_id, title, now_text))
+                connection.execute("INSERT INTO chats (id, title, updated_at) VALUES (?, ?, ?)",
+                                   (chat_id, title, now_text))
             status = "awaiting_approval" if stamp else "queued"
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
@@ -446,12 +583,13 @@ class WorkService:
                 raise ConversationError(409, "Bu sonuç için değerlendirme kaydedilemiyor.")
             connection.execute("UPDATE panel_work SET review = ?, updated_at = ? WHERE id = ?",
                                (int(passed), _timestamp(), job_id))
-            connection.execute(
-                """UPDATE panel_work_metrics SET verification = ? WHERE attempt_id = (
-                     SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND role = 'director'
-                     AND stage IN ('team','author','watch') ORDER BY created_at DESC, attempt_id DESC LIMIT 1
-                   )""", (int(passed), job_id),
-            )
+            attempt = connection.execute(
+                """SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND role = 'director'
+                   AND stage IN ('team','author','watch') ORDER BY created_at DESC, attempt_id DESC LIMIT 1""",
+                (job_id,),
+            ).fetchone()
+            if attempt is not None:
+                self.outcomes.record_verdict(connection, attempt[0], passed, verifier="owner")
         return self.get(job_id)
 
     def share(self, job_id: str, *, confirm: bool = False, digest: Any = None,
@@ -472,7 +610,7 @@ class WorkService:
             message = (row["title"] + "\n\n" + row["result"]).replace(config.token, "[REDACTED]")
             if access_key:
                 message = message.replace(access_key, "[REDACTED]")
-            bot_binding = hashlib.sha256(config.token.encode()).hexdigest()
+            bot_binding = telegram_bot_binding(config.token)
             expected = _digest(["telegram", job_id, config.allowed_user_id, bot_binding, message])
             if not confirm:
                 return {"destination": destination, "channel": "Telegram", "message": message, "digest": expected}
@@ -483,20 +621,187 @@ class WorkService:
         try:
             api = TelegramAPI(config.token)
             if len(message.encode("utf-16-le")) <= 7600:
-                api.call("sendMessage", chat_id=config.allowed_user_id, text=message)
+                sent = api.call("sendMessage", chat_id=config.allowed_user_id, text=message)
             else:
-                api.call("sendDocument", chat_id=config.allowed_user_id,
-                         files={"document": ("oksoko-rapor.txt", message.encode("utf-8"))})
+                sent = api.call("sendDocument", chat_id=config.allowed_user_id,
+                                files={"document": ("oksoko-rapor.txt", message.encode("utf-8"))})
         except (BotError, OSError):
+            # The message may or may not have arrived. Leave it for owner review; never resend it.
             self._share_status(job_id, "unknown")
             raise ConversationError(502, "Telegram gönderiminin sonucu doğrulanamadı. Tekrar gönderilmedi.") from None
-        self._share_status(job_id, "sent")
+        message_id = sent.get("message_id") if isinstance(sent, dict) else None
+        self._share_status(job_id, "sent", link=None if type(message_id) is not int else {
+            "chat_id": config.allowed_user_id, "telegram_message_id": message_id,
+            "owner_user_id": config.allowed_user_id, "bot_binding": bot_binding, "shared_digest": expected,
+        })
         return self.get(job_id)
 
-    def _share_status(self, job_id: str, status: str) -> None:
+    def _share_status(self, job_id: str, status: str, *, link: dict[str, Any] | None = None) -> None:
         with self.conversations._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute("UPDATE panel_work SET share_state = ?, updated_at = ? WHERE id = ?",
                                (status, _timestamp(), job_id))
+            if link is not None:
+                row = connection.execute(
+                    """SELECT panel_work.chat_id, panel_work.owner_scope, chats.workspace_id FROM panel_work
+                       JOIN chats ON chats.id = panel_work.chat_id WHERE panel_work.id = ?""", (job_id,),
+                ).fetchone()
+                self._insert_thread_link(connection, {
+                    **link, "owner_scope": row["owner_scope"], "workspace_id": row["workspace_id"],
+                    "conversation_id": row["chat_id"], "work_job_id": job_id,
+                })
+
+    @staticmethod
+    def _insert_thread_link(connection: sqlite3.Connection, link: dict[str, Any]) -> None:
+        # Message IDs are unique per chat, so a link is never silently rebound to another thread.
+        connection.execute(
+            """INSERT OR IGNORE INTO telegram_thread_links (chat_id, telegram_message_id, owner_user_id,
+               bot_binding, owner_scope, workspace_id, conversation_id, work_job_id, shared_digest, created_at)
+               VALUES (:chat_id, :telegram_message_id, :owner_user_id, :bot_binding, :owner_scope,
+               :workspace_id, :conversation_id, :work_job_id, :shared_digest, :created_at)""",
+            {**link, "created_at": _timestamp()},
+        )
+
+    # ---- Telegram continuity: replies to an explicitly shared panel report
+
+    def _thread_link(
+        self, connection: sqlite3.Connection, *, user_id: int, chat_id: int, message_id: int, bot_binding: str,
+    ) -> sqlite3.Row:
+        """Resolve a shared report link, fail-closed unless the owner and bot both match."""
+        if not all(type(value) is int for value in (user_id, chat_id, message_id)) or user_id <= 0:
+            raise ConversationError(404, "Bağlantılı paylaşım bulunamadı.")
+        row = connection.execute(
+            "SELECT * FROM telegram_thread_links WHERE chat_id = ? AND telegram_message_id = ?",
+            (chat_id, message_id),
+        ).fetchone()
+        if (row is None or chat_id != user_id or row["owner_user_id"] != user_id
+                or not isinstance(bot_binding, str) or not hmac.compare_digest(row["bot_binding"], bot_binding)):
+            raise ConversationError(404, "Bağlantılı paylaşım bulunamadı.")
+        job = connection.execute(
+            "SELECT chat_id, owner_scope, share_state FROM panel_work WHERE id = ?", (row["work_job_id"],),
+        ).fetchone()
+        chat = connection.execute("SELECT workspace_id FROM chats WHERE id = ?", (row["conversation_id"],)).fetchone()
+        # A link whose job or conversation moved scope is treated as tampered.
+        if (job is None or chat is None or job["chat_id"] != row["conversation_id"]
+                or job["owner_scope"] != row["owner_scope"] or chat["workspace_id"] != row["workspace_id"]
+                or job["share_state"] != "sent"):
+            raise ConversationError(404, "Bağlantılı paylaşım bulunamadı.")
+        return row
+
+    def telegram_thread(self, *, user_id: int, chat_id: int, message_id: int, bot_binding: str) -> dict[str, Any] | None:
+        """Return the owner's linked panel thread for a Telegram message, or None if it is not linked."""
+        try:
+            with self.conversations._database() as connection:
+                row = self._thread_link(connection, user_id=user_id, chat_id=chat_id, message_id=message_id,
+                                        bot_binding=bot_binding)
+                return {key: row[key] for key in (
+                    "chat_id", "telegram_message_id", "owner_scope", "workspace_id", "conversation_id",
+                    "work_job_id", "shared_digest", "created_at",
+                )}
+        except ConversationError as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def _claim_update(
+        self, *, user_id: int, update_id: int, chat_id: int, message_id: int, action: str, bot_binding: str,
+    ) -> sqlite3.Row | None:
+        """Claim one Telegram update for one linked thread. A repeated update_id returns None."""
+        if type(update_id) is not int or update_id < 0 or action not in TELEGRAM_THREAD_ACTIONS:
+            raise ConversationError(400, "Telegram güncellemesi geçersiz.")
+        with self.conversations._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            link = self._thread_link(connection, user_id=user_id, chat_id=chat_id, message_id=message_id,
+                                     bot_binding=bot_binding)
+            claimed = connection.execute(
+                """INSERT OR IGNORE INTO telegram_thread_updates
+                   (owner_user_id, update_id, chat_id, telegram_message_id, action, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (user_id, update_id, chat_id, message_id, action, _timestamp()),
+            ).rowcount
+            return link if claimed else None
+
+    def _thread_jobs(self, link: sqlite3.Row) -> list[dict[str, Any]]:
+        with self.conversations._database() as connection:
+            rows = connection.execute(
+                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE chat_id = ? AND owner_scope IS ?
+                    ORDER BY created_at DESC, id LIMIT 20""", (link["conversation_id"], link["owner_scope"]),
+            ).fetchall()
+            return [self._public(connection, row, metric_columns="") for row in rows]
+
+    def telegram_follow_up(
+        self, *, user_id: int, update_id: int, chat_id: int, message_id: int, text: str, bot_binding: str,
+    ) -> dict[str, Any]:
+        """Continue the linked panel conversation with one turn per Telegram update."""
+        link = self._claim_update(user_id=user_id, update_id=update_id, chat_id=chat_id, message_id=message_id,
+                                  action="follow_up", bot_binding=bot_binding)
+        if link is None:
+            return {"duplicate": True}
+        # The request ID is also bound to the update, so a bypassed claim still yields one turn.
+        conversation = self.conversations.send(
+            link["conversation_id"], text, f"telegram:{user_id}:{update_id}", workspace_id=link["workspace_id"],
+        )
+        reply = conversation["messages"][-1]["text"] if conversation["messages"] else ""
+        return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
+                "workspace_id": link["workspace_id"], "reply": reply}
+
+    def telegram_status(
+        self, *, user_id: int, update_id: int | None, chat_id: int, message_id: int, bot_binding: str,
+    ) -> dict[str, Any]:
+        """Report the linked report and the newest workflow in its conversation."""
+        if update_id is None:
+            with self.conversations._database() as connection:
+                link = self._thread_link(connection, user_id=user_id, chat_id=chat_id, message_id=message_id,
+                                         bot_binding=bot_binding)
+        else:
+            link = self._claim_update(user_id=user_id, update_id=update_id, chat_id=chat_id, message_id=message_id,
+                                      action="status", bot_binding=bot_binding)
+            if link is None:
+                return {"duplicate": True}
+        jobs = self._thread_jobs(link)
+        pending = [job for job in jobs if job["status"] in (*PENDING, "paused_quota")]
+        return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
+                "jobs": [{"id": job["id"], "title": job["title"], "status": job["status"]} for job in jobs],
+                "cancelable": [job["id"] for job in pending]}
+
+    def telegram_cancel(
+        self, *, user_id: int, update_id: int | None, chat_id: int, message_id: int, bot_binding: str,
+    ) -> dict[str, Any]:
+        """Cancel pending workflows that belong to the linked conversation and owner scope."""
+        if update_id is None:
+            with self.conversations._database() as connection:
+                link = self._thread_link(connection, user_id=user_id, chat_id=chat_id, message_id=message_id,
+                                         bot_binding=bot_binding)
+        else:
+            link = self._claim_update(user_id=user_id, update_id=update_id, chat_id=chat_id, message_id=message_id,
+                                      action="cancel", bot_binding=bot_binding)
+            if link is None:
+                return {"duplicate": True}
+        scope = link["owner_scope"]
+        canceled = [
+            self.cancel(job["id"], owner_scope=scope)
+            for job in self._thread_jobs(link) if job["status"] in (*PENDING, "paused_quota")
+        ]
+        return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
+                "canceled": [{"id": job["id"], "status": job["status"]} for job in canceled]}
+
+    def link_telegram_reply(
+        self, *, user_id: int, chat_id: int, source_message_id: int, reply_message_id: int, text: str,
+        bot_binding: str,
+    ) -> None:
+        """Link the bot's answer so replying to it continues the same panel thread."""
+        with self.conversations._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            link = self._thread_link(connection, user_id=user_id, chat_id=chat_id, message_id=source_message_id,
+                                     bot_binding=bot_binding)
+            if type(reply_message_id) is not int:
+                return
+            self._insert_thread_link(connection, {
+                "chat_id": chat_id, "telegram_message_id": reply_message_id, "owner_user_id": user_id,
+                "bot_binding": bot_binding, "owner_scope": link["owner_scope"], "workspace_id": link["workspace_id"],
+                "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
+                "shared_digest": _digest(["telegram-reply", link["shared_digest"], reply_message_id, text]),
+            })
 
     def _claim(self) -> dict[str, Any] | None:
         with self.conversations._database() as connection:
@@ -515,15 +820,93 @@ class WorkService:
             )
             return dict(row)
 
-    def _recover(self) -> None:
-        self.engine.store.reconcile_stale_leases()
+    def _recover(self) -> bool:
         with self.conversations._database() as connection:
-            connection.execute(
-                """UPDATE panel_work SET status = CASE status
-                   WHEN 'canceling' THEN 'canceled' ELSE 'interrupted' END, updated_at = ?
-                   WHERE status IN ('running','canceling')""", (_timestamp(),),
-            )
+            jobs = connection.execute(
+                """SELECT w.id, w.phase, w.status, w.error, w.steps, d.project_id, d.idempotency_key, s.result
+                   FROM panel_work w
+                   LEFT JOIN panel_work_dispatches d ON d.work_id = w.id AND d.stage = w.phase
+                   LEFT JOIN panel_work_stages s ON s.work_id = w.id AND s.stage = w.phase
+                   WHERE w.status IN ('running', 'canceling', 'interrupted')
+                   OR (w.status = 'needs_review' AND w.error IN (?, ?))""",
+                (_RECOVERY_RUNNING, _RECOVERY_CANCELING),
+            ).fetchall()
             connection.execute("UPDATE panel_work SET share_state = 'unknown' WHERE share_state = 'sending'")
+        waiting = False
+        for job in jobs:
+            status, error, result = self._recover_stage(job)
+            waiting |= error in (_RECOVERY_RUNNING, _RECOVERY_CANCELING)
+            if status == job["status"] and error == job["error"] and result is None:
+                continue
+            steps = json.loads(job["steps"])
+            phase = job["phase"]
+            for step in steps:
+                if step["phase"] == phase and step["label"] == phase_labels.get(phase):
+                    if result is not None:
+                        step.update(status="succeeded", provider=result["director_provider"])
+                    elif status != "queued":
+                        step["status"] = status
+            if result is not None:
+                steps = [step for step in steps if step["phase"] != phase or step["label"] == phase_labels[phase]]
+                steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
+                              "provider": child["provider"]}
+                             for index, child in enumerate(result["worker_results"], start=1))
+            with self.conversations._database() as connection:
+                updated = connection.execute(
+                    """UPDATE panel_work SET status = ?, error = ?, steps = ?, updated_at = ?
+                       WHERE id = ? AND status = ? AND error IS ?""",
+                    (status, error, json.dumps(steps), _timestamp(), job["id"], job["status"], job["error"]),
+                )
+                waiting |= not updated.rowcount
+                if result is not None and updated.rowcount:
+                    connection.execute("INSERT OR IGNORE INTO panel_work_stages VALUES (?, ?, ?)",
+                                       (job["id"], job["phase"], json.dumps(result, ensure_ascii=False)))
+        return waiting
+
+    def _recover_stage(self, job: sqlite3.Row) -> tuple[str, str | None, dict[str, Any] | None]:
+        canceling = job["status"] == "canceling" or job["error"] == _RECOVERY_CANCELING
+        idle = ("canceled" if canceling else "queued", None, None)
+        phase = job["phase"]
+        if phase is None:
+            return ("canceled" if canceling else "interrupted",
+                    None if canceling else "Önceki çalıştırma kesildi.", None)
+        if job["result"] is not None:
+            return idle
+        store = self.engine.store
+        project = store.get_project_by_path(work_workspace(self.engine, job["id"], phase))
+        if job["project_id"] is not None and (project is None or project.project_id != job["project_id"]):
+            return "needs_review", _RECOVERY_REVIEW, None
+        if project is None:
+            return idle
+        store.reconcile_stale_leases(project_id=project.project_id)
+        key = job["idempotency_key"] or stage_key(job["id"], phase)
+        lease = store.get_lease(project.project_id)
+        task = store.find_task_by_idempotency_key(project.project_id, key)
+        if lease is not None and lease.active:
+            return "needs_review", _RECOVERY_CANCELING if canceling else _RECOVERY_RUNNING, None
+        if task is None:
+            return idle
+        attempts = store.list_attempts(task.task_id)
+        children = store.list_child_tasks(task.task_id, project_id=project.project_id)
+        if not canceling and (result := recovered_stage(self.engine, task, attempts, children)) is not None:
+            return "queued", None, asdict(result)
+        if task.status == TaskStatus.NEEDS_REVIEW or any(
+            attempt["launch_authorized"]
+            and (not attempt["launch_acknowledged"] or attempt["status"] in {"running", "launch_uncertain"})
+            for attempt in attempts
+        ) or any(child.status == TaskStatus.NEEDS_REVIEW or store.has_uncertain_launch(child.task_id)
+                 for child in children):
+            return "needs_review", _RECOVERY_REVIEW, None
+        if canceling or task.status == TaskStatus.CANCELED:
+            return "canceled", None, None
+        if task.status in (TaskStatus.FAILED, TaskStatus.BLOCKED):
+            return "failed", "Ajan bu adımı tamamlayamadı.", None
+        if task.status == TaskStatus.PAUSED_QUOTA:
+            return "paused_quota", "Uygun ajan kotası dolu.", None
+        if (task.status != TaskStatus.PENDING or any(attempt["launch_authorized"] for attempt in attempts)
+                or any(store.count_attempts(child.task_id) for child in children)):
+            return "needs_review", _RECOVERY_REVIEW, None
+        return idle
 
     def _serve(self) -> None:
         path = self.conversations._history_dir / "work-runner"
@@ -541,13 +924,15 @@ class WorkService:
                     self._stop.wait(0.4)
             while not self._stop.is_set():
                 try:
-                    self._recover()
+                    waiting = self._recover()
                     break
                 except (ConversationError, sqlite3.Error):
                     self._stop.wait(0.4)
             while not self._stop.is_set():
                 self._wake.clear()
                 try:
+                    if waiting:
+                        waiting = self._recover()
                     job = self._claim()
                     if job is not None:
                         self._run(job)
@@ -584,7 +969,7 @@ class WorkService:
                     "INSERT INTO work_context(chat_id,work_id,request,result) VALUES (?,?,?,?)",
                     (job["chat_id"], job_id, job["text"][:1500], result[:3500]),
                 )
-        if job.get("folder") and status not in {"paused_quota", "interrupted"}:
+        if job.get("folder") and status not in {"paused_quota", "interrupted", "needs_review"}:
             shutil.rmtree(work_workspace(self.engine, job_id, "snapshot").parent, ignore_errors=True)
 
     def stopping(self, job_id: str) -> bool:
@@ -615,8 +1000,9 @@ class WorkService:
             connection.executemany(
                 """INSERT OR IGNORE INTO panel_work_metrics
                    (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
-                    tokens,created_at) VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
-                    :provider,:duration_seconds,:quota_points,:tokens,:created_at)""", entries,
+                    tokens,created_at,model,effort) VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
+                    :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort)""",
+                ({"model": None, "effort": None, **entry} for entry in entries),
             )
 
     def completed_stage(self, job_id: str, phase: str) -> dict[str, Any] | None:
@@ -625,27 +1011,51 @@ class WorkService:
                                      (job_id, phase)).fetchone()
             return json.loads(row["result"]) if row is not None else None
 
+    def bind_stage(self, job_id: str, phase: str, project_id: str, key: str) -> None:
+        with self.conversations._database() as connection:
+            connection.execute("INSERT OR IGNORE INTO panel_work_dispatches VALUES (?, ?, ?, ?)",
+                               (job_id, phase, project_id, key))
+            binding = connection.execute(
+                "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = ?",
+                (job_id, phase),
+            ).fetchone()
+            if tuple(binding) != (project_id, key):
+                raise WorkFailed(_RECOVERY_REVIEW, status="needs_review")
+
     def save_stage(self, job_id: str, phase: str, result: dict[str, Any]) -> None:
         with self.conversations._database() as connection:
             connection.execute("INSERT OR IGNORE INTO panel_work_stages VALUES (?, ?, ?)",
                                (job_id, phase, json.dumps(result, ensure_ascii=False)))
 
-    def record_verdict(self, job_id: str, task_id: str, passed: bool) -> None:
+    def record_verdict(
+        self, job_id: str, task_id: str, passed: bool, *, verifier: str | None = None,
+        verifier_provider: str | None = None,
+    ) -> None:
         with self.conversations._database() as connection:
-            connection.execute(
-                """UPDATE panel_work_metrics SET verification = ? WHERE attempt_id = (
-                     SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND task_id = ?
-                     ORDER BY created_at DESC, attempt_id DESC LIMIT 1)""", (int(passed), job_id, task_id),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            attempt = connection.execute(
+                """SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND task_id = ?
+                   ORDER BY created_at DESC, attempt_id DESC LIMIT 1""", (job_id, task_id),
+            ).fetchone()
+            if attempt is not None:
+                self.outcomes.record_verdict(
+                    connection, attempt[0], passed, verifier=verifier, verifier_provider=verifier_provider,
+                )
+
+    def _agent_family(self, provider: str) -> str:
+        profile = self.engine.registry.get_profile(provider)
+        if profile is not None:
+            return profile.agent
+        # Historical rows can refer to a named account that has since been removed.
+        match = PROFILE_NAME_RE.fullmatch(provider)
+        return match[1] if match else provider
 
     def performance(self, category: str, role: str) -> dict[str, tuple[float, float, int]]:
-        since = (datetime.now(timezone.utc) - timedelta(days=60)).isoformat().replace("+00:00", "Z")
-        with self.conversations._database() as connection:
-            rows = connection.execute(
-                """SELECT provider, AVG(success), AVG(duration), COUNT(*) AS jobs FROM (
-                       SELECT provider, AVG(verification) AS success, AVG(duration_seconds) AS duration
-                       FROM panel_work_metrics WHERE category = ? AND role = ? AND verification IS NOT NULL
-                       AND julianday(created_at) >= julianday(?) GROUP BY provider, work_id
-                   ) GROUP BY provider HAVING jobs >= 3""", (category, role, since),
-            )
-            return {name: (success, seconds, count) for name, success, seconds, count in rows}
+        evidence = self.outcomes.lookup(category, role, by=("agent", "model"))
+        performance = {}
+        for provider, profile in self.engine.registry.profiles_map().items():
+            # Match the model that WorkExecution will use for this profile.
+            key = (profile.agent, self.engine._resolve_attempt_model(provider))
+            if key in evidence:
+                performance[provider] = evidence[key]
+        return performance

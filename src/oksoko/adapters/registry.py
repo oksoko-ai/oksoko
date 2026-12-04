@@ -19,7 +19,10 @@ from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.fake import FakeAdapter
-from oksoko.adapters.process_host import OfflineProcessAdapter
+from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
+from oksoko.adapters.process_host import (
+    OfflineProcessAdapter, ProcessExecutableError, executable_digest,
+)
 from oksoko.billing import BillingEvidence
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
@@ -29,7 +32,11 @@ class AdapterContractError(Exception):
     """Raised when an adapter violates the versioned Oksoko Adapter SDK contract."""
 
 
-_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, FakeAdapter)
+_OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter)
+_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
+_BUILTIN_ADAPTER_NAMES = frozenset(
+    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, OfflineProcessAdapter)
+)
 
 
 class AdapterRegistry:
@@ -67,6 +74,49 @@ class AdapterRegistry:
                 f"(Core expects {ADAPTER_CONTRACT_MAJOR}.x)"
             )
 
+    def describe_external_plugin(
+        self, name: str, *, executable: Path, contract_version: str, declared_permissions: list[str],
+    ) -> dict[str, Any]:
+        """Capture the local file identity and operator declarations without loading the adapter."""
+        if name in _BUILTIN_ADAPTER_NAMES or name in self._adapters:
+            raise AdapterContractError(f"An adapter named {name!r} already exists")
+        self.validate_contract_version(contract_version)
+        try:
+            digest = executable_digest(executable)
+        except ProcessExecutableError as exc:
+            raise AdapterContractError(str(exc)) from exc
+        return {
+            "name": name,
+            "executable": str(executable),
+            "sha256": digest,
+            "contract_version": contract_version,
+            "declared_permissions": list(declared_permissions),
+            "registered_at": utc_now_iso(),
+        }
+
+    @staticmethod
+    def list_external_plugins(plugins: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        """Report persisted descriptors and check their approved file digests."""
+        items = []
+        for name, descriptor in sorted(plugins.items()):
+            try:
+                verified = executable_digest(Path(descriptor["executable"])) == descriptor["sha256"]
+            except ProcessExecutableError:
+                verified = False
+            items.append({"adapter": name, **descriptor, "digest_verified": verified})
+        return items
+
+    def register_process_plugin(self, descriptor: dict[str, Any], approved: Callable[[], bool]) -> None:
+        """Register the host proxy without importing or executing the peer."""
+        name = descriptor["name"]
+        if name in _BUILTIN_ADAPTER_NAMES or name in self._adapters:
+            raise AdapterContractError(f"An adapter named {name!r} already exists")
+        self.register(OfflineProcessAdapter(descriptor, approved=approved), opt_in_approved=True)
+
+    def is_registered_process_plugin(self, name: str | None) -> bool:
+        adapter = self._adapters.get(name)
+        return type(adapter) is OfflineProcessAdapter and adapter.registered_plugin
+
     def register(
         self,
         adapter: BaseAdapter,
@@ -93,7 +143,7 @@ class AdapterRegistry:
 
         if adapter_type is OfflineProcessAdapter:
             if manifest is not None:
-                raise SecurityError("The shipped process proxy uses its fixed host manifest")
+                raise SecurityError("The process proxy uses its fixed host manifest")
         elif eff_manifest.requires_process_isolation or declared_manifest.requires_process_isolation:
             raise SecurityError(
                 f"Refusing to load adapter {reg_name!r} in-process: manifest requires process isolation "
@@ -131,6 +181,8 @@ class AdapterRegistry:
         if name not in self._adapters:
             raise KeyError(f"Unknown agent/adapter: {name}")
         self._disabled.discard(name)
+        if self.is_free_tier(name):
+            self._adapters[name].clear_paid_hold()
         prof = self._profiles[name]
         self._profiles[name] = AgentProfile(
             profile_id=prof.profile_id,
@@ -179,6 +231,15 @@ class AdapterRegistry:
 
     def is_offline_process(self, name: str) -> bool:
         return type(self._adapters.get(name)) is OfflineProcessAdapter
+
+    def is_local_openai(self, name: str) -> bool:
+        return type(self._adapters.get(name)) is OpenAICompatLocalAdapter
+
+    def is_free_tier(self, name: str | None) -> bool:
+        return type(self._adapters.get(name)) is OpenAICompatFreeTierAdapter
+
+    def is_in_process_openai(self, name: str | None) -> bool:
+        return type(self._adapters.get(name)) in _OPENAI_COMPAT_TYPES
 
     def requires_explicit_selection(self, name: str | None) -> bool:
         return name is not None and (self.is_offline_process(name) or self.explicit_dispatch_only(name))
@@ -241,6 +302,24 @@ class AdapterRegistry:
                 or type(self._adapters.get(name)) in _SHIPPED_ADAPTER_TYPES):
             return evidence.for_executable(discovery.binary_path, discovery.version)
         return BillingEvidence(provenance="unverified external adapter")
+
+    def passive_routing_discovery(
+        self, name: str, project_root: Path,
+    ) -> tuple[bool, BillingEvidence | None, str | None]:
+        """Inspect adapter registration without running provider discovery or quota probes."""
+        adapter = self.get(name)
+        if type(adapter) in (FakeAdapter, *_OPENAI_COMPAT_TYPES):
+            discovery = self.safe_discover(name)
+            return discovery.installed and discovery.healthy, discovery.billing, None
+        if type(adapter) in (ClaudeAdapter, CodexAdapter, AgyAdapter):
+            try:
+                context = adapter.native_context(
+                    project_root, project_root=project_root, expected_state_roots=self._expected_state_roots(),
+                )
+            except ProviderContextError as exc:
+                return False, None, redact_secrets(str(exc))
+            return context is not None, None, None
+        return adapter is not None, None, None
 
     def safe_discover(
         self, name: str, *, cwd: Path | None = None, project_root: Path | None = None
@@ -368,8 +447,8 @@ class AdapterRegistry:
                 error_message=f"Adapter quota probe error (isolated): {redact_secrets(str(exc))}",
             )
 
-    def validate_adapter(self, name: str) -> dict[str, Any]:
-        """Validate that a registered adapter complies with the versioned SDK contract."""
+    def describe_adapter(self, name: str) -> dict[str, Any]:
+        """Report SDK metadata for an in-memory adapter without invoking discovery."""
         adapter = self._adapters.get(name)
         if adapter is None:
             return {"adapter": name, "valid": False, "errors": ["Adapter not registered"]}
@@ -381,9 +460,6 @@ class AdapterRegistry:
         manifest = self._manifests.get(name)
         if manifest is None:
             errors.append("Missing adapter manifest")
-        disc = self.safe_discover(name)
-        if not disc.healthy and "isolated" in disc.notes:
-            errors.append(disc.notes)
         profile = self.get_profile(name)
         return {
             "adapter": name,
@@ -395,9 +471,21 @@ class AdapterRegistry:
             "errors": errors,
         }
 
+    def validate_adapter(self, name: str) -> dict[str, Any]:
+        """Validate an in-memory SDK registration and probe adapter discovery."""
+        result = self.describe_adapter(name)
+        if name in self._adapters:
+            disc = self.safe_discover(name)
+            if not disc.healthy and "isolated" in disc.notes:
+                result["errors"].append(disc.notes)
+                result["valid"] = False
+        return result
+
 
 def default_registry(
     disabled_names: set[str] | None = None, *, enable_offline_process_adapter: bool = False,
+    local_adapter_configs: dict[str, dict[str, Any]] | None = None,
+    free_tier_adapter_configs: dict[str, dict[str, Any]] | None = None,
 ) -> AdapterRegistry:
     registry = AdapterRegistry(
         [ClaudeAdapter(), CodexAdapter(), AgyAdapter()],
@@ -405,4 +493,8 @@ def default_registry(
     )
     if enable_offline_process_adapter is True:
         registry.register(OfflineProcessAdapter(), opt_in_approved=True)
+    for name, settings in (local_adapter_configs or {}).items():
+        registry.register(OpenAICompatLocalAdapter(name, **settings))
+    for name, settings in (free_tier_adapter_configs or {}).items():
+        registry.register(OpenAICompatFreeTierAdapter(name, **settings))
     return registry

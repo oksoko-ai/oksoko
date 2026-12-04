@@ -1,6 +1,10 @@
 # Oksoko Usage Guide
 
 ## 1. Diagnostics & Discovery
+
+Run `oksoko setup check` to report the platform, Python version, and local
+provider executables without contacting providers or creating state.
+
 ```bash
 oksoko doctor      # Verify Python, Git, XDG store, CLI versions & auth status
 oksoko agents      # Show registered adapters, capabilities, and availability
@@ -12,6 +16,20 @@ oksoko quota       # Show normalized quota snapshots, reserves, and freshness
 On a desktop with a browser, run `oksoko web --open`. On a headless machine, run `oksoko web`, use the loopback address with your local browser or a trusted port forward, and enter the access key from the private file shown by the command. Use `--port` to choose another port.
 
 The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. Configure the provider using its supported native sign-in. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
+
+The authenticated loopback API supports workspace-scoped conversation history.
+Use the registered `id` from `GET /api/projects` as `workspace_id`. To create a
+scoped chat, send `{"workspace_id":"<id>"}` to `POST /api/chats`. For
+`GET /api/chats` and `GET /api/chats/<chat-id>`, pass `?workspace_id=<id>`
+(URL-encoded). Scoped responses include `workspace_id`. A chat ID outside the
+selected scope returns `404`, just like an unknown chat ID. The empty creation
+body `{}` and reads without a selector use project-free history, including
+existing conversations migrated in place.
+
+The workspace ID labels history only and confers no access to project files.
+Scoped chats currently support creation, listing, and retrieval. Message and
+workflow submissions for these chats are rejected, including requests that omit
+the workspace selector.
 
 Conversation history is stored under the private data directory. A bounded number of recent turns and the most recent completed report can supply context for a follow-up.
 
@@ -67,6 +85,24 @@ Use `oksoko config --cross-account-failover on` to prefer another account of the
 Oksoko applies `MAX_QUOTA` within the preferred accounts using the tightest known 5-hour or 7-day window and the configured reserves. An account sharing the denied quota pool cannot take over for that denial. If no account of the same agent is eligible, Oksoko considers the other agents. Automatic failover during a run requires project-level `--auto-failover on`. A launched task with possible side effects still requires manual review. `oksoko status` shows the most recent account switch, and the event journal records each switch with the source and target profile IDs.
 
 The global setting defaults to `off`. With it disabled, automatic failover, proactive handover, retry, and resume exclude named profiles and cannot switch a task from a named profile to that provider's default account. Use `oksoko resume --agent <profile>` to explicitly select an eligible director profile for queued work.
+
+### Private memory, artifacts and extensions
+
+- Use `oksoko memory list <layer>` or `oksoko memory view <layer> [entry-id]`
+  to inspect `personal`, `workspace`, `conversation`, or `operational` memory.
+  Use `memory set` for explicit personal and workspace entries, with
+  `--expected-version` when editing, `memory export` for redacted JSON, or
+  `memory delete --help` for confirmed deletion. Select a registered workspace
+  with the global `--project` flag.
+- Use `oksoko artifacts list` to inspect the project's registered files.
+  `oksoko artifacts add PATH` validates and registers a local file.
+  `oksoko artifacts remove ID` removes its registry entry.
+- Use `oksoko connectors list` to inspect project connector registrations and
+  availability. Connector calls require the applicable approval and project scope.
+- Use `oksoko adapters register NAME --executable /absolute/path --confirm` to
+  register a local subprocess adapter and pin its executable digest. Use
+  `oksoko adapters unregister NAME --confirm` to remove the registration.
+  See the [adapter SDK](ADAPTER_SDK.md) for adapter permissions and compatibility.
 
 ## 3. Managed Execution (`oksoko run`)
 Managed sessions guarantee process supervision, checkpointing, and automatic failover:
@@ -131,14 +167,86 @@ The root must be a private directory that does not contain your home directory, 
 ## 4. Monitoring, Handover & Queue Control
 ```bash
 oksoko status                    # Active project, director lease, tasks, queue
+oksoko handover --plan           # Inspect handover targets without transferring ownership
 oksoko handover --to codex       # Record a fenced checkpoint for this eligible provider
 oksoko resume                    # Resume paused/queued task with best available agent
 oksoko pause                     # Disable auto-resume and pause queued work
 oksoko cancel <task-id>          # Gracefully cancel a running or queued task
 oksoko logs --limit 30           # Filtered, secret-redacted event journal
+oksoko trace <task-id> [--json]  # Read-only Flight Recorder for a run
+oksoko rerun <task-id>           # Preview a re-run with current routing
+oksoko logs export --out journal.jsonl
+oksoko logs prune --before 2026-01-01T00:00:00Z
 ```
 
+`oksoko logs` shows the current registered project's events newest first. Use
+`--project` to select another registered project or `logs --all-projects` to
+read across projects. `--type`, `--task`, and `--session` match exact values and
+can be combined. `--limit` defaults to 30 and is clamped to 1–500 events per page.
+
+For incremental reads, start at `--after-id 0` or resume from a saved event ID.
+For example, this reads the first page of events for a specific task:
+
+```bash
+oksoko --json logs --task "$task_id" --after-id 0 --limit 30
+```
+
+With `--after-id`, events whose `event_id` is greater than the cursor are
+returned in increasing ID order. After processing a page, use its last
+`event_id` for the next request with the same project scope and filters. Keep
+the cursor when a page is empty so you can poll again later. Starting from
+zero with a fixed scope and filters lets you drain older matching events
+even when the backlog exceeds the page limit.
+
+Use `oksoko trace <task-id>` to view the director and TEAM worker lanes,
+attempts, checkpoints, and journal entries in chronological order. Add
+`--json` for structured output, or use `oksoko --project /path/to/project trace
+<task-id>` to select another registered project. Trace only shows tasks from
+the selected project. It reports captured deliverable digests and attempt
+metadata when recorded, and shows log paths as references.
+
+`oksoko rerun <task-id> [--from-checkpoint ID]` previews the effective scope,
+current provider candidates, and replay risks for a stored director task.
+The optional checkpoint must be published and belong to the original task.
+It supplies context for the new run, which uses the current checkout.
+Add `--confirm` to submit a new task with a fresh idempotency key and a
+`task.rerun_of` journal entry. Repeat `--ack-replay-risk` for every displayed
+risk (`has_external_side_effects`, `non_idempotent`, `prompt_blocked`, or
+`uncertain_launch`). A task whose prompt was redacted needs a fresh submission
+with the original prompt. Workspace-write re-runs capture new deliverables
+whose manifest digest is required before applying them.
+
+`oksoko logs export [--task ID] [--since ISO] --out FILE` creates a new
+`0600` JSONL file with redacted journal entries in event ID order.
+`oksoko logs prune --before ISO` counts eligible entries and `--confirm`
+deletes them. Pruning applies to events older than the cutoff for succeeded,
+failed, or canceled tasks. It preserves apply receipts, checkpoint review
+events, and deliverable digest records. Both commands operate on the selected
+project by default and accept `--all-projects`.
+
+Use `oksoko tui --once` for a read-only terminal snapshot, or run `oksoko tui`
+in a terminal for the dashboard. Add `--json` for structured output, or select
+a specific record with `--job ID` or `--task ID`. The dashboard reads the
+registered project and its local state.
+
 After manual handover, the next automatic dispatch uses the current quota policy. Select a specific eligible provider with `oksoko run --agent <provider>` when that is the intended route.
+
+### Project Guardian
+
+Enable local oversight for the current registered project with
+`oksoko config --guardian on` and disable it with `oksoko config --guardian off`.
+Run `oksoko guardian check` for a human-readable report or
+`oksoko guardian check --json` for structured findings. Use the global
+`--project /path/to/project` flag to select another registration.
+
+Guardian reports stale leases, orphan process groups, quota queue age,
+retained worktrees, pending reviews and deliveries, provider project-path
+blockers, and dirty paths compared with the latest Git checkpoint. The Git
+comparison covers path names and dirty state. The manifest inventory lists
+recognized filenames without opening them or contacting a vulnerability
+database. Guardian needs checkpointed local SQLite state, so retry if the
+database is busy. Git checks skip submodule worktree changes and report
+when configured external clean or process filters prevent safe inspection.
 
 ## 5. Local MCP Server (For Native CLI Sessions)
 ```bash
@@ -163,6 +271,12 @@ operator-owned key file contains 64 lowercase hexadecimal characters and
 belongs outside the project. Use `--external-workflows` with the owner key
 to preview workflow tools. The standard dry run provides the project's
 read-only MCP tools.
+
+Call `oksoko_trace` with a `task_id` from the bound project to read its
+redacted Flight Recorder timeline. The local panel exposes the same timeline
+at `GET /api/projects/<project_id>/tasks/<task_id>/trace` with the panel's
+bearer token. The Telegram Mini App's `GET /api/state` includes
+`jobs_with_task_ids`, the count of displayed jobs linked to an Oksoko task.
 
 For Antigravity CLI, use the preview's `mcpServers.oksoko` entry in the
 intended profile's MCP configuration. The native `agy mcp add` command is
@@ -247,6 +361,10 @@ oksoko --project /path/to/project mcp-serve --allow-write --allow-workspace-writ
 
 ## 8. State review, billing and prompt recovery
 
+Use `oksoko config --routing-policy POLICY` to set a project's policy. `MAX_QUOTA` ranks eligible providers by usable quota. `SUBSCRIPTION_ONLY` admits subscription providers, `FREE_ONLY` admits free and local providers, and `LOCAL_ONLY` admits local providers. `AUTO` ranks eligible subscription, free, and local providers by quota. `MAX_QUALITY` uses comparable verified outcomes for the same work category, role, model, and effort when available, with quota ranking as the fallback. Project permissions, billing checks, and quota reserves apply to every policy.
+
+`oksoko route explain --json` previews the initial director selection for the current project. Use `--policy`, `--mode`, `--scope`, `--model`, `--effort`, or `--prompt` to inspect a specific request. The read-only MCP tool `oksoko_route_explain` previews the same selection for its bound project. The preview uses cached evidence and can report unverifiable billing for a provider that would require live discovery. The CLI requires checkpointed state to avoid creating SQLite sidecars.
+
 Use `oksoko --json paths` to inspect resolved locations without creating state. Review an uninstall plan with `scripts/uninstall.sh --purge-state --dry-run`.
 
 `oksoko agents --json` reports billing evidence and acknowledgement state. Only use `oksoko agents billing-ack <provider> --confirm` after confirming subscription use and disabled overage for the verified account. Revoke it with `--revoke`. Known paid sessions (including API key, Console, Bedrock, Vertex, and Foundry) and unverified sessions remain blocked. See the Antigravity section for its profile-bound credit acknowledgement.
@@ -306,3 +424,48 @@ To view running/queued jobs, per-project queues, recent finished jobs, and provi
 3. Store the resulting HTTPS URL as `"miniapp_url"` (for example `"https://<node>.<tailnet>.ts.net"`) in `<config>/telegram.json` and restart `oksoko bot run`.
 
 When `"miniapp_url"` is configured, the bot adds an **[İşlerim]** button to greeting (`/start`, `/help`, `yardım`) and status (`durum`) replies. The panel refreshes every 10 seconds while visible. All job actions remain in chat. An authenticated panel request can start a background quota refresh at most once every 180 seconds. That refresh can probe the native provider CLIs and store new quota observations. Every `/api/state` request requires valid Telegram WebApp `initData` (HMAC-SHA256 verified against the bot token, `auth_date` within 24 hours, and `user.id` matching the allowlisted owner), uses no cookies, rejects unexpected `Host` headers and non-`GET` methods, and never logs `initData` or the bot token.
+
+## 10. Local ACP bridge
+
+Configure a local Agent Client Protocol (ACP) client to start the following
+stdio command for one existing, registered project.
+
+```bash
+oksoko acp-serve --project /absolute/path/to/project --read-only
+```
+
+Both the default and `--read-only` restrict the worker to read-only project
+access. Submitting and canceling prompts records job state in the existing
+Oksoko database. The bridge requires an operator control context and refuses
+managed workers. The detached job supervisor currently requires Linux or macOS.
+Use `--worker PROFILE` to pin an allowlisted profile. Without a pin, prompt
+dispatch requires exactly one enabled, allowlisted profile eligible for
+automatic selection. Normal quota, billing, lease and worker admission apply.
+
+The bridge exchanges UTF-8 JSON-RPC 2.0 messages, one per line.
+
+1. Send `initialize` with `protocolVersion: 1`, then `session/new` with
+   `cwd` set to the bound absolute project directory and `mcpServers: []`.
+2. Send `session/prompt` with the returned `sessionId` and a `prompt` array
+   containing text blocks such as `{"type":"text","text":"Summarize the README"}`.
+   Each prompt is a standalone job. The final text arrives in a
+   `session/update` message before the prompt response. The prompt response
+   contains `stopReason` and the job receipt in `_meta.receipt`.
+3. Use the Oksoko extension `session/status` with `sessionId` to read the last
+   receipt while the prompt runs or after it returns. Include `jobId` to look
+   up a specific owned receipt. The receipt contains the job state and, when
+   available, the managed task ID, authorized launch count, and result.
+4. Send a `session/cancel` notification with `sessionId` to cancel the current
+   job. Include `jobId` to cancel an exact owned job. Use `session/status` to
+   confirm the resulting state. A canceled prompt returns `stopReason: "cancelled"`
+   after Oksoko settles cancellation.
+
+By default ownership lasts for one ACP session. Reuse the same JSON-RPC request
+ID in that session, or supply a stable `_meta.idempotencyKey` on the prompt.
+Reusing the same identity with different text is refused. For reconnect, supply
+`--owner-key-file /absolute/path/outside/the/project` on both server launches.
+Use a private owner-owned file containing a random 32-byte key as 64 lowercase
+hex characters. Create a new ACP session and pass the prior `jobId` for status
+or cancellation. For prompt replay across sessions, reuse the same explicit
+idempotency key, profile, and text. The local supervisor can finish an
+acknowledged job after the ACP connection closes.

@@ -12,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from uuid import uuid4
 
 from oksoko.adapters.codex import CodexAdapter
@@ -29,6 +29,7 @@ MAX_REPLY_CHARS = 16_000
 MAX_CONTEXT_BYTES = 12_000
 MAX_CONTEXT_TURNS = 6
 _CHAT_ID = re.compile(r"[0-9a-f]{32}")
+PROJECT_ID = re.compile(r"[\w-]{1,64}")
 _NO_SERVICE = "Chat needs an eligible provider. Ask the operator to check provider setup, login, and billing."
 _BUSY = "Chat is busy. Try again in a moment."
 _STORAGE_ERROR = "Could not access local conversation history."
@@ -69,6 +70,7 @@ class ChatSummary(TypedDict):
     id: str
     title: str
     updated_at: str
+    workspace_id: NotRequired[str]
 
 
 class Message(TypedDict):
@@ -96,10 +98,20 @@ def _timestamp() -> str:
 
 def _private_directory(directory: Path) -> None:
     directory.mkdir(mode=0o700, exist_ok=True)
+    _validate_private_directory(directory)
+
+
+def _validate_private_directory(directory: Path) -> None:
     info = directory.lstat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
             or stat.S_IMODE(info.st_mode) != 0o700):
         raise OSError("Unsafe conversation directory")
+
+
+def _validate_history_file(info: os.stat_result) -> None:
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise OSError("Unsafe conversation database")
 
 
 def _checked_text(value: str, label: str, max_bytes: int) -> str:
@@ -119,6 +131,13 @@ def _checked_text(value: str, label: str, max_bytes: int) -> str:
 def _messages(turn: sqlite3.Row) -> list[Message]:
     return [{"role": "user", "text": turn["user_text"]},
             {"role": "assistant", "text": turn["assistant_text"]}]
+
+
+def _summary(row: sqlite3.Row) -> ChatSummary:
+    summary: ChatSummary = {"id": row["id"], "title": row["title"], "updated_at": row["updated_at"]}
+    if row["workspace_id"] is not None:
+        summary["workspace_id"] = row["workspace_id"]
+    return summary
 
 
 def recent_context(connection: sqlite3.Connection, chat_id: str) -> str:
@@ -181,22 +200,22 @@ def _reply(outcome: RunOutcome, *, requires_final_message: bool) -> str:
 
 
 class ConversationService:
-    def __init__(self, engine: OksokoEngine) -> None:
+    def __init__(self, engine: OksokoEngine, *, read_only: bool = False) -> None:
         self.engine = engine
+        self.read_only = read_only
         self._history_dir = engine.paths.data_dir / "conversations"
         self._workspace_root = engine.paths.conversation_workspace_dir
 
     @contextmanager
     def _database(self) -> Iterator[sqlite3.Connection]:
+        if self.read_only:
+            raise ConversationError(403, "Conversation history was opened read-only.")
         try:
             _private_directory(self._history_dir)
             path = self._history_dir / "history.db"
             fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
-                info = os.fstat(fd)
-                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                        or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                    raise OSError("Unsafe conversation database")
+                _validate_history_file(os.fstat(fd))
             finally:
                 os.close(fd)
             connection = sqlite3.connect(path)
@@ -204,6 +223,7 @@ class ConversationService:
                 connection.row_factory = sqlite3.Row
                 connection.execute("PRAGMA foreign_keys = ON")
                 connection.executescript(_SCHEMA)
+                self._migrate_workspace_history(connection)
                 with connection:
                     yield connection
             finally:
@@ -212,6 +232,41 @@ class ConversationService:
             if is_sqlite_contention(exc):
                 raise ConversationError(409, _BUSY) from None
             raise ConversationError(500, _STORAGE_ERROR) from None
+
+    @contextmanager
+    def _read_database(self) -> Iterator[sqlite3.Connection | None]:
+        """Read existing workflow history without creating or migrating it."""
+        try:
+            path = self._history_dir / "history.db"
+            try:
+                _validate_private_directory(self._history_dir)
+                _validate_history_file(path.lstat())
+            except FileNotFoundError:
+                yield None
+                return
+            connection = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+            try:
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA query_only = ON")
+                connection.execute("BEGIN")
+                yield connection
+            finally:
+                connection.close()
+        except (OSError, sqlite3.Error) as exc:
+            if is_sqlite_contention(exc):
+                raise ConversationError(409, _BUSY) from None
+            raise ConversationError(500, _STORAGE_ERROR) from None
+
+    @staticmethod
+    def _migrate_workspace_history(connection: sqlite3.Connection) -> None:
+        # Legacy chats stay project-free. Do not infer scope from work folders.
+        columns = "SELECT 1 FROM pragma_table_info('chats') WHERE name = 'workspace_id'"
+        if connection.execute(columns).fetchone() is None:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute(columns).fetchone() is None:
+                    connection.execute("ALTER TABLE chats ADD COLUMN workspace_id TEXT")
+                    connection.execute("CREATE INDEX chats_by_workspace ON chats(workspace_id, updated_at DESC, id)")
 
     @contextmanager
     def _inference_slot(self) -> Iterator[None]:
@@ -261,49 +316,107 @@ class ConversationService:
                            if candidate["eligible"])
         return {"status": "ready" if providers else "setup_required", "providers": providers}
 
-    def list_chats(self) -> list[ChatSummary]:
+    def _validate_workspace(self, workspace_id: str | None) -> None:
+        if workspace_id is None:
+            return
+        if not isinstance(workspace_id, str) or not PROJECT_ID.fullmatch(workspace_id):
+            raise ConversationError(400, "Invalid workspace ID.")
+        project = self.engine.store.get_project(workspace_id)
+        if project is None or is_conversation_project(project.canonical_path, self.engine.paths):
+            raise ConversationError(404, "Workspace is not registered.")
+
+    def list_chats(self, *, workspace_id: str | None = None) -> list[ChatSummary]:
+        self._validate_workspace(workspace_id)
         with self._database() as connection:
-            return [dict(row) for row in connection.execute(
-                "SELECT id, title, updated_at FROM chats ORDER BY updated_at DESC, id",
+            return [_summary(row) for row in connection.execute(
+                """SELECT id, title, updated_at, workspace_id FROM chats
+                   WHERE workspace_id IS ? ORDER BY updated_at DESC, id""", (workspace_id,),
             )]
 
-    def create_chat(self) -> Chat:
-        if self.status()["status"] == "setup_required":
+    def create_chat(self, *, workspace_id: str | None = None) -> Chat:
+        self._validate_workspace(workspace_id)
+        if workspace_id is None and self.status()["status"] == "setup_required":
             raise ConversationError(503, _NO_SERVICE)
         chat_id, title, updated_at = uuid4().hex, "New chat", _timestamp()
         with self._database() as connection:
-            connection.execute("INSERT INTO chats VALUES (?, ?, ?)", (chat_id, title, updated_at))
-        return {"id": chat_id, "title": title, "updated_at": updated_at, "messages": []}
+            connection.execute(
+                "INSERT INTO chats (id, title, updated_at, workspace_id) VALUES (?, ?, ?, ?)",
+                (chat_id, title, updated_at, workspace_id),
+            )
+        chat: Chat = {"id": chat_id, "title": title, "updated_at": updated_at, "messages": []}
+        if workspace_id is not None:
+            chat["workspace_id"] = workspace_id
+        return chat
 
     @staticmethod
-    def _chat_row(connection: sqlite3.Connection, chat_id: str) -> sqlite3.Row:
+    def _chat_row(connection: sqlite3.Connection, chat_id: str, *, workspace_id: str | None = None) -> sqlite3.Row:
         if not isinstance(chat_id, str) or not _CHAT_ID.fullmatch(chat_id):
             raise ConversationError(404, "Conversation not found.")
+        # The default scope is project-free, including for message and work submissions.
         row = connection.execute(
-            "SELECT id, title, updated_at FROM chats WHERE id = ?", (chat_id,),
+            "SELECT id, title, updated_at, workspace_id FROM chats WHERE id = ? AND workspace_id IS ?",
+            (chat_id, workspace_id),
         ).fetchone()
         if row is None:
             raise ConversationError(404, "Conversation not found.")
         return row
 
-    def _read_chat(self, connection: sqlite3.Connection, chat_id: str) -> Chat:
-        row = self._chat_row(connection, chat_id)
+    def _read_chat(self, connection: sqlite3.Connection, chat_id: str, *, workspace_id: str | None = None) -> Chat:
+        row = self._chat_row(connection, chat_id, workspace_id=workspace_id)
         turns = connection.execute(
             """SELECT user_text, assistant_text FROM turns
                WHERE chat_id = ? AND assistant_text IS NOT NULL ORDER BY sequence""",
             (chat_id,),
         )
-        return {"id": row["id"], "title": row["title"], "updated_at": row["updated_at"],
-                "messages": [message for turn in turns for message in _messages(turn)]}
+        return {**_summary(row), "messages": [message for turn in turns for message in _messages(turn)]}
 
-    def get_chat(self, chat_id: str) -> Chat:
+    def get_chat(self, chat_id: str, *, workspace_id: str | None = None) -> Chat:
+        self._validate_workspace(workspace_id)
         with self._database() as connection:
             connection.execute("BEGIN")
-            return self._read_chat(connection, chat_id)
+            return self._read_chat(connection, chat_id, workspace_id=workspace_id)
+
+    def memory_entries(self, workspace_id: str | None, chat_id: str | None = None) -> list[dict]:
+        if not (self._history_dir / "history.db").exists():
+            return []
+        with self._database() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT id FROM chats WHERE workspace_id IS ? ORDER BY updated_at DESC, id",
+                (workspace_id,),
+            ) if chat_id is None else connection.execute(
+                "SELECT id FROM chats WHERE workspace_id IS ? AND id = ?", (workspace_id, chat_id),
+            )
+            return [
+                {**self._read_chat(connection, row["id"], workspace_id=workspace_id),
+                 "context": recent_context(connection, row["id"])}
+                for row in rows
+            ]
+
+    def clear_memory(self, workspace_id: str | None, chat_id: str) -> None:
+        from oksoko.work import PENDING
+
+        if not (self._history_dir / "history.db").exists():
+            raise ConversationError(404, "Conversation not found.")
+        with self._inference_slot(), self._database() as connection:
+            connection.execute("PRAGMA secure_delete = ON")
+            connection.execute("BEGIN IMMEDIATE")
+            self._chat_row(connection, chat_id, workspace_id=workspace_id)
+            if connection.execute("SELECT 1 FROM sqlite_schema WHERE name = 'panel_work'").fetchone():
+                protected = (*PENDING, "paused_quota")
+                placeholders = ",".join("?" for _ in protected)
+                if connection.execute(
+                    f"SELECT 1 FROM panel_work WHERE chat_id = ? AND status IN ({placeholders}) LIMIT 1",
+                    (chat_id, *protected),
+                ).fetchone():
+                    raise ConversationError(409, "Conversation has pending or active work.")
+            # Retain request keys so a delayed retry cannot restore erased turns.
+            connection.execute("UPDATE turns SET user_text = NULL, assistant_text = NULL WHERE chat_id = ?", (chat_id,))
+            connection.execute("DELETE FROM work_context WHERE chat_id = ?", (chat_id,))
+            connection.execute("UPDATE chats SET title = 'New chat', updated_at = ? WHERE id = ?", (_timestamp(), chat_id))
 
     def _run(self, chat_id: str, prompt: str, request_key: str) -> str:
-        # Managed tasks include the latest project checkpoint in their prompt.
-        # Isolate project checkpoints by conversation.
+        # Isolate operational records by conversation. The prompt uses current history.
         workspace = self._workspace_root / chat_id
         try:
             _private_directory(self._workspace_root)
@@ -331,7 +444,8 @@ class ConversationService:
         adapter = self.engine.registry.get(outcome.director_provider)
         return _reply(outcome, requires_final_message=isinstance(adapter, CodexAdapter))
 
-    def send(self, chat_id: str, text: str, request_id: str) -> Chat:
+    def send(self, chat_id: str, text: str, request_id: str, *, workspace_id: str | None = None) -> Chat:
+        self._validate_workspace(workspace_id)
         text = _checked_text(text, "message", MAX_MESSAGE_BYTES)
         text = sanitize_persisted_text(text.strip(), MAX_MESSAGE_BYTES) or ""
         request_id = _checked_text(request_id, "request ID", 128)
@@ -339,14 +453,14 @@ class ConversationService:
 
         with self._inference_slot():
             with self._database() as connection:
-                self._chat_row(connection, chat_id)
+                self._chat_row(connection, chat_id, workspace_id=workspace_id)
                 prior = connection.execute(
                     "SELECT user_text FROM turns WHERE chat_id = ? AND request_key = ?",
                     (chat_id, request_key),
                 ).fetchone()
                 if prior is not None:
                     if prior["user_text"] == text:
-                        return self._read_chat(connection, chat_id)
+                        return self._read_chat(connection, chat_id, workspace_id=workspace_id)
                     raise ConversationError(409, "This chat request was already submitted.")
                 if self.status()["status"] == "setup_required":
                     raise ConversationError(503, _NO_SERVICE)
@@ -371,4 +485,4 @@ class ConversationService:
                        WHERE id = ?""",
                     (_timestamp(), title, chat_id),
                 )
-                return self._read_chat(connection, chat_id)
+                return self._read_chat(connection, chat_id, workspace_id=workspace_id)

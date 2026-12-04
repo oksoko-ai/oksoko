@@ -194,6 +194,7 @@ class Availability(str, Enum):
 class ErrorKind(str, Enum):
     NONE = "none"
     QUOTA_EXHAUSTED = "quota_exhausted"
+    PAID_API = "paid_api"
     AUTH_REQUIRED = "auth_required"
     NETWORK_ERROR = "network_error"
     TIMEOUT = "timeout"
@@ -211,6 +212,20 @@ class CapabilitySupport(str, Enum):
 class RoutingPolicy(str, Enum):
     MAX_QUOTA = "MAX_QUOTA"
     SMART_ROUTING = "SMART_ROUTING"
+    SUBSCRIPTION_ONLY = "SUBSCRIPTION_ONLY"
+    FREE_ONLY = "FREE_ONLY"
+    LOCAL_ONLY = "LOCAL_ONLY"
+    MAX_QUALITY = "MAX_QUALITY"
+    AUTO = "AUTO"
+
+    def allows_billing_class(self, billing_class: str) -> bool:
+        allowed = {
+            RoutingPolicy.SUBSCRIPTION_ONLY: {"subscription"},
+            RoutingPolicy.FREE_ONLY: {"free", "local"},
+            RoutingPolicy.LOCAL_ONLY: {"local"},
+            RoutingPolicy.AUTO: {"subscription", "free", "local"},
+        }.get(self)
+        return billing_class not in {"paid", "paid_api"} and (allowed is None or billing_class in allowed)
 
 
 class QuotaModelType(str, Enum):
@@ -505,6 +520,7 @@ class ProjectRecord:
     updated_at: str
     workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT
     max_parallel_workers: int | None = None
+    guardian_enabled: bool = False
 
 
 @dataclass

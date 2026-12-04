@@ -27,6 +27,8 @@ from pathlib import Path
 
 # Internal release-candidate reports, audits of private builds and planning notes.
 DEFAULT_EXCLUDES = (
+    "devam.md",
+    "devam.oksoko-checkpoint.md",
     "STRATEGY.md",
     "V0.1_AUDIT.md",
     "GEMINI_INTEGRATION_REPORT.md",
@@ -64,6 +66,9 @@ def _run(args: list[str], cwd: Path, env: dict[str, str] | None = None) -> bytes
 
 
 def _excluded(path: str, excludes: tuple[str, ...]) -> bool:
+    name = Path(path).name.lower()
+    if name in {"devam.md", "devam.oksoko-checkpoint.md"}:
+        return name in excludes
     return any(path == item or path == item.rstrip("/") or (item.endswith("/") and path.startswith(item))
                for item in excludes)
 

@@ -10,6 +10,7 @@ from oksoko.adapters.base import (
     AdapterDiscovery,
     BaseAdapter,
     BoundedJsonObserver,
+    ModelOption,
     RunRequest,
     RunResult,
     parse_json_terminal,
@@ -183,17 +184,30 @@ class ClaudeAdapter(BaseAdapter):
         state_dir = expected_state_roots[2] if expected_state_roots is not None else resolve_paths().state_dir
         return read_quota(state_dir, profile)
 
+    def model_catalog(self) -> tuple[ModelOption, ...]:
+        efforts = ("low", "medium", "high")
+        return (
+            ModelOption("default", efforts),
+            ModelOption("sonnet", efforts),
+            ModelOption("opus", efforts),
+            ModelOption("haiku"),
+        )
+
     def build_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
+        if request.effort is not None:
+            self.validate_model_selection(request.model, request.effort)
         binary = request.binary_path or self._find_binary() or self.binary_name
         argv = [binary, "-p", "--output-format", "json", *CLAUDE_ISOLATION_ARGS]
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
             argv.extend(["--permission-mode", "plan"])
         else:
             argv.extend(["--permission-mode", "acceptEdits"])
-        if request.model:
+        if request.model not in (None, "default"):
             argv.extend(["--model", request.model])
+        if request.effort is not None:
+            argv.extend(["--effort", request.effort])
         if request.resume_session_id:
             argv.extend(["--resume", request.resume_session_id])
         argv.extend(["--", request.prompt])

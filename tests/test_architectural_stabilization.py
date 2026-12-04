@@ -356,11 +356,11 @@ git_utils.restore_deliverable(Path(sys.argv[1]), Path(sys.argv[2]))
         ready = self.root / "ready"
         release = self.root / "release"
         gate = _START_GATE.replace(
-            "agent = subprocess.Popen(sys.argv[3:])",
+            "agent = subprocess.Popen(sys.argv[5:], pass_fds=pass_fds, env=env)",
             f"from pathlib import Path\n"
             f"    Path({str(ready)!r}).touch()\n"
             f"    while not Path({str(release)!r}).exists(): time.sleep(0.01)\n"
-            f"    agent = subprocess.Popen(sys.argv[3:])",
+            f"    agent = subprocess.Popen(sys.argv[5:], pass_fds=pass_fds, env=env)",
         )
         cancel_entered = threading.Event()
         cancel = engine.store.request_task_cancel

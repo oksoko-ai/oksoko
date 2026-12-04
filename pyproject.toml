@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oksoko"
-version = "0.3.1"
+version = "0.4.0"
 description = "Self-hosted, provider-independent, quota-aware multi-agent orchestration platform."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -23,6 +23,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
   "Topic :: Software Development :: Build Tools",
 ]
 dependencies = []

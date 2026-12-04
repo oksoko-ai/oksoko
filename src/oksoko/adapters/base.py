@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import subprocess
 import threading
 from abc import ABC, abstractmethod
@@ -13,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.adapters.context import NativeContext, ProviderContextError
 from oksoko.billing import BillingEvidence
 from oksoko.models import (
@@ -25,8 +25,8 @@ from oksoko.models import (
     QuotaSnapshot,
     utc_now_iso,
 )
-from oksoko.platform import get_platform
-from oksoko.security import sanitize_persisted_text
+from oksoko.platform import find_executable_on_path, get_platform
+from oksoko.security import sanitize_persisted_text, validate_option_operand
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES,
     OUTPUT_TRUNCATION_MARKER,
@@ -368,6 +368,14 @@ class AdapterDiscovery:
 
 
 @dataclass(frozen=True)
+class ModelOption:
+    id: str
+    efforts: tuple[str, ...] = ()
+    quota_scope: str = "default"
+    billing_class: str = "subscription"
+
+
+@dataclass(frozen=True)
 class RunRequest:
     prompt: str
     working_dir: Path
@@ -388,6 +396,10 @@ class RunRequest:
     quota_check: Callable[[QuotaSnapshot], None] | None = field(default=None, repr=False, compare=False)
     expected_state_roots: tuple[Path, Path, Path] | None = field(default=None, repr=False, compare=False)
     input_image: Path | None = field(default=None, repr=False, compare=False)
+    effort: str | None = None
+    authorize_in_process_launch: Callable[[Callable[[], None]], None] | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 @dataclass(frozen=True)
@@ -468,7 +480,7 @@ def run_probe_cmd(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=context.env if context else build_sanitized_env(strip_env_keys=strip_env_keys),
+            env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
             start_new_session=True,
         )
     except OSError as exc:
@@ -549,6 +561,20 @@ class BaseAdapter(ABC):
     explicit_dispatch_only: bool = False
     config_root: Path | None = None
     _config_root_env_key: str | None = None
+
+    def model_catalog(self) -> tuple[ModelOption, ...]:
+        """Return supported model overrides and their effort levels without probing."""
+        return ()
+
+    def validate_model_selection(self, model: str | None, effort: str | None) -> None:
+        validate_option_operand(model, "model")
+        validate_option_operand(effort, "effort")
+        model_id = self.default_model if model is None else model
+        option = next((item for item in self.model_catalog() if item.id == model_id), None)
+        if option is None and model not in (None, "default"):
+            raise ValueError(f"Adapter {self.name!r} does not support the requested model")
+        if effort is not None and (option is None or effort not in option.efforts):
+            raise ValueError(f"Adapter {self.name!r} does not support the requested effort for this model")
 
     def default_profile(self) -> AgentProfile:
         return AgentProfile(
@@ -691,6 +717,8 @@ class BaseAdapter(ABC):
         is_canceled_fn=None,
         on_output_chunk=None,
     ) -> RunResult:
+        if request.effort is not None:
+            self.validate_model_selection(request.model, request.effort)
         if request.allow_paid_api_fallback:
             raise ValueError("Paid API fallback is not supported in Oksoko v0.1")
         if self.managed_execution_block:
@@ -803,8 +831,7 @@ class BaseAdapter(ABC):
         return ()
 
     def _find_binary(self) -> str | None:
-        search = os.pathsep.join(part for part in os.get_exec_path() if os.path.isabs(part))
-        found = shutil.which(self.binary_name, path=search) if search else None
+        found = find_executable_on_path(self.binary_name)
         if found:
             return found
         for directory in get_platform().candidate_bin_dirs(Path.home()):

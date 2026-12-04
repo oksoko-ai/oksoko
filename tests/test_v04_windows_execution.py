@@ -1,0 +1,354 @@
+"""Offline native and simulated coverage for Windows managed execution and paths."""
+
+from __future__ import annotations
+
+import csv
+import ctypes
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+import unittest
+from pathlib import Path, PureWindowsPath
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from oksoko import _windows, git_utils
+from oksoko.adapters import context
+from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
+from oksoko.git_utils import GitError, capture_worktree_deliverable, create_isolated_worktree, restore_deliverable
+from oksoko.mcp_server import _windows_mcp_command, render_integration_dry_run
+from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity
+from oksoko.runner import ProcessRunner, _spawn_windows_gate
+from oksoko.state_ownership import classify_state_root
+from oksoko.store import LeaseConflictError, StateStore
+
+
+class WindowsJobTests(unittest.TestCase):
+    def test_job_configuration_assignment_accounting_and_close(self) -> None:
+        calls = []
+
+        def api(name, _result, *_arguments):
+            def invoke(*args):
+                calls.append((name, args[:2]))
+                if name == "CreateJobObjectW":
+                    return 42
+                if name == "SetInformationJobObject":
+                    self.assertEqual(args[1], 9)
+                    limits = ctypes.cast(args[2], ctypes.POINTER(_windows._ExtendedLimits)).contents
+                    self.assertEqual(limits.basic.flags, 0x2000)
+                if name == "QueryInformationJobObject":
+                    ctypes.cast(args[2], ctypes.POINTER(_windows._Accounting)).contents.active = 1
+                return 1
+            return invoke
+
+        with patch.object(_windows, "kernel", side_effect=api):
+            job = _windows.Job()
+            job.assign(51)
+            self.assertTrue(job.is_alive())
+            job.terminate()
+            job.close()
+        self.assertEqual(calls, [
+            ("CreateJobObjectW", (None, None)), ("SetInformationJobObject", (42, 9)),
+            ("AssignProcessToJobObject", (42, 51)), ("QueryInformationJobObject", (42, 1)),
+            ("TerminateJobObject", (42, 125)), ("CloseHandle", (42,)),
+        ])
+
+    def test_creation_identity_and_stale_attempt_refusal(self) -> None:
+        platform = WindowsPlatform()
+        proc = SimpleNamespace(pid=9001, _handle=32)
+        job = Mock()
+        expected = "windows:filetime:4294967298"
+
+        def process_times(handle, born, *_times):
+            self.assertEqual(handle, 32)
+            stamp = ctypes.cast(born, ctypes.POINTER(_windows.w.FILETIME)).contents
+            stamp.dwHighDateTime, stamp.dwLowDateTime = 1, 2
+            return True
+
+        with patch.object(_windows, "kernel", return_value=process_times):
+            self.assertEqual(_windows.creation_time(32), expected)
+        with patch.object(platform, "require_managed_process_groups"), \
+                patch.object(_windows, "creation_time", return_value=expected), \
+                patch.object(_windows, "Job", return_value=job), \
+                patch("oksoko.platform._DEFAULT_PLATFORM", platform):
+            platform.attach_process(proc)
+            job.assign.assert_called_once_with(32)
+            for stale in (None, "windows:filetime:0", "windows:filetime:1", "linux:12"):
+                with self.subTest(stale=stale), self.assertRaises(LeaseConflictError):
+                    StateStore._stop_attempt_group(
+                        {"pgid": proc.pid, "pid": proc.pid, "process_start_id": stale}, 0,
+                    )
+            job.terminate.assert_not_called()
+            self.assertIs(compare_process_identity(expected, "windows:filetime:1"), ProcessIdentity.REUSED)
+            self.assertIs(compare_process_identity(expected, None), ProcessIdentity.UNKNOWN)
+            job.is_alive.side_effect = [OSError("Unknown job state")]
+            self.assertFalse(platform.terminate_process_group(proc.pid, 0))
+            job.is_alive.side_effect = [True, True, False, False]
+            self.assertTrue(platform.verify_or_stop_attempt(proc.pid, expected, 1, verify_only=False))
+            job.terminate.assert_called_once()
+            platform.close_process_group(proc.pid)
+            job.close.assert_called_once()
+            self.assertTrue(platform.verify_or_stop_attempt(proc.pid, expected, 0, verify_only=True))
+            self.assertFalse(platform.verify_or_stop_attempt(proc.pid + 1, expected, 0, verify_only=False))
+
+    def test_ambiguous_identity_and_assignment_failure_abort_the_gate(self) -> None:
+        platform = WindowsPlatform()
+        proc = Mock(pid=1234, _handle=33)
+        with patch.object(_windows, "creation_time", return_value=None), patch.object(_windows, "Job") as job:
+            with self.assertRaisesRegex(ValueError, "Cannot verify Windows process identity"):
+                platform.attach_process(proc)
+            job.assert_not_called()
+        with patch.object(_windows, "creation_time", return_value="windows:filetime:7"), \
+                patch.object(_windows, "Job") as make_job:
+            make_job.return_value.assign.side_effect = OSError("Assignment denied")
+            with self.assertRaisesRegex(OSError, "Assignment denied"):
+                platform.attach_process(proc)
+            make_job.return_value.close.assert_called_once()
+
+        crt = SimpleNamespace(get_osfhandle=lambda fd: fd + 100)
+        with patch.dict(sys.modules, {"msvcrt": crt}), \
+                patch("oksoko.runner.subprocess.STARTUPINFO", create=True) as startup, \
+                patch("oksoko.runner.os.set_handle_inheritable", create=True) as inherit, \
+                patch("oksoko.runner.subprocess.Popen", return_value=proc) as spawn, \
+                patch.object(platform, "attach_process", side_effect=OSError("Assignment denied")):
+            with self.assertRaisesRegex(OSError, "Assignment denied"):
+                _spawn_windows_gate(platform, ["python.exe"], 4, 5, stdin=None, shell=False)
+        startup.assert_called_once_with(lpAttributeList={"handle_list": [104, 105]})
+        self.assertEqual(spawn.call_args.kwargs["creationflags"], 0x08000200)
+        self.assertTrue(spawn.call_args.kwargs["close_fds"])
+        self.assertEqual(spawn.call_args.args[0][-3:], ["104", "105", "python.exe"])
+        self.assertEqual([call.args for call in inherit.call_args_list], [
+            (104, True), (105, True), (104, False), (105, False),
+        ])
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once()
+
+
+class WindowsPathTests(unittest.TestCase):
+    def test_windows_argument_rendering_and_manifest_paths(self) -> None:
+        base = PureWindowsPath(r"C:\Users\Mücahit Demir\My Project")
+        command = str(base / "Python" / "python.exe")
+        args = ["-I", "-B", "-c", context.SOURCE_MCP_LAUNCHER, str(base / "src"),
+                "--project", str(base), "mcp-serve", "--read-only"]
+        rendered = _windows_mcp_command(command, args, {})
+        self.assertTrue(rendered.startswith(f'"{command}" -I -B -c '))
+        self.assertIn(f'--project "{base}" mcp-serve --read-only', rendered)
+        self.assertNotIn("/usr/bin/env", _windows_mcp_command(command, args, {"OKSOKO_HOME": str(base)}))
+        relative = (base / "Örnek Folder" / "a.txt").relative_to(base).as_posix()
+        self.assertEqual(relative, "Örnek Folder/a.txt")
+        self.assertEqual(git_utils._windows_delivery_path(relative), PureWindowsPath(r"Örnek Folder\a.txt"))
+        for name in (str(base), r"C:relative", r"\rooted", r"a\b", "a/../b", "a//b",
+                     "a/report.txt:stream", "a/NUL.txt", "a/.git.", "a/PROJEC~1"):
+            with self.subTest(name=name), self.assertRaises(GitError):
+                git_utils._windows_delivery_path(name)
+
+    def test_windows_launcher_requires_the_current_python_and_source(self) -> None:
+        base = PureWindowsPath(r"C:\Users\Mücahit Demir\My Project")
+
+        class SimulatedWindowsPath(PureWindowsPath):
+            def expanduser(self):
+                return self
+
+            def resolve(self, *, strict=False):
+                return self
+
+            def is_dir(self):
+                return self == base
+
+        python = SimulatedWindowsPath(base / "Python" / "python.exe")
+        source = SimulatedWindowsPath(base / "src")
+        roots = tuple(SimulatedWindowsPath(base / "state home" / name) for name in ("config", "data", "state"))
+        entry = {
+            "command": str(python),
+            "args": ["-I", "-B", "-c", context.SOURCE_MCP_LAUNCHER, str(source),
+                     "--project", str(base), "mcp-serve", "--read-only"],
+            "env": {"OKSOKO_HOME": str(base / "state home")},
+        }
+
+        def verify(candidate):
+            context._verify_oksoko_mcp_entry(
+                candidate, launch_env={}, cwd=base, project_root=base, expected_state_roots=roots, anchor_root=None,
+            )
+
+        with patch.object(context, "Path", SimulatedWindowsPath), patch.object(context, "_RUNNING_SOURCE_ROOT", source), \
+                patch.object(context, "sys", SimpleNamespace(executable=str(python))), \
+                patch.object(context, "os", SimpleNamespace(name="nt", X_OK=os.X_OK, access=lambda *_: True)):
+            verify(entry)
+            for candidate in (
+                {**entry, "command": str(base / "Other Python" / "python.exe")},
+                {**entry, "command": str(base / "oksoko.exe"), "args": entry["args"][5:]},
+                {**entry, "args": [*entry["args"][:4], str(base / "foreign src"), *entry["args"][5:]]},
+            ):
+                with self.subTest(candidate=candidate), self.assertRaises(context.ProviderContextError):
+                    verify(candidate)
+
+
+class WindowsExecutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory(prefix="oksoko-windows-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.platform = WindowsPlatform()
+
+    @staticmethod
+    def make_private(path: Path) -> None:
+        output = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True, errors="replace")
+        sid = next(csv.reader(output.splitlines()))[1]
+        subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(OI)(CI)F"],
+                       check=True, capture_output=True)
+
+    def test_denied_gate_never_spawns_the_cli(self) -> None:
+        from contextlib import ExitStack
+        from oksoko.platform import _START_GATE
+
+        marker = self.root / "child.txt"
+        executable = Path(sys.executable)
+        command = [str(executable), "-c", "from pathlib import Path; import sys; Path(sys.argv[1]).touch()", str(marker)]
+
+        def register(pid):
+            self.assertGreater(pid, 0)
+            self.assertFalse(marker.exists())
+            if os.name == "nt":
+                self.assertIsNotNone(self.platform.process_start_id(pid))
+
+            def deny(_launch):
+                self.assertFalse(marker.exists())
+                raise ValueError("Gate denied")
+
+            return deny
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("oksoko.platform._DEFAULT_PLATFORM", self.platform))
+            if os.name != "nt":
+                # Use a real gated child and pipes under a simulated Job Object.
+                alias = self.root / "python.exe"
+                alias.symlink_to(executable)
+                command[0] = str(alias)
+
+                def spawn(_platform, argv, gate_read, ack_write, **kwargs):
+                    return subprocess.Popen(
+                        [sys.executable, "-I", "-c", _START_GATE, str(gate_read), str(ack_write), "", "inherit", *argv],
+                        start_new_session=True, pass_fds=(gate_read, ack_write), **kwargs,
+                    )
+
+                from oksoko.platform import detect_platform
+                posix = detect_platform()
+                stack.enter_context(patch.object(self.platform, "require_managed_process_groups"))
+                stack.enter_context(patch.object(self.platform, "close_process_group"))
+                stack.enter_context(patch.object(self.platform, "terminate_process_group", posix.terminate_process_group))
+                stack.enter_context(patch("oksoko.runner._spawn_windows_gate", side_effect=spawn))
+            with self.assertRaisesRegex(ValueError, "Gate denied"):
+                ProcessRunner(self.root, create=False).run(command, cwd=self.root, on_start=register)
+        self.assertFalse(marker.exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects and anonymous pipes")
+    def test_native_gate_stdin_and_descendant_cleanup(self) -> None:
+        runner = ProcessRunner(self.root, create=False)
+
+        def authorize(pid):
+            self.assertIsNotNone(self.platform.process_start_id(pid))
+            return lambda launch: launch()
+
+        with patch("oksoko.platform._DEFAULT_PLATFORM", self.platform):
+            result = runner.run([sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+                                cwd=self.root, stdin_text="gate open", on_start=authorize)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "gate open")
+            self.assertFalse(result.output_incomplete)
+
+            for cancel in (False, True):
+                with self.subTest(cancel=cancel):
+                    ready = self.root / f"grandchild-{cancel}.txt"
+                    event = threading.Event()
+                    child = (
+                        "import pathlib,subprocess,sys; "
+                        "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']); "
+                        "pathlib.Path(sys.argv[1]).write_text(str(p.pid))"
+                    )
+
+                    def canceled():
+                        if cancel and ready.is_file() and ready.stat().st_size:
+                            event.set()
+                        return event.is_set()
+
+                    result = runner.run([sys.executable, "-c", child, str(ready)], cwd=self.root,
+                                        timeout_seconds=3, is_canceled_fn=canceled, on_start=authorize)
+                    self.assertEqual(result.timed_out, not cancel)
+                    self.assertEqual(result.canceled, cancel)
+                    self.assertFalse(self.platform.is_pid_alive(int(ready.read_text())))
+                    self.assertFalse(self.platform.is_process_group_alive(result.pid))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects")
+    def test_native_closing_job_kills_its_process(self) -> None:
+        with subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"]) as process:
+            try:
+                self.platform.attach_process(process)
+                self.assertTrue(self.platform.is_process_group_alive(process.pid))
+                self.platform.close_process_group(process.pid)
+                process.wait(timeout=5)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
+    def _git(self, *args):
+        return git_utils._capture_git(self.repo, list(args))
+
+    def test_worktree_delivery_round_trip(self) -> None:
+        self.repo = self.root / "My Project"
+        self.repo.mkdir()
+        if os.name == "nt":
+            self.make_private(self.repo)
+        self._git("init", "-q")
+        project = self.repo / "Mücahit Demir"
+        project.mkdir()
+        file = project / "tracked file.txt"
+        file.write_bytes(b"before\n")
+        self._git("add", ".")
+        self._git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "initial")
+        with patch.dict(os.environ, {"OKSOKO_HOME": str(self.root / "State Home")}):
+            rendered = render_integration_dry_run(str(self.root / "foreign oksoko.exe"), str(project))
+            entry = rendered["antigravity_cli (mcp_config.json)"]["mcpServers"]["oksoko"]
+            self.assertEqual(Path(entry["command"]).resolve(), Path(sys.executable).resolve())
+            self.assertEqual(entry["args"][-3], str(project))
+            toml = tomllib.loads(rendered["codex_cli (~/.codex/config.toml)"])
+            self.assertEqual(toml["mcp_servers"]["oksoko"], entry)
+            roots = resolve_paths()
+            context._verify_oksoko_mcp_entry(
+                entry, launch_env={}, cwd=project, project_root=project, anchor_root=None,
+                expected_state_roots=(roots.config_dir, roots.data_dir, roots.state_dir),
+            )
+        handle = create_isolated_worktree(project, self.root / "Worktree Space", "portable")
+        (handle.effective_working_dir / file.name).write_bytes(b"after\n")
+        (handle.effective_working_dir / "Örnek.txt").write_bytes(b"new\n")
+        bundle = capture_worktree_deliverable(handle, self.root / "Deliverable Space", "portable")
+        self.assertEqual(git_utils.verify_deliverable(bundle.deliverable_dir)["project_rel_path"], project.name)
+        restored = restore_deliverable(
+            bundle.deliverable_dir, self.repo, project_rel_path=handle.project_rel_path,
+            expected_manifest_sha256=bundle.manifest_sha256,
+        )
+        self.assertEqual(set(restored), {"Mücahit Demir/Örnek.txt", "Mücahit Demir/tracked file.txt"})
+        self.assertEqual(file.read_bytes().splitlines(), [b"after"])
+        self.assertEqual((project / "Örnek.txt").read_bytes().splitlines(), [b"new"])
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows ACLs")
+    def test_explicit_private_state_and_ambiguous_acl(self) -> None:
+        base = self.root / "Private State"
+        base.mkdir()
+        self.make_private(base)
+        with patch("oksoko.platform._DEFAULT_PLATFORM", self.platform):
+            paths = resolve_paths(base)
+            paths.ensure_all()
+            save_global_config(paths, GlobalConfig())
+            self.assertIsInstance(load_global_config(paths), GlobalConfig)
+            StateStore(paths.db_file)
+            self.assertEqual(classify_state_root(paths.state_dir, "state").classification, "owned")
+            subprocess.run(["icacls", str(paths.state_dir), "/grant", "*S-1-1-0:(OI)(CI)M"],
+                           check=True, capture_output=True)
+            self.assertEqual(classify_state_root(paths.state_dir, "state").classification, "unsafe")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,18 +7,20 @@ import http.client
 import io
 import json
 import os
+import sqlite3
 import stat
 import tempfile
 import threading
 import unittest
 import uuid
-from contextlib import contextmanager, redirect_stdout
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from oksoko import claude_statusline
 from oksoko.adapters.base import RunRequest
@@ -28,10 +30,12 @@ from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import SHARED_DEFAULT_STATUSLINE_STATE_ENV, GlobalConfig, resolve_paths, save_global_config
+from oksoko.conversation import ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError
 from oksoko.models import Availability, PermissionScope, QuotaSnapshot, QuotaWindow
 from oksoko.telegram_bot import registered_projects
-from oksoko.web import PanelServer
+from oksoko.web import LOOPBACK, PanelServer, _PanelHandler
+from oksoko.work import WorkService
 
 
 class WebConversationsTests(unittest.TestCase):
@@ -73,6 +77,36 @@ class WebConversationsTests(unittest.TestCase):
             return response.status, payload, response.headers
         finally:
             with_client.close()
+
+    def history_panel(self):
+        conversations = ConversationService(self.engine)
+        work = WorkService(conversations, start=False)
+        self.addCleanup(work.close)
+        host = f"{LOOPBACK}:3100"
+        return SimpleNamespace(host=host, origin=f"http://{host}", token=uuid.uuid4().hex,
+                               conversations=conversations, work=work)
+
+    @staticmethod
+    def history_request(server, method, path, body=None, *, auth=True):
+        # Drive the real HTTP parser and handler without requiring a bound socket.
+        headers = [f"{method} {path} HTTP/1.0", f"Host: {server.host}"]
+        if auth:
+            headers.append(f"Authorization: Bearer {server.token}")
+        data = b""
+        if body is not None:
+            data = json.dumps(body).encode("ascii")
+            headers.extend(["Content-Type: application/json", f"Content-Length: {len(data)}",
+                            f"Origin: {server.origin}"])
+        handler = _PanelHandler.__new__(_PanelHandler)
+        handler.server = server
+        handler.client_address = (LOOPBACK, 12345)
+        handler.rfile = io.BytesIO("\r\n".join(headers).encode("ascii") + b"\r\n\r\n" + data)
+        handler.wfile = io.BytesIO()
+        handler.handle_one_request()
+        response = http.client.HTTPResponse(SimpleNamespace(makefile=lambda *args: handler.wfile))
+        handler.wfile.seek(0)
+        response.begin()
+        return response.status, json.loads(response.read())
 
     def test_default_screen_and_exact_transparent_logo(self) -> None:
         with self.serve(self.engine) as server:
@@ -121,6 +155,9 @@ class WebConversationsTests(unittest.TestCase):
             self.assertEqual(registered_projects(self.paths), [])
             workspace, = self.engine.store.list_projects()
             self.assertEqual(self.request(server, "GET", f"/api/projects/{workspace.project_id}")[0], 404)
+            self.assertEqual(self.request(server, "POST", "/api/chats", {
+                "workspace_id": workspace.project_id,
+            })[0], 404)
             with self.assertRaisesRegex(PolicyViolationError, "only allow CHAT mode"):
                 self.engine.run_managed_task(
                     project_path=Path(workspace.canonical_path), prompt="Old project entry point",
@@ -131,6 +168,112 @@ class WebConversationsTests(unittest.TestCase):
         with self.serve(restarted) as server:
             self.assertEqual(self.request(server, "GET", "/api/chats")[1]["chats"][0]["id"], chat["id"])
             self.assertEqual(self.request(server, "GET", f"/api/chats/{chat['id']}")[1]["chat"]["messages"], messages)
+
+    def test_registered_workspace_history_isolated_by_id(self) -> None:
+        projects = []
+        for prefix in ("one", "two"):
+            directory = self.paths.state_dir.parent / prefix / "same-name"
+            directory.mkdir(parents=True)
+            projects.append(self.engine.init_project(directory))
+            directory.rmdir()
+        first, second = projects
+        self.assertEqual(first.name, second.name)
+        self.assertNotEqual(first.project_id, second.project_id)
+        first_query, second_query = ("?" + urlencode({"workspace_id": project.project_id}) for project in projects)
+
+        server = self.history_panel()
+
+        def request(method, path, body=None, **kwargs):
+            return self.history_request(server, method, path, body, **kwargs)
+
+        self.assertEqual(request("GET", "/api/chats" + first_query, auth=False)[0], 401)
+        self.assertEqual(request("POST", "/api/chats", {"workspace_id": first.project_id}, auth=False)[0], 401)
+        self.assertEqual(request("POST", "/api/chats", {"workspace_id": "unregistered"})[0], 404)
+        for body in ({"workspace_id": None}, {"workspace_id": ""}, {"workspace_id": "../one"}):
+            self.assertEqual(request("POST", "/api/chats", body)[0], 400)
+        for query in ("?workspace_id=", first_query + "&" + second_query[1:], "?folder=same-name"):
+            self.assertEqual(request("GET", "/api/chats" + query)[0], 400)
+
+        def create(body):
+            status, payload = request("POST", "/api/chats", body)
+            self.assertEqual(status, 201, payload)
+            return payload["chat"]
+
+        legacy = create({})
+        chat_a = create({"workspace_id": first.project_id})
+        chat_b = create({"workspace_id": second.project_id})
+        for query, chat in (("", legacy), (first_query, chat_a), (second_query, chat_b)):
+            self.assertEqual(request("GET", "/api/chats" + query),
+                             (200, {"chats": [{key: chat[key] for key in chat if key != "messages"}]}))
+            self.assertEqual(request("GET", "/api/chats/" + chat["id"] + query), (200, {"chat": chat}))
+        self.assertEqual(chat_a["workspace_id"], first.project_id)
+        self.assertEqual(chat_b["workspace_id"], second.project_id)
+        self.assertNotIn("workspace_id", legacy)
+
+        path_b = "/api/chats/" + chat_b["id"]
+        missing = request("GET", "/api/chats/" + uuid.uuid4().hex + first_query)
+        self.assertEqual(missing[0], 404)
+        self.assertEqual(request("GET", path_b + first_query), missing)
+        self.assertEqual(request("GET", path_b), missing)
+        self.assertEqual(request("GET", "/api/chats/" + legacy["id"] + first_query), missing)
+        self.assertEqual(request("GET", path_b + second_query, auth=False)[0], 401)
+
+        message = {"text": "Do not dispatch", "request_id": "scoped"}
+        self.assertEqual(request("POST", path_b + "/messages", message)[0], 404)
+        self.assertEqual(request("POST", path_b + "/messages" + second_query, message)[0], 400)
+        work = {"mode": "autopilot", "text": "Review this later", "request_id": "same-key",
+                "run_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
+        status, payload = request("POST", "/api/work", work)
+        self.assertEqual(status, 202, payload)
+        with patch.object(server.work.folders, "bind") as bind:
+            self.assertEqual(request("POST", path_b + "/work", {**work, "folder": "same-name"})[0], 404)
+            bind.assert_not_called()
+        self.assertEqual(request("POST", path_b + "/work" + second_query, work)[0], 400)
+        self.assertEqual(request("POST", "/api/work", {**work, "workspace_id": second.project_id})[0], 400)
+        self.assertEqual(request("POST", "/api/work", work), (202, payload))
+        self.assertEqual(request("GET", "/api/work"), (200, {"jobs": [payload["job"]]}))
+        self.assertEqual(request("GET", path_b + second_query), (200, {"chat": chat_b}))
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_private_history_migration_preserves_legacy_turns(self) -> None:
+        directory = self.paths.data_dir / "conversations"
+        directory.mkdir(mode=0o700)
+        database = directory / "history.db"
+        database.touch(mode=0o600)
+        chat_id = uuid.uuid4().hex
+        stamp = "2026-11-30T00:00:00Z"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.executescript("""
+                CREATE TABLE chats (id TEXT PRIMARY KEY, title TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE turns (
+                    sequence INTEGER PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id),
+                    request_key TEXT NOT NULL, user_text TEXT, assistant_text TEXT, UNIQUE (chat_id, request_key),
+                    CHECK ((user_text IS NULL) = (assistant_text IS NULL))
+                );
+            """)
+            connection.execute("INSERT INTO chats VALUES (?, ?, ?)", (chat_id, "Older chat", stamp))
+            connection.execute(
+                "INSERT INTO turns (chat_id, request_key, user_text, assistant_text) VALUES (?, ?, ?, ?)",
+                (chat_id, hashlib.sha256(b"original").hexdigest(), "Earlier question", "Earlier answer"),
+            )
+        project_dir = self.paths.state_dir.parent / "registered-project"
+        project_dir.mkdir()
+        project = self.engine.init_project(project_dir)
+        query = "?" + urlencode({"workspace_id": project.project_id})
+        path = f"/api/chats/{chat_id}"
+        expected = {"id": chat_id, "title": "Older chat", "updated_at": stamp,
+                    "messages": [{"role": "user", "text": "Earlier question"},
+                                 {"role": "assistant", "text": "Earlier answer"}]}
+        for _ in range(2):
+            server = self.history_panel()
+            self.assertEqual(self.history_request(server, "GET", path), (200, {"chat": expected}))
+            self.assertEqual(self.history_request(server, "GET", "/api/chats" + query), (200, {"chats": []}))
+            self.assertEqual(self.history_request(server, "GET", path + query)[0], 404)
+            self.assertEqual(self.history_request(server, "POST", path + "/messages", {
+                "text": "Earlier question", "request_id": "original",
+            }), (200, {"chat": expected}))
+        self.assertEqual(stat.S_IMODE(database.stat().st_mode), 0o600)
+        self.assertEqual(self.adapter.calls, [])
 
     def test_quota_is_visible_and_refreshable_without_a_user_project(self) -> None:
         self.adapter.set_quota_snapshot(QuotaSnapshot(

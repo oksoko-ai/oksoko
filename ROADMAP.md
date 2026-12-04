@@ -8,13 +8,15 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-The v0.3.1 checkpoint captures the implemented External Director, reusable skill, and shared workflow entry points. v0.4 is the target for the remaining feature work listed below. Subsequent revisions stabilize the platform for v1.0. Use Oksoko to dispatch bounded workstream tasks and keep focused and full automated tests in the development cycle. Run consolidated independent technical and live validation after the feature work and stabilization, before the v1.0 release decision.
+v0.4.0 closes the feature development cycle with the items below. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
-- **Onboarding and platform support.** Complete guided setup, account onboarding, local and remote operation, native Windows support, and macOS verification. Schedule the physical Windows walkthrough for a later test session.
-- **Workspaces and interfaces.** Complete the workspace, memory, panel, Telegram and optional terminal interface work in the deferred items and portability sections.
-- **Routing and execution.** Complete provider and quota expansion, model and effort selection, handover, safe write workflows, output verification, context and memory provenance, and provider controls.
-- **Extensions and outputs.** Complete the adapter and connector SDKs, plugin isolation, connector permissions, media and artifact workflows, and asynchronous MCP and ACP work.
-- **Oversight and v1.0 stabilization.** Complete observability and project oversight, distribution, documentation, usability verification, data controls, and the final independent audit and native live test pass.
+## v0.4 — Implemented for 0.4.0
+
+- **Onboarding and portability.** Offline setup discovery, guided panel onboarding, opt-in HTTPS remote-origin configuration, offline packaging checks, and Windows state, process supervision and Git delivery support covered by fixtures.
+- **Workspaces and interfaces.** Social Media and Research workflows, English and Turkish Simple and Expert modes, scoped conversations, four private memory layers, Telegram shared-report continuity, and a read-only TUI.
+- **Routing and execution.** Routing policies and explanations, model and effort selection and attribution, handover planning, Smart Context, Failure Memory, verified outcomes, a default-zero spend ledger, and local and free-tier provider controls.
+- **Extensions and outputs.** Adapter compatibility kit and subprocess plugins, connector approval and scoped artifacts, MCP cancellation notifications, and a local ACP prompt, receipt and cancellation bridge.
+- **Oversight and recovery.** Project Guardian, Flight Recorder, replay-aware rerun, journal export and pruning, panel crash reconciliation, digest-gated delivery apply, and an optional OS read-only sandbox.
 
 ## v0.1 — Foundation (`0.1.0` private personal-use release, 2026-11-30; independent audit and public release moved to v0.2)
 - Deterministic, zero-dependency Python 3.11+ Core (`sqlite3` WAL store, monotonic fencing leases, start-gated process-group supervision, task state machine, redacted event journal)
@@ -85,7 +87,7 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 ### Agent execution, providers and oversight
 
 - Extend panel TEAM to project-writing workflows. Extend performance-based routing to model tiers and reasoning effort by task type, model version, and effort level.
-- Extend provider-native planning and execution while preserving Oksoko role and auditor requirements. The first External Director delivery is the top v0.4 priority below. The optional Hermes Agent MCP integration remains follow-up work.
+- Extend provider-native planning and execution while preserving Oksoko role and auditor requirements. The first External Director delivery is recorded in the v0.3.1 checkpoint below. The optional Hermes Agent MCP integration remains follow-up work.
 - Expand **quota and resource policies** to evaluate model quota pools across the `5h` and `7d` windows and configured reserves. Check distinct pools within the same provider before switching providers. Support `SUBSCRIPTION_ONLY` by default, `FREE_ONLY`, `LOCAL_ONLY`, `MAX_QUALITY`, and `AUTO`, alongside explicitly approved paid API fallback with strict budgets.
 - Add **providers and adapters** for Kimi Code CLI, DeepSeek CLI, Qwen Code, Gemini CLI, Aider, OpenCode, Ollama and other local models, Gemini API free tier, and OpenRouter. Include a free-tier catalog and a zero-dependency generic OpenAI-compatible HTTP adapter. Account for local hardware and concurrency limits and distinguish free access from paid credits.
 - Implement the **Out-of-Process Plugin Host (`P1-10`)** for subprocess-isolated execution of untrusted third-party adapters (`requires_process_isolation=True`) and persistent CLI plugin discovery. Provide an initial Agent Adapter SDK compatibility test kit.
@@ -107,7 +109,7 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 - [x] **External Director over local MCP.** Authorize the originating client to submit a bounded job for one project. Apply subscription, quota and scope checks to the actual worker profile. Run under Oksoko ownership controls and return the job ID, status and source references to the initiating conversation. Support scoped status and cancellation, safe reconnect, and duplicate suppression. All six directions passed on the owner's Linux server. See the [design and pilot results](docs/design/EXTERNAL_DIRECTOR.md).
 - [x] **Reusable Oksoko skill.** Guide account setup, approved submission, status, cancellation and result retrieval across supported clients. See [the Oksoko skill](skills/oksoko/SKILL.md).
 
-The first engineering pilot is **Claude Code → Codex** using one local stdio connection, one registered project and one read-only worker. Verify Antigravity's supported local MCP client transport in parallel. Roll out **Codex → Claude Code**, then **Claude Code → Antigravity** and **Codex → Antigravity**, then **Antigravity → Claude Code** and **Antigravity → Codex**. All six directions are v0.4 acceptance targets.
+The first engineering pilot is **Claude Code → Codex** using one local stdio connection, one registered project and one read-only worker. Verify Antigravity's supported local MCP client transport in parallel. Roll out **Codex → Claude Code**, then **Claude Code → Antigravity** and **Codex → Antigravity**, then **Antigravity → Claude Code** and **Antigravity → Codex**. The Linux owner-server pilot subsequently exercised all six directions.
 
 Each route needs an actual client run with profile binding and project integrity checks, a result in the originating conversation, verified cancellation, and no duplicate provider call after reconnect. Remote MCP access and panel-driven project writes are later work. Use real user feedback and public issues or pull requests to tune the flows after release.
 
@@ -117,14 +119,20 @@ Each route needs an actual client run with profile binding and project integrity
 - [x] Keep input rules, project and account permissions, agent role requirements, quota checks, and result semantics consistent across entry points. Preserve explicit approval for Autopilot scheduling. Provide job status, result retrieval, and cancellation through each interface within the caller's authorized scope.
 - [x] Verify each workflow through the CLI and local MCP after the first single-job External Director pilot. Compare the resulting behavior with the panel using the same inputs and fixture providers.
 
-## v0.5 — Onboarding, Portability & Workspaces
-- **Setup Wizard:** terminal-free guided installation (system check, local/CLI/free-model detection, official sign-in, resource policy selection, first workspace/chat, optional Telegram setup)
-- **Local Mode & Remote Mode** polish (authenticated remote access, Linux-first with verified macOS and Windows compatibility)
-- Dedicated **Social Media** and **Research** workspace workflows
-- Optional **Terminal UI (TUI)**
+## Follow-up work
+
+- Polish local and authenticated remote operation and verify native Windows and macOS workflows.
+- Extend guided setup to official sign-in, provider and resource policy selection, and optional Telegram configuration.
+- Broaden connector and media capabilities, provider coverage, and native client integration.
 
 ## v1.0 — Stable Universal AI Platform
 - Stable, versioned **Universal Agent Adapter SDK** and **Tool Connector SDK** with compliance test kits
 - End-to-end usability validation with both technical and non-technical users
 - Mature security audit, kernel sandboxing, data retention controls, and user-controlled personal profiles
 - Community plugin ecosystem, polished installation, PyPI distribution, and public open-source launch
+
+### Stabilization and validation gates
+
+- Finish the usability, packaging, data control, execution recovery, and security checks in the [v1.0 release checklist](docs/RELEASE_V1_CHECKLIST.md).
+- Complete the deferred physical Windows walkthrough and record native macOS, provider, phone, and recovery evidence.
+- Run consolidated independent technical and live validation after stabilization. Review its findings and the platform evidence before deciding whether to release v1.0.

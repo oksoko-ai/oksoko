@@ -714,7 +714,10 @@ class RC12StabilizationTests(unittest.TestCase):
         (self.repo / ".gitattributes").write_text("*.dat filter=evil\n", encoding="utf-8")
         (self.repo / "payload.dat").write_text("hello\n", encoding="utf-8")
         subprocess.run(["git", "add", ".gitattributes", "payload.dat"], cwd=self.repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "add-filter"], cwd=self.repo, check=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "add-filter"],
+            cwd=self.repo, check=True,
+        )
         (self.repo / "staged.txt").write_text("keep-staged\n", encoding="utf-8")
         subprocess.run(["git", "add", "staged.txt"], cwd=self.repo, check=True)
         index_before = (self.repo / ".git" / "index").read_bytes()

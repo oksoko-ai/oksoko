@@ -16,7 +16,12 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.conversation import MAX_REPLY_CHARS, _private_directory
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec
 from oksoko.git_utils import GitError, _run_git
-from oksoko.models import ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, TaskStatus, WorkspaceType, parse_iso
+from oksoko.outcomes import outcome_category
+from oksoko.models import (
+    ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, TaskRecord, TaskStatus, WorkspaceType,
+    parse_iso, team_recipe, team_worker_key,
+)
+from oksoko.panel_i18n import get_catalog
 from oksoko.security import sanitize_persisted_text
 
 if TYPE_CHECKING:
@@ -24,21 +29,8 @@ if TYPE_CHECKING:
 
 MODES = frozenset({"analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"})
 INDEPENDENT_AGENT_COUNTS = {"council": 2, "court": 3, "tournament": 3}
-phase_labels = {
-    "image": "Görseli incele",
-    "plan": "İşi planla",
-    "team": "Alt görevleri yürüt ve birleştir",
-    "author": "Bir çözüm hazırla",
-    "critic": "Çözümü eleştir",
-    "candidate-a": "İlk çözümü hazırla",
-    "candidate-b": "İkinci çözümü hazırla",
-    "judge-a": "İlk çözümü değerlendir",
-    "judge-b": "İkinci çözümü değerlendir",
-    "verify": "Sonucu değerlendir",
-    "verify-worker-1": "İlk alt görevi değerlendir",
-    "verify-worker-2": "İkinci alt görevi değerlendir",
-    "watch": "Riskleri incele",
-}
+phase_labels = {key.removeprefix("phase."): value for key, value in get_catalog("tr").items()
+                if key.startswith("phase.") and key != "phase.child"}
 _TIMEOUT = 120
 _FOLDER_TIMEOUT = 300
 _CRITERIA = (
@@ -107,6 +99,33 @@ def _outcome_text(engine: OksokoEngine, outcome: RunOutcome) -> str:
     return _clean(value) if isinstance(value, str) else ""
 
 
+def recovered_stage(
+    engine: OksokoEngine, task: TaskRecord, attempts: list[dict[str, Any]], children: list[TaskRecord],
+) -> StageResult | None:
+    """Rebuild the panel result from terminal Core evidence and the original TEAM recipe."""
+    if (task.status != TaskStatus.SUCCEEDED or not attempts
+            or attempts[-1]["status"] != "succeeded" or not engine.store.completion_verified(task.task_id)):
+        return None
+    value = attempts[-1]["output_summary"]
+    if not value and not isinstance(engine.registry.get(task.director_provider), CodexAdapter):
+        value = task.result_summary
+    if not value or not (output := _clean(value)):
+        return None
+    workers = []
+    by_key = {child.idempotency_key: child for child in children}
+    for index, subtask in enumerate(team_recipe(task.execution_spec) or ()):
+        child = by_key.get(team_worker_key(task.task_id, index, subtask.get("idempotency_key")))
+        if child is None:
+            continue
+        child_attempts = engine.store.list_attempts(child.task_id)
+        workers.append({
+            "provider": child.assigned_provider, "task_id": child.task_id, "status": child.status.value,
+            "output": child.result_summary or "",
+            "final_message": child_attempts[-1]["output_summary"] if child_attempts else None,
+        })
+    return StageResult(task.director_provider, task.task_id, output, workers)
+
+
 def _observation_delta(before: QuotaSnapshot | None, after: QuotaSnapshot | None) -> float | None:
     if before is None or after is None or not (before.is_fresh() and after.is_fresh()):
         return None
@@ -126,17 +145,6 @@ def _observation_delta(before: QuotaSnapshot | None, after: QuotaSnapshot | None
     return round(max(deltas), 3) if deltas else None
 
 
-def _category(text: str, mode: str) -> str:
-    folded = text.casefold()
-    if any(word in folded for word in ("karşılaştır", "kıyasla", "compare", "versus")):
-        return f"{mode}:comparison"
-    if any(word in folded for word in ("özet", "summary", "summarize")):
-        return f"{mode}:summary"
-    if any(word in folded for word in ("risk", "denetle", "audit", "review", "incele")):
-        return f"{mode}:review"
-    return f"{mode}:analysis"
-
-
 def _simple_summary(text: str) -> bool:
     return len(text) <= 280 and not re.search(r"\b(?:ve|ayrıca|sonra|ardından|and|then|also)\b|\n|;",
                                               text.casefold())
@@ -154,7 +162,7 @@ class WorkExecution:
         self.owner_project_id = job.get("owner_project_id")
         self.allowed, self.reserves = service.folder_policy(self.folder, self.owner_project_id)
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
-        self.category = _category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
+        self.category = outcome_category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
         if self.folder:
             self.category = "folder:" + self.category
         self.source = json.dumps({
@@ -179,15 +187,12 @@ class WorkExecution:
             + json.dumps(materials, ensure_ascii=False)
         )
 
-    def _family(self, provider: str) -> str:
-        profile = self.engine.registry.get_profile(provider)
-        return profile.agent if profile else provider
-
     def _remaining(self, used: set[str]) -> list[str]:
-        families = {self._family(name) for name in used}
+        family_for = self.service.outcomes.family_for
+        families = {family_for(name) for name in used}
         pools = {self.engine.registry.quota_pool_for(name) for name in used}
         return [name for name in self.allowed
-                if self._family(name) not in families and self.engine.registry.quota_pool_for(name) not in pools]
+                if family_for(name) not in families and self.engine.registry.quota_pool_for(name) not in pools]
 
     def _workspace(self, stage: str, providers: list[str] | None = None, *, include_folder: bool = False) -> Path:
         workspace = work_workspace(self.engine, self.job_id, stage)
@@ -249,15 +254,15 @@ class WorkExecution:
         self.service.save_stage(self.job_id, "roles", {"providers": selected})
         return selected
 
-    def _watch_cancel(self, workspace: Path, phase: str, done: threading.Event) -> None:
+    def _watch_cancel(self, workspace: Path, project_id: str, key: str, done: threading.Event) -> None:
         while not done.wait(0.25):
             try:
                 if not self.service.stopping(self.job_id):
                     continue
                 project = self.engine.store.get_project_by_path(workspace)
-                if project is None:
+                if project is None or project.project_id != project_id:
                     continue
-                task = self.engine.store.find_task_by_idempotency_key(project.project_id, stage_key(self.job_id, phase))
+                task = self.engine.store.find_task_by_idempotency_key(project_id, key)
                 if task is not None:
                     self.engine.cancel_task(task.task_id, project_path=workspace)
                     return
@@ -274,7 +279,7 @@ class WorkExecution:
             raise WorkCanceled
         if completed := self.service.completed_stage(self.job_id, name):
             return StageResult(**completed), completed["output"]
-        if self.owner_project_id is not None:
+        if self.folder is not None:
             current, self.reserves = self.service.folder_policy(self.folder, self.owner_project_id)
             self.allowed = [provider for provider in self.allowed if provider in current]
         providers = self.allowed if allowed is None else [provider for provider in allowed if provider in self.allowed]
@@ -284,22 +289,27 @@ class WorkExecution:
             raise WorkFailed("Bu rol için seçilen ajanın proje izni değişti.")
         workspace = self._workspace(name, providers, include_folder=True)
         pinned_roles = pinned is not None or any(worker.provider for worker in workers or ())
-        self.engine.init_project(
+        project = self.engine.init_project(
             workspace, allowed_providers=providers, auto_failover=self.engine.config.auto_failover and not pinned_roles,
             auto_resume=False, quota_reserves=self.reserves, workspace_type=WorkspaceType.GENERAL_CHAT,
         )
+        key = stage_key(self.job_id, name)
+        self.service.bind_stage(self.job_id, name, project.project_id, key)
         director_rank = self.service.performance(self.category, "director") if rank else None
         worker_rank = self.service.performance(self.category, "worker") if rank and workers else None
         before = self.engine._routing_snapshots(providers, None)
         self.service.progress(self.job_id, name, "running", provider=pinned)
         done = threading.Event()
-        watcher = threading.Thread(target=self._watch_cancel, args=(workspace, name, done), name="oksoko-work-cancel")
+        watcher = threading.Thread(
+            target=self._watch_cancel, args=(workspace, project.project_id, key, done), name="oksoko-work-cancel",
+        )
         watcher.start()
         try:
             outcome = self.engine.run_managed_task(
                 project_path=workspace, prompt=prompt, director_provider=pinned,
                 mode=Mode.TEAM if workers else Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
-                subtasks=workers, timeout_seconds=self.timeout, idempotency_key=stage_key(self.job_id, name),
+                subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
+                expected_project_id=project.project_id,
                 allow_paid_api_fallback=False, conversation_work=True,
                 director_performance=director_rank, worker_performance=worker_rank, input_image=image,
             )
@@ -323,6 +333,11 @@ class WorkExecution:
                               selection=selection, children=outcome.worker_results)
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
             raise WorkFailed("Uygun ajan kotası dolu.", status="paused_quota")
+        if outcome.task.status == TaskStatus.NEEDS_REVIEW:
+            raise WorkFailed(
+                "Bu adımın sonucu insan incelemesi gerektiriyor.",
+                status=TaskStatus.NEEDS_REVIEW.value,
+            )
         if outcome.task.error_kind == ErrorKind.TIMEOUT:
             raise WorkFailed(f"Ajan bu adımı {self.timeout} saniye içinde tamamlayamadı.")
         if outcome.task.status != TaskStatus.SUCCEEDED:
@@ -367,6 +382,7 @@ class WorkExecution:
                 entries.append({
                     "work_id": self.job_id, "stage": stage, "task_id": task_id,
                     "attempt_id": item["attempt_id"], "role": role, "provider": provider, "category": self.category,
+                    "model": item["model"], "effort": item["effort"],
                     "duration_seconds": round(max(0.0, elapsed), 3),
                     "quota_points": observed,
                     "tokens": tokens if latest and type(tokens) is int and 0 <= tokens < 2**62 else None,
@@ -442,6 +458,11 @@ class WorkExecution:
                               "provider": outcome.director_provider})
         return evaluated, all(item["passed"] for item in evaluated)
 
+    def _record_agent_verdict(self, task_id: str, passed: bool, checks: list[dict[str, Any]]) -> None:
+        self.service.record_verdict(
+            self.job_id, task_id, passed, verifier="independent_agent", verifier_provider=checks[0]["provider"],
+        )
+
     def _review_task(self, output: str, producers: set[str], task_id: str) -> list[dict[str, Any]]:
         allowed = self._remaining(producers)
         if not self._choose(allowed):
@@ -452,7 +473,7 @@ class WorkExecution:
         except WorkFailed:
             return [{"label": "Bağımsız değerlendirme tamamlanamadı", "passed": None}]
         if passed is not None:
-            self.service.record_verdict(self.job_id, task_id, passed)
+            self._record_agent_verdict(task_id, passed, checks)
         return checks
 
     def _team(self, *, council: bool = False) -> tuple[str, list[dict[str, Any]]]:
@@ -495,7 +516,7 @@ class WorkExecution:
             except WorkFailed:
                 continue
             if verdict is not None:
-                self.service.record_verdict(self.job_id, worker["task_id"], verdict)
+                self._record_agent_verdict(worker["task_id"], verdict, checks)
                 worker_checks.append({"label": f"Alt görev {index} değerlendirmesi", "passed": verdict,
                                       "detail": " ".join(check.get("detail", "") for check in checks)})
         return text, self._review_task(text, providers, outcome.task_id) + worker_checks
@@ -512,7 +533,7 @@ class WorkExecution:
         )
         checks, verdict = self._review("verify", text, [judge], pinned=judge, critique=critique)
         if verdict is not None:
-            self.service.record_verdict(self.job_id, submission.task_id, verdict)
+            self._record_agent_verdict(submission.task_id, verdict, checks)
         return _clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"), checks
 
     def _tournament(self) -> tuple[str, list[dict[str, Any]]]:
@@ -528,7 +549,7 @@ class WorkExecution:
             ), allowed=[provider], pinned=provider)
             checks, passed = self._review(f"judge-{label}", text, [judge], pinned=judge)
             if passed is not None:
-                self.service.record_verdict(self.job_id, outcome.task_id, passed)
+                self._record_agent_verdict(outcome.task_id, passed, checks)
             choices.append(text[:7000])
             verdicts.extend({**check, "label": f"{label.upper()} · {check['label']}"} for check in checks)
             scores.append(sum(bool(check["passed"]) for check in checks) if passed is not None else None)
@@ -556,6 +577,7 @@ class WorkExecution:
         return text, self._review_task(text, {outcome.director_provider}, outcome.task_id)
 
     def run(self) -> tuple[str, list[dict[str, Any]]]:
+        self.engine.require_control_context()
         if not self.allowed:
             raise WorkFailed("Bu iş için kullanılabilir bir ajan ayarlanmalı.")
         if self.folder:

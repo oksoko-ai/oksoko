@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Iterator
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, get_platform
 from oksoko.security import contains_private_key_content, is_sensitive_path, redact_secrets
 
 _ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _EXCLUDES = [
     *DEFAULT_SENSITIVE_EXCLUDES, "node_modules", "dist", "build", "coverage", "vendor", "__pycache__",
     "firebase-export-*", "*-backups", "brag-output*", "secrets", "credentials", "service-account*",
@@ -57,14 +57,19 @@ class WorkFolders:
             not self._allowed("/".join(parts[:index + 1])) for index in range(len(parts))
         ):
             raise FolderError("Klasör proje dizinine ait olmalı.")
+        platform = get_platform()
         with ExitStack() as stack:
             try:
-                fd = os.open(self.root, _DIRECTORY)
+                if platform.os_family == "windows":
+                    platform.lstat(self.root / path)
+                fd = platform.open_directory(self.root)
                 stack.callback(os.close, fd)
                 for part in parts:
-                    child = os.open(part, _DIRECTORY, dir_fd=fd)
+                    child = platform.open_directory(part, dir_fd=fd)
                     stack.callback(os.close, child)
                     fd = child
+            except (UnsafePathError, PlatformUnsupportedError) as exc:
+                raise FolderError(str(exc)) from exc
             except OSError:
                 raise FolderError("Klasör bulunamadı veya açılamadı.") from None
             yield fd
@@ -75,12 +80,25 @@ class WorkFolders:
         return f"{info.st_dev}:{info.st_ino}"
 
     def _overlaps_state(self, path: str) -> bool:
+        platform = get_platform()
         selected = self.root.resolve() / path
-        return any(selected.is_relative_to(root) or root.is_relative_to(selected) for root in self.state_roots)
+        return any(platform.path_is_within(selected, root) or platform.path_is_within(root, selected)
+                   for root in self.state_roots)
 
     def list(self, parent: str) -> dict:
-        if not parent and not self.root.is_dir():
-            return {"parent": "", "folders": []}
+        if not parent:
+            platform = get_platform()
+            if platform.os_family == "windows":
+                try:
+                    exists = stat.S_ISDIR(platform.lstat(self.root).st_mode)
+                except FileNotFoundError:
+                    exists = False
+                except (UnsafePathError, OSError) as exc:
+                    raise FolderError(str(exc)) from exc
+            else:
+                exists = self.root.is_dir()
+            if not exists:
+                return {"parent": "", "folders": []}
         with self._open(parent) as fd, os.scandir(fd) as entries:
             folders = []
             for entry in entries:
@@ -103,6 +121,7 @@ class WorkFolders:
 
     def _copy_context(self, fd: int, destination: Path) -> int:
         """Copy regular project text through directory descriptors without following links."""
+        platform = get_platform()
         budget = {"files": 0, "bytes": 0, "entries": 0}
 
         def visit(directory: int, target: Path, prefix: str, depth: int) -> None:
@@ -118,7 +137,7 @@ class WorkFolders:
                         if depth >= 24:
                             raise FolderError("Klasör ağacı çok derin. Daha dar bir alt klasör seç.")
                         try:
-                            child = os.open(entry.name, _DIRECTORY, dir_fd=directory)
+                            child = platform.open_directory(entry.name, dir_fd=directory)
                         except OSError:
                             continue
                         try:
@@ -133,7 +152,7 @@ class WorkFolders:
             if lowered in _AGENT_CONFIG or (Path(lowered).suffix not in _TEXT_SUFFIXES and lowered not in _TEXT_NAMES):
                 return
             try:
-                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                file = platform.open_nofollow(name, os.O_RDONLY, dir_fd=directory, nonblocking=True)
                 with os.fdopen(file, "rb") as stream:
                     initial = os.fstat(stream.fileno())
                     if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_size > _MAX_FILE:

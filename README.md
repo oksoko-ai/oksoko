@@ -21,7 +21,15 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.3.1 adds opt-in local External Director, shared CLI and MCP workflows, and a reusable Oksoko skill. See the [installation guide](docs/INSTALLATION.md) for platform coverage and the state backup procedure.
+Version 0.4.0 is in release preparation. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+
+### New in v0.4
+
+- Guided setup, Simple and Expert panel modes in English and Turkish, a read-only terminal dashboard, and Social Media and Research workspaces.
+- Project-scoped private memory controls, Smart Context, Failure Memory, and Telegram continuity for shared reports.
+- Model and effort selection, passive routing and handover previews, and verified outcomes. Flight Recorder, rerun previews, journal export and retention, and Project Guardian help inspect and manage existing work.
+- Digest-verified adapter plugins, approved tool connectors, scoped artifacts, a loopback model adapter, and default-zero paid spend.
+- Local ACP text prompts, status and cancellation through managed read-only jobs, plus MCP cancellation notifications. See the [usage guide](docs/USAGE.md#10-local-acp-bridge).
 
 ### New in v0.3.1
 
@@ -53,7 +61,7 @@ Version 0.3.1 adds opt-in local External Director, shared CLI and MCP workflows,
 ### Planned (Roadmap)
 - Project-writing workflows from the conversation panel and model- and effort-aware routing are planned.
 - Expanded provider support, quota and spend policies, Smart Context, Failure Memory, and agent observability are tracked in the roadmap.
-- See the [remaining development work](ROADMAP.md#remaining-development-work) for the v0.4 implementation queue and v1.0 stabilization and consolidated validation.
+- See the [remaining development work](ROADMAP.md#remaining-development-work) for v1.0 stabilization and consolidated independent validation.
 
 
 See [ROADMAP.md](ROADMAP.md) for full details.

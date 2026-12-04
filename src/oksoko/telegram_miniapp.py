@@ -365,9 +365,11 @@ def build_state_payload(
         for project, info in sorted(queue_map.items())
     ]
 
+    jobs = [*active_jobs, *finished_jobs]
     return {
         "generated_at": datetime.fromtimestamp(ref, tz=timezone.utc).isoformat(timespec="seconds"),
-        "jobs": [*active_jobs, *finished_jobs],
+        "jobs": jobs,
+        "jobs_with_task_ids": sum(bool(job["task_id"]) for job in jobs),
         "queues": queues,
         "quotas": quota_items,
         "clock_skew_suspected": bool(clock_skew),

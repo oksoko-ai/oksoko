@@ -132,16 +132,17 @@ class DevamMemoryManager:
     MAX_NOTES_BYTES = 262_144
 
     @staticmethod
-    def _read_notes(project_root: Path) -> str:
+    def read_notes(project_root: Path) -> str:
         maximum = DevamMemoryManager.MAX_NOTES_BYTES
         raw = _read_literal_file(project_root, "devam.md", maximum + 1) or b""
         decoded = raw[:maximum].decode("utf-8", errors="replace")
         return decoded + "\n...[devam.md truncated by Oksoko]" if len(raw) > maximum else decoded
 
-    def read(self, project_root: Path) -> tuple[str, str]:
-        notes = self._read_notes(project_root)
-        if self.checkpoint_lookup is not None:
-            checkpoint = self.checkpoint_lookup(project_root)
+    def read(self, project_root: Path, *, checkpoint: CheckpointRecord | None = None) -> tuple[str, str]:
+        notes = self.read_notes(project_root)
+        if checkpoint is not None or self.checkpoint_lookup is not None:
+            if checkpoint is None:
+                checkpoint = self.checkpoint_lookup(project_root)
             rendered = render_checkpoint_markdown(checkpoint) if checkpoint else ""
         else:
             state = self._state_path(project_root)

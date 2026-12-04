@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from oksoko import __version__
+from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.adapters.base import (
     AdapterCapabilities,
     AdapterDiscovery,
     BaseAdapter,
+    ModelOption,
     RunRequest,
     RunResult,
     BoundedJsonObserver,
@@ -201,7 +203,7 @@ def _query_codex_app_server_rate_limits(
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        env=context.env if context else build_sanitized_env(strip_env_keys=strip_env_keys),
+        env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
         start_new_session=True,
     )
     pgid: int | None = None
@@ -536,9 +538,20 @@ class CodexAdapter(BaseAdapter):
             healthy=version is not None,
         )
 
+    def model_catalog(self) -> tuple[ModelOption, ...]:
+        efforts = ("low", "medium", "high", "xhigh")
+        return (
+            ModelOption("default", efforts),
+            ModelOption("gpt-5.4", efforts),
+            ModelOption("gpt-5.3-codex", efforts),
+            ModelOption("gpt-5.2-codex", efforts),
+        )
+
     def build_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
+        if request.effort is not None:
+            self.validate_model_selection(request.model, request.effort)
         binary = request.binary_path or self._find_binary() or self.binary_name
         argv = [binary, "exec", "-c", "mcp_servers={}", "--json"]
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
@@ -556,8 +569,10 @@ class CodexAdapter(BaseAdapter):
         )
         if not has_git_root:
             argv.append("--skip-git-repo-check")
-        if request.model:
+        if request.model not in (None, "default"):
             argv.extend(["-m", request.model])
+        if request.effort is not None:
+            argv.extend(["-c", f"model_reasoning_effort={json.dumps(request.effort)}"])
         if request.input_image is not None:
             argv.extend(["--image", str(request.input_image)])
         if request.resume_session_id:

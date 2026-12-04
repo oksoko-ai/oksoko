@@ -8,10 +8,14 @@ import sqlite3
 import os
 import re
 import shlex
+import subprocess
 import stat
 import sys
+import threading
+from dataclasses import asdict, dataclass, field
 from functools import partial
 from pathlib import Path
+from queue import Full, Queue
 from typing import Any, BinaryIO, Callable
 
 from oksoko import __version__
@@ -19,9 +23,13 @@ from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
-from oksoko.external_jobs import ExternalDispatchRequest, launch_external_job
-from oksoko.models import AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, TaskPriority
-from oksoko.platform import configured_xdg_path
+from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
+from oksoko.models import (
+    AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, RoutingPolicy, TaskPriority,
+    WorkspaceType,
+)
+from oksoko.observability import TaskTimelineNotFoundError
+from oksoko.platform import UnsafePathError, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, FencingTokenError, LeaseConflictError, StoreError, sqlite_error_message
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
@@ -65,8 +73,35 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "oksoko_trace",
+        "description": "Read the redacted Flight Recorder timeline for a task in the bound project.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+            "required": ["task_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "oksoko_route_explain",
+        "description": "Explain provider selection for the bound project using cached evidence without dispatching work.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {"type": "string"},
+                "mode": {"type": "string", "enum": [mode.value for mode in Mode]},
+                "scope": {"type": "string", "enum": [scope.value for scope in PermissionScope]},
+                "policy": {"type": "string", "enum": [policy.value for policy in RoutingPolicy]},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "prompt": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "oksoko_read_memory",
-        "description": "Read the project's human notes and latest committed checkpoint.",
+        "description": "Read the latest committed checkpoint and human notes for development workspaces.",
         "inputSchema": {
             "type": "object",
             "properties": {"project_path": {"type": "string"}},
@@ -226,13 +261,14 @@ def load_external_owner_fingerprint(key_file: Path, project_path: Path) -> str:
     try:
         if path.resolve().is_relative_to(project_path):
             raise SecurityError("External owner key must be outside the bound project")
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True)
+        with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077))):
                 raise SecurityError("External owner key must be a private, owner-owned regular file")
             key = stream.read(66)
-    except OSError as exc:
+    except (OSError, UnsafePathError) as exc:
         raise SecurityError("Could not open the external owner key file") from exc
     if re.fullmatch(rb"[0-9a-f]{64}\n?", key) is None:
         raise SecurityError("External owner key must contain 64 lowercase hexadecimal characters")
@@ -294,6 +330,23 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Unsupported JSON constant: {token}")
 
 
+@dataclass
+class _PendingRequest:
+    cancellable: bool
+    canceled: threading.Event = field(default_factory=threading.Event)
+    claimed_job: str | None = None
+
+
+def _cancellation_target(msg: Any) -> str | int | None:
+    if (not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0"
+            or msg.get("method") != "notifications/cancelled" or "id" in msg):
+        return None
+    params = msg.get("params")
+    if isinstance(params, dict) and type(params.get("requestId")) in (str, int):
+        return params["requestId"]
+    return None
+
+
 class OksokoMCPServer:
     """Handles MCP JSON-RPC 2.0 requests with connection-bound project/session/role enforcement (P1-08)."""
 
@@ -308,7 +361,9 @@ class OksokoMCPServer:
         external_owner_fingerprint: str | None = None,
         external_dispatch: bool = False,
         external_workflows: bool = False,
-        external_launcher: Callable[[ExternalDispatchRequest], dict[str, Any] | None] | None = None,
+        external_launcher: Callable[
+            [ExternalDispatchRequest], ExternalLaunch | dict[str, Any] | None
+        ] | None = None,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
     ) -> None:
         self.engine = engine
@@ -366,6 +421,16 @@ class OksokoMCPServer:
             )
         return candidate
 
+    def _bound_project(self, raw_path: str) -> ProjectRecord:
+        return self.engine.require_project(self._resolve_allowed_project_path(raw_path),
+                                           expected_project_id=self._bound_project_id)
+
+    def _requested_scope(self, args: dict[str, Any]) -> PermissionScope:
+        scope = PermissionScope(str(args.get("permission_scope", PermissionScope.READ_ONLY.value)))
+        if scope == PermissionScope.WORKSPACE_WRITE and not self.allow_workspace_write:
+            raise SecurityError("Workspace writes require --allow-write --allow-workspace-write")
+        return scope
+
     def _verify_connection_owns_session(self, session_id: str, project_id: str) -> None:
         owned_proj = self._owned_sessions.get(session_id)
         if owned_proj is None or owned_proj != project_id:
@@ -384,7 +449,9 @@ class OksokoMCPServer:
             "result": {"content": [{"type": "text", "text": redact_secrets(message)}], "isError": True},
         }
 
-    def handle_message(self, msg: Any) -> dict[str, Any] | None:
+    def handle_message(
+        self, msg: Any, *, pending: _PendingRequest | None = None,
+    ) -> dict[str, Any] | None:
         if not isinstance(msg, dict):
             return self._rpc_error(None, -32600, "Invalid Request: expected JSON object")
         method = msg.get("method")
@@ -403,6 +470,9 @@ class OksokoMCPServer:
 
         # JSON-RPC 2.0 notifications omit `id` and require no response.
         if not has_id:
+            target = _cancellation_target(msg)
+            if target is not None:
+                self._cancel_bound_job(target)
             return None
 
         try:
@@ -427,7 +497,7 @@ class OksokoMCPServer:
                 if not isinstance(name, str) or not isinstance(args, dict):
                     raise MCPInvalidParamsError("tools/call requires string `name` and object `arguments`")
                 _validate_tool_args(name, args)
-                tool_data = self._call_tool(name, args)
+                tool_data = self._call_tool(name, args, pending=pending) if pending else self._call_tool(name, args)
                 result = {
                     "content": [
                         {
@@ -457,7 +527,9 @@ class OksokoMCPServer:
                 return self._tool_error(req_id, f"ERROR: {exc}")
             return self._rpc_error(req_id, -32603, f"ERROR: {exc}")
 
-    def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _call_tool(
+        self, name: str, args: dict[str, Any], *, pending: _PendingRequest | None = None,
+    ) -> dict[str, Any]:
         self.engine.require_control_context()
         if self._bound_project_id is None:
             raise SecurityError("MCP connection has no authorized project binding")
@@ -475,18 +547,41 @@ class OksokoMCPServer:
         if name == "oksoko_quota":
             return self.engine.quota_summary(project_id=self._bound_project_id, persist=not self.read_only)
 
+        if name == "oksoko_trace":
+            project = self._bound_project(str(self.bound_project_path))
+            try:
+                timeline = self.engine.get_task_timeline(project.project_id, args["task_id"])
+            except TaskTimelineNotFoundError as exc:
+                raise MCPInvalidParamsError(str(exc)) from exc
+            # External job state is scoped to its owner receipt, as in oksoko_status.
+            if timeline["task"]["director_provider"] == EXTERNAL_DIRECTOR_PROVIDER:
+                raise MCPInvalidParamsError("Task not found in the requested project")
+            return timeline
+
+        if name == "oksoko_route_explain":
+            project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
+            return self.engine._explain_project_route(
+                project, mode=Mode(args.get("mode", Mode.SOLO.value)),
+                scope=PermissionScope(args.get("scope", PermissionScope.READ_ONLY.value)),
+                routing_policy=args.get("policy"), model=args.get("model"), effort=args.get("effort"),
+                prompt=args.get("prompt", ""),
+            )
+
         if name == EXTERNAL_WORKER_PREFLIGHT:
             return self._external_worker_preflight()
 
         if name in _EXTERNAL_RECEIPT_TOOLS:
-            return self._external_job_receipt(name, args)
+            return self._external_job_receipt(name, args, pending=pending)
 
         if name in _WORKFLOW_ACTIONS:
             return self._call_workflow(_WORKFLOW_ACTIONS[name], args)
 
         if name == "oksoko_read_memory":
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            proj = self.engine.require_project(proj_path)
+            proj = self._bound_project(args["project_path"])
+            if proj.workspace_type != WorkspaceType.DEVELOPMENT:
+                checkpoint = self.engine.store.get_latest_checkpoint(proj.project_id)
+                return {"project_id": proj.project_id, "sha256": hashlib.sha256(b"").hexdigest(),
+                        "devam_md": "", "checkpoint": redact_data(asdict(checkpoint)) if checkpoint else None}
             text, sha = self.engine.memory.read(Path(proj.canonical_path))
             return {"project_id": proj.project_id, "sha256": sha, "devam_md": redact_secrets(text)}
 
@@ -495,33 +590,13 @@ class OksokoMCPServer:
             # via active project lease, OS process-tree ancestry, and OKSOKO_MANAGED_ROLE.
             if str(args.get("caller_role", "director")).lower() == Role.WORKER.value:
                 raise FencingTokenError("WORKER cannot self-register as DIRECTOR")
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            proj = self.engine.require_project(proj_path)
+            proj = self._bound_project(args["project_path"])
             provider = str(args["provider"])
             if (is_agy_provider_name(provider) or self.engine.registry.is_native_agy(provider)
                     or self.engine.registry.explicit_dispatch_only(provider)):
                 raise SecurityError("Antigravity is unavailable for MCP director registration")
-            if provider not in proj.allowed_providers:
-                raise SecurityError(f"Provider {provider!r} is not allowed for project {proj.name}")
             mode = Mode(str(args.get("mode", "team")).lower())
-            req_scope = PermissionScope(str(args.get("permission_scope", PermissionScope.READ_ONLY.value)))
-            if mode == Mode.CHAT:
-                if req_scope == PermissionScope.WORKSPACE_WRITE:
-                    raise SecurityError("CHAT mode forbids workspace_write scope")
-                req_scope = PermissionScope.CHAT_ONLY
-            if req_scope == PermissionScope.WORKSPACE_WRITE and not self.allow_workspace_write:
-                raise SecurityError(
-                    "MCP server does not authorize workspace_write sessions (start with --allow-write --allow-workspace-write)"
-                )
-            self.engine._verify_adapter_eligible(
-                provider, Role.DIRECTOR, req_scope, cwd=Path(proj.canonical_path), project_root=Path(proj.canonical_path)
-            )
-            self.engine._enforce_explicit_reserve_admission(
-                provider, proj, self.engine.refresh_quotas(proj.allowed_providers), TaskPriority.NORMAL,
-            )
-            session = self.engine.store.create_director_session(
-                proj.project_id, provider, mode, permission_scope=req_scope
-            )
+            session = self.engine.register_director_session(proj, provider, mode, self._requested_scope(args))
             self._owned_sessions[session.session_id] = proj.project_id
             return {
                 "session_id": session.session_id,
@@ -533,8 +608,7 @@ class OksokoMCPServer:
             }
 
         if name == "oksoko_close_session":
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            proj = self.engine.require_project(proj_path)
+            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
@@ -544,8 +618,7 @@ class OksokoMCPServer:
             return {"session_id": session_id, "closed": True}
 
         if name == "oksoko_checkpoint":
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            proj = self.engine.require_project(proj_path)
+            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
@@ -571,27 +644,27 @@ class OksokoMCPServer:
             return {"checkpoint_id": cp.checkpoint_id, "updated": "state_store"}
 
         if name == "oksoko_delegate_worker":
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            proj = self.engine.require_project(proj_path)
+            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
             spec = SubtaskSpec(
                 description=str(args["description"]),
                 provider=args.get("provider"),
-                permission_scope=PermissionScope(str(args.get("permission_scope", "read_only"))),
+                permission_scope=self._requested_scope(args),
                 idempotency_key=args.get("idempotency_key"),
                 timeout_seconds=args.get("timeout_seconds"),
                 idempotent=args.get("idempotent", False),
                 has_external_side_effects=args.get("has_external_side_effects", False),
             )
             return self.engine.delegate_subtask(
-                project_path=proj_path,
+                project_path=Path(proj.canonical_path),
                 parent_session_id=session_id,
                 parent_fencing_token=fencing_token,
                 parent_task_id=None,
                 spec=spec,
                 priority=TaskPriority(str(args.get("priority", "normal"))),
+                request_cancel_event=pending.canceled if pending else None,
             )
 
         raise MCPInvalidParamsError(f"Unknown tool: {name}")
@@ -649,7 +722,20 @@ class OksokoMCPServer:
             "dispatch_authorized": False,
         }
 
-    def _external_job_receipt(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _cancel_bound_job(self, target: str | int) -> None:
+        if (not self._initialized or not isinstance(target, str)
+                or re.fullmatch(r"ext-[0-9a-f]{32}", target) is None):
+            return
+        try:
+            self.engine.require_control_context()
+            self._external_job_receipt(EXTERNAL_JOB_CANCEL, {"job_id": target})
+        except (SecurityError, PolicyViolationError, StoreError, sqlite3.DatabaseError):
+            # Notifications have no response, including for unavailable or foreign receipts.
+            return
+
+    def _external_job_receipt(
+        self, name: str, args: dict[str, Any], *, pending: _PendingRequest | None = None,
+    ) -> dict[str, Any]:
         owner = self._external_owner_fingerprint
         if owner is None:
             raise SecurityError("External job receipts are disabled on this connection")
@@ -680,22 +766,26 @@ class OksokoMCPServer:
         if re.fullmatch(r"ext-[0-9a-f]{32}", job_id) is None:
             raise MCPInvalidParamsError("Invalid external job ID")
         if name == EXTERNAL_JOB_START:
-            receipt = self._external_launcher(ExternalDispatchRequest(
+            if pending is not None and pending.canceled.is_set():
+                raise SecurityError("External dispatch request canceled")
+            launch = self._external_launcher(ExternalDispatchRequest(
                 project_path=str(self.bound_project_path), **scope, job_id=job_id, description=description,
             ))
+            if isinstance(launch, ExternalLaunch):
+                if pending is not None and launch.claimed:
+                    pending.claimed_job = job_id
+                receipt = launch.receipt
+            else:
+                receipt = launch
             if receipt is None:
                 raise SecurityError("External job receipt is unavailable on this connection")
             return receipt
-        action = (self.engine.store.cancel_external_job_receipt if name == EXTERNAL_JOB_CANCEL
-                  else self.engine.store.get_external_job_receipt)
-        receipt = action(**scope, job_id=job_id)
+        if name == EXTERNAL_JOB_CANCEL:
+            receipt = cancel_external_job(self.engine, project_path=self.bound_project_path, **scope, job_id=job_id)
+        else:
+            receipt = self.engine.store.get_external_job_receipt(**scope, job_id=job_id)
         if receipt is None:
             raise SecurityError("External job receipt is unavailable on this connection")
-        if name == EXTERNAL_JOB_CANCEL and receipt.get("task_id") and receipt["status"] not in (
-            "succeeded", "failed", "canceled",
-        ):
-            self.engine.cancel_task(receipt["task_id"], project_path=self.bound_project_path)
-            return self.engine.store.get_external_job_receipt(**scope, job_id=job_id) or receipt
         return receipt
 
     def serve_stdio(
@@ -707,15 +797,49 @@ class OksokoMCPServer:
         reader = in_stream or sys.stdin.buffer
         writer = out_stream or sys.stdout.buffer
         framing: bool | None = None
+        framing_error: tuple[dict[str, Any], bool] | None = None
 
+        send_lock = threading.Lock()
+        pending_lock = threading.Lock()
+        pending: dict[str | int, _PendingRequest] = {}
+        requests: Queue[tuple[Any, bool, _PendingRequest | None] | None] = Queue(maxsize=64)
+
+        def write(response: dict[str, Any], content_length: bool) -> None:
+            with send_lock:
+                self._write_frame(writer, response, content_length)
+
+        def dispatch() -> None:
+            while (item := requests.get()) is not None:
+                message, content_length, request = item
+                if request is None:
+                    response = self.handle_message(message)
+                else:
+                    response = None
+                    if not request.canceled.is_set():
+                        response = self.handle_message(message, pending=request)
+                    with pending_lock:
+                        pending.pop(message["id"])
+                        canceled = request.canceled.is_set()
+                    if canceled:
+                        if request.claimed_job is not None:
+                            self._cancel_bound_job(request.claimed_job)
+                        continue
+                if response is not None:
+                    try:
+                        write(response, content_length)
+                    except OSError:
+                        # Keep draining pending requests so connection cleanup can finish.
+                        pass
+
+        worker = threading.Thread(target=dispatch, name="oksoko-mcp-dispatch")
+        worker.start()
         try:
             while True:
                 first_line = reader.readline(self.max_frame_bytes + 1)
                 if not first_line:
                     break
                 if len(first_line) > self.max_frame_bytes:
-                    self._write_frame(
-                        writer,
+                    framing_error = (
                         self._rpc_error(None, -32600, "Frame too large"),
                         bool(framing),
                     )
@@ -726,8 +850,8 @@ class OksokoMCPServer:
 
                 use_content_length = bool(re.match(rb"[A-Za-z][A-Za-z0-9-]*[ \t]*:", stripped))
                 if framing is not None and framing != use_content_length:
-                    self._write_frame(
-                        writer, self._rpc_error(None, -32600, "Framing changed within the connection"),
+                    framing_error = (
+                        self._rpc_error(None, -32600, "Framing changed within the connection"),
                         framing,
                     )
                     break
@@ -738,7 +862,7 @@ class OksokoMCPServer:
                     headers[k.strip().lower()] = v.strip()
                     invalid_headers = len(first_line) > 4096
                     if invalid_headers:
-                        self._write_frame(writer, self._rpc_error(None, -32600, "Invalid frame headers"), True)
+                        framing_error = (self._rpc_error(None, -32600, "Invalid frame headers"), True)
                         break
                     for _ in range(32):
                         hdr = reader.readline(4097)
@@ -757,31 +881,27 @@ class OksokoMCPServer:
                     else:
                         invalid_headers = True
                     if invalid_headers:
-                        self._write_frame(
-                            writer,
+                        framing_error = (
                             self._rpc_error(None, -32600, "Invalid frame headers"),
                             True,
                         )
                         break
                     raw_len = headers.get(b"content-length")
                     if raw_len is None:
-                        self._write_frame(
-                            writer,
+                        framing_error = (
                             self._rpc_error(None, -32700, "Missing Content-Length header"),
                             True,
                         )
                         break
                     if not raw_len.isdigit() or len(raw_len) > len(str(self.max_frame_bytes)):
-                        self._write_frame(
-                            writer,
+                        framing_error = (
                             self._rpc_error(None, -32700, "Invalid Content-Length"),
                             True,
                         )
                         break
                     length = int(raw_len)
                     if not 0 < length <= self.max_frame_bytes:
-                        self._write_frame(
-                            writer,
+                        framing_error = (
                             self._rpc_error(None, -32600, "Content-Length exceeds limit"),
                             True,
                         )
@@ -796,13 +916,42 @@ class OksokoMCPServer:
                     msg = json.loads(body.decode("utf-8"), parse_constant=_reject_json_constant)
                 except (ValueError, RecursionError):
                     err = self._rpc_error(None, -32700, "Parse error")
-                    self._write_frame(writer, err, use_content_length)
+                    write(err, use_content_length)
                     continue
 
-                resp = self.handle_message(msg)
-                if resp is not None:
-                    self._write_frame(writer, resp, use_content_length)
+                target = _cancellation_target(msg)
+                if target is not None:
+                    with pending_lock:
+                        active = pending.get(target)
+                        if active is not None and active.cancellable:
+                            active.canceled.set()
+                    if active is None:
+                        self._cancel_bound_job(target)
+                    continue
+
+                request = None
+                if (isinstance(msg, dict) and msg.get("jsonrpc") == "2.0"
+                        and isinstance(msg.get("method"), str) and type(msg.get("id")) in (str, int)):
+                    req_id = msg["id"]
+                    with pending_lock:
+                        duplicate = req_id in pending
+                        if not duplicate:
+                            request = pending[req_id] = _PendingRequest(cancellable=msg["method"] != "initialize")
+                    if duplicate:
+                        write(self._rpc_error(None, -32600, "Request ID is already in flight"), use_content_length)
+                        continue
+                try:
+                    requests.put_nowait((msg, use_content_length, request))
+                except Full:
+                    if request is not None:
+                        with pending_lock:
+                            pending.pop(req_id)
+                    if not isinstance(msg, dict) or "id" in msg:
+                        write(self._rpc_error(msg.get("id") if isinstance(msg, dict) else None,
+                                              -32000, "Too many pending requests"), use_content_length)
         finally:
+            requests.put(None)
+            worker.join()
             # Release any sessions owned by this connection when stdio closes!
             for sid in list(self._owned_sessions.keys()):
                 try:
@@ -810,6 +959,8 @@ class OksokoMCPServer:
                 except Exception:
                     pass
             self._owned_sessions.clear()
+        if framing_error is not None:
+            write(*framing_error)
 
     @staticmethod
     def _write_frame(writer: BinaryIO, payload: dict[str, Any], content_length: bool) -> None:
@@ -827,6 +978,15 @@ def _toml_string(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
 
 
+def _windows_mcp_command(command: str, args: list[str], env: dict[str, str]) -> str:
+    if env:
+        # Use the same isolated Python and argument vector as the client entries.
+        # This command line uses CreateProcess quoting and requires no shell.
+        source_with_env = "import json,os,sys;os.environ.update(json.loads(sys.argv.pop(1)));" + SOURCE_MCP_LAUNCHER
+        args = [*args[:3], source_with_env, json.dumps(env), *args[4:]]
+    return subprocess.list2cmdline([command, *args])
+
+
 def render_integration_dry_run(
     oksoko_bin: str | None = None, project_path: str = "/path/to/your/project",
     external_args: list[str] | None = None,
@@ -834,7 +994,7 @@ def render_integration_dry_run(
     """Render non-invasive, project-bound stdio configuration with an absolute command."""
     executable = Path(oksoko_bin or sys.argv[0])
     prefix: list[str] = []
-    if executable.name != "oksoko" or not is_managed_mcp_wrapper(executable):
+    if os.name == "nt" or executable.name != "oksoko" or not is_managed_mcp_wrapper(executable):
         # Source and wheel installs need the package root when the native client
         # has a different cwd or PATH.
         source = str(Path(__file__).resolve().parents[1])
@@ -843,7 +1003,11 @@ def render_integration_dry_run(
     command = str(executable.absolute())
     args = [*prefix, "--project", str(Path(project_path).resolve()), "mcp-serve", *(external_args or ["--read-only"])]
     if override := os.environ.get("OKSOKO_HOME"):
-        env = {"OKSOKO_HOME": str(Path(override).expanduser().resolve())}
+        root = Path(override).expanduser()
+        env = {"OKSOKO_HOME": str(root.absolute() if os.name == "nt" else root.resolve())}
+    elif os.name == "nt":
+        env = {key: str(path) for key in ("APPDATA", "LOCALAPPDATA")
+               if (path := configured_xdg_path(os.environ, key))}
     else:
         env = {key: str(path.resolve()) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
@@ -858,11 +1022,16 @@ def render_integration_dry_run(
         json_entry["env"] = env
         toml += "env = { " + ", ".join(f"{key} = {_toml_string(value)}"
                                      for key, value in env.items()) + " }\n"
-        shell_prefix = ["/usr/bin/env", *(f"{key}={value}" for key, value in env.items())]
-    if env and "=" in command:
-        ag_argv = [*shell_prefix, "/bin/sh", "-c", 'exec "$@"', "oksoko", command, *args]
+        if os.name != "nt":
+            shell_prefix = ["/usr/bin/env", *(f"{key}={value}" for key, value in env.items())]
+    if os.name == "nt":
+        ag_command = _windows_mcp_command(command, args, env)
     else:
-        ag_argv = [*shell_prefix, command, *args]
+        if env and "=" in command:
+            ag_argv = [*shell_prefix, "/bin/sh", "-c", 'exec "$@"', "oksoko", command, *args]
+        else:
+            ag_argv = [*shell_prefix, command, *args]
+        ag_command = shlex.join(ag_argv)
     return {
         "note": ("Dry-run proposal for operator-authorized external features. Use it in an originating client session."
                  if external_args else "Dry-run proposal for an explicitly approved client configuration. "
@@ -870,5 +1039,5 @@ def render_integration_dry_run(
         "claude_code (~/.claude.json or .mcp.json)": {"mcpServers": {"oksoko": json_entry}},
         "codex_cli (~/.codex/config.toml)": toml,
         "antigravity_cli (mcp_config.json)": {"mcpServers": {"oksoko": json_entry}},
-        "antigravity_cli (command)": shlex.join(ag_argv),
+        "antigravity_cli (command)": ag_command,
     }

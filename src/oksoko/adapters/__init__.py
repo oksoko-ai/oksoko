@@ -9,12 +9,14 @@ from oksoko.adapters.base import (
     AdapterManifest,
     AgentAdapter,
     BaseAdapter,
+    ModelOption,
     RunRequest,
     RunResult,
 )
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
 from oksoko.adapters.registry import AdapterContractError, AdapterRegistry, default_registry
 
 __all__ = [
@@ -32,6 +34,8 @@ __all__ = [
     "CodexAdapter",
     "FakeAdapter",
     "FakeScriptStep",
+    "ModelOption",
+    "OpenAICompatLocalAdapter",
     "RunRequest",
     "RunResult",
     "default_registry",

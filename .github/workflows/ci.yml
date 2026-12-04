@@ -41,6 +41,24 @@ jobs:
       - name: Run deterministic test suite (no live credentials)
         run: PYTHONPATH=src python -B -W default -m unittest discover -s tests -v
 
+  windows:
+    name: windows / py3.12 (offline setup and platform)
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # Excludes POSIX state ownership/purge (test_rc9_state_ownership), descriptor-based work folders,
+      # and managed process-group lifecycle suites (test_process_adapter, test_remediation_p1_lifecycle).
+      - name: Run offline Windows test slice
+        env:
+          PYTHONPATH: src;tests
+        run: python -B -W default -m unittest -v test_v04_windows_execution test_v04_windows_platform test_setup_check
+
   # macOS minutes count 10x on private repositories: run only on manual dispatch.
   macos:
     name: macos / py${{ matrix.python-version }}

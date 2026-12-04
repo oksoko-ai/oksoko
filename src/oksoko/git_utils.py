@@ -23,12 +23,13 @@ from collections import deque
 from collections.abc import Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.models import GitSnapshot, utc_now_iso
-from oksoko.platform import get_platform
+from oksoko.free_tier import strip_free_tier_credentials
+from oksoko.platform import UnsafePathError, get_platform
 from oksoko.security import (
     contains_private_key_content,
     is_sensitive_path,
@@ -95,6 +96,7 @@ class DeliverableBundle:
     ignored_files: tuple[str, ...] = ()
     diff_summary: str = ""
     verified: bool = False
+    manifest_sha256: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -132,6 +134,7 @@ def _run_git(
     io_kwargs: dict[str, Any] = {"input": input_bytes} if input_bytes is not None else {"stdin": subprocess.DEVNULL}
     run_env = _git_env(env)
     run_env["GIT_NO_LAZY_FETCH"] = "1"
+    run_env = strip_free_tier_credentials(run_env)
     try:
         return subprocess.run(
             [
@@ -142,11 +145,13 @@ def _run_git(
                 "-c", "core.fsmonitor=false",
                 "-c", "core.hooksPath=/dev/null",
                 "-c", "submodule.recurse=false",
+                *(("-c", "core.filemode=false", "-c", "core.protectNTFS=true") if os.name == "nt" else ()),
                 *args,
             ],
             cwd=str(cwd),
             capture_output=True,
             text=text,
+            **({"encoding": "utf-8"} if text and os.name == "nt" else {}),
             timeout=timeout,
             check=False,
             env=run_env,
@@ -156,14 +161,18 @@ def _run_git(
         raise GitError("git executable not found in PATH") from exc
 
 
-def inspect_git(project_path: Path) -> GitSnapshot:
+def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
     """Inspect Git state strictly read-only. Returns is_git_repo=False if git is absent or not a repo."""
     resolved = project_path.resolve()
     try:
         top = _run_git(["rev-parse", "--show-toplevel"], cwd=resolved)
     except GitError:
+        if local_only:
+            raise
         return GitSnapshot(is_git_repo=False)
     if top.returncode != 0:
+        if local_only and "not a git repository" not in top.stderr:
+            raise GitError("Cannot inspect the Git checkout")
         return GitSnapshot(is_git_repo=False)
 
     repo_root = top.stdout.strip()
@@ -173,9 +182,18 @@ def inspect_git(project_path: Path) -> GitSnapshot:
     head_proc = _run_git(["rev-parse", "HEAD"], cwd=resolved)
     head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else None
 
-    status_proc = _run_git(
-        ["status", "--porcelain"], cwd=resolved,
-    )
+    status_args = ["status", "--porcelain"]
+    if local_only:
+        # Status can invoke clean/process filters and recurse into submodule worktrees.
+        filters = _run_git(["config", "--get-regexp", r"^filter\..*\.(clean|process)$"], cwd=resolved)
+        if filters.returncode == 0:
+            raise GitError("Git status was skipped because external clean or process filters are configured")
+        if filters.returncode != 1:
+            raise GitError("Cannot verify Git filter configuration")
+        status_args.append("--ignore-submodules=dirty")
+    status_proc = _run_git(status_args, cwd=resolved)
+    if local_only and status_proc.returncode != 0:
+        raise GitError("Cannot read Git working tree status")
     dirty_files: list[str] = []
     if status_proc.returncode == 0:
         for line in status_proc.stdout.splitlines():
@@ -327,6 +345,12 @@ def _sha256_file(path: Path) -> str:
 
 
 def _sync_dir(path: Path) -> None:
+    if os.name == "nt":
+        # File data is committed separately. Windows publishes entries using
+        # write-through moves in place of fsync on directory descriptors.
+        if not stat.S_ISDIR(get_platform().lstat(path).st_mode):
+            raise GitError("Delivery storage is not a directory")
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
@@ -336,6 +360,8 @@ def _sync_dir(path: Path) -> None:
 
 def _prepare_storage(path: Path) -> None:
     if path.is_dir():
+        if os.name == "nt":
+            get_platform().lstat(path)
         return
     _prepare_storage(path.parent)
     path.mkdir(mode=0o700, exist_ok=True)
@@ -370,12 +396,46 @@ def _git_paths(data: bytes) -> set[str]:
 
 
 def _relative_entry(name: str) -> Path:
+    if os.name == "nt":
+        _windows_delivery_path(name)
     relative = Path(name)
     if "\0" in name or relative.is_absolute() or not relative.parts or relative.as_posix() != name or any(
         part in (".", "..") or part.lower() in (".git", _RESTORE_STATE) for part in relative.parts
     ):
         raise GitError("Unsafe deliverable path")
     return relative
+
+
+def _windows_delivery_path(name: str) -> PureWindowsPath:
+    relative = PureWindowsPath(name)
+    if (relative.anchor or not relative.parts or relative.as_posix() != name
+            or any(part in (".", "..") or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                   or re.search(r'[<>:"|?*\x00-\x1f]|~[0-9]', part)
+                   for part in relative.parts)):
+        raise GitError("Unsafe Windows deliverable path")
+    return relative
+
+
+def _check_windows_entries(names: Iterable[str]) -> None:
+    """Refuse case aliases of files or any directory prefix on Windows."""
+    if os.name == "nt":
+        spellings: dict[PureWindowsPath, str] = {}
+        for name in names:
+            path = _windows_delivery_path(name)
+            for part in (path, *path.parents):
+                spelling = part.as_posix()
+                if spellings.setdefault(part, spelling) != spelling:
+                    raise GitError("Case-aliased paths in Windows deliverable")
+
+
+def _worktree_file_mode(info: os.stat_result, index_entry: tuple[str, str] | None) -> str:
+    if stat.S_ISLNK(info.st_mode):
+        return "120000"
+    if os.name == "nt":
+        if index_entry and index_entry[0] == "120000":
+            raise GitError("Windows worktree has a Git symlink without native symlink support")
+        return "100755" if index_entry and index_entry[0] == "100755" else "100644"
+    return "100755" if info.st_mode & stat.S_IXUSR else "100644"
 
 
 def _project_scope(value: object) -> Path:
@@ -395,6 +455,14 @@ def _check_project_paths(names: Iterable[str], project: Path) -> None:
 
 def _safe_entry(root: Path, name: str) -> Path:
     relative = _relative_entry(name)
+    if os.name == "nt":
+        try:
+            get_platform().lstat(root / relative)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except UnsafePathError as exc:
+            raise GitError(f"Unsafe Windows deliverable entry: {name!r}") from exc
+        return root / relative
     parent = root
     for part in relative.parts[:-1]:
         parent = parent / part
@@ -590,6 +658,7 @@ def capture_worktree_deliverable(
     changed = paths("ls-files", "--others", "--exclude-standard", "-z")
     ignored = paths("ls-files", "--others", "--ignored", "--exclude-standard", "-z")
     tracked = set(base_entries) | set(head_entries) | set(index_entries)
+    _check_windows_entries(changed | ignored | tracked)
     _check_project_paths(changed | ignored, project)
     _check_project_paths(
         (name for name in tracked
@@ -625,8 +694,7 @@ def capture_worktree_deliverable(
                 secret_blobs.add(oid)
         elif old_entry and oid and old_entry[1] != oid and stat.S_ISREG(file_stat.st_mode):
             oid = _canonical_blob(wt, name, _bounded_file(src, max_file_bytes))
-        mode = ("120000" if stat.S_ISLNK(file_stat.st_mode)
-                else "100755" if file_stat.st_mode & stat.S_IXUSR else "100644")
+        mode = _worktree_file_mode(file_stat, index_entries.get(name))
         if not oid or (mode, oid) != old_entry:
             changed.add(name)
 
@@ -691,7 +759,7 @@ def capture_worktree_deliverable(
                 mode = "120000"
             elif stat.S_ISREG(file_stat.st_mode):
                 data = _bounded_file(src, max_file_bytes)
-                mode = "100755" if file_stat.st_mode & stat.S_IXUSR else "100644"
+                mode = _worktree_file_mode(file_stat, index_entries.get(name))
             else:
                 raise GitError(f"Unsupported deliverable file type: {name!r}")
             if len(data) > max_file_bytes:
@@ -736,15 +804,16 @@ def capture_worktree_deliverable(
         index.unlink()
         shutil.rmtree(objects)
         manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode()
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
         _write_durable(staging / "manifest.json", manifest_bytes)
-        _write_durable(staging / "manifest.sha256", hashlib.sha256(manifest_bytes).hexdigest().encode())
+        _write_durable(staging / "manifest.sha256", manifest_sha256.encode())
         if verify_deliverable(staging) != manifest:
             raise GitError("Deliverable manifest differs from captured worktree")
 
         for directory, _, _ in os.walk(staging, topdown=False):
             _sync_dir(Path(directory))
         try:
-            os.rename(staging, final_dir)
+            _publish_move(staging, final_dir)
         except OSError as exc:
             if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
                 raise GitError("Deliverable already published; worktree retained") from exc
@@ -752,7 +821,7 @@ def capture_worktree_deliverable(
         try:
             _sync_dir(deliverables_root)
         except OSError:
-            os.rename(final_dir, staging)
+            _publish_move(final_dir, staging)
             raise
 
     safe_summary = redact_secrets(summary.decode("utf-8", errors="replace")).encode("utf-8")
@@ -764,6 +833,7 @@ def capture_worktree_deliverable(
         patch_path=final_dir / "changes.patch", base_ref=base, branch_name=handle.branch_name,
         files=tuple(records), skipped_sensitive_files=tuple(sorted(sensitive)),
         ignored_files=tuple(sorted(ignored - sensitive)), diff_summary=diff_summary, verified=True,
+        manifest_sha256=manifest_sha256,
     )
 
 
@@ -806,6 +876,15 @@ def verify_deliverable_with_digest(
     sensitive_excludes: list[str] | None = None, snapshot: DeliverySnapshot | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Verify a deliverable and hash the exact manifest bytes used for verification."""
+    if os.name == "nt":
+        platform = get_platform()
+        for name in ("manifest.json", "manifest.sha256", "changes.patch", "files"):
+            try:
+                platform.lstat(deliverable_dir / name)
+            except FileNotFoundError:
+                pass
+            except UnsafePathError as exc:
+                raise GitError("Deliverable contains an unsafe Windows path") from exc
     excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])]
     observe = snapshot.observe if snapshot is not None else lambda _: None
     manifest_path = deliverable_dir / "manifest.json"
@@ -869,6 +948,8 @@ def verify_deliverable_with_digest(
         elif contains_private_key_content(data):
             raise GitError(f"Deliverable contains private-key material: {name!r}")
 
+    _check_windows_entries(seen)
+
     def proposed_link(name: str) -> str | None:
         if name in seen or checkout_root is None:
             return links.get(name)
@@ -906,21 +987,28 @@ def _posix_access_acl(path: Path | int) -> bytes | None:
 
 def _restore_identity(
     path: Path, algorithm: str, *, permissions: bool = False, git_root: Path | None = None,
+    git_entries: dict[str, tuple[str, str]] | None = None,
 ) -> dict[str, list[str]] | None:
     """Fingerprint a subtree as raw recovery evidence or as canonical Git content."""
     try:
-        info = path.lstat()
+        info = get_platform().lstat(path) if os.name == "nt" else path.lstat()
     except FileNotFoundError:
         return None
     metadata = []
-    if permissions:
+    if permissions and os.name == "nt":
+        metadata = [hashlib.sha256(get_platform().verified_acl(path)).hexdigest(), str(stat.S_IMODE(info.st_mode))]
+        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+            raise GitError("Cannot safely replace a multiply-linked Windows file")
+    elif permissions:
         acl = None if stat.S_ISLNK(info.st_mode) else _posix_access_acl(path)
         metadata = [str(stat.S_IMODE(info.st_mode)), str(info.st_uid), str(info.st_gid),
                     hashlib.sha256(acl).hexdigest() if acl is not None else ""]
     if stat.S_ISDIR(info.st_mode):
         result = {"": ["dir", "", *metadata]}
         for child in path.iterdir():
-            children = _restore_identity(child, algorithm, permissions=permissions, git_root=git_root)
+            children = _restore_identity(
+                child, algorithm, permissions=permissions, git_root=git_root, git_entries=git_entries,
+            )
             for name, identity in (children or {}).items():
                 result[child.name + ("/" + name if name else "")] = identity
         return result
@@ -931,11 +1019,22 @@ def _restore_identity(
         oid = _blob_id(path, info, algorithm)
     if oid is None:
         raise GitError("Unsupported destination file type")
-    mode = "120000" if stat.S_ISLNK(info.st_mode) else "100755" if info.st_mode & stat.S_IXUSR else "100644"
+    indexed = git_entries.get(path.relative_to(git_root).as_posix()) if git_entries is not None else None
+    mode = _worktree_file_mode(info, indexed)
     return {"": [mode, oid, *metadata]}
 
 
 def _restore_file_mode(destination: Path, previous: list[str] | None, executable: bool) -> None:
+    if os.name == "nt":
+        acl = get_platform().verified_acl(destination)
+        if previous and previous[0] in ("100644", "100755"):
+            if hashlib.sha256(acl).hexdigest() != previous[2]:
+                raise GitError("Restore cannot preserve the destination Windows DACL")
+        with destination.open("r+b") as output:
+            os.fsync(output.fileno())
+        if previous and previous[0] in ("100644", "100755"):
+            destination.chmod(int(previous[3]))
+        return
     with destination.open("rb") as output:
         fd = output.fileno()
         mode = 0o700 if executable else 0o600
@@ -960,8 +1059,25 @@ def _restore_file_mode(destination: Path, previous: list[str] | None, executable
         os.fsync(fd)
 
 
+def _publish_move(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        from oksoko._windows import move
+
+        move(source, target)
+    else:
+        os.rename(source, target)
+
+
 def _restore_move(root: Path, source: Path, target: Path) -> None:
     """Move a directory entry without replacing an entry created by another writer."""
+    if os.name == "nt":
+        platform = get_platform()
+        for path in (source, target):
+            path.relative_to(root)
+            platform.verified_acl(path.parent, private=False)
+        platform.lstat(source)
+        _publish_move(source, target)
+        return
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
         rename, flags = getattr(libc, "renameat2", None), 1  # RENAME_NOREPLACE
@@ -1025,11 +1141,11 @@ def _retire_restore(journal: Path) -> None:
         # An editor may still hold an open descriptor to an original inode.
         # Keep those inodes recoverable even after a successful publish.
         archive = journal.with_name(f"committed-{uuid.uuid4().hex}")
-        os.rename(journal, archive)
+        _publish_move(journal, archive)
         _sync_dir(journal.parent)
         return
     garbage = journal.with_name("cleanup")
-    os.rename(journal, garbage)
+    _publish_move(journal, garbage)
     _sync_dir(journal.parent)
     shutil.rmtree(garbage)
 
@@ -1137,6 +1253,7 @@ def _stage_restore(
     groups: dict[str, list[dict[str, Any]]] = {}
     rows = manifest["files"]
     changed = {entry["path"] for entry in rows}
+    _check_windows_entries(set(base) | set(index) | changed)
     for entry in rows:
         name = entry["path"]
         _relative_entry(name)
@@ -1164,7 +1281,7 @@ def _stage_restore(
         before = _base_subtree(base, name)
         raw_before = _restore_identity(target, algorithm, permissions=True)
         before_info = target.lstat() if raw_before is not None else None
-        canonical = _restore_identity(target, algorithm, git_root=root)
+        canonical = _restore_identity(target, algorithm, git_root=root, git_entries=index if os.name == "nt" else None)
         if (canonical != before or _base_subtree(index, name) != before
                 or _restore_identity(target, algorithm, permissions=True) != raw_before):
             raise GitError(f"Restore conflict at {name!r}")
@@ -1182,6 +1299,8 @@ def _stage_restore(
             _prepare_storage(destination.parent)
             source = _safe_entry(bundle / "files", entry["path"])
             if entry.get("mode") == "120000":
+                if os.name == "nt":
+                    raise GitError("Windows restore cannot safely publish a Git symlink")
                 raw = source.read_bytes()
                 link = os.fsdecode(raw)
                 links[entry["path"]] = link
@@ -1246,15 +1365,24 @@ def restore_deliverable(
         raise GitError("Deliverable restore target must be the Git checkout root")
     git_dir = root / ".git"
     state = (git_dir if git_dir.is_dir() and not git_dir.is_symlink() else root) / _RESTORE_STATE
-    state.mkdir(mode=0o700, exist_ok=True)
-    state_info = state.lstat()
-    if (not stat.S_ISDIR(state_info.st_mode) or state_info.st_uid != os.getuid()
-            or stat.S_IMODE(state_info.st_mode) not in (0o700, 0o2700)):
-        raise GitError("Unsafe restore state directory")
+    platform = get_platform()
+    if os.name == "nt":
+        platform.verified_acl(state.parent, private=False)
+        state.mkdir(mode=0o700, exist_ok=True)
+        platform.verified_acl(state)
+        if not state.is_dir():
+            raise GitError("Unsafe restore state directory")
+        lock = platform.open_nofollow(state / "lock", os.O_RDWR | os.O_CREAT)
+    else:
+        state.mkdir(mode=0o700, exist_ok=True)
+        state_info = state.lstat()
+        if (not stat.S_ISDIR(state_info.st_mode) or state_info.st_uid != os.getuid()
+                or stat.S_IMODE(state_info.st_mode) not in (0o700, 0o2700)):
+            raise GitError("Unsafe restore state directory")
+        lock = os.open(state / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     _sync_dir(state.parent)
-    lock = os.open(state / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     with os.fdopen(lock, "rb+") as lock_file:
-        get_platform().lock_file(lock_file)
+        platform.lock_file(lock_file)
         if expected_manifest_sha256 is None:
             if application is not None:
                 raise GitError("Managed restore requires an approved manifest digest")
@@ -1294,7 +1422,7 @@ def restore_deliverable(
                     "manifest_sha256": digest, "applied_files": applied_files,
                 }
             _write_durable(journal / "plan.tmp", json.dumps(plan).encode())
-            os.rename(journal / "plan.tmp", journal / "plan.json")
+            _publish_move(journal / "plan.tmp", journal / "plan.json")
             for directory, _, _ in os.walk(journal, topdown=False):
                 _sync_dir(Path(directory))
             for number, entry in enumerate(plan["entries"]):
@@ -1311,7 +1439,7 @@ def restore_deliverable(
                 elif os.path.lexists(target):
                     raise GitError(f"Restore conflict at {entry['path']!r}")
             _write_durable(journal / "commit.tmp", b"")
-            os.rename(journal / "commit.tmp", journal / "committed")
+            _publish_move(journal / "commit.tmp", journal / "committed")
             _sync_dir(journal)
         except BaseException:
             if (journal / "committed").exists():

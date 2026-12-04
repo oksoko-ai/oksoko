@@ -6,13 +6,14 @@
 - `git` (optional; required only for `development` workspaces using Git worktree isolation)
 - Managed execution supports Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) with official sign-in and billing admission. Antigravity requires an allowlisted profile, a Git project, and fail-closed native usage and credit checks. Paid API fallback is disabled.
 
-| Platform | Architecture | v0.3.1 verification scope | Native Paths / Service Manager |
+| Platform | Architecture | v0.4.0 verification scope | Native Paths / Service Manager |
 |---|---|---|---|
-| **Linux** (Ubuntu 24.04) | `x86_64` | Source and wrapper verification. Six External Director routes were exercised on the owner's server using the development implementation. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
-| **macOS** (Apple Silicon) | `arm64` | Native preflight passed on an earlier v0.3 development snapshot. A native rerun on v0.3.1 is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
+| **Linux** (Ubuntu 24.04) | `x86_64` | Offline source, wrapper, and packaging checks. The prior External Director pilot exercised six routes on the owner's server. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
+| **macOS** (Apple Silicon) | `arm64` | Native preflight has historical and development-snapshot coverage. Consolidated v0.4.0 verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
+| **Windows** | `x86_64` | Offline CI covers setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) and [Known Limitations](../KNOWN_LIMITATIONS.md#v031-verification-scope) describe the evidence for this version. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) and [Known Limitations](../KNOWN_LIMITATIONS.md#v040-verification-scope) describe the evidence for this version. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -40,6 +41,24 @@ Inspect the exact configuration snippet without modifying any CLI files:
 ```bash
 oksoko integrate --dry-run
 ```
+
+## Upgrade and rollback from v0.3.x
+
+1. Stop panel, bot, queue, MCP and ACP processes and let managed jobs settle.
+   Use `oksoko paths` to locate the configuration, data, and state roots.
+   Make a consistent backup of the main SQLite database and keep the panel
+   history, private memory, and retained deliveries with the backup. Keep the
+   exact prior source or package available.
+2. Install v0.4.0 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.4.0`. The first writable state open migrates
+   the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
+   Verify the registered projects, recent tasks, and retained deliveries before
+   restarting services.
+3. For rollback, stop v0.4.0 and retain a separate copy of its state. Restore
+   the pre-upgrade snapshot to the original state roots, preserving the root
+   directories and their ownership markers. Reinstall the exact v0.3.x version
+   and verify its version, project status, and task history. The older version
+   needs the matching pre-upgrade state because it refuses schema 7.
 
 ## Upgrade and rollback from v0.3.0
 

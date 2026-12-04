@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
+from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, OksokoPaths, load_global_config
 from oksoko.git_utils import DELIVERABLE_MANIFEST_CHANGED, _sensitive_entry
 from oksoko.models import QuotaSnapshot
@@ -215,11 +216,28 @@ MESSAGES_TR: dict[str, str] = {
     "setup_dismissed": "Kurulum iptal edildi; hiçbir şey kaydedilmedi.",
     "setup_saved": "Kaydedildi: {path} (izin 0600). Botu başlatmak için: oksoko bot run",
     "setup_timeout": "Süre doldu, mesaj gelmedi. Kurulumu tekrar çalıştır.",
+    "thread_reply": "↩️ Panel sohbetine eklendi.\n\n{output}",
+    "thread_status_header": "Panel sohbetindeki işler:",
+    "thread_status_line": "{title} · {state}",
+    "thread_no_jobs": "Bu panel sohbetinde iş yok.",
+    "thread_canceled": "Panel sohbetinde {count} iş durduruldu.",
+    "thread_nothing_to_cancel": "Bu panel sohbetinde durdurulacak iş yok.",
+    "thread_unavailable": "Bu panel sohbetine şu an ulaşılamadı. Yeni iş başlatılmadı.",
+    "thread_text_only": "Panel sohbetine yalnızca yazılı yanıt ekleyebilirim.",
+    "btn_thread_status": "Durumu yenile",
+    "btn_thread_cancel": "Panel işini durdur",
+}
+
+_PANEL_STATES = {
+    "awaiting_approval": "onay bekliyor", "scheduled": "zamanlandı", "queued": "sırada",
+    "running": "çalışıyor", "canceling": "durduruluyor", "succeeded": "bitti", "failed": "başarısız",
+    "canceled": "durduruldu", "interrupted": "yarıda kaldı", "paused_quota": "kota bekliyor",
 }
 
 _STATUS_WORDS = ("durum", "isler", "ne durumda", "/status")
 _HELP_WORDS = ("/start", "/help", "yardim")
 _STOP_RE = re.compile(r"^#?(\d+)\s+(dur|durdur|iptal)$")
+_THREAD_CANCEL_WORDS = ("dur", "durdur", "iptal", "/cancel", "/stop")
 _ACTIVE = ("staging_attachment", "queued", "running")
 
 
@@ -393,6 +411,26 @@ def _mentioned_paths(text: str) -> Iterable[Path]:
 
 
 # --------------------------------------------------------------------------- Telegram API
+
+class ThreadRouter(Protocol):
+    """Shared panel services for replies to an explicitly shared panel report (see oksoko.work)."""
+
+    def telegram_thread(self, *, user_id: int, chat_id: int, message_id: int,
+                        bot_binding: str) -> dict[str, Any] | None: ...
+    def telegram_follow_up(self, *, user_id: int, update_id: int, chat_id: int, message_id: int, text: str,
+                           bot_binding: str) -> dict[str, Any]: ...
+    def telegram_status(self, *, user_id: int, update_id: int | None, chat_id: int, message_id: int,
+                        bot_binding: str) -> dict[str, Any]: ...
+    def telegram_cancel(self, *, user_id: int, update_id: int | None, chat_id: int, message_id: int,
+                        bot_binding: str) -> dict[str, Any]: ...
+    def link_telegram_reply(self, *, user_id: int, chat_id: int, source_message_id: int, reply_message_id: int,
+                            text: str, bot_binding: str) -> None: ...
+
+
+def bot_binding(token: str) -> str:
+    """A non-secret identifier of the bot token that panel share links are bound to."""
+    return hashlib.sha256(token.encode()).hexdigest()
+
 
 class Api(Protocol):
     def call(self, method: str, **params: Any) -> Any: ...
@@ -768,7 +806,7 @@ def default_launcher(argv: list[str], out_path: Path, err_path: Path) -> JobProc
     out_fd, err_fd = _private_file(out_path), _private_file(err_path)
     try:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_fd, stderr=err_fd,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, close_fds=True, env=strip_free_tier_credentials())
     finally:
         os.close(out_fd)
         os.close(err_fd)
@@ -778,7 +816,8 @@ def default_cli(argv: list[str]) -> subprocess.CompletedProcess:
     command = oksoko_argv(*argv)
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
-            result = subprocess.run(command, stdout=out, stderr=err, timeout=120, check=False)
+            result = subprocess.run(command, stdout=out, stderr=err, timeout=120, check=False,
+                                    env=strip_free_tier_credentials())
         except (OSError, subprocess.TimeoutExpired):
             return subprocess.CompletedProcess(argv, 1, "", "")
         out.seek(0)
@@ -944,8 +983,10 @@ class Bot:
         log: Callable[[str], None] = lambda line: None,
         max_concurrent: int = MAX_CONCURRENT_JOBS,
         inbox_dir: Path | None = None,
+        threads: ThreadRouter | None = None,
     ) -> None:
         self.api, self.config, self.store, self.work_dir = api, config, store, work_dir
+        self.threads = threads
         self.projects, self.launcher, self.clock, self.log = projects, launcher, clock, log
         self.project_identity = project_identity
         self.sensitive_excludes = sensitive_excludes
@@ -1049,6 +1090,8 @@ class Bot:
         if any(key in message for key in ("forward_origin", "forward_from", "forward_from_chat", "forward_date")):
             self.send(int(chat["id"]), msg("forward_ignored"))
             return
+        if self._on_thread_reply(int(chat["id"]), message, update.get("update_id")):
+            return
         parent = self._replied_job(int(chat["id"]), message)
         text = message.get("text")
         if isinstance(text, str) and text.strip():
@@ -1057,6 +1100,100 @@ class Bot:
             self.send(int(chat["id"]), msg("media_unsupported"))
         elif "photo" in message or "document" in message:
             self._on_media(int(chat["id"]), message, parent=parent)
+
+    # ---- continuity with explicitly shared panel reports
+    def _thread_call(self, method: str, **params: Any) -> Any:
+        """Call the shared panel services. Any failure is reported, never misrouted to a new job."""
+        assert self.threads is not None
+        try:
+            return getattr(self.threads, method)(bot_binding=bot_binding(self.config.token), **params)
+        except Exception as exc:  # noqa: BLE001 - storage, provider and validation errors all fail closed
+            self.log(f"panel thread {method} failed: {type(exc).__name__}")
+            return None
+
+    def _on_thread_reply(self, chat_id: int, message: dict[str, Any], update_id: Any) -> bool:
+        """Route a reply to a shared panel report through the shared services. True when handled."""
+        replied = message.get("reply_to_message")
+        if self.threads is None or not isinstance(replied, dict) or type(replied.get("message_id")) is not int:
+            return False
+        source = replied["message_id"]
+        try:
+            link = self.threads.telegram_thread(user_id=chat_id, chat_id=chat_id, message_id=source,
+                                                bot_binding=bot_binding(self.config.token))
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"panel thread lookup failed: {type(exc).__name__}")
+            self.send(chat_id, msg("thread_unavailable"))
+            return True
+        if link is None:
+            return False
+        if type(update_id) is not int:
+            self.log("ignored a panel thread reply without an update id")
+            return True
+        text = message.get("text")
+        if not isinstance(text, str) or not text.strip():
+            self.send(chat_id, msg("thread_text_only"))
+            return True
+        text = text.strip()
+        if len(text) > MAX_REQUEST:
+            self.send(chat_id, msg("too_long"))
+            return True
+        if redact_secrets(text) != text or self.config.token in text:
+            self.send(chat_id, msg("secret_refused"))
+            return True
+        norm = normalize(text)
+        common = {"user_id": chat_id, "update_id": update_id, "chat_id": chat_id, "message_id": source}
+        if norm in _STATUS_WORDS or text in _STATUS_WORDS:
+            self._send_thread_status(chat_id, source, self._thread_call("telegram_status", **common))
+        elif norm in _THREAD_CANCEL_WORDS or text in _THREAD_CANCEL_WORDS:
+            self._send_thread_cancel(chat_id, self._thread_call("telegram_cancel", **common))
+        else:
+            result = self._thread_call("telegram_follow_up", text=text, **common)
+            if result is None:
+                self.send(chat_id, msg("thread_unavailable"))
+            elif not result.get("duplicate"):
+                output = safe_text(str(result.get("reply") or msg("no_output")), scrub=(self.config.token,))
+                reply_id = self.send(chat_id, msg("thread_reply", output=output))
+                if reply_id is not None:
+                    self._thread_call("link_telegram_reply", user_id=chat_id, chat_id=chat_id,
+                                      source_message_id=source, reply_message_id=reply_id, text=output)
+        return True
+
+    def _send_thread_status(self, chat_id: int, source: int, status: dict[str, Any] | None) -> None:
+        if status is None:
+            self.send(chat_id, msg("thread_unavailable"))
+            return
+        if status.get("duplicate"):
+            return
+        jobs = status.get("jobs") or []
+        lines = [msg("thread_status_header")] + [
+            msg("thread_status_line", title=job["title"], state=_PANEL_STATES.get(job["status"], job["status"]))
+            for job in jobs
+        ] if jobs else [msg("thread_no_jobs")]
+        card = self._new_card()
+        payload = {"message": source}
+        row = [self._button(card, msg("btn_thread_status"), "thread_status", payload, chat_id)]
+        if status.get("cancelable"):
+            row.append(self._button(card, msg("btn_thread_cancel"), "thread_cancel", payload, chat_id))
+        self.send(chat_id, "\n".join(lines), [row])
+
+    def _send_thread_cancel(self, chat_id: int, result: dict[str, Any] | None) -> None:
+        if result is None:
+            self.send(chat_id, msg("thread_unavailable"))
+        elif not result.get("duplicate"):
+            count = len(result.get("canceled") or [])
+            self.send(chat_id, msg("thread_canceled", count=count) if count else msg("thread_nothing_to_cancel"))
+
+    def _on_thread_button(self, chat_id: int, action: str, payload: dict[str, Any]) -> None:
+        # The button was already claimed once, for this owner chat, before it expired.
+        source = payload.get("message")
+        if self.threads is None or type(source) is not int:
+            self.send(chat_id, msg("thread_unavailable"))
+            return
+        common = {"user_id": chat_id, "update_id": None, "chat_id": chat_id, "message_id": source}
+        if action == "thread_status":
+            self._send_thread_status(chat_id, source, self._thread_call("telegram_status", **common))
+        else:
+            self._send_thread_cancel(chat_id, self._thread_call("telegram_cancel", **common))
 
     def _replied_job(self, chat_id: int, message: dict[str, Any]) -> sqlite3.Row | None:
         """The job whose result message the owner answered with Telegram's reply, if any."""
@@ -1248,6 +1385,8 @@ class Bot:
             self._on_delivery(chat_id, action, payload)
         elif action in ("switch", "wait"):
             self._on_quota(chat_id, action, payload)
+        elif action in ("thread_status", "thread_cancel"):
+            self._on_thread_button(chat_id, action, payload)
 
     def _parent_id(self, payload: dict[str, Any], chat_id: int) -> int | None:
         """A follow-up's parent job, only when it still exists in this chat and project."""
@@ -1911,6 +2050,17 @@ class Bot:
         return self.work_dir / f"job-{job_id}.json", self.work_dir / f"job-{job_id}.err"
 
     def _launch(self, job: sqlite3.Row) -> bool:
+        project_path = Path(job["project_path"])
+        try:
+            # Queued jobs refer to the original canonical path, even if it now redirects elsewhere.
+            project_current = project_path.resolve() == project_path
+        except (OSError, RuntimeError, ValueError):
+            project_current = False
+        if not project_current:
+            self.store.update_job(job["id"], status="failed", finished_at=self.clock())
+            self.send(job["chat_id"], msg("failed", job=job["id"], project=job["project_name"],
+                                          output="Proje klasörü değişti."))
+            return False
         out_path, err_path = self._paths_for(job["id"])
         request_text = self._thread_context(job) + job["text"]
         attachment = _parse_attachment(job["attachment"])
@@ -2142,6 +2292,19 @@ def setup(
     return 1
 
 
+def _panel_threads(paths: OksokoPaths, log: Callable[[str], None]) -> Any:
+    """Shared panel services for shared-report replies. The panel queue runner is not started here."""
+    try:
+        from oksoko.conversation import ConversationService
+        from oksoko.core import OksokoEngine
+        from oksoko.work import WorkService
+
+        return WorkService(ConversationService(OksokoEngine(paths=paths)), start=False)
+    except Exception as exc:  # noqa: BLE001 - the bot keeps its own job flow without panel continuity
+        log(f"panel thread continuity unavailable: {type(exc).__name__}")
+        return None
+
+
 def run(paths: OksokoPaths, *, once: bool = False) -> int:
     config = load_config(paths)
     state = _state_dir(paths)
@@ -2156,10 +2319,14 @@ def run(paths: OksokoPaths, *, once: bool = False) -> int:
         log = _file_logger(state / "bot.log")
         bot_db = state / "bot.db"
         store = resources.enter_context(closing(BotStore(bot_db)))
+        threads = _panel_threads(paths, log)
+        if threads is not None:
+            resources.callback(threads.close)
         bot = Bot(TelegramAPI(config.token), config, store, state / "jobs",
                   projects=lambda: registered_projects(paths),
                   project_identity=lambda project: registered_project_identity(paths, project),
-                  sensitive_excludes=lambda: load_global_config(paths).sensitive_excludes, log=log)
+                  sensitive_excludes=lambda: load_global_config(paths).sensitive_excludes, log=log,
+                  threads=threads)
         if config.miniapp_port is not None:
             from oksoko.telegram_miniapp import make_state_provider, start_miniapp_server
 

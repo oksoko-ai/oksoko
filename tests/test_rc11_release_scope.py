@@ -115,7 +115,8 @@ class ReleaseScopeTests(unittest.TestCase):
         for server in (read_only, writable):
             request(server, 'initialize')
         tools = request(read_only, 'tools/list')['result']['tools']
-        self.assertEqual({item['name'] for item in tools}, {'oksoko_status', 'oksoko_quota', 'oksoko_read_memory'})
+        self.assertEqual({item['name'] for item in tools},
+                         {'oksoko_status', 'oksoko_quota', 'oksoko_read_memory', 'oksoko_trace', 'oksoko_route_explain'})
         status = request(read_only, 'tools/call', name='oksoko_status', arguments={'project_path': str(self.repo)})
         self.assertFalse(status['result']['isError'])
         other = request(read_only, 'tools/call', name='oksoko_status', arguments={'project_path': str(self.root)})

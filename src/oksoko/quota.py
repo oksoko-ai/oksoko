@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from typing import Any
 
 from oksoko.adapters.base import AdapterCapabilities
@@ -39,6 +40,38 @@ def _admission_observation(snapshot: QuotaSnapshot, now: datetime) -> bool:
     return observed is not None and (
         observed <= now or _quota_hold(snapshot) or (snapshot.source == "claude_statusline" and snapshot.is_fresh(now))
     )
+
+
+def observed_account(snapshot: QuotaSnapshot | None) -> str | None:
+    if snapshot is None or snapshot.account_scope in {"", "default", "unknown"}:
+        return None
+    return snapshot.account_scope
+
+
+def _account_pool_aliases(
+    snapshots: dict[str, QuotaSnapshot], pools: dict[str, str], now: datetime,
+    agent_families: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Coalesce configured pools within one agent family that share an observed account."""
+    links: dict[str, str] = {}
+    accounts: dict[tuple[str, str], str] = {}
+
+    def root(pool: str) -> str:
+        while pool in links:
+            pool = links[pool]
+        return pool
+
+    for name, snap in snapshots.items():
+        account = observed_account(snap)
+        if account is None or not _admission_observation(snap, now):
+            continue
+        pool = pools.get(name, snap.effective_quota_pool)
+        family = (agent_families or {}).get(name) or pool.partition(":")[0]
+        key = (family, account)
+        source, peer = sorted((root(pool), root(accounts.setdefault(key, pool))))
+        if source != peer:
+            links[peer] = source
+    return {pool: root(pool) for pool in links}
 
 
 def _no_eligible_reason(candidates: list[dict[str, Any]]) -> str:
@@ -170,17 +203,19 @@ class QuotaRouter:
 
     @staticmethod
     def _pool_capacity(snapshots: dict[str, QuotaSnapshot], pool_map: dict[str, str],
-                       now: datetime) -> tuple[set[str], dict[str, float]]:
+                       aliases: dict[str, str], now: datetime) -> tuple[set[str], dict[str, float]]:
         exhausted: set[str] = set()
         capacity: dict[str, float] = {}
         for provider, snap in snapshots.items():
             snap = snap.statusline_at(now)
             if not _admission_observation(snap, now):
                 continue
-            pool = pool_map.get(provider) or snap.effective_quota_pool
+            base_pool = pool_map.get(provider) or snap.effective_quota_pool
+            pool = aliases.get(base_pool, base_pool)
             if _quota_hold(snap):
-                exhausted.update((pool, snap.effective_quota_pool))
-            elif (snap.quota_pool is None or pool == snap.effective_quota_pool) and snap.is_fresh(now):
+                reported_pool = snap.effective_quota_pool
+                exhausted.update((pool, aliases.get(reported_pool, reported_pool)))
+            elif (snap.quota_pool is None or base_pool == snap.effective_quota_pool) and snap.is_fresh(now):
                 raw = snap.bottleneck_remaining_pct()
                 if raw is not None:
                     capacity[pool] = min(capacity.get(pool, raw), raw)
@@ -207,21 +242,24 @@ class QuotaRouter:
         providers: list[str],
         snapshots: dict[str, QuotaSnapshot],
         quota_pools: dict[str, str] | None = None,
+        agent_families: dict[str, str] | None = None,
         now: datetime | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Deduplicate shared quota pools so sibling profiles never double-count capacity."""
         ref_now = now or datetime.now(timezone.utc)
         pool_map = quota_pools or {}
-        exhausted_pools, _ = self._pool_capacity(snapshots, pool_map, ref_now)
+        aliases = _account_pool_aliases(snapshots, pool_map, ref_now, agent_families)
+        exhausted_pools, _ = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
         pools: dict[str, dict[str, Any]] = {}
         for prov in providers:
             snap = snapshots.get(prov)
             if snap is not None:
                 snap = snap.statusline_at(ref_now)
-            pool_id = (
+            base_pool = (
                 pool_map.get(prov)
                 or (snap.effective_quota_pool if snap else f"{prov}:default")
             )
+            pool_id = aliases.get(base_pool, base_pool)
             entry = pools.setdefault(
                 pool_id,
                 {
@@ -246,7 +284,7 @@ class QuotaRouter:
                 Availability.UNKNOWN.value: 0,
             }
             availability = Availability.EXHAUSTED if snap.has_provider_denial else snap.availability
-            pool_matches = snap.quota_pool is None or pool_id == snap.effective_quota_pool
+            pool_matches = snap.quota_pool is None or base_pool == snap.effective_quota_pool
             if availability == Availability.EXHAUSTED:
                 entry["availability"] = Availability.EXHAUSTED.value
                 entry["bottleneck_remaining_pct"] = 0.0
@@ -274,6 +312,7 @@ class QuotaRouter:
         *,
         snapshots: dict[str, QuotaSnapshot] | None = None,
         quota_pools: dict[str, str] | None = None,
+        agent_families: dict[str, str] | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         project_reserves: dict[str, float] | None = None,
         now: datetime | None = None,
@@ -286,8 +325,10 @@ class QuotaRouter:
             observations[provider] = snapshot
         own = observations.get(provider)
         pool = pool_map.get(provider) or (own.effective_quota_pool if own else f"{provider}:default")
+        aliases = _account_pool_aliases(observations, pool_map, ref_now, agent_families)
+        pool = aliases.get(pool, pool)
         reserve = self.effective_reserve_pct(provider, project_reserves)
-        exhausted, capacity = self._pool_capacity(observations, pool_map, ref_now)
+        exhausted, capacity = self._pool_capacity(observations, pool_map, aliases, ref_now)
         if pool in exhausted:
             return ProactiveDecision("unavailable", 0.0, 0.0, reserve, f"Quota pool {pool} is exhausted",
                                      quota_limited=True)
@@ -361,23 +402,29 @@ class QuotaRouter:
         enabled_adapters: set[str] | None = None,
         discovery_only: dict[str, str] | None = None,
         billing_denials: dict[str, tuple[str, str]] | None = None,
+        billing_classes: dict[str, str] | None = None,
+        model_denials: dict[str, str] | None = None,
+        selection_denials: dict[str, tuple[str, str]] | None = None,
         performance: dict[str, tuple[float, float, int]] | None = None,
+        agent_families: dict[str, str] | None = None,
         policy: RoutingPolicy = RoutingPolicy.MAX_QUOTA,
         now: datetime | None = None,
     ) -> RoutingDecision:
-        """Select the best eligible agent under MAX_QUOTA with Quota Reserve, shared Quota Pools, and capabilities."""
+        """Select only among candidates that pass routing policy and admission."""
+        policy = RoutingPolicy(policy)
         ref_now = now or datetime.now(timezone.utc)
         snapshots = {provider: snap.statusline_at(ref_now) for provider, snap in snapshots.items()
                      if _admission_observation(snap, ref_now)}
         loads = active_loads or {}
         excluded = exclude_providers or set()
-        excluded_pools = set(exclude_quota_pools or set())
         pool_map = quota_pools or {}
+        aliases = _account_pool_aliases(snapshots, pool_map, ref_now, agent_families)
+        excluded_pools = {aliases.get(pool, pool) for pool in (exclude_quota_pools or ())}
         caps_map = capabilities_map or {}
         req_caps = required_capabilities or set()
         priority_order = {p: idx for idx, p in enumerate(self.config.provider_priority)}
 
-        exhausted_pools, pool_min_raw = self._pool_capacity(snapshots, pool_map, ref_now)
+        exhausted_pools, pool_min_raw = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
 
         known_candidates: list[dict[str, Any]] = []
         unknown_candidates: list[dict[str, Any]] = []
@@ -385,11 +432,19 @@ class QuotaRouter:
 
         for provider in allowed_providers:
             snap = snapshots.get(provider)
+            billing_class = (billing_classes or {}).get(provider, "unknown")
             pool_id = pool_map.get(provider) or (
                 snap.effective_quota_pool if snap else f"{provider}:default"
             )
+            pool_id = aliases.get(pool_id, pool_id)
             entry: dict[str, Any] = {
                 "provider": provider,
+                "billing_class": billing_class,
+                "account_scope_hash": (
+                    sha256(snap.account_scope.encode()).hexdigest()
+                    if snap and snap.account_scope not in {"", "default", "unknown"} else None
+                ),
+                "model_effort_compatible": provider not in (model_denials or {}),
                 "quota_pool": pool_id,
                 "eligible": False,
                 "usable_pct": None,
@@ -403,6 +458,24 @@ class QuotaRouter:
             if enabled_adapters is not None and provider not in enabled_adapters:
                 entry["status"] = "disabled"
                 entry["note"] = "adapter is disabled"
+                report_candidates.append(entry)
+                continue
+            if model_denials and provider in model_denials:
+                entry["status"] = "incompatible_model_effort"
+                entry["note"] = model_denials[provider]
+                report_candidates.append(entry)
+                continue
+            if billing_denials and provider in billing_denials and billing_denials[provider][0] == "paid_session":
+                entry["status"], entry["note"] = billing_denials[provider]
+                report_candidates.append(entry)
+                continue
+            if not policy.allows_billing_class(billing_class):
+                entry["status"] = "policy_excluded"
+                entry["note"] = f"{policy.value} does not allow billing class {billing_class}"
+                report_candidates.append(entry)
+                continue
+            if selection_denials and provider in selection_denials:
+                entry["status"], entry["note"] = selection_denials[provider]
                 report_candidates.append(entry)
                 continue
             if provider in excluded:
@@ -489,7 +562,8 @@ class QuotaRouter:
             known_candidates = [c for c in known_candidates if c["provider"] in preferred]
             unknown_candidates = [c for c in unknown_candidates if c["provider"] in preferred]
 
-        comparable = known_candidates or unknown_candidates
+        comparable = (known_candidates + unknown_candidates if policy == RoutingPolicy.MAX_QUALITY
+                      else known_candidates or unknown_candidates)
         if performance and len({c["quota_pool"] for c in comparable}) > 1 and all(
             c["provider"] in performance for c in comparable
         ):

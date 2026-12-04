@@ -360,10 +360,10 @@ class AuthProfileBindingTests(unittest.TestCase):
                 )
                 admit = engine._admit_launch
 
-                def deny_codex(provider, *args):
+                def deny_codex(provider, *args, **kwargs):
                     if provider == "codex":
                         raise QuotaAdmissionDenied("Quota changed after routing")
-                    admit(provider, *args)
+                    admit(provider, *args, **kwargs)
 
                 with patch.object(engine, "_admit_launch", side_effect=deny_codex):
                     outcome = engine.run_managed_task(

@@ -26,7 +26,7 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied
 from oksoko.git_utils import _run_git
 from oksoko.mcp_server import OksokoMCPServer
-from oksoko.models import Availability, Mode, PermissionScope, QuotaSnapshot, QuotaWindow
+from oksoko.models import Availability, ErrorKind, Mode, PermissionScope, QuotaSnapshot, QuotaWindow, TaskStatus
 from oksoko.work import WorkService
 from oksoko.work_execution import MODES, WorkExecution, _observation_delta
 from oksoko.web import PanelServer
@@ -292,6 +292,44 @@ class WorkPanelTests(unittest.TestCase):
         self.assertEqual(sum(call.working_dir.name == "plan" for call in self.adapters[0].calls), 1)
         self.assertEqual(sum(call.working_dir.name == "team" for call in self.adapters[0].calls), 3)
 
+    def test_managed_needs_review_outcome_stays_terminal_without_second_launch(self):
+        work = self.make_service(providers=self.adapters[:1])
+        job = work.submit(None, self.data())
+        run = work.engine.run_managed_task
+        launches = []
+        private = "provider detail: secret-token-xyz at /home/user/private.txt"
+
+        def review_required(**options):
+            launches.append(options["idempotency_key"])
+            outcome = run(**options)
+            # A competing timeout must not hide the review-required terminal status.
+            task = replace(outcome.task, status=TaskStatus.NEEDS_REVIEW, error_kind=ErrorKind.TIMEOUT,
+                           error_message=private)
+            return replace(outcome, task=task, needs_human_action=private)
+
+        with patch.object(work.engine, "run_managed_task", side_effect=review_required):
+            work._run(work._claim())
+        latest = work.get(job["id"])
+        self.assertEqual(latest["status"], "needs_review", latest)
+        self.assertEqual(latest["error"], "Bu adımın sonucu insan incelemesi gerektiriyor.")
+        self.assertIsNone(latest["result"])
+        self.assertEqual([(step["phase"], step["status"]) for step in latest["steps"]], [("plan", "needs_review")])
+        self.assertNotIn("secret-token-xyz", json.dumps(latest, ensure_ascii=False))
+        self.assertNotIn("saniye", latest["error"])
+        self.assertEqual(len(launches), 1)
+        self.assertEqual([call.working_dir.name for call in self.adapters[0].calls], ["plan"])
+        with self.assertRaises(ConversationError) as denied:
+            work.resume(job["id"])
+        self.assertEqual(denied.exception.status, 409)
+        self.assertIsNone(work._claim())
+        self.assertEqual(work.cancel(job["id"])["status"], "needs_review")
+        stream = io.StringIO()
+        with redirect_stdout(stream):
+            self.assertEqual(cli_main(["--json", "work", "status", job["id"]], engine=work.engine), 0)
+        self.assertEqual(json.loads(stream.getvalue())["status"], "needs_review")
+        self.assertEqual(len(launches), 1)
+        self.assertEqual(len(self.adapters[0].calls), 1)
+
     def test_running_job_cancellation_and_abandoned_claim_recovery(self):
         launched = threading.Event()
 
@@ -414,7 +452,7 @@ class WorkPanelTests(unittest.TestCase):
                 self.assertEqual(request(server, "POST", "/api/work", self.data(), origin="https://example.invalid")[0], 403)
                 status, payload, _ = request(server, "POST", "/api/work", self.data(), origin="null")
                 self.assertEqual(status, 403)
-                self.assertEqual(payload["error"], "The request origin did not match the panel.")
+                self.assertEqual(payload["error"], "İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar dene.")
                 self.assertEqual(request(server, "GET", "/api/work")[1], {"jobs": []})
                 status, payload, _ = request(server, "POST", "/api/work", self.data())
                 self.assertEqual(status, 202, payload)

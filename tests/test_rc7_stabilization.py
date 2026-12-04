@@ -347,7 +347,7 @@ class AdmissionAndDeliveryTests(unittest.TestCase):
 
         engine = self.fixture.engine(FakeAdapter("d"))
         server = OksokoMCPServer(engine, bound_project_path=self.repo)
-        self.assertEqual(len(server._visible_tools()), 3)
+        self.assertEqual(len(server._visible_tools()), 5)
         sample = {"api_token": "fixture", "githubToken": ["fixture"], "fencing_token": 1, "token_count": 3}
         masked = redact_data(sample)
         self.assertEqual(masked, {**sample, "api_token": "[REDACTED]", "githubToken": "[REDACTED]"})

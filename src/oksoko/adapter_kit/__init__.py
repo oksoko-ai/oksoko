@@ -1,0 +1,192 @@
+"""Offline compatibility checks for third-party Oksoko adapters.
+
+This is the documented extension point for adapter authors. Mix
+``AdapterContractChecks`` into a standard-library ``unittest.TestCase`` and
+return a fresh instance of your adapter from ``make_adapter()``::
+
+    import unittest
+    from oksoko.adapter_kit import AdapterContractChecks
+
+    class MyAdapterContract(AdapterContractChecks, unittest.TestCase):
+        def make_adapter(self):
+            return MyAdapter()
+
+The checks drive the real ``AdapterRegistry`` so they apply the same major
+version, explicit opt-in, capability and fault-isolation rules that Oksoko
+uses at runtime. They never call ``execute()`` or ``build_command()``, never
+start processes, and never contact a provider. Your adapter's ``discover()``
+and ``capabilities()`` must therefore be offline and deterministic when
+invoked from your test fixture.
+
+Oksoko's runtime never imports this package.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from oksoko.adapters.base import (
+    ADAPTER_CONTRACT_MAJOR,
+    AdapterCapabilities,
+    AdapterDiscovery,
+    BaseAdapter,
+    RunRequest,
+    RunResult,
+)
+from oksoko.adapters.registry import AdapterContractError, AdapterRegistry
+from oksoko.models import CapabilitySupport, QuotaSnapshot
+from oksoko.runner import ProcessResult
+from oksoko.security import SecurityError
+
+__all__ = ["AdapterContractChecks", "FailingDiscoveryFixture", "EXECUTION_METHODS"]
+
+# Adapter methods that perform discovery or work. A refused registration must not reach any of them.
+EXECUTION_METHODS = (
+    "capabilities", "discover", "discover_for", "discover_native", "health_check",
+    "probe_quota", "probe_quota_for", "build_command", "parse_output", "execute",
+)
+
+
+class FailingDiscoveryFixture(BaseAdapter):
+    """Independent fixture whose discovery and probes always raise.
+
+    The contract checks register it next to the adapter under test to show
+    that one failing adapter does not disable or hide another.
+    """
+
+    name = "oksoko-kit-failing-discovery"
+    binary_name = "oksoko-kit-failing-discovery"
+
+    def capabilities(self) -> AdapterCapabilities:
+        raise RuntimeError("fixture capabilities failure")
+
+    def discover(self) -> AdapterDiscovery:
+        raise RuntimeError("fixture discovery failure")
+
+    def probe_quota(self) -> QuotaSnapshot:
+        raise RuntimeError("fixture quota failure")
+
+    def build_command(self, request: RunRequest) -> list[str]:
+        raise RuntimeError("fixture must never be executed")
+
+    def parse_output(self, proc: ProcessResult) -> RunResult:
+        raise RuntimeError("fixture must never be executed")
+
+
+class AdapterContractChecks:
+    """unittest mixin with offline compatibility checks for one adapter.
+
+    Subclasses must also inherit ``unittest.TestCase`` and override
+    ``make_adapter()``. Each call must return a new instance.
+    """
+
+    def make_adapter(self) -> BaseAdapter:
+        raise NotImplementedError("Override make_adapter() to return a fresh adapter instance")
+
+    # --- helpers -------------------------------------------------------------
+
+    def _fresh_adapter(self) -> BaseAdapter:
+        adapter = self.make_adapter()
+        self.assertIsInstance(adapter, BaseAdapter, "make_adapter() must return an AgentAdapter/BaseAdapter")
+        self.assertTrue(adapter.name, "Adapter must define a non-empty name")
+        self.assertNotEqual(adapter.name, FailingDiscoveryFixture.name, "Adapter name is reserved by the kit")
+        return adapter
+
+    def _register(self, registry: AdapterRegistry, adapter: BaseAdapter) -> str:
+        try:
+            registry.register(adapter, opt_in_approved=True)
+        except (AdapterContractError, SecurityError) as exc:
+            self.fail(f"Registry refused adapter {adapter.name!r} with explicit opt-in: {exc}")
+        return adapter.name
+
+    def _install_spies(self, adapter: BaseAdapter) -> list[str]:
+        """Record calls to discovery and execution methods on this instance only."""
+        calls: list[str] = []
+        for method_name in EXECUTION_METHODS:
+            original = getattr(adapter, method_name, None)
+            if original is None:
+                continue
+
+            def spy(*args: Any, _name: str = method_name, _original: Any = original, **kwargs: Any) -> Any:
+                calls.append(_name)
+                return _original(*args, **kwargs)
+
+            setattr(adapter, method_name, spy)
+        return calls
+
+    # --- checks --------------------------------------------------------------
+
+    def test_contract_registers_with_explicit_opt_in(self) -> None:
+        adapter = self._fresh_adapter()
+        registry = AdapterRegistry()
+        name = self._register(registry, adapter)
+        self.assertIs(registry.get(name), adapter)
+        manifest = registry.get_manifest(name)
+        self.assertIsNotNone(manifest)
+        self.assertFalse(manifest.trusted, "Third-party adapters are never trusted as built-in")
+        self.assertNotEqual(manifest.source, "builtin")
+        self.assertTrue(registry.is_enabled(name), "Adapter default profile must be enabled")
+
+    def test_contract_missing_opt_in_is_blocked_before_execution(self) -> None:
+        adapter = self._fresh_adapter()
+        calls = self._install_spies(adapter)
+        registry = AdapterRegistry()
+        with self.assertRaises(SecurityError):
+            registry.register(adapter)
+        self.assertEqual(registry.names(), [])
+        self.assertEqual(calls, [], "Adapter code ran before the opt-in refusal")
+
+    def test_contract_incompatible_major_is_blocked_before_execution(self) -> None:
+        adapter = self._fresh_adapter()
+        try:
+            adapter.contract_version = f"{ADAPTER_CONTRACT_MAJOR + 1}.0"
+        except (AttributeError, TypeError) as exc:
+            self.fail(f"contract_version must be a plain class attribute: {exc}")
+        calls = self._install_spies(adapter)
+        registry = AdapterRegistry()
+        with self.assertRaises(AdapterContractError):
+            registry.register(adapter, opt_in_approved=True)
+        self.assertEqual(registry.names(), [])
+        self.assertEqual(calls, [], "Adapter code ran before the contract version refusal")
+
+    def test_contract_declared_versions_are_compatible(self) -> None:
+        adapter = self._fresh_adapter()
+        AdapterRegistry.validate_contract_version(adapter.contract_version)
+        AdapterRegistry.validate_contract_version(adapter.manifest().contract_version)
+
+    def test_contract_capabilities_are_explicit(self) -> None:
+        adapter = self._fresh_adapter()
+        # safe_capabilities() hides faults, so call the adapter directly first for a useful message.
+        caps = adapter.capabilities()
+        self.assertIsInstance(caps, AdapterCapabilities)
+        for key, value in vars(caps).items():
+            self.assertIsInstance(value, CapabilitySupport, f"Capability {key!r} must be a CapabilitySupport")
+        registry = AdapterRegistry()
+        name = self._register(registry, adapter)
+        self.assertEqual(registry.safe_capabilities(name), caps)
+
+    def test_contract_discovery_passes_registry_validation(self) -> None:
+        adapter = self._fresh_adapter()
+        registry = AdapterRegistry()
+        name = self._register(registry, adapter)
+        report = registry.validate_adapter(name)
+        self.assertTrue(report["valid"], f"Registry validation failed: {report['errors']}")
+        discovery = registry.safe_discover(name)
+        self.assertNotIn("(isolated)", discovery.notes)
+        self.assertEqual(discovery.provider, name)
+
+    def test_contract_failing_neighbour_does_not_disable_adapter(self) -> None:
+        adapter = self._fresh_adapter()
+        registry = AdapterRegistry()
+        registry.register(FailingDiscoveryFixture(), opt_in_approved=True)
+        name = self._register(registry, adapter)
+
+        failing = registry.safe_discover(FailingDiscoveryFixture.name)
+        self.assertFalse(failing.healthy)
+        self.assertIn("(isolated)", failing.notes)
+
+        self.assertTrue(registry.is_enabled(name))
+        self.assertIn(name, registry.names(only_enabled=True))
+        report = registry.validate_adapter(name)
+        self.assertTrue(report["valid"], f"Registry validation failed next to a failing adapter: {report['errors']}")
+        self.assertNotIn("(isolated)", registry.safe_discover(name).notes)

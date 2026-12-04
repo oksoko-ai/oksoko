@@ -9,6 +9,7 @@ import json
 import sqlite3
 import math
 import os
+import platform
 import sys
 import threading
 import traceback
@@ -17,6 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from oksoko import __version__
+from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
 from oksoko.claude_statusline import write_statusline
@@ -27,14 +29,26 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
+from oksoko.memory_layers import EDITABLE_MEMORY_LAYERS, MEMORY_LAYERS, redact_memory_entries
 from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
-from oksoko.models import Mode, PermissionScope, TaskPriority, TaskStatus, WorkspaceType
+from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType
+from oksoko.observability import REPLAY_RISKS, format_timeline
+from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
-    FencingTokenError, LeaseConflictError, StoreError, is_managed_worker_readonly, sqlite_error_message,
+    FencingTokenError, LeaseConflictError, StateStore, StoreError, has_managed_worker_marker, is_managed_worker_readonly,
+    sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
 from oksoko.work_execution import MODES
+
+
+_SETUP_TOOLS = {
+    "git": "Git",
+    "claude": "Claude Code",
+    "codex": "Codex",
+    "agy": "Antigravity",
+}
 
 
 def _parse_reserves(items: list[str] | None) -> dict[str, float]:
@@ -106,6 +120,29 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    memory = sub.add_parser(
+        "memory", help="Manage private memory and inspect workspace state",
+        description="Use --project before memory to select a workspace. Conversation memory without --project "
+                    "selects project-free chats. Workspace and operational memory default to the current directory.",
+    )
+    memory_commands = memory.add_subparsers(dest="memory_action", required=True)
+    for action, help_text in (
+        ("view", "View one entry or the selected layer"), ("list", "List entries in the selected layer"),
+        ("set", "Explicitly save a personal fact or workspace entry"), ("export", "Export redacted JSON"),
+        ("delete", "Delete an entry or clear a chat's history"),
+    ):
+        command = memory_commands.add_parser(action, help=help_text)
+        command.add_argument("layer", choices=EDITABLE_MEMORY_LAYERS if action == "set" else MEMORY_LAYERS)
+        if action == "view":
+            command.add_argument("entry_id", nargs="?")
+        if action in ("set", "delete"):
+            command.add_argument("entry_id")
+        if action == "set":
+            command.add_argument("value")
+            command.add_argument("--expected-version", help="Current version from view. Omit only to create an entry.")
+        if action == "delete":
+            command.add_argument("--confirm", action="store_true")
+
     # init
     p_init = sub.add_parser("init", help="Register the current project safely with Oksoko")
     p_init.add_argument("--allow", help="Comma-separated provider allowlist (e.g. claude,codex)")
@@ -128,6 +165,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--allow", help="Comma-separated provider allowlist")
     p_cfg.add_argument("--auto-failover", choices=["on", "off"])
     p_cfg.add_argument("--auto-resume", choices=["on", "off"])
+    p_cfg.add_argument("--guardian", choices=["on", "off"], help="Enable or disable local Guardian checks")
+    p_cfg.add_argument("--routing-policy", type=RoutingPolicy, choices=list(RoutingPolicy),
+                       metavar="POLICY", help="Set the current project's routing policy")
     p_cfg.add_argument("--reserve", action="append", help="Set quota reserve (e.g. --reserve claude=20)")
     p_cfg.add_argument("--agy-model", metavar="NAME|default", help="Set the global Antigravity model")
     p_cfg.add_argument("--max-parallel-workers", type=int, metavar="N", help="Set the global worker cap (1–8)")
@@ -146,9 +186,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="Set global automatic account switching on quota failover",
     )
 
+    p_guardian = sub.add_parser("guardian", help="Inspect opted-in project health offline")
+    p_guardian_check = p_guardian.add_subparsers(dest="guardian_action", required=True).add_parser(
+        "check", help="Report local project health findings",
+    )
+    p_guardian_check.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                                  help="Emit machine-readable findings")
+
+    p_artifacts = sub.add_parser("artifacts", help="Manage the current project's local artifact registry")
+    artifact_actions = p_artifacts.add_subparsers(dest="artifact_action", required=True)
+    p_artifact_add = artifact_actions.add_parser("add", help="Validate and register a local artifact")
+    p_artifact_add.add_argument("path", type=Path, help="File path relative to or inside the registered project root")
+    artifact_actions.add_parser("list", help="List the project's registered artifacts")
+    p_artifact_remove = artifact_actions.add_parser("remove", help="Remove an artifact registration")
+    p_artifact_remove.add_argument("artifact_id")
+
+    p_connectors = sub.add_parser("connectors", help="Inspect tool connectors for the current project")
+    p_connectors.add_subparsers(dest="connector_action", required=True).add_parser(
+        "list", help="List registered tool connectors and actions authorized in this project",
+    )
+
     # doctor / agents / adapters / quota / status
     sub.add_parser("paths", help="Describe Oksoko state directories without creating them")
     sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
+    p_setup = sub.add_parser("setup", help="Inspect local setup")
+    p_setup.add_subparsers(dest="setup_action", required=True).add_parser(
+        "check", help="Check the host and locate CLI executables offline",
+    )
 
     p_statusline = sub.add_parser("claude-statusline", help="Save Claude Code status-line quota telemetry")
     p_statusline.add_argument("--profile", required=True, help="Claude auth profile ID")
@@ -186,16 +250,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
     p_adapters = sub.add_parser(
-        "adapters", help="Inspect and validate Universal Agent Adapter SDK registrations"
+        "adapters", help="Manage Universal Agent Adapter SDK registrations"
     )
     p_adapters.add_argument(
         "action",
         nargs="?",
         default="list",
-        choices=["list", "validate"],
+        choices=["list", "validate", "register", "unregister"],
         help="Sub-action (default: list)",
     )
     p_adapters.add_argument("target", nargs="?", default=None, help="Optional adapter name")
+    p_adapters.add_argument("--executable", type=Path, help="Absolute path to the local executable")
+    p_adapters.add_argument("--contract-version", help="Adapter contract version (default: 1.0)")
+    p_adapters.add_argument("--permission", action="append", help="Declare an adapter permission (repeatable)")
+    p_adapters.add_argument("--confirm", action="store_true", help="Confirm external adapter registration or removal")
+    p_adapters.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     p_quota = sub.add_parser(
         "quota", help="Show normalized quota pools/reserves, set reserves, or manually recover exhausted providers"
@@ -225,15 +294,42 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("status", help="Show registered project, active director lease, tasks, and checkpoint")
+    p_tui = sub.add_parser("tui", help="View a read-only terminal dashboard")
+    p_tui.add_argument("--once", action="store_true", help="Print one snapshot and exit")
+    p_tui.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print one JSON snapshot")
+    selection = p_tui.add_mutually_exclusive_group()
+    selection.add_argument("--job", metavar="ID", help="Show detail for a shared workflow job")
+    selection.add_argument("--task", metavar="ID", help="Show detail for a task in this project")
     p_task_status = sub.add_parser("task-status", help="Look up an exact project task by idempotency key")
     p_task_status.add_argument("idempotency_key")
     p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
+
+    p_trace = sub.add_parser("trace", help="Show a task's redacted run timeline")
+    p_trace.add_argument("task_id", help="Task ID to trace")
+    p_trace.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                         help="Emit machine-readable JSON output")
+
+    p_route = sub.add_parser("route", help="Inspect routing decisions")
+    p_explain = p_route.add_subparsers(dest="route_action", required=True).add_parser(
+        "explain", help="Explain selection and admission from cached evidence",
+    )
+    p_explain.add_argument("--mode", choices=[mode.value for mode in Mode], default=Mode.SOLO.value)
+    p_explain.add_argument("--scope", choices=[scope.value for scope in PermissionScope],
+                           default=PermissionScope.READ_ONLY.value)
+    p_explain.add_argument("--policy", choices=[policy.value for policy in RoutingPolicy])
+    p_explain.add_argument("--model")
+    p_explain.add_argument("--effort")
+    p_explain.add_argument("--prompt", default="", help="Include prompt-dependent admission and outcome matching")
+    p_explain.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                           help="Emit machine-readable JSON output")
 
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
     p_run.add_argument("prompt", help="Task prompt (may start with SOLO: or TEAM:)")
     p_run.add_argument("--agent", help="Explicit starting director provider (e.g. claude, codex, agy)")
     p_run.add_argument("--mode", choices=["chat", "solo", "team"], help="Execution mode")
+    p_run.add_argument("--include-personal-memory", action="store_true",
+                       help="Consent to include owner-approved personal facts in this run's director prompts")
     p_run.add_argument("--priority", choices=["low", "normal", "critical"], default="normal")
     p_run.add_argument(
         "--scope",
@@ -250,6 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--account-binding", help="Require a matching account binding for the explicit provider")
     p_run.add_argument("--timeout", type=int, default=None, help="Timeout in seconds for the director and for each --delegate subtask")
     p_run.add_argument("--model", default=None, help="Optional model override")
+    p_run.add_argument("--effort", default=None, help="Optional reasoning effort supported by the selected model")
     p_run.add_argument("--subdir", default=None, help="Optional subdirectory within the project")
     p_run.add_argument("--idempotency-key", default=None, help="Idempotency key to prevent duplicate execution")
     p_run.add_argument(
@@ -267,7 +364,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # handover / resume / pause / cancel / logs
     p_ho = sub.add_parser("handover", help="Safely transfer director leadership to another agent")
-    p_ho.add_argument("--to", required=True, help="Target provider (e.g. claude or codex)")
+    p_ho.add_argument("--to", help="Target provider (required for transfer)")
+    p_ho.add_argument("--plan", action="store_true", help="List eligible handover targets without writing state")
+    p_ho.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     p_ho.add_argument("--reason", default="manual_handover", help="Reason recorded in checkpoint/journal")
 
     p_res = sub.add_parser("resume", help="Resume queued or paused tasks from durable checkpoint")
@@ -280,15 +379,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_can = sub.add_parser("cancel", help="Cancel a pending, paused, or running task")
     p_can.add_argument("task_id", help="Task ID to cancel")
 
+    p_rerun = sub.add_parser("rerun", help="Plan or submit a new run from a stored task recipe")
+    p_rerun.add_argument("task_id")
+    p_rerun.add_argument("--from-checkpoint", metavar="ID")
+    p_rerun.add_argument("--confirm", action="store_true", help="Submit the planned run")
+    p_rerun.add_argument("--ack-replay-risk", action="append", choices=REPLAY_RISKS, default=[])
+    p_rerun.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     p_logs = sub.add_parser("logs", help="Show filtered, secret-redacted event journal")
-    p_logs.add_argument("--limit", type=int, default=30)
-    p_logs.add_argument("--type", dest="event_type", default=None)
+    p_logs.add_argument("--limit", type=int, default=30, help="Maximum events to show (1–500, default 30)")
+    p_logs.add_argument("--type", dest="event_type", help="Filter by exact event type")
+    p_logs.add_argument("--task", dest="task_id", metavar="ID", help="Filter by exact task ID")
+    p_logs.add_argument("--session", dest="session_id", metavar="ID", help="Filter by exact session ID")
+    p_logs.add_argument("--after-id", type=int, metavar="ID", help="Read events after this ID, oldest first (0 to start)")
     p_logs.add_argument(
         "--all-projects",
         action="store_true",
         default=False,
         help="Explicitly list events across all registered projects",
     )
+    log_actions = p_logs.add_subparsers(dest="logs_action")
+    p_export = log_actions.add_parser("export", help="Write a redacted JSONL journal")
+    p_export.add_argument("--task", dest="task_id", metavar="ID", default=argparse.SUPPRESS)
+    p_export.add_argument("--since", metavar="ISO")
+    p_export.add_argument("--out", type=Path, required=True, metavar="FILE")
+    p_prune = log_actions.add_parser("prune", help="Count or delete old terminal journal entries")
+    p_prune.add_argument("--before", required=True, metavar="ISO")
+    p_prune.add_argument("--confirm", action="store_true", help="Delete eligible journal entries")
+    for action in (p_export, p_prune):
+        action.add_argument("--all-projects", action="store_true", default=argparse.SUPPRESS)
+        action.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # deliverables (list / inspect / user-confirmed apply)
     p_deliv = sub.add_parser(
@@ -335,6 +455,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_external_mcp_options(p_mcp)
 
+    p_acp = sub.add_parser("acp-serve", help="Run the project-bound local ACP server over stdio")
+    p_acp.add_argument("--project", type=Path, default=argparse.SUPPRESS, help="Registered project directory")
+    p_acp.add_argument("--read-only", action="store_true", help="Use read-only workers (always enforced)")
+    p_acp.add_argument("--worker", help="Pin an allowlisted worker profile")
+    p_acp.add_argument("--owner-key-file", type=Path, help="Use a private owner key for reconnect and replay")
+
     p_bot = sub.add_parser(
         "bot", help="Optional Telegram bot for managing jobs from a phone (setup, run, status)"
     )
@@ -343,6 +469,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_web = sub.add_parser("web", help="Open the local Oksoko conversation and project panel")
     p_web.add_argument("--port", type=int, default=8765, help="Local port (default: 8765, 0: choose a free port)")
     p_web.add_argument("--open", action="store_true", help="Open the local panel in the default desktop browser")
+    p_web.add_argument(
+        "--remote-origin", metavar="https://HOST[:PORT]",
+        help="Also allow one exact private HTTPS gateway origin (tailnet or LAN reverse proxy on this host); "
+             "the panel stays bound to 127.0.0.1 and still requires the access key",
+    )
 
     p_work = sub.add_parser("work", help="Use the shared Oksoko job service without opening the web panel")
     work = p_work.add_subparsers(dest="action", required=True)
@@ -455,12 +586,68 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "handover" and not (args.plan or args.to):
+        parser.error("handover requires --to or --plan")
+    if args.command == "acp-serve" and args.project is None:
+        parser.error("acp-serve requires --project")
     if args.command == "claude-statusline":
         stdout = sys.stdout.buffer
         # Avoid a second flush at interpreter shutdown if a downstream pipe closes.
         return write_statusline(args.profile, args.passthrough, sys.stdin.buffer, getattr(stdout, "raw", stdout))
     try:
+        if has_managed_worker_marker():
+            raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "adapters":
+            _validate_adapter_arguments(args)
+        if args.command == "setup":
+            paths = engine.paths if engine is not None else resolve_paths()
+            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            _print_output(_setup_check(), args.json, _print_setup_check)
+            return 0
         project_path = (args.project or Path.cwd()).resolve()
+        if args.command == "acp-serve":
+            from oksoko.acp_bridge import OksokoACPBridge
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            if is_managed_worker_readonly(paths.db_file):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            owner = (load_external_owner_fingerprint(args.owner_key_file, project_path)
+                     if args.owner_key_file is not None else None)
+            eng = engine or OksokoEngine(paths=paths, require_existing=True, state_client="ACP")
+            eng.require_control_context()
+            OksokoACPBridge(
+                eng, bound_project_path=project_path, worker_profile=args.worker, owner_fingerprint=owner,
+            ).serve_stdio()
+            return 0
+        if args.command == "tui":
+            from oksoko.tui import run_tui
+
+            return run_tui(
+                project_path, engine=engine, once=args.once, as_json=args.json, job_id=args.job, task_id=args.task,
+            )
+        if args.command == "guardian":
+            eng = engine or OksokoEngine(immutable=True)
+            report = eng.guardian_check(project_path)
+            _print_output(report, args.json, _print_guardian)
+            return int(report["status"] == "disabled")
+        if args.command == "route":
+            def explain(reader: OksokoEngine) -> dict[str, Any]:
+                return reader.explain_route(
+                    project_path, mode=Mode(args.mode), scope=PermissionScope(args.scope), routing_policy=args.policy,
+                    model=args.model, effort=args.effort, prompt=args.prompt,
+                )
+
+            if engine is not None:
+                report = explain(engine)
+            else:
+                paths = resolve_paths()
+                with StateStore.checkpointed_read(paths.db_file, client="Route explanation"):
+                    reader = OksokoEngine(paths=paths, immutable=True)
+                    reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
+                    report = explain(reader)
+            _print_output(report, args.json, _print_route_explanation)
+            return 0
         external_owner_fingerprint = None
         if args.command in ("paths", "integrate"):
             if engine is not None:
@@ -494,24 +681,65 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 raise PolicyViolationError("--allow-workspace-write requires --allow-write")
             if args.read_only and args.allow_write:
                 raise ValueError("Cannot combine --read-only with --allow-write")
-            if _external_mcp_arguments(args) and args.allow_write:
+            external_args = _external_mcp_arguments(args)
+            if external_args and args.read_only:
+                raise ValueError("External MCP options cannot be combined with --read-only")
+            if external_args and args.allow_write:
                 raise ValueError("External MCP options require disabled legacy MCP write tools")
             if args.external_owner_key_file is not None:
-                if args.read_only:
-                    raise ValueError("--external-owner-key-file writes job state and cannot use --read-only")
                 paths = engine.paths if engine is not None else resolve_paths()
                 if is_managed_worker_readonly(paths.db_file):
                     raise PolicyViolationError("Managed workers cannot reserve external jobs")
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
+        read_only_observability = (
+            args.command == "trace"
+            or (args.command == "handover" and args.plan)
+            or (args.command == "rerun" and not args.confirm)
+            or (args.command == "logs" and (
+                args.logs_action == "export" or (args.logs_action == "prune" and not args.confirm)
+            ))
+        )
         eng = engine or OksokoEngine(
             require_existing=args.command == "mcp-serve",
-            read_only=args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None,
+            read_only=(read_only_observability or
+                       (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)),
         )
         eng.require_control_context()
+        if args.command == "artifacts":
+            if args.artifact_action == "add":
+                data = eng.register_artifact(project_path, args.path)
+            elif args.artifact_action == "list":
+                data = {"artifacts": eng.list_artifacts(project_path)}
+            else:
+                if not eng.remove_artifact(project_path, args.artifact_id):
+                    raise ValueError("Artifact not found in this project")
+                data = {"removed": args.artifact_id}
+            _print_output(data, args.json)
+            return 0
+        if args.command == "connectors":
+            _print_output({"connectors": eng.list_connectors(project_path)}, args.json)
+            return 0
+        if args.command == "memory":
+            scope = project_path if args.layer in ("workspace", "operational") or args.project is not None else None
+            if args.memory_action == "set":
+                entry = eng.set_memory(args.layer, args.entry_id, args.value, project_path=scope,
+                                       expected_version=args.expected_version)
+                _print_output({"id": entry["id"], "version": entry["version"]}, args.json)
+            elif args.memory_action == "delete":
+                eng.delete_memory(args.layer, args.entry_id, project_path=scope, confirm=args.confirm)
+                _print_output({"deleted": args.entry_id}, args.json)
+            elif args.memory_action == "export":
+                _print_output({"entries": eng.export_memory(args.layer, project_path=scope)}, args.json)
+            elif args.memory_action == "view" and args.entry_id is not None:
+                entry = eng.get_memory(args.layer, args.entry_id, project_path=scope)
+                _print_output(redact_memory_entries([entry])[0], args.json)
+            else:
+                _print_output({"entries": redact_memory_entries(eng.list_memory(args.layer, project_path=scope))}, args.json)
+            return 0
         if args.command == "web":
             from oksoko.web import serve_panel
 
-            return serve_panel(eng, args.port, open_browser=args.open)
+            return serve_panel(eng, args.port, open_browser=args.open, remote_origin=args.remote_origin)
         if args.command == "work":
             return _run_work_command(eng, args)
 
@@ -589,6 +817,27 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 return 0
 
         if args.command == "adapters":
+            if args.action == "register":
+                result = eng.register_external_plugin(
+                    args.target, executable=args.executable, confirm=args.confirm,
+                    contract_version=(
+                        ADAPTER_CONTRACT_VERSION if args.contract_version is None else args.contract_version
+                    ),
+                    declared_permissions=args.permission,
+                )
+                _print_output(result, args.json)
+                return 0
+            if args.action == "unregister":
+                _print_output(eng.unregister_external_plugin(args.target, confirm=args.confirm), args.json)
+                return 0
+            if args.action == "list":
+                plugins = eng.list_external_plugins(args.target)
+                if args.target:
+                    items = plugins or [eng.registry.describe_adapter(args.target)]
+                else:
+                    items = [eng.registry.describe_adapter(name) for name in eng.registry.names()] + plugins
+                _print_output({"adapters": items}, args.json)
+                return 0 if all(item.get("valid", True) for item in items) else 1
             if args.target:
                 items = [eng.registry.validate_adapter(args.target)]
             else:
@@ -658,6 +907,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             }
             project_settings = (
                 args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
+                args.guardian, args.routing_policy,
             )
             if worker_limits:
                 if any((*project_settings, args.agy_model, args.route_named_accounts,
@@ -701,6 +951,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 auto_resume=_parse_bool_flag(args.auto_resume) if args.auto_resume else None,
                 quota_reserves=_parse_reserves(args.reserve) if args.reserve else None,
                 max_parallel_workers=project_cap,
+                guardian_enabled=_parse_bool_flag(args.guardian) if args.guardian else None,
+                routing_policy=args.routing_policy,
             )
             data = {
                 "project_id": proj.project_id,
@@ -709,6 +961,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 "auto_resume": proj.auto_resume,
                 "quota_reserves": proj.quota_reserves,
                 "max_parallel_workers": proj.max_parallel_workers,
+                "guardian_enabled": proj.guardian_enabled,
+                "routing_policy": proj.routing_policy,
             }
             _print_output(data, args.json)
             return 0
@@ -752,10 +1006,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 subtasks=subtasks or None,
                 timeout_seconds=args.timeout,
                 model=args.model,
+                effort=args.effort,
                 working_subdir=args.subdir,
                 idempotency_key=args.idempotency_key,
                 has_external_side_effects=args.has_external_side_effects,
                 idempotent=args.idempotent,
+                include_personal_memory=args.include_personal_memory,
             )
             data = {
                 "task_id": outcome.task.task_id,
@@ -789,6 +1045,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
 
         if args.command == "handover":
+            if args.plan:
+                data = eng.plan_handover(project_path, args.to)
+                _print_output(data, args.json, lambda d: print(
+                    f"Handover targets from {d['from_provider'] or 'no current director'}: "
+                    f"{', '.join(d['eligible_targets']) or 'none'}"
+                ))
+                return 0
             data = eng.handover(project_path, args.to, reason=args.reason)
             _print_output(
                 data,
@@ -837,12 +1100,52 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "logs":
+            journal_project = None if args.all_projects else project_path
+            if args.logs_action == "export":
+                try:
+                    data = eng.export_logs(
+                        project_path=journal_project, task_id=args.task_id, since=args.since, out=args.out,
+                    )
+                except OSError as exc:
+                    raise StoreError(f"Could not write journal export: {exc}") from exc
+                _print_output(data, args.json)
+                return 0
+            if args.logs_action == "prune":
+                _print_output(
+                    eng.prune_logs(project_path=journal_project, before=args.before, confirm=args.confirm), args.json,
+                )
+                return 0
             events = eng.list_events(
-                project_path=None if args.all_projects else project_path,
+                project_path=journal_project,
                 event_type=args.event_type,
+                task_id=args.task_id,
+                session_id=args.session_id,
+                after_id=args.after_id,
                 limit=args.limit,
             )
             _print_output({"events": events}, args.json)
+            return 0
+
+        if args.command == "rerun":
+            result = eng.rerun_task(
+                args.task_id, project_path=project_path, from_checkpoint=args.from_checkpoint,
+                confirm=args.confirm, ack_replay_risk=args.ack_replay_risk,
+            )
+            if isinstance(result, dict):
+                _print_output(result, args.json)
+                return 0
+            _print_output({
+                "task_id": result.task.task_id, "rerun_of": args.task_id, "status": result.task.status.value,
+                "director": result.director_provider, "checkpoint_id": result.checkpoint_id,
+                "output": result.final_output, "worker_results": result.worker_results,
+                "needs_human_action": result.needs_human_action, "deliverable_path": result.task.deliverable_path,
+            }, args.json)
+            return 0 if result.task.status == TaskStatus.SUCCEEDED else 2
+
+        if args.command == "trace":
+            project = eng.require_project(project_path)
+            timeline = eng.get_task_timeline(project.project_id, args.task_id)
+            _print_output(timeline, args.json, lambda data: print(format_timeline(data)))
             return 0
 
         if args.command == "deliverables":
@@ -904,6 +1207,71 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         return 1
 
 
+def _validate_adapter_arguments(args: argparse.Namespace) -> None:
+    if args.action in ("register", "unregister"):
+        if not args.confirm:
+            operation = "Registering" if args.action == "register" else "Unregistering"
+            raise PolicyViolationError(f"{operation} an external adapter requires --confirm")
+        if not args.target:
+            raise ValueError(f"adapters {args.action} requires an adapter name")
+    elif args.confirm:
+        raise ValueError("--confirm requires adapters register or unregister")
+    if args.action == "register":
+        if args.executable is None:
+            raise ValueError("adapters register requires --executable")
+    elif any(value is not None for value in (args.executable, args.contract_version, args.permission)):
+        raise ValueError("--executable, --contract-version, and --permission require adapters register")
+
+
+def _setup_check() -> dict[str, Any]:
+    host = get_platform()
+    tools = {}
+    for name in _SETUP_TOOLS:
+        path = find_executable_on_path(name)
+        source = "PATH" if path else None
+        if path is None and name != "git" and (sys.platform.startswith("linux") or sys.platform == "darwin"):
+            # All three native installers place their launcher in ~/.local/bin.
+            candidate = Path.home() / ".local" / "bin" / name
+            if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
+                path, source = str(candidate), "default install"
+        tools[name] = {"status": "found" if path else "missing", "path": path, "source": source}
+    return {
+        "platform": {
+            "os": platform.system() or sys.platform,
+            "arch": host.arch,
+            "python_version": platform.python_version(),
+        },
+        "tools": tools,
+        "provider_checks": {
+            "authentication": "unchecked",
+            "billing": "unchecked",
+            "managed_readiness": "unchecked",
+        },
+    }
+
+
+def _print_guardian(report: dict[str, Any]) -> None:
+    if report["status"] == "disabled":
+        print("Project Guardian is disabled. Enable it with `oksoko config --guardian on`.")
+        return
+    print(f"Project Guardian {report['status']} ({report['checked_at']})")
+    for finding in report["findings"]:
+        details = ", ".join(f"{key}={value}" for key, value in finding.items() if key != "kind")
+        print(f"  {finding['kind']}: {details}" if details else f"  {finding['kind']}")
+    if report["manifests"]:
+        print("Manifests: " + ", ".join(report["manifests"]))
+
+
+def _print_setup_check(data: dict[str, Any]) -> None:
+    host = data["platform"]
+    print(f"Host: {host['os']} ({host['arch']}), Python {host['python_version']}")
+    for name, label in _SETUP_TOOLS.items():
+        tool = data["tools"][name]
+        detail = f" at {tool['path']} ({tool['source']})" if tool["path"] else ""
+        print(f"{label} ({name}): {tool['status']}{detail}")
+    print("Provider authentication, billing, and managed readiness: unchecked")
+
+
 def _print_doctor(data: dict[str, Any]) -> None:
     plat = data.get("platform") or {}
     print("Oksoko Doctor — Many minds. One will.")
@@ -947,6 +1315,14 @@ def _print_auth_profiles(data: dict[str, Any]) -> None:
     for profile in profiles:
         label = f" ({profile['label']})" if profile["label"] else ""
         print(f"{profile['name']}{label} [{profile['provider']}] {profile['config_root']} — {profile['root_status']}")
+
+
+def _print_route_explanation(data: dict[str, Any]) -> None:
+    print(f"Routing policy {data['effective_policy']} ({data['mode']}, {data['effective_scope']})")
+    print(data["reason"])
+    for candidate in data["candidates"]:
+        print(f"  {candidate['provider']} ({candidate['billing_class']}, {candidate['quota_pool']}): "
+              f"{candidate['admission_status']} — {candidate['note']}")
 
 
 def _print_quota(data: dict[str, Any]) -> None:

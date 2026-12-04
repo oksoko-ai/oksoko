@@ -409,6 +409,8 @@ class AgyManagedTests(unittest.TestCase):
         self.assertEqual(candidate["raw_pct"], 80)
         call, = self.turns()
         self.assertEqual(call["argv"][-3:-1], ["--model", "gemini-4-neon"])
+        attempt, = self.eng.store.list_attempts(result.task.task_id)
+        self.assertEqual((attempt["model"], attempt["effort"]), ("gemini-4-neon", None))
 
     def test_default_model_routes_after_known_codex_capacity(self):
         self.routing_project(model="default")

@@ -1,6 +1,6 @@
 # Oksoko Universal Agent Adapter SDK (`v1.0` Contract)
 
-Oksoko Core is provider-independent and agent-agnostic. Claude Code and OpenAI Codex are the two managed v0.1 providers. The built-in Antigravity adapter is discovery-only and outside managed admission. Third-party trust and capability declarations remain separate from billing evidence. A provider-independent external Director is future research.
+Oksoko Core manages Claude Code, OpenAI Codex, and Antigravity under per-provider admission rules. The [local External Director](design/EXTERNAL_DIRECTOR.md) can dispatch a scoped read-only job to an approved profile. Third-party registration, capability declarations, and billing admission are separate checks.
 
 ## 1. Core Domain Separation
 
@@ -57,6 +57,18 @@ Core enforces capabilities automatically:
 - **Process isolation.** The registry rejects in-process adapters that declare `requires_process_isolation=True`. The bundled offline pilot has a compatible host proxy. Its opt-in enables only the shipped peer. Explicit registration opt-in for other adapters is subject to the existing managed billing policy.
 - **Fault Isolation:** `AdapterRegistry.safe_discover()`, `safe_probe_quota()`, `safe_capabilities()`, and `OksokoEngine._safe_execute_adapter()` isolate adapter exceptions so a failing adapter cannot crash Core or block healthy adapters.
 
+### Local external adapter registrations
+
+```sh
+oksoko adapters register my-adapter --executable /absolute/path/to/my-adapter --permission workspace_read --confirm
+oksoko adapters list --json
+oksoko adapters unregister my-adapter --confirm
+```
+
+Registration and removal require operator context and `--confirm`. Use a readable regular file with an absolute, symlink-free path. The contract version defaults to `1.0`. Repeat `--permission` to declare any of `subprocess`, `workspace_read`, `workspace_write`, and `network`.
+
+Oksoko stores the descriptor and the approved SHA-256 digest in global configuration. Registration and listing only read plugin files as bytes. Permissions are metadata, and registered descriptors are for inspection only. If the executable changes or becomes inaccessible, the listing reports `digest_verified: false`. To approve new bytes, remove the registration and register the executable again with `--confirm`.
+
 ## 5. Planned Future Adapters (Post-v0.1)
 
 The SDK is prepared for future community or official adapters including: Kimi Code CLI, DeepSeek (via compatible coding CLI), OpenCode, Qwen Code, Gemini CLI, Aider, Hermes Agent (optional), Ollama local agents, OpenAI-compatible API agents, ACP agents, MCP-exposed agents, and custom user agents.
@@ -70,6 +82,38 @@ Every adapter should be verified independently against:
 4. Quota exhaustion failover + shared Quota Pool non-duplication
 5. Quota Reserve enforcement (normal vs critical priority)
 6. Fault isolation & disable/enable lifecycle
+
+### Offline compatibility kit
+
+`oksoko.adapter_kit` ships with Oksoko. It provides standard-library `unittest` checks that run your adapter fixture through the real `AdapterRegistry`. The checks confirm that:
+
+- an adapter with explicit opt-in registers as untrusted and stays enabled;
+- the registry refuses the adapter without opt-in, and refuses an incompatible contract major version, before any discovery or execution method runs;
+- the declared contract versions and capability values are valid;
+- discovery passes `validate_adapter()`;
+- a neighbouring fixture whose discovery always fails does not disable or hide your adapter.
+
+Use static fixtures for `discover()` and `capabilities()`. Their code runs inside the test process. The kit invokes registration and discovery methods and leaves command construction and execution to separate tests.
+
+Run the bundled fake adapter example from an installed Oksoko or a source checkout (`PYTHONPATH=src`):
+
+```sh
+python3 -m unittest -v oksoko.adapter_kit.example
+```
+
+For your own adapter, add a test module to your project:
+
+```python
+import unittest
+from oksoko.adapter_kit import AdapterContractChecks
+from my_adapter import MyAdapter
+
+class MyAdapterContract(AdapterContractChecks, unittest.TestCase):
+    def make_adapter(self):
+        return MyAdapter()  # a fresh, offline instance on every call
+```
+
+Then run `python3 -m unittest discover -s tests -v` in your project. To use the example as a template, print its location with `python3 -c "import oksoko.adapter_kit.example as m; print(m.__file__)"` and copy the file.
 
 Discovery output includes `billing_mode`, `billing_evidence` and `billing_provenance`. Known paid evidence always blocks dispatch. The host treats a subscription claim from external adapter code as unverified. Registration trust and billing approval are separate checks.
 

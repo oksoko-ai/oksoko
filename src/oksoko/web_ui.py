@@ -1,59 +1,66 @@
 """Packaged browser assets for the standard-library panel."""
 
-HTML = """<!doctype html>
+from oksoko.panel_i18n import localize_html
+
+HTML = localize_html("""<!doctype html>
 <html lang="tr">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Projeler · Oksoko</title>
+  <title data-i18n="panel.projects_title">{{panel.projects_title}}</title>
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/panel.css">
+  <script src="/panel-i18n.js" defer></script>
   <script src="/panel.js" defer></script>
 </head>
 <body>
-  <header><h1>Oksoko</h1><a href="/">Sohbete dön</a><button id="lock" type="button" hidden>Kilitle</button></header>
+  <header><h1>Oksoko</h1><a href="/"><span data-i18n="panel.back_to_chat">{{panel.back_to_chat}}</span></a><button id="lock" type="button" hidden data-i18n="panel.lock">{{panel.lock}}</button></header>
   <main>
     <form id="unlock">
-      <label for="key">Erişim anahtarı</label>
-      <p>Terminalde <code>oksoko web</code> komutunun gösterdiği dosyadaki anahtarı gir.</p>
+      <label for="key" data-i18n="panel.access_key">{{panel.access_key}}</label>
+      <p data-i18n="panel.access_help">{{panel.access_help}}</p>
       <input id="key" type="password" required maxlength="64" autocomplete="off" spellcheck="false">
-      <button>Paneli aç</button>
+      <button data-i18n="panel.open_panel">{{panel.open_panel}}</button>
     </form>
     <p id="notice" role="status"></p>
     <div id="panel" hidden>
+      <section>{preferences}</section>
       <section>
-        <label for="projects">Proje</label>
+        <label for="projects" data-i18n="panel.project">{{panel.project}}</label>
         <select id="projects" aria-describedby="project-path"></select>
         <p id="project-path"></p>
         <form id="queue" hidden>
-          <label for="provider">Başlangıç ajanı</label>
-          <select id="provider"></select>
-          <label for="prompt">Tek ajanla salt okunur iş</label>
-          <textarea id="prompt" required maxlength="2000" rows="4" placeholder="Oksoko neyi incelesin?"></textarea>
-          <button id="submit">İşi sıraya al</button>
-          <p>Her ajan denemesi en fazla 2 dakika sürer. Panel sunucusu durduğunda sıradaki işler silinir.</p>
+          <div data-expert hidden>
+            <label for="provider" data-i18n="panel.starting_agent">{{panel.starting_agent}}</label>
+            <select id="provider"></select>
+          </div>
+          <label for="prompt" data-i18n="panel.read_only_job">{{panel.read_only_job}}</label>
+          <textarea id="prompt" required maxlength="2000" rows="4" data-i18n-placeholder="panel.project_prompt" placeholder="{{panel.project_prompt}}"></textarea>
+          <button id="submit" data-i18n="panel.queue_job">{{panel.queue_job}}</button>
+          <p data-i18n="panel.queue_help">{{panel.queue_help}}</p>
           <p id="queue-message" role="status"></p>
         </form>
       </section>
       <section aria-labelledby="jobs-title">
-        <h2 id="jobs-title">Proje işleri</h2>
+        <h2 id="jobs-title"><span data-i18n="panel.project_jobs">{{panel.project_jobs}}</span></h2>
         <p id="queue-state"></p>
         <div id="jobs"></div>
       </section>
-      <section aria-labelledby="quota-title">
+      <section aria-labelledby="quota-title" data-expert hidden>
         <div class="quota-heading">
-          <h2 id="quota-title">Ajan kotaları</h2>
-          <button id="quota-refresh" type="button">Güncelle</button>
+          <h2 id="quota-title"><span data-i18n="panel.quotas">{{panel.quotas}}</span></h2>
+          <button id="quota-refresh" type="button" data-i18n="panel.update">{{panel.update}}</button>
         </div>
-        <p id="quota-status">Kayıtlı son ölçümler gösteriliyor.</p>
+        <p id="quota-status">{{panel.last_observations}}</p>
         <p id="quota-message" role="status"></p>
         <ul id="quotas"></ul>
+        <div id="project-expert"></div>
       </section>
     </div>
   </main>
 </body>
 </html>
-""".encode("utf-8")
+""")
 
 CSS = b"""
 :root { font: 16px/1.5 system-ui, sans-serif; background: var(--paper); color: var(--ink); }
@@ -106,18 +113,6 @@ const quotaMessage = element('quota-message');
 const queueMessage = element('queue-message');
 const active = new Set(['starting', 'leased', 'running']);
 const waiting = new Set(['queued', 'pending', 'paused_quota', 'blocked', 'needs_review']);
-const labels = {
-  starting: 'Başlıyor', leased: 'Başlıyor', running: 'Çalışıyor', queued: 'Sırada',
-  pending: 'Bekliyor', paused_quota: 'Kota bekliyor', blocked: 'Engellendi',
-  needs_review: 'İnceleme bekliyor', succeeded: 'Tamamlandı', failed: 'Tamamlanamadı', canceled: 'Durduruldu'
-};
-const quotaLabels = {
-  available: 'Kullanılabilir', limited: 'Sınırlı', exhausted: 'Kota doldu', stale: 'Eski ölçüm',
-  unknown: 'Kota bilgisi yok', auth_required: 'Oturum açılması gerekiyor', offline: 'Çevrimdışı'
-};
-const modelGroups = new Map([['Gemini Models', 'Gemini modelleri'], ['Claude and GPT models', 'Claude ve GPT modelleri']]);
-const percent = new Intl.NumberFormat('tr-TR', {style: 'percent', maximumFractionDigits: 1});
-const dateTime = new Intl.DateTimeFormat('tr-TR', {dateStyle: 'short', timeStyle: 'short'});
 let token = '';
 const storageKey = 'oksoko.access_key';
 
@@ -134,6 +129,7 @@ function storedKey(value) {
 let catalog = [];
 let generation = 0;
 let previousState = '';
+let renderedState = null;
 let timer;
 
 function node(tag, text, className) {
@@ -145,8 +141,8 @@ function node(tag, text, className) {
 
 async function request(path, job) {
   const target = new URL(path, location.href);
-  if (target.origin !== location.origin) throw new Error('İstek adresi panelle eşleşmiyor.');
-  const headers = {Authorization: 'Bearer ' + token};
+  if (target.origin !== location.origin) throw new Error(t('error.target'));
+  const headers = {Authorization: 'Bearer ' + token, ...panelLocale.headers()};
   // CORS mode keeps Origin on same-origin POST requests with no-referrer.
   const options = {headers, credentials: 'omit', cache: 'no-store', redirect: 'error', mode: 'cors'};
   if (job !== undefined) {
@@ -157,50 +153,49 @@ async function request(path, job) {
   try {
     response = await fetch(target, options);
   } catch {
-    throw new Error('Panele ulaşılamadı. Tekrar dene.');
+    throw new Error(t('error.unreachable'));
   }
   const value = await response.json().catch(() => null);
   if (!response.ok || !value) {
-    const errors = {
-      400: 'İstek geçersiz. Girilen bilgileri kontrol et.',
-      401: 'Erişim anahtarını kontrol et. Gerekirse paneli kilitleyip yeniden aç.',
-      403: 'İstek panel tarafından reddedildi.',
-      404: 'Proje kaydı bulunamadı.',
-      409: 'Kotalar zaten güncelleniyor.',
-      503: 'İş sırası dolu veya panel kapanıyor. Biraz sonra tekrar dene.'
-    };
-    throw new Error(errors[response.status] || 'İşlem tamamlanamadı. Tekrar dene.');
+    throw new Error(value?.error || t('error.action'));
   }
   return value;
 }
 
 function localDate(value) {
   const time = value ? Date.parse(value) : NaN;
-  return Number.isNaN(time) ? '' : dateTime.format(time);
+  return Number.isNaN(time) ? '' : panelLocale.date(time);
 }
 
 function render(state) {
   const encoded = JSON.stringify(state);
   if (encoded === previousState) return;
   previousState = encoded;
+  renderedState = state;
   const opened = new Set(Array.from(jobs.querySelectorAll('details[open]'), row => row.dataset.id));
   jobs.replaceChildren();
   const running = state.jobs.filter(job => active.has(job.status));
   const queued = state.jobs.filter(job => waiting.has(job.status));
   const finished = state.jobs.filter(job => !active.has(job.status) && !waiting.has(job.status));
   element('queue-state').textContent = state.jobs.length
-    ? `${running.length} çalışıyor · ${queued.length} bekliyor veya engellendi` : '';
+    ? t('panel.queue_counts', {running: running.length, queued: queued.length}) : '';
   if (!state.jobs.length) jobs.append(node('p', projects.value
-    ? 'Bu projede henüz iş yok.' : 'Proje işlerini görmek için bir proje seç.'));
+    ? t('panel.project_empty') : t('panel.select_project')));
   for (const job of [...running, ...queued, ...finished]) {
     const row = node('details', '');
     row.dataset.id = job.id;
     row.open = opened.has(job.id);
     const summary = node('summary', '');
-    summary.append(node('span', labels[job.status] || 'Durum bilinmiyor', 'status'), job.title || job.id);
+    summary.append(node('span', t('status.' + job.status, {}, t('status.unknown')), 'status'), job.title || job.id);
     row.append(summary);
-    row.append(node('p', [job.provider, localDate(job.updated_at), job.id].filter(Boolean).join(' · ')));
-    if (job.next_retry_at) row.append(node('p', 'Sonraki deneme ' + localDate(job.next_retry_at)));
+    const metadata = [localDate(job.updated_at)];
+    if (panelLocale.expert) {
+      metadata.push(job.provider, job.id);
+      if (job.model) metadata.push(t('panel.model') + ' · ' + job.model);
+      if (job.effort) metadata.push(t('panel.effort') + ' · ' + job.effort);
+    }
+    if (metadata.some(Boolean)) row.append(node('p', metadata.filter(Boolean).join(' · ')));
+    if (job.next_retry_at) row.append(node('p', t('panel.next_attempt', {date: localDate(job.next_retry_at)})));
     if (job.error) row.append(node('pre', job.error));
     if (job.result) row.append(node('pre', job.result));
     jobs.append(row);
@@ -209,47 +204,54 @@ function render(state) {
 }
 
 function renderQuotas(state) {
+  if (!panelLocale.expert) return;
   quotas.replaceChildren();
   for (const quota of state.quotas) {
-    const name = quota.name.split(' · ').map(value => modelGroups.get(value) ?? value).join(' · ');
-    const fields = [name, quotaLabels[quota.status] || quotaLabels.unknown];
-    if (quota.remaining_pct !== null) fields.push(`${percent.format(quota.remaining_pct / 100)} kaldı`);
+    const name = quota.name.split(' · ').map(value => panelLocale.quotaName(value)).join(' · ');
+    const fields = [name, t('quota.' + quota.status, {}, t('quota.unknown'))];
+    if (quota.remaining_pct !== null) fields.push(t('panel.remaining', {percent: panelLocale.percent(quota.remaining_pct)}));
     const reset = localDate(quota.reset_at);
-    if (reset) fields.push(`Yenilenme ${reset}`);
+    if (reset) fields.push(t('panel.reset', {date: reset}));
     quotas.append(node('li', fields.join(' · ')));
   }
-  if (!state.quotas.length) quotas.append(node('li', 'Ajan listesi boş.'));
+  if (!state.quotas.length) quotas.append(node('li', t('panel.no_agents')));
   element('quota-status').textContent = state.clock_skew_suspected
-    ? 'Kota ölçümlerinin saatinde tutarsızlık olabilir.' : 'Kayıtlı son ölçümler gösteriliyor.';
+    ? t('panel.clock_skew') : t('panel.last_observations');
+  panelLocale.renderExpert(element('project-expert'), state.expert);
 }
 
 async function refresh(current) {
   if (current !== generation || !token) return;
   const project = projects.value;
+  const locale = panelLocale.catalog;
   try {
     const state = await request(project ? '/api/projects/' + encodeURIComponent(project) : '/api/quota');
-    if (current !== generation) return;
+    if (current !== generation || locale !== panelLocale.catalog) return;
     render({jobs: [], ...state});
     notice.textContent = '';
   } catch (error) {
-    if (current === generation) notice.textContent = error.message;
+    if (current === generation && locale === panelLocale.catalog) notice.textContent = error.message;
   } finally {
-    if (current === generation) timer = setTimeout(() => refresh(current), project ? 2000 : 10000);
+    if (current === generation && locale === panelLocale.catalog) {
+      timer = setTimeout(() => refresh(current), project ? 2000 : 10000);
+    }
   }
 }
 
 function selectProject() {
   clearTimeout(timer);
   previousState = '';
+  renderedState = null;
   jobs.replaceChildren();
   quotas.replaceChildren();
+  element('project-expert').replaceChildren();
   element('queue-state').textContent = '';
-  element('quota-status').textContent = 'Kota bilgisi yükleniyor…';
+  element('quota-status').textContent = t('panel.loading_quota');
   quotaMessage.textContent = '';
   queueMessage.textContent = '';
   const project = catalog.find(project => project.id === projects.value);
-  element('project-path').textContent = project?.path || 'Proje listesi boş. Projesiz iş başlatmak için sohbete dön.';
-  provider.replaceChildren(new Option('Oksoko seçsin', ''),
+  element('project-path').textContent = project?.path || t('panel.empty_projects');
+  provider.replaceChildren(new Option(t('workflow.auto'), ''),
     ...(project?.providers || []).map(name => new Option(name, name)));
   queue.hidden = !project;
   projects.disabled = !project;
@@ -262,10 +264,11 @@ async function unlockPanel(accessKey) {
   key.value = '';
   try {
     const data = await request('/api/projects');
+    panelLocale.apply(await request('/api/ui/preferences'));
     catalog = data.projects;
     storedKey(token);
     projects.replaceChildren(...(catalog.length
-      ? catalog.map(project => new Option(project.name, project.id)) : [new Option('Proje eklenmemiş', '')]));
+      ? catalog.map(project => new Option(project.name, project.id)) : [new Option(t('panel.no_projects'), '')]));
     unlock.hidden = true;
     panel.hidden = false;
     lock.hidden = false;
@@ -289,6 +292,29 @@ unlock.addEventListener('submit', event => {
 const previousKey = storedKey();
 if (/^[a-f0-9]{64}$/.test(previousKey)) void unlockPanel(previousKey);
 
+function redrawPreferences() {
+  clearTimeout(timer);
+  if (provider.options.length) provider.options[0].textContent = t('workflow.auto');
+  if (!catalog.length) {
+    projects.options[0].textContent = t('panel.no_projects');
+    element('project-path').textContent = t('panel.empty_projects');
+  }
+  previousState = '';
+  if (renderedState) render(renderedState);
+  void refresh(generation);
+}
+
+panelLocale.bind(request, redrawPreferences, () => generation);
+window.addEventListener('pageshow', event => {
+  if (!event.persisted || !token) return;
+  const current = generation;
+  void request('/api/ui/preferences').then(preferences => {
+    if (current !== generation || (preferences.lang === panelLocale.language && preferences.mode === panelLocale.mode)) return;
+    panelLocale.apply(preferences);
+    redrawPreferences();
+  }).catch(() => {});
+});
+
 lock.addEventListener('click', () => {
   clearTimeout(timer);
   generation++;
@@ -296,8 +322,9 @@ lock.addEventListener('click', () => {
   storedKey('');
   catalog = [];
   previousState = '';
+  renderedState = null;
   for (const item of [jobs, quotas, projects, provider, element('project-path'), element('queue-state'),
-                      notice, queueMessage, quotaMessage]) item.replaceChildren();
+                      element('project-expert'), notice, queueMessage, quotaMessage]) item.replaceChildren();
   prompt.value = '';
   panel.hidden = true;
   lock.hidden = true;
@@ -313,12 +340,12 @@ quotaRefresh.addEventListener('click', async () => {
   const current = generation;
   const project = projects.value;
   quotaRefresh.disabled = true;
-  quotaMessage.textContent = 'Kotalar kontrol ediliyor…';
+  quotaMessage.textContent = t('panel.checking_quotas');
   try {
     const state = await request('/api/quota', project ? {project_id: project} : {});
     if (current !== generation) return;
     renderQuotas(state);
-    quotaMessage.textContent = 'Kota kontrolü tamamlandı.';
+    quotaMessage.textContent = t('panel.quotas_checked');
   } catch (error) {
     if (current === generation) quotaMessage.textContent = error.message;
   } finally {
@@ -333,11 +360,11 @@ queue.addEventListener('submit', async event => {
   submit.disabled = true;
   try {
     const job = {project_id: projects.value, prompt: text};
-    if (provider.value) job.provider = provider.value;
+    if (panelLocale.expert && provider.value) job.provider = provider.value;
     await request('/api/jobs', job);
     if (current !== generation) return;
     if (prompt.value === text) prompt.value = '';
-    queueMessage.textContent = 'İş sıraya alındı.';
+    queueMessage.textContent = t('panel.job_queued');
   } catch (error) {
     if (current === generation) queueMessage.textContent = error.message;
   } finally {

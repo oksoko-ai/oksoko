@@ -1,5 +1,6 @@
 """Packaged assets for the project-free conversation screen."""
 
+from oksoko.panel_i18n import localize_html
 from oksoko.web_theme import THEME_CSS
 
 _HTML = """<!doctype html>
@@ -11,78 +12,79 @@ _HTML = """<!doctype html>
   <link rel="icon" href="/oksoko-symbol.png" type="image/png">
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/chat.css">
+  <script src="/panel-i18n.js" defer></script>
   <script src="/chat.js" defer></script>
 </head>
 <body>
-  <noscript><p>Sohbeti açmak için JavaScript’i etkinleştir.</p></noscript>
+  <noscript><p data-i18n="panel.enable_js">{{panel.enable_js}}</p></noscript>
   <main id="locked" class="locked" hidden>
     <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="36"> Oksoko</div>
-    <h1>Sohbetin kilidini aç</h1>
+    <h1 data-i18n="panel.unlock_chat">{{panel.unlock_chat}}</h1>
     <form id="unlock-form">
-      <label for="access-key">Erişim anahtarı</label>
-      <p id="key-help">Terminalde <code>oksoko web</code> komutunun gösterdiği dosyadaki anahtarı gir.</p>
+      <label for="access-key" data-i18n="panel.access_key">{{panel.access_key}}</label>
+      <p id="key-help" data-i18n="panel.access_help">{{panel.access_help}}</p>
       <input id="access-key" type="password" maxlength="64" required autocomplete="off"
-        autocapitalize="none" spellcheck="false" aria-describedby="key-help">
-      <button class="primary" id="unlock-button">Kilidi aç</button>
+         autocapitalize="none" spellcheck="false" aria-describedby="key-help">
+      <button class="primary" id="unlock-button" data-i18n="panel.unlock">{{panel.unlock}}</button>
     </form>
     <p id="unlock-note" class="error" role="alert"></p>
   </main>
-  <p id="checking" class="checking" role="status" hidden>Erişim denetleniyor…</p>
+  <p id="checking" class="checking" role="status" hidden data-i18n="panel.checking_access">{{panel.checking_access}}</p>
 
   <div id="app" class="shell" hidden>
     <header class="top">
       <button id="menu" class="outline" type="button" aria-expanded="false"
-        aria-controls="sidebar">Menü</button>
-      <span id="current-title">Yeni sohbet</span>
+         aria-controls="sidebar">{{panel.menu}}</button>
+      <span id="current-title">{{panel.new_chat}}</span>
       <img class="top-mark" src="/oksoko-symbol.png" alt="Oksoko" width="24" height="28">
     </header>
-    <aside id="sidebar" class="sidebar" aria-label="Oksoko menüsü">
+    <aside id="sidebar" class="sidebar" data-i18n-aria-label="panel.sidebar" aria-label="{{panel.sidebar}}">
       <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="36"> Oksoko</div>
       <button id="new-chat" class="primary" type="button">
-        <span aria-hidden="true">+</span> Yeni sohbet
+        <span aria-hidden="true">+</span> <span data-i18n="panel.new_chat">{{panel.new_chat}}</span>
       </button>
-      <button id="open-work" class="outline" type="button">İşler <span id="active-count" hidden></span></button>
+      <button id="open-work" class="outline" type="button"><span data-i18n="panel.jobs">{{panel.jobs}}</span> <span id="active-count" hidden></span></button>
       <nav class="history" aria-labelledby="history-title">
         <div class="history-head">
-          <h2 id="history-title">Sohbet geçmişi</h2>
-          <button id="refresh-history" type="button" aria-label="Sohbet geçmişini yenile">Yenile</button>
+          <h2 id="history-title"><span data-i18n="panel.history">{{panel.history}}</span></h2>
+          <button id="refresh-history" type="button" data-i18n-aria-label="panel.refresh_history" aria-label="{{panel.refresh_history}}" data-i18n="panel.refresh">{{panel.refresh}}</button>
         </div>
         <ul id="history-list"></ul>
         <p id="history-note" role="status"></p>
       </nav>
       <div class="side-foot">
-        <button id="open-settings" type="button">Ayarlar</button>
+        <button id="open-settings" type="button" data-i18n="panel.settings">{{panel.settings}}</button>
       </div>
     </aside>
 
     <main class="main">
-      <section id="chat-view" class="chat" aria-label="Sohbet">
+      <section id="chat-view" class="chat" data-i18n-aria-label="panel.chat" aria-label="{{panel.chat}}">
         <div id="welcome" class="welcome column">
-          <h1>Bugün ne konuşalım?</h1>
-          <p>Aklındakini kendi kelimelerinle yaz.</p>
+          <h1 data-i18n="panel.welcome">{{panel.welcome}}</h1>
+          <p data-i18n="panel.welcome_help">{{panel.welcome_help}}</p>
         </div>
         <div id="transcript" class="transcript" hidden>
           <div id="thread" class="thread column" role="region" tabindex="0"
-            aria-label="Sohbet mesajları"></div>
-          <div id="chat-work" class="column work-list" aria-label="Bu sohbetteki işler" hidden></div>
+             data-i18n-aria-label="panel.messages" aria-label="{{panel.messages}}"></div>
+          <div id="chat-work" class="column work-list" data-i18n-aria-label="panel.chat_jobs" aria-label="{{panel.chat_jobs}}" hidden></div>
         </div>
         <div class="compose-area">
           <div class="column">
             <form id="composer" class="composer">
-              <label class="sr-only" for="draft">Mesajın</label>
-              <textarea id="draft" rows="2" placeholder="Oksoko’ya yaz…"></textarea>
+              <label class="sr-only" for="draft" data-i18n="panel.your_message">{{panel.your_message}}</label>
+              <textarea id="draft" rows="2" data-i18n-placeholder="panel.draft" placeholder="{{panel.draft}}"></textarea>
               <div class="compose-tools">
                 <p id="send-status" role="status"></p>
-                <button type="button" class="outline" id="start-work">İş ver</button>
-                <button class="primary" id="send">Gönder <span aria-hidden="true">↑</span></button>
+                <button type="button" class="outline" id="start-work" data-i18n="panel.start_work">{{panel.start_work}}</button>
+                <button class="primary" id="send"><span data-i18n="panel.send">{{panel.send}}</span> <span aria-hidden="true">↑</span></button>
               </div>
               <p id="chat-error" class="error" role="alert"></p>
             </form>
-            <div id="examples" class="examples" role="group" aria-label="Sohbet örnekleri">
+            <div id="examples" class="examples" role="group" data-i18n-aria-label="panel.examples" aria-label="{{panel.examples}}">
               <button type="button" class="outline"
-                data-prompt="Bir buluşmayı ertelemek için kısa ve kibar bir mesaj yazmama yardım et.">Mesaj yazmama yardım et</button>
+                 data-i18n-data-prompt="panel.message_prompt" data-prompt="{{panel.message_prompt}}" data-i18n="panel.message_example">{{panel.message_example}}</button>
               <button type="button" class="outline"
-                data-prompt="Hafta sonu için dinlenmeye de zaman bırakan bir plan yapmama yardım et.">Hafta sonunu planlayalım</button>
+                 data-i18n-data-prompt="panel.weekend_prompt" data-prompt="{{panel.weekend_prompt}}" data-i18n="panel.weekend_example">{{panel.weekend_example}}</button>
             </div>
           </div>
         </div>
@@ -90,81 +92,114 @@ _HTML = """<!doctype html>
 
       <section id="work-view" class="settings work-view column" aria-labelledby="work-title" hidden>
         <header class="work-heading">
-          <div><h1 id="work-title" tabindex="-1">İşler</h1><p id="work-summary" role="status"></p></div>
-          <button id="work-new" type="button" class="primary">Yeni iş</button>
+          <div><h1 id="work-title" tabindex="-1" data-i18n="panel.jobs">{{panel.jobs}}</h1><p id="work-summary" role="status"></p></div>
+          <button id="work-new" type="button" class="primary" data-i18n="panel.new_job">{{panel.new_job}}</button>
         </header>
         <p id="work-note" class="error" role="alert"></p>
         <div id="work-list" class="work-list"></div>
       </section>
 
       <section id="settings" class="settings column" aria-labelledby="settings-title" hidden>
-        <h1 id="settings-title" tabindex="-1">Ayarlar</h1>
+        <h1 id="settings-title" tabindex="-1" data-i18n="panel.settings">{{panel.settings}}</h1>
+        <section class="setting">
+          {preferences}
+        </section>
+        <section id="onboarding" class="setting onboarding" aria-labelledby="onboarding-title">
+          <h2 id="onboarding-title"><span data-i18n="onboarding.title">{{onboarding.title}}</span></h2>
+          <p data-i18n="onboarding.help">{{onboarding.help}}</p>
+          <p class="note" data-i18n="onboarding.credentials">{{onboarding.credentials}}</p>
+          <p id="onboarding-note" role="status"></p>
+          <div id="onboarding-tools"></div>
+          <fieldset id="onboarding-providers" hidden>
+            <legend data-i18n="onboarding.providers">{{onboarding.providers}}</legend>
+            <ul id="onboarding-provider-list"></ul>
+          </fieldset>
+          <div id="onboarding-form" hidden>
+            <label for="onboarding-policy" data-i18n="onboarding.routing_policy">{{onboarding.routing_policy}}</label>
+            <select id="onboarding-policy"></select>
+            <label for="onboarding-folder" data-i18n="onboarding.folder">{{onboarding.folder}}</label>
+            <input id="onboarding-folder" type="text" maxlength="1024" autocomplete="off" spellcheck="false">
+            <p class="note" data-i18n="onboarding.folder_help">{{onboarding.folder_help}}</p>
+            <label for="onboarding-type" data-i18n="onboarding.workspace_type">{{onboarding.workspace_type}}</label>
+            <select id="onboarding-type"></select>
+            <label class="check"><input id="onboarding-preview" type="checkbox"> <span data-i18n="onboarding.integration_preview">{{onboarding.integration_preview}}</span></label>
+            <button id="onboarding-plan" class="outline" type="button" data-i18n="onboarding.plan">{{onboarding.plan}}</button>
+          </div>
+          <div id="onboarding-review" hidden>
+            <ul id="onboarding-changes"></ul>
+            <p class="note" data-i18n="onboarding.native_unchanged">{{onboarding.native_unchanged}}</p>
+            <p id="onboarding-digest" class="note" data-expert hidden></p>
+            <pre id="onboarding-snippets" hidden></pre>
+            <button id="onboarding-apply" type="button" data-i18n="onboarding.apply">{{onboarding.apply}}</button>
+          </div>
+          <button id="onboarding-check" class="outline" type="button" data-i18n="onboarding.check">{{onboarding.check}}</button>
+        </section>
         <section class="setting" aria-labelledby="services-title">
-          <h2 id="services-title">Sohbet hizmetleri</h2>
+          <h2 id="services-title"><span data-i18n="panel.services">{{panel.services}}</span></h2>
           <p id="service-status" role="status"></p>
-          <ul id="providers" hidden></ul>
-          <button id="refresh-status" class="outline" type="button">Durumu yenile</button>
+          <div id="chat-expert" data-expert hidden></div>
+          <button id="refresh-status" class="outline" type="button" data-i18n="panel.refresh_status">{{panel.refresh_status}}</button>
         </section>
         <section class="setting" aria-labelledby="projects-title">
-          <h2 id="projects-title">Projeler</h2>
-          <a href="/projects">Proje panelini aç</a>
+          <h2 id="projects-title"><span data-i18n="panel.projects">{{panel.projects}}</span></h2>
+          <a href="/projects"><span data-i18n="panel.open_projects">{{panel.open_projects}}</span></a>
         </section>
         <section class="setting" aria-labelledby="access-title">
-          <h2 id="access-title">Erişim</h2>
-          <button id="lock" class="outline" type="button">Kilitle</button>
+          <h2 id="access-title"><span data-i18n="panel.access">{{panel.access}}</span></h2>
+          <button id="lock" class="outline" type="button" data-i18n="panel.lock">{{panel.lock}}</button>
         </section>
-        <button id="back-chat" type="button">Sohbete dön</button>
+        <button id="back-chat" type="button" data-i18n="panel.back_to_chat">{{panel.back_to_chat}}</button>
       </section>
     </main>
     <dialog id="work-dialog" class="work-dialog" aria-labelledby="work-dialog-title">
       <form id="work-form">
-        <h1 id="work-dialog-title">Oksoko’ya iş ver</h1>
-        <label for="work-draft">Ne yapılmasını istiyorsun?</label>
-        <textarea id="work-draft" rows="4" placeholder="Örneğin iki yaklaşımı karşılaştır ve bir rapor hazırla." required></textarea>
-        <label for="work-mode">Çalışma biçimi</label>
+        <h1 id="work-dialog-title" data-i18n="panel.assign">{{panel.assign}}</h1>
+        <label for="work-draft" data-i18n="panel.work_prompt">{{panel.work_prompt}}</label>
+        <textarea id="work-draft" rows="4" data-i18n-placeholder="panel.work_example" placeholder="{{panel.work_example}}" required></textarea>
+        <label for="work-mode" data-i18n="panel.workflow">{{panel.workflow}}</label>
         <select id="work-mode">
-          <option value="analysis">Analiz ekibi</option>
-          <option value="auto">Oksoko seçsin</option>
-          <option value="council">Farklı görüşleri topla · Council</option>
-          <option value="court">Yanıtı bağımsız değerlendir · Court</option>
-          <option value="tournament">İki çözümü karşılaştır · Tournament</option>
-          <option value="shadow">Riskleri gözden geçir · Shadow Agent</option>
-          <option value="autopilot">Bir saate planla · Autopilot</option>
+          <option value="analysis" data-i18n="workflow.analysis">{{workflow.analysis}}</option>
+          <option value="auto" data-i18n="workflow.auto">{{workflow.auto}}</option>
+          <option value="council" data-i18n="workflow.council">{{workflow.council}}</option>
+          <option value="court" data-i18n="workflow.court">{{workflow.court}}</option>
+          <option value="tournament" data-i18n="workflow.tournament">{{workflow.tournament}}</option>
+          <option value="shadow" data-i18n="workflow.shadow">{{workflow.shadow}}</option>
+          <option value="autopilot" data-i18n="workflow.autopilot">{{workflow.autopilot}}</option>
         </select>
         <p id="mode-detail" class="work-muted"></p>
-        <label for="work-folder">Proje veya klasör (isteğe bağlı)</label>
+        <label for="work-folder" data-i18n="panel.optional_folder">{{panel.optional_folder}}</label>
         <select id="work-folder" aria-describedby="work-folder-path">
-          <option value="">Klasör seçmeden devam et</option>
+          <option value="" data-i18n="panel.no_folder">{{panel.no_folder}}</option>
         </select>
         <div class="work-actions">
-          <button id="work-folder-up" type="button" class="outline" hidden>Üst klasör</button>
-          <button id="work-folder-down" type="button" class="outline" hidden>Alt klasörler</button>
+          <button id="work-folder-up" type="button" class="outline" hidden data-i18n="panel.parent_folder">{{panel.parent_folder}}</button>
+          <button id="work-folder-down" type="button" class="outline" hidden data-i18n="panel.subfolders">{{panel.subfolders}}</button>
         </div>
         <p id="work-folder-path" class="work-muted" aria-live="polite"></p>
         <div id="work-schedule" hidden>
-          <label for="work-time">Çalışma zamanı (bu cihazın saati)</label>
+          <label for="work-time" data-i18n="panel.run_time">{{panel.run_time}}</label>
           <input type="datetime-local" id="work-time">
         </div>
         <div class="work-file">
-          <label for="work-file">Dosya ekle (isteğe bağlı)</label>
+          <label for="work-file" data-i18n="panel.optional_file">{{panel.optional_file}}</label>
           <input type="file" id="work-file" accept=".txt,.md,.csv,.json,.log,.png,.jpg,.jpeg,.webp">
-          <button type="button" id="work-remove-file" class="outline" hidden>Kaldır</button>
-          <p class="work-muted">Metin dosyası veya 2 MB’a kadar PNG, JPEG, WebP.</p>
+          <button type="button" id="work-remove-file" class="outline" hidden data-i18n="panel.remove">{{panel.remove}}</button>
+          <p class="work-muted" data-i18n="panel.attachment_help">{{panel.attachment_help}}</p>
         </div>
         <p id="work-form-note" class="error" role="alert"></p>
         <div class="work-actions">
-          <button type="button" id="work-close" class="outline">Vazgeç</button>
-          <button type="submit" id="work-submit" class="primary">İşi başlat</button>
+          <button type="button" id="work-close" class="outline" data-i18n="panel.cancel">{{panel.cancel}}</button>
+          <button type="submit" id="work-submit" class="primary">{{panel.start_job}}</button>
         </div>
       </form>
     </dialog>
     <dialog id="work-approval" class="work-dialog" aria-labelledby="work-approval-title">
-      <h1 id="work-approval-title">İşlemi kontrol et</h1>
+      <h1 id="work-approval-title">{{approval.review_action}}</h1>
       <div id="work-preview"></div>
       <p id="work-approval-note" class="error" role="alert"></p>
       <div class="work-actions">
-        <button type="button" id="work-approval-close" class="outline">Vazgeç</button>
-        <button type="button" id="work-confirm" class="primary">Onayla</button>
+        <button type="button" id="work-approval-close" class="outline" data-i18n="panel.cancel">{{panel.cancel}}</button>
+        <button type="button" id="work-confirm" class="primary">{{approval.confirm}}</button>
       </div>
     </dialog>
   </div>
@@ -356,6 +391,15 @@ a { color: var(--accent); text-underline-offset: .2em; }
 }
 .setting p, .setting a, .setting button { margin-top: .35rem; }
 .setting a { display: inline-block; padding-block: .6rem; }
+.onboarding .note { color: var(--muted); font-size: .86rem; }
+.onboarding label, .onboarding select, .onboarding input[type="text"] { display: block; margin-top: .45rem; }
+.onboarding select, .onboarding input[type="text"] { width: 100%; }
+.onboarding label.check { display: flex; gap: .45rem; align-items: start; }
+.onboarding fieldset { border: 1px solid var(--rule); border-radius: .7rem; margin: .6rem 0 0; padding: .5rem .8rem; }
+.onboarding ul { margin: .3rem 0 0; padding-left: 1.2rem; }
+.onboarding li { margin-block: .25rem; }
+.onboarding pre { max-height: 14rem; overflow: auto; font-size: .78rem; white-space: pre-wrap; }
+.onboarding [data-blocked] { color: var(--attention); }
 #back-chat { margin-top: .55rem; }
 .compose-tools { gap: .4rem; flex-wrap: wrap; }
 .compose-tools p { min-width: 3rem; flex: 1; }
@@ -448,28 +492,13 @@ let workVersion = 0;
 let workRequest = null;
 let workReady = null;
 let approval = null;
+let onboardingStatus = null;
+let onboardingPlan = null;
 const drafts = new Map();
 const retries = new Map();
 const drawnJobs = new Map();
 let current = null;
 let blankDraft = Symbol();
-
-const localizedErrors = new Map([
-  ['The request origin did not match the panel.', 'İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar dene.'],
-  ['Conversation not found.', 'Sohbet bulunamadı.'],
-  ['Chat is busy. Try again in a moment.', 'Sohbet şu anda meşgul. Biraz sonra tekrar dene.'],
-  ['This chat request was already submitted.', 'Bu mesaj daha önce gönderildi. Son yanıtı görmek için sohbeti yeniden aç.'],
-  ['Could not access local conversation history.', 'Sohbet geçmişine ulaşılamadı.'],
-  ['Chat needs an eligible provider. Ask the operator to check provider setup, login, and billing.',
-    'Sohbet için kullanılabilir bir hizmet bulunamadı.'],
-  ['The chat provider needs a login. Ask the operator to sign in.', 'Sohbet hizmetinde oturum açılması gerekiyor.'],
-  ['The chat provider is out of capacity. Try again later.', 'Sohbet hizmeti kapasitesine ulaştı. Daha sonra tekrar dene.'],
-  ['The chat provider could not complete the request. Try again.', 'Sohbet hizmeti yanıt veremedi. Tekrar dene.'],
-  ['The chat provider returned an empty reply. Try again.', 'Sohbet hizmeti boş yanıt verdi. Tekrar dene.'],
-  ['The chat provider returned an invalid reply. Try again.', 'Sohbet hizmeti geçerli bir yanıt veremedi. Tekrar dene.'],
-  ['Could not run the chat request. Try again.', 'Mesaj işlenemedi. Tekrar dene.'],
-  ['The message is too long.', 'Mesaj çok uzun. Kısaltıp tekrar dene.']
-]);
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -496,7 +525,7 @@ function redact(text, key = session?.key) {
 function setMenu(open) {
   app.classList.toggle('menu-open', open);
   menu.setAttribute('aria-expanded', String(open));
-  menu.textContent = open ? 'Menüyü kapat' : 'Menü';
+  menu.textContent = open ? t('panel.close_menu') : t('panel.menu');
 }
 
 function setLocked(message = '', focus = true) {
@@ -515,6 +544,11 @@ function setLocked(message = '', focus = true) {
   workRequest = null;
   workReady = null;
   approval = null;
+  onboardingStatus = null;
+  onboardingPlan = null;
+  byId('onboarding-folder').value = '';
+  byId('onboarding-provider-list').replaceChildren();
+  drawOnboarding();
   for (const id of ['work-dialog', 'work-approval']) {
     if (byId(id).open) byId(id).close();
   }
@@ -529,7 +563,7 @@ function setLocked(message = '', focus = true) {
   editor.value = '';
   historyList.replaceChildren();
   byId('thread').replaceChildren();
-  byId('providers').replaceChildren();
+  byId('chat-expert').replaceChildren();
   for (const id of ['history-note', 'send-status', 'chat-error', 'service-status', 'current-title']) {
     byId(id).textContent = '';
   }
@@ -544,10 +578,10 @@ function setLocked(message = '', focus = true) {
 
 async function api(path, body, owner = session) {
   const target = new URL(path, location.href);
-  if (target.origin !== location.origin) throw new Error('İstek adresi panelle eşleşmiyor.');
+  if (target.origin !== location.origin) throw new Error(t('error.target'));
   // Fetch in CORS mode keeps the Origin on POST even with Referrer-Policy: no-referrer.
   const options = {
-    headers: {Authorization: 'Bearer ' + owner.key},
+    headers: {Authorization: 'Bearer ' + owner.key, ...panelLocale.headers()},
     signal: owner.controller.signal,
     credentials: 'omit',
     cache: 'no-store',
@@ -564,16 +598,16 @@ async function api(path, body, owner = session) {
   try {
     response = await fetch(target, options);
   } catch {
-    throw new Error('Sunucuya ulaşılamadı. Tekrar dene.');
+    throw new Error(t('error.unreachable'));
   }
   if (response.status === 401) {
-    if (owner === session) setLocked('Erişim anahtarını kontrol edip tekrar dene.');
-    throw new Error('Erişim anahtarı gerekli.');
+    if (owner === session) setLocked(t('error.check_key'));
+    throw new Error(t('error.access_required'));
   }
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
     const message = typeof data?.error === 'string' && data.error
-      ? localizedErrors.get(data.error) || redact(data.error, owner.key) : 'İşlem tamamlanamadı. Tekrar dene.';
+      ? redact(data.error, owner.key) : t('error.action');
     const error = new Error(message);
     error.retryable = data?.retryable === true;
     throw error;
@@ -582,7 +616,7 @@ async function api(path, body, owner = session) {
 }
 
 function title(chat) {
-  return chat?.title ? redact(chat.title) : 'Yeni sohbet';
+  return chat?.title ? redact(chat.title) : t('panel.new_chat');
 }
 
 function chatPath(id) {
@@ -611,13 +645,13 @@ async function refreshHistory() {
   const owner = session;
   const version = ++historyVersion;
   const note = byId('history-note');
-  note.textContent = 'Yükleniyor…';
+  note.textContent = t('panel.loading');
   try {
     const data = await api('/api/chats');
     if (owner !== session || version !== historyVersion) return;
     chats = data.chats;
     drawHistory();
-    note.textContent = chats.length ? '' : 'Henüz kayıtlı sohbet yok.';
+    note.textContent = chats.length ? '' : t('panel.empty_chat_history');
   } catch (error) {
     if (owner === session && version === historyVersion) note.textContent = error.message;
   }
@@ -683,7 +717,7 @@ function messageNode(message) {
   const user = message.role === 'user';
   const item = element('article', undefined, user ? 'message user' : 'message');
   const text = redact(message.text);
-  item.append(element('h2', user ? 'Sen' : 'Oksoko'));
+  item.append(element('h2', user ? t('panel.you') : 'Oksoko'));
   if (user) item.append(element('p', text));
   else richText(item, text);
   return item;
@@ -699,8 +733,8 @@ function drawChat(scrollToEnd = false) {
   const activeSend = !selecting && sending?.key === draftKey() ? sending : null;
   const showThread = Boolean(current || selecting || activeSend);
   const transcript = byId('transcript');
-  byId('current-title').textContent = settingsOpen ? 'Ayarlar'
-    : workOpen ? 'İşler' : title(selecting ? chats.find(chat => chat.id === selecting.id) : current);
+  byId('current-title').textContent = settingsOpen ? t('panel.settings')
+    : workOpen ? t('panel.jobs') : title(selecting ? chats.find(chat => chat.id === selecting.id) : current);
   byId('welcome').hidden = showThread;
   byId('examples').hidden = showThread;
   byId('chat-view').classList.toggle('in-conversation', showThread);
@@ -708,11 +742,11 @@ function drawChat(scrollToEnd = false) {
   const thread = byId('thread');
   const messages = (selecting ? [] : current?.messages || []).map(messageNode);
   if (activeSend) messages.push(messageNode({role: 'user', text: activeSend.text}));
-  if (selecting) messages.push(element('p', 'Sohbet açılıyor…'));
+  if (selecting) messages.push(element('p', t('panel.opening_chat')));
   thread.replaceChildren(...messages);
-  byId('send-status').textContent = activeSend ? 'Yanıt bekleniyor…'
-    : sending ? 'Başka bir sohbet yanıt bekliyor…'
-    : status?.status === 'setup_required' ? 'Sohbet için önce bir hizmet kurulmalı.' : '';
+  byId('send-status').textContent = activeSend ? t('panel.awaiting_reply')
+    : sending ? t('panel.other_chat_waiting')
+    : status?.status === 'setup_required' ? t('panel.setup_chat') : '';
   updateComposer();
   drawJobs();
   if (scrollToEnd && !settingsOpen) transcript.scrollTop = transcript.scrollHeight;
@@ -774,30 +808,208 @@ async function openChat(id) {
 }
 
 function drawStatus() {
-  const list = byId('providers');
-  list.replaceChildren(...status.providers.map(name => element('li', redact(name))));
-  list.hidden = !list.children.length;
   byId('service-status').textContent = status.status === 'ready'
-    ? 'Kullanılacak hizmetler yapılandırıldı. Oksoko ilk mesajda bağlantıyı kontrol eder.'
-    : 'Sohbet için önce Oksoko’nun kurulu olduğu cihazda bir yapay zekâ hizmetine giriş yapılmalı.';
+    ? t('panel.chat_ready')
+    : t('panel.chat_sign_in');
 }
 
 async function refreshStatus() {
   const owner = session;
   const button = byId('refresh-status');
   button.disabled = true;
-  byId('service-status').textContent = 'Durum denetleniyor…';
+  byId('service-status').textContent = t('panel.checking_status');
   try {
     const data = await api('/api/chat/status');
     if (owner !== session) return;
     status = data;
     drawStatus();
     drawChat();
+    void refreshExpert();
   } catch (error) {
     if (owner === session) byId('service-status').textContent = error.message;
   } finally {
     if (owner === session) button.disabled = false;
   }
+}
+
+async function refreshExpert() {
+  const owner = session;
+  const catalog = panelLocale.catalog;
+  const host = byId('chat-expert');
+  if (!owner || !settingsOpen || !panelLocale.expert) return;
+  try {
+    const data = await api('/api/quota', undefined, owner);
+    if (owner === session && catalog === panelLocale.catalog) panelLocale.renderExpert(host, data.expert);
+  } catch (error) {
+    if (owner === session && catalog === panelLocale.catalog) host.textContent = error.message;
+  }
+}
+
+function onboardingReason(item) {
+  return item.admitted ? t('onboarding.admitted') : t('onboarding.reason.' + item.reason, {}, item.reason);
+}
+
+function fillSelect(select, values, selected) {
+  select.replaceChildren(...values.map(value => {
+    const option = element('option', value);
+    option.value = value;
+    option.selected = value === selected;
+    return option;
+  }));
+}
+
+function drawOnboarding() {
+  const data = onboardingStatus;
+  const tools = byId('onboarding-tools');
+  tools.replaceChildren();
+  byId('onboarding-providers').hidden = byId('onboarding-form').hidden = !data;
+  if (!data) return;
+  const toolList = element('ul', '');
+  for (const [name, tool] of Object.entries(data.setup_check.tools)) {
+    toolList.append(element('li', name + ' · ' + t(tool.status === 'found' ? 'onboarding.found' : 'onboarding.missing')));
+  }
+  tools.append(element('p', t('onboarding.tools')), toolList,
+    element('p', t(data.workspace_ready ? 'onboarding.workspace_ready' : 'onboarding.workspace_missing')));
+  const list = byId('onboarding-provider-list');
+  const checked = new Set([...list.querySelectorAll('input:checked')].map(input => input.value));
+  list.replaceChildren();
+  for (const item of data.providers) {
+    const row = element('li', '');
+    const label = element('label', '');
+    label.className = 'check';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = item.name;
+    box.checked = checked.size ? checked.has(item.name) : item.allowed;
+    label.append(box, element('span', item.name + ' · ' + onboardingReason(item)));
+    if (!item.admitted) label.dataset.blocked = '';
+    const hint = element('p', t(item.sign_in.key) + (item.sign_in.command ? ' (' + item.sign_in.command + ')' : ''));
+    hint.className = 'note';
+    row.append(label, hint);
+    list.append(row);
+  }
+  const policy = byId('onboarding-policy');
+  fillSelect(policy, data.routing_policies, policy.value || data.routing_policy);
+  const kind = byId('onboarding-type');
+  fillSelect(kind, data.workspace_types, kind.value || 'development');
+  drawOnboardingPlan();
+}
+
+function drawOnboardingPlan() {
+  const plan = onboardingPlan;
+  byId('onboarding-review').hidden = !plan;
+  if (!plan) return;
+  const changes = byId('onboarding-changes');
+  const items = [];
+  const join = values => values.join(', ') || '—';
+  items.push(t('onboarding.change_providers', {before: join(plan.changes.allowed_providers.before),
+                                              after: join(plan.changes.allowed_providers.after)}));
+  items.push(t('onboarding.change_policy', plan.changes.routing_policy));
+  if (plan.workspace) {
+    items.push(t(plan.workspace.action === 'register' ? 'onboarding.change_register' : 'onboarding.change_update',
+                 {folder: plan.workspace.folder}));
+  } else {
+    items.push(t('onboarding.change_global'));
+  }
+  changes.replaceChildren(...items.map(text => element('li', text)));
+  for (const blocker of plan.blockers) {
+    const item = element('li', (blocker.provider ? blocker.provider + ' · ' : '')
+      + t('onboarding.reason.' + blocker.reason, {}, blocker.reason));
+    item.dataset.blocked = '';
+    changes.append(item);
+  }
+  byId('onboarding-digest').textContent = t('onboarding.digest') + ' · ' + plan.digest;
+  byId('onboarding-digest').hidden = !panelLocale.expert;
+  const snippets = byId('onboarding-snippets');
+  snippets.hidden = !plan.integration_preview;
+  snippets.textContent = plan.integration_preview ? JSON.stringify(plan.integration_preview, null, 2) : '';
+  byId('onboarding-apply').disabled = plan.blockers.length > 0;
+  byId('onboarding-note').textContent = t(plan.blockers.length ? 'onboarding.plan_blocked' : 'onboarding.plan_ready');
+}
+
+async function refreshOnboarding() {
+  const owner = session;
+  if (!owner || !settingsOpen) return;
+  const button = byId('onboarding-check');
+  button.disabled = true;
+  byId('onboarding-note').textContent = t('onboarding.checking');
+  try {
+    const data = await api('/api/onboarding/status', undefined, owner);
+    if (owner !== session) return;
+    onboardingStatus = data;
+    onboardingPlan = null;
+    byId('onboarding-note').textContent = '';
+    drawOnboarding();
+  } catch (error) {
+    if (owner === session) byId('onboarding-note').textContent = error.message;
+  } finally {
+    if (owner === session) button.disabled = false;
+  }
+}
+
+function onboardingRequest() {
+  const providers = [...byId('onboarding-provider-list').querySelectorAll('input:checked')].map(input => input.value);
+  const request = {
+    providers,
+    routing_policy: byId('onboarding-policy').value,
+    integration_preview: byId('onboarding-preview').checked
+  };
+  const folder = byId('onboarding-folder').value.trim();
+  if (folder) request.workspace = {folder, workspace_type: byId('onboarding-type').value};
+  return request;
+}
+
+async function planOnboarding() {
+  const owner = session;
+  const request = onboardingRequest();
+  if (!request.providers.length) {
+    byId('onboarding-note').textContent = t('onboarding.select_provider');
+    return;
+  }
+  const button = byId('onboarding-plan');
+  button.disabled = true;
+  try {
+    const data = await api('/api/onboarding/plan', request, owner);
+    if (owner !== session) return;
+    onboardingPlan = data.plan;
+    drawOnboardingPlan();
+  } catch (error) {
+    if (owner === session) byId('onboarding-note').textContent = error.message;
+  } finally {
+    if (owner === session) button.disabled = false;
+  }
+}
+
+async function applyOnboarding() {
+  const owner = session;
+  const plan = onboardingPlan;
+  if (!plan || plan.blockers.length) return;
+  const button = byId('onboarding-apply');
+  button.disabled = true;
+  try {
+    await api('/api/onboarding/complete', {plan: plan.request, digest: plan.digest, approved: true}, owner);
+    if (owner !== session) return;
+    await refreshOnboarding();
+    byId('onboarding-note').textContent = t('onboarding.applied');
+  } catch (error) {
+    if (owner === session) {
+      byId('onboarding-note').textContent = error.message;
+      button.disabled = false;
+    }
+  }
+}
+
+function redrawPreferences() {
+  drawOnboarding();
+  drawnJobs.clear();
+  setMenu(menu.getAttribute('aria-expanded') === 'true');
+  syncWorkMode();
+  drawStatus();
+  drawHistory();
+  drawChat();
+  if (!chats.length) byId('history-note').textContent = t('panel.empty_chat_history');
+  void refreshJobs();
+  void refreshExpert();
 }
 
 function newRequestId() {
@@ -815,31 +1027,20 @@ function requestId(chatId, text) {
   return pending.get(text);
 }
 
-const workModes = {
-  analysis: ['Analiz ekibi', 'Oksoko isteğini planlar, alt görevleri dağıtır ve tek sonuç sunar.'],
-  auto: ['Oksoko seçsin', 'Oksoko, özet veya ekip çalışması gibi uygun bir akış seçer.'],
-  council: ['Council', 'İki farklı ajan görüş bildirir. Oksoko görüşleri tek yanıtta toplar.'],
-  court: ['Court', 'Üç farklı ajan gerekir. Biri yanıtlar, biri eleştirir, üçüncüsü değerlendirir.'],
-  tournament: ['Tournament', 'Üç farklı ajan gerekir. İkisi çözüm hazırlar, üçüncüsü aynı ölçütlerle karşılaştırır.'],
-  shadow: ['Shadow Agent', 'Oksoko mevcut iş ve sohbet bağlamındaki riskleri inceler.'],
-  autopilot: ['Autopilot', 'Onayından sonra bu iş planlanan saatte bir kez çalışır.'],
-};
-const workStates = {
-  awaiting_approval: 'Onay bekliyor', scheduled: 'Planlandı', queued: 'Sırada',
-  running: 'Çalışıyor', canceling: 'Durduruluyor', succeeded: 'Tamamlandı',
-  failed: 'Tamamlanamadı', paused_quota: 'Kota bekliyor', canceled: 'Durduruldu',
-  interrupted: 'Yarıda kaldı', pending: 'Sırada', leased: 'Hazırlanıyor',
-  needs_review: 'İnceleme gerekiyor', blocked: 'Başlatılamadı',
-};
 const pendingWorkStates = new Set(['awaiting_approval', 'scheduled', 'queued', 'running', 'canceling']);
 const imageTypes = {png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp'};
-const dateFormat = new Intl.DateTimeFormat('tr-TR', {dateStyle: 'medium', timeStyle: 'short'});
-const decimalFormat = new Intl.NumberFormat('tr-TR', {maximumFractionDigits: 2});
 const workPath = id => '/api/work/' + encodeURIComponent(id);
+const workflowNames = {council: 'Council', court: 'Court', tournament: 'Tournament',
+  shadow: 'Shadow Agent', autopilot: 'Autopilot'};
+
+function workflowLabel(mode) {
+  const label = t('workflow.' + mode, {}, t('panel.job'));
+  return panelLocale.expert && workflowNames[mode] ? label + ' · ' + workflowNames[mode] : label;
+}
 
 function workDate(value) {
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? dateFormat.format(date) : '';
+  return Number.isFinite(date.getTime()) ? panelLocale.date(date) : '';
 }
 
 function workButton(text, action, jobId, primary = false) {
@@ -862,16 +1063,16 @@ function jobCard(job, inChat) {
   const card = element('article', undefined, 'work-card');
   card.dataset.jobId = job.id;
   const head = element('header');
-  const state = element('span', workStates[job.status] || 'Durum güncelleniyor', 'work-state');
+  const state = element('span', t('status.' + job.status, {}, t('status.unknown')), 'work-state');
   state.dataset.status = job.status;
   head.append(element('h2', redact(job.title)), state);
   card.append(head);
-  const subtitle = [workModes[job.mode]?.[0] || 'İş', job.folder, job.run_at ? workDate(job.run_at) : '', job.attachment?.name];
+  const subtitle = [workflowLabel(job.mode), job.folder, job.run_at ? workDate(job.run_at) : '', job.attachment?.name];
   card.append(element('p', redact(subtitle.filter(Boolean).join(' · ')), 'work-muted'));
   if (job.error) card.append(element('p', redact(job.error), 'error'));
   if (job.steps.length) {
-    card.append(workDetails('İlerleme', job.steps.map(step => [
-      step.label, workStates[step.status] || step.status, step.provider,
+    card.append(workDetails(t('panel.progress'), job.steps.map(step => [
+      step.label, t('status.' + step.status, {}, step.status), panelLocale.expert && step.provider,
     ].filter(Boolean).join(' · '))));
   }
   if (job.result) {
@@ -879,40 +1080,44 @@ function jobCard(job, inChat) {
     const report = element('div', undefined, 'message work-result');
     details.open = inChat;
     richText(report, redact(job.result));
-    details.append(element('summary', 'Sonucu göster'), report);
+    details.append(element('summary', t('panel.show_result')), report);
     card.append(details);
   }
-  if (job.verification.length) {
-    card.append(workDetails('Sonuç kontrolü', job.verification.map(check => [
-      check.label, check.passed === true ? 'Karşılandı' : check.passed === false ? 'Eksik' : 'Doğrulanmadı', check.detail,
+  if (panelLocale.expert && job.verification.length) {
+    card.append(workDetails(t('panel.verification'), job.verification.map(check => [
+      check.label, check.passed === true ? t('panel.passed') : check.passed === false
+        ? t('panel.failed_check') : t('panel.unverified'), check.provider, check.detail,
     ].filter(Boolean).join(' · '))));
   }
-  if (job.metrics.length || job.selection) {
+  if (panelLocale.expert && (job.metrics.length || job.selection)) {
     const lines = job.selection ? [job.selection] : [];
     for (const metric of job.metrics) {
-      const values = [metric.provider, decimalFormat.format(metric.duration_seconds) + ' sn'];
-      if (metric.tokens !== null) values.push(decimalFormat.format(metric.tokens) + ' token');
-      if (metric.quota_points !== null) values.push('adım boyunca hesap kotasında ' + decimalFormat.format(metric.quota_points) + ' puan azalma');
+      const values = [t('phase.' + metric.stage, {}, metric.stage), metric.provider,
+        t('panel.seconds', {value: panelLocale.number(metric.duration_seconds)})];
+      if (metric.model) values.push(t('panel.model') + ' · ' + metric.model);
+      if (metric.effort) values.push(t('panel.effort') + ' · ' + metric.effort);
+      if (metric.tokens !== null) values.push(t('panel.tokens', {value: panelLocale.number(metric.tokens)}));
+      if (metric.quota_points !== null) values.push(t('panel.quota_points', {value: panelLocale.number(metric.quota_points)}));
       lines.push(values.join(' · '));
     }
-    card.append(workDetails('Ajan ve kota ayrıntıları', lines));
+    card.append(workDetails(t('panel.agent_details'), lines));
   }
   const actions = element('div', undefined, 'work-actions');
-  if (job.approval) actions.append(workButton('Zamanlamayı incele', 'approve', job.id, true));
-  if (job.status === 'paused_quota') actions.append(workButton('Kota varsa sürdür', 'resume', job.id, true));
+  if (job.approval) actions.append(workButton(t('approval.review_schedule'), 'approve', job.id, true));
+  if (job.status === 'paused_quota') actions.append(workButton(t('panel.resume'), 'resume', job.id, true));
   if ((pendingWorkStates.has(job.status) && job.status !== 'canceling') || job.status === 'paused_quota') {
-    actions.append(workButton('Durdur', 'cancel', job.id));
+    actions.append(workButton(t('panel.stop'), 'cancel', job.id));
   }
-  if (job.status === 'succeeded' && !job.share_state) actions.append(workButton('Telegram’da paylaş', 'share', job.id));
+  if (job.status === 'succeeded' && !job.share_state) actions.append(workButton(t('panel.share'), 'share', job.id));
   if (job.share_state) {
-    card.append(element('p', job.share_state === 'sent' ? 'Telegram’a gönderildi.' : 'Gönderimin sonucu bekleniyor veya doğrulanamadı.', 'work-muted'));
+    card.append(element('p', job.share_state === 'sent' ? t('panel.share_sent') : t('panel.share_unknown'), 'work-muted'));
   }
   if (job.review && job.review.passed === null) {
-    actions.append(workButton('Sonuç uygun', 'pass', job.id), workButton('Sonuç eksik', 'fail', job.id));
+    actions.append(workButton(t('panel.accept_result'), 'pass', job.id), workButton(t('panel.reject_result'), 'fail', job.id));
   } else if (job.review) {
-    card.append(element('p', job.review.passed ? 'Sonucu uygun buldun.' : 'Sonucu eksik olarak işaretledin.', 'work-muted'));
+    card.append(element('p', job.review.passed ? t('panel.accepted_result') : t('panel.rejected_result'), 'work-muted'));
   }
-  if (!inChat) actions.append(workButton('Sohbeti aç', 'chat', job.id));
+  if (!inChat) actions.append(workButton(t('panel.open_chat'), 'chat', job.id));
   if (actions.childElementCount) card.append(actions);
   return card;
 }
@@ -946,8 +1151,8 @@ function drawJobs() {
   const active = jobs.filter(job => pendingWorkStates.has(job.status)).length;
   byId('active-count').textContent = active ? String(active) : '';
   byId('active-count').hidden = !active;
-  byId('work-summary').textContent = !jobs.length ? 'Henüz iş yok.' :
-    active ? active + ' iş açık' : 'Açık iş yok.';
+  byId('work-summary').textContent = !jobs.length ? t('panel.no_jobs') :
+    active ? t('panel.open_job_count', {count: active}) : t('panel.no_open_jobs');
   drawJobList('work-list', jobs, false);
   const here = selecting ? [] : jobs.filter(job => current?.id === job.chat_id);
   drawJobList('chat-work', here, true);
@@ -988,7 +1193,7 @@ function showWork() {
   byId('work-view').hidden = false;
   byId('open-work').setAttribute('aria-current', 'page');
   byId('open-settings').removeAttribute('aria-current');
-  byId('current-title').textContent = 'İşler';
+  byId('current-title').textContent = t('panel.jobs');
   byId('work-note').textContent = '';
   byId('work-title').focus();
   drawJobs();
@@ -996,11 +1201,13 @@ function showWork() {
 }
 
 function syncWorkMode() {
-  const mode = byId('work-mode').value;
-  byId('mode-detail').textContent = workModes[mode][1];
+  const options = byId('work-mode');
+  const mode = options.value;
+  for (const option of options.options) option.textContent = workflowLabel(option.value);
+  byId('mode-detail').textContent = t('workflow.' + mode + '_help');
   byId('work-schedule').hidden = mode !== 'autopilot';
   byId('work-time').required = mode === 'autopilot';
-  byId('work-submit').textContent = mode === 'autopilot' ? 'Onaya götür' : 'İşi başlat';
+  byId('work-submit').textContent = mode === 'autopilot' ? t('approval.request_approval') : t('panel.start_job');
 }
 
 function requestWork(fromChat) {
@@ -1011,7 +1218,7 @@ function requestWork(fromChat) {
     chat: fromChat ? current?.id : null, sourceDraft: fromChat ? editor.value : null,
     signature: null, id: null, folderParent: '', folderLoading: false
   };
-  byId('work-folder').replaceChildren(new Option('Klasör seçmeden devam et', ''));
+  byId('work-folder').replaceChildren(new Option(t('panel.no_folder'), ''));
   syncWorkFolder();
   byId('work-draft').value = workRequest.sourceDraft || '';
   syncWorkMode();
@@ -1026,7 +1233,7 @@ function syncWorkFolder() {
   byId('work-folder-up').hidden = !parent;
   byId('work-folder-down').hidden = !selected || selected === parent;
   byId('work-folder-path').textContent = selected
-    ? redact(selected) + ' · Ajanlar uygun metin dosyalarını salt okunur inceleyebilir.'
+    ? redact(selected) + ' · ' + t('panel.folder_read_only')
     : '';
 }
 
@@ -1043,14 +1250,14 @@ async function browseWorkFolders(parent, previous = '') {
     const data = await api('/api/work/folders?parent=' + encodeURIComponent(parent), undefined, owner);
     if (session !== owner || workRequest !== request) return;
     request.folderParent = data.parent;
-    const options = [new Option('Klasör seçmeden devam et', '')];
-    if (data.parent) options.push(new Option('Bu klasör · ' + redact(data.parent), data.parent));
+    const options = [new Option(t('panel.no_folder'), '')];
+    if (data.parent) options.push(new Option(t('panel.current_folder') + ' · ' + redact(data.parent), data.parent));
     for (const item of data.folders) options.push(new Option(redact(item.name), item.path));
     selector.replaceChildren(...options);
     if (options.some(option => option.value === previous)) selector.value = previous;
     syncWorkFolder();
     if (!data.parent && !data.folders.length) {
-      byId('work-folder-path').textContent = 'Sunucudaki proje klasörleri listesi boş.';
+      byId('work-folder-path').textContent = t('panel.no_folders');
     }
   } catch (error) {
     if (session === owner && workRequest === request) byId('work-folder-path').textContent = error.message;
@@ -1069,23 +1276,23 @@ async function workAttachment(file) {
   const suffix = file.name.split('.').at(-1).toLowerCase();
   const media = imageTypes[suffix];
   if (media) {
-    if (file.size > 2000000) throw new Error('Görsel en fazla 2 MB olabilir.');
+    if (file.size > 2000000) throw new Error(t('error.image_size'));
     const url = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(new Error('Görsel okunamadı.'));
+      reader.onerror = () => reject(new Error(t('error.image_read')));
       reader.readAsDataURL(file);
     });
     return {name: file.name, media_type: media, data: url.split(',')[1]};
   }
   if (!['txt', 'md', 'csv', 'json', 'log'].includes(suffix) || file.size > 20000) {
-    throw new Error('20 KB’a kadar UTF-8 metin dosyası veya desteklenen bir görsel ekle.');
+    throw new Error(t('error.file_size'));
   }
   let text;
   try {
     text = new TextDecoder('utf-8', {fatal: true}).decode(await file.arrayBuffer());
   } catch {
-    throw new Error('Bu dosya UTF-8 metin olarak okunamadı.');
+    throw new Error(t('error.file_encoding'));
   }
   return {name: file.name, text};
 }
@@ -1112,17 +1319,17 @@ async function sendWork() {
     const data = {text: byId('work-draft').value.trim(), mode: byId('work-mode').value};
     const folder = byId('work-folder').value;
     if (folder) data.folder = folder;
-    if (!data.text) throw new Error('İşi kendi kelimelerinle tarif et.');
+    if (!data.text) throw new Error(t('error.missing_work'));
     const attachment = await workAttachment(byId('work-file').files[0]);
     if (attachment) data.attachment = attachment;
     if (data.mode === 'autopilot') {
       const at = new Date(byId('work-time').value);
-      if (!Number.isFinite(at.getTime())) throw new Error('Çalışma zamanı seç.');
+      if (!Number.isFinite(at.getTime())) throw new Error(t('error.missing_time'));
       data.run_at = at.toISOString();
     }
     if (session !== owner) return;
     const signature = JSON.stringify(data);
-    if (signature.includes(owner.key)) throw new Error('Erişim anahtarını iş isteğinden çıkar.');
+    if (signature.includes(owner.key)) throw new Error(t('error.key_in_work'));
     if (request.signature !== signature) {
       request.signature = signature;
       request.id = newRequestId();
@@ -1156,19 +1363,19 @@ function showApproval(job, share) {
   byId('work-approval-note').textContent = '';
   if (share) {
     approval = {id: job.id, path: 'share/confirm', digest: share.digest};
-    byId('work-approval-title').textContent = 'Gönderimi kontrol et';
+    byId('work-approval-title').textContent = t('approval.review_share');
     preview.replaceChildren(element('p', redact(share.destination) + ' · ' + redact(share.channel)),
       element('p', redact(share.message), 'work-preview-body'));
-    byId('work-confirm').textContent = 'Telegram’a gönder';
+    byId('work-confirm').textContent = t('approval.send_telegram');
   } else {
     approval = {id: job.id, path: 'approve', digest: job.approval.digest};
-    byId('work-approval-title').textContent = 'Zamanlamayı kontrol et';
-    preview.replaceChildren(element('p', workDate(job.run_at) + ' · Bir kez · Salt okunur'),
+    byId('work-approval-title').textContent = t('approval.schedule_title');
+    preview.replaceChildren(element('p', workDate(job.run_at) + ' · ' + t('approval.schedule_scope')),
       element('p', redact(job.text), 'work-preview-body'),
-      element('p', 'Panel o saatte kapalıysa ilk açılışta çalışır.', 'work-muted'));
+      element('p', t('approval.schedule_closed'), 'work-muted'));
     if (job.attachment) preview.append(element('p', redact(job.attachment.name), 'work-muted'));
-    if (job.folder) preview.append(element('p', 'Klasör · ' + redact(job.folder), 'work-muted'));
-    byId('work-confirm').textContent = 'Zamanlamayı onayla';
+    if (job.folder) preview.append(element('p', t('panel.folder') + ' · ' + redact(job.folder), 'work-muted'));
+    byId('work-confirm').textContent = t('approval.confirm_schedule');
   }
   byId('work-approval').showModal();
   byId('work-approval-close').focus();
@@ -1233,7 +1440,7 @@ async function submitMessage() {
   const text = editor.value.trim();
   if (!session || !text || sendButton.disabled) return;
   if (text.includes(session.key)) {
-    byId('chat-error').textContent = 'Erişim anahtarını mesajdan çıkar.';
+    byId('chat-error').textContent = t('error.key_in_message');
     editor.focus();
     return;
   }
@@ -1286,7 +1493,7 @@ async function submitMessage() {
       sending = null;
       drawChat(visible);
       if (visible && delivered) {
-        byId('send-status').textContent = 'Yanıt geldi.';
+        byId('send-status').textContent = t('panel.reply_received');
       }
     }
   }
@@ -1294,7 +1501,7 @@ async function submitMessage() {
 
 async function unlock(key) {
   if (!keyPattern.test(key)) {
-    byId('unlock-note').textContent = 'Geçerli bir erişim anahtarı gir.';
+    byId('unlock-note').textContent = t('error.invalid_key');
     keyField.focus();
     return;
   }
@@ -1306,6 +1513,9 @@ async function unlock(key) {
   keyField.value = '';
   byId('checking').hidden = false;
   try {
+    const preferences = await api('/api/ui/preferences');
+    if (owner !== session) return;
+    panelLocale.apply(preferences);
     const data = await api('/api/chat/status');
     if (owner !== session) return;
     status = data;
@@ -1432,17 +1642,33 @@ byId('open-settings').addEventListener('click', () => {
   byId('work-view').hidden = true;
   byId('open-work').removeAttribute('aria-current');
   byId('open-settings').setAttribute('aria-current', 'page');
-  byId('current-title').textContent = 'Ayarlar';
+  byId('current-title').textContent = t('panel.settings');
   drawHistory();
   byId('settings-title').focus();
+  void refreshExpert();
+  if (!onboardingStatus) void refreshOnboarding();
 });
 byId('refresh-status').addEventListener('click', refreshStatus);
+byId('onboarding-check').addEventListener('click', refreshOnboarding);
+byId('onboarding-plan').addEventListener('click', planOnboarding);
+byId('onboarding-apply').addEventListener('click', applyOnboarding);
+for (const id of ['onboarding-policy', 'onboarding-folder', 'onboarding-type', 'onboarding-preview']) {
+  byId(id).addEventListener('change', () => { onboardingPlan = null; drawOnboardingPlan(); });
+}
+byId('onboarding-provider-list').addEventListener('change', () => { onboardingPlan = null; drawOnboardingPlan(); });
 byId('back-chat').addEventListener('click', () => showChat(true));
 byId('lock').addEventListener('click', () => setLocked());
+panelLocale.bind(api, redrawPreferences, () => session);
 window.addEventListener('pageshow', event => {
   if (!event.persisted) return;
   const key = storedKey();
   if (session && key === session.key) {
+    const owner = session;
+    void api('/api/ui/preferences').then(preferences => {
+      if (owner !== session || (preferences.lang === panelLocale.language && preferences.mode === panelLocale.mode)) return;
+      panelLocale.apply(preferences);
+      redrawPreferences();
+    }).catch(() => {});
     void refreshStatus();
     void refreshHistory();
     void refreshJobs();
@@ -1464,7 +1690,7 @@ else setLocked('', false);
 """
 
 CHAT_ASSETS = {
-    "/": (_HTML.encode("utf-8"), "text/html; charset=utf-8"),
+    "/": (localize_html(_HTML), "text/html; charset=utf-8"),
     "/theme.css": (THEME_CSS, "text/css; charset=utf-8"),
     "/chat.css": (_CSS.encode("utf-8"), "text/css; charset=utf-8"),
     "/chat.js": (_JS.encode("utf-8"), "application/javascript; charset=utf-8"),

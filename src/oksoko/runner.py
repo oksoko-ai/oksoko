@@ -9,16 +9,47 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from oksoko.platform import _START_GATE, get_platform
+from oksoko.free_tier import strip_free_tier_credentials
+from oksoko.platform import _START_GATE, LinuxPlatformAdapter, PlatformUnsupportedError, WindowsPlatform, get_platform
 from oksoko.security import SecurityError, redact_secrets, validate_argv_text
 
 DEFAULT_MAX_OUTPUT_BYTES = 262_144
 MAX_RECORD_BYTES = 1_048_576
 OUTPUT_TRUNCATION_MARKER = "\n...[output truncated by Oksoko]\n"
+
+
+@contextmanager
+def open_private_text(path: Path, *, exclusive: bool = False, private_parent: bool = False):
+    """Safely open a single-link regular file for private text output."""
+    platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_EXCL if exclusive else 0)
+        with os.fdopen(platform.open_nofollow(path, flags), "w", encoding="utf-8") as stream:
+            stream.truncate(0)
+            yield stream
+        return
+    dir_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if private_parent:
+            os.fchmod(dir_fd, 0o700)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        if exclusive:
+            flags |= os.O_EXCL
+        fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise SecurityError("Private output must be a regular file with a single link")
+            os.fchmod(fd, 0o600)
+            os.ftruncate(fd, 0)
+            yield stream
+    finally:
+        os.close(dir_fd)
 
 # Minimal safe base environment passed to child CLIs (prevents leaking unrelated secrets).
 SAFE_BASE_ENV_KEYS = (
@@ -48,6 +79,82 @@ SAFE_BASE_ENV_KEYS = (
     "CLAUDE_CONFIG_DIR",
 )
 
+_WINDOWS_ENV_KEYS = frozenset({
+    "SYSTEMROOT", "WINDIR", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+    "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "PATHEXT",
+})
+
+_WINDOWS_START_GATE = """
+import msvcrt
+import os
+import subprocess
+import sys
+
+gate = msvcrt.open_osfhandle(int(sys.argv[1]), os.O_RDONLY | os.O_BINARY)
+ack = msvcrt.open_osfhandle(int(sys.argv[2]), os.O_WRONLY | os.O_BINARY)
+os.set_inheritable(gate, False)
+os.set_inheritable(ack, False)
+authorized = os.read(gate, 1)
+os.close(gate)
+if authorized != b"1":
+    raise SystemExit(125)
+agent = subprocess.Popen(sys.argv[3:], shell=False)
+os.write(ack, b"1")
+os.close(ack)
+raise SystemExit(agent.wait())
+"""
+
+
+def _spawn_windows_gate(platform, argv, gate_read, ack_write, **kwargs):
+    import msvcrt
+
+    handles = [msvcrt.get_osfhandle(fd) for fd in (gate_read, ack_write)]
+    startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+    try:
+        for handle in handles:
+            os.set_handle_inheritable(handle, True)
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", _WINDOWS_START_GATE, *map(str, handles), *argv],
+            creationflags=platform.creation_flags, startupinfo=startup, close_fds=True, **kwargs,
+        )
+    finally:
+        # The caller closes both ends even if spawn fails.
+        for handle in handles:
+            os.set_handle_inheritable(handle, False)
+    try:
+        platform.attach_process(proc)
+    except BaseException:
+        try:
+            proc.kill()  # The gate still has not received authorization.
+        finally:
+            try:
+                proc.wait(timeout=3)
+            finally:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+        raise
+    return proc
+
+
+class _WindowsStartupCanceled(Exception):
+    pass
+
+
+def _wait_windows_ack(fd: int, remaining: float, should_cancel: Callable[[], bool]) -> None:
+    from oksoko._windows import pipe_readable
+
+    stop_at = time.monotonic() + remaining
+    while True:
+        if should_cancel():
+            raise _WindowsStartupCanceled()
+        if pipe_readable(fd):
+            return
+        time_left = stop_at - time.monotonic()
+        if time_left <= 0:
+            raise TimeoutError("Timed out confirming agent startup")
+        time.sleep(min(0.02, time_left))
+
 
 def build_sanitized_env(
     *,
@@ -58,6 +165,8 @@ def build_sanitized_env(
     """Build a minimal sanitized environment excluding unrelated secrets and paid API keys."""
     env: dict[str, str] = {}
     allowed = set(SAFE_BASE_ENV_KEYS) | set(allow_env_keys)
+    if os.name == "nt":
+        allowed.update(_WINDOWS_ENV_KEYS)
     for key, value in os.environ.items():
         if key in allowed or key.startswith("LC_"):
             env[key] = value
@@ -97,7 +206,7 @@ def build_sanitized_env(
         "SSH_AUTH_SOCK",
     ):
         env.pop(key, None)
-    return env
+    return strip_free_tier_credentials(env)
 
 
 # Keep the registered group leader alive until the CLI and its descendants exit.
@@ -192,12 +301,21 @@ class ProcessRunner:
     """Executes CLI commands safely without a shell and verifies whole process-group shutdown."""
 
     def __init__(
-        self, logs_dir: Path, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES, *, create: bool = True
+        self, logs_dir: Path, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES, *, create: bool = True,
+        os_readonly_sandbox: bool = False,
     ) -> None:
         self.logs_dir = logs_dir
         if create:
             self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.max_output_bytes = max_output_bytes
+        self.os_readonly_sandbox = os_readonly_sandbox
+
+    @staticmethod
+    def verify_readonly_sandbox() -> str:
+        platform = get_platform()
+        if not isinstance(platform, LinuxPlatformAdapter):
+            raise PlatformUnsupportedError("OS read-only sandbox requires Linux")
+        return platform.readonly_sandbox_binary()
 
     def run(
         self,
@@ -219,6 +337,8 @@ class ProcessRunner:
         launch_check: Callable[[], None] | None = None,
         pre_commit_check: Callable[[], None] | None = None,
         capture_limit_bytes: int | None = None,
+        retain_raw_output: bool = True,
+        pass_fds: tuple[int, ...] = (),
     ) -> ProcessResult:
         if not argv:
             raise ValueError("argv must not be empty")
@@ -226,13 +346,33 @@ class ProcessRunner:
         capture_limit = self.max_output_bytes if capture_limit_bytes is None else min(
             self.max_output_bytes, capture_limit_bytes,
         )
+        raw_capture_limit = capture_limit if retain_raw_output else 0
         safe_argv = [validate_argv_text(str(a), "argv") for a in argv]
-        env = prepared_env if prepared_env is not None else build_sanitized_env(
+        env = strip_free_tier_credentials(prepared_env) if prepared_env is not None else build_sanitized_env(
             env_overrides=env_overrides,
             strip_env_keys=strip_env_keys,
             allow_env_keys=allow_env_keys,
         )
         plat = get_platform()
+        plat.require_managed_process_groups()
+        if self.os_readonly_sandbox:
+            if pass_fds:
+                raise PlatformUnsupportedError("OS read-only sandbox cannot inherit adapter file descriptors")
+            safe_argv = [
+                self.verify_readonly_sandbox(), "--die-with-parent", "--unshare-user", "--unshare-pid",
+                "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
+                "--chdir", str(cwd.resolve(strict=True)), "--", *safe_argv,
+            ]
+        windows = isinstance(plat, WindowsPlatform)
+        if windows:
+            if pass_fds:
+                raise PlatformUnsupportedError("Managed Windows launches cannot pass POSIX file descriptors")
+            executable = Path(safe_argv[0])
+            if not executable.is_absolute() or executable.suffix.lower() != ".exe":
+                raise PlatformUnsupportedError("Managed Windows launches require an absolute .exe path")
+            system_root = os.environ.get("SYSTEMROOT")
+            if system_root:
+                env["SYSTEMROOT"] = system_root
 
         started = time.monotonic()
 
@@ -246,7 +386,7 @@ class ProcessRunner:
         command = safe_argv
         if launch_check is not None:
             launch_check()
-        if on_start is not None:
+        if on_start is not None or windows:
             gate_read, gate_write = os.pipe()
             try:
                 ack_read, ack_write = os.pipe()
@@ -254,19 +394,26 @@ class ProcessRunner:
                 os.close(gate_read)
                 os.close(gate_write)
                 raise
-            command = [sys.executable, "-I", "-c", _START_GATE, str(gate_read), str(ack_write), *safe_argv]
+            command = [
+                sys.executable, "-I", "-c", _START_GATE, str(gate_read), str(ack_write),
+                ",".join(map(str, pass_fds)), "inherit" if env else "empty", *safe_argv,
+            ]
         try:
-            proc = subprocess.Popen(
-                command,
+            options = dict(
                 cwd=str(cwd),
                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
                 shell=False,
-                start_new_session=True,
-                pass_fds=(gate_read, ack_write) if gate_read is not None else (),
             )
+            if windows:
+                proc = _spawn_windows_gate(plat, safe_argv, gate_read, ack_write, **options)
+            else:
+                proc = subprocess.Popen(
+                    command, start_new_session=True, **options,
+                    pass_fds=(*pass_fds, gate_read, ack_write) if gate_read is not None else pass_fds,
+                )
         except BaseException:
             if gate_write is not None:
                 os.close(gate_write)
@@ -293,14 +440,14 @@ class ProcessRunner:
 
         t_out = threading.Thread(
             target=read_output,
-            args=(proc.stdout, capture_limit, out_chunks, "stdout", on_output_chunk,
+            args=(proc.stdout, raw_capture_limit, out_chunks, "stdout", on_output_chunk,
                   stdout_observer.feed if stdout_observer else None, out_stats),
             kwargs={"line_oriented": getattr(stdout_observer, "line_oriented", True)},
             daemon=True,
         )
         t_err = threading.Thread(
             target=read_output,
-            args=(proc.stderr, capture_limit, err_chunks, "stderr", on_output_chunk,
+            args=(proc.stderr, raw_capture_limit, err_chunks, "stderr", on_output_chunk,
                   None, err_stats),
             daemon=True,
         )
@@ -308,12 +455,22 @@ class ProcessRunner:
         canceled = False
         completed_normally = False
         deadline = started + max(1, timeout_seconds)
+        input_writer = None
+
+        def write_input() -> None:
+            try:
+                with proc.stdin as stream:
+                    if input_bytes:
+                        stream.write(input_bytes)
+                        stream.flush()
+            except OSError:
+                pass
 
         try:
             t_out.start()
             t_err.start()
-            if on_start is not None:
-                authorize_launch = on_start(proc.pid)
+            if gate_write is not None:
+                authorize_launch = on_start(proc.pid) if on_start is not None else None
                 canceled = should_cancel()
                 if not canceled:
                     try:
@@ -321,16 +478,21 @@ class ProcessRunner:
                             launch_check()
 
                         def launch() -> None:
+                            if windows and should_cancel():
+                                raise _WindowsStartupCanceled()
                             if launch_check is not None:
                                 launch_check()
                             remaining = min(5.0, deadline - time.monotonic())
                             if remaining <= 0:
                                 raise TimeoutError("Startup deadline expired before gate release")
                             os.write(gate_write, b"1")
-                            with selectors.DefaultSelector() as selector:
-                                selector.register(ack_read, selectors.EVENT_READ)
-                                if not selector.select(remaining):
-                                    raise TimeoutError("Timed out confirming agent startup")
+                            if windows:
+                                _wait_windows_ack(ack_read, remaining, should_cancel)
+                            else:
+                                with selectors.DefaultSelector() as selector:
+                                    selector.register(ack_read, selectors.EVENT_READ)
+                                    if not selector.select(remaining):
+                                        raise TimeoutError("Timed out confirming agent startup")
                             # EOF means the gate exited without starting the agent.
                             if os.read(ack_read, 1) != b"1":
                                 raise RuntimeError("Agent startup gate closed before acknowledgement")
@@ -347,6 +509,8 @@ class ProcessRunner:
                                 authorize_launch(launch)
                         else:
                             authorize_launch(launch)
+                    except _WindowsStartupCanceled:
+                        canceled = True
                     except BrokenPipeError:
                         if not should_cancel():
                             raise
@@ -354,11 +518,14 @@ class ProcessRunner:
                 os.close(gate_write)
                 gate_write = None
 
-            if proc.stdin is not None:
+            if windows and proc.stdin is not None:
+                input_writer = threading.Thread(target=write_input, daemon=True)
+                input_writer.start()
+            elif proc.stdin is not None:
                 os.set_blocking(proc.stdin.fileno(), False)
 
             while proc.poll() is None:
-                if should_cancel():
+                if canceled or should_cancel():
                     canceled = True
                     terminate_process_group(pgid, grace_seconds=1.5)
                     proc.poll()
@@ -368,7 +535,7 @@ class ProcessRunner:
                     terminate_process_group(pgid, grace_seconds=1.5)
                     proc.poll()
                     break
-                if proc.stdin is not None and not proc.stdin.closed:
+                if not windows and proc.stdin is not None and not proc.stdin.closed:
                     if input_bytes:
                         try:
                             written = os.write(proc.stdin.fileno(), input_bytes[:65_536])
@@ -414,6 +581,9 @@ class ProcessRunner:
                 os.close(ack_read)
             if not completed_normally:
                 terminate_process_group(pgid, grace_seconds=0.5)
+            if windows:
+                plat.close_process_group(pgid)
+            if not completed_normally:
                 try:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
@@ -421,6 +591,8 @@ class ProcessRunner:
             for reader in (t_out, t_err):
                 if reader.ident is not None:
                     reader.join(timeout=2)
+            if input_writer is not None:
+                input_writer.join(timeout=2)
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()
@@ -437,8 +609,8 @@ class ProcessRunner:
                 except OSError:
                     pass
 
-        stdout = b"".join(out_chunks).decode("utf-8", errors="replace")
-        stderr = b"".join(err_chunks).decode("utf-8", errors="replace")
+        stdout = b"".join(out_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""
+        stderr = b"".join(err_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""
         duration = round(time.monotonic() - started, 3)
 
         saved_log_path: str | None = None
@@ -454,20 +626,8 @@ class ProcessRunner:
                 f"=== STDOUT ===\n{redact_secrets(stdout) if on_start is None else '[omitted]'}\n"
                 f"=== STDERR ===\n{redact_secrets(stderr) if on_start is None else '[omitted]'}\n"
             )
-            dir_fd = os.open(self.logs_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fchmod(dir_fd, 0o700)
-                flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-                fd = os.open(path.name, flags, 0o600, dir_fd=dir_fd)
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise SecurityError("Process log must be a regular file with a single link")
-                    os.fchmod(fd, 0o600)
-                    os.ftruncate(fd, 0)
-                    fh.write(redacted)
-            finally:
-                os.close(dir_fd)
+            with open_private_text(path, private_parent=True) as fh:
+                fh.write(redacted)
             saved_log_path = str(path)
 
         validation = None

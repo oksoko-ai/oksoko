@@ -1,0 +1,592 @@
+"""Shared browser panel catalogs and presentation helpers."""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from collections.abc import Mapping
+
+DEFAULT_LANGUAGE = "tr"
+DEFAULT_UI_MODE = "simple"
+LANGUAGES = ("tr", "en")
+UI_MODES = ("simple", "expert")
+
+# Dotted keys group related UI strings. Each entry has Turkish and English text.
+_TRANSLATIONS = {
+    'ui.language': ('Dil', 'Language'),
+    'ui.mode': ('Panel görünümü', 'Panel view'),
+    'ui.simple': ('Basit', 'Simple'),
+    'ui.expert': ('Uzman', 'Expert'),
+    'panel.enable_js': ('Sohbeti açmak için JavaScript’i etkinleştir.', 'Enable JavaScript to open chat.'),
+    'panel.unlock_chat': ('Sohbetin kilidini aç', 'Unlock chat'),
+    'panel.access_key': ('Erişim anahtarı', 'Access key'),
+    'panel.access_help': ('Terminalde oksoko web komutunun gösterdiği dosyadaki anahtarı gir.', 'Enter the key from the file shown by the oksoko web command.'),
+    'panel.unlock': ('Kilidi aç', 'Unlock'),
+    'panel.checking_access': ('Erişim denetleniyor…', 'Checking access…'),
+    'panel.menu': ('Menü', 'Menu'),
+    'panel.close_menu': ('Menüyü kapat', 'Close menu'),
+    'panel.new_chat': ('Yeni sohbet', 'New chat'),
+    'panel.sidebar': ('Oksoko menüsü', 'Oksoko menu'),
+    'panel.jobs': ('İşler', 'Jobs'),
+    'panel.history': ('Sohbet geçmişi', 'Chat history'),
+    'panel.refresh_history': ('Sohbet geçmişini yenile', 'Refresh chat history'),
+    'panel.refresh': ('Yenile', 'Refresh'),
+    'panel.settings': ('Ayarlar', 'Settings'),
+    'panel.chat': ('Sohbet', 'Chat'),
+    'panel.welcome': ('Bugün ne konuşalım?', 'What shall we talk about today?'),
+    'panel.welcome_help': ('Aklındakini kendi kelimelerinle yaz.', 'Write what’s on your mind in your own words.'),
+    'panel.messages': ('Sohbet mesajları', 'Chat messages'),
+    'panel.chat_jobs': ('Bu sohbetteki işler', 'Jobs in this chat'),
+    'panel.your_message': ('Mesajın', 'Your message'),
+    'panel.draft': ('Oksoko’ya yaz…', 'Message Oksoko…'),
+    'panel.start_work': ('İş ver', 'Assign work'),
+    'panel.send': ('Gönder', 'Send'),
+    'panel.examples': ('Sohbet örnekleri', 'Chat examples'),
+    'panel.message_example': ('Mesaj yazmama yardım et', 'Help me write a message'),
+    'panel.message_prompt': ('Bir buluşmayı ertelemek için kısa ve kibar bir mesaj yazmama yardım et.', 'Help me write a short, polite message to postpone a meeting.'),
+    'panel.weekend_example': ('Hafta sonunu planlayalım', 'Let’s plan the weekend'),
+    'panel.weekend_prompt': ('Hafta sonu için dinlenmeye de zaman bırakan bir plan yapmama yardım et.', 'Help me plan a weekend with time to rest.'),
+    'panel.new_job': ('Yeni iş', 'New job'),
+    'panel.services': ('Sohbet hizmetleri', 'Chat services'),
+    'panel.refresh_status': ('Durumu yenile', 'Refresh status'),
+    'panel.projects': ('Projeler', 'Projects'),
+    'panel.open_projects': ('Proje panelini aç', 'Open project panel'),
+    'panel.access': ('Erişim', 'Access'),
+    'panel.lock': ('Kilitle', 'Lock'),
+    'panel.back_to_chat': ('Sohbete dön', 'Back to chat'),
+    'panel.assign': ('Oksoko’ya iş ver', 'Assign work to Oksoko'),
+    'panel.work_prompt': ('Ne yapılmasını istiyorsun?', 'What would you like done?'),
+    'panel.work_example': ('Örneğin iki yaklaşımı karşılaştır ve bir rapor hazırla.', 'For example, compare two approaches and write a report.'),
+    'panel.workflow': ('Çalışma biçimi', 'Workflow'),
+    'panel.optional_folder': ('Proje veya klasör (isteğe bağlı)', 'Project or folder (optional)'),
+    'panel.no_folder': ('Klasör seçmeden devam et', 'Continue without a folder'),
+    'panel.parent_folder': ('Üst klasör', 'Parent folder'),
+    'panel.subfolders': ('Alt klasörler', 'Subfolders'),
+    'panel.run_time': ('Çalışma zamanı (bu cihazın saati)', 'Run time (this device’s local time)'),
+    'panel.optional_file': ('Dosya ekle (isteğe bağlı)', 'Attach a file (optional)'),
+    'panel.remove': ('Kaldır', 'Remove'),
+    'panel.attachment_help': ('Metin dosyası veya 2 MB’a kadar PNG, JPEG, WebP.', 'Text file or a PNG, JPEG, or WebP image up to 2 MB.'),
+    'panel.cancel': ('Vazgeç', 'Cancel'),
+    'panel.start_job': ('İşi başlat', 'Start job'),
+    'panel.loading': ('Yükleniyor…', 'Loading…'),
+    'panel.empty_chat_history': ('Henüz kayıtlı sohbet yok.', 'No saved chats yet.'),
+    'panel.you': ('Sen', 'You'),
+    'panel.opening_chat': ('Sohbet açılıyor…', 'Opening chat…'),
+    'panel.awaiting_reply': ('Yanıt bekleniyor…', 'Waiting for a reply…'),
+    'panel.other_chat_waiting': ('Başka bir sohbet yanıt bekliyor…', 'Another chat is waiting for a reply…'),
+    'panel.setup_chat': ('Sohbet için önce bir hizmet kurulmalı.', 'Set up a service to use chat.'),
+    'panel.chat_ready': ('Kullanılacak hizmetler yapılandırıldı. Oksoko ilk mesajda bağlantıyı kontrol eder.', 'Chat services are configured. Oksoko checks the connection when you send your first message.'),
+    'panel.chat_sign_in': ('Sohbet için önce Oksoko’nun kurulu olduğu cihazda bir yapay zekâ hizmetine giriş yapılmalı.', 'Sign in to an AI service on the device running Oksoko to use chat.'),
+    'panel.checking_status': ('Durum denetleniyor…', 'Checking status…'),
+    'panel.job': ('İş', 'Job'),
+    'panel.progress': ('İlerleme', 'Progress'),
+    'panel.show_result': ('Sonucu göster', 'Show result'),
+    'panel.verification': ('Sonuç kontrolü', 'Verification'),
+    'panel.passed': ('Karşılandı', 'Passed'),
+    'panel.failed_check': ('Eksik', 'Missing'),
+    'panel.unverified': ('Doğrulanmadı', 'Unverified'),
+    'panel.agent_details': ('Ajan ve kota ayrıntıları', 'Agent and quota details'),
+    'panel.resume': ('Kota varsa sürdür', 'Resume if quota is available'),
+    'panel.stop': ('Durdur', 'Stop'),
+    'panel.share': ('Telegram’da paylaş', 'Share on Telegram'),
+    'panel.share_sent': ('Telegram’a gönderildi.', 'Sent to Telegram.'),
+    'panel.share_unknown': ('Gönderimin sonucu bekleniyor veya doğrulanamadı.', 'Delivery is pending or could not be verified.'),
+    'panel.accept_result': ('Sonuç uygun', 'Accept result'),
+    'panel.reject_result': ('Sonuç eksik', 'Mark result incomplete'),
+    'panel.accepted_result': ('Sonucu uygun buldun.', 'You accepted the result.'),
+    'panel.rejected_result': ('Sonucu eksik olarak işaretledin.', 'You marked the result incomplete.'),
+    'panel.open_chat': ('Sohbeti aç', 'Open chat'),
+    'panel.no_jobs': ('Henüz iş yok.', 'No jobs yet.'),
+    'panel.no_open_jobs': ('Açık iş yok.', 'No open jobs.'),
+    'panel.open_job_count': ('Açık iş sayısı {count}', 'Open jobs {count}'),
+    'panel.folder_read_only': ('Ajanlar uygun metin dosyalarını salt okunur inceleyebilir.', 'Agents can read supported text files without changing them.'),
+    'panel.current_folder': ('Bu klasör', 'This folder'),
+    'panel.no_folders': ('Sunucudaki proje klasörleri listesi boş.', 'No project folders are available on this server.'),
+    'panel.folder': ('Klasör', 'Folder'),
+    'panel.reply_received': ('Yanıt geldi.', 'Reply received.'),
+    'panel.projects_title': ('Projeler · Oksoko', 'Projects · Oksoko'),
+    'panel.open_panel': ('Paneli aç', 'Open panel'),
+    'panel.project': ('Proje', 'Project'),
+    'panel.starting_agent': ('Başlangıç ajanı', 'Starting agent'),
+    'panel.read_only_job': ('Tek ajanla salt okunur iş', 'Read-only job with one agent'),
+    'panel.project_prompt': ('Oksoko neyi incelesin?', 'What should Oksoko inspect?'),
+    'panel.queue_job': ('İşi sıraya al', 'Queue job'),
+    'panel.queue_help': ('Her ajan denemesi en fazla 2 dakika sürer. Panel sunucusu durduğunda sıradaki işler silinir.', 'Each agent attempt lasts up to 2 minutes. The panel discards queued jobs when it stops.'),
+    'panel.project_jobs': ('Proje işleri', 'Project jobs'),
+    'panel.quotas': ('Ajan kotaları', 'Agent quotas'),
+    'panel.update': ('Güncelle', 'Update'),
+    'panel.last_observations': ('Kayıtlı son ölçümler gösteriliyor.', 'Showing the last saved observations.'),
+    'panel.queue_counts': ('{running} çalışıyor · {queued} bekliyor veya engellendi', '{running} running · {queued} waiting or blocked'),
+    'panel.project_empty': ('Bu projede henüz iş yok.', 'No jobs in this project yet.'),
+    'panel.select_project': ('Proje işlerini görmek için bir proje seç.', 'Select a project to see its jobs.'),
+    'panel.next_attempt': ('Sonraki deneme {date}', 'Next attempt {date}'),
+    'panel.remaining': ('{percent} kaldı', '{percent} remaining'),
+    'panel.reset': ('Yenilenme {date}', 'Resets {date}'),
+    'panel.no_agents': ('Ajan listesi boş.', 'No agents available.'),
+    'panel.clock_skew': ('Kota ölçümlerinin saatinde tutarsızlık olabilir.', 'The quota observation times may be inconsistent.'),
+    'panel.loading_quota': ('Kota bilgisi yükleniyor…', 'Loading quota information…'),
+    'panel.empty_projects': ('Proje listesi boş. Projesiz iş başlatmak için sohbete dön.', 'No projects are registered. Return to chat to start work without a project.'),
+    'panel.no_projects': ('Proje eklenmemiş', 'No projects registered'),
+    'panel.checking_quotas': ('Kotalar kontrol ediliyor…', 'Checking quotas…'),
+    'panel.quotas_checked': ('Kota kontrolü tamamlandı.', 'Quota check complete.'),
+    'panel.job_queued': ('İş sıraya alındı.', 'Job queued.'),
+    'panel.eligible_agents': ('Uygun ajanlar', 'Eligible agents'),
+    'panel.routing_policy': ('Yönlendirme politikası', 'Routing policy'),
+    'panel.quota_pool': ('Kota havuzu', 'Quota pool'),
+    'panel.no_windows': ('Kayıtlı kota penceresi yok.', 'No quota windows recorded.'),
+    'panel.expert_details': ('Uzman ayrıntıları', 'Expert details'),
+    'panel.model': ('Model', 'Model'),
+    'panel.effort': ('Akıl yürütme düzeyi', 'Reasoning effort'),
+    'panel.seconds': ('{value} sn', '{value} s'),
+    'panel.tokens': ('{value} token', '{value} tokens'),
+    'panel.quota_points': ('Bu adımda kota {value} puan azaldı', 'Quota fell by {value} points during this step'),
+    'workflow.analysis': ('Analiz ekibi', 'Analysis team'),
+    'workflow.auto': ('Oksoko seçsin', 'Let Oksoko choose'),
+    'workflow.council': ('Farklı görüşleri topla', 'Gather different perspectives'),
+    'workflow.court': ('Yanıtı bağımsız değerlendir', 'Review an answer independently'),
+    'workflow.tournament': ('İki çözümü karşılaştır', 'Compare two solutions'),
+    'workflow.shadow': ('Riskleri gözden geçir', 'Review risks'),
+    'workflow.autopilot': ('Bir saate planla', 'Schedule for later'),
+    'workflow.analysis_help': ('Oksoko isteğini planlar, alt görevleri dağıtır ve tek sonuç sunar.', 'Oksoko plans the request, assigns subtasks, and delivers one result.'),
+    'workflow.auto_help': ('Oksoko, özet veya ekip çalışması gibi uygun bir akış seçer.', 'Oksoko chooses a workflow such as summarizing or working as a team.'),
+    'workflow.council_help': ('İki farklı ajan görüş bildirir. Oksoko görüşleri tek yanıtta toplar.', 'Two agents give their perspectives. Oksoko combines them in one response.'),
+    'workflow.court_help': ('Üç farklı ajan gerekir. Biri yanıtlar, biri eleştirir, üçüncüsü değerlendirir.', 'Three agents work independently. One answers, another critiques, and the third evaluates.'),
+    'workflow.tournament_help': ('Üç farklı ajan gerekir. İkisi çözüm hazırlar, üçüncüsü aynı ölçütlerle karşılaştırır.', 'Two agents propose solutions and a third compares them against the same criteria.'),
+    'workflow.shadow_help': ('Oksoko mevcut iş ve sohbet bağlamındaki riskleri inceler.', 'Oksoko reviews risks in the current work and chat context.'),
+    'workflow.autopilot_help': ('Onayından sonra bu iş planlanan saatte bir kez çalışır.', 'With your approval, this job runs once at the scheduled time.'),
+    'status.awaiting_approval': ('Onay bekliyor', 'Awaiting approval'),
+    'status.scheduled': ('Planlandı', 'Scheduled'),
+    'status.queued': ('Sırada', 'Queued'),
+    'status.running': ('Çalışıyor', 'Running'),
+    'status.canceling': ('Durduruluyor', 'Stopping'),
+    'status.succeeded': ('Tamamlandı', 'Completed'),
+    'status.failed': ('Tamamlanamadı', 'Failed'),
+    'status.paused_quota': ('Kota bekliyor', 'Waiting for quota'),
+    'status.canceled': ('Durduruldu', 'Canceled'),
+    'status.interrupted': ('Yarıda kaldı', 'Interrupted'),
+    'status.pending': ('Bekliyor', 'Pending'),
+    'status.leased': ('Hazırlanıyor', 'Preparing'),
+    'status.needs_review': ('İnceleme gerekiyor', 'Needs review'),
+    'status.blocked': ('Başlatılamadı', 'Blocked'),
+    'status.starting': ('Başlıyor', 'Starting'),
+    'status.unknown': ('Durum bilinmiyor', 'Unknown status'),
+    'quota.available': ('Kullanılabilir', 'Available'),
+    'quota.limited': ('Sınırlı', 'Limited'),
+    'quota.exhausted': ('Kota doldu', 'Exhausted'),
+    'quota.stale': ('Eski ölçüm', 'Out of date'),
+    'quota.unknown': ('Kota bilgisi yok', 'Quota unknown'),
+    'quota.auth_required': ('Oturum açılması gerekiyor', 'Sign-in required'),
+    'quota.offline': ('Çevrimdışı', 'Offline'),
+    'quota.gemini_models': ('Gemini modelleri', 'Gemini Models'),
+    'quota.claude_gpt_models': ('Claude ve GPT modelleri', 'Claude and GPT models'),
+    'approval.review_action': ('İşlemi kontrol et', 'Review action'),
+    'approval.confirm': ('Onayla', 'Approve'),
+    'approval.review_schedule': ('Zamanlamayı incele', 'Review schedule'),
+    'approval.request_approval': ('Onaya götür', 'Review before scheduling'),
+    'approval.review_share': ('Gönderimi kontrol et', 'Review message'),
+    'approval.send_telegram': ('Telegram’a gönder', 'Send to Telegram'),
+    'approval.schedule_title': ('Zamanlamayı kontrol et', 'Review the schedule'),
+    'approval.schedule_scope': ('Bir kez · Salt okunur', 'Runs once · Read-only'),
+    'approval.schedule_closed': ('Panel o saatte kapalıysa ilk açılışta çalışır.', 'If the panel is closed at the scheduled time, the job runs when it reopens.'),
+    'approval.confirm_schedule': ('Zamanlamayı onayla', 'Approve schedule'),
+    'error.target': ('İstek adresi panelle eşleşmiyor.', 'The request address does not match the panel.'),
+    'error.unreachable': ('Sunucuya ulaşılamadı. Tekrar dene.', 'Could not reach the panel. Try again.'),
+    'error.check_key': ('Erişim anahtarını kontrol edip tekrar dene.', 'Check your access key and try again.'),
+    'error.access_required': ('Erişim anahtarı gerekli.', 'Enter the access key to unlock the panel.'),
+    'error.action': ('İşlem tamamlanamadı. Tekrar dene.', 'The action could not be completed. Try again.'),
+    'error.image_size': ('Görsel en fazla 2 MB olabilir.', 'Images must be 2 MB or smaller.'),
+    'error.image_read': ('Görsel okunamadı.', 'Could not read the image.'),
+    'error.file_size': ('20 KB’a kadar UTF-8 metin dosyası veya desteklenen bir görsel ekle.', 'Attach a UTF-8 text file up to 20 KB or a supported image.'),
+    'error.file_encoding': ('Bu dosya UTF-8 metin olarak okunamadı.', 'Could not read this file as UTF-8 text.'),
+    'error.missing_work': ('İşi kendi kelimelerinle tarif et.', 'Describe the job in your own words.'),
+    'error.missing_time': ('Çalışma zamanı seç.', 'Choose a run time.'),
+    'error.key_in_work': ('Erişim anahtarını iş isteğinden çıkar.', 'Remove the access key from the work request.'),
+    'error.key_in_message': ('Erişim anahtarını mesajdan çıkar.', 'Remove the access key from the message.'),
+    'error.invalid_key': ('Geçerli bir erişim anahtarı gir.', 'Enter a valid access key.'),
+    'error.invalid_language': ('Türkçe veya İngilizce seç.', 'Choose Turkish or English.'),
+    'error.invalid_mode': ('Basit veya Uzman görünümü seç.', 'Choose Simple or Expert view.'),
+    'error.invalid_preferences': ('Geçerli panel tercihleri gir.', 'Provide valid panel preferences.'),
+    'error.queue_full': ('İş sırası dolu veya panel kapanıyor. Biraz sonra tekrar dene.', 'The panel queue is full or closing. Try again later.'),
+    'error.project_removed': ('Proje artık kayıtlı değil.', 'Project is no longer registered.'),
+    'error.deliverable_missing': ('Teslimat bulunamadı.', 'Deliverable not found.'),
+    'error.deliverable_confirmation': ('Teslimatı açıkça onayla ve SHA-256 özetini gönder.',
+                                       'Explicitly confirm the delivery and supply its SHA-256 digest.'),
+    'error.deliverable_unverified': ('Teslimat doğrulanamadı.', 'Deliverable could not be verified.'),
+    'error.project_busy': ('Projede çalışan bir iş var. Tamamlandığında tekrar dene.', 'A job is already running in this project. Try again when it finishes.'),
+    'error.project_policy': ('Oksoko bu isteği engelledi. Proje ve ajan ayarlarını kontrol et.', 'Oksoko blocked the request. Check the project and agent settings.'),
+    'error.project_failed': ('Oksoko işi tamamlayamadı. Ayrıntılar için yerel Oksoko durumunu kontrol et.', 'Oksoko could not complete the job. Check local Oksoko status for details.'),
+    'error.quota_busy': ('Kotalar zaten güncelleniyor.', 'Quota refresh is already running.'),
+    'error.rejected': ('İstek reddedildi.', 'Request rejected.'),
+    'error.origin': ('İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar dene.', 'The request origin did not match the panel.'),
+    'error.invalid_project': ('Proje kimliği geçersiz.', 'Invalid project ID.'),
+    'error.content_type': ('application/json bekleniyor.', 'Expected application/json.'),
+    'error.length': ('İstek uzunluğu geçersiz.', 'Invalid request length.'),
+    'error.body_size': ('İstek gövdesi çok büyük.', 'Request body is too large.'),
+    'error.json': ('JSON gövdesi geçersiz.', 'Invalid JSON body.'),
+    'error.object': ('JSON nesnesi bekleniyor.', 'Expected a JSON object.'),
+    'error.submission': ('Proje kimliğini, isteği ve istersen başlangıç ajanını belirt.', 'Provide a project ID, prompt and optional starting provider.'),
+    'error.prompt_length': ('Kontrol karakteri içermeyen 1–{limit} karakterlik bir istek gir.', 'Enter a prompt of 1 to {limit} characters without control characters.'),
+    'error.key_in_prompt': ('Erişim anahtarını istekten çıkar.', 'Remove the panel access key from the prompt.'),
+    'error.provider_not_allowed': ('Seçilen ajan bu proje için izinli değil.', 'The selected provider is outside the project allowlist.'),
+    'error.workspace_read': ('Çalışma alanı seçimi sohbet geçmişi okunurken kullanılabilir.', 'Workspace selection is available for chat history reads.'),
+    'error.workspace_selection': ('Çalışma alanı seçimi geçersiz.', 'Invalid workspace selection.'),
+    'error.workspace_one': ('Bir çalışma alanı kimliği belirt.', 'Provide one workspace ID.'),
+    'error.workspace_optional': ('İstersen bir çalışma alanı kimliği belirt.', 'Provide an optional workspace ID.'),
+    'error.chat_missing': ('Sohbet bulunamadı.', 'Conversation not found.'),
+    'error.message_request': ('Mesaj metni veya istek kimliği geçersiz.', 'Invalid message text or request ID.'),
+    'error.method': ('Bu işlem burada kullanılamıyor.', 'This action is unavailable here.'),
+    'error.work_history': ('Yerel iş geçmişine ulaşılamadı.', 'Could not access local work history.'),
+    'error.folder_address': ('Klasör adresi geçersiz.', 'Invalid folder address.'),
+    'error.job_missing': ('İş bulunamadı.', 'Job not found.'),
+    'error.job_action': ('İş işlemi geçersiz.', 'Invalid job action.'),
+    'error.quota_project': ('Kota güncellemesi için istersen bir proje kimliği belirt.', 'Provide an optional project ID for quota refresh.'),
+    'error.page_missing': ('Sayfa bulunamadı.', 'Page not found.'),
+    'error.local_state': ('Yerel Oksoko verileri okunamadı veya güncellenemedi.', 'Could not read or update local Oksoko state.'),
+    'error.chat_busy': ('Sohbet şu anda meşgul. Biraz sonra tekrar dene.', 'Chat is busy. Try again in a moment.'),
+    'error.chat_duplicate': ('Bu mesaj daha önce gönderildi. Son yanıtı görmek için sohbeti yeniden aç.', 'This chat request was already submitted.'),
+    'error.chat_history': ('Sohbet geçmişine ulaşılamadı.', 'Could not access local conversation history.'),
+    'error.chat_no_service': ('Sohbet için kullanılabilir bir hizmet bulunamadı.', 'Chat needs an eligible provider. Ask the operator to check provider setup, login, and billing.'),
+    'error.chat_login': ('Sohbet hizmetinde oturum açılması gerekiyor.', 'The chat provider needs a login. Ask the operator to sign in.'),
+    'error.chat_capacity': ('Sohbet hizmeti kapasitesine ulaştı. Daha sonra tekrar dene.', 'The chat provider is out of capacity. Try again later.'),
+    'error.chat_failed': ('Sohbet hizmeti yanıt veremedi. Tekrar dene.', 'The chat provider could not complete the request. Try again.'),
+    'error.chat_empty': ('Sohbet hizmeti boş yanıt verdi. Tekrar dene.', 'The chat provider returned an empty reply. Try again.'),
+    'error.chat_invalid_reply': ('Sohbet hizmeti geçerli bir yanıt veremedi. Tekrar dene.', 'The chat provider returned an invalid reply. Try again.'),
+    'error.chat_run': ('Mesaj işlenemedi. Tekrar dene.', 'Could not run the chat request. Try again.'),
+    'error.message_long': ('Mesaj çok uzun. Kısaltıp tekrar dene.', 'The message is too long.'),
+    'error.message_invalid': ('Geçerli bir mesaj gir.', 'Enter a valid message.'),
+    'error.message_utf8': ('Mesaj geçerli UTF-8 olmalı.', 'The message must be valid UTF-8.'),
+    'error.request_id_invalid': ('Geçerli bir istek kimliği gir.', 'Enter a valid request ID.'),
+    'error.request_id_long': ('İstek kimliği çok uzun.', 'The request ID is too long.'),
+    'error.request_id_utf8': ('İstek kimliği geçerli UTF-8 olmalı.', 'The request ID must be valid UTF-8.'),
+    'error.workspace_id': ('Çalışma alanı kimliği geçersiz.', 'Invalid workspace ID.'),
+    'error.workspace_missing': ('Çalışma alanı kayıtlı değil.', 'Workspace is not registered.'),
+    'error.chat_active_work': ('Sohbette bekleyen veya çalışan bir iş var.', 'Conversation has pending or active work.'),
+    'error.attachment': ('Geçerli bir dosya ekle.', 'Attach a valid file.'),
+    'error.file_name': ('Dosya adı geçersiz.', 'Invalid file name.'),
+    'error.image_data': ('Görsel verisi geçersiz.', 'Invalid image data.'),
+    'error.image_format': ('PNG, JPEG veya WebP biçiminde bir görsel ekle.', 'Attach a PNG, JPEG, or WebP image.'),
+    'error.attachment_format': ('Desteklenen bir metin dosyası veya görsel ekle.', 'Attach a supported text file or image.'),
+    'error.project_auth_changed': ('Bu iş için proje yetkisi değişti.', 'Project authorization changed for this workflow.'),
+    'error.outside_root': ('Kayıtlı proje, iş klasörleri için ayarlanan dizinin dışında.', 'Registered project is outside the configured workflow folder root.'),
+    'error.scoped_work': ('Bu iş için bağlı bir proje ve yeni sohbet gerekiyor.', 'Scoped workflows require a bound project and a new conversation.'),
+    'error.work_request': ('İş isteği geçersiz.', 'Invalid work request.'),
+    'error.workflow': ('Geçerli bir çalışma biçimi seç.', 'Choose a valid workflow.'),
+    'error.autopilot_time': ('Autopilot için bir zaman seç.', 'Choose a time for Autopilot.'),
+    'error.invalid_time': ('Çalıştırma zamanı geçersiz.', 'Invalid run time.'),
+    'error.schedule_mode': ('Zamanlama yalnızca Autopilot için kullanılabilir.', 'Scheduling is only available for Autopilot.'),
+    'error.work_duplicate': ('Bu iş isteği daha önce başka bilgilerle gönderildi.', 'This work request was already submitted with different details.'),
+    'error.files_required': ('Bu iş dosya incelemesi istiyor. Proje veya klasör seç ya da dosyayı ekle.', 'This job requires file inspection. Select a project or folder, or attach the file.'),
+    'error.agent_count': ('Bu çalışma biçimi için {count} farklı ajan gerekiyor. Tek ajanla Analiz ekibi seçeneğini kullanabilirsin.', 'This workflow needs {count} different agents. You can use Analysis team with one agent.'),
+    'error.time_range': ('Önümüzdeki 30 gün içinde bir zaman seç.', 'Choose a time within the next 30 days.'),
+    'error.work_queue': ('İş sırası dolu. Bir iş tamamlandığında tekrar dene.', 'The queue is full. Try again when a job finishes.'),
+    'error.schedule_approval': ('Bu zamanlama onayı geçersiz veya daha önce kullanıldı.', 'This schedule approval is invalid or has already been used.'),
+    'error.schedule_expired': ('Seçilen zaman geçti. Yeni bir iş planla.', 'The scheduled time has passed. Schedule a new job.'),
+    'error.resume_state': ('Yalnızca kota bekleyen iş sürdürülebilir.', 'Only jobs waiting for quota can resume.'),
+    'error.review_value': ('Geçerli bir değerlendirme seç.', 'Choose a valid review.'),
+    'error.review_state': ('Bu sonuç için değerlendirme kaydedilemiyor.', 'A review cannot be saved for this result.'),
+    'error.telegram_setup': ('Telegram paylaşımı için bu Oksoko kurulumunda bot ayarlanmalı.', 'Configure a Telegram bot in this Oksoko installation to share jobs.'),
+    'error.share_state': ('Yalnızca tamamlanmış bir iş paylaşılabilir.', 'Only completed jobs can be shared.'),
+    'error.share_started': ('Bu paylaşım daha önce başlatıldı.', 'Sharing has already started.'),
+    'error.share_changed': ('Paylaşım önizlemesi değişti. Yeniden kontrol et.', 'The share preview changed. Review it again.'),
+    'error.share_unknown': ('Telegram gönderiminin sonucu doğrulanamadı. Tekrar gönderilmedi.', 'Telegram delivery could not be verified. The message was not sent again.'),
+    'error.folder_root': ('Klasör proje dizinine ait olmalı.', 'Select a folder inside the project directory.'),
+    'error.folder_unavailable': ('Klasör bulunamadı veya açılamadı.', 'The folder could not be found or opened.'),
+    'error.folder_missing': ('Bir proje klasörü seç.', 'Select a project folder.'),
+    'error.folder_private': ('Oksoko veri klasörü iş bağlamı olarak kullanılamaz.', 'The Oksoko data directory cannot be used as job context.'),
+    'error.folder_changed': ('İşin seçildiği klasör değişti. Yeni bir iş başlat.', 'The selected folder has changed. Start a new job.'),
+    'error.folder_size': ('Klasör çok büyük. Daha dar bir alt klasör seç.', 'The folder is too large. Select a smaller subfolder.'),
+    'error.folder_depth': ('Klasör ağacı çok derin. Daha dar bir alt klasör seç.', 'The folder tree is too deep. Select a smaller subfolder.'),
+    'error.folder_empty': ('Klasörde okunabilecek proje veya belge dosyası bulunamadı.', 'No readable project files or documents were found in this folder.'),
+    'error.work_failed': ('İş tamamlanamadı. Yeniden deneyebilirsin.', 'The job failed. You can try again.'),
+    'error.agy_workspace': ('Antigravity için geçici çalışma alanı oluşturulamadı.', 'Could not create a temporary workspace for Antigravity.'),
+    'error.agy_git': ('Antigravity için bu makinede Git gerekli.', 'Antigravity requires Git on this device.'),
+    'error.independent_quota': ('Bu çalışma biçimi için kotası uygun {count} ayrı ajan gerekiyor.', 'This workflow needs {count} independent agents with available quota.'),
+    'error.work_agent': ('Bu iş için kullanılabilir bir ajan ayarlanmalı.', 'Configure an available agent for this job.'),
+    'error.agent_permission': ('Bu rol için seçilen ajanın proje izni değişti.', 'Project access changed for the agent selected for this role.'),
+    'error.agent_quota': ('Uygun ajan kotası dolu.', 'Eligible agents are out of quota.'),
+    'error.human_review': ('Bu adımın sonucu insan incelemesi gerektiriyor.', 'This step requires human review.'),
+    'error.recovery_running': ('Core bu adımı hâlâ çalıştırıyor. Sonuç yeniden kontrol edilecek.',
+                               'Core is still running this step. The result will be checked again.'),
+    'error.recovery_canceling': ('Core bu adımı hâlâ çalıştırıyor. İptal doğrulanmalı.',
+                                 'Core is still running this step. Cancellation needs verification.'),
+    'error.step_timeout': ('Ajan bu adımı {seconds} saniye içinde tamamlayamadı.', 'The agent could not complete this step within {seconds} seconds.'),
+    'error.step_agent': ('Bu adımı çalıştırmak için uygun ve oturumu açık bir ajan gerekiyor.', 'This step requires an eligible, signed-in agent.'),
+    'error.step_failed': ('Ajan bu adımı tamamlayamadı.', 'The agent could not complete this step.'),
+    'error.step_result': ('Ajan geçerli bir sonuç döndürmedi.', 'The agent did not return a valid result.'),
+    'error.image_agent': ('Bu görseli incelemek için görsel destekli bir ajan ayarlanmalı.', 'Configure an agent that supports images to inspect this image.'),
+    'phase.image': ('Görseli incele', 'Inspect image'),
+    'phase.plan': ('İşi planla', 'Plan the job'),
+    'phase.team': ('Alt görevleri yürüt ve birleştir', 'Run and combine subtasks'),
+    'phase.author': ('Bir çözüm hazırla', 'Draft a solution'),
+    'phase.critic': ('Çözümü eleştir', 'Critique the solution'),
+    'phase.candidate-a': ('İlk çözümü hazırla', 'Draft the first solution'),
+    'phase.candidate-b': ('İkinci çözümü hazırla', 'Draft the second solution'),
+    'phase.judge-a': ('İlk çözümü değerlendir', 'Review the first solution'),
+    'phase.judge-b': ('İkinci çözümü değerlendir', 'Review the second solution'),
+    'phase.verify': ('Sonucu değerlendir', 'Review the result'),
+    'phase.verify-worker-1': ('İlk alt görevi değerlendir', 'Review the first subtask'),
+    'phase.verify-worker-2': ('İkinci alt görevi değerlendir', 'Review the second subtask'),
+    'phase.watch': ('Riskleri incele', 'Review risks'),
+    'phase.child': ('Alt görev {count}', 'Subtask {count}'),
+    'verification.scope': ('İstenen kapsam', 'Requested scope'),
+    'verification.grounding': ('Dayanak', 'Grounding'),
+    'verification.uncertainty': ('Belirsizlik', 'Uncertainty'),
+    'verification.received': ('Yanıt alındı', 'Answer received'),
+    'verification.unverified': ('Değerlendirme doğrulanamadı', 'Review could not be verified'),
+    'verification.evidence': ('Değerlendirmenin dayanağı doğrulanamadı', 'Review evidence could not be verified'),
+    'verification.reason': ('Değerlendirmenin gerekçesi eksik', 'Review rationale is missing'),
+    'verification.independent': ('Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor', 'Independent review requires another eligible agent'),
+    'verification.incomplete': ('Bağımsız değerlendirme tamamlanamadı', 'Independent review could not be completed'),
+    'verification.subtask': ('Alt görev {count} değerlendirmesi', 'Subtask {count} review'),
+    'onboarding.title': ('Kurulum', 'Setup'),
+    'onboarding.help': ('Ajanlarını seç, gözden geçirilebilir bir plan hazırla ve onayla. Plan hazırlamak hiçbir ayarı değiştirmez.', 'Choose your agents, prepare a reviewable plan, and approve it. Preparing a plan changes no settings.'),
+    'onboarding.check': ('Kurulumu denetle', 'Check setup'),
+    'onboarding.checking': ('Kurulum denetleniyor…', 'Checking setup…'),
+    'onboarding.tools': ('Bu bilgisayardaki araçlar', 'Tools on this computer'),
+    'onboarding.found': ('bulundu', 'found'),
+    'onboarding.missing': ('bulunamadı', 'missing'),
+    'onboarding.providers': ('Kullanılacak ajanlar', 'Agents to use'),
+    'onboarding.credentials': ('Oksoko parola, API anahtarı veya oturum belirteci istemez. Her ajana kendi resmi uygulamasında giriş yap.', 'Oksoko never asks for passwords, API keys, or sign-in tokens. Sign in to each agent in its own official app.'),
+    'onboarding.signin_claude': ('Terminalde claude komutunu çalıştır ve /login ile giriş yap.', 'Run claude in a terminal and sign in with /login.'),
+    'onboarding.signin_codex': ('Terminalde codex login komutunu çalıştır.', 'Run codex login in a terminal.'),
+    'onboarding.signin_gemini': ('Terminalde gemini komutunu çalıştır ve Google ile giriş yap.', 'Run gemini in a terminal and sign in with Google.'),
+    'onboarding.signin_agy': ('Antigravity uygulamasını aç ve hesabınla giriş yap.', 'Open the Antigravity app and sign in with your account.'),
+    'onboarding.signin_other': ('Bu ajanın kendi belgelerindeki resmi giriş adımlarını izle.', 'Follow the official sign-in steps in this agent’s own documentation.'),
+    'onboarding.admitted': ('Kullanıma hazır', 'Ready to use'),
+    'onboarding.reason.unknown_profile': ('Bu ajan tanımlı değil', 'This agent is not registered'),
+    'onboarding.reason.disabled': ('Bu ajan kapalı', 'This agent is turned off'),
+    'onboarding.reason.discovery_only': ('Bu ajan yalnızca keşif için kullanılabilir', 'This agent is available for discovery only'),
+    'onboarding.reason.paid_session': ('Ücretli API oturumu bildirildi', 'A paid API session was reported'),
+    'onboarding.reason.billing_unverified': ('Abonelik doğrulanmadı; önce kotaları yenile', 'Subscription not verified; refresh quotas first'),
+    'onboarding.reason.routing_policy': ('Seçilen yönlendirme kuralı bu ajana izin vermiyor', 'The selected routing policy does not allow this agent'),
+    'onboarding.reason.protected_source': ('Çalışan Oksoko kaynağı korunuyor', 'The running Oksoko source is protected'),
+    'onboarding.routing_policy': ('Yönlendirme kuralı', 'Routing policy'),
+    'onboarding.folder': ('İlk çalışma alanı klasörü (isteğe bağlı)', 'First workspace folder (optional)'),
+    'onboarding.folder_help': ('Proje dizinine göre yol, örneğin web-sitem. Boş bırakırsan genel ayarlar güncellenir.', 'Path inside your projects folder, for example my-site. Leave empty to update the global settings.'),
+    'onboarding.workspace_type': ('Çalışma alanı türü', 'Workspace type'),
+    'onboarding.integration_preview': ('Yerel CLI bağlantı örneklerini de göster (hiçbir dosya değişmez)', 'Also show native CLI integration snippets (no files change)'),
+    'onboarding.plan': ('Planı hazırla', 'Prepare plan'),
+    'onboarding.apply': ('Planı onayla ve uygula', 'Approve and apply plan'),
+    'onboarding.plan_ready': ('Plan hazır. Değişiklikleri gözden geçir ve onayla.', 'Plan ready. Review the changes and approve.'),
+    'onboarding.plan_blocked': ('Plan uygulanamaz. Önce işaretli sorunları çöz.', 'The plan cannot be applied. Resolve the marked issues first.'),
+    'onboarding.change_providers': ('Ajan izin listesi: {before} → {after}', 'Agent allowlist: {before} → {after}'),
+    'onboarding.change_policy': ('Yönlendirme kuralı: {before} → {after}', 'Routing policy: {before} → {after}'),
+    'onboarding.change_register': ('Yeni çalışma alanı kaydedilecek: {folder}', 'A new workspace will be registered: {folder}'),
+    'onboarding.change_update': ('Mevcut çalışma alanı güncellenecek: {folder}', 'The existing workspace will be updated: {folder}'),
+    'onboarding.change_global': ('Genel ayarlar güncellenecek', 'Global settings will be updated'),
+    'onboarding.native_unchanged': ('Ajanların kendi ayar dosyaları değiştirilmez.', 'The agents’ own configuration files are not changed.'),
+    'onboarding.digest': ('Plan özeti', 'Plan digest'),
+    'onboarding.applied': ('Kurulum uygulandı.', 'Setup applied.'),
+    'onboarding.workspace_ready': ('İlk çalışma alanı hazır.', 'Your first workspace is ready.'),
+    'onboarding.workspace_missing': ('Henüz bir çalışma alanı yok.', 'No workspace yet.'),
+    'onboarding.select_provider': ('En az bir ajan seç.', 'Choose at least one agent.'),
+    'error.onboarding_request': ('Kurulum isteği geçersiz.', 'The setup request is invalid.'),
+    'error.onboarding_provider': ('Seçilen ajanlardan biri tanımlı değil.', 'One of the selected agents is not registered.'),
+    'error.onboarding_policy': ('Yönlendirme kuralı geçersiz.', 'The routing policy is invalid.'),
+    'error.onboarding_approval': ('Kurulum planı açıkça onaylanmalı.', 'The setup plan must be explicitly approved.'),
+    'error.onboarding_blocked': ('Kurulum planı şu anda uygulanamaz.', 'The setup plan cannot be applied right now.'),
+    'error.onboarding_stale': ('Ayarlar plan hazırlandıktan sonra değişti. Planı yeniden hazırla.', 'Settings changed after the plan was prepared. Prepare the plan again.'),
+}
+
+_CATALOGS = {
+    lang: {key: texts[index] for key, texts in _TRANSLATIONS.items()}
+    for index, lang in enumerate(LANGUAGES)
+}
+
+
+def normalize_language(value: object) -> str:
+    candidate = value.strip().lower() if isinstance(value, str) else ""
+    return candidate if candidate in LANGUAGES else DEFAULT_LANGUAGE
+
+
+def normalize_ui_mode(value: object) -> str:
+    candidate = value.strip().lower() if isinstance(value, str) else ""
+    return candidate if candidate in UI_MODES else DEFAULT_UI_MODE
+
+
+def get_catalog(lang: object = DEFAULT_LANGUAGE) -> dict[str, str]:
+    return _CATALOGS[normalize_language(lang)].copy()
+
+
+def check_catalogs(catalogs: Mapping[str, Mapping[str, str]] = _CATALOGS) -> bool:
+    """Verify that both languages cover the same keys with nonblank translations."""
+    return (
+        set(catalogs) == set(LANGUAGES)
+        and bool(catalogs["tr"])
+        and catalogs["tr"].keys() == catalogs["en"].keys()
+        and all(isinstance(text, str) and text.strip() for catalog in catalogs.values() for text in catalog.values())
+    )
+
+
+if not check_catalogs():
+    raise ValueError("Panel locale catalogs are incomplete")
+
+
+# Existing services and stored work rows use literal labels. Match known text
+# at the presentation boundary so stored results and approval inputs stay intact.
+_LEGACY = {
+    text: key
+    for key, pair in _TRANSLATIONS.items()
+    if key.startswith(("error.", "phase.", "verification."))
+    for text in pair
+    if "{" not in text
+}
+_COUNT_TEMPLATES = tuple(
+    (key, field, re.compile(re.escape(_CATALOGS["tr"][key]).replace(re.escape("{" + field + "}"), r"([0-9]+)")))
+    for key, field in (
+        ("error.agent_count", "count"), ("error.independent_quota", "count"),
+        ("error.step_timeout", "seconds"), ("phase.child", "count"), ("verification.subtask", "count"),
+    )
+)
+
+
+def translate(lang: str, key: str, **values: object) -> str:
+    return _CATALOGS[normalize_language(lang)][key].format(**values)
+
+
+def translate_service_text(lang: str, text: str) -> str:
+    if key := _LEGACY.get(text):
+        return translate(lang, key)
+    for key, field, pattern in _COUNT_TEMPLATES:
+        if match := pattern.fullmatch(text):
+            return translate(lang, key, **{field: match[1]})
+    if len(text) > 4 and text[:4] in ("A · ", "B · "):
+        return text[:4] + translate_service_text(lang, text[4:])
+    return text
+
+
+_PREFERENCES_HTML = """
+<label for="panel-language" data-i18n="ui.language">{{ui.language}}</label>
+<select id="panel-language">
+  <option value="tr">Türkçe</option>
+  <option value="en">English</option>
+</select>
+<label for="panel-mode" data-i18n="ui.mode">{{ui.mode}}</label>
+<select id="panel-mode">
+  <option value="simple" data-i18n="ui.simple">{{ui.simple}}</option>
+  <option value="expert" data-i18n="ui.expert">{{ui.expert}}</option>
+</select>
+<p id="preferences-note" role="status"></p>
+"""
+
+
+def localize_html(template: str) -> bytes:
+    return re.sub(
+        r"\{\{([\w.-]+)\}\}", lambda match: html.escape(_CATALOGS[DEFAULT_LANGUAGE][match[1]]),
+        template.replace("{preferences}", _PREFERENCES_HTML),
+    ).encode("utf-8")
+
+
+_BROWSER_JS = """
+'use strict';
+
+const panelLocale = {
+  language: 'tr',
+  mode: 'simple',
+  catalog: DEFAULT_CATALOG,
+
+  get expert() {
+    return this.mode === 'expert';
+  },
+
+  headers() {
+    return {'Accept-Language': this.language, 'X-Oksoko-UI-Mode': this.mode};
+  },
+
+  apply(preferences) {
+    this.language = preferences.lang;
+    this.mode = preferences.mode;
+    this.catalog = preferences.catalog;
+    document.documentElement.lang = this.language;
+    for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
+    for (const attr of ['aria-label', 'placeholder', 'data-prompt']) {
+      for (const node of document.querySelectorAll('[data-i18n-' + attr + ']')) {
+        node.setAttribute(attr, t(node.getAttribute('data-i18n-' + attr)));
+      }
+    }
+    for (const node of document.querySelectorAll('[data-expert]')) node.hidden = !this.expert;
+    document.getElementById('panel-language').value = this.language;
+    document.getElementById('panel-mode').value = this.mode;
+  },
+
+  bind(request, onChange, sessionOwner) {
+    const language = document.getElementById('panel-language');
+    const mode = document.getElementById('panel-mode');
+    const note = document.getElementById('preferences-note');
+    async function save() {
+      const owner = sessionOwner();
+      language.disabled = mode.disabled = true;
+      note.textContent = '';
+      try {
+        const preferences = await request('/api/ui/preferences', {lang: language.value, mode: mode.value});
+        if (owner !== sessionOwner()) return;
+        panelLocale.apply(preferences);
+        onChange();
+      } catch (error) {
+        if (owner !== sessionOwner()) return;
+        language.value = panelLocale.language;
+        mode.value = panelLocale.mode;
+        note.textContent = error.message;
+      } finally {
+        language.disabled = mode.disabled = false;
+      }
+    }
+    language.addEventListener('change', save);
+    mode.addEventListener('change', save);
+  },
+
+  date(value) {
+    return new Intl.DateTimeFormat(this.language, {dateStyle: 'medium', timeStyle: 'short'}).format(value);
+  },
+
+  number(value) {
+    return new Intl.NumberFormat(this.language, {maximumFractionDigits: 2}).format(value);
+  },
+
+  percent(value) {
+    return new Intl.NumberFormat(this.language, {style: 'percent', maximumFractionDigits: 1}).format(value / 100);
+  },
+
+  quotaName(value) {
+    if (value === 'Gemini Models') return t('quota.gemini_models');
+    if (value === 'Claude and GPT models') return t('quota.claude_gpt_models');
+    return value;
+  },
+
+  renderExpert(host, expert) {
+    host.replaceChildren();
+    if (!this.expert || !expert) return;
+    const append = (parent, tag, text) => {
+      const item = document.createElement(tag);
+      item.textContent = text;
+      parent.append(item);
+      return item;
+    };
+    const agents = expert.eligible_agents.join(', ') || t('panel.no_agents');
+    append(host, 'p', t('panel.eligible_agents') + ' · ' + agents);
+    append(host, 'p', t('panel.routing_policy') + ' · ' + expert.routing_policy);
+    for (const pool of expert.quota_pools) {
+      const details = append(host, 'details', '');
+      append(details, 'summary', t('panel.quota_pool') + ' · ' + pool.name);
+      const list = append(details, 'ul', '');
+      for (const window of pool.windows) {
+        const fields = [this.quotaName(window.name)];
+        if (window.remaining_pct !== null) fields.push(t('panel.remaining', {percent: this.percent(window.remaining_pct)}));
+        if (window.reset_at) fields.push(t('panel.reset', {date: this.date(new Date(window.reset_at))}));
+        append(list, 'li', fields.join(' · '));
+      }
+      if (!pool.windows.length) append(list, 'li', t('panel.no_windows'));
+    }
+  }
+};
+
+function t(key, values = {}, fallback = key) {
+  return (panelLocale.catalog[key] ?? fallback).replace(/\\{(\\w+)\\}/g, (match, name) => values[name] ?? match);
+}
+"""
+
+BROWSER_I18N = (
+    _BROWSER_JS.replace("DEFAULT_CATALOG", json.dumps(_CATALOGS[DEFAULT_LANGUAGE])).encode("utf-8"),
+    "application/javascript; charset=utf-8",
+)

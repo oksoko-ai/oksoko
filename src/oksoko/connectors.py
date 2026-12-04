@@ -1,0 +1,199 @@
+"""Operator-side SDK for trusted tool connectors and scoped action approval."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import secrets
+import threading
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from typing import Any
+
+from oksoko.security import SecurityError
+
+CONNECTOR_CONTRACT_VERSION = "1.0"
+
+
+class ConnectorError(SecurityError):
+    """A connector contract, authorization, or confirmation was rejected."""
+
+
+class ToolConnector(ABC):
+    """Trusted connector code. Dry runs must be free of side effects."""
+
+    connector_id: str
+    contract_version = CONNECTOR_CONTRACT_VERSION
+    allowed_actions: frozenset[str]
+
+    def requires_approval(self, action: str) -> bool:
+        """Return False only for actions that cannot have side effects."""
+        return True
+
+    @abstractmethod
+    def dry_run(self, action: str, parameters: dict[str, Any]) -> Any:
+        """Describe the effect of executing these parameters."""
+
+    @abstractmethod
+    def execute(self, action: str, parameters: dict[str, Any]) -> Any:
+        """Perform the action. Operators should dispatch via ConnectorRegistry."""
+
+
+class LocalEchoConnector(ToolConnector):
+    """Offline reference connector that echoes JSON parameters."""
+
+    connector_id = "local-echo"
+    allowed_actions = frozenset({"echo"})
+
+    def requires_approval(self, action: str) -> bool:
+        return action != "echo"
+
+    def dry_run(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        return {"action": action, "parameters": parameters}
+
+    def execute(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
+        return self.dry_run(action, parameters)
+
+
+@dataclass(frozen=True)
+class ConnectorApproval:
+    """An operator preview paired with a short-lived confirmation credential."""
+
+    preview: Any = field(repr=False)
+    digest: str
+    token: str = field(repr=False)
+    expires_in_seconds: float
+
+
+def _json_value(value: Any) -> bool:
+    kind = type(value)
+    if kind is dict:
+        return all(type(key) is str and _json_value(item) for key, item in value.items())
+    if kind is list:
+        return all(_json_value(item) for item in value)
+    return value is None or kind in (str, int, float, bool)
+
+
+class ConnectorRegistry:
+    """Process-local allowlist and approvals for exact workspace/project pairs.
+
+    Use this registry from trusted operator code. Connector registration grants
+    no action permissions, including for previews. Pending approvals are lost
+    when this registry is discarded.
+    """
+
+    def __init__(self, connectors: Iterable[ToolConnector] = (), *, approval_ttl_seconds: float = 300) -> None:
+        if not math.isfinite(approval_ttl_seconds) or approval_ttl_seconds <= 0:
+            raise ValueError("Connector approval lifetime must be positive and finite")
+        self._ttl = approval_ttl_seconds
+        self._connectors: dict[str, ToolConnector] = {}
+        self._grants: dict[tuple[str, str, str], set[str]] = {}
+        self._pending: dict[str, tuple[str, float]] = {}
+        self._lock = threading.Lock()
+        for connector in connectors:
+            self.register(connector)
+
+    def register(self, connector: ToolConnector) -> None:
+        if (not isinstance(connector, ToolConnector)
+                or connector.contract_version != CONNECTOR_CONTRACT_VERSION
+                or not isinstance(connector.connector_id, str) or not connector.connector_id
+                or not isinstance(connector.allowed_actions, frozenset) or not connector.allowed_actions
+                or not all(isinstance(action, str) and action for action in connector.allowed_actions)):
+            raise ConnectorError("Invalid tool connector contract")
+        with self._lock:
+            if connector.connector_id in self._connectors:
+                raise ConnectorError("Tool connector ID is already registered")
+            self._connectors[connector.connector_id] = connector
+
+    def allow(self, workspace_id: str, project_id: str, connector_id: str, action: str) -> None:
+        """Allow one declared action for an exact scope."""
+        if not workspace_id or not project_id:
+            raise ConnectorError("Connector grants require both a workspace and a project")
+        with self._lock:
+            connector = self._connectors.get(connector_id)
+            if connector is None or action not in connector.allowed_actions:
+                raise ConnectorError("Unknown tool connector or action")
+            self._grants.setdefault((workspace_id, project_id, connector_id), set()).add(action)
+
+    def list_connectors(self, workspace_id: str, project_id: str) -> list[dict[str, Any]]:
+        """Describe registered connectors and the actions granted in this scope."""
+        with self._lock:
+            return [
+                {
+                    "connector_id": connector_id,
+                    "contract_version": connector.contract_version,
+                    "allowed_actions": sorted(connector.allowed_actions),
+                    "authorized_actions": sorted(
+                        connector.allowed_actions.intersection(
+                            self._grants.get((workspace_id, project_id, connector_id), ())
+                        )
+                    ),
+                }
+                for connector_id, connector in sorted(self._connectors.items())
+            ]
+
+    def _request(
+        self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
+    ) -> tuple[ToolConnector, str, dict[str, Any]]:
+        with self._lock:
+            connector = self._connectors.get(connector_id)
+            if (connector is None or action not in connector.allowed_actions
+                    or action not in self._grants.get((workspace_id, project_id, connector_id), ())):
+                raise ConnectorError("Tool connector action is not authorized in this workspace and project")
+        try:
+            if type(parameters) is not dict or not _json_value(parameters):
+                raise ValueError
+            serialized = json.dumps(parameters, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise ConnectorError("Connector parameters must be a finite JSON object") from exc
+        binding = json.dumps([workspace_id, project_id, connector_id, connector.contract_version, action, serialized])
+        return connector, hashlib.sha256(binding.encode("ascii")).hexdigest(), json.loads(serialized)
+
+    def dry_run(
+        self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
+    ) -> Any:
+        connector, _, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
+        return connector.dry_run(action, snapshot)
+
+    def _discard_expired(self, now: float) -> None:
+        self._pending = {key: entry for key, entry in self._pending.items() if entry[1] > now}
+
+    def prepare_approval(
+        self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
+    ) -> ConnectorApproval:
+        """Preview an action and issue a token for an operator to confirm."""
+        connector, digest, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
+        preview = connector.dry_run(action, snapshot)
+        token = secrets.token_hex(32)
+        key = hashlib.sha256(token.encode("ascii")).hexdigest()
+        with self._lock:
+            now = time.monotonic()
+            self._discard_expired(now)
+            self._pending[key] = (digest, now + self._ttl)
+        return ConnectorApproval(preview, digest, token, self._ttl)
+
+    def execute(
+        self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
+        *, approval_token: str | None = None, approval_digest: str | None = None,
+    ) -> Any:
+        """Execute an authorized action. Presenting its token and digest confirms it."""
+        connector, digest, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
+        confirmation_supplied = approval_token is not None or approval_digest is not None
+        if connector.requires_approval(action) is not False or confirmation_supplied:
+            if (not isinstance(approval_token, str) or len(approval_token) != 64 or not approval_token.isascii()
+                    or not isinstance(approval_digest, str) or not approval_digest.isascii()
+                    or not hmac.compare_digest(approval_digest, digest)):
+                raise ConnectorError("Connector approval is missing or does not match the action")
+            key = hashlib.sha256(approval_token.encode("ascii")).hexdigest()
+            with self._lock:
+                self._discard_expired(time.monotonic())
+                pending = self._pending.get(key)
+                if pending is None or not hmac.compare_digest(pending[0], digest):
+                    raise ConnectorError("Connector approval is expired, already used, or does not match the action")
+                # Consume before dispatch, even if the connector later fails.
+                del self._pending[key]
+        return connector.execute(action, snapshot)

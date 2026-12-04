@@ -16,6 +16,7 @@ from oksoko.adapters.base import (
     AdapterDiscovery,
     BaseAdapter,
     BoundedJsonObserver,
+    ModelOption,
     RunRequest,
     RunResult,
     parse_json_terminal,
@@ -200,9 +201,24 @@ class AgyAdapter(BaseAdapter):
             notes=billing.summary, healthy=version is not None, billing=billing, groups=groups,
         )
 
+    def model_catalog(self) -> tuple[ModelOption, ...]:
+        return (
+            ModelOption("gemini-4-neon", ("medium", "high"), quota_scope="Gemini Models"),
+            ModelOption("gemini-4-neon-medium", quota_scope="Gemini Models"),
+            ModelOption("gemini-4-neon-high", quota_scope="Gemini Models"),
+            ModelOption("gemini-4-carbon", ("xhigh",), quota_scope="Gemini Models"),
+            ModelOption("gemini-4-carbon-xhigh", quota_scope="Gemini Models"),
+            ModelOption("gemini-pro-orchestrator-neon", quota_scope="Gemini Models"),
+            ModelOption("gpt-5.4", quota_scope="Claude and GPT models"),
+        )
+
     def build_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
+        model = request.model
+        if request.effort is not None:
+            self.validate_model_selection(model, request.effort)
+            model = f"{model}-{request.effort}"
         binary = request.binary_path or self._find_binary()
         if not binary or not Path(binary).is_absolute():
             raise ProviderContextError("Antigravity executable is unavailable")
@@ -218,8 +234,8 @@ class AgyAdapter(BaseAdapter):
             if request.prompt.lstrip().startswith("/"):
                 raise ProviderContextError("Antigravity read-only prompts cannot begin with a slash command")
             argv.append("plan")
-        if request.model and request.model != "default":
-            argv.extend(["--model", request.model])
+        if model not in (None, "default"):
+            argv.extend(["--model", model])
         argv.append(f"-p={request.prompt}")
         return argv
 

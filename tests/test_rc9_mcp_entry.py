@@ -49,7 +49,7 @@ class MCPEntryTests(unittest.TestCase):
             self.assertEqual(reply.returncode, 0, reply.stderr)
             _, listing = map(json.loads, reply.stdout.splitlines())
             self.assertEqual({row["name"] for row in listing["result"]["tools"]},
-                             {"oksoko_status", "oksoko_quota", "oksoko_read_memory"})
+                             {"oksoko_status", "oksoko_quota", "oksoko_read_memory", "oksoko_trace", "oksoko_route_explain"})
         self.assertEqual(list(self.home.iterdir()), [])
 
     def test_mcp_serve_never_creates_missing_state(self):

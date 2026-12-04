@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import uuid
 import webbrowser
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,11 +23,20 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
-from oksoko.conversation import ConversationError, ConversationService, is_conversation_project
+from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
 from oksoko.core import OksokoEngine, PolicyViolationError, parse_mode_prefix
-from oksoko.models import Mode, PermissionScope, ProjectRecord, TaskRecord, TaskStatus
-from oksoko.security import sanitize_persisted_text
-from oksoko.store import LeaseConflictError
+from oksoko.git_utils import GitError
+from oksoko.models import (
+    Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus,
+)
+from oksoko.observability import TaskTimelineNotFoundError
+from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
+from oksoko.panel_i18n import (
+    BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
+    normalize_language, normalize_ui_mode, translate, translate_service_text,
+)
+from oksoko.security import redact_data, sanitize_persisted_text
+from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.web_ui import PANEL_ASSETS
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
@@ -41,18 +51,58 @@ ATTEMPT_TIMEOUT = 120
 RECENT_LIMIT = 25
 OPEN_STATUSES = [TaskStatus.PENDING, TaskStatus.LEASED, TaskStatus.RUNNING,
                  TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED, TaskStatus.NEEDS_REVIEW]
-PROJECT_ID = re.compile(r"[\w-]{1,64}")
 CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})(/messages|/work)?")
 WORK_PATH = re.compile(r"/api/work/([0-9a-f]{32})(/(?:cancel|resume|approve|review|share|share/confirm))?")
+TRACE_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/trace")
+DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?")
+DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
+ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/plan", "/api/onboarding/complete"}
+# Exact lowercase https://host[:port]; no path, query, userinfo, wildcard or escape.
+REMOTE_ORIGIN = re.compile(r"https://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::([0-9]{1,5}))?")
+# Private DNS suffixes accepted for an opt-in remote gateway origin. Public names
+# are rejected; the backend itself always binds to loopback.
+PRIVATE_SUFFIXES = (".ts.net", ".local", ".internal", ".lan", ".home.arpa", ".intranet", ".corp", ".private")
+TAILNET_V4 = ipaddress.IPv4Network("100.64.0.0/10")
+HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; "
        "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
 class RequestError(Exception):
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
+    def __init__(self, status: int, key: str, **values: Any) -> None:
+        super().__init__(key)
         self.status = status
+        self.values = values
+
+
+def validate_remote_origin(value: object) -> tuple[str, str]:
+    """Return (origin, host) for an exact private HTTPS gateway origin or raise ValueError."""
+    match = REMOTE_ORIGIN.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("Remote origin must be an exact lowercase https://host[:port] origin without "
+                         "a path or wildcard")
+    host, port = match[1], match[2]
+    if port is not None and (port.startswith("0") or not 1 <= int(port) <= 65535):
+        raise ValueError("Remote origin has an invalid port")
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        if host.startswith("["):
+            raise ValueError("Remote origin has an invalid address") from None
+        address = None
+    if address is not None:
+        tailnet = isinstance(address, ipaddress.IPv4Address) and address in TAILNET_V4
+        if (address.is_loopback or address.is_unspecified or address.is_link_local or address.is_multicast
+                or not (address.is_private or tailnet)):
+            raise ValueError("Remote origin must use a private network address")
+    else:
+        labels = host.split(".")
+        if (len(labels) < 2 or not all(HOST_LABEL.fullmatch(label) for label in labels)
+                or not ("." + host).endswith(PRIVATE_SUFFIXES) or "." + host in PRIVATE_SUFFIXES):
+            raise ValueError("Remote origin must name a private host (for example a tailnet *.ts.net name)")
+    netloc = host if port in (None, "443") else f"{host}:{port}"
+    return f"https://{netloc}", netloc
 
 
 @dataclass(frozen=True)
@@ -84,6 +134,30 @@ def _task_payload(task: TaskRecord) -> dict[str, Any]:
     }
 
 
+def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
+    payload = {"task_id": _text(item["task_id"]), "verified": item["verified"]}
+    if not item["verified"]:
+        return payload
+    manifest = item["manifest"]
+    files = manifest["files"]
+    counts = Counter(entry["status"] for entry in files)
+    payload.update({
+        "manifest_sha256": item["manifest_sha256"],
+        "created_at": redact_data(manifest.get("created_at")),
+        "base_ref": redact_data(manifest.get("base_ref")),
+        "branch_name": redact_data(manifest.get("branch_name")),
+        "file_count": len(files),
+        "files": redact_data([
+            {key: entry[key] for key in ("path", "status", "size_bytes", "sha256", "mode") if key in entry}
+            for entry in files
+        ]),
+        "skipped_sensitive_files": redact_data(manifest.get("skipped_sensitive_files", [])),
+        "ignored_files": redact_data(manifest.get("ignored_files", [])),
+        "diff_summary": {"added": counts["A"], "modified": counts["M"], "deleted": counts["D"]},
+    })
+    return payload
+
+
 class PanelJobs:
     """Bounded FIFO for submissions that have yet to enter the engine."""
 
@@ -101,7 +175,7 @@ class PanelJobs:
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None) -> str:
         with self.changed:
             if self.closing or len(self.waiting) >= MAX_WAITING:
-                raise RequestError(503, "The panel queue is full or closing. Try again later.")
+                raise RequestError(503, "error.queue_full")
             key = f"web-{uuid.uuid4().hex}"
             self.waiting.append(Submission(key, project.project_id, prompt, provider))
             self.changed.notify()
@@ -117,20 +191,21 @@ class PanelJobs:
         try:
             project = self.engine.store.get_project(job.project_id)
             if project is None:
-                return "Proje artık kayıtlı değil."
+                return "error.project_removed"
             self.engine.run_managed_task(
                 project_path=Path(project.canonical_path), prompt=job.prompt,
+                expected_project_id=job.project_id,
                 director_provider=job.provider,
                 mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
                 timeout_seconds=ATTEMPT_TIMEOUT, idempotency_key=job.key,
                 allow_paid_api_fallback=False,
             )
         except LeaseConflictError:
-            return "Projede çalışan bir iş var. Tamamlandığında tekrar dene."
+            return "error.project_busy"
         except PolicyViolationError:
-            return "Oksoko bu isteği engelledi. Proje ve ajan ayarlarını kontrol et."
+            return "error.project_policy"
         except Exception:
-            return "Oksoko işi tamamlayamadı. Ayrıntılar için yerel Oksoko durumunu kontrol et."
+            return "error.project_failed"
         return None
 
     def _work(self) -> None:
@@ -148,17 +223,18 @@ class PanelJobs:
                 self.active = None
 
     @staticmethod
-    def _submission_payload(job: Submission, status: str, error: str = "") -> dict[str, Any]:
-        return {"id": job.key, "title": _text(job.prompt), "status": status, "error": error}
+    def _submission_payload(job: Submission, status: str, error_key: str = "") -> dict[str, Any]:
+        return {"id": job.key, "title": _text(job.prompt), "status": status,
+                "error": translate(DEFAULT_LANGUAGE, error_key) if error_key else ""}
 
-    def state(self, project: ProjectRecord) -> dict[str, Any]:
+    def state(self, project: ProjectRecord, *, expert: bool = False) -> dict[str, Any]:
         with self.changed:
             submissions = []
             if self.active and self.active.project_id == project.project_id:
                 submissions.append(self._submission_payload(self.active, "starting"))
             submissions.extend(self._submission_payload(job, "queued") for job in self.waiting
                                if job.project_id == project.project_id)
-            submissions.extend(job for project_id, job in self.failures if project_id == project.project_id)
+            submissions.extend(job.copy() for project_id, job in self.failures if project_id == project.project_id)
 
         store = self.engine.store
         open_tasks = store.list_tasks(project_id=project.project_id, statuses=OPEN_STATUSES, limit=RECENT_LIMIT)
@@ -168,13 +244,22 @@ class PanelJobs:
         jobs = [job for job in submissions if job["id"] not in admitted]
         jobs.extend(_task_payload(task) for task in tasks.values())
 
-        return {"jobs": jobs, **self.quota_state(project)}
+        if expert:
+            for job in jobs:
+                if job["id"] in tasks:
+                    attempts = store.list_attempts(job["id"])
+                    if attempts:
+                        job["model"] = _text(attempts[-1]["model"])
+                        job["effort"] = _text(attempts[-1]["effort"])
+        return {"jobs": jobs, **self.quota_state(project, expert=expert)}
 
-    def quota_state(self, project: ProjectRecord | None = None, *, refresh: bool = False) -> dict[str, Any]:
+    def quota_state(
+        self, project: ProjectRecord | None = None, *, refresh: bool = False, expert: bool = False,
+    ) -> dict[str, Any]:
         providers = _project_providers(project) if project else work_providers(self.engine)
         if refresh:
             if not self.quota_refresh.acquire(blocking=False):
-                raise RequestError(409, "Quota refresh is already running.")
+                raise RequestError(409, "error.quota_busy")
             try:
                 self.engine.refresh_quotas(providers)
             finally:
@@ -197,7 +282,49 @@ class PanelJobs:
                    "remaining_pct": item["remaining_pct"], "reset_at": item["reset_at"]} for item in summary]
         quotas.extend({"name": _text(name), "status": "unknown", "remaining_pct": None, "reset_at": None}
                       for name in sorted(set(providers) - snapshots.keys()))
-        return {"quotas": quotas, "clock_skew_suspected": skew}
+        result = {"quotas": quotas, "clock_skew_suspected": skew}
+        if expert:
+            result["expert"] = self._expert_state(project, providers, snapshots, now)
+        return result
+
+    def _expert_state(
+        self, project: ProjectRecord | None, providers: list[str],
+        snapshots: dict[str, QuotaSnapshot], now: datetime,
+    ) -> dict[str, Any]:
+        engine = self.engine
+        policy = RoutingPolicy(project.routing_policy if project else engine.config.routing_policy)
+        enabled = engine._enabled_adapter_names()
+        pools = engine._quota_pools_map()
+        decision = engine._route(
+            initial_selection=True, snapshots=snapshots, allowed_providers=providers,
+            available_adapters=enabled, enabled_adapters=enabled,
+            capabilities_map=engine._capabilities_map(), quota_pools=pools, policy=policy,
+            project_reserves=project.quota_reserves if project else engine.config.quota_reserves,
+            required_capabilities=engine._required_capabilities_for(
+                Role.DIRECTOR, PermissionScope.READ_ONLY if project else PermissionScope.CHAT_ONLY,
+            ),
+        )
+        windows_by_pool: dict[str, list[dict[str, Any]]] = {
+            name: [] for name in engine.router.summarize_quota_pools(
+                providers=providers, snapshots=snapshots, quota_pools=pools, now=now,
+            )
+        }
+        for name, snapshot in snapshots.items():
+            if not snapshot.is_fresh(now):
+                continue
+            groups = snapshot.model_pools or {pools.get(name) or snapshot.effective_quota_pool: snapshot.windows}
+            for pool, windows in groups.items():
+                entries = windows_by_pool.setdefault(pool, [])
+                for window in windows:
+                    entry = {"name": _text(window.name), "remaining_pct": window.remaining_pct,
+                             "reset_at": window.reset_at}
+                    if entry not in entries:
+                        entries.append(entry)
+        return {
+            "eligible_agents": [_text(item["provider"]) for item in decision.candidates if item["eligible"]],
+            "routing_policy": policy.value,
+            "quota_pools": [{"name": _text(name), "windows": windows} for name, windows in windows_by_pool.items()],
+        }
 
 
 def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -207,6 +334,26 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _ui_preferences(
+    conversations: ConversationService, update: tuple[str, str] | None = None,
+) -> tuple[str, str]:
+    with conversations._database() as connection:
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS panel_ui_preferences (
+                id INTEGER PRIMARY KEY CHECK (id = 1), lang TEXT NOT NULL, mode TEXT NOT NULL
+            )"""
+        )
+        if update is not None:
+            connection.execute(
+                """INSERT INTO panel_ui_preferences (id, lang, mode) VALUES (1, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET lang = excluded.lang, mode = excluded.mode""", update,
+            )
+            return update
+        row = connection.execute("SELECT lang, mode FROM panel_ui_preferences WHERE id = 1").fetchone()
+    return (normalize_language(row["lang"]), normalize_ui_mode(row["mode"])) if row else (
+        DEFAULT_LANGUAGE, DEFAULT_UI_MODE,
+    )
+
 class PanelServer(http.server.ThreadingHTTPServer):
     """Serve only the exact IPv4 loopback origin and cap concurrent handlers."""
 
@@ -214,15 +361,20 @@ class PanelServer(http.server.ThreadingHTTPServer):
     daemon_threads = False
     request_queue_size = 16
 
-    def __init__(self, engine: OksokoEngine, *, port: int = 0) -> None:
+    def __init__(self, engine: OksokoEngine, *, port: int = 0, remote_origin: str | None = None) -> None:
         engine.require_control_context()
         if not 0 <= port <= 65535:
             raise ValueError("Web port must be between 0 and 65535")
+        remote = validate_remote_origin(remote_origin) if remote_origin is not None else None
         self.token = secrets.token_hex(32)
         self.slots = threading.BoundedSemaphore(8)
         super().__init__((LOOPBACK, port), _PanelHandler)
         self.host = LOOPBACK if self.server_port == 80 else f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
+        # The remote gateway origin is an opt-in addition: the socket stays on
+        # loopback, so the private HTTPS reverse proxy must run on this host.
+        self.remote_origin = remote[0] if remote else None
+        self.remote_host = remote[1] if remote else None
         try:
             self.conversations = ConversationService(engine)
             try:
@@ -230,6 +382,7 @@ class PanelServer(http.server.ThreadingHTTPServer):
             except ConversationError:
                 self.work = None
             self.jobs = PanelJobs(engine)
+            self.onboarding = OnboardingService(engine, self.work.folders if self.work is not None else None)
         except BaseException:
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
@@ -280,7 +433,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
-        self._json(code, {"error": "Request rejected."})
+        self._json(code, {"error": translate(self._requested_language(), "error.rejected")})
+
+    def _requested_language(self) -> str:
+        language = self.headers.get("Accept-Language") if hasattr(self, "headers") else None
+        return normalize_language(language)
 
     def _send(self, status: int, content: bytes, media: str) -> None:
         self.close_connection = True
@@ -304,7 +461,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
     def parse_request(self) -> bool:
         if not super().parse_request():
             return False
-        if self.client_address[0] != LOOPBACK or self.headers.get_all("Host") != [self.server.host]:
+        # Without --remote-origin only the exact loopback host and origin are accepted.
+        remote_host = getattr(self.server, "remote_host", None)
+        remote_origin = getattr(self.server, "remote_origin", None)
+        hosts = self.headers.get_all("Host") or []
+        if (self.client_address[0] != LOOPBACK or len(hosts) != 1
+                or hosts[0] not in (self.server.host, remote_host or self.server.host)):
             self.send_error(403)
             return False
         target = self.raw_requestline.split()[1]
@@ -312,8 +474,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 or self.headers.get_all("Transfer-Encoding")):
             self.send_error(400)
             return False
-        if self.command == "POST" and self.headers.get_all("Origin") != [self.server.origin]:
-            self._json(403, {"error": "The request origin did not match the panel."})
+        origins = self.headers.get_all("Origin") or []
+        if self.command == "POST" and (
+            len(origins) != 1 or origins[0] not in (self.server.origin, remote_origin or self.server.origin)
+        ):
+            self._json(403, {"error": translate(self._requested_language(), "error.origin")})
             return False
         return True
 
@@ -322,111 +487,160 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         expected = f"Bearer {self.server.token}"
         if (len(values) != 1 or len(values[0]) != len(expected) or not values[0].isascii()
                 or not hmac.compare_digest(values[0], expected)):
-            raise RequestError(401, "Enter the access key to unlock the panel.")
+            raise RequestError(401, "error.access_required")
 
     def _project(self, project_id: str) -> ProjectRecord:
         if not PROJECT_ID.fullmatch(project_id):
-            raise RequestError(400, "Invalid project ID.")
+            raise RequestError(400, "error.invalid_project")
         project = self.server.jobs.engine.store.get_project(project_id)
         if project is None or is_conversation_project(project.canonical_path, self.server.jobs.engine.paths):
-            raise RequestError(404, "Project is no longer registered.")
+            raise RequestError(404, "error.project_removed")
         return project
+
+    def _deliverables_api(self, project: ProjectRecord, task_id: str | None) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        project_path = Path(project.canonical_path)
+        try:
+            if task_id is None:
+                items = engine.list_deliverables(
+                    project_path, expected_project_id=project.project_id, include_manifest=True,
+                )
+                return {"project_id": project.project_id, "deliverables": [_deliverable_payload(item) for item in items]}
+            item = engine.inspect_deliverable(project_path, task_id, expected_project_id=project.project_id)
+        except (StoreError, PolicyViolationError) as exc:
+            raise RequestError(404, "error.deliverable_missing") from exc
+        except (GitError, OSError, ValueError) as exc:
+            raise RequestError(409, "error.deliverable_unverified") from exc
+        return {"project_id": project.project_id, **_deliverable_payload(item)}
+
+    def _apply_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
+        data = self._read_json()
+        digest = data.get("manifest_sha256")
+        if (data.keys() != {"confirm", "manifest_sha256"} or data.get("confirm") is not True
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            raise RequestError(400, "error.deliverable_confirmation")
+        engine = self.server.jobs.engine
+        task = engine.store.get_task(task_id)
+        if task is not None and task.project_id != project.project_id:
+            raise RequestError(404, "error.deliverable_missing")
+        try:
+            return engine.apply_deliverable(
+                Path(project.canonical_path), task_id, confirm=True, expected_manifest_sha256=digest,
+                expected_project_id=project.project_id,
+            )
+        except (LeaseConflictError, PolicyViolationError, GitError, OSError, ValueError) as exc:
+            raise RequestError(409, "error.deliverable_unverified") from exc
+        except StoreError as exc:
+            raise RequestError(404, "error.deliverable_missing") from exc
 
     def _read_json(self, limit: int = MAX_BODY) -> dict[str, Any]:
         if self.headers.get_all("Content-Type") != ["application/json"]:
-            raise RequestError(415, "Expected application/json.")
+            raise RequestError(415, "error.content_type")
         lengths = self.headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,10}", lengths[0]):
-            raise RequestError(400, "Invalid request length.")
+            raise RequestError(400, "error.length")
         length = int(lengths[0])
         if length > limit:
-            raise RequestError(413, "Request body is too large.")
+            raise RequestError(413, "error.body_size")
         try:
             body = self.rfile.read(length)
             if len(body) != length:
                 raise ValueError("Incomplete body")
             data = json.loads(body.decode("utf-8"), object_pairs_hook=_json_object)
         except (ValueError, RecursionError, TimeoutError):
-            raise RequestError(400, "Invalid JSON body.") from None
+            raise RequestError(400, "error.json") from None
         if not isinstance(data, dict):
-            raise RequestError(400, "Expected a JSON object.")
+            raise RequestError(400, "error.object")
         return data
 
     def _read_submission(self) -> tuple[ProjectRecord, str, str | None]:
         data = self._read_json()
         if (data.keys() not in ({"project_id", "prompt"}, {"project_id", "prompt", "provider"})
                 or not all(isinstance(value, str) for value in data.values())):
-            raise RequestError(400, "Provide a project ID, prompt and optional starting provider.")
+            raise RequestError(400, "error.submission")
         prompt = data["prompt"]
         if (len(prompt) > MAX_PROMPT or not parse_mode_prefix(prompt, explicit_mode=Mode.SOLO)[1]
                 or any((ord(char) < 32 and char not in "\t\r\n") or ord(char) == 127
                        or 0xD800 <= ord(char) <= 0xDFFF for char in prompt)):
-            raise RequestError(400, f"Enter a prompt of 1 to {MAX_PROMPT} characters without control characters.")
+            raise RequestError(400, "error.prompt_length", limit=MAX_PROMPT)
         if self.server.token in prompt:
-            raise RequestError(400, "Remove the panel access key from the prompt.")
+            raise RequestError(400, "error.key_in_prompt")
         project = self._project(data["project_id"])
         provider = data.get("provider")
         if provider is not None and provider not in project.allowed_providers:
-            raise RequestError(400, "The selected provider is outside the project allowlist.")
+            raise RequestError(400, "error.provider_not_allowed")
         return project, prompt.strip(), provider
 
     def _chat_api(self) -> tuple[int, dict[str, Any]]:
         service = self.server.conversations
         if self.path == "/api/chat/status" and self.command == "GET":
             return 200, service.status()
-        if self.path == "/api/chats":
+        path, separator, query = self.path.partition("?")
+        match = CHAT_PATH.fullmatch(path)
+        workspace_id = None
+        if separator:
+            if self.command != "GET" or (path != "/api/chats" and (match is None or match[2])):
+                raise RequestError(400, "error.workspace_read")
+            try:
+                search = parse_qs(query, keep_blank_values=True, strict_parsing=True, errors="strict")
+            except ValueError:
+                raise RequestError(400, "error.workspace_selection") from None
+            if search.keys() != {"workspace_id"} or len(search["workspace_id"]) != 1:
+                raise RequestError(400, "error.workspace_one")
+            workspace_id = search["workspace_id"][0]
+        if path == "/api/chats":
             if self.command == "GET":
-                return 200, {"chats": service.list_chats()}
-            if self._read_json():
-                raise RequestError(400, "Yeni sohbet için boş bir istek gönder.")
-            return 201, {"chat": service.create_chat()}
+                return 200, {"chats": service.list_chats(workspace_id=workspace_id)}
+            data = self._read_json()
+            if data and (data.keys() != {"workspace_id"} or not isinstance(data["workspace_id"], str)):
+                raise RequestError(400, "error.workspace_optional")
+            return 201, {"chat": service.create_chat(workspace_id=data.get("workspace_id"))}
 
-        match = CHAT_PATH.fullmatch(self.path)
         if match is None:
-            raise RequestError(404, "Sohbet bulunamadı.")
+            raise RequestError(404, "error.chat_missing")
         chat_id, action = match.groups()
         if self.command == "GET" and not action:
-            return 200, {"chat": service.get_chat(chat_id)}
+            return 200, {"chat": service.get_chat(chat_id, workspace_id=workspace_id)}
         if self.command == "POST" and action == "/messages":
             data = self._read_json()
             if data.keys() != {"text", "request_id"} or not all(isinstance(value, str) for value in data.values()):
-                raise RequestError(400, "Mesaj metni veya istek kimliği geçersiz.")
+                raise RequestError(400, "error.message_request")
             if self.server.token in data["text"]:
-                raise RequestError(400, "Erişim anahtarını mesajdan çıkar.")
+                raise RequestError(400, "error.key_in_message")
             return 200, {"chat": service.send(chat_id, data["text"], data["request_id"])}
         if self.command == "POST" and action == "/work":
             return self._submit_work(chat_id)
-        raise RequestError(405, "Bu işlem burada kullanılamıyor.")
+        raise RequestError(405, "error.method")
 
     def _submit_work(self, chat_id: str | None) -> tuple[int, dict[str, Any]]:
         if self.server.work is None:
-            raise RequestError(503, "Yerel iş geçmişine ulaşılamadı.")
+            raise RequestError(503, "error.work_history")
         data = self._read_json(MAX_WORK_BODY_BYTES)
         if self.server.token in json.dumps(data):
-            raise RequestError(400, "Erişim anahtarını iş isteğinden çıkar.")
+            raise RequestError(400, "error.key_in_work")
         return 202, {"job": self.server.work.submit(chat_id, data)}
 
     def _work_api(self) -> tuple[int, dict[str, Any]]:
         service = self.server.work
         if service is None:
-            raise RequestError(503, "Yerel iş geçmişine ulaşılamadı.")
+            raise RequestError(503, "error.work_history")
         target = urlsplit(self.path)
         if target.path == "/api/work/folders" and self.command == "GET":
             search = parse_qs(target.query, keep_blank_values=True)
             parents = search.get("parent", [""])
             if search.keys() - {"parent"} or len(parents) != 1:
-                raise RequestError(400, "Klasör adresi geçersiz.")
+                raise RequestError(400, "error.folder_address")
             try:
                 return 200, service.folders.list(parents[0])
             except FolderError as exc:
-                raise RequestError(400, str(exc)) from None
+                raise ConversationError(400, str(exc)) from None
         if self.path == "/api/work":
             if self.command == "GET":
                 return 200, {"jobs": service.list()}
             return self._submit_work(None)
         match = WORK_PATH.fullmatch(self.path)
         if match is None:
-            raise RequestError(404, "İş bulunamadı.")
+            raise RequestError(404, "error.job_missing")
         key, action = match.groups()
         if self.command == "GET" and action is None:
             return 200, {"job": service.get(key)}
@@ -445,13 +659,105 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if action == "/share/confirm" and set(data) == {"digest"}:
                 return 200, {"job": service.share(key, confirm=True, digest=data["digest"],
                                                   access_key=self.server.token)}
-            raise RequestError(400, "İş işlemi geçersiz.")
-        raise RequestError(405, "Bu işlem burada kullanılamıyor.")
+            raise RequestError(400, "error.job_action")
+        raise RequestError(405, "error.method")
+
+    def _ui_api(self, path: str) -> dict[str, Any]:
+        _, separator, query = self.path.partition("?")
+        if path == "/api/ui/preferences" and not separator:
+            update = None
+            if self.command == "POST":
+                data = self._read_json()
+                if data.keys() != {"lang", "mode"}:
+                    raise RequestError(400, "error.invalid_preferences")
+                if data["lang"] not in LANGUAGES:
+                    raise RequestError(400, "error.invalid_language")
+                if data["mode"] not in UI_MODES:
+                    raise RequestError(400, "error.invalid_mode")
+                update = (data["lang"], data["mode"])
+            lang, mode = _ui_preferences(self.server.conversations, update)
+            return {"lang": lang, "mode": mode, "catalog": get_catalog(lang)}
+        if path == "/api/ui/catalog" and self.command == "GET":
+            if separator:
+                search = parse_qs(query, keep_blank_values=True)
+                if search.keys() != {"lang"} or len(search["lang"]) != 1 or search["lang"][0] not in LANGUAGES:
+                    raise RequestError(400, "error.invalid_language")
+                lang = search["lang"][0]
+            else:
+                lang, _ = _ui_preferences(self.server.conversations)
+            return {"lang": lang, "catalog": get_catalog(lang)}
+        raise RequestError(405, "error.method")
+
+    def _onboarding_api(self, path: str) -> tuple[int, dict[str, Any]]:
+        if self.path != path:
+            raise RequestError(400, "error.onboarding_request")
+        service = self.server.onboarding
+        if path == "/api/onboarding/status" and self.command == "GET":
+            return 200, service.status()
+        if path == "/api/onboarding/plan" and self.command == "POST":
+            return 200, {"plan": service.plan(self._read_json())}
+        if path == "/api/onboarding/complete" and self.command == "POST":
+            data = self._read_json()
+            if self.server.token in json.dumps(data):
+                raise RequestError(400, "error.onboarding_request")
+            return 200, {"result": service.complete(data)}
+        raise RequestError(405, "error.method")
+
+    def _present_jobs(self, payload: dict[str, Any], lang: str) -> None:
+        jobs = payload.get("jobs", [])
+        if "job" in payload:
+            jobs = [payload["job"]]
+        for job in jobs:
+            error = job.get("error")
+            if error:
+                job["error"] = translate_service_text(lang, error)
+            for field in ("steps", "verification"):
+                for item in job.get(field, []):
+                    item["label"] = translate_service_text(lang, item["label"])
 
     def _api(self) -> None:
+        lang = self._requested_language()
         try:
             self._authenticate()
-            if self.path == "/api/chat/status" or self.path == "/api/chats" or self.path.startswith("/api/chats/"):
+            path = self.path.partition("?")[0]
+            if apply := DELIVERABLE_APPLY_PATH.fullmatch(path):
+                if self.command != "POST":
+                    raise RequestError(405, "error.method")
+                project = self._project(unquote(apply[1]))
+                self._json(200, self._apply_delivery(project, unquote(apply[2])))
+                return
+            if delivery := DELIVERABLES_PATH.fullmatch(path):
+                if self.command != "GET":
+                    raise RequestError(405, "error.method")
+                project = self._project(unquote(delivery[1]))
+                task_id = unquote(delivery[2]) if delivery[2] is not None else None
+                self._json(200, self._deliverables_api(project, task_id))
+                return
+            if self.command == "GET" and (trace := TRACE_PATH.fullmatch(path)):
+                project = self._project(unquote(trace[1]))
+                timeline = self.server.jobs.engine.get_task_timeline(project.project_id, unquote(trace[2]))
+                self._json(200, timeline)
+                return
+            mode = self.headers.get("X-Oksoko-UI-Mode")
+            if path not in {"/api/ui/preferences", "/api/ui/catalog"} and (
+                self.headers.get("Accept-Language") not in LANGUAGES or mode not in UI_MODES
+            ):
+                # Preferences are presentation only. An unavailable history
+                # database must not prevent an unrelated project operation.
+                try:
+                    saved_lang, saved_mode = _ui_preferences(self.server.conversations)
+                except ConversationError:
+                    saved_lang, saved_mode = DEFAULT_LANGUAGE, DEFAULT_UI_MODE
+                if self.headers.get("Accept-Language") not in LANGUAGES:
+                    lang = saved_lang
+                if mode not in UI_MODES:
+                    mode = saved_mode
+            expert = normalize_ui_mode(mode) == "expert"
+            if path in {"/api/ui/preferences", "/api/ui/catalog"}:
+                status, payload = 200, self._ui_api(path)
+            elif path in ONBOARDING_PATHS:
+                status, payload = self._onboarding_api(path)
+            elif self.path == "/api/chat/status" or path == "/api/chats" or path.startswith("/api/chats/"):
                 status, payload = self._chat_api()
             elif self.path == "/api/work" or self.path.startswith("/api/work/"):
                 status, payload = self._work_api()
@@ -462,9 +768,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     data = self._read_json()
                     if data:
                         if data.keys() != {"project_id"} or not isinstance(data["project_id"], str):
-                            raise RequestError(400, "Provide an optional project ID for quota refresh.")
+                            raise RequestError(400, "error.quota_project")
                         project = self._project(data["project_id"])
-                status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh)
+                status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
             elif self.command == "POST" and self.path == "/api/jobs":
                 project, prompt, provider = self._read_submission()
                 key = self.server.jobs.submit(project, prompt, provider)
@@ -478,22 +784,29 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 ]}
             elif self.command == "GET" and self.path.startswith("/api/projects/"):
                 project = self._project(unquote(self.path.removeprefix("/api/projects/")))
-                status, payload = 200, self.server.jobs.state(project)
+                status, payload = 200, self.server.jobs.state(project, expert=expert)
             else:
-                raise RequestError(404, "Page not found.")
+                raise RequestError(404, "error.page_missing")
+            self._present_jobs(payload, lang)
+        except OnboardingError as exc:
+            status, payload = exc.status, {"error": translate(lang, str(exc))}
+        except OnboardingFolderError as exc:
+            status, payload = 400, {"error": translate_service_text(lang, str(exc))}
         except ConversationError as exc:
-            status, payload = exc.status, {"error": str(exc), "retryable": exc.retryable}
+            status, payload = exc.status, {"error": translate_service_text(lang, str(exc)), "retryable": exc.retryable}
         except RequestError as exc:
-            status, payload = exc.status, {"error": str(exc)}
+            status, payload = exc.status, {"error": translate(lang, str(exc), **exc.values)}
+        except TaskTimelineNotFoundError:
+            status, payload = 404, {"error": translate(lang, "error.job_missing")}
         except Exception:
-            status, payload = 500, {"error": "Could not read or update local Oksoko state."}
+            status, payload = 500, {"error": translate(lang, "error.local_state")}
         self._json(status, payload)
 
     def do_GET(self) -> None:
         if self.path == "/oksoko-symbol.png":
             self._send(200, LOGO_PATH.read_bytes(), "image/png")
             return
-        asset = CHAT_ASSETS.get(self.path)
+        asset = BROWSER_I18N if self.path == "/panel-i18n.js" else CHAT_ASSETS.get(self.path)
         if asset is None and self.path != "/":
             asset = PANEL_ASSETS.get("/" if self.path == "/projects" else self.path)
         if asset is None:
@@ -505,13 +818,18 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self._api()
 
 
-def serve_panel(engine: OksokoEngine, port: int, *, open_browser: bool = False) -> int:
+def serve_panel(
+    engine: OksokoEngine, port: int, *, open_browser: bool = False, remote_origin: str | None = None,
+) -> int:
     with tempfile.TemporaryDirectory(prefix="oksoko-web-") as directory:
-        with PanelServer(engine, port=port) as server:
+        with PanelServer(engine, port=port, remote_origin=remote_origin) as server:
             key_path = Path(directory) / "access-key"
             with open(key_path, "x", encoding="ascii", opener=_private_file) as key_file:
                 key_file.write(server.token + "\n")
             print(f"Oksoko panel: {server.origin}", flush=True)
+            if server.remote_origin:
+                print(f"Private gateway origin allowed: {server.remote_origin} "
+                      f"(proxy it to {server.origin}; the access key is still required)", flush=True)
             print(f"Open the panel and paste the access key stored in {key_path}", flush=True)
             if open_browser:
                 launcher = Path(directory) / "open-oksoko.html"

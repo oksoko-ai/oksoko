@@ -128,8 +128,12 @@ def _is_inert_empty_dir(path: Path) -> bool:
     """
     try:
         info = path.lstat()
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        if os.name == "nt":
+            if not get_platform().verify_owned_path(path, info):
+                return False
+        elif info.st_uid != os.geteuid() or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             return False
         with os.scandir(path) as entries:
             return next(entries, None) is None
@@ -147,7 +151,10 @@ def _unique_settings(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _read_regular_bytes(path: Path, *, limit: int = _CONFIG_LIMIT) -> bytes:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if os.name == "nt":
+        fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True)
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -169,6 +176,8 @@ def _read_settings(path: Path) -> dict[str, Any]:
 
 
 def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
+    if os.name == "nt":
+        return False  # The approved POSIX shell hook has no verified Windows equivalent.
     if not isinstance(value, dict) or value.keys() - {"type", "command", "padding"}:
         return False
     padding = value.get("padding", 0)
@@ -292,6 +301,79 @@ def _inspect_claude_project_dir(root: Path, record) -> None:
             raise _blocked_project_path(child)
 
 
+def inspect_provider_project_paths(
+    provider: str,
+    cwd: Path,
+    *,
+    home: Path,
+    user_root: Path | None = None,
+    project_root: Path | None = None,
+    isolated_user_root: bool = False,
+    record=lambda path, tag: None,
+    watch_file=None,
+) -> None:
+    """Apply native project-path refusals without opening account files or running a provider."""
+    roots = (cwd, *cwd.parents)
+    if provider == "agy":
+        all_roots = set(roots)
+        if project_root is not None:
+            all_roots.update((project_root, *project_root.parents))
+        user_homes = {home, Path.home().resolve()}
+        for path in sorted(all_roots):
+            at_project = path == cwd or (project_root is not None and path.is_relative_to(project_root))
+            if path in user_homes and not at_project:
+                continue
+            for name in (".agent", ".agents", ".gemini", ".agy", ".antigravity", ".mcp.json"):
+                candidate = path / name
+                tag = _stamp(candidate)
+                if tag is not None and (at_project or not _is_inert_empty_dir(candidate)):
+                    raise _blocked_project_path(candidate)
+                record(candidate, tag)
+        return
+
+    if provider not in ("claude", "codex"):
+        return
+    name = f".{provider}"
+    if user_root is None:
+        env_key = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}[provider]
+        default_root = (home / name).resolve()
+        configured = Path(os.environ.get(env_key, default_root))
+        if not configured.is_absolute():
+            raise ProviderContextError("Relative provider configuration root")
+        user_root = configured.resolve()
+        isolated_user_root = user_root != default_root
+        if isolated_user_root and user_root.is_relative_to(cwd):
+            raise _blocked_project_path(user_root)
+    for path in roots:
+        candidate = path / name
+        skip_home = isolated_user_root and path == home and path != cwd and path != project_root
+        if not skip_home and candidate != user_root:
+            if provider == "claude":
+                try:
+                    _inspect_claude_project_dir(candidate, record)
+                except ProviderContextError:
+                    raise
+                except (OSError, ValueError, RecursionError, RuntimeError) as exc:
+                    raise _blocked_project_path(candidate) from exc
+            else:
+                tag = _stamp(candidate)
+                if tag is not None and not _is_inert_empty_dir(candidate):
+                    raise _blocked_project_path(candidate)
+                record(candidate, tag)
+        if provider == "claude":
+            # Project MCP files are pinned but unread because managed Claude uses strict MCP config.
+            mcp_path = path / ".mcp.json"
+            try:
+                if watch_file is not None:
+                    watch_file(mcp_path)
+                else:
+                    tag = _stamp(mcp_path)
+                    if tag is not None and not stat.S_ISREG(tag[2]):
+                        raise ValueError("Untrusted provider configuration file")
+            except (OSError, ValueError) as exc:
+                raise _blocked_project_path(mcp_path) from exc
+
+
 def _normalize_roots(roots: tuple[Path, Path, Path]) -> tuple[Path, Path, Path]:
     return (roots[0].resolve(strict=False), roots[1].resolve(strict=False), roots[2].resolve(strict=False))
 
@@ -385,6 +467,8 @@ def _verify_oksoko_wrapper_file(cmd_path: Path, running_src: Path, running_pytho
 
 def is_managed_mcp_wrapper(path: Path) -> bool:
     """Return whether the current installation can securely use this wrapper."""
+    if os.name == "nt":
+        return False  # An arbitrary console-script .exe cannot prove its embedded entry point.
     try:
         _verify_oksoko_wrapper_file(path, _RUNNING_SOURCE_ROOT, Path(sys.executable).resolve(strict=True))
     except (OSError, ValueError, RuntimeError):
@@ -435,12 +519,13 @@ def _verify_oksoko_mcp_entry(
             if not src_arg.is_absolute() or src_arg.resolve(strict=True) != running_src:
                 deny("MCP server source tree does not match running Oksoko")
             resolved_cmd = cmd_path.resolve(strict=True)
-            if resolved_cmd != running_python or not os.access(resolved_cmd, os.X_OK):
+            if (resolved_cmd != running_python or not os.access(resolved_cmd, os.X_OK)
+                    or (os.name == "nt" and cmd_path.suffix.lower() != ".exe")):
                 deny("MCP server executable does not match running Python")
             if watch_symlink_chain_cb is not None:
                 watch_symlink_chain_cb(cmd_path)
             tail = args[5:]
-        elif len(args) == 4:
+        elif len(args) == 4 and os.name != "nt":
             interp_path, resolved_interp = _verify_oksoko_wrapper_paths(cmd_path, running_src, running_python)
             if watch_file_cb is not None:
                 watch_file_cb(cmd_path)
@@ -471,7 +556,8 @@ def _verify_oksoko_mcp_entry(
         raise ProviderContextError(
             "MCP server --project path cannot be resolved", project_scoped=project_scoped
         ) from exc
-    if not bound_project.is_dir() or bound_project == Path("/"):
+    root_path = Path(bound_project.anchor) if os.name == "nt" else Path("/")
+    if not bound_project.is_dir() or bound_project == root_path:
         deny("MCP server --project path must be a valid project directory")
 
     entry_env = entry.get("env")
@@ -479,7 +565,8 @@ def _verify_oksoko_mcp_entry(
         entry_env = {}
     if not isinstance(entry_env, dict):
         deny("MCP server env must be an object")
-    if not set(entry_env.keys()).issubset(_MCP_ALLOWED_ENV_KEYS):
+    allowed_env = {"OKSOKO_HOME", "APPDATA", "LOCALAPPDATA"} if os.name == "nt" else _MCP_ALLOWED_ENV_KEYS
+    if not set(entry_env.keys()).issubset(allowed_env):
         deny("MCP server env contains disallowed variables")
     clean_entry_env: dict[str, str] = {}
     for k, v in entry_env.items():
@@ -492,7 +579,8 @@ def _verify_oksoko_mcp_entry(
 
     child_env = {**launch_env, **clean_entry_env}
     if "OKSOKO_HOME" in clean_entry_env and (set(clean_entry_env.keys()) - {"OKSOKO_HOME"}):
-        deny("MCP server env cannot mix OKSOKO_HOME with XDG variables")
+        deny("MCP server env cannot mix OKSOKO_HOME with other state paths"
+             if os.name == "nt" else "MCP server env cannot mix OKSOKO_HOME with XDG variables")
     if _effective_oksoko_roots(child_env) != _normalize_roots(expected_state_roots):
         deny("MCP server state roots do not match the active Oksoko installation")
 
@@ -506,7 +594,7 @@ def _verify_oksoko_mcp_entry(
             raise ProviderContextError(
                 "MCP server project binding does not match active project", project_scoped=True
             )
-    elif cwd != Path("/"):
+    elif cwd != (Path(cwd.anchor) if os.name == "nt" else Path("/")):
         if not cwd.is_relative_to(bound_project):
             raise ProviderContextError(
                 "MCP server project binding does not cover working directory", project_scoped=True
@@ -852,15 +940,12 @@ class NativeContext:
             def watch_statusline(path: Path) -> tuple[Path, Path]:
                 return watch_executable_chain(path, pin_account=False, require_executable=False)
 
-            def require_absent(
-                path: Path, *, project_scoped: bool = False, allow_inert: bool = False,
-            ) -> None:
+            def require_absent(path: Path) -> None:
                 tag = _stamp(path)
-                if tag is not None and not (allow_inert and _is_inert_empty_dir(path)):
+                if tag is not None:
                     raise ProviderContextError(
                         "Provider project settings or MCP configuration are blocked: "
-                        f"{redact_secrets(str(path))}",
-                        project_scoped=project_scoped,
+                        f"{redact_secrets(str(path))}"
                     )
                 files[path] = tag
 
@@ -928,26 +1013,11 @@ class NativeContext:
                     or user_root in non_home_claude_dirs
                 ):
                     raise ValueError("Claude configuration root overlaps project settings")
-                for path in roots:
-                    skip_default_home_claude = (
-                        isolated_user_root
-                        and path == home
-                        and path != cwd
-                        and path != resolved_project_root
-                    )
-                    if not skip_default_home_claude and path / ".claude" != user_root:
-                        try:
-                            _inspect_claude_project_dir(path / ".claude", files.__setitem__)
-                        except ProviderContextError:
-                            raise
-                        except (OSError, ValueError, RecursionError, RuntimeError) as exc:
-                            raise _blocked_project_path(path / ".claude") from exc
-                    # `--strict-mcp-config` keeps a project .mcp.json unread; it is only pinned.
-                    mcp_path = path / ".mcp.json"
-                    try:
-                        watch_file(mcp_path, pin_account=False)
-                    except (OSError, ValueError) as exc:
-                        raise _blocked_project_path(mcp_path) from exc
+                inspect_provider_project_paths(
+                    provider, cwd, home=home, user_root=user_root, project_root=resolved_project_root,
+                    isolated_user_root=isolated_user_root, record=files.__setitem__,
+                    watch_file=lambda path: watch_file(path, pin_account=False),
+                )
                 inspect_strict(user_root / "settings.json", _CLAUDE_ACTIVE_SETTINGS)
                 require_absent(user_root / "settings.local.json")
                 claude_json_paths = (
@@ -983,21 +1053,13 @@ class NativeContext:
                     require_absent(system_root / "managed-settings.d")
                     require_absent(system_root / "managed-mcp.json")
             elif provider == "agy":
-                # Plain rule files (AGENTS.md, GEMINI.md) are project text and stay allowed, as for Codex.
-                names = (".agent", ".agents", ".gemini", ".agy", ".antigravity", ".mcp.json")
-                # A named profile runs agy with HOME at its root. The user's own home then stays an
-                # ancestor holding the default account's state, which is not project configuration.
-                user_homes = {home, Path.home().resolve()}
-                if len(user_homes) > 1 and any(path.is_relative_to(home) for path in roots_to_match):
+                if home != Path.home().resolve() and any(path.is_relative_to(home) for path in roots_to_match):
                     raise ValueError("Antigravity profile root overlaps project settings")
                 for path in sorted(roots_to_match):
                     watch_dir(path)
-                    at_project = path == cwd or (
-                        resolved_project_root is not None and path.is_relative_to(resolved_project_root)
-                    )
-                    if path not in user_homes or at_project:
-                        for name in names:
-                            require_absent(path / name, project_scoped=True, allow_inert=not at_project)
+                inspect_provider_project_paths(
+                    provider, cwd, home=home, project_root=resolved_project_root, record=files.__setitem__,
+                )
             elif provider == "codex":
                 default_root = (home / ".codex").resolve(strict=False)
                 user_root = Path(launch_env.get("CODEX_HOME", default_root))
@@ -1009,15 +1071,10 @@ class NativeContext:
                     or user_root in non_home_codex_dirs
                 ):
                     raise ValueError("Codex configuration root overlaps project settings")
-                for path in roots:
-                    skip_default_home_codex = (
-                        isolated_user_root
-                        and path == home
-                        and path != cwd
-                        and path != resolved_project_root
-                    )
-                    if not skip_default_home_codex and path / ".codex" != user_root:
-                        require_absent(path / ".codex", project_scoped=True, allow_inert=True)
+                inspect_provider_project_paths(
+                    provider, cwd, home=home, user_root=user_root, project_root=resolved_project_root,
+                    isolated_user_root=isolated_user_root, record=files.__setitem__,
+                )
                 inspect_strict(user_root / "config.toml", _CODEX_FORBIDDEN_SETTINGS, allow_codex_mcp=True)
                 require_absent(user_root / "hooks.json")
                 for sys_cfg in (

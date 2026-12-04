@@ -332,7 +332,7 @@ class FifthRemediationTests(unittest.TestCase):
             return request(target, "tools/call", name=name, arguments=arguments)
 
         request(server, "initialize")
-        self.assertEqual(len(request(server, "tools/list")["tools"]), 3)
+        self.assertEqual(len(request(server, "tools/list")["tools"]), 5)
         status = call(server, "oksoko_status", project_path=str(a))
         self.assertFalse(status["isError"])
         expected = {"active": True, "provider": "claude"}

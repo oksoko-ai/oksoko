@@ -1,4 +1,4 @@
-"""OS-specific Platform Adapter abstraction for Linux and macOS (Apple Silicon & Intel).
+"""OS-specific platform adapters for Linux, macOS, and Windows.
 
 Isolates filesystem paths, binary discovery paths, file locking, process-group
 termination, and service manager metadata so Oksoko Core stays OS-independent.
@@ -7,18 +7,26 @@ termination, and service manager metadata so Oksoko Core stays OS-independent.
 from __future__ import annotations
 
 import ctypes
+import errno
+import ntpath
 import os
 import platform as std_platform
 import re
+import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping
+
+
+from oksoko.free_tier import strip_free_tier_credentials
 
 
 class ProcessIdentity(Enum):
@@ -27,12 +35,25 @@ class ProcessIdentity(Enum):
     UNKNOWN = "unknown"
 
 
+class PlatformUnsupportedError(ValueError):
+    """A safety-critical operation is unavailable on this platform."""
+
+
+class UnsafePathError(ValueError):
+    """A path cannot be used without following an unsafe filesystem entry."""
+
+
 def compare_process_identity(recorded: str | None, current: str | None) -> ProcessIdentity:
     """Compare only complete start IDs of the same generation and platform."""
     if not recorded or not current:
         return ProcessIdentity.UNKNOWN
 
     def format_of(value: str) -> str | None:
+        if (re.fullmatch(r"windows:filetime:[1-9][0-9]{0,19}", value)
+                and int(value.rsplit(":", 1)[1]) <= 0xFFFFFFFFFFFFFFFF):
+            return "windows"
+        if value.startswith("windows:"):
+            return None
         if re.fullmatch(r"darwin:[A-Za-z0-9-]+:[0-9]+:[0-9]{1,6}", value):
             return "darwin"
         if re.fullmatch(r"(?:[A-Za-z0-9-]+):[0-9]+", value):
@@ -72,7 +93,9 @@ signal.signal(signal.SIGTERM, _on_term)
 if authorized != b"1" or term_received:
     sys.exit(125)
 try:
-    agent = subprocess.Popen(sys.argv[3:])
+    pass_fds = tuple(map(int, sys.argv[3].split(","))) if sys.argv[3] else ()
+    env = None if sys.argv[4] == "inherit" else {}
+    agent = subprocess.Popen(sys.argv[5:], pass_fds=pass_fds, env=env)
 except OSError as exc:
     print(exc, file=sys.stderr)
     sys.exit(127)
@@ -116,7 +139,7 @@ def group_has_members():
         result = subprocess.run(
             ["/bin/ps", "-axo", "pid=,pgid=,stat="], stdin=subprocess.DEVNULL, capture_output=True, text=True,
             start_new_session=True, check=True, timeout=1,
-            env={**os.environ, "LC_ALL": "C"},
+            env=strip_free_tier_credentials({**os.environ, "LC_ALL": "C"}),
         )
     except (OSError, subprocess.SubprocessError):
         return True
@@ -184,6 +207,13 @@ class PlatformAdapter(ABC):
         """Return parent PID of `pid`, or None if unavailable."""
         return None
 
+    def current_process_group(self) -> int | None:
+        """Return the current process group when the platform supports it."""
+        return None
+
+    def require_managed_process_groups(self) -> None:
+        """Check whether a managed process group can be started safely."""
+
     def ancestor_pids(self, pid: int | None = None, max_depth: int = 32) -> list[int]:
         """Walk process parent chain up to `max_depth` ancestors."""
         cur = os.getpid() if pid is None else pid
@@ -211,13 +241,37 @@ class PlatformAdapter(ABC):
         """Release an advisory lock on an open file object."""
 
     def lock_directory(self, fd: int, *, exclusive: bool, blocking: bool = True) -> None:
-        """Lock a stable POSIX directory without creating a lock-file path."""
-        import fcntl
+        """Lock a stable directory without creating a lock-file path."""
+        raise PlatformUnsupportedError("Directory locking is unavailable on this platform")
 
-        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        if not blocking:
-            flags |= fcntl.LOCK_NB
-        fcntl.flock(fd, flags)
+    def lstat(self, path: Path) -> os.stat_result:
+        return path.lstat()
+
+    def path_is_within(self, path: Path, root: Path) -> bool:
+        return path.is_relative_to(root)
+
+    def canonical_state_path(self, path: Path, *, resolve_leaf: bool = False) -> Path:
+        return path.resolve() if resolve_leaf else path.parent.resolve() / path.name
+
+    def require_state_writes(self) -> None:
+        """Check whether state ownership and permissions can be enforced for writes."""
+
+    def is_owned_by_current_user(self, info: os.stat_result) -> bool:
+        """Return whether the metadata proves ownership by the current user."""
+        return False
+
+    def verify_owned_path(self, path: Path, info: os.stat_result) -> bool:
+        return self.is_owned_by_current_user(info)
+
+    def open_directory(self, path: str | Path, *, dir_fd: int | None = None, nofollow: bool = True) -> int:
+        raise PlatformUnsupportedError("Secure directory descriptors are unavailable on this platform")
+
+    def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
+                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+        raise PlatformUnsupportedError("Secure file opening is unavailable on this platform")
+
+    def seal_executable_fd(self, fd: int) -> None:
+        raise PlatformUnsupportedError("Executable file sealing is unavailable on this platform")
 
     def info(self) -> dict[str, str]:
         return {
@@ -231,6 +285,28 @@ class PlatformAdapter(ABC):
 
 class PosixPlatformAdapter(PlatformAdapter):
     """Shared POSIX implementation for Linux and macOS."""
+
+    def current_process_group(self) -> int | None:
+        try:
+            return os.getpgrp()
+        except OSError:
+            return None
+
+    def is_owned_by_current_user(self, info: os.stat_result) -> bool:
+        return info.st_uid == os.geteuid()
+
+    def open_directory(self, path: str | Path, *, dir_fd: int | None = None, nofollow: bool = True) -> int:
+        flags = os.O_RDONLY | os.O_DIRECTORY
+        if nofollow:
+            flags |= os.O_NOFOLLOW
+        return os.open(path, flags, dir_fd=dir_fd)
+
+    def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
+                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+        flags |= os.O_NOFOLLOW
+        if nonblocking:
+            flags |= os.O_NONBLOCK
+        return os.open(path, flags, mode, dir_fd=dir_fd)
 
     def is_pid_alive(self, pid: int | None) -> bool:
         if pid is None or pid <= 0:
@@ -299,6 +375,14 @@ class PosixPlatformAdapter(PlatformAdapter):
 
         fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
 
+    def lock_directory(self, fd: int, *, exclusive: bool, blocking: bool = True) -> None:
+        import fcntl
+
+        flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if not blocking:
+            flags |= fcntl.LOCK_NB
+        fcntl.flock(fd, flags)
+
 
 def configured_xdg_path(env: Mapping[str, str], name: str) -> Path | None:
     """Only absolute XDG base paths can override platform defaults."""
@@ -310,6 +394,23 @@ class LinuxPlatformAdapter(PosixPlatformAdapter):
     """Linux platform adapter following XDG Base Directory specification."""
 
     os_family = "linux"
+
+    def readonly_sandbox_binary(self) -> str:
+        """Use a system-installed Bubblewrap, independent of the agent's PATH."""
+        for candidate in (Path("/usr/bin/bwrap"), Path("/bin/bwrap")):
+            try:
+                binary = candidate.resolve(strict=True)
+                info = binary.stat()
+                if not stat.S_ISREG(info.st_mode) or not os.access(binary, os.X_OK):
+                    continue
+                if all(
+                    (metadata := path.stat()).st_uid == 0 and not metadata.st_mode & 0o022
+                    for path in (binary, *binary.parents)
+                ):
+                    return str(binary)
+            except (OSError, RuntimeError):
+                continue
+        raise PlatformUnsupportedError("OS read-only sandbox requires a trusted system Bubblewrap executable")
 
     @staticmethod
     def _proc_stat_fields(pid: int) -> tuple[str, int] | None:
@@ -410,6 +511,16 @@ class LinuxPlatformAdapter(PosixPlatformAdapter):
             Path("/usr/local/bin"),
         ]
 
+    def seal_executable_fd(self, fd: int) -> None:
+        try:
+            import fcntl
+        except ImportError as exc:
+            raise PlatformUnsupportedError("Executable file sealing requires Linux fcntl support") from exc
+        fcntl.fcntl(
+            fd, fcntl.F_ADD_SEALS,
+            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
+        )
+
 
 class MacOSPlatformAdapter(PosixPlatformAdapter):
     """macOS (Apple Silicon arm64 & Intel x86_64) platform adapter.
@@ -428,6 +539,7 @@ class MacOSPlatformAdapter(PosixPlatformAdapter):
             result = subprocess.run(
                 ["/bin/ps", "-p", str(pid), "-o", "stat="],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
+                env=strip_free_tier_credentials(),
             )
             stat_val = result.stdout.strip()
             if result.returncode == 0 and stat_val.startswith("Z"):
@@ -444,7 +556,7 @@ class MacOSPlatformAdapter(PosixPlatformAdapter):
         try:
             result = subprocess.run(
                 ["/bin/ps", "-axo", "pgid=,stat="], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1,
-                env={**os.environ, "LC_ALL": "C"},
+                env=strip_free_tier_credentials({**os.environ, "LC_ALL": "C"}),
             )
         except (OSError, subprocess.TimeoutExpired):
             return True
@@ -476,6 +588,7 @@ class MacOSPlatformAdapter(PosixPlatformAdapter):
             result = subprocess.run(
                 ["/bin/ps", "-p", str(pid), "-o", "ppid="],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2,
+                env=strip_free_tier_credentials(),
             )
             if result.returncode != 0:
                 return None
@@ -539,11 +652,282 @@ class MacOSPlatformAdapter(PosixPlatformAdapter):
         ]
 
 
+class WindowsPlatform(PlatformAdapter):
+    """Native paths, locking, and managed Windows Job Objects."""
+
+    os_family = "windows"
+    service_manager = "windows_service"
+    creation_flags = 0x00000200 | 0x08000000  # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+
+    def __init__(self, arch: str | None = None) -> None:
+        super().__init__(arch)
+        self._jobs: dict[int, tuple[str, Any]] = {}
+        self._stopped_jobs: dict[int, str] = {}
+        self._jobs_lock = threading.RLock()
+
+    def resolve_dirs(self, home: Path, env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+        if override := env.get("OKSOKO_HOME"):
+            path = Path(override)
+            if path.parts and path.parts[0] == "~":
+                path = home.joinpath(*path.parts[1:])
+            root = self.canonical_state_path(path, resolve_leaf=True)
+            return root / "config", root / "data", root / "state"
+
+        local = configured_xdg_path(env, "LOCALAPPDATA") or home / "AppData" / "Local"
+        roaming = configured_xdg_path(env, "APPDATA") or local
+        return roaming / "oksoko" / "config", local / "oksoko" / "data", local / "oksoko" / "state"
+
+    def candidate_bin_dirs(self, home: Path) -> list[Path]:
+        return [home / ".local" / "bin", home / "bin"]
+
+    def path_is_within(self, path: Path, root: Path) -> bool:
+        normalized = PureWindowsPath(ntpath.normcase(ntpath.normpath(path)))
+        base = PureWindowsPath(ntpath.normcase(ntpath.normpath(root)))
+        return normalized.is_relative_to(base)
+
+    def canonical_state_path(self, path: Path, *, resolve_leaf: bool = False) -> Path:
+        # Keep the original components so a junction cannot disappear before inspection.
+        if path.drive and not path.is_absolute():
+            raise UnsafePathError(f"Ambiguous drive-relative Windows path: {path}")
+        return path.absolute()
+
+    @staticmethod
+    def _check_file_attributes(path: Path) -> None:
+        if os.name != "nt":
+            return
+        # lstat may follow Windows reparse points that are not name surrogates.
+        from ctypes import wintypes
+
+        attributes = ctypes.WinDLL("kernel32", use_last_error=True).GetFileAttributesW
+        attributes.argtypes = [wintypes.LPCWSTR]
+        attributes.restype = wintypes.DWORD
+        flags = attributes(str(path))
+        if flags == 0xFFFFFFFF:
+            error = ctypes.get_last_error()
+            if error in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                raise FileNotFoundError(errno.ENOENT, "Path does not exist", path)
+            raise ctypes.WinError(error)
+        if flags & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise UnsafePathError(f"Windows reparse points are unsafe for Oksoko state: {path}")
+
+    def lstat(self, path: Path) -> os.stat_result:
+        path = self.canonical_state_path(path)
+        windows_path = PureWindowsPath(path)
+        if (windows_path.drive.startswith("\\\\?\\") or windows_path.drive.startswith("\\\\.\\")
+                or any(part == ".." or part.endswith((".", " ")) or ":" in part
+                       or PureWindowsPath(part).is_reserved()
+                       for part in windows_path.parts[1:])):
+            raise UnsafePathError(f"Ambiguous Windows path: {path}")
+        for entry in (*reversed(path.parents), path):
+            self._check_file_attributes(entry)
+            info = entry.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                raise UnsafePathError(f"Windows links and reparse points are unsafe for Oksoko state: {entry}")
+            if entry != path and not stat.S_ISDIR(info.st_mode):
+                raise UnsafePathError(f"Windows path parent is not a directory: {entry}")
+        return info
+
+    def is_owned_by_current_user(self, info: os.stat_result) -> bool:
+        # Windows' stat UID and mode bits cannot prove the owner SID or effective DACL.
+        return False
+
+    def require_state_writes(self) -> None:
+        if os.name != "nt":
+            raise PlatformUnsupportedError("Windows state writes require native ownership and ACL verification")
+
+    def verified_acl(self, path: Path, *, private: bool = True) -> bytes:
+        self.require_state_writes()
+        from oksoko._windows import verified_acl
+
+        return verified_acl(path, private=private)
+
+    def verify_owned_path(self, path: Path, info: os.stat_result) -> bool:
+        try:
+            self.verified_acl(path)
+            current = self.lstat(path)
+            return os.path.samestat(info, current)
+        except (OSError, ValueError):
+            return False
+
+    def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
+                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+        self.require_state_writes()
+        if dir_fd is not None or flags & os.O_TRUNC:
+            raise PlatformUnsupportedError("Unsafe Windows file-open options")
+        from oksoko._windows import open_verified_file
+
+        return open_verified_file(Path(path), flags)
+
+    def require_managed_process_groups(self) -> None:
+        if os.name != "nt":
+            raise PlatformUnsupportedError("Managed process groups require native Windows")
+
+    def process_start_id(self, pid: int | None) -> str | None:
+        if os.name != "nt" or pid is None or not 0 < pid <= 0xFFFFFFFF:
+            return None
+        from ctypes import wintypes as w
+        from oksoko._windows import close_handle, creation_time, kernel
+
+        try:
+            handle = kernel("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)(0x1000, False, pid)
+            if handle:
+                try:
+                    return creation_time(handle)
+                finally:
+                    close_handle(handle)
+        except (AttributeError, OSError):
+            return None
+        return None
+
+    def attach_process(self, proc: subprocess.Popen) -> None:
+        from oksoko._windows import Job, creation_time
+
+        # Popen owns the original handle, so a recycled PID cannot be assigned.
+        with self._jobs_lock:
+            self._stopped_jobs.pop(proc.pid, None)
+            identity = creation_time(int(proc._handle))
+            if identity is None or proc.pid in self._jobs:
+                raise PlatformUnsupportedError("Cannot verify Windows process identity for managed launch")
+            job = Job()
+            try:
+                job.assign(int(proc._handle))
+            except BaseException:
+                job.close()
+                raise
+            self._jobs[proc.pid] = (identity, job)
+
+    def close_process_group(self, pid: int) -> None:
+        with self._jobs_lock:
+            identity, job = self._jobs.pop(pid)
+            try:
+                stopped = not job.is_alive()
+            except OSError:
+                stopped = False
+            finally:
+                job.close()  # Kill on close even when querying or terminating failed.
+            if stopped:
+                self._stopped_jobs[pid] = identity
+                if len(self._stopped_jobs) > 1024:
+                    del self._stopped_jobs[next(iter(self._stopped_jobs))]
+
+    def verify_or_stop_attempt(self, pid: int, expected: str | None, grace_seconds: float,
+                               *, verify_only: bool) -> bool:
+        """Use only a job or a shutdown record tied to the recorded identity."""
+        with self._jobs_lock:
+            record = self._jobs.get(pid)
+            identity = record[0] if record else self._stopped_jobs.get(pid)
+            if compare_process_identity(expected, identity) is not ProcessIdentity.MATCH:
+                return False
+            if record is None or not self.is_process_group_alive(pid):
+                return True
+            return not verify_only and self.terminate_process_group(pid, grace_seconds)
+
+    def is_pid_alive(self, pid: int | None) -> bool:
+        if pid is None or not 0 < pid <= 0xFFFFFFFF:
+            return False
+        if pid == os.getpid():
+            return True
+        if os.name != "nt":
+            raise PlatformUnsupportedError("Windows PID inspection requires Windows")
+
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            error = ctypes.get_last_error()
+            if error == 87:  # ERROR_INVALID_PARAMETER: PID does not exist.
+                return False
+            if error == 5:  # ERROR_ACCESS_DENIED: assume the process is live.
+                return True
+            raise ctypes.WinError(error)
+        try:
+            result = kernel.WaitForSingleObject(handle, 0)
+            if result == 0xFFFFFFFF:  # WAIT_FAILED
+                raise ctypes.WinError(ctypes.get_last_error())
+            return result != 0  # WAIT_OBJECT_0: process has exited.
+        finally:
+            kernel.CloseHandle(handle)
+
+    def is_process_group_alive(self, pgid: int | None) -> bool:
+        self.require_managed_process_groups()
+        if pgid is None or pgid <= 0:
+            return False
+        with self._jobs_lock:
+            record = self._jobs.get(pgid)
+            if record:
+                try:
+                    return record[1].is_alive()
+                except OSError:
+                    return True
+            # An exited leader alone cannot establish that its descendants exited.
+            stopped_id = self._stopped_jobs.get(pgid)
+            if stopped_id is None:
+                return True
+            try:
+                return self.is_pid_alive(pgid) and self.process_start_id(pgid) != stopped_id
+            except OSError:
+                return True
+
+    def terminate_process_group(self, pid: int, grace_seconds: float = 3.0) -> bool:
+        self.require_managed_process_groups()
+        with self._jobs_lock:
+            record = self._jobs.get(pid)
+            if record is None:
+                return False
+            job = record[1]
+            try:
+                if not job.is_alive():
+                    return True
+                job.terminate()
+                deadline = time.monotonic() + max(0.1, grace_seconds)
+                while job.is_alive():
+                    if time.monotonic() >= deadline:
+                        return False
+                    time.sleep(0.05)
+                return True
+            except OSError:
+                return False
+
+    @staticmethod
+    def _file_lock(file_obj: Any, *, unlock: bool) -> None:
+        try:
+            import msvcrt
+        except ImportError as exc:
+            raise PlatformUnsupportedError("Windows file locking requires msvcrt") from exc
+        fd = file_obj.fileno()
+        offset = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            # Windows permits locking past EOF. Keep empty lock files empty.
+            msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_LOCK, 1)
+        finally:
+            os.lseek(fd, offset, os.SEEK_SET)
+
+    def lock_file(self, file_obj: Any) -> None:
+        self._file_lock(file_obj, unlock=False)
+
+    def unlock_file(self, file_obj: Any) -> None:
+        self._file_lock(file_obj, unlock=True)
+
+    def info(self) -> dict[str, str]:
+        return {**super().info(), "process_isolation": "windows_job_object" if os.name == "nt" else "unsupported"}
+
+
 def detect_platform(
     sys_platform: str | None = None, arch: str | None = None
 ) -> PlatformAdapter:
     """Return the PlatformAdapter matching the host (or simulated) OS."""
     plat = (sys_platform or sys.platform).lower()
+    if plat == "win32" or (sys_platform is None and os.name == "nt"):
+        return WindowsPlatform(arch=arch)
     if plat == "darwin":
         return MacOSPlatformAdapter(arch=arch)
     return LinuxPlatformAdapter(arch=arch)
@@ -554,3 +938,24 @@ _DEFAULT_PLATFORM: PlatformAdapter = detect_platform()
 
 def get_platform() -> PlatformAdapter:
     return _DEFAULT_PLATFORM
+
+
+def find_executable_on_path(name: str) -> str | None:
+    """Locate an executable using only absolute PATH entries."""
+    if os.name == "nt":
+        # shutil.which can prepend the current directory on Windows.
+        directories = [Path(part.strip('"')) for part in os.get_exec_path()]
+        extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+        extensions = [suffix for suffix in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", suffix)]
+        names = [name] if Path(name).suffix.upper() in {suffix.upper() for suffix in extensions} else []
+        names.extend(name + suffix for suffix in extensions)
+        for directory in directories:
+            if not directory.is_absolute():
+                continue
+            for candidate in names:
+                path = directory / candidate
+                if path.is_file():
+                    return str(path)
+        return None
+    search = os.pathsep.join(part for part in os.get_exec_path() if os.path.isabs(part))
+    return shutil.which(name, path=search) if search else None

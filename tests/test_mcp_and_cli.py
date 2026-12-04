@@ -78,7 +78,7 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
         self.assertTrue(request(default, "tools/call", name=EXTERNAL_WORKER_PREFLIGHT)["result"]["isError"])
         self.assertEqual(
             {tool["name"] for tool in request(opted_in, "tools/list")["result"]["tools"]},
-            {"oksoko_status", "oksoko_quota", "oksoko_read_memory", EXTERNAL_WORKER_PREFLIGHT},
+            {"oksoko_status", "oksoko_quota", "oksoko_read_memory", "oksoko_trace", "oksoko_route_explain", EXTERNAL_WORKER_PREFLIGHT},
         )
         override = request(opted_in, "tools/call", name=EXTERNAL_WORKER_PREFLIGHT, arguments={"provider": "claude"})
         self.assertEqual(override["error"]["code"], -32602)

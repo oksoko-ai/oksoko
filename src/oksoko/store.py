@@ -12,10 +12,12 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 import uuid
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -48,7 +50,7 @@ from oksoko.models import (
     validate_worker_limit,
 )
 from oksoko.auth_profiles import is_agy_provider_name
-from oksoko.platform import ProcessIdentity, compare_process_identity, get_platform
+from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform
 from oksoko.quota import quota_identity
 from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS, REDACTION_PREFIX, redact_data, redact_secrets, sanitize_persisted_text,
@@ -59,12 +61,20 @@ class StoreError(Exception):
     """Base error for state store failures."""
 
 
+class CheckpointedReadBusyError(StoreError):
+    """The state database changed or has an active WAL."""
+
+
 class LeaseConflictError(StoreError):
     """Raised when a second writer attempts to acquire an active project lease."""
 
 
 class TaskAdmissionError(StoreError):
     """A durable execution recipe conflicts with another task or cannot be verified."""
+
+
+class EffortBindingError(TaskAdmissionError):
+    """An idempotency key already has a different reasoning effort."""
 
 
 class ProjectIdentityError(StoreError):
@@ -100,7 +110,7 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
     return current
 
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
 EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
@@ -112,6 +122,7 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT NOT NULL,
     canonical_path TEXT NOT NULL UNIQUE,
     workspace_type TEXT NOT NULL DEFAULT 'development',
+    guardian_enabled INTEGER NOT NULL DEFAULT 0,
     allowed_providers_json TEXT NOT NULL,
     auto_failover INTEGER NOT NULL DEFAULT 1,
     auto_resume INTEGER NOT NULL DEFAULT 0,
@@ -204,7 +215,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     output_summary TEXT,
     log_path TEXT,
     started_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    model TEXT,
+    effort TEXT
 );
 
 CREATE TABLE IF NOT EXISTS team_key_claims (
@@ -342,7 +355,8 @@ def _execution_spec_free_text_json(spec: dict[str, Any] | None) -> str | None:
 
 def _legacy_director_recipe(spec: dict[str, Any], task: sqlite3.Row) -> dict[str, Any]:
     recipe = {
-        "version": 1, "working_subdir": None, "model": None, "allow_paid_api_fallback": False, **spec,
+        "version": 1, "working_subdir": None, "model": None, "effort": None,
+        "allow_paid_api_fallback": False, **spec,
     }
     if recipe.get("working_dir") is None:
         recipe["working_dir"] = task["working_dir"]
@@ -360,47 +374,83 @@ def _legacy_director_recipe(spec: dict[str, Any], task: sqlite3.Row) -> dict[str
     return recipe
 
 
-def is_managed_worker_readonly(db_path: Path) -> bool:
+def has_managed_worker_marker() -> bool:
+    return (os.environ.get("OKSOKO_MANAGED") == "1"
+            or os.environ.get("OKSOKO_MANAGED_ROLE", "").strip().lower() == Role.WORKER.value)
+
+
+def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) -> bool:
     """Detect managed WORKER context strictly read-only without creating state dirs or DB files."""
-    if os.environ.get("OKSOKO_MANAGED_ROLE", "").strip().lower() == Role.WORKER.value:
+    if has_managed_worker_marker():
         return True
+    platform = get_platform()
+    windows = platform.os_family == "windows"
     try:
-        parent_info = db_path.parent.lstat()
-        info = db_path.lstat()
+        parent_info = platform.lstat(db_path.parent)
+        info = platform.lstat(db_path)
+    except FileNotFoundError:
+        return False
     except OSError:
+        if windows:
+            raise StoreError("Cannot verify managed worker status from the Windows state path")
         return False
     if not stat.S_ISDIR(parent_info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if windows:
+            raise StoreError("Cannot verify managed worker status from an unsafe Windows state path")
         return False
 
-    pids = get_platform().ancestor_pids()
-    try:
-        pids.append(os.getpgrp())
-    except OSError:
-        pass
-    clean = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
-    if not clean:
-        return False
-
-    ph = ",".join("?" for _ in clean)
     sql = (
         f"SELECT 1 FROM attempts a "
         f"JOIN sessions s ON s.session_id = a.session_id "
         f"WHERE a.status = 'running' AND s.role = 'worker' "
-        f"AND (a.pid IN ({ph}) OR a.pgid IN ({ph})) LIMIT 1"
     )
+    params = ()
+    # Until Windows can verify worker ancestry, treat any recorded running worker as a match.
+    if not windows:
+        pids = platform.ancestor_pids()
+        group = platform.current_process_group()
+        if group is not None:
+            pids.append(group)
+        clean = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
+        if not clean:
+            return False
+        ph = ",".join("?" for _ in clean)
+        sql += f"AND (a.pid IN ({ph}) OR a.pgid IN ({ph})) "
+        params = (*clean, *clean)
+    sql += "LIMIT 1"
     wal_path = db_path.with_name(db_path.name + "-wal")
     base_uri = db_path.absolute().as_uri()
 
     def _query(uri: str) -> bool:
         conn = sqlite3.connect(uri, uri=True, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
         try:
-            row = conn.execute(sql, (*clean, *clean)).fetchone()
+            row = conn.execute(sql, params).fetchone()
             return row is not None
         finally:
             conn.close()
 
     def _is_missing_schema(exc: sqlite3.DatabaseError) -> bool:
         return "no such table" in str(exc).lower()
+
+    if no_state_writes or windows:
+        # SQLite mode=ro can create a shared-memory sidecar for a WAL database.
+        # An immutable connection does not see the WAL, so fail closed if the
+        # database cannot be inspected as a stable, checkpointed file.
+        busy = "Cannot verify managed worker status without a stable, checkpointed Oksoko database"
+        wal_exists = (lambda: os.path.lexists(wal_path)) if windows else wal_path.exists
+        if wal_exists():
+            raise StoreError(busy)
+        try:
+            found = _query(base_uri + "?mode=ro&immutable=1")
+        except sqlite3.DatabaseError as exc:
+            if not _is_missing_schema(exc):
+                raise
+            found = False
+        current = platform.lstat(db_path)
+        identity = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if any(getattr(current, attr) != getattr(info, attr) for attr in identity) or wal_exists():
+            raise StoreError(busy)
+        return found
 
     if wal_path.exists():
         try:
@@ -437,23 +487,29 @@ class StateStore:
 
     def __init__(
         self, db_path: Path, *, verify_delivery: Callable[[TaskRecord], Callable[[], None]] | None = None,
-        create: bool = True, read_only: bool = False,
+        create: bool = True, read_only: bool = False, immutable: bool = False,
     ) -> None:
+        platform = get_platform()
         self.db_path = db_path
         self._verify_delivery = verify_delivery
-        self._read_only = bool(read_only)
+        self._immutable = immutable
+        self._read_only = read_only or immutable
         if self._read_only:
             create = False
+        else:
+            platform.require_state_writes()
+            if isinstance(platform, WindowsPlatform):
+                platform.verified_acl(self.db_path.parent)
         self._create = create
         if create:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             try:
-                fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+                fd = platform.open_nofollow(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 os.close(fd)
             except FileExistsError:
                 pass
         try:
-            info = self.db_path.lstat()
+            info = platform.lstat(self.db_path)
         except FileNotFoundError as exc:
             raise StoreError(f"State database is missing: {self.db_path}") from exc
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -463,6 +519,11 @@ class StateStore:
     def _connect(self) -> sqlite3.Connection:
         if self._read_only:
             database = self.db_path.absolute().as_uri() + "?mode=ro"
+            if get_platform().os_family == "windows":
+                if not self._immutable or os.path.lexists(self.db_path.with_name(self.db_path.name + "-wal")):
+                    raise StoreError("Windows read-only state requires an immutable, checkpointed database")
+            if self._immutable:
+                database += "&immutable=1"
             use_uri = True
         elif self._create:
             database = str(self.db_path)
@@ -470,6 +531,18 @@ class StateStore:
         else:
             database = self.db_path.absolute().as_uri() + "?mode=rw"
             use_uri = True
+        platform = get_platform()
+        if isinstance(platform, WindowsPlatform) and not self._read_only:
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                path = self.db_path.with_name(self.db_path.name + suffix)
+                try:
+                    info = platform.lstat(path)
+                except FileNotFoundError:
+                    if suffix:
+                        continue
+                    raise
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not platform.verify_owned_path(path, info):
+                    raise StoreError(f"Unsafe Windows state database file: {path}")
         conn = sqlite3.connect(database, uri=use_uri,
                                timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
         try:
@@ -495,7 +568,8 @@ class StateStore:
         conn = self._connect()
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version == SCHEMA_VERSION:
+            # The preceding schema has all the read fields except the opt-in, which defaults off.
+            if version == SCHEMA_VERSION or (self._immutable and version == 6):
                 return
             if version > SCHEMA_VERSION:
                 raise StoreError("State database was created by a newer version of Oksoko")
@@ -518,6 +592,7 @@ class StateStore:
                 self._ensure_column(conn, "projects", "directory_identity", "TEXT")
                 self._ensure_column(conn, "projects", "workspace_type", "TEXT NOT NULL DEFAULT 'development'")
                 self._ensure_column(conn, "projects", "max_parallel_workers", "INTEGER")
+                self._ensure_column(conn, "projects", "guardian_enabled", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(conn, "sessions", "owner_pid", "INTEGER")
                 self._ensure_column(conn, "sessions", "owner_start_id", "TEXT")
                 self._ensure_column(conn, "sessions", "child_pid", "INTEGER")
@@ -535,6 +610,8 @@ class StateStore:
                 self._ensure_column(conn, "tasks", "account_switch_json", "TEXT")
                 self._ensure_column(conn, "attempts", "pgid", "INTEGER")
                 self._ensure_column(conn, "attempts", "worker_quota_pool", "TEXT")
+                self._ensure_column(conn, "attempts", "model", "TEXT")
+                self._ensure_column(conn, "attempts", "effort", "TEXT")
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_worker_sessions_active ON sessions(project_id) "
                     "WHERE role = 'worker' AND status = 'active'"
@@ -566,6 +643,27 @@ class StateStore:
         finally:
             conn.close()
 
+    @classmethod
+    @contextmanager
+    def checkpointed_read(cls, db_path: Path, *, client: str = "Guardian") -> Iterator[StateStore]:
+        """Read a stable database without SQLite creating or updating WAL sidecars."""
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        busy = f"{client} requires checkpointed Oksoko state. Retry when the state database is idle."
+        try:
+            before = get_platform().lstat(db_path)
+        except FileNotFoundError as exc:
+            raise StoreError(f"{client} requires existing Oksoko state. Run `oksoko init` first.") from exc
+        if os.path.lexists(wal_path):
+            raise CheckpointedReadBusyError(busy)
+        yield cls(db_path, immutable=True)
+        try:
+            after = get_platform().lstat(db_path)
+        except FileNotFoundError as exc:
+            raise CheckpointedReadBusyError(busy) from exc
+        identity = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if os.path.lexists(wal_path) or any(getattr(before, attr) != getattr(after, attr) for attr in identity):
+            raise CheckpointedReadBusyError(busy)
+
     @contextmanager
     def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
@@ -587,12 +685,13 @@ class StateStore:
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
         """Serialize gate release and cancellation without holding a SQLite writer."""
+        platform = get_platform()
+        platform.require_managed_process_groups()
         folder = self.db_path.parent / ".startup-locks"
         folder.mkdir(mode=0o700, exist_ok=True)
         key = hashlib.sha256(project_id.encode()).hexdigest()
-        fd = os.open(folder / key, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fd = platform.open_nofollow(folder / key, os.O_CREAT | os.O_RDWR)
         with os.fdopen(fd, "rb+") as lock:
-            platform = get_platform()
             platform.lock_file(lock)
             try:
                 yield
@@ -690,6 +789,12 @@ class StateStore:
         if not pgid:
             return
         platform = get_platform()
+        if isinstance(platform, WindowsPlatform):
+            if attempt["pid"] != pgid or not platform.verify_or_stop_attempt(
+                pgid, attempt["process_start_id"], grace_seconds, verify_only=verify_only,
+            ):
+                raise LeaseConflictError(f"Cannot verify shutdown of Windows process group {pgid}")
+            return
         if not platform.is_process_group_alive(pgid):
             return
         identity = compare_process_identity(attempt["process_start_id"], platform.process_start_id(pgid))
@@ -844,13 +949,30 @@ class StateStore:
             cur = tx.execute(sql, params)
             return int(cur.lastrowid)
 
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        event = dict(row)
+        try:
+            event["payload"] = json.loads(event.pop("payload_json"))
+        except json.JSONDecodeError:
+            event["payload"] = {"_corrupt_payload_quarantined": True}
+        return event
+
     def list_events(
         self,
         *,
         project_id: str | None = None,
         event_type: str | None = None,
+        task_id: str | None = None,
+        session_id: str | None = None,
+        after_id: int | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
+        """Return newest events, or page forward from an exclusive event ID."""
+        if type(limit) is not int:
+            raise ValueError("Event limit must be an integer")
+        if after_id is not None and (type(after_id) is not int or not 0 <= after_id <= MAX_SQLITE_INTEGER):
+            raise ValueError(f"Event cursor (after_id) must be an integer from 0 to {MAX_SQLITE_INTEGER}")
         clauses: list[str] = []
         params: list[Any] = []
         if project_id:
@@ -859,32 +981,68 @@ class StateStore:
         if event_type:
             clauses.append("event_type = ?")
             params.append(event_type)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if after_id is not None:
+            clauses.append("event_id > ?")
+            params.append(after_id)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM events {where} ORDER BY event_id DESC LIMIT ?"
+        order = "DESC" if after_id is None else "ASC"
+        sql = f"SELECT * FROM events {where} ORDER BY event_id {order} LIMIT ?"
         params.append(max(1, min(limit, 500)))
         conn = self._connect()
         try:
-            rows = conn.execute(sql, params).fetchall()
-            out: list[dict[str, Any]] = []
-            for r in rows:
-                try:
-                    parsed_payload = json.loads(r["payload_json"])
-                except json.JSONDecodeError:
-                    # Quarantine any legacy malformed event record instead of crashing queries
-                    parsed_payload = {"_corrupt_payload_quarantined": True}
-                out.append(
-                    {
-                        "event_id": r["event_id"],
-                        "project_id": r["project_id"],
-                        "session_id": r["session_id"],
-                        "task_id": r["task_id"],
-                        "event_type": r["event_type"],
-                        "actor": r["actor"],
-                        "payload": parsed_payload,
-                        "created_at": r["created_at"],
-                    }
-                )
-            return out
+            return [self._event_from_row(row) for row in conn.execute(sql, params)]
+        finally:
+            conn.close()
+
+    def iter_export_events(self, project_id: str | None, task_id: str | None) -> Iterator[dict[str, Any]]:
+        """Stream the selected journal in ID order from a single read snapshot."""
+        clauses = []
+        params = []
+        for column, value in (("project_id", project_id), ("task_id", task_id)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                params.append(value)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self._connect()
+        try:
+            for row in conn.execute(f"SELECT * FROM events {where} ORDER BY event_id", params):
+                yield self._event_from_row(row)
+        finally:
+            conn.close()
+
+    def prune_events(self, before: datetime, *, project_id: str | None, confirm: bool) -> int:
+        """Count or delete expired events belonging to irrevocably terminal tasks."""
+        statuses = tuple(status.value for status, transitions in VALID_TASK_TRANSITIONS.items() if not transitions)
+        placeholders = ",".join("?" for _ in statuses)
+        where = f"""WHERE EXISTS (
+            SELECT 1 FROM tasks t WHERE t.task_id = events.task_id AND t.project_id = events.project_id
+                AND t.status IN ({placeholders})
+        ) AND event_type NOT IN ('deliverable.applied', 'checkpoint.review_required')
+          AND NOT (event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0)
+          AND journal_expired(created_at)"""
+        params = statuses
+        if project_id is not None:
+            where += " AND project_id = ?"
+            params += (project_id,)
+
+        def expired(value: str) -> bool:
+            timestamp = parse_iso(value)
+            return timestamp is not None and timestamp < before
+
+        if confirm:
+            with self.transaction() as conn:
+                conn.create_function("journal_expired", 1, expired, deterministic=True)
+                return conn.execute(f"DELETE FROM events {where}", params).rowcount
+        conn = self._connect()
+        try:
+            conn.create_function("journal_expired", 1, expired, deterministic=True)
+            return conn.execute(f"SELECT COUNT(*) FROM events {where}", params).fetchone()[0]
         finally:
             conn.close()
 
@@ -937,6 +1095,7 @@ class StateStore:
             updated_at=row["updated_at"],
             workspace_type=wt,
             max_parallel_workers=row["max_parallel_workers"],
+            guardian_enabled=bool(row["guardian_enabled"]) if "guardian_enabled" in row.keys() else False,
         )
 
     @staticmethod
@@ -1153,7 +1312,10 @@ class StateStore:
         routing_policy: str | None = None,
         quota_reserves: dict[str, float] | None = None,
         max_parallel_workers: int | str | None = None,
+        guardian_enabled: bool | None = None,
     ) -> ProjectRecord:
+        if guardian_enabled is not None and type(guardian_enabled) is not bool:
+            raise ValueError("guardian_enabled must be a boolean")
         if max_parallel_workers is not None and max_parallel_workers != "default":
             validate_worker_limit(max_parallel_workers, "Project max_parallel_workers")
         with self.transaction() as tx:
@@ -1183,12 +1345,14 @@ class StateStore:
             worker_limit = proj.max_parallel_workers if max_parallel_workers is None else max_parallel_workers
             if worker_limit == "default":
                 worker_limit = None
+            guardian = proj.guardian_enabled if guardian_enabled is None else guardian_enabled
             now = utc_now_iso()
             tx.execute(
                 """
                 UPDATE projects
                 SET allowed_providers_json = ?, auto_failover = ?, auto_resume = ?,
-                    routing_policy = ?, quota_reserves_json = ?, max_parallel_workers = ?, updated_at = ?
+                    routing_policy = ?, quota_reserves_json = ?, max_parallel_workers = ?,
+                    guardian_enabled = ?, updated_at = ?
                 WHERE project_id = ?
                 """,
                 (
@@ -1198,6 +1362,7 @@ class StateStore:
                     new_policy,
                     json.dumps(new_reserves),
                     worker_limit,
+                    int(guardian),
                     now,
                     project_id,
                 ),
@@ -1212,6 +1377,7 @@ class StateStore:
                     "routing_policy": new_policy,
                     "quota_reserves": new_reserves,
                     "max_parallel_workers": worker_limit,
+                    "guardian_enabled": guardian,
                 },
                 project_id=project_id,
                 conn=tx,
@@ -1277,6 +1443,7 @@ class StateStore:
         lease_ttl_seconds: int = 3600,
         permission_scope: PermissionScope = PermissionScope.READ_ONLY,
         pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+        reclaim_stale: bool = True,
     ) -> SessionRecord:
         """Create a DIRECTOR session and acquire the exclusive project write lease."""
         session_id = f"ses-{uuid.uuid4().hex[:12]}"
@@ -1294,7 +1461,7 @@ class StateStore:
                    LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ? AND l.active = 1""",
                 (project_id,),
             ).fetchone()
-            if incumbent is not None and self._is_lease_stale(incumbent, pid_alive_fn)[0]:
+            if reclaim_stale and incumbent is not None and self._is_lease_stale(incumbent, pid_alive_fn)[0]:
                 self._stop_session_groups(conn, incumbent["session_id"])
         finally:
             conn.close()
@@ -1313,7 +1480,7 @@ class StateStore:
                     is_stale, stale_reason = self._is_lease_stale(
                         lease_row, pid_alive_fn=pid_alive_fn
                     )
-                    if not is_stale:
+                    if not is_stale or not reclaim_stale:
                         raise LeaseConflictError(
                             f"Project {project_id} already has active director session "
                             f"{lease_row['session_id']} ({lease_row['provider']})"
@@ -1831,6 +1998,75 @@ class StateStore:
         finally:
             conn.close()
 
+    def _active_lease_rows(self, project_id: str | None) -> list[sqlite3.Row]:
+        conn = self._connect()
+        try:
+            return conn.execute(
+                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+                   LEFT JOIN sessions s ON s.session_id = l.session_id
+                   WHERE l.active = 1 AND (? IS NULL OR l.project_id = ?)
+                   ORDER BY l.project_id""",
+                (project_id, project_id),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def inspect_stale_leases(self, project_id: str) -> list[dict[str, Any]]:
+        """Inspect lease ownership and recorded orphan groups without recovery or signaling."""
+        findings: list[dict[str, Any]] = []
+        live_sessions = set()
+        legacy_children = set()
+        for lease in self._active_lease_rows(project_id):
+            stale, reason = self._is_lease_stale(lease)
+            session_id = lease["session_id"]
+            if stale:
+                findings.append({"kind": "stale_lease", "session_id": session_id, "reason": reason})
+                if lease["child_pid"]:
+                    legacy_children.add((session_id, lease["child_pid"]))
+            else:
+                live_sessions.add(session_id)
+
+        conn = self._connect()
+        try:
+            sessions = conn.execute(
+                """SELECT session_id, parent_session_id, status, child_pid FROM sessions
+                   WHERE project_id = ?""",
+                (project_id,),
+            ).fetchall()
+            attempts = conn.execute(
+                """SELECT a.* FROM attempts a
+                   JOIN sessions s ON s.session_id = a.session_id
+                   WHERE a.status = 'running' AND s.project_id = ? ORDER BY a.attempt_id""",
+                (project_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        healthy_sessions = {
+            row["session_id"] for row in sessions
+            if row["status"] == "active" and (row["parent_session_id"] or row["session_id"]) in live_sessions
+        }
+        for row in sessions:
+            if row["session_id"] not in healthy_sessions and row["child_pid"]:
+                legacy_children.add((row["session_id"], row["child_pid"]))
+        recorded_groups = {(attempt["session_id"], attempt["pgid"] or attempt["pid"]) for attempt in attempts}
+        for attempt in attempts:
+            if attempt["session_id"] in healthy_sessions:
+                continue
+            try:
+                self._stop_attempt_group(attempt, 0, verify_only=True)
+            except LeaseConflictError as exc:
+                findings.append({
+                    "kind": "orphan_process_group", "session_id": attempt["session_id"],
+                    "task_id": attempt["task_id"], "pgid": attempt["pgid"] or attempt["pid"], "reason": str(exc),
+                })
+        for session_id, pgid in sorted(legacy_children - recorded_groups):
+            if get_platform().is_process_group_alive(pgid):
+                findings.append({
+                    "kind": "orphan_process_group", "session_id": session_id, "pgid": pgid,
+                    "reason": "Cannot verify ownership of legacy process group",
+                })
+        return findings
+
     def reconcile_stale_leases(
         self, pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
         *, project_id: str | None = None,
@@ -1840,18 +2076,7 @@ class StateStore:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
         requested_project = project_id
-        conn = self._connect()
-        try:
-            active_leases = conn.execute(
-                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
-                   LEFT JOIN sessions s ON s.session_id = l.session_id
-                   WHERE l.active = 1 AND (? IS NULL OR l.project_id = ?)""",
-                (requested_project, requested_project),
-            ).fetchall()
-        finally:
-            conn.close()
-
-        for lease in active_leases:
+        for lease in self._active_lease_rows(requested_project):
             is_stale, reason = self._is_lease_stale(lease, pid_alive_fn=pid_alive_fn)
             if not is_stale:
                 continue
@@ -2311,6 +2536,8 @@ class StateStore:
         execution_spec: dict[str, Any] | None = None,
         worktree_path: str | None = None,
         external_job_id: str | None = None,
+        rerun_of: str | None = None,
+        from_checkpoint_id: str | None = None,
     ) -> tuple[TaskRecord, bool]:
         """Create a task idempotently. Returns (task, created_new)."""
         validate_task_timeout(timeout_seconds)
@@ -2327,6 +2554,10 @@ class StateStore:
         spec_json = json.dumps(clean_spec, sort_keys=True) if clean_spec is not None else None
 
         with self.transaction() as tx:
+            if rerun_of is not None and tx.execute(
+                "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, rerun_of),
+            ).fetchone() is None:
+                raise TaskAdmissionError("Original task not found in the requested project")
             session = self._verify_execution_session_tx(tx, session_id)
             if session["project_id"] != project_id or session["role"] != role.value:
                 raise FencingTokenError("Task does not match its execution session")
@@ -2375,6 +2606,8 @@ class StateStore:
                 (project_id, idem),
             ).fetchone()
             if existing:
+                if rerun_of is not None:
+                    raise TaskAdmissionError("A re-run requires a fresh idempotency key")
                 if external_job_id is not None:
                     raise TaskAdmissionError("External job ID is already in use by another task")
                 existing_spec = self._decode_execution_spec(existing["execution_spec_json"])
@@ -2388,6 +2621,9 @@ class StateStore:
                 )
                 if any(field and REDACTION_PREFIX in field for field in fields):
                     raise TaskAdmissionError("Stored prompt needs manual review before another execution")
+                if (role == Role.DIRECTOR and existing_spec is not None and recipe is not None
+                        and existing_spec.get("effort") != recipe.get("effort")):
+                    raise EffortBindingError("Idempotency key is already bound to a different effort")
                 compatible_spec = existing_spec == recipe
                 if (role == Role.DIRECTOR and existing_spec is not None and recipe is not None
                         and recipe.get("version") == 1 and existing_spec.get("version", 1) == 1):
@@ -2472,6 +2708,12 @@ class StateStore:
                 task_id=task_id,
                 conn=tx,
             )
+            if rerun_of is not None:
+                self.append_event(
+                    "task.rerun_of", "oksoko.core",
+                    {"original_task_id": rerun_of, "checkpoint_id": from_checkpoint_id},
+                    project_id=project_id, session_id=session_id, task_id=task_id, conn=tx,
+                )
             row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
         return self._row_to_task(row), True
 
@@ -2493,6 +2735,7 @@ class StateStore:
         clear_worktree: bool = False,
         completion_checkpoint: CheckpointRecord | None = None,
         deliverable_path: str | None = None,
+        deliverable_manifest_sha256: str | None = None,
         expected_session_id: str | None = None,
         expected_fencing_token: int | None = None,
     ) -> TaskRecord:
@@ -2598,6 +2841,8 @@ class StateStore:
                     "to": new_status.value,
                     "error_kind": error_kind.value if error_kind else row["error_kind"],
                     "retry_count": new_retry,
+                    **({"manifest_sha256": deliverable_manifest_sha256} if deliverable_manifest_sha256 else {}),
+                    **({"checkpoint_id": completion_checkpoint.checkpoint_id} if completion_checkpoint else {}),
                 },
                 project_id=row["project_id"],
                 session_id=session_id or row["session_id"],
@@ -2788,10 +3033,14 @@ class StateStore:
         finally:
             conn.close()
 
-    def get_task(self, task_id: str) -> TaskRecord | None:
+    def get_task(self, task_id: str, *, project_id: str | None = None) -> TaskRecord | None:
         conn = self._connect()
         try:
-            row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+            sql = "SELECT * FROM tasks WHERE task_id = ?"
+            if project_id is None:
+                row = conn.execute(sql, (task_id,)).fetchone()
+            else:
+                row = conn.execute(sql + " AND project_id = ?", (task_id, project_id)).fetchone()
             return self._row_to_task(row) if row else None
         finally:
             conn.close()
@@ -2939,13 +3188,14 @@ class StateStore:
                 )
             return self._external_job_view(tx, binding)
 
-    def list_child_tasks(self, parent_task_id: str) -> list[TaskRecord]:
+    def list_child_tasks(self, parent_task_id: str, *, project_id: str | None = None) -> list[TaskRecord]:
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE parent_task_id = ? ORDER BY rowid ASC",
-                (parent_task_id,),
-            ).fetchall()
+            sql = "SELECT * FROM tasks WHERE parent_task_id = ?"
+            params = (parent_task_id,) if project_id is None else (parent_task_id, project_id)
+            if project_id is not None:
+                sql += " AND project_id = ?"
+            rows = conn.execute(sql + " ORDER BY rowid ASC", params).fetchall()
             return [self._row_to_task(r) for r in rows]
         finally:
             conn.close()
@@ -2983,6 +3233,70 @@ class StateStore:
             return [self._row_to_task(r) for r in rows]
         finally:
             conn.close()
+
+    def recorded_delivery_digest(self, project_id: str, task_id: str) -> str | None:
+        """Read the digest recorded at capture from the project's task journal."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                """SELECT * FROM events WHERE project_id = ? AND task_id = ?
+                   AND event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0
+                   ORDER BY event_id DESC LIMIT 1""",
+                (project_id, task_id),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = self._event_from_row(row)["payload"]
+        digest = payload.get("manifest_sha256") if isinstance(payload, dict) else None
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise StoreError("Invalid recorded deliverable digest")
+        return digest
+
+    def inspect_project_queue(self, project_id: str) -> list[dict[str, Any]]:
+        """Read queue entries and identify unapplied deliveries by their recorded digests."""
+        conn = self._connect()
+        try:
+            tasks = conn.execute(
+                """SELECT task_id, status, updated_at, next_retry_at, worktree_path, deliverable_path
+                   FROM tasks WHERE project_id = ? AND (
+                       status IN ('paused_quota', 'needs_review') OR deliverable_path IS NOT NULL
+                       OR (worktree_path IS NOT NULL AND status NOT IN ('leased', 'running'))
+                   ) ORDER BY task_id""",
+                (project_id,),
+            ).fetchall()
+            events = conn.execute(
+                """SELECT e.* FROM events e JOIN tasks t ON t.task_id = e.task_id
+                   WHERE e.project_id = ? AND t.project_id = e.project_id AND t.deliverable_path IS NOT NULL
+                   AND (e.event_type = 'deliverable.applied'
+                     OR (e.event_type = 'task.transitioned' AND instr(e.payload_json, '"manifest_sha256"') > 0))
+                   ORDER BY e.event_id""",
+                (project_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        captures: dict[str, str] = {}
+        receipts: dict[str, set[str | None]] = {}
+        for row in events:
+            event = self._event_from_row(row)
+            payload = event["payload"]
+            digest = payload.get("manifest_sha256") if isinstance(payload, dict) else None
+            if event["event_type"] == "deliverable.applied":
+                if digest is None or isinstance(digest, str):
+                    receipts.setdefault(event["task_id"], set()).add(digest)
+            elif isinstance(digest, str):
+                captures[event["task_id"]] = digest
+
+        result = []
+        for task in tasks:
+            task_id = task["task_id"]
+            applied = receipts.get(task_id, set())
+            result.append({
+                **dict(task),
+                "delivery_applied": None in applied or (
+                    captures[task_id] in applied if task_id in captures else bool(applied)
+                ),
+            })
+        return result
 
     def iter_resume_candidates(self, project_id: str) -> Iterator[TaskRecord]:
         """Scan oldest first with bounded pages and a fixed upper bound for this pass."""
@@ -3028,9 +3342,12 @@ class StateStore:
         attempt_number: int,
         pid: int | None,
         *,
+        model: str | None = None,
+        effort: str | None = None,
         pgid: int | None = None,
         worker_quota_pool: str | None = None,
         max_parallel_workers_per_pool: int = 1,
+        auth_profile: str | None = None,
     ) -> str:
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -3061,12 +3378,17 @@ class StateStore:
             tx.execute(
                 """
                 INSERT INTO attempts(
-                    attempt_id, task_id, session_id, provider, attempt_number,
+                    attempt_id, task_id, session_id, provider, model, effort, attempt_number,
                     pid, pgid, process_start_id, status, error_kind, started_at, worker_quota_pool
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', 'none', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'none', ?, ?)
                 """,
-                (attempt_id, task_id, session_id, provider, attempt_number, pid, eff_pgid,
+                (attempt_id, task_id, session_id, provider, model, effort, attempt_number, pid, eff_pgid,
                  get_platform().process_start_id(pid), now, worker_quota_pool),
+            )
+            self.append_event(
+                "attempt.started", provider,
+                {"attempt_id": attempt_id, "auth_profile": auth_profile, "model": model},
+                project_id=task["project_id"], session_id=session_id, task_id=task_id, conn=tx,
             )
         return attempt_id
 
@@ -3095,8 +3417,9 @@ class StateStore:
         admit: Callable[[dict[str, QuotaSnapshot], ProjectRecord], None],
         *, admission_lock: AbstractContextManager[None] | None = None,
         pre_commit_check: Callable[[], None] | None = None,
+        in_process: bool = False,
     ) -> None:
-        """Durably admit a launch before releasing its pipe gate."""
+        """Durably admit a launch before invoking the callback that starts it."""
         conn = self._connect()
         try:
             row = conn.execute(
@@ -3110,9 +3433,13 @@ class StateStore:
         with self._startup_lock(row["project_id"]):
             with (admission_lock if admission_lock is not None else nullcontext()), self.transaction() as tx:
                 attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
-                if (not attempt or attempt["status"] != "running" or not attempt["process_start_id"]
-                        or attempt["launch_authorized"]):
+                if not attempt or attempt["status"] != "running" or attempt["launch_authorized"]:
                     raise FencingTokenError("Attempt is no longer eligible to launch")
+                if in_process:
+                    if any(attempt[key] is not None for key in ("pid", "pgid", "process_start_id")):
+                        raise FencingTokenError("In-process launch cannot own a child process group")
+                elif not attempt["process_start_id"]:
+                    raise FencingTokenError("Attempt has no identified process to launch")
                 self._verify_execution_session_tx(tx, attempt["session_id"])
                 task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (attempt["task_id"],)).fetchone()
                 self._check_task_not_canceled_tx(tx, task)
@@ -3536,6 +3863,34 @@ class StateStore:
             except CheckpointEvidenceError:
                 continue
 
+    def list_memory_checkpoints(self, project_id: str, checkpoint_id: str | None = None) -> list[CheckpointRecord]:
+        with closing(self._connect()) as conn:
+            query = "SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0"
+            if checkpoint_id is not None:
+                rows = conn.execute(query + " AND checkpoint_id = ?", (project_id, checkpoint_id))
+            else:
+                rows = conn.execute(query + " ORDER BY rowid DESC", (project_id,))
+            return [self._row_to_checkpoint(row) for row in rows]
+
+    def operational_memory(self, project_id: str) -> dict[str, Any]:
+        """Project-filtered runtime metadata, without prompts, outputs or account secrets."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            lease = conn.execute(
+                "SELECT session_id, provider, fencing_token, active, acquired_at, expires_at "
+                "FROM leases WHERE project_id = ?", (project_id,),
+            ).fetchone()
+            tasks = conn.execute(
+                "SELECT task_id, parent_task_id, status, role, assigned_provider, next_retry_at "
+                "FROM tasks WHERE project_id = ? ORDER BY rowid DESC", (project_id,),
+            )
+            jobs = conn.execute(
+                "SELECT job_id, task_id, status, worker_profile, created_at "
+                "FROM external_job_receipts WHERE project_id = ? ORDER BY rowid DESC", (project_id,),
+            )
+            return {"lease": dict(lease) if lease else None,
+                    "tasks": [dict(row) for row in tasks], "external_jobs": [dict(row) for row in jobs]}
+
     def get_latest_checkpoint(self, project_id: str) -> CheckpointRecord | None:
         conn = self._connect()
         try:
@@ -3544,25 +3899,59 @@ class StateStore:
                 "SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0 ORDER BY rowid DESC LIMIT 1",
                 (project_id,),
             ).fetchone()
-            if not row:
-                return None
-            return CheckpointRecord(
-                checkpoint_id=row["checkpoint_id"],
-                project_id=row["project_id"],
-                session_id=row["session_id"],
-                task_id=row["task_id"],
-                director_provider=row["director_provider"],
-                workers=json.loads(row["workers_json"]),
-                summary=row["summary"],
-                completed_items=json.loads(row["completed_json"]),
-                pending_items=json.loads(row["pending_json"]),
-                decisions=json.loads(row["decisions_json"]),
-                test_evidence=json.loads(row["test_evidence_json"]),
-                failed_attempts=json.loads(row["failed_attempts_json"]),
-                open_issues=json.loads(row["open_issues_json"]),
-                next_step=row["next_step"],
-                git_snapshot=json.loads(row["git_snapshot_json"]),
-                created_at=row["created_at"],
+            return self._row_to_checkpoint(row) if row else None
+        finally:
+            conn.close()
+
+    def get_task_checkpoint(self, project_id: str, task_id: str, checkpoint_id: str) -> CheckpointRecord | None:
+        """Read a published checkpoint belonging to the specified task."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? AND checkpoint_id = ?
+                   AND pending_publication = 0 AND publication_issue IS NULL""",
+                (project_id, task_id, checkpoint_id),
+            ).fetchone()
+            return self._row_to_checkpoint(row) if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row_to_checkpoint(row: sqlite3.Row) -> CheckpointRecord:
+        return CheckpointRecord(
+            checkpoint_id=row["checkpoint_id"],
+            project_id=row["project_id"],
+            session_id=row["session_id"],
+            task_id=row["task_id"],
+            director_provider=row["director_provider"],
+            workers=json.loads(row["workers_json"]),
+            summary=row["summary"],
+            completed_items=json.loads(row["completed_json"]),
+            pending_items=json.loads(row["pending_json"]),
+            decisions=json.loads(row["decisions_json"]),
+            test_evidence=json.loads(row["test_evidence_json"]),
+            failed_attempts=json.loads(row["failed_attempts_json"]),
+            open_issues=json.loads(row["open_issues_json"]),
+            next_step=row["next_step"],
+            git_snapshot=json.loads(row["git_snapshot_json"]),
+            created_at=row["created_at"],
+        )
+
+    def list_task_checkpoints(self, project_id: str, task_id: str) -> list[dict[str, Any]]:
+        """Read all checkpoints for a task, including staged completion evidence."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ? ORDER BY rowid",
+                (project_id, task_id),
             )
+            return [
+                {
+                    **asdict(self._row_to_checkpoint(row)),
+                    "pending_publication": bool(row["pending_publication"]),
+                    "publication_issue": row["publication_issue"],
+                }
+                for row in rows
+            ]
         finally:
             conn.close()

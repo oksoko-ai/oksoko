@@ -5,23 +5,28 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import InitVar, asdict, dataclass, field, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from oksoko.auth_profiles import AuthProfileError, parse_auth_profiles
+from oksoko.free_tier import free_tier_endpoint, protect_credential_env
 from oksoko.models import MAX_SQLITE_INTEGER, RoutingPolicy, validate_worker_limit
 from oksoko.platform import PlatformAdapter, configured_xdg_path, get_platform
-from oksoko.security import SecurityError, validate_option_operand
+from oksoko.security import SecurityError, redact_secrets, validate_option_operand
 from oksoko.state_ownership import ensure_roots, inspect_roots, runtime_guard
 
 CONVERSATION_WORKSPACE_NAME = "general_chat"
 SHARED_DEFAULT_STATUSLINE_STATE_ENV = "OKSOKO_CLAUDE_DEFAULT_STATUSLINE_STATE_DIR"
 DEFAULT_PROVIDERS = ["claude", "codex"]
+PLUGIN_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+PLUGIN_PERMISSIONS = frozenset({"subprocess", "workspace_read", "workspace_write", "network"})
 DEFAULT_SENSITIVE_EXCLUDES = [
     ".oksoko-restore",
     ".env",
@@ -59,12 +64,13 @@ class OksokoPaths:
     config_dir: Path
     data_dir: Path
     state_dir: Path
+    platform_adapter: InitVar[PlatformAdapter | None] = None
 
-    def __post_init__(self) -> None:
-        # Resolve configured aliases before constructing any private child paths.
+    def __post_init__(self, platform_adapter: PlatformAdapter | None) -> None:
+        platform = platform_adapter or get_platform()
         for name in ("config_dir", "data_dir", "state_dir"):
             directory = getattr(self, name)
-            object.__setattr__(self, name, directory.parent.resolve() / directory.name)
+            object.__setattr__(self, name, platform.canonical_state_path(directory))
 
     def delivery_location(self, project_id: str, task_id: str | None = None,
                           *, recorded: Path | None = None) -> Path:
@@ -74,12 +80,24 @@ class OksokoPaths:
             if not part or Path(part).name != part or part in (".", ".."):
                 raise ValueError("Invalid delivery location")
         target = self.state_dir.joinpath(*parts)
-        if recorded is not None and (not recorded.is_absolute() or recorded.parts[-len(parts):] != parts
-                                     or recorded.parents[len(parts) - 1].resolve() != self.state_dir):
-            raise ValueError("Recorded delivery is outside its task location")
+        platform = get_platform()
+        if recorded is not None:
+            if platform.os_family == "windows":
+                matches = (recorded.is_absolute() and platform.path_is_within(recorded, target)
+                           and platform.path_is_within(target, recorded))
+                if matches:
+                    try:
+                        platform.lstat(recorded)
+                    except FileNotFoundError:
+                        pass
+            else:
+                matches = (recorded.is_absolute() and recorded.parts[-len(parts):] == parts
+                           and recorded.parents[len(parts) - 1].resolve() == self.state_dir)
+            if not matches:
+                raise ValueError("Recorded delivery is outside its task location")
         for directory in (self.state_dir, *(self.state_dir.joinpath(*parts[:i]) for i in range(1, len(parts) + 1))):
             try:
-                mode = directory.lstat().st_mode
+                mode = platform.lstat(directory).st_mode
             except FileNotFoundError:
                 continue
             if not stat.S_ISDIR(mode):
@@ -99,7 +117,7 @@ class OksokoPaths:
         return self.state_dir / CONVERSATION_WORKSPACE_NAME
 
     def is_conversation_workspace(self, path: str | Path) -> bool:
-        return Path(path).is_relative_to(self.conversation_workspace_dir)
+        return get_platform().path_is_within(Path(path), self.conversation_workspace_dir)
 
     @property
     def logs_dir(self) -> Path:
@@ -121,7 +139,12 @@ class OksokoPaths:
         ensure_roots(self)
 
     def describe(self) -> list[dict[str, Any]]:
-        env_names = {"config": "XDG_CONFIG_HOME", "data": "XDG_DATA_HOME", "state": "XDG_STATE_HOME"}
+        platform = get_platform()
+        if platform.os_family == "windows":
+            config_env = "APPDATA" if configured_xdg_path(os.environ, "APPDATA") else "LOCALAPPDATA"
+            env_names = {"config": config_env, "data": "LOCALAPPDATA", "state": "LOCALAPPDATA"}
+        else:
+            env_names = {"config": "XDG_CONFIG_HOME", "data": "XDG_DATA_HOME", "state": "XDG_STATE_HOME"}
         return [root.to_dict(
             "OKSOKO_HOME" if os.environ.get("OKSOKO_HOME") else
             env_names[root.kind] if configured_xdg_path(os.environ, env_names[root.kind]) else "platform",
@@ -134,26 +157,18 @@ def resolve_paths(
     platform_adapter: PlatformAdapter | None = None,
 ) -> OksokoPaths:
     """Resolve OS-appropriate directories via PlatformAdapter, honoring OKSOKO_HOME."""
+    plat = platform_adapter or get_platform()
     if base_dir is not None:
-        root = base_dir.resolve()
-        return OksokoPaths(
-            config_dir=root / "config",
-            data_dir=root / "data",
-            state_dir=root / "state",
-        )
+        root = plat.canonical_state_path(base_dir, resolve_leaf=True)
+        return OksokoPaths(root / "config", root / "data", root / "state", platform_adapter=plat)
 
     override = os.environ.get("OKSOKO_HOME")
-    if override:
+    if override and plat.os_family != "windows":
         root = Path(override).expanduser().resolve()
-        return OksokoPaths(
-            config_dir=root / "config",
-            data_dir=root / "data",
-            state_dir=root / "state",
-        )
+        return OksokoPaths(root / "config", root / "data", root / "state", platform_adapter=plat)
 
-    plat = platform_adapter or get_platform()
     config_dir, data_dir, state_dir = plat.resolve_dirs(Path.home(), os.environ)
-    return OksokoPaths(config_dir=config_dir, data_dir=data_dir, state_dir=state_dir)
+    return OksokoPaths(config_dir, data_dir, state_dir, platform_adapter=plat)
 
 
 def shared_default_claude_statusline_state() -> Path | None:
@@ -162,6 +177,48 @@ def shared_default_claude_statusline_state() -> Path | None:
         return None
     path = Path(reference)
     return path if path.is_absolute() else None
+
+
+def _parse_registered_plugins(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        raise ValueError("Config field 'registered_plugins' must be a JSON object")
+    plugins: dict[str, dict[str, Any]] = {}
+    string_fields = {"name", "executable", "sha256", "contract_version", "registered_at"}
+    for name, descriptor in raw.items():
+        if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
+            raise ValueError("Invalid external adapter name")
+        if (
+            not isinstance(descriptor, dict)
+            or descriptor.keys() != string_fields | {"declared_permissions"}
+            or any(not isinstance(descriptor[key], str) for key in string_fields)
+            or descriptor["name"] != name
+        ):
+            raise ValueError(f"Invalid external adapter descriptor for {name!r}")
+        executable = Path(descriptor["executable"])
+        if (
+            executable.anchor != "/"
+            or ".." in executable.parts
+            or "\0" in descriptor["executable"]
+            or str(executable) != descriptor["executable"]
+        ):
+            raise ValueError("External adapter executable must have a canonical absolute path")
+        if not re.fullmatch(r"[0-9a-f]{64}", descriptor["sha256"]):
+            raise ValueError("Invalid external adapter SHA-256 digest")
+        if not re.fullmatch(r"[0-9]{1,8}\.[0-9]{1,8}", descriptor["contract_version"]):
+            raise ValueError("Invalid external adapter contract version (expected MAJOR.MINOR)")
+        permissions = descriptor["declared_permissions"]
+        if (
+            not isinstance(permissions, list)
+            or len(permissions) > len(PLUGIN_PERMISSIONS)
+            or any(not isinstance(p, str) or p not in PLUGIN_PERMISSIONS for p in permissions)
+            or len(set(permissions)) != len(permissions)
+        ):
+            allowed = ", ".join(sorted(PLUGIN_PERMISSIONS))
+            raise ValueError(f"External adapter permissions must be distinct and selected from: {allowed}")
+        if datetime.fromisoformat(descriptor["registered_at"]).tzinfo is None:
+            raise ValueError("External adapter registration timestamp must include a timezone")
+        plugins[name] = {**descriptor, "declared_permissions": list(permissions)}
+    return plugins
 
 
 @dataclass
@@ -181,6 +238,7 @@ class GlobalConfig:
     max_delegation_depth: int = 1
     max_concurrent_tasks: int = 2
     max_output_bytes: int = 262_144  # 256 KiB per stream
+    os_readonly_sandbox: bool = False
     sensitive_excludes: list[str] = field(default_factory=lambda: list(DEFAULT_SENSITIVE_EXCLUDES))
     disabled_adapters: list[str] = field(default_factory=list)
     adapter_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -193,10 +251,72 @@ class GlobalConfig:
     max_parallel_workers: int = 2
     max_parallel_workers_per_pool: int = 1
     enable_offline_process_adapter: bool = False
+    registered_plugins: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         validate_worker_limit(self.max_parallel_workers, "max_parallel_workers")
         validate_worker_limit(self.max_parallel_workers_per_pool, "max_parallel_workers_per_pool")
+        self.local_adapter_configs()
+        self.free_tier_adapter_configs()
+
+    def local_adapter_configs(self) -> dict[str, dict[str, Any]]:
+        """Return the explicitly enabled configurations for built-in local adapters."""
+        enabled = {}
+        for name, settings in self.adapter_configs.items():
+            if not name.startswith("local-"):
+                continue
+            if settings.keys() - {
+                "enabled", "base_url", "model", "max_concurrency", "max_request_bytes", "max_response_bytes",
+            }:
+                raise ValueError("Unknown field in local adapter configuration")
+            base_url = settings.get("base_url")
+            model = settings.get("model")
+            if isinstance(base_url, str) and (set("@?#") & set(base_url) or redact_secrets(base_url) != base_url):
+                raise ValueError("Local adapter base URL must not contain credentials, a query, or a fragment")
+            if isinstance(model, str) and redact_secrets(model) != model:
+                raise ValueError("Invalid local adapter model")
+            if self._strict_bool(settings, "enabled", False):
+                if not all(isinstance(settings.get(key), str) and settings[key] for key in ("base_url", "model")):
+                    raise ValueError("Enabled local adapter requires a base_url and model")
+                enabled[name] = {key: value for key, value in settings.items() if key != "enabled"}
+        return enabled
+
+    def free_tier_adapter_configs(self) -> dict[str, dict[str, Any]]:
+        """Load explicitly enabled free-tier entries from the local adapter catalog."""
+        enabled = {}
+        for name, settings in self.adapter_configs.items():
+            if not name.startswith("free-"):
+                continue
+            if not re.fullmatch(r"free-[a-z0-9][a-z0-9_-]{0,57}", name):
+                raise ValueError("Invalid free-tier adapter name")
+            if settings.keys() - {
+                "enabled", "base_url", "model", "credential_env",
+                "max_concurrency", "max_request_bytes", "max_response_bytes",
+            }:
+                raise ValueError("Unknown field in free-tier adapter configuration")
+            if "base_url" in settings:
+                free_tier_endpoint(settings["base_url"])
+            if "model" in settings:
+                model = settings["model"]
+                if not isinstance(model, str) or len(model) > 256 or redact_secrets(model) != model:
+                    raise ValueError("Invalid free-tier adapter model")
+                try:
+                    validate_option_operand(model, "model")
+                except SecurityError:
+                    raise ValueError("Invalid free-tier adapter model") from None
+            for field_name, limit in (("max_concurrency", 1024), ("max_request_bytes", 4 * 1024 * 1024),
+                                      ("max_response_bytes", 4 * 1024 * 1024)):
+                if field_name in settings:
+                    value = settings[field_name]
+                    if type(value) is not int or not 1 <= value <= limit:
+                        raise ValueError(f"Invalid free-tier adapter {field_name}")
+            if "credential_env" in settings:
+                protect_credential_env(settings["credential_env"])
+            if self._strict_bool(settings, "enabled", False):
+                if not {"base_url", "model", "credential_env"} <= settings.keys():
+                    raise ValueError("Enabled free-tier adapter requires base_url, model and credential_env")
+                enabled[name] = {key: value for key, value in settings.items() if key != "enabled"}
+        return enabled
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -318,6 +438,7 @@ class GlobalConfig:
             adapter_configs=dict(adapter_cfgs_raw),
             billing_acks=dict(acknowledgements),
             auth_profiles={name: spec.to_dict() for name, spec in profiles.items()},
+            os_readonly_sandbox=cls._strict_bool(data, "os_readonly_sandbox", defaults.os_readonly_sandbox),
             cross_account_failover=cls._strict_bool(
                 data, "cross_account_failover", defaults.cross_account_failover
             ),
@@ -330,10 +451,20 @@ class GlobalConfig:
                 "max_parallel_workers_per_pool", defaults.max_parallel_workers_per_pool
             ),
             enable_offline_process_adapter=cls._strict_bool(data, "enable_offline_process_adapter", False),
+            registered_plugins=_parse_registered_plugins(data.get("registered_plugins", {})),
         )
 
 
 def load_global_config(paths: OksokoPaths) -> GlobalConfig:
+    platform = get_platform()
+    if platform.os_family == "windows":
+        try:
+            info = platform.lstat(paths.config_file)
+        except FileNotFoundError:
+            return GlobalConfig()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.verify_owned_path(paths.config_file, info)):
+            raise ValueError(f"Cannot verify Windows configuration ownership: {paths.config_file}")
     if not paths.config_file.exists():
         return GlobalConfig()
     try:
@@ -351,7 +482,7 @@ def global_config_lock(paths: OksokoPaths):
         paths.ensure_all()
         plat = get_platform()
         lock_path = paths.config_dir / ".config.lock"
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        fd = plat.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, nonblocking=True)
         with os.fdopen(fd, "r+") as lock_fh:
             if not stat.S_ISREG(os.fstat(lock_fh.fileno()).st_mode):
                 raise ValueError("Oksoko configuration lock is not a regular file")
@@ -372,12 +503,26 @@ def _write_global_config(paths: OksokoPaths, config: GlobalConfig) -> None:
             out.write(json.dumps(config.to_dict(), indent=2, sort_keys=True) + "\n")
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp, paths.config_file)
-        directory = os.open(paths.config_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        platform = get_platform()
+        if platform.os_family == "windows":
+            from oksoko._windows import move
+
+            platform.verified_acl(tmp)
+            try:
+                existing = platform.lstat(paths.config_file)
+            except FileNotFoundError:
+                existing = None
+            if existing is not None and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1
+                                         or not platform.verify_owned_path(paths.config_file, existing)):
+                raise ValueError(f"Cannot verify Windows configuration ownership: {paths.config_file}")
+            move(tmp, paths.config_file, replace=existing is not None)
+        else:
+            os.replace(tmp, paths.config_file)
+            directory = platform.open_directory(paths.config_dir, nofollow=False)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -461,6 +606,15 @@ def edit_auth_profiles(paths: OksokoPaths) -> Iterator[dict[str, dict[str, str]]
     with global_config_lock(paths):
         config = load_global_config(paths)
         yield config.auth_profiles
+        _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
+
+
+@contextmanager
+def edit_registered_plugins(paths: OksokoPaths) -> Iterator[dict[str, dict[str, Any]]]:
+    """Keep collision checks and the descriptor update under the same lock."""
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        yield config.registered_plugins
         _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
 
 

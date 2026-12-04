@@ -12,6 +12,7 @@ from oksoko.adapters.base import (
     AdapterCapabilities,
     AdapterDiscovery,
     BaseAdapter,
+    ModelOption,
     RunRequest,
     RunResult,
     classify_cli_error,
@@ -127,7 +128,15 @@ class FakeAdapter(BaseAdapter):
             confidence="unknown",
         )
 
+    def model_catalog(self) -> tuple[ModelOption, ...]:
+        return tuple(
+            ModelOption(model, ("low", "medium", "high"))
+            for model in dict.fromkeys((self.default_model, "fake-model", "fixture-model", "custom-model-v1", "X", "gpt-5.4"))
+        )
+
     def build_command(self, request: RunRequest) -> list[str]:
+        if request.effort is not None:
+            self.validate_model_selection(request.model, request.effort)
         with self._script_lock:
             self.calls.append(request)
             call_number = len(self.calls)
