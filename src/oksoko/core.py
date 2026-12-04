@@ -99,7 +99,8 @@ from oksoko.security import (
 )
 from oksoko.state_ownership import preflight, runtime_guard
 from oksoko.store import (
-    CheckpointEvidenceError, FencingTokenError, LeaseConflictError, StateStore, StoreError, TaskAdmissionError,
+    EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, FencingTokenError, LeaseConflictError, StateStore,
+    StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, is_sqlite_contention, sanitize_execution_spec,
 )
 
@@ -1750,6 +1751,48 @@ class OksokoEngine:
                     next_reconcile = now + LEASE_HEARTBEAT_SECONDS
                 time.sleep(0.1)
 
+    def dispatch_external_job(self, *, project_path: Path, job_id: str, worker: str, description: str) -> None:
+        """Drive a claimed read-only receipt through the normal managed worker lifecycle."""
+        session = None
+        status = TaskStatus.NEEDS_REVIEW
+        output = message = None
+        try:
+            project = self.require_project(project_path)
+            session = self.store.create_director_session(project.project_id, EXTERNAL_DIRECTOR_PROVIDER, Mode.TEAM)
+            result = self.delegate_subtask(
+                project_path=project_path,
+                parent_session_id=session.session_id,
+                parent_fencing_token=session.fencing_token,
+                parent_task_id=None,
+                spec=SubtaskSpec(
+                    description=description, provider=worker, idempotency_key=job_id,
+                    timeout_seconds=min(self.config.default_timeout_seconds, 180),
+                ),
+                external_job_id=job_id,
+            )
+            status = TaskStatus(result["status"])
+            if status is TaskStatus.SUCCEEDED:
+                output = result.get("final_message") or result.get("output")
+            message = result.get("error_message")
+        except QuotaAdmissionDenied as exc:
+            status, message = TaskStatus.PAUSED_QUOTA, str(exc)
+        except WorkerUnavailable as exc:
+            status, message = TaskStatus.BLOCKED, str(exc)
+        except TaskCanceledError:
+            status = TaskStatus.CANCELED
+        except LeaseConflictError:
+            if session is None:
+                status, message = TaskStatus.BLOCKED, "The project already has an active director."
+            else:
+                message = "Worker ownership needs review."
+        except Exception as exc:
+            _LOG.warning("External job %s needs review (%s)", job_id, type(exc).__name__)
+            message = "External worker execution needs review."
+        finally:
+            if session is not None:
+                self._release_after_failure(session.session_id, status=status.value)
+            self.store.finish_external_job(job_id=job_id, status=status, result=output, message=message)
+
     def delegate_subtask(
         self,
         *,
@@ -1761,6 +1804,7 @@ class OksokoEngine:
         priority: TaskPriority = TaskPriority.NORMAL,
         initial_selection: bool = True,
         performance: dict[str, tuple[float, float, int]] | None = None,
+        external_job_id: str | None = None,
     ) -> dict[str, Any]:
         """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR."""
         self.require_control_context()
@@ -1772,6 +1816,12 @@ class OksokoEngine:
         parent_session = self.store.get_session(parent_session_id)
         if parent_session is None:
             raise FencingTokenError(f"Unknown session: {parent_session_id}")
+        if external_job_id is not None and (
+            parent_session.provider != EXTERNAL_DIRECTOR_PROVIDER or not spec.provider
+            or spec.idempotency_key != external_job_id or spec.permission_scope != PermissionScope.READ_ONLY
+            or spec.has_external_side_effects or spec.idempotent or priority != TaskPriority.NORMAL
+        ):
+            raise PolicyViolationError("External jobs require the fixed read-only worker policy")
         if parent_session.mode in (Mode.SOLO, Mode.CHAT):
             raise PolicyViolationError(
                 f"Session {parent_session_id} is in {parent_session.mode.value.upper()} mode and cannot delegate workers"
@@ -1803,6 +1853,10 @@ class OksokoEngine:
             existing_w = self.store.find_task_by_idempotency_key(
                 project.project_id, spec.idempotency_key
             )
+            if existing_w is not None and (
+                external_job_id is not None or existing_w.director_provider == EXTERNAL_DIRECTOR_PROVIDER
+            ):
+                raise TaskAdmissionError("External job already has a managed task")
             if existing_w is not None and requires_original_prompt(existing_w):
                 raise PolicyViolationError(_PROMPT_REVIEW)
             if existing_w is not None and (
@@ -1844,17 +1898,8 @@ class OksokoEngine:
                             and spec.description.lstrip().startswith("/"))
         if self.registry.is_native_agy(spec.provider) and agy_slash_prompt:
             raise WorkerUnavailable("Antigravity read-only prompts cannot begin with a slash command")
-        self.refresh_quotas([
-            name for name in project.allowed_providers if not self.registry.explicit_dispatch_only(name)
-        ])
-        installed = self._installed_adapter_names(
-            project.allowed_providers, cwd=working_dir, project_root=project_root
-        )
-        enabled = self._enabled_adapter_names()
-        caps_map = self._capabilities_map()
-        pools_map = self._quota_pools_map()
-        worker_req_caps = self._required_capabilities_for(Role.WORKER, spec.permission_scope)
-        loads = self.store.count_active_tasks_by_provider()
+        quota_targets = project.allowed_providers if external_job_id is None else [spec.provider]
+        self.refresh_quotas([name for name in quota_targets if not self.registry.explicit_dispatch_only(name)])
 
         chosen_provider = spec.provider
         if chosen_provider is not None:
@@ -1874,6 +1919,14 @@ class OksokoEngine:
                 raise WorkerUnavailable(str(exc)) from exc
             self._enforce_explicit_reserve_admission(chosen_provider, project, self.store.list_quota_snapshots(), priority)
         else:
+            installed = self._installed_adapter_names(
+                project.allowed_providers, cwd=working_dir, project_root=project_root
+            )
+            enabled = self._enabled_adapter_names()
+            caps_map = self._capabilities_map()
+            pools_map = self._quota_pools_map()
+            worker_req_caps = self._required_capabilities_for(Role.WORKER, spec.permission_scope)
+            loads = self.store.count_active_tasks_by_provider()
             # Prefer a different provider from director when available for independent work/review
             exclude = {parent_session.provider} if len(project.allowed_providers) > 1 else set()
             if existing_w is not None and self._quota_account_switch(existing_w, parent_session.provider):
@@ -1954,11 +2007,12 @@ class OksokoEngine:
                 working_dir=str(working_dir),
                 idempotency_key=spec.idempotency_key,
                 timeout_seconds=worker_timeout,
-                retry_budget=self.config.max_retries,
+                retry_budget=self.config.max_retries if external_job_id is None else 0,
                 has_external_side_effects=spec.has_external_side_effects,
                 idempotent=spec.idempotent,
                 mandatory=spec.mandatory,
                 execution_spec=worker_execution_spec,
+                external_job_id=external_job_id,
             )
             if not created_new:
                 if task_rec.worktree_path:
@@ -2239,18 +2293,20 @@ class OksokoEngine:
                         worktree_handle = None
                         working_dir = original_working_dir
                     project = self.require_project(project_root)
-                    installed = self._installed_adapter_names(
-                        project.allowed_providers, cwd=working_dir, project_root=project_root
-                    )
-                    enabled = self._enabled_adapter_names()
-                    caps_map = self._capabilities_map()
-                    pools_map = self._quota_pools_map()
                     if (
-                        project.auto_failover
+                        external_job_id is None
+                        and project.auto_failover
                         and (not read_only_agy or worktree_handle is None)
                         and run_attempts < task_rec.retry_budget + 1
                         and self.store.count_attempts(task_rec.task_id) < max_lifetime_attempts
                     ):
+                        installed = self._installed_adapter_names(
+                            project.allowed_providers, cwd=working_dir, project_root=project_root
+                        )
+                        enabled = self._enabled_adapter_names()
+                        caps_map = self._capabilities_map()
+                        pools_map = self._quota_pools_map()
+                        worker_req_caps = self._required_capabilities_for(Role.WORKER, spec.permission_scope)
                         # Worker quota exhausted -> failover ONLY this subtask, prefer another peer over director!
                         quota_source = current_provider if quota_denied else None
                         account_peers = self._account_peers(current_provider)

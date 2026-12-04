@@ -6,13 +6,13 @@
 - `git` (optional; required only for `development` workspaces using Git worktree isolation)
 - Managed execution supports Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) with official sign-in and billing admission. Antigravity requires an allowlisted profile, a Git project, and fail-closed native usage and credit checks. Paid API fallback is disabled.
 
-| Platform | Architecture | v0.3.0 verification scope | Native Paths / Service Manager |
+| Platform | Architecture | v0.3.1 verification scope | Native Paths / Service Manager |
 |---|---|---|---|
-| **Linux** (Ubuntu 24.04) | `x86_64` | Local source, wrapper, and wheel checks. Live provider scenarios were exercised on the owner's server. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
-| **macOS** (Apple Silicon) | `arm64` | Native preflight passed on an earlier v0.3 development snapshot. A native rerun on the v0.3.0 artifacts is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
+| **Linux** (Ubuntu 24.04) | `x86_64` | Source and wrapper verification. Six External Director routes were exercised on the owner's server using the development implementation. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
+| **macOS** (Apple Silicon) | `arm64` | Native preflight passed on an earlier v0.3 development snapshot. A native rerun on v0.3.1 is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 
-The patched v0.3 development snapshot passed independent offline checks. Independent live-provider and device reruns are pending. See [Known Limitations](../KNOWN_LIMITATIONS.md) for the boundaries of the owner-server evidence.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) and [Known Limitations](../KNOWN_LIMITATIONS.md#v031-verification-scope) describe the evidence for this version. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -40,6 +40,14 @@ Inspect the exact configuration snippet without modifying any CLI files:
 ```bash
 oksoko integrate --dry-run
 ```
+
+## Upgrade and rollback from v0.3.0
+
+Stop Oksoko services, queue runners, and MCP processes. Use `oksoko paths` to locate the configuration, data, and state roots. Back up those roots, the panel history, and retained deliveries. Use a consistent SQLite backup for the main database and keep the exact v0.3.0 installation available.
+
+Install v0.3.1 from a separate checkout. It migrates the main database from schema 2 to schema 5. Confirm the version and inspect your projects and recent tasks before resuming work. The local migration rehearsal preserved a registered project and two completed synthetic tasks across the upgrade and rollback.
+
+To roll back, stop v0.3.1, retain its state separately, and restore the v0.3.0 backup in the original state roots. Reinstall v0.3.0 and check the project and task records. v0.3.0 detects schema 5 and refuses to open it, so the backup restore is part of the rollback.
 
 ## Upgrade and rollback from v0.2.0
 

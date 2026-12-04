@@ -151,7 +151,8 @@ class WorkExecution:
         self.mode = job["mode"]
         self.attachment = json.loads(job["attachment"] or "null")
         self.folder = json.loads(job.get("folder") or "null")
-        self.allowed, self.reserves = service.folder_policy(self.folder)
+        self.owner_project_id = job.get("owner_project_id")
+        self.allowed, self.reserves = service.folder_policy(self.folder, self.owner_project_id)
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
         self.category = _category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
         if self.folder:
@@ -273,6 +274,9 @@ class WorkExecution:
             raise WorkCanceled
         if completed := self.service.completed_stage(self.job_id, name):
             return StageResult(**completed), completed["output"]
+        if self.owner_project_id is not None:
+            current, self.reserves = self.service.folder_policy(self.folder, self.owner_project_id)
+            self.allowed = [provider for provider in self.allowed if provider in current]
         providers = self.allowed if allowed is None else [provider for provider in allowed if provider in self.allowed]
         if not providers:
             raise WorkFailed("Bu iş için kullanılabilir bir ajan ayarlanmalı.")

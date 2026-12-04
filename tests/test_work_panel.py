@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,10 +20,12 @@ from uuid import uuid4
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
+from oksoko.cli import main as cli_main
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied
 from oksoko.git_utils import _run_git
+from oksoko.mcp_server import OksokoMCPServer
 from oksoko.models import Availability, Mode, PermissionScope, QuotaSnapshot, QuotaWindow
 from oksoko.work import WorkService
 from oksoko.work_execution import MODES, WorkExecution, _observation_delta
@@ -151,6 +155,94 @@ class WorkPanelTests(unittest.TestCase):
         auto = self.execute(work, work.submit(None, self.data("Bu metni özetle", "auto")))
         self.assertEqual(auto["steps"][0]["phase"], "author")
 
+    def test_cli_and_scoped_mcp_share_every_panel_workflow(self):
+        source_root = self.root / "projects"
+        project = source_root / "repo"
+        project.mkdir(parents=True)
+        (project / "README.md").write_text("Public fixture.", encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(source_root)}))
+        service = self.make_service()
+        service.engine.init_project(project, allowed_providers=[adapter.name for adapter in self.adapters])
+
+        def cli(*arguments):
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                result = cli_main(["--project", str(project), "work", *arguments], engine=service.engine)
+            self.assertEqual(result, 0)
+            return json.loads(stream.getvalue())
+
+        def client(owner):
+            server = OksokoMCPServer(
+                service.engine, bound_project_path=project, external_workflows=True,
+                external_owner_fingerprint=owner,
+            )
+            server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            return server
+
+        def mcp(server, name, **arguments):
+            response = server.handle_message({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": f"oksoko_work_{name}", "arguments": arguments},
+            })["result"]
+            text = response["content"][0]["text"]
+            return None if response["isError"] else json.loads(text)
+
+        owner, stranger = client("a" * 64), client("b" * 64)
+        future = datetime.now(timezone.utc) + timedelta(minutes=5)
+        run_at = future.isoformat()
+        work_request = web_fixture.WebConversationsTests.request
+        with patch("oksoko.web.WorkService", return_value=service):
+            panel = self.enterContext(web_fixture.WebConversationsTests.serve(self, service.engine))
+        for mode in sorted(MODES):
+            with self.subTest(mode=mode):
+                extra_cli = ["--run-at", run_at] if mode == "autopilot" else []
+                extra_mcp = {"run_at": run_at} if mode == "autopilot" else {}
+                prompt = "Compare two approaches"
+                cli_job = cli("submit", "--mode", mode, "--request-id", mode, *extra_cli, prompt)
+                job = mcp(owner, "submit", mode=mode, request_id=mode, text=prompt, **extra_mcp)
+                status, payload, _ = work_request(panel, "POST", "/api/work", {
+                    "mode": mode, "request_id": f"panel-{mode}", "text": prompt, "folder": "repo", **extra_mcp,
+                })
+                self.assertEqual(status, 202, payload)
+                panel_job = payload["job"]
+                self.assertEqual(job["mode"], cli_job["mode"])
+                self.assertEqual(len({job["id"], cli_job["id"], panel_job["id"]}), 3)
+                self.assertEqual(mcp(owner, "status", job_id=job["id"])["folder"], "repo")
+                self.assertIsNone(mcp(stranger, "status", job_id=job["id"]))
+                self.assertIsNone(mcp(stranger, "cancel", job_id=job["id"]))
+                self.assertIsNone(mcp(owner, "status", job_id=cli_job["id"]))
+                if mode == "autopilot":
+                    self.assertEqual(job["status"], "awaiting_approval")
+                    self.assertIsNone(mcp(owner, "approve", job_id=job["id"], digest="0" * 64))
+                    self.assertIsNone(mcp(stranger, "approve", job_id=job["id"], digest=job["approval"]["digest"]))
+                    approved = mcp(owner, "approve", job_id=job["id"], digest=job["approval"]["digest"])
+                    self.assertEqual(approved["status"], "scheduled")
+                    self.assertIsNone(mcp(owner, "approve", job_id=job["id"], digest=job["approval"]["digest"]))
+                    self.assertEqual(cli("approve", cli_job["id"], "--digest", cli_job["approval"]["digest"])[
+                        "status"], "scheduled")
+                    status, payload, _ = work_request(
+                        panel, "POST", f"/api/work/{panel_job['id']}/approve",
+                        {"digest": panel_job["approval"]["digest"]},
+                    )
+                    self.assertEqual(status, 200, payload)
+                with patch("oksoko.work._timestamp", return_value=(future + timedelta(seconds=5)).isoformat()):
+                    for submitted in (cli_job, job, panel_job):
+                        self.execute(service, submitted)
+                cli_result = cli("status", cli_job["id"])
+                mcp_result = mcp(owner, "status", job_id=job["id"])
+                http_status, http_result, _ = work_request(panel, "GET", f"/api/work/{panel_job['id']}")
+                self.assertEqual(http_status, 200, http_result)
+                for entry in (cli_result, mcp_result):
+                    self.assertEqual(entry["result"], http_result["job"]["result"])
+                    self.assertEqual([stage["phase"] for stage in entry["steps"]],
+                                     [stage["phase"] for stage in http_result["job"]["steps"]])
+        cli_pending = cli("submit", "--mode", "auto", "Cancel this CLI task")
+        mcp_pending = mcp(owner, "submit", **self.data("Cancel this MCP task", "auto"))
+        self.assertEqual(cli("cancel", cli_pending["id"])["status"], "canceled")
+        self.assertEqual(mcp(owner, "cancel", job_id=mcp_pending["id"])["status"], "canceled")
+        self.assertEqual(len(mcp(owner, "list")["jobs"]), len(MODES) + 1)
+        self.assertEqual(mcp(stranger, "list")["jobs"], [])
+
     def test_one_provider_can_analyze_and_needs_peers_for_independent_modes(self):
         work = self.make_service(providers=self.adapters[:1])
         result = self.execute(work, work.submit(None, self.data()))
@@ -220,9 +312,10 @@ class WorkPanelTests(unittest.TestCase):
         fixture = self.make_service(providers=self.adapters[:1])
         abandoned = fixture.submit(None, self.data())
         self.assertEqual(fixture._claim()["id"], abandoned["id"])
-        queued = fixture.submit(None, self.data("Bir başka iş"))
+        queued = fixture.submit(None, self.data("Bu metni özetle", "auto"))
         reopened = self.make_service(providers=self.adapters[:1], start=True)
         self.wait_for(lambda: reopened.get(queued["id"])["status"] == "succeeded", "queued job did not survive restart")
+        self.assertEqual(reopened.get(queued["id"])["result"], "fixture written answer")
         self.assertEqual(reopened.get(abandoned["id"])["status"], "interrupted")
 
     def test_share_preview_is_exact_digest_bound_and_sent_once(self):

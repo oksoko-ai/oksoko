@@ -1,4 +1,4 @@
-"""Durable project-free work and explicit approvals for the local panel."""
+"""Durable local workflows and explicit approvals shared by user interfaces."""
 
 from __future__ import annotations
 
@@ -71,6 +71,8 @@ CREATE TABLE IF NOT EXISTS panel_work (
     error TEXT,
     review INTEGER,
     share_state TEXT,
+    owner_scope TEXT,
+    owner_project_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -175,8 +177,13 @@ class WorkService:
         with conversations._database() as connection:
             connection.executescript(_SCHEMA)
             connection.execute("BEGIN IMMEDIATE")
-            if not any(column[1] == "folder" for column in connection.execute("PRAGMA table_info(panel_work)")):
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work)")}
+            if "folder" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN folder TEXT")
+            if "owner_scope" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN owner_scope TEXT")
+            if "owner_project_id" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN owner_project_id TEXT")
         if start:
             self._thread.start()
 
@@ -187,10 +194,13 @@ class WorkService:
             self._thread.join()
 
     @staticmethod
-    def _row(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row:
+    def _row(connection: sqlite3.Connection, job_id: str, owner_scope: str | None = None) -> sqlite3.Row:
         row = None
         if isinstance(job_id, str) and WORK_ID.fullmatch(job_id):
-            row = connection.execute(f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE id = ?", (job_id,)).fetchone()
+            row = connection.execute(
+                f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE id = ? AND (? IS NULL OR owner_scope = ?)",
+                (job_id, owner_scope, owner_scope),
+            ).fetchone()
         if row is None:
             raise ConversationError(404, "İş bulunamadı.")
         return row
@@ -238,20 +248,30 @@ class WorkService:
             for index, child in enumerate(children, start=1)
         ]
 
-    def get(self, job_id: str) -> dict[str, Any]:
+    def get(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
         with self.conversations._database() as connection:
-            return self._public(connection, self._row(connection, job_id))
+            return self._public(connection, self._row(connection, job_id, owner_scope))
 
-    def list(self) -> list[dict[str, Any]]:
+    def list(self, *, owner_scope: str | None = None) -> list[dict[str, Any]]:
         with self.conversations._database() as connection:
             rows = connection.execute(
-                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work ORDER BY
+                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE (? IS NULL OR owner_scope = ?) ORDER BY
                    CASE WHEN status IN ('awaiting_approval','scheduled','queued','running','canceling')
-                        THEN 0 ELSE 1 END, created_at DESC LIMIT 100"""
+                        THEN 0 ELSE 1 END, created_at DESC LIMIT 100""",
+                (owner_scope, owner_scope),
             ).fetchall()
             return [self._public(connection, row) for row in rows]
 
-    def folder_policy(self, folder: dict[str, str] | None) -> tuple[list[str], dict[str, float]]:
+    def folder_policy(
+        self, folder: dict[str, str] | None, owner_project_id: str | None = None,
+    ) -> tuple[list[str], dict[str, float]]:
+        if owner_project_id is not None:
+            project = self.engine.store.get_project(owner_project_id)
+            selected = self.folders.root.resolve() / folder["path"] if folder else None
+            if project is None or selected != Path(project.canonical_path):
+                raise ConversationError(409, "Project authorization changed for this workflow.")
+            self.folders.check(folder)
+            return work_providers(self.engine, project.allowed_providers), project.quota_reserves
         if folder:
             path = self.folders.root / folder["path"]
             projects = [project for project in self.engine.store.list_projects()
@@ -261,7 +281,18 @@ class WorkService:
                 return work_providers(self.engine, project.allowed_providers), project.quota_reserves
         return work_providers(self.engine), self.engine.config.quota_reserves
 
-    def submit(self, chat_id: str | None, data: dict[str, Any]) -> dict[str, Any]:
+    def folder_for_project(self, project_path: Path) -> str:
+        try:
+            return project_path.resolve().relative_to(self.folders.root.resolve()).as_posix()
+        except ValueError:
+            raise ConversationError(400, "Registered project is outside the configured workflow folder root.") from None
+
+    def submit(
+        self, chat_id: str | None, data: dict[str, Any], *, owner_scope: str | None = None,
+        owner_project_id: str | None = None,
+    ) -> dict[str, Any]:
+        if (owner_scope is None) != (owner_project_id is None) or (owner_scope is not None and chat_id is not None):
+            raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
             "text", "mode", "request_id", "run_at", "attachment", "folder",
         }:
@@ -290,7 +321,9 @@ class WorkService:
                 folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
             except FolderError as exc:
                 raise ConversationError(400, str(exc)) from None
-        key = _digest(request_id)
+        if owner_project_id is not None:
+            self.folder_policy(folder, owner_project_id)
+        key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
         digest_inputs = [mode, text, stamp, attachment]
         if folder:
             digest_inputs.append(folder)
@@ -299,7 +332,8 @@ class WorkService:
             connection.execute("BEGIN IMMEDIATE")
             if chat_id is None:
                 prev = connection.execute(
-                    f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE request_key = ? LIMIT 1", (key,),
+                    f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE request_key = ?
+                         AND owner_scope IS ? LIMIT 1""", (key, owner_scope),
                 ).fetchone()
             else:
                 self.conversations._chat_row(connection, chat_id)
@@ -316,7 +350,7 @@ class WorkService:
             if required := INDEPENDENT_AGENT_COUNTS.get(mode):
                 profiles = self.engine.registry.profiles_map()
                 enabled = self.engine.registry.names(only_enabled=True)
-                families = {profiles[name].agent for name in self.folder_policy(folder)[0]
+                families = {profiles[name].agent for name in self.folder_policy(folder, owner_project_id)[0]
                             if name in enabled and name in profiles}
                 if len(families) < required:
                     raise ConversationError(
@@ -340,11 +374,13 @@ class WorkService:
             status = "awaiting_approval" if stamp else "queued"
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
-                   attachment, attachment_name, folder, status, run_at, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
+                   owner_project_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
-                 json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text),
+                 json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
+                 owner_scope, owner_project_id),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE
@@ -355,10 +391,10 @@ class WorkService:
         with self.conversations._database() as connection:
             return self._public(connection, row)
 
-    def approve(self, job_id: str, digest: Any) -> dict[str, Any]:
+    def approve(self, job_id: str, digest: Any, *, owner_scope: str | None = None) -> dict[str, Any]:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = self._row(connection, job_id)
+            row = self._row(connection, job_id, owner_scope)
             if row["status"] != "awaiting_approval" or not _valid_digest(digest, self._approval(row)["digest"]):
                 raise ConversationError(409, "Bu zamanlama onayı geçersiz veya daha önce kullanıldı.")
             if parse_iso(row["run_at"]) <= datetime.now(timezone.utc):
@@ -367,23 +403,23 @@ class WorkService:
                 "UPDATE panel_work SET status = 'scheduled', updated_at = ? WHERE id = ?", (_timestamp(), job_id),
             )
         self._wake.set()
-        return self.get(job_id)
+        return self.get(job_id, owner_scope=owner_scope)
 
-    def cancel(self, job_id: str) -> dict[str, Any]:
+    def cancel(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = self._row(connection, job_id)
+            row = self._row(connection, job_id, owner_scope)
             if row["status"] in (*PENDING, "paused_quota"):
                 status = "canceling" if row["status"] in ACTIVE else "canceled"
                 connection.execute("UPDATE panel_work SET status = ?, updated_at = ? WHERE id = ?",
                                    (status, _timestamp(), job_id))
         self._wake.set()
-        return self.get(job_id)
+        return self.get(job_id, owner_scope=owner_scope)
 
-    def resume(self, job_id: str) -> dict[str, Any]:
+    def resume(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            row = self._row(connection, job_id)
+            row = self._row(connection, job_id, owner_scope)
             if row["status"] != "paused_quota":
                 raise ConversationError(409, "Yalnızca kota bekleyen iş sürdürülebilir.")
             pending = connection.execute(
@@ -397,7 +433,7 @@ class WorkService:
                 (_timestamp(), job_id),
             )
         self._wake.set()
-        return self.get(job_id)
+        return self.get(job_id, owner_scope=owner_scope)
 
     def review(self, job_id: str, digest: Any, passed: Any) -> dict[str, Any]:
         if type(passed) is not bool:

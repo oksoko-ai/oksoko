@@ -2,26 +2,47 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import os
 import re
 import shlex
+import stat
 import sys
+from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 from oksoko import __version__
 from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
+from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
-from oksoko.models import MAX_SQLITE_INTEGER, Mode, PermissionScope, Role, TaskPriority
+from oksoko.external_jobs import ExternalDispatchRequest, launch_external_job
+from oksoko.models import AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, TaskPriority
 from oksoko.platform import configured_xdg_path
 from oksoko.security import SecurityError, redact_data, redact_secrets
-from oksoko.store import FencingTokenError, LeaseConflictError, StoreError, sqlite_error_message
+from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, FencingTokenError, LeaseConflictError, StoreError, sqlite_error_message
+from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
+from oksoko.work_execution import MODES
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MAX_FRAME_BYTES = 1_048_576  # 1 MiB
+EXTERNAL_WORKER_PREFLIGHT = "oksoko_external_worker_preflight"
+EXTERNAL_JOB_RESERVE = "oksoko_external_job_reserve"
+EXTERNAL_JOB_RECEIPT = "oksoko_external_job_receipt"
+EXTERNAL_JOB_CANCEL = "oksoko_external_job_cancel"
+EXTERNAL_JOB_START = "oksoko_external_job_start"
+_EXTERNAL_RECEIPT_TOOLS = {EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_RECEIPT, EXTERNAL_JOB_CANCEL, EXTERNAL_JOB_START}
+_WORKFLOW_ACTIONS = {
+    "oksoko_work_list": "list",
+    "oksoko_work_submit": "submit",
+    "oksoko_work_status": "get",
+    "oksoko_work_cancel": "cancel",
+    "oksoko_work_resume": "resume",
+    "oksoko_work_approve": "approve",
+}
 
 
 class MCPInvalidParamsError(Exception):
@@ -50,6 +71,51 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"project_path": {"type": "string"}},
             "required": ["project_path"],
+        },
+    },
+    {
+        "name": EXTERNAL_WORKER_PREFLIGHT,
+        "description": "Inspect the operator-bound worker profile and cached quota without starting a provider.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": EXTERNAL_JOB_RESERVE,
+        "description": "Reserve an owner-bound job ID without dispatching a provider.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"request_id": {"type": "string"}, "description": {"type": "string"}},
+            "required": ["request_id", "description"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": EXTERNAL_JOB_RECEIPT,
+        "description": "Read the receipt for an external job belonging to this owner.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": EXTERNAL_JOB_CANCEL,
+        "description": "Cancel this owner's external job and verify exit of any running worker.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}},
+            "required": ["job_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": EXTERNAL_JOB_START,
+        "description": "Start one managed read-only worker for this owner's matching reserved job.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}, "description": {"type": "string"}},
+            "required": ["job_id", "description"],
+            "additionalProperties": False,
         },
     },
     {
@@ -121,6 +187,30 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
 ]
 
+def _workflow_tool_specs() -> list[dict[str, Any]]:
+    text = {"type": "string"}
+    by_id = {"job_id": text}
+    definitions = {
+        "list": ("List workflows belonging to the bound owner and project.", {}, []),
+        "submit": ("Queue an existing Oksoko workflow for the bound project.",
+                   {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
+                    "run_at": text, "attachment": {"type": "object"}},
+                   ["text", "request_id", "mode"]),
+        "get": ("Read a workflow's status and result.", by_id, ["job_id"]),
+        "cancel": ("Request cancellation of an owned workflow.", by_id, ["job_id"]),
+        "resume": ("Resume an owned workflow paused by quota.", by_id, ["job_id"]),
+        "approve": ("Explicitly approve an owned Autopilot schedule with the displayed digest.",
+                    {**by_id, "digest": text}, ["job_id", "digest"]),
+    }
+    return [
+        {"name": name, "description": description, "inputSchema": {
+            "type": "object", "properties": properties, "required": required, "additionalProperties": False,
+        }}
+        for name, action in _WORKFLOW_ACTIONS.items() for description, properties, required in [definitions[action]]
+    ]
+
+
+TOOLS_SPEC.extend(_workflow_tool_specs())
 _TOOLS_BY_NAME: dict[str, dict[str, Any]] = {t["name"]: t for t in TOOLS_SPEC}
 _WRITE_TOOLS = {
     "oksoko_register_session",
@@ -128,6 +218,25 @@ _WRITE_TOOLS = {
     "oksoko_checkpoint",
     "oksoko_delegate_worker",
 }
+
+
+def load_external_owner_fingerprint(key_file: Path, project_path: Path) -> str:
+    """Read an operator-owned local capability without retaining or returning its raw value."""
+    path = key_file.expanduser()
+    try:
+        if path.resolve().is_relative_to(project_path):
+            raise SecurityError("External owner key must be outside the bound project")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077 or info.st_nlink != 1):
+                raise SecurityError("External owner key must be a private, owner-owned regular file")
+            key = stream.read(66)
+    except OSError as exc:
+        raise SecurityError("Could not open the external owner key file") from exc
+    if re.fullmatch(rb"[0-9a-f]{64}\n?", key) is None:
+        raise SecurityError("External owner key must contain 64 lowercase hexadecimal characters")
+    return hashlib.sha256(b"oksoko-external-owner-v1\0" + bytes.fromhex(key.decode().strip())).hexdigest()
 
 
 def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
@@ -163,6 +272,8 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 raise MCPInvalidParamsError("Argument 'project_path' must be a non-empty path")
         if expected_type == "boolean" and not isinstance(val, bool):
             raise MCPInvalidParamsError(f"Argument {key!r} must be a boolean")
+        if expected_type == "object" and not isinstance(val, dict):
+            raise MCPInvalidParamsError(f"Argument {key!r} must be an object")
         if expected_type == "integer":
             if not isinstance(val, int) or isinstance(val, bool):
                 raise MCPInvalidParamsError(f"Argument {key!r} must be an integer")
@@ -193,18 +304,40 @@ class OksokoMCPServer:
         bound_project_path: Path | None = None,
         read_only: bool = True,
         allow_workspace_write: bool = False,
+        external_worker: str | None = None,
+        external_owner_fingerprint: str | None = None,
+        external_dispatch: bool = False,
+        external_workflows: bool = False,
+        external_launcher: Callable[[ExternalDispatchRequest], dict[str, Any] | None] | None = None,
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
     ) -> None:
         self.engine = engine
         if bound_project_path is None:
             raise SecurityError("MCP server requires a bound project")
+        if external_worker is not None and (not external_worker.strip() or not read_only or allow_workspace_write):
+            raise SecurityError("External worker preflight requires a profile and read-only MCP")
+        if external_owner_fingerprint is not None and (
+            (external_worker is None and not external_workflows)
+            or re.fullmatch(r"[0-9a-f]{64}", external_owner_fingerprint) is None
+        ):
+            raise SecurityError("External job receipts require an operator-bound worker and owner key")
+        if external_dispatch and (external_worker is None or external_owner_fingerprint is None):
+            raise SecurityError("External dispatch requires an operator-bound worker and owner key")
+        if external_workflows and (external_owner_fingerprint is None or not read_only or allow_workspace_write):
+            raise SecurityError("External workflows require an owner key and disabled legacy MCP write tools")
         managed_worker = engine.is_managed_worker_context()
         project = None if managed_worker else engine.require_project(bound_project_path)
         self.bound_project_path = Path(project.canonical_path) if project else bound_project_path.resolve()
         self._bound_project_id = project.project_id if project else None
         self.read_only = read_only or managed_worker
         self.allow_workspace_write = bool(allow_workspace_write and not self.read_only)
-        self.max_frame_bytes = max_frame_bytes
+        self.external_worker = external_worker
+        self._external_owner_fingerprint = external_owner_fingerprint
+        self._external_dispatch = external_dispatch
+        self._external_workflows = external_workflows
+        self._work_service: WorkService | None = None
+        self._external_launcher = external_launcher or partial(launch_external_job, engine.paths)
+        self.max_frame_bytes = max(MAX_WORK_BODY_BYTES + 4096, max_frame_bytes) if external_workflows else max_frame_bytes
         # Sessions registered on THIS stdio connection: session_id -> project_id
         self._owned_sessions: dict[str, str] = {}
         self._initialized = False
@@ -212,9 +345,16 @@ class OksokoMCPServer:
     def _visible_tools(self) -> list[dict[str, Any]]:
         if self._bound_project_id is None or self.engine.is_managed_worker_context():
             return []
-        if self.read_only:
-            return [t for t in TOOLS_SPEC if t["name"] not in _WRITE_TOOLS]
-        return list(TOOLS_SPEC)
+        hidden = set(_WRITE_TOOLS) if self.read_only else set()
+        if self.external_worker is None:
+            hidden.add(EXTERNAL_WORKER_PREFLIGHT)
+        if self._external_owner_fingerprint is None or self.external_worker is None:
+            hidden.update(_EXTERNAL_RECEIPT_TOOLS)
+        if not self._external_dispatch:
+            hidden.add(EXTERNAL_JOB_START)
+        if not self._external_workflows:
+            hidden.update(_WORKFLOW_ACTIONS)
+        return [tool for tool in TOOLS_SPEC if tool["name"] not in hidden]
 
     def _resolve_allowed_project_path(self, raw_path: str) -> Path:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
@@ -306,6 +446,8 @@ class OksokoMCPServer:
             return self._rpc_error(req_id, -32603, sqlite_error_message(exc))
         except MCPInvalidParamsError as exc:
             return self._rpc_error(req_id, -32602, str(exc))
+        except ConversationError as exc:
+            return self._tool_error(req_id, str(exc))
         except (FencingTokenError, LeaseConflictError, SecurityError, PolicyViolationError) as exc:
             if method == "tools/call":
                 return self._tool_error(req_id, f"UNAUTHORIZED: {exc}")
@@ -324,10 +466,23 @@ class OksokoMCPServer:
 
         if name == "oksoko_status":
             proj_path = self._resolve_allowed_project_path(args["project_path"])
-            return self.engine.get_status(proj_path)
+            status = self.engine.get_status(proj_path)
+            status["tasks"] = [task for task in status["tasks"] if task["director"] != EXTERNAL_DIRECTOR_PROVIDER]
+            if (status["lease"] or {}).get("provider") == EXTERNAL_DIRECTOR_PROVIDER:
+                status["lease"] = None
+            return status
 
         if name == "oksoko_quota":
             return self.engine.quota_summary(project_id=self._bound_project_id, persist=not self.read_only)
+
+        if name == EXTERNAL_WORKER_PREFLIGHT:
+            return self._external_worker_preflight()
+
+        if name in _EXTERNAL_RECEIPT_TOOLS:
+            return self._external_job_receipt(name, args)
+
+        if name in _WORKFLOW_ACTIONS:
+            return self._call_workflow(_WORKFLOW_ACTIONS[name], args)
 
         if name == "oksoko_read_memory":
             proj_path = self._resolve_allowed_project_path(args["project_path"])
@@ -440,6 +595,108 @@ class OksokoMCPServer:
             )
 
         raise MCPInvalidParamsError(f"Unknown tool: {name}")
+
+    def _call_workflow(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._external_workflows:
+            raise SecurityError("External workflows are disabled on this connection")
+        project = self.engine.require_project(self.bound_project_path)
+        if project.project_id != self._bound_project_id:
+            raise SecurityError("External connection no longer matches its bound project")
+        owner_scope = hashlib.sha256(
+            f"workflow-v1:{project.project_id}:{self._external_owner_fingerprint}".encode(),
+        ).hexdigest()
+        if self._work_service is None:
+            self._work_service = WorkService(ConversationService(self.engine), start=False)
+        service = self._work_service
+        if action == "list":
+            return {"jobs": service.list(owner_scope=owner_scope)}
+        if action == "submit":
+            return service.submit(
+                None, {**args, "folder": service.folder_for_project(self.bound_project_path)},
+                owner_scope=owner_scope, owner_project_id=project.project_id,
+            )
+        return getattr(service, action)(**args, owner_scope=owner_scope)
+
+    def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:
+        worker = self.external_worker
+        if worker is None:
+            raise SecurityError("External worker preflight is disabled on this connection")
+        project = self.engine.require_project(self.bound_project_path)
+        if project.project_id != self._bound_project_id or worker not in project.allowed_providers:
+            raise SecurityError("External worker is not allowed for the bound project")
+        profile = self.engine.registry.get_profile(worker)
+        if profile is None or not profile.enabled:
+            raise SecurityError("External worker profile is unavailable")
+        return project, profile
+
+    def _external_worker_preflight(self) -> dict[str, Any]:
+        project, profile = self._require_external_worker()
+        snapshot = self.engine.store.get_quota_snapshot(profile.profile_id)
+        observation: dict[str, str] = {"state": "missing"}
+        if snapshot is not None:
+            observation = {
+                "state": "fresh" if snapshot.is_fresh() else "stale",
+                "observed_at": snapshot.observed_at,
+            }
+        return {
+            "project_id": project.project_id,
+            "worker_profile": profile.profile_id,
+            "provider": profile.provider,
+            "auth_profile": profile.auth_profile,
+            "permission_scope": PermissionScope.READ_ONLY.value,
+            "cached_quota_observation": observation,
+            "dispatch_enabled": self._external_dispatch,
+            "dispatch_authorized": False,
+        }
+
+    def _external_job_receipt(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        owner = self._external_owner_fingerprint
+        if owner is None:
+            raise SecurityError("External job receipts are disabled on this connection")
+        if name == EXTERNAL_JOB_START and not self._external_dispatch:
+            raise SecurityError("External worker dispatch is disabled on this connection")
+        project = self.engine.require_project(self.bound_project_path)
+        worker = self.external_worker
+        if project.project_id != self._bound_project_id or worker is None:
+            raise SecurityError("External connection no longer matches its bound project")
+        scope = {"project_id": project.project_id, "owner_fingerprint": owner, "worker_profile": worker}
+        if name in (EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_START):
+            self._require_external_worker()
+            description = args["description"].strip()
+            if not description or len(description) > 4096 or "\0" in description:
+                raise MCPInvalidParamsError("External request description must contain 1 to 4096 text characters")
+            try:
+                fingerprint = hashlib.sha256(description.encode("utf-8")).hexdigest()
+            except UnicodeEncodeError as exc:
+                raise MCPInvalidParamsError("External request description must be valid UTF-8 text") from exc
+            if name == EXTERNAL_JOB_RESERVE:
+                request_id = args["request_id"]
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", request_id) is None:
+                    raise MCPInvalidParamsError("Invalid external request ID")
+                return self.engine.store.reserve_external_job(
+                    **scope, request_id=request_id, request_sha256=fingerprint,
+                )
+        job_id = args["job_id"]
+        if re.fullmatch(r"ext-[0-9a-f]{32}", job_id) is None:
+            raise MCPInvalidParamsError("Invalid external job ID")
+        if name == EXTERNAL_JOB_START:
+            receipt = self._external_launcher(ExternalDispatchRequest(
+                project_path=str(self.bound_project_path), **scope, job_id=job_id, description=description,
+            ))
+            if receipt is None:
+                raise SecurityError("External job receipt is unavailable on this connection")
+            return receipt
+        action = (self.engine.store.cancel_external_job_receipt if name == EXTERNAL_JOB_CANCEL
+                  else self.engine.store.get_external_job_receipt)
+        receipt = action(**scope, job_id=job_id)
+        if receipt is None:
+            raise SecurityError("External job receipt is unavailable on this connection")
+        if name == EXTERNAL_JOB_CANCEL and receipt.get("task_id") and receipt["status"] not in (
+            "succeeded", "failed", "canceled",
+        ):
+            self.engine.cancel_task(receipt["task_id"], project_path=self.bound_project_path)
+            return self.engine.store.get_external_job_receipt(**scope, job_id=job_id) or receipt
+        return receipt
 
     def serve_stdio(
         self,
@@ -572,6 +829,7 @@ def _toml_string(value: str) -> str:
 
 def render_integration_dry_run(
     oksoko_bin: str | None = None, project_path: str = "/path/to/your/project",
+    external_args: list[str] | None = None,
 ) -> dict[str, Any]:
     """Render non-invasive, project-bound stdio configuration with an absolute command."""
     executable = Path(oksoko_bin or sys.argv[0])
@@ -583,12 +841,15 @@ def render_integration_dry_run(
         executable = Path(sys.executable)
         prefix = ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER, source]
     command = str(executable.absolute())
-    args = [*prefix, "--project", str(Path(project_path).resolve()), "mcp-serve", "--read-only"]
+    args = [*prefix, "--project", str(Path(project_path).resolve()), "mcp-serve", *(external_args or ["--read-only"])]
     if override := os.environ.get("OKSOKO_HOME"):
         env = {"OKSOKO_HOME": str(Path(override).expanduser().resolve())}
     else:
         env = {key: str(path.resolve()) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
+    if external_args and "--external-workflows" in external_args:
+        if workflow_root := os.environ.get("OKSOKO_WEB_PROJECT_ROOT"):
+            env["OKSOKO_WEB_PROJECT_ROOT"] = workflow_root
     json_entry: dict[str, Any] = {"command": command, "args": args}
     toml_args = "[" + ", ".join(_toml_string(item) for item in args) + "]"
     toml = f"[mcp_servers.oksoko]\ncommand = {_toml_string(command)}\nargs = {toml_args}\n"
@@ -603,8 +864,11 @@ def render_integration_dry_run(
     else:
         ag_argv = [*shell_prefix, command, *args]
     return {
-        "note": "Dry-run proposal for an explicitly approved client configuration. The server is project-bound and read-only.",
+        "note": ("Dry-run proposal for operator-authorized external features. Use it in an originating client session."
+                 if external_args else "Dry-run proposal for an explicitly approved client configuration. "
+                 "The server is project-bound and read-only."),
         "claude_code (~/.claude.json or .mcp.json)": {"mcpServers": {"oksoko": json_entry}},
         "codex_cli (~/.codex/config.toml)": toml,
+        "antigravity_cli (mcp_config.json)": {"mcpServers": {"oksoko": json_entry}},
         "antigravity_cli (command)": shlex.join(ag_argv),
     }

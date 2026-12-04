@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import sqlite3
 import math
 import os
 import sys
+import threading
 import traceback
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from oksoko import __version__
 from oksoko.adapters.registry import AdapterContractError
@@ -20,15 +23,18 @@ from oksoko.claude_statusline import write_statusline
 from oksoko.config import (
     resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
+from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
-from oksoko.mcp_server import OksokoMCPServer, render_integration_dry_run
+from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
 from oksoko.models import Mode, PermissionScope, TaskPriority, TaskStatus, WorkspaceType
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
     FencingTokenError, LeaseConflictError, StoreError, is_managed_worker_readonly, sqlite_error_message,
 )
+from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
+from oksoko.work_execution import MODES
 
 
 def _parse_reserves(items: list[str] | None) -> dict[str, float]:
@@ -327,6 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Authorize workspace_write sessions/delegation over MCP (requires --allow-write)",
     )
+    _add_external_mcp_options(p_mcp)
 
     p_bot = sub.add_parser(
         "bot", help="Optional Telegram bot for managing jobs from a phone (setup, run, status)"
@@ -337,6 +344,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--port", type=int, default=8765, help="Local port (default: 8765, 0: choose a free port)")
     p_web.add_argument("--open", action="store_true", help="Open the local panel in the default desktop browser")
 
+    p_work = sub.add_parser("work", help="Use the shared Oksoko job service without opening the web panel")
+    work = p_work.add_subparsers(dest="action", required=True)
+    work.add_parser("serve", help="Run the shared queue and Autopilot scheduler in the foreground")
+    work.add_parser("list", help="List local workflows")
+    p_submit = work.add_parser("submit", help="Queue a workflow or prepare an Autopilot approval")
+    p_submit.add_argument("--mode", choices=sorted(MODES), required=True)
+    p_submit.add_argument("--request-id", help="Reuse this identifier when retrying the same request")
+    p_submit.add_argument("--folder", help="Optional folder relative to the configured workflow root")
+    p_submit.add_argument("--attach", type=Path, help="Optional text or image attachment")
+    p_submit.add_argument("--run-at", help="ISO 8601 time with offset for Autopilot")
+    p_submit.add_argument("text", help="What the workflow should do")
+    for action in ("status", "cancel", "resume", "approve"):
+        command = work.add_parser(action, help=f"{action.capitalize()} an existing workflow")
+        command.add_argument("job_id")
+        if action == "approve":
+            command.add_argument("--digest", required=True, help="Schedule approval digest shown by status")
+
     p_int = sub.add_parser(
         "integrate", help="Inspect non-invasive MCP integration snippets for native CLIs"
     )
@@ -346,8 +370,86 @@ def build_parser() -> argparse.ArgumentParser:
         default=True,
         help="Print snippets without modifying any existing CLI configuration (default)",
     )
+    _add_external_mcp_options(p_int)
 
     return parser
+
+
+def _add_external_mcp_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--external-worker", metavar="PROFILE", help="Bind the External Director worker profile")
+    parser.add_argument("--external-owner-key-file", type=Path, metavar="PATH", help="Bind the private local owner key")
+    parser.add_argument("--external-dispatch", action="store_true", help="Enable one-shot read-only worker dispatch")
+    parser.add_argument("--external-workflows", action="store_true", help="Enable owner-bound shared workflows")
+
+
+def _external_mcp_arguments(args: argparse.Namespace) -> list[str]:
+    worker, key_file = args.external_worker, args.external_owner_key_file
+    if worker is not None and not worker.strip():
+        raise ValueError("--external-worker requires a profile")
+    if args.external_dispatch and (key_file is None or worker is None):
+        raise ValueError("--external-dispatch requires --external-worker and --external-owner-key-file")
+    if args.external_workflows and key_file is None:
+        raise ValueError("--external-workflows requires --external-owner-key-file")
+    if key_file is not None and worker is None and not args.external_workflows:
+        raise ValueError("--external-owner-key-file requires an external worker or external workflows")
+    flags = ["--external-worker", worker] if worker is not None else []
+    if key_file is not None:
+        flags.extend(["--external-owner-key-file", str(key_file.expanduser().absolute())])
+    if args.external_dispatch:
+        flags.append("--external-dispatch")
+    if args.external_workflows:
+        flags.append("--external-workflows")
+    return flags
+
+
+def _work_attachment(path: Path) -> dict[str, str]:
+    suffix = path.suffix.lower()
+    if suffix not in TEXT_SUFFIXES and suffix not in IMAGE_MEDIA:
+        raise ValueError("Unsupported workflow attachment type")
+    maximum = MAX_IMAGE_BYTES if suffix in IMAGE_MEDIA else MAX_ATTACHMENT_TEXT
+    try:
+        with path.open("rb") as file:
+            contents = file.read(maximum + 1)
+    except OSError as exc:
+        raise ValueError("Could not read the workflow attachment") from exc
+    if len(contents) > maximum:
+        raise ValueError("Workflow attachment exceeds its size limit")
+    if suffix in IMAGE_MEDIA:
+        return {"name": path.name, "media_type": IMAGE_MEDIA[suffix], "data": base64.b64encode(contents).decode("ascii")}
+    return {"name": path.name, "text": contents.decode("utf-8")}
+
+
+def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
+    service = WorkService(ConversationService(engine), start=args.action == "serve")
+    try:
+        if args.action == "serve":
+            print("Oksoko workflow queue is running.", file=sys.stderr, flush=True)
+            try:
+                threading.Event().wait()
+            except KeyboardInterrupt:
+                return 0
+        elif args.action == "list":
+            _print_output({"jobs": service.list()}, args.json)
+        elif args.action == "submit":
+            data: dict[str, Any] = {"text": args.text, "mode": args.mode, "request_id": args.request_id or uuid4().hex}
+            if args.folder is not None:
+                data["folder"] = args.folder
+            elif args.project is not None:
+                project = engine.require_project(args.project.resolve())
+                data["folder"] = service.folder_for_project(Path(project.canonical_path))
+            if args.attach is not None:
+                data["attachment"] = _work_attachment(args.attach)
+            if args.run_at is not None:
+                data["run_at"] = args.run_at
+            _print_output(service.submit(None, data), args.json)
+        elif args.action == "approve":
+            _print_output(service.approve(args.job_id, args.digest), args.json)
+        else:
+            action = "get" if args.action == "status" else args.action
+            _print_output(getattr(service, action)(args.job_id), args.json)
+        return 0
+    finally:
+        service.close()
 
 
 def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
@@ -359,6 +461,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         return write_statusline(args.profile, args.passthrough, sys.stdin.buffer, getattr(stdout, "raw", stdout))
     try:
         project_path = (args.project or Path.cwd()).resolve()
+        external_owner_fingerprint = None
         if args.command in ("paths", "integrate"):
             if engine is not None:
                 engine.require_control_context()
@@ -367,7 +470,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.command == "paths":
                 _print_output({"paths": (engine.paths if engine is not None else resolve_paths()).describe()}, args.json)
                 return 0
-            _print_output(render_integration_dry_run(project_path=str(project_path)), args.json)
+            flags = _external_mcp_arguments(args)
+            _print_output(render_integration_dry_run(project_path=str(project_path), external_args=flags), args.json)
             return 0
         if args.command == "bot":
             bot_paths = engine.paths if engine is not None else resolve_paths()
@@ -390,15 +494,26 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 raise PolicyViolationError("--allow-workspace-write requires --allow-write")
             if args.read_only and args.allow_write:
                 raise ValueError("Cannot combine --read-only with --allow-write")
+            if _external_mcp_arguments(args) and args.allow_write:
+                raise ValueError("External MCP options require disabled legacy MCP write tools")
+            if args.external_owner_key_file is not None:
+                if args.read_only:
+                    raise ValueError("--external-owner-key-file writes job state and cannot use --read-only")
+                paths = engine.paths if engine is not None else resolve_paths()
+                if is_managed_worker_readonly(paths.db_file):
+                    raise PolicyViolationError("Managed workers cannot reserve external jobs")
+                external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
         eng = engine or OksokoEngine(
             require_existing=args.command == "mcp-serve",
-            read_only=args.command == "mcp-serve" and not args.allow_write,
+            read_only=args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None,
         )
         eng.require_control_context()
         if args.command == "web":
             from oksoko.web import serve_panel
 
             return serve_panel(eng, args.port, open_browser=args.open)
+        if args.command == "work":
+            return _run_work_command(eng, args)
 
         if args.command == "doctor":
             data = eng.doctor()
@@ -757,6 +872,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 bound_project_path=project_path,
                 read_only=effective_read_only,
                 allow_workspace_write=args.allow_workspace_write,
+                external_worker=args.external_worker,
+                external_owner_fingerprint=external_owner_fingerprint,
+                external_dispatch=args.external_dispatch,
+                external_workflows=args.external_workflows,
             )
             server.serve_stdio()
             return 0
@@ -770,6 +889,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         LeaseConflictError,
         FencingTokenError,
         PolicyViolationError,
+        ConversationError,
         SecurityError,
         GitError,
         AdapterContractError,

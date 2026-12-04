@@ -21,7 +21,13 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.3.0 adds the local conversation panel and agent workflows to Oksoko's CLI and Telegram orchestration. See the [installation guide](docs/INSTALLATION.md) for verification coverage.
+Version 0.3.1 adds opt-in local External Director, shared CLI and MCP workflows, and a reusable Oksoko skill. See the [installation guide](docs/INSTALLATION.md) for platform coverage and the state backup procedure.
+
+### New in v0.3.1
+
+- Submit a bounded read-only job from an authorized Claude Code, Codex, or Antigravity session and retrieve the result after reconnecting. See [External Director](docs/design/EXTERNAL_DIRECTOR.md).
+- Run the seven panel workflows through `oksoko work` or an opt-in local MCP connection. They share the queue and the explicit Autopilot approval step.
+- Install the [Oksoko skill](skills/oksoko/SKILL.md) into the originating client's personal skills directory for guided setup and task submission.
 
 ### New in v0.3
 
@@ -46,8 +52,8 @@ Version 0.3.0 adds the local conversation panel and agent workflows to Oksoko's 
 
 ### Planned (Roadmap)
 - Project-writing workflows from the conversation panel and model- and effort-aware routing are planned.
-- External Director, more provider adapters, expanded quota and spend policies, Smart Context, Failure Memory, and agent observability are tracked in the roadmap.
-- v0.5 covers onboarding, portability, and dedicated workspace workflows. v1.0 covers stable SDKs and platform validation.
+- Expanded provider support, quota and spend policies, Smart Context, Failure Memory, and agent observability are tracked in the roadmap.
+- See the [remaining development work](ROADMAP.md#remaining-development-work) for the v0.4 implementation queue and v1.0 stabilization and consolidated validation.
 
 
 See [ROADMAP.md](ROADMAP.md) for full details.

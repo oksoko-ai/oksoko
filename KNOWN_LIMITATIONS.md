@@ -2,6 +2,12 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
+## v0.3.1 verification scope
+
+- The Linux owner-server pilot covered six native client-to-worker routes with existing signed-in profiles, read-only jobs, reconnect replay, and verified active cancellation. Antigravity-originated jobs used native ACP. First-time sign-in and discovery from Antigravity's interactive workspace configuration remain open.
+- Local fixture tests compared all seven workflows through the panel, CLI, and MCP. The v0.3.0 migration rehearsal covered project and completed-task history. See [installation and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v030).
+- Consolidated independent validation follows the remaining feature development and stabilization cycle. See the [roadmap](ROADMAP.md#remaining-development-work).
+
 ## v0.3.0 verification scope
 
 - The patched development snapshot passed independent offline checks. The owner exercised live Codex, Claude Code, and Antigravity scenarios on the server. Independent live-provider and device reruns remain pending.

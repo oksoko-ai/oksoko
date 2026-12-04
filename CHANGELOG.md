@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.3.1]
+
+- Added opt-in local External Director over MCP. Claude Code, Codex, and Antigravity can submit a project-bound read-only job to an approved worker profile and retrieve or cancel its receipt after reconnecting. Request replay retains one authorized launch.
+- Added the `oksoko work` CLI and owner-scoped MCP access to all seven panel workflows. The shared queue preserves permission and quota checks and requires digest approval for Autopilot schedules.
+- Added the reusable Oksoko skill and client configuration previews for Claude Code, Codex, and Antigravity.
+- The main SQLite database migrates from schema 2 to schema 5. Back up existing state before upgrading. Restore the schema-2 backup before reopening it with v0.3.0. See [Installation and Rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v030).
+
 ## [0.3.0]
 
 - Added a localhost conversation panel with persistent chat, project and quota views, and read-only managed jobs. A job may take an optional server-folder snapshot or a supported attachment.

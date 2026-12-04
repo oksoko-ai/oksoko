@@ -4,7 +4,17 @@
 > *Your AI subscriptions. Your team. Your rules.*
 > *Complexity is our responsibility, not the user's.*
 
-This roadmap separates implemented capabilities from planned milestones. Features advance only when verified by real usage and tests. v0.1 shipped as a private personal-use release on 2026-11-30 by owner decision; the next independent technical audit is planned for v0.2, before any public release.
+This roadmap records implemented capabilities and planned milestones. Features advance with real usage and tests. v0.1 shipped privately, and v0.2 was the first public release.
+
+## Remaining development work
+
+The v0.3.1 checkpoint captures the implemented External Director, reusable skill, and shared workflow entry points. v0.4 is the target for the remaining feature work listed below. Subsequent revisions stabilize the platform for v1.0. Use Oksoko to dispatch bounded workstream tasks and keep focused and full automated tests in the development cycle. Run consolidated independent technical and live validation after the feature work and stabilization, before the v1.0 release decision.
+
+- **Onboarding and platform support.** Complete guided setup, account onboarding, local and remote operation, native Windows support, and macOS verification. Schedule the physical Windows walkthrough for a later test session.
+- **Workspaces and interfaces.** Complete the workspace, memory, panel, Telegram and optional terminal interface work in the deferred items and portability sections.
+- **Routing and execution.** Complete provider and quota expansion, model and effort selection, handover, safe write workflows, output verification, context and memory provenance, and provider controls.
+- **Extensions and outputs.** Complete the adapter and connector SDKs, plugin isolation, connector permissions, media and artifact workflows, and asynchronous MCP and ACP work.
+- **Oversight and v1.0 stabilization.** Complete observability and project oversight, distribution, documentation, usability verification, data controls, and the final independent audit and native live test pass.
 
 ## v0.1 — Foundation (`0.1.0` private personal-use release, 2026-11-30; independent audit and public release moved to v0.2)
 - Deterministic, zero-dependency Python 3.11+ Core (`sqlite3` WAL store, monotonic fencing leases, start-gated process-group supervision, task state machine, redacted event journal)
@@ -75,7 +85,7 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 ### Agent execution, providers and oversight
 
 - Extend panel TEAM to project-writing workflows. Extend performance-based routing to model tiers and reasoning effort by task type, model version, and effort level.
-- Add **External Director (`EXTERNAL_DIRECTOR`) and native orchestration** so an operator-started MCP or native Director can delegate to authorized managed workers under the same controls as `TEAM`. Support provider-native planning and execution while preserving Oksoko role and auditor requirements. Verify provider terms, external identity and consent, isolation, billing, leases and fencing, worker scopes, MCP lifecycle, cancellation, process cleanup, disconnect recovery, replay protection, and audit-log integrity. Include the optional Hermes Agent MCP integration.
+- Extend provider-native planning and execution while preserving Oksoko role and auditor requirements. The first External Director delivery is the top v0.4 priority below. The optional Hermes Agent MCP integration remains follow-up work.
 - Expand **quota and resource policies** to evaluate model quota pools across the `5h` and `7d` windows and configured reserves. Check distinct pools within the same provider before switching providers. Support `SUBSCRIPTION_ONLY` by default, `FREE_ONLY`, `LOCAL_ONLY`, `MAX_QUALITY`, and `AUTO`, alongside explicitly approved paid API fallback with strict budgets.
 - Add **providers and adapters** for Kimi Code CLI, DeepSeek CLI, Qwen Code, Gemini CLI, Aider, OpenCode, Ollama and other local models, Gemini API free tier, and OpenRouter. Include a free-tier catalog and a zero-dependency generic OpenAI-compatible HTTP adapter. Account for local hardware and concurrency limits and distinguish free access from paid credits.
 - Implement the **Out-of-Process Plugin Host (`P1-10`)** for subprocess-isolated execution of untrusted third-party adapters (`requires_process_isolation=True`) and persistent CLI plugin discovery. Provide an initial Agent Adapter SDK compatibility test kit.
@@ -89,7 +99,23 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 - **General Artifact & Media Pipeline:** workspace-isolated handling for PDF, Word, Excel, image, audio, and video files via authorized agents + optional external tools (FFmpeg, Whisper, ImageMagick, Python) with size and resource caps
 - Expanded async MCP (including `notifications/cancelled`) & ACP protocol bridges
 
-## v0.4 — Scope to be determined
+## v0.3.1 checkpoint — Cross-provider account setup and delegation
+
+### 1. Connect provider accounts and delegate from the current agent
+
+- [x] **Guided account setup and reuse.** Guide official sign-in, show the local client configuration, and check the selected profile, quota observations, and project authorization. Reuse existing native sessions from fresh Oksoko state. First-time native sign-in on a new provider profile remains a user walkthrough.
+- [x] **External Director over local MCP.** Authorize the originating client to submit a bounded job for one project. Apply subscription, quota and scope checks to the actual worker profile. Run under Oksoko ownership controls and return the job ID, status and source references to the initiating conversation. Support scoped status and cancellation, safe reconnect, and duplicate suppression. All six directions passed on the owner's Linux server. See the [design and pilot results](docs/design/EXTERNAL_DIRECTOR.md).
+- [x] **Reusable Oksoko skill.** Guide account setup, approved submission, status, cancellation and result retrieval across supported clients. See [the Oksoko skill](skills/oksoko/SKILL.md).
+
+The first engineering pilot is **Claude Code → Codex** using one local stdio connection, one registered project and one read-only worker. Verify Antigravity's supported local MCP client transport in parallel. Roll out **Codex → Claude Code**, then **Claude Code → Antigravity** and **Codex → Antigravity**, then **Antigravity → Claude Code** and **Antigravity → Codex**. All six directions are v0.4 acceptance targets.
+
+Each route needs an actual client run with profile binding and project integrity checks, a result in the originating conversation, verified cancellation, and no duplicate provider call after reconnect. Remote MCP access and panel-driven project writes are later work. Use real user feedback and public issues or pull requests to tune the flows after release.
+
+### 2. Run all panel workflows from the CLI and local MCP
+
+- [x] Expose Analysis, Auto, Council, Court, Tournament, Shadow Agent, and Autopilot through both interfaces. Route submissions through the same job service the panel uses.
+- [x] Keep input rules, project and account permissions, agent role requirements, quota checks, and result semantics consistent across entry points. Preserve explicit approval for Autopilot scheduling. Provide job status, result retrieval, and cancellation through each interface within the caller's authorized scope.
+- [x] Verify each workflow through the CLI and local MCP after the first single-job External Director pilot. Compare the resulting behavior with the panel using the same inputs and fixture providers.
 
 ## v0.5 — Onboarding, Portability & Workspaces
 - **Setup Wizard:** terminal-free guided installation (system check, local/CLI/free-model detection, official sign-in, resource policy selection, first workspace/chat, optional Telegram setup)

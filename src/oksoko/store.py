@@ -100,9 +100,10 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
     return current
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 5
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
+EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
 
 SCHEMA_SQL = """
 
@@ -211,6 +212,23 @@ CREATE TABLE IF NOT EXISTS team_key_claims (
     idempotency_key TEXT NOT NULL,
     parent_task_id TEXT NOT NULL REFERENCES tasks(task_id),
     PRIMARY KEY (project_id, idempotency_key)
+);
+
+CREATE TABLE IF NOT EXISTS external_job_receipts (
+    job_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    owner_fingerprint TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    worker_profile TEXT NOT NULL,
+    request_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'reserved',
+    runner_pid INTEGER,
+    runner_start_id TEXT,
+    task_id TEXT REFERENCES tasks(task_id),
+    result_text TEXT,
+    error_text TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (project_id, owner_fingerprint, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS quota_snapshots (
@@ -533,6 +551,12 @@ class StateStore:
                     conn.execute("UPDATE attempts SET launch_acknowledged = launch_authorized")
                 self._ensure_column(conn, "checkpoints", "pending_publication", "INTEGER NOT NULL DEFAULT 0")
                 self._ensure_column(conn, "checkpoints", "publication_issue", "TEXT")
+                self._ensure_column(conn, "external_job_receipts", "status", "TEXT NOT NULL DEFAULT 'reserved'")
+                self._ensure_column(conn, "external_job_receipts", "runner_pid", "INTEGER")
+                self._ensure_column(conn, "external_job_receipts", "runner_start_id", "TEXT")
+                self._ensure_column(conn, "external_job_receipts", "task_id", "TEXT REFERENCES tasks(task_id)")
+                self._ensure_column(conn, "external_job_receipts", "result_text", "TEXT")
+                self._ensure_column(conn, "external_job_receipts", "error_text", "TEXT")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -2286,6 +2310,7 @@ class StateStore:
         mandatory: bool = True,
         execution_spec: dict[str, Any] | None = None,
         worktree_path: str | None = None,
+        external_job_id: str | None = None,
     ) -> tuple[TaskRecord, bool]:
         """Create a task idempotently. Returns (task, created_new)."""
         validate_task_timeout(timeout_seconds)
@@ -2307,6 +2332,24 @@ class StateStore:
                 raise FencingTokenError("Task does not match its execution session")
             if not scope_allows(PermissionScope(session["permission_scope"]), permission_scope):
                 raise FencingTokenError("Task scope exceeds its execution session authorization")
+            if external_job_id is not None:
+                receipt = tx.execute(
+                    "SELECT * FROM external_job_receipts WHERE job_id = ? AND project_id = ?",
+                    (external_job_id, project_id),
+                ).fetchone()
+                if receipt is not None and receipt["status"] == "canceled":
+                    raise TaskCanceledError("External job was canceled before dispatch")
+                if (receipt is None or receipt["status"] != "claimed" or receipt["task_id"] is not None
+                        or receipt["runner_pid"] != os.getpid() or receipt["worker_profile"] != assigned_provider
+                        or receipt["request_sha256"] != hashlib.sha256(description.encode("utf-8")).hexdigest()
+                        or director_provider != EXTERNAL_DIRECTOR_PROVIDER or session["provider"] != assigned_provider
+                        or idem != external_job_id
+                        or role != Role.WORKER or parent_task_id is not None
+                        or mode != Mode.TEAM or permission_scope != PermissionScope.READ_ONLY
+                        or priority != TaskPriority.NORMAL or retry_budget or idempotent or has_external_side_effects):
+                    raise TaskAdmissionError("Task does not match the claimed external job")
+            elif director_provider == EXTERNAL_DIRECTOR_PROVIDER:
+                raise TaskAdmissionError("External task requires a claimed job receipt")
             if role == Role.DIRECTOR and parent_task_id is not None:
                 raise FencingTokenError("Director task cannot have a worker parent")
             if role == Role.WORKER and parent_task_id is not None:
@@ -2332,6 +2375,8 @@ class StateStore:
                 (project_id, idem),
             ).fetchone()
             if existing:
+                if external_job_id is not None:
+                    raise TaskAdmissionError("External job ID is already in use by another task")
                 existing_spec = self._decode_execution_spec(existing["execution_spec_json"])
                 fields = (
                     safe_desc,
@@ -2406,6 +2451,8 @@ class StateStore:
                     now,
                 ),
             )
+            if external_job_id is not None:
+                tx.execute("UPDATE external_job_receipts SET task_id = ? WHERE job_id = ?", (task_id, external_job_id))
             if is_team_recipe:
                 self._claim_team_keys(tx, project_id, task_id, idem, recipe)
             self.append_event(
@@ -2748,6 +2795,149 @@ class StateStore:
             return self._row_to_task(row) if row else None
         finally:
             conn.close()
+
+    def reserve_external_job(
+        self, *, project_id: str, owner_fingerprint: str, request_id: str,
+        worker_profile: str, request_sha256: str,
+    ) -> dict[str, Any]:
+        """Reserve one stable job ID and reject conflicting reuse before any dispatch."""
+        with self.transaction() as tx:
+            row = tx.execute(
+                "SELECT job_id, worker_profile, request_sha256 FROM external_job_receipts "
+                "WHERE project_id = ? AND owner_fingerprint = ? AND request_id = ?",
+                (project_id, owner_fingerprint, request_id),
+            ).fetchone()
+            if row is not None:
+                if row["worker_profile"] != worker_profile or row["request_sha256"] != request_sha256:
+                    raise TaskAdmissionError("External request ID is already bound to a different job")
+                receipt = self._external_job_view(tx, (project_id, owner_fingerprint, worker_profile, row["job_id"]))
+                assert receipt is not None
+                return receipt
+            job_id = f"ext-{uuid.uuid4().hex}"
+            tx.execute(
+                "INSERT INTO external_job_receipts "
+                "(job_id, project_id, owner_fingerprint, request_id, worker_profile, request_sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (job_id, project_id, owner_fingerprint, request_id, worker_profile, request_sha256, utc_now_iso()),
+            )
+            self.append_event(
+                "external_job.reserved", "oksoko.mcp",
+                {"job_id": job_id, "worker_profile": worker_profile}, project_id=project_id, conn=tx,
+            )
+            return {"job_id": job_id, "worker_profile": worker_profile, "status": "reserved"}
+
+    def get_external_job_receipt(
+        self, *, project_id: str, owner_fingerprint: str, worker_profile: str, job_id: str,
+    ) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            return self._external_job_view(conn, (project_id, owner_fingerprint, worker_profile, job_id))
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _external_job_view(conn: sqlite3.Connection, binding: tuple[str, str, str, str]) -> dict[str, Any] | None:
+        row = conn.execute(
+            """SELECT r.*, t.status AS task_status, t.cancel_requested,
+                      (SELECT COUNT(*) FROM attempts WHERE task_id = t.task_id AND launch_authorized = 1) AS launches,
+                      (SELECT worker_quota_pool FROM attempts WHERE task_id = t.task_id
+                       ORDER BY attempt_number DESC LIMIT 1) AS quota_pool
+               FROM external_job_receipts r LEFT JOIN tasks t ON t.task_id = r.task_id
+               WHERE r.project_id = ? AND r.owner_fingerprint = ? AND r.worker_profile = ? AND r.job_id = ?""",
+            binding,
+        ).fetchone()
+        if row is None:
+            return None
+        status = row["status"]
+        if status == "claimed":
+            platform = get_platform()
+            pid = row["runner_pid"]
+            if row["task_status"] == TaskStatus.CANCELED.value:
+                status = "canceled"
+            elif (not pid or not platform.is_pid_alive(pid)
+                  or compare_process_identity(row["runner_start_id"], platform.process_start_id(pid))
+                  is ProcessIdentity.REUSED):
+                status = "needs_review"
+            elif row["cancel_requested"]:
+                status = "canceling"
+            elif row["task_status"] == TaskStatus.RUNNING.value:
+                status = "running"
+            else:
+                status = "starting"
+        result = {"job_id": row["job_id"], "worker_profile": row["worker_profile"], "status": status}
+        if row["task_id"] is not None:
+            result.update(task_id=row["task_id"], authorized_launches=row["launches"], quota_pool=row["quota_pool"])
+        if row["result_text"] is not None:
+            result["result"] = row["result_text"]
+        if row["error_text"] is not None:
+            result["message"] = row["error_text"]
+        return result
+
+    def claim_external_job(
+        self, *, project_id: str, owner_fingerprint: str, worker_profile: str, job_id: str, request_sha256: str,
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Transfer a reservation to one supervisor, without replaying a previous claim."""
+        binding = (project_id, owner_fingerprint, worker_profile, job_id)
+        with self.transaction() as tx:
+            row = tx.execute(
+                "SELECT status, request_sha256 FROM external_job_receipts "
+                "WHERE project_id = ? AND owner_fingerprint = ? AND worker_profile = ? AND job_id = ?",
+                binding,
+            ).fetchone()
+            if row is None:
+                return None, False
+            if row["request_sha256"] != request_sha256:
+                raise TaskAdmissionError("External job description does not match its reservation")
+            claimed = row["status"] == "reserved"
+            if claimed:
+                pid = os.getpid()
+                tx.execute(
+                    "UPDATE external_job_receipts SET status = 'claimed', runner_pid = ?, runner_start_id = ? "
+                    "WHERE job_id = ?",
+                    (pid, get_platform().process_start_id(pid), job_id),
+                )
+                self.append_event(
+                    "external_job.claimed", "oksoko.mcp",
+                    {"job_id": job_id, "worker_profile": worker_profile}, project_id=project_id, conn=tx,
+                )
+            return self._external_job_view(tx, binding), claimed
+
+    def finish_external_job(
+        self, *, job_id: str, status: TaskStatus, result: str | None = None, message: str | None = None,
+    ) -> None:
+        if status not in (
+            TaskStatus.SUCCEEDED, TaskStatus.FAILED, TaskStatus.CANCELED, TaskStatus.NEEDS_REVIEW,
+            TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED,
+        ):
+            raise StoreError("External job completion requires a settled status")
+        with self.transaction() as tx:
+            tx.execute(
+                """UPDATE external_job_receipts SET
+                       status = CASE WHEN (SELECT status FROM tasks WHERE tasks.task_id = external_job_receipts.task_id)
+                                          = 'canceled' THEN 'canceled' ELSE ? END,
+                       result_text = ?, error_text = ?
+                   WHERE job_id = ? AND status = 'claimed' AND runner_pid = ?""",
+                (status.value, sanitize_persisted_text(result), sanitize_persisted_text(message), job_id, os.getpid()),
+            )
+
+    def cancel_external_job_receipt(
+        self, *, project_id: str, owner_fingerprint: str, worker_profile: str, job_id: str,
+    ) -> dict[str, Any] | None:
+        """Cancel before task creation, or return the bound task for managed cancellation."""
+        binding = (project_id, owner_fingerprint, worker_profile, job_id)
+        with self.transaction() as tx:
+            canceled = tx.execute(
+                "UPDATE external_job_receipts SET status = 'canceled' "
+                "WHERE project_id = ? AND owner_fingerprint = ? AND worker_profile = ? AND job_id = ? "
+                "AND status IN ('reserved', 'claimed') AND task_id IS NULL",
+                binding,
+            ).rowcount
+            if canceled:
+                self.append_event(
+                    "external_job.canceled", "oksoko.mcp",
+                    {"job_id": job_id, "worker_profile": worker_profile}, project_id=project_id, conn=tx,
+                )
+            return self._external_job_view(tx, binding)
 
     def list_child_tasks(self, parent_task_id: str) -> list[TaskRecord]:
         conn = self._connect()

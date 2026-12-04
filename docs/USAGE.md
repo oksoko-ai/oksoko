@@ -146,6 +146,78 @@ oksoko --project /path/to/project mcp-serve --read-only
 oksoko integrate --dry-run       # Preview a project-bound read-only MCP entry for a compatible client
 ```
 
+On a build that supports External Director, an operator can preview an explicit
+worker binding for a Claude Code, Codex, or Antigravity originating session.
+Use the native provider's official sign-in on the Oksoko host. Named profiles
+can be registered with `oksoko agents profile-add`. Verify the profile and
+project allowlist before granting execution.
+
+```bash
+oksoko --project /path/to/registered/project integrate --dry-run \
+  --external-worker codex-4 --external-owner-key-file /private/oksoko-owner.key \
+  --external-dispatch
+```
+
+The dry run prints client configuration without installing it. The private
+operator-owned key file contains 64 lowercase hexadecimal characters and
+belongs outside the project. Use `--external-workflows` with the owner key
+to preview workflow tools. The standard dry run provides the project's
+read-only MCP tools.
+
+For Antigravity CLI, use the preview's `mcpServers.oksoko` entry in the
+intended profile's MCP configuration. The native `agy mcp add` command is
+another registration path. Pass its environment flags before the server name
+and preserve the preview's program and argument order. `agy mcp list` checks
+the registration. An ACP host can also supply the local stdio server at
+session creation. See the [Antigravity MCP configuration guide](https://antigravity.google/docs/cli/mcp/)
+and [Antigravity ACP reference](https://antigravity.google/docs/cli/acp/).
+
+### Add the Oksoko skill to an originating client
+
+Copy the [Oksoko skill directory](../skills/oksoko) into the intended
+originating client's personal skills folder. Keep the directory name `oksoko`.
+Use the personal folder for projects that Oksoko also runs through its
+managed providers, because those adapters check project customization paths.
+
+| Client | Personal destination |
+|---|---|
+| Claude Code | `~/.claude/skills/oksoko/` · [Claude Code skills](https://code.claude.com/docs/en/skills) |
+| Codex | `~/.agents/skills/oksoko/` · [Codex skill locations](https://learn.chatgpt.com/docs/build-skills) |
+| Antigravity | `~/.gemini/config/skills/oksoko/` · [Antigravity skills](https://antigravity.google/docs/skills) |
+
+In a new session, ask the client to use the Oksoko skill for setup or managed
+delegation. The MCP connection can then use the project's approved scope
+and worker profile. The operator completes provider sign-in in the native client.
+
+### Shared work modes from a terminal or MCP
+
+Analysis, Auto, Council, Court, Tournament, Shadow Agent, and Autopilot use
+the shared job service. Start one foreground runner with `oksoko work serve`
+when the web service is closed. A running web service can process the same
+persistent queue.
+
+```bash
+oksoko work serve
+oksoko --project /path/to/registered/project work submit --mode tournament \
+  --request-id compare-two-plans "Compare the two proposals and show the evidence."
+oksoko work status JOB_ID
+oksoko work cancel JOB_ID
+```
+
+Use `work submit --folder` with a folder relative to the configured workflow
+root, or use a registered `--project` within that root. Without either, the
+work starts without a project folder. MCP workflow requests use the project
+bound to the server and the operator's owner key. Its `oksoko_work_*` tools
+support submission, status, cancellation, quota resume, listing, and schedule
+approval for that owner and project. When using a custom `OKSOKO_WEB_PROJECT_ROOT`,
+set it to the absolute directory containing the projects in the queue runner
+and the integration preview environment.
+
+For Autopilot, submit with `--run-at` and a time that includes a UTC offset.
+Present the returned schedule and approval digest to the operator. After
+explicit approval, pass that digest to `oksoko work approve JOB_ID --digest DIGEST`
+or the matching MCP tool. The runner observes the schedule when it is active.
+
 ## 6. Manual Quota Recovery & Deliverable Application
 ```bash
 # Explicitly recover a runtime-exhausted provider without live telemetry (requires --confirm)
