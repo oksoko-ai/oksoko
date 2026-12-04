@@ -295,7 +295,7 @@ class RC14StabilizationTests(unittest.TestCase):
         self.assertIn("agents", help_text)
         cli_src = (Path(__file__).resolve().parents[1] / "src" / "oksoko" / "cli.py").read_text(encoding="utf-8")
         self.assertIn("billing-ack", cli_src)
-        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(__version__, "0.3.0")
         pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], __version__)
 

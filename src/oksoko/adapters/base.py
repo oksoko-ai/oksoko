@@ -108,6 +108,15 @@ def classify_terminal_result(proc: ProcessResult, terminal_error: str | None) ->
     return classify_cli_error(proc.returncode, proc.stdout, proc.stderr, proc.timed_out, proc.canceled)
 
 
+def reported_usage_tokens(usage: Any) -> int | None:
+    if not isinstance(usage, dict):
+        return None
+    counts = [usage.get(key) for key in ("input_tokens", "output_tokens")]
+    if all(type(count) is int and 0 <= count < 2**60 for count in counts):
+        return sum(counts)
+    return None
+
+
 class BoundedJsonObserver:
     """Validate single-object JSON CLI output up to 4 MiB independently of the 256 KiB display buffer."""
 
@@ -185,6 +194,8 @@ class BoundedJsonObserver:
         else:
             return False, None
 
+        if (tokens := reported_usage_tokens(parsed.get("usage"))) is not None:
+            metadata["usage_tokens"] = tokens
         text = text_val if isinstance(text_val, str) else ""
         self._output = JsonTerminalOutput(
             text, session_id if isinstance(session_id, str) else None,
@@ -376,6 +387,7 @@ class RunRequest:
     isolated_worktree: Path | None = field(default=None, repr=False, compare=False)
     quota_check: Callable[[QuotaSnapshot], None] | None = field(default=None, repr=False, compare=False)
     expected_state_roots: tuple[Path, Path, Path] | None = field(default=None, repr=False, compare=False)
+    input_image: Path | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -522,6 +534,7 @@ def run_probe_cmd(
 
 
 class BaseAdapter(ABC):
+    accepts_image_input = False
     """Versioned Universal AgentAdapter contract implemented by every CLI or plugin adapter."""
 
     contract_version: str = ADAPTER_CONTRACT_VERSION

@@ -106,6 +106,18 @@ from oksoko.store import (
 
 LEASE_HEARTBEAT_SECONDS = 15.0
 _LOG = logging.getLogger(__name__)
+_TEST_RESULT_PREFIX = "OKSOKO_TEST_RESULT="
+
+
+def _worker_test_report(result: RunResult) -> str:
+    """Keep an allowlisted self-report without forwarding model or tool text."""
+    final = result.raw_metadata.get("final_message")
+    text = final if isinstance(final, str) and final else result.output_text
+    reports = [line.strip().removeprefix(_TEST_RESULT_PREFIX) for line in text.splitlines()
+               if line.strip().startswith(_TEST_RESULT_PREFIX)]
+    if len(reports) == 1 and reports[0] in ("passed", "failed", "not_run"):
+        return reports[0]
+    return "unknown"
 
 
 class PolicyViolationError(Exception):
@@ -187,6 +199,8 @@ class RunOutcome:
     routing_decision: RoutingDecision | None = None
     needs_human_action: str | None = None
     final_message: str | None = None
+    usage_tokens: int | None = None
+    duration_seconds: float | None = None
 
 
 def requires_original_prompt(task: TaskRecord) -> bool:
@@ -243,7 +257,10 @@ class OksokoEngine:
             self.store = StateStore(self.paths.db_file, verify_delivery=self._verify_checkpoint_delivery,
                                     create=not require_existing, read_only=read_only)
             weakref.finalize(self, lifetime.pop_all().close)
-        self.registry = registry or default_registry(disabled_names=set(config.disabled_adapters) if config else None)
+        self.registry = registry or default_registry(
+            disabled_names=set(config.disabled_adapters) if config else None,
+            enable_offline_process_adapter=self.config.enable_offline_process_adapter,
+        )
         self.registry.bind_operator_policy(lambda: set(load_global_config(self.paths).disabled_adapters))
         self.registry.bind_state_roots(self._expected_state_roots)
         if registry is None:
@@ -986,7 +1003,7 @@ class OksokoEngine:
             evidence = self._billing_observations.get(provider, BillingEvidence())
         if evidence.mode == "paid_api":
             return "paid_session", f"Provider {provider!r} reports paid API or Console billing"
-        if evidence.mode == "subscription":
+        if evidence.mode == "subscription" or (evidence.mode == "offline" and self.registry.is_offline_process(provider)):
             return None
         if self.registry.is_native_agy(provider) or self.registry.explicit_dispatch_only(provider):
             if not evidence.profile_only or not valid_ack(evidence, self.registry.get_profile(provider), acks.get(provider)):
@@ -1136,7 +1153,7 @@ class OksokoEngine:
             ]
         if not explicit_provider:
             options["exclude_providers"] = set(options.get("exclude_providers") or ()) | {
-                name for name in options["allowed_providers"] if self.registry.explicit_dispatch_only(name)
+                name for name in options["allowed_providers"] if self.registry.requires_explicit_selection(name)
             }
             if (self.config.cross_account_failover and self.registry.is_native_agy(quota_failover_from)
                     and (source_snapshot := observations.get(quota_failover_from)) is not None):
@@ -1626,6 +1643,8 @@ class OksokoEngine:
                 ]
                 if wr.get("deliverable_path"):
                     summary_lines.append(f"deliverable_path={wr['deliverable_path']}")
+                if wr.get("output"):
+                    summary_lines.append("stdout:\n" + str(wr["output"]))
                 manifest = wr.get("deliverable_manifest") or {}
                 files = manifest.get("files") or []
                 for key in ("skipped_sensitive_files", "ignored_files"):
@@ -1636,8 +1655,6 @@ class OksokoEngine:
                         f"{f['status']}:{f['path']}({f['size_bytes']}B)" for f in files[:30]
                     )
                     summary_lines.append(f"changed_files=[{file_desc}]")
-                if wr.get("output"):
-                    summary_lines.append("stdout:\n" + str(wr["output"]))
                 if wr.get("worktree_diff"):
                     summary_lines.append("diff_summary:\n" + str(wr["worktree_diff"][:4000]))
                 framed = frame_untrusted_output(
@@ -1743,6 +1760,7 @@ class OksokoEngine:
         spec: SubtaskSpec,
         priority: TaskPriority = TaskPriority.NORMAL,
         initial_selection: bool = True,
+        performance: dict[str, tuple[float, float, int]] | None = None,
     ) -> dict[str, Any]:
         """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR."""
         self.require_control_context()
@@ -1864,6 +1882,7 @@ class OksokoEngine:
                 exclude.update(self.registry.native_agy_names())
             decision = self._route(
                 initial_selection=initial_selection and existing_w is None,
+                performance=performance if existing_w is None else None,
                 previous_task=existing_w,
                 allowed_providers=project.allowed_providers,
                 available_adapters=installed,
@@ -2014,6 +2033,13 @@ class OksokoEngine:
                 )
                 if spec.acceptance_criteria:
                     worker_prompt += f"\n\nAcceptance criteria:\n{spec.acceptance_criteria}"
+                if spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
+                    worker_prompt += (
+                        "\n\nIn your final message, report the outcome of the tests you actually ran. "
+                        f"Include exactly one line with {_TEST_RESULT_PREFIX}passed, "
+                        f"{_TEST_RESULT_PREFIX}failed, or {_TEST_RESULT_PREFIX}not_run. "
+                        "Use failed if any test failed. Use not_run if none ran."
+                    )
                 req = RunRequest(
                     prompt=worker_prompt,
                     working_dir=working_dir,
@@ -2054,7 +2080,7 @@ class OksokoEngine:
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
                 )
                 # Workspace output can quote file contents that have no recognizable secret syntax.
-                # Preserve only deterministic structured diagnostics (no raw stdout/stderr).
+                # Keep structured diagnostics and an allowlisted worker-reported test outcome.
                 if spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
                     parse_err = res.raw_metadata.get("parse_error") if isinstance(res.raw_metadata, dict) else None
                     diag = (
@@ -2062,6 +2088,8 @@ class OksokoEngine:
                         f"returncode={res.returncode} error_kind={res.error_kind.value}"
                         + (f" parse_error={parse_err}" if parse_err else "")
                     )
+                    if res.ok:
+                        diag += f"\nWorker-reported tests (unverified): {_worker_test_report(res)}"
                     res = replace(
                         res,
                         output_text=diag if res.ok else "",
@@ -2155,6 +2183,7 @@ class OksokoEngine:
                     )
                     safe_to_remove_worktree = True
                     self._release_session(worker_session.session_id, status="completed")
+                    final = res.raw_metadata.get("final_message")
                     return {
                         "task_id": task_rec.task_id,
                         "provider": current_provider,
@@ -2162,6 +2191,9 @@ class OksokoEngine:
                         "status": TaskStatus.SUCCEEDED.value,
                         "mandatory": spec.mandatory,
                         "output": redact_secrets(res.output_text),
+                        "final_message": redact_secrets(final) if isinstance(final, str) else "",
+                        "usage_tokens": res.raw_metadata.get("usage_tokens"),
+                        "duration_seconds": res.duration_seconds,
                         "worktree_diff": redact_secrets(worktree_diff),
                         "deliverable_path": (
                             str(deliverable_bundle.deliverable_dir)
@@ -2393,6 +2425,7 @@ class OksokoEngine:
         results: list[dict[str, Any]],
         *,
         initial_selection: bool,
+        performance: dict[str, tuple[float, float, int]] | None = None,
     ) -> tuple[TaskStatus | None, dict[str, Any] | None]:
         def run(index: int, sub: SubtaskSpec) -> dict[str, Any] | None:
             if self.store.is_task_cancel_requested(task.task_id):
@@ -2411,6 +2444,7 @@ class OksokoEngine:
                     spec=eff_sub,
                     priority=task.priority,
                     initial_selection=initial_selection,
+                    performance=performance,
                 )
             except CachedDeliveryError as exc:
                 w_res = {
@@ -2516,6 +2550,10 @@ class OksokoEngine:
         allow_paid_api_fallback: bool | None = None,
         working_subdir: str | None = None,
         model: str | None = None,
+        conversation_work: bool = False,
+        director_performance: dict[str, tuple[float, float, int]] | None = None,
+        worker_performance: dict[str, tuple[float, float, int]] | None = None,
+        input_image: Path | None = None,
     ) -> RunOutcome:
         """Execute a managed task with dynamic DIRECTOR leadership, checkpoints, and safe failover."""
         self.require_control_context()
@@ -2557,6 +2595,21 @@ class OksokoEngine:
             permission_scope = PermissionScope.CHAT_ONLY
         if resolved_mode == Mode.SOLO and subtasks:
             raise PolicyViolationError("SOLO mode cannot dispatch external worker subtasks")
+        internal = self.paths.is_conversation_workspace(project_root)
+        if internal and resolved_mode != Mode.CHAT and not (
+            conversation_work and resolved_mode == Mode.TEAM and permission_scope == PermissionScope.CHAT_ONLY
+            and not has_external_side_effects
+            and all(s.permission_scope == PermissionScope.CHAT_ONLY and not s.has_external_side_effects
+                    for s in subtasks or ())
+        ):
+            raise PolicyViolationError("Internal conversation workspaces only allow CHAT mode or scoped panel work")
+        if input_image is not None:
+            if not (internal and conversation_work and resolved_mode == Mode.CHAT
+                    and getattr(self.registry.get(director_provider), "accepts_image_input", False)):
+                raise PolicyViolationError("Image input requires a compatible conversation provider")
+            input_image = validate_path_within(project_root, input_image)
+            if not input_image.is_file():
+                raise PolicyViolationError("Conversation image is missing")
 
         if permission_scope == PermissionScope.WORKSPACE_WRITE:
             self._require_separate_checkout(project_root)
@@ -2687,6 +2740,7 @@ class OksokoEngine:
             snapshots = self._routing_snapshots(project.allowed_providers, model)
             routing_decision = self._route(
                 initial_selection=existing_task is None,
+                performance=director_performance if existing_task is None else None,
                 previous_task=existing_task,
                 snapshots=snapshots,
                 allowed_providers=project.allowed_providers,
@@ -2949,6 +3003,7 @@ class OksokoEngine:
             if resolved_mode == Mode.TEAM and subtasks:
                 parent_status, w_res = self._run_team_workers(
                     project, current_session, task_rec, subtasks, worker_results, initial_selection=created_new,
+                    performance=worker_performance,
                 )
 
                 if self.store.is_task_cancel_requested(task_rec.task_id):
@@ -3095,6 +3150,7 @@ class OksokoEngine:
                     profile_id=current_provider,
                     project_root=project_root,
                     expected_state_roots=self._expected_state_roots(),
+                    input_image=input_image,
                 )
                 att_id = self.store.record_attempt_start(
                     task_rec.task_id,
@@ -3253,6 +3309,8 @@ class OksokoEngine:
                         routing_decision=routing_decision,
                         final_message=(redact_secrets(final) if isinstance(
                             final := res.raw_metadata.get("final_message"), str) and final else None),
+                        usage_tokens=res.raw_metadata.get("usage_tokens"),
+                        duration_seconds=res.duration_seconds,
                     )
 
                 # A retained checkout must be reviewed before replaying the task elsewhere.
@@ -3630,6 +3688,8 @@ class OksokoEngine:
         """Reconcile an abandoned execution, then consider queued work oldest first."""
         self.require_control_context()
         project = self.require_project(project_path)
+        if self.paths.is_conversation_workspace(project.canonical_path):
+            raise PolicyViolationError("Use the conversation panel for new work")
         if triggered_by_auto and not project.auto_resume:
             self.store.append_event(
                 "queue.auto_resume_skipped",
@@ -3639,7 +3699,7 @@ class OksokoEngine:
             )
             return []
 
-        if triggered_by_auto and self.registry.explicit_dispatch_only(preferred_provider):
+        if triggered_by_auto and self.registry.requires_explicit_selection(preferred_provider):
             return []
         if preferred_provider and preferred_provider not in project.allowed_providers:
             raise PolicyViolationError(
@@ -3661,7 +3721,7 @@ class OksokoEngine:
                 recipe = task.execution_spec or {}
                 providers = [task.assigned_provider, task.director_provider]
                 providers.extend(sub.get("provider") for sub in (recipe.get("subtasks") or []) if isinstance(sub, dict))
-                if any(self.registry.explicit_dispatch_only(name) for name in providers if isinstance(name, str)):
+                if any(self.registry.requires_explicit_selection(name) for name in providers if isinstance(name, str)):
                     continue
             if task.permission_scope == PermissionScope.WORKSPACE_WRITE and self.project_overlaps_installed_source(
                 project_root

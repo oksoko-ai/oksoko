@@ -361,6 +361,7 @@ class QuotaRouter:
         enabled_adapters: set[str] | None = None,
         discovery_only: dict[str, str] | None = None,
         billing_denials: dict[str, tuple[str, str]] | None = None,
+        performance: dict[str, tuple[float, float, int]] | None = None,
         policy: RoutingPolicy = RoutingPolicy.MAX_QUOTA,
         now: datetime | None = None,
     ) -> RoutingDecision:
@@ -487,6 +488,27 @@ class QuotaRouter:
         if use_preferred:
             known_candidates = [c for c in known_candidates if c["provider"] in preferred]
             unknown_candidates = [c for c in unknown_candidates if c["provider"] in preferred]
+
+        comparable = known_candidates or unknown_candidates
+        if performance and len({c["quota_pool"] for c in comparable}) > 1 and all(
+            c["provider"] in performance for c in comparable
+        ):
+            winner = max(comparable, key=lambda c: (
+                performance[c["provider"]][0],
+                -performance[c["provider"]][1],
+                c["usable_pct"] or 0,
+                -c["load"],
+                -priority_order.get(c["provider"], 999),
+            ))
+            rate, _, count = performance[winner["provider"]]
+            for c in report_candidates:
+                c.pop("_reset_dt", None)
+            return RoutingDecision(
+                selected_provider=winner["provider"], policy=policy,
+                reason=f"Selected {winner['provider']} using {count} comparable verified outcomes "
+                       f"({rate:.0%} passed), within quota and permission admission.",
+                estimated_comparison=True, confidence="measured_performance", candidates=report_candidates,
+            )
 
         if known_candidates:
             known_candidates.sort(

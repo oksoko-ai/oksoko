@@ -18,10 +18,11 @@ Note: Oksoko's visual identity is strictly the mythical multi-headed eagle, not 
 
 ## Visual Identity
 
-- Palette: charcoal `#16191d`, gold `#e0a83c`, teal `#1fb5b0`.
-- Mark: three equal eagle heads spaced evenly around a shared teal core. No head leads; the beaks curl the same way, so the mark reads as turning, like work passing from one agent to the next.
-- Assets in [`docs/brand/`](brand/): `oksoko-mark-dark.svg` (for dark backgrounds), `oksoko-mark-light.svg` (for light backgrounds), `oksoko-mark-mono.svg` (single colour) and `oksoko-icon.svg` (favicon and small sizes).
-- Status: release candidate, waiting for owner approval. It replaces the 2026-11-27 concept, whose heads differed in size.
+The approved symbol and wordmark use three stylized eagle heads in deep petrol blue (`#063849`) rising from a copper taper (`#A46442`). The full-background versions use cream (`#FBF6ED`), and the [transparent symbol](../src/oksoko/assets/oksoko-symbol-transparent.png) is used in the web panel and browser tab.
+
+The conversation and project screens share the palette. The light theme uses cream for the page and petrol blue for primary controls. The dark theme uses petrol-derived shades throughout, including the conversation header, and lightens the transparent symbol for visibility. Copper accents mark focus and actions that need attention.
+
+The earlier circular design used charcoal (`#16191d`), gold (`#e0a83c`), and teal (`#1fb5b0`). Its SVGs are retained in [`docs/brand/`](brand/).
 
 ## Name Clearance (v0.2 pre-release)
 

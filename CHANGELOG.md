@@ -2,9 +2,18 @@
 
 Notable changes to Oksoko are documented here.
 
-## [0.2.0] — Unreleased
+## [0.3.0]
 
-- Candidate for the first public release. See the installation guide for verification scope.
+- Added a localhost conversation panel with persistent chat, project and quota views, and read-only managed jobs. A job may take an optional server-folder snapshot or a supported attachment.
+- Added Analysis, Auto, Council, Court, Tournament, Shadow Agent, and one-time Autopilot workflows.
+- Panel routing can use comparable verified results and latency for eligible roles and categories. Quota-based selection remains the fallback when evidence is insufficient.
+- Added verified worker-reported status transport to CLI TEAM write runs. The director receives the normalized test outcome as unverified, including after a restart that reuses the worker receipt.
+- The provider panel can read compatible shared Claude quota observations, labels stale readings, and displays Antigravity model-group quotas.
+- Added an opt-in offline process adapter pilot. See the installation guide for platform and live-provider verification scope.
+
+## [0.2.0]
+
+- First public release.
 - Telegram quota alternatives use Antigravity model-group capacity for the selected starting role. The confirmation describes configured failover and changes to the native account within a profile. Telegram closes SQLite connections on setup and shutdown.
 
 - Named auth profiles support Antigravity. `oksoko agents profile-add agy-2 --provider agy --config-root ~/agy-2 --confirm` registers a second account whose root is the `HOME` that `agy` runs with (state in `<root>/.gemini`; `~/.gemini` stays reserved). Discovery, `/usage` and `/credits` probes and managed runs use that `HOME` without explicit XDG data roots, quota pools are keyed `agy:agy-2:<group>`, and launch-time quota observations are recorded under the profile instead of the default `agy` row. The default account's `~/.gemini` in the user's home no longer blocks the profile's context check. Slash-prompt exclusions and MCP director refusal cover every Antigravity profile.

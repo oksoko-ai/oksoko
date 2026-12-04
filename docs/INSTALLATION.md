@@ -6,13 +6,13 @@
 - `git` (optional; required only for `development` workspaces using Git worktree isolation)
 - Managed execution supports Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) with official sign-in and billing admission. Antigravity requires an allowlisted profile, a Git project, and fail-closed native usage and credit checks. Paid API fallback is disabled.
 
-| Platform | Architecture | v0.2 candidate verification | Native Paths / Service Manager |
+| Platform | Architecture | v0.3.0 verification scope | Native Paths / Service Manager |
 |---|---|---|---|
-| **Linux** (Ubuntu 24.04) | `x86_64` | Automated Linux fixtures exercise the candidate. The final export and advertised Python matrix require verification. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
-| **macOS** (Apple Silicon) | `arm64` | Platform implementation exercised by mocks. Native v0.2 verification pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
-| **macOS** (Intel) | `x86_64` | Platform implementation exercised by mocks. Native v0.2 verification pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
+| **Linux** (Ubuntu 24.04) | `x86_64` | Local source, wrapper, and wheel checks. Live provider scenarios were exercised on the owner's server. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
+| **macOS** (Apple Silicon) | `arm64` | Native preflight passed on an earlier v0.3 development snapshot. A native rerun on the v0.3.0 artifacts is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
+| **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 
-Private v0.1 results do not establish support for the v0.2 publication tree. Live native provider behavior and the public installation and upgrade artifacts are separate verification targets.
+The patched v0.3 development snapshot passed independent offline checks. Independent live-provider and device reruns are pending. See [Known Limitations](../KNOWN_LIMITATIONS.md) for the boundaries of the owner-server evidence.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -40,6 +40,14 @@ Inspect the exact configuration snippet without modifying any CLI files:
 ```bash
 oksoko integrate --dry-run
 ```
+
+## Upgrade and rollback from v0.2.0
+
+Stop the running Oksoko services. Back up the existing configuration, data, and state roots, including retained deliverables. Use a consistent SQLite backup for the main database. Keep the exact v0.2.0 installation available.
+
+Install v0.3.0 from a separate checkout or wheel and check `oksoko --version`. Confirm that your projects, recent tasks, and retained deliverables are still available. The main database uses schema 2 in both versions. The v0.3 panel stores its conversation and job history separately.
+
+To roll back, stop v0.3.0 and save its state separately before restoring the pre-upgrade backup to the original paths. Reinstall v0.2.0 and confirm the restored project state. Restoring the earlier backup also restores the earlier view of the data.
 
 ## Upgrade and Rollback from v0.1.0
 

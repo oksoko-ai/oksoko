@@ -2,7 +2,14 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-**Release status:** Version 0.2.0 is a candidate for the first public release. Version 0.1.0 was released privately. See [Installation](docs/INSTALLATION.md) for candidate verification scope.
+## v0.3.0 verification scope
+
+- The patched development snapshot passed independent offline checks. The owner exercised live Codex, Claude Code, and Antigravity scenarios on the server. Independent live-provider and device reruns remain pending.
+- The owner verified Claude's automatic status-line quota collection, normal-priority refusal below a 20% reserve, and normal TEAM completion above a 10% reserve on a disposable project. Positive normal admission on a live Claude profile at a 20% reserve remains unverified.
+- The live recovery rehearsal used a scripted quota denial followed by explicit resume with a native Codex successor. Actual provider exhaustion, automatic mid-session handover, and measured live routing remain unverified.
+- Panel jobs run with read-only limits. Use CLI TEAM write jobs and digest-approved application for repository changes.
+
+See [Installation](docs/INSTALLATION.md) for platform coverage. The older audit sections below describe the evidence available for those historical snapshots.
 
 ## 1. Orchestration, Concurrency & Handover
 - **Bounded TEAM workers:** Teams can dispatch workers in parallel subject to global, project, and quota-pool caps. One director owns each project. Child results stay in recipe order. Write workers use isolated Git worktrees and return verified deliverables.
@@ -19,7 +26,7 @@ This document records current constraints and historical verification limits. Ex
 - **Quota Reserve Is an Admission Guard, Not a Hard Spend Cap:** Per-agent Quota Reserve blocks normal-priority admission when known usable quota is at or below the configured reserve threshold (across both automatic routing and explicit `--agent` selection, respecting shared quota pool exhaustion), but cannot enforce provider-side token/dollar caps once a turn has started.
 - **Recorded exhaustion & manual recovery (`AUD-01`):** A known pool denial or runtime exhaustion holds dispatch across TTL/reset timestamps and is never auto-cleared without affirmative telemetry. Operators explicitly recover runtime-exhausted providers lacking live quota APIs via `oksoko quota recover <provider> --confirm`, which validates live probes, guards against concurrent exhaustion writes and stored authoritative telemetry holds inside one SQLite transaction, and resets pool availability to honest `unknown` while preserving reserves.
 - **Cross-Provider Percentage Normalization:** Percentages from different providers are normalized availability estimates, not equivalent absolute token budgets. Future-skewed timestamps are excluded from authoritative routing and corrupt stored quota rows degrade safely to `unknown`.
-- **Model selection:** v0.2 uses deterministic `MAX_QUOTA`. Task-aware model and effort selection and declarative resource policies are deferred.
+- **Model selection:** Panel profiling uses comparable verified outcomes and latency for eligible categories and roles. Routing falls back to deterministic `MAX_QUOTA` when comparable evidence is insufficient. Task-aware model and effort selection and declarative resource policies are deferred.
 
 ## 3. Security, Isolation & Multi-Profile Limitations
 - **Read-Only Sandbox Relies on Provider CLI Flags (`P1-09`):** Core rejects adapters declaring `readonly_sandbox=unsupported` for `read_only`/`chat_only` tasks, enforces parent permission ceilings (`chat_only` <= `read_only` <= `workspace_write`), and isolates `workspace_write` workers in temporary Git worktrees from `HEAD`. However, live filesystem confinement relies on each CLI's native flags (`codex -s read-only`, `claude --permission-mode plan`, `agy --mode plan --sandbox`) rather than OS kernel sandboxing (`bubblewrap`/`Landlock` on Linux, `sandbox-exec` on macOS), and `workspace_write` directors execute in the requested project tree.

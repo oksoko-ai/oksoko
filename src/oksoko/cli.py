@@ -333,6 +333,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bot.add_argument("action", choices=["setup", "run", "status"], help="Bot action")
 
+    p_web = sub.add_parser("web", help="Open the local Oksoko conversation and project panel")
+    p_web.add_argument("--port", type=int, default=8765, help="Local port (default: 8765, 0: choose a free port)")
+    p_web.add_argument("--open", action="store_true", help="Open the local panel in the default desktop browser")
+
     p_int = sub.add_parser(
         "integrate", help="Inspect non-invasive MCP integration snippets for native CLIs"
     )
@@ -391,6 +395,11 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             read_only=args.command == "mcp-serve" and not args.allow_write,
         )
         eng.require_control_context()
+        if args.command == "web":
+            from oksoko.web import serve_panel
+
+            return serve_panel(eng, args.port, open_browser=args.open)
+
         if args.command == "doctor":
             data = eng.doctor()
             _print_output(

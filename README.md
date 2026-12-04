@@ -21,7 +21,14 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.2.0 is the candidate for the first public release. The previous 0.1.0 release was private. See the [installation guide](docs/INSTALLATION.md) for verified platform coverage.
+Version 0.3.0 adds the local conversation panel and agent workflows to Oksoko's CLI and Telegram orchestration. See the [installation guide](docs/INSTALLATION.md) for verification coverage.
+
+### New in v0.3
+
+- Run `oksoko web` to open a local panel with persistent conversations, read-only jobs, provider quota, and an optional server folder for project context.
+- Choose Analysis, Auto, Council, Court, Tournament, Shadow Agent, or one-time Autopilot. Oksoko filters and snapshots the selected folder before passing its contents to the job.
+- Eligible panel jobs can use comparable verified outcomes and elapsed time for agent selection. With insufficient evidence, Oksoko falls back to quota-based routing.
+- CLI TEAM write deliveries report the worker's test outcome as unverified. Review the delivery digest and run your own checks before applying it.
 
 ### Implemented in v0.2
 - Deterministic Core state machine and SQLite (WAL) authoritative state store with append-only event journal
@@ -38,11 +45,9 @@ Version 0.2.0 is the candidate for the first public release. The previous 0.1.0 
 - Optional [Telegram bot](docs/USAGE.md#9-telegram-bot-optional) for read-only and write jobs across projects, with deliverable approval and a tailnet Mini App for job and quota status.
 
 ### Planned (Roadmap)
-- `SMART_ROUTING`, Paid API Fallback opt-in, Native Web UI, Out-of-Process Adapter Host, Failure Memory, Smart Context, and `COUNCIL` mode
-- Provider-independent `EXTERNAL_DIRECTOR`, provider policy research and optional Hermes integration are roadmap items.
-- `COURT`, `TOURNAMENT`, and read-only `Shadow Agent` (v0.3)
-- Flight Recorder, Time Machine, and performance-based routing (v0.4)
-- Adapter SDK test kit, Project Guardian, and optional local web dashboard (v1.0)
+- Project-writing workflows from the conversation panel and model- and effort-aware routing are planned.
+- External Director, more provider adapters, expanded quota and spend policies, Smart Context, Failure Memory, and agent observability are tracked in the roadmap.
+- v0.5 covers onboarding, portability, and dedicated workspace workflows. v1.0 covers stable SDKs and platform validation.
 
 
 See [ROADMAP.md](ROADMAP.md) for full details.
@@ -102,6 +107,10 @@ Known paid sessions are blocked. `oksoko agents billing-ack <provider> --confirm
 - [Usage Guide](docs/USAGE.md)
 - [Brand & Sources](docs/BRAND.md)
 - [v0.1 Release Acceptance](LIVE_SMOKE_TEST_PLAN.md#v01-release-acceptance)
+
+## Feedback and contributions
+
+Report a reproducible problem in [GitHub Issues](https://github.com/oksoko-ai/oksoko/issues) or submit a pull request using the [contribution guide](CONTRIBUTING.md). Include the Oksoko version, operating system, and relevant CLI version. Remove credentials, account identifiers, and private project content from shared logs.
 
 ## License
 

@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
-from oksoko.config import resolve_paths
+from oksoko.config import resolve_paths, shared_default_claude_statusline_state
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, QuotaWindow, parse_iso, utc_now_iso
 
 SOURCE = "claude_statusline"
@@ -170,8 +170,8 @@ def _ttl_seconds() -> int:
 
 
 def read_quota(state_dir: Path, profile: AgentProfile, *, now: datetime | None = None) -> QuotaSnapshot:
-    return _read(state_dir, profile.profile_id, profile.auth_profile, profile.effective_quota_pool,
-                 now=now or datetime.now(timezone.utc), allow_stale=False)
+    return _read_profile(state_dir, profile.profile_id, profile.auth_profile, profile.effective_quota_pool,
+                         now=now or datetime.now(timezone.utc), allow_stale=False)
 
 
 def read_last_reading(
@@ -182,8 +182,25 @@ def read_last_reading(
     A reading older than the TTL keeps its unexpired windows but is never fresh,
     so it must not be used for admission or routing.
     """
-    return _read(state_dir, profile_id, auth_profile, quota_pool,
-                 now=now or datetime.now(timezone.utc), allow_stale=True)
+    return _read_profile(state_dir, profile_id, auth_profile, quota_pool,
+                         now=now or datetime.now(timezone.utc), allow_stale=True)
+
+
+def _read_profile(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
+                  now: datetime, allow_stale: bool) -> QuotaSnapshot:
+    local = _read(state_dir, profile_id, account, quota_pool, now=now, allow_stale=allow_stale)
+    if (profile_id, account) != ("claude", "default"):
+        return local
+    shared_root = shared_default_claude_statusline_state()
+    if shared_root is None or shared_root == state_dir:
+        return local
+    shared = _read(shared_root, profile_id, account, quota_pool, now=now, allow_stale=allow_stale)
+    if shared.windows:
+        shared_at = parse_iso(shared.observed_at)
+        local_at = parse_iso(local.observed_at) if local.windows else None
+        if shared_at is not None and (local_at is None or shared_at > local_at):
+            return shared
+    return local
 
 
 def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,

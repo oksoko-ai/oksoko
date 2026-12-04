@@ -23,10 +23,12 @@ from oksoko.adapters.base import (
     BoundedJsonObserver,
     classify_terminal_result,
     extract_retry_after_seconds,
+    reported_usage_tokens,
     run_probe_cmd,
 )
 from oksoko.adapters.context import NativeContext
 from oksoko.billing import codex_billing
+from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.models import (
     Availability,
     CapabilitySupport,
@@ -44,6 +46,18 @@ from oksoko.runner import (
     JsonTerminalOutput, ProcessResult, build_sanitized_env,
 )
 from oksoko.security import validate_option_operand
+
+
+def _has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
+    if not marker.exists():
+        return False
+    if not ignore_empty or marker.is_symlink() or not marker.is_dir():
+        return True
+    try:
+        # Managed runtimes can expose empty mount placeholders in an ancestor.
+        return next(marker.iterdir(), None) is not None
+    except OSError:
+        return True
 
 
 def _format_window_name(duration_mins: int | None, fallback: str) -> str:
@@ -297,6 +311,7 @@ class CodexTurnEvidence:
         self.completed = False
         self.error: str | None = None
         self.session_id: str | None = None
+        self.usage_tokens: int | None = None
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
@@ -335,6 +350,7 @@ class CodexTurnEvidence:
                         self._dropped_messages = True
         elif kind == "turn.completed":
             self.valid = self.valid and not self.completed and isinstance(event.get("usage"), dict)
+            self.usage_tokens = reported_usage_tokens(event.get("usage"))
             self.completed = True
         elif kind in ("turn.failed", "error") or kind.startswith("error."):
             detail = event.get("error")
@@ -363,6 +379,8 @@ class CodexTurnEvidence:
                 or (self._messages and len(self._messages[-1]) > max_bytes)):
             text += OUTPUT_TRUNCATION_MARKER
         metadata = {}
+        if self.usage_tokens is not None:
+            metadata["usage_tokens"] = self.usage_tokens
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
@@ -370,6 +388,7 @@ class CodexTurnEvidence:
 
 
 class CodexAdapter(BaseAdapter):
+    accepts_image_input = True
     name = "codex"
     binary_name = "codex"
     provider_name = "openai"
@@ -526,14 +545,21 @@ class CodexAdapter(BaseAdapter):
             argv.extend(["-s", "read-only"])
         else:
             argv.extend(["-s", "workspace-write"])
+        state_roots = request.expected_state_roots
+        internal_chat = (
+            request.permission_scope == PermissionScope.CHAT_ONLY and state_roots is not None
+            and request.working_dir.is_relative_to(state_roots[2] / CONVERSATION_WORKSPACE_NAME)
+        )
         has_git_root = any(
-            (parent / ".git").exists()
+            _has_git_marker(parent / ".git", ignore_empty=internal_chat)
             for parent in (request.working_dir, *request.working_dir.parents)
         )
         if not has_git_root:
             argv.append("--skip-git-repo-check")
         if request.model:
             argv.extend(["-m", request.model])
+        if request.input_image is not None:
+            argv.extend(["--image", str(request.input_image)])
         if request.resume_session_id:
             argv.extend(["resume", request.resume_session_id, "--", request.prompt])
         else:
@@ -562,6 +588,8 @@ class CodexAdapter(BaseAdapter):
 
         if isinstance(final := summary.metadata.get("final_message"), str) and final:
             metadata["final_message"] = final
+        if (tokens := summary.metadata.get("usage_tokens")) is not None:
+            metadata["usage_tokens"] = tokens
         output_text = summary.text or proc.stdout.strip()
         evidence_text = terminal_error or f"{proc.stderr}\n{output_text}"
         retry_after = extract_retry_after_seconds(evidence_text) if err_kind == ErrorKind.QUOTA_EXHAUSTED else None

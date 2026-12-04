@@ -218,10 +218,14 @@ class ProcessRunner:
         prepared_env: dict[str, str] | None = None,
         launch_check: Callable[[], None] | None = None,
         pre_commit_check: Callable[[], None] | None = None,
+        capture_limit_bytes: int | None = None,
     ) -> ProcessResult:
         if not argv:
             raise ValueError("argv must not be empty")
         input_bytes = memoryview(stdin_text.encode("utf-8")) if stdin_text is not None else None
+        capture_limit = self.max_output_bytes if capture_limit_bytes is None else min(
+            self.max_output_bytes, capture_limit_bytes,
+        )
         safe_argv = [validate_argv_text(str(a), "argv") for a in argv]
         env = prepared_env if prepared_env is not None else build_sanitized_env(
             env_overrides=env_overrides,
@@ -289,14 +293,14 @@ class ProcessRunner:
 
         t_out = threading.Thread(
             target=read_output,
-            args=(proc.stdout, self.max_output_bytes, out_chunks, "stdout", on_output_chunk,
+            args=(proc.stdout, capture_limit, out_chunks, "stdout", on_output_chunk,
                   stdout_observer.feed if stdout_observer else None, out_stats),
             kwargs={"line_oriented": getattr(stdout_observer, "line_oriented", True)},
             daemon=True,
         )
         t_err = threading.Thread(
             target=read_output,
-            args=(proc.stderr, self.max_output_bytes, err_chunks, "stderr", on_output_chunk,
+            args=(proc.stderr, capture_limit, err_chunks, "stderr", on_output_chunk,
                   None, err_stats),
             daemon=True,
         )
@@ -479,7 +483,7 @@ class ProcessRunner:
                     validation = stdout_observer.result()
                     output_summary = getattr(stdout_observer, "output_summary", None)
                     if output_summary is not None:
-                        stdout_json = output_summary(self.max_output_bytes)
+                        stdout_json = output_summary(capture_limit)
                 except Exception:
                     validation = (False, None)
 

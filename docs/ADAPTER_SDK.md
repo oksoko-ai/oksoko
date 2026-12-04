@@ -54,7 +54,7 @@ Core enforces capabilities automatically:
 - **Zero-Dep Core, Optional Adapter Deps:** Oksoko Core stays zero external runtime dependencies (Python 3.11+ stdlib). Optional third-party adapters, MCP/ACP bridges, Hermes integrations, or dashboards may maintain isolated optional dependencies that are never installed or loaded unless opted in.
 - **No Auto-Downloads:** Oksoko never downloads third-party adapters automatically from the internet.
 - **Explicit Opt-In:** External adapters require approval from the embedding caller through `register(..., opt_in_approved=True)`. The registry assigns built-in trust by exact shipped class identity. Third-party subclasses and manifests that claim built-in origin still require approval.
-- **Process isolation.** v0.1 rejects adapters with `requires_process_isolation=True`. The declaration is intended for a later out-of-process host. Explicit registration opt-in allows external code to load. Managed execution also requires independently verified billing policy. Missing external billing evidence leaves the adapter ineligible.
+- **Process isolation.** The registry rejects in-process adapters that declare `requires_process_isolation=True`. The bundled offline pilot has a compatible host proxy. Its opt-in enables only the shipped peer. Explicit registration opt-in for other adapters is subject to the existing managed billing policy.
 - **Fault Isolation:** `AdapterRegistry.safe_discover()`, `safe_probe_quota()`, `safe_capabilities()`, and `OksokoEngine._safe_execute_adapter()` isolate adapter exceptions so a failing adapter cannot crash Core or block healthy adapters.
 
 ## 5. Planned Future Adapters (Post-v0.1)
@@ -72,3 +72,32 @@ Every adapter should be verified independently against:
 6. Fault isolation & disable/enable lifecycle
 
 Discovery output includes `billing_mode`, `billing_evidence` and `billing_provenance`. Known paid evidence always blocks dispatch. The host treats a subscription claim from external adapter code as unverified. Registration trust and billing approval are separate checks.
+
+## 7. Offline process pilot
+
+The process wire has its own version. For each run the host starts a fresh peer and sends one UTF-8 JSON object on stdin, ending at EOF. The peer closes stdout after writing one UTF-8 JSON reply and exits with status zero. Stderr must be empty.
+
+| Direction | Exact schema |
+| --- | --- |
+| Host to peer | `{"version":1,"prompt":"the managed prompt"}` |
+| Peer to host | `{"version":1,"output":"the result text"}` |
+
+Each frame is at most 65,536 bytes, including JSON escapes and any surrounding JSON whitespace. The version is the integer `1`. The payload must be a Unicode string. The decoder rejects invalid UTF-8, lone surrogates, duplicate, missing or unknown keys, and extra documents. Output also rejects ASCII and C1 control characters except tab and line feed. An invalid or incomplete reply, nonempty stderr, or unsuccessful exit fails the attempt without returning the peer's text to the operator. The host validates the complete frame before applying the configured display limit.
+
+The shipped command is fixed in host code and uses an absolute Python and peer path, isolated Python startup, an empty inherited environment, and a neutral working directory. The host passes the managed prompt by stdin. Task fields and peer replies cannot set argv, environment, permissions, billing, or routing metadata. The pilot handles chat and read-only requests with a fixed result and has no provider, filesystem, tool, or session operations. ProcessRunner enforces the task timeout and cancellation for the peer and members of its process group. Process separation provides a protocol boundary. The peer still runs with the host user's operating-system privileges.
+
+To try the pilot from a source checkout with disposable state and a separate chat workspace:
+
+```sh
+export PYTHONPATH="$PWD/src"
+export OKSOKO_HOME="$(mktemp -d)"
+pilot_project="$(mktemp -d)"
+mkdir -m 700 "$OKSOKO_HOME/config"
+printf '%s\n' '{"enable_offline_process_adapter":true,"max_retries":0}' > "$OKSOKO_HOME/config/config.json"
+python3 -B -m oksoko --project "$pilot_project" init \
+  --workspace-type general_chat --allow offline-process --auto-failover off
+python3 -B -m oksoko --project "$pilot_project" run \
+  --agent offline-process --mode chat --timeout 5 "Check the offline adapter"
+```
+
+A successful run prints the task ID and `Offline process adapter pilot completed.` To stop an active run from another terminal using the same state and project, use `python3 -B -m oksoko --project "$pilot_project" cancel <task-id>`. The pilot normally returns immediately. Only the test peers introduce delays. To use an existing configuration, add `"enable_offline_process_adapter": true` to the global config and include `offline-process` in the project allowlist. Select the pilot explicitly for a run. Automatic routing, failover selection, and auto-resume skip it.

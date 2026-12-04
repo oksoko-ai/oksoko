@@ -23,7 +23,7 @@ from oksoko.adapters.codex import parse_codex_rate_limits_response
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
 from oksoko.cli import main
-from oksoko.config import GlobalConfig, resolve_paths
+from oksoko.config import SHARED_DEFAULT_STATUSLINE_STATE_ENV, GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.models import Availability, CapabilitySupport, QuotaModelType, QuotaSnapshot, QuotaWindow
 from oksoko.quota import QuotaRouter, merge_quota_observation
@@ -214,6 +214,36 @@ class TestClaudeStatuslineQuota(unittest.TestCase):
         items, _ = telegram_miniapp.read_quota_state(self.paths, now=NOW)
         self.assertEqual(items[0]["availability"], "stale")
         self.assertEqual(items[0]["remaining_pct"], 58.8)
+
+    def test_shared_default_reading_uses_latest_valid_windows_and_preserves_ttl(self) -> None:
+        shared = self.paths.state_dir.parent / "shared"
+        for path in (shared, shared / "telemetry", shared / "telemetry" / "claude"):
+            path.mkdir(mode=0o700)
+        path = shared / "telemetry" / "claude" / "default.json"
+        recent = self.write_fixture(written_at=(NOW - timedelta(seconds=30)).isoformat(),
+                                    windows={"seven_day": {"used_percentage": 80, "resets_at": EPOCH + 600}})
+        path.write_bytes(recent.read_bytes())
+        path.chmod(0o600)
+        self.write_fixture(written_at=(NOW - timedelta(seconds=60)).isoformat())
+
+        profile = self.adapter.default_profile()
+        with patch.dict(os.environ, {SHARED_DEFAULT_STATUSLINE_STATE_ENV: str(shared), "CLAUDE_CONFIG_DIR": ""}):
+            fresh = self.adapter.probe_quota()
+            self.assertEqual(fresh.bottleneck_remaining_pct(), 20)
+            self.assertTrue(fresh.is_fresh(NOW))
+            later = NOW + timedelta(seconds=330)
+            self.assertFalse(claude_statusline.read_quota(
+                self.paths.state_dir, profile, now=later).windows)
+            last = claude_statusline.read_last_reading(
+                self.paths.state_dir, "claude", "default", profile.effective_quota_pool, now=later)
+            self.assertEqual(last.bottleneck_remaining_pct(), 20)
+            self.assertFalse(last.is_fresh(later))
+            named = replace(profile, profile_id="claude-2", auth_profile="claude-2")
+            self.assertFalse(claude_statusline.read_quota(self.paths.state_dir, named, now=NOW).windows)
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(shared)}):
+                self.assertEqual(self.adapter.probe_quota().bottleneck_remaining_pct(), 58.8)
+            self.write_fixture()
+            self.assertEqual(self.adapter.probe_quota().bottleneck_remaining_pct(), 58.8)
 
     def test_10_expired_windows_are_dropped(self) -> None:
         windows = self.payload()["rate_limits"]

@@ -49,50 +49,52 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 15. Public repository and release.
 
 ### Deferred from v0.2 (planned for v0.3 and later)
-- **Dynamic Agent Delegation & `EXTERNAL_DIRECTOR`:**
-  - Operator-started MCP or native `DIRECTOR` dynamically selects and delegates bounded tasks to authorized managed workers while preserving single-Director leasing, fencing tokens, scope ceilings, and quota/spend limits.
-  - Before implementation, verify provider terms, external identity and authorization, project and session isolation, billing and quota, one Director per project, leases and fencing, worker scopes, MCP lifecycle, cancellation, timeout and process cleanup, disconnect recovery, replay prevention, operator consent and revocation, and audit-log integrity.
-- **Native Orchestration Support ("Orchestrator of Orchestrators"):**
-  - Leverage supported provider-native planner/executor capabilities (without hardcoding transient model names and without granting provider subagents automatic Oksoko `DIRECTOR`/`WORKER` or independent auditor status) harmoniously with `SOLO` and `TEAM`.
-- **Automatic Model & Effort Selection (`SMART_ROUTING`) & Resource Policies** (intra-provider account failover is in v0.2 item 8):
-  - Task-aware automatic selection of model tier and supported reasoning effort using current quota, effective cost, task complexity, model capabilities, role, permission scope, and latency (honoring explicit user overrides; visible rationale; zero fabricated performance scores).
-  - Distinct `Model`, `Provider`, and `Quota Pool` modeling with **mandatory intra-provider model failover** (checking distinct usable capacity pools within the same provider before cross-provider failover) and joint multi-window (`5h`, `7d`, reserve) evaluation.
-  - Declarative operator policy targets: `SUBSCRIPTION_ONLY` (default), `FREE_ONLY`, `LOCAL_ONLY`, `MAX_QUALITY`, and `AUTO` (plus explicitly approved `budget_capped_api` with strict spend caps and `PROVIDER_POLICY_GUARD`).
-- **Expanded Providers, Local & Free Models, and Generic API Adapter:**
-  - **Ollama and other local models:** local/self-hosted execution, hardware/VRAM concurrency awareness, offline operation, and zero-cost local capacity pools.
-  - **Gemini API free tier, OpenCode, OpenRouter (`:free` vs paid credits), Free-Tier Catalog, and Generic OpenAI-Compatible HTTP API Adapter:** zero-dependency `urllib`/`http.client` adapter with default-off paid API protection unless authorized by policy.
-- **Core Orchestration & Security Hardening Carryover:**
-  - (Bounded parallel `TEAM` worker pool is in v0.2 item 7.)
-  - Live mid-task handover protocol (`P2-10`), automated post-task `acceptance_criteria` verifier (`P1-07`), provenance-tagged memory (`P2-08`), external multi-profile auth binding (`P2-09`), and optional OS-level read-only sandbox wrappers (`bubblewrap`/`Landlock`/`sandbox-exec`, `P1-09`)
 - **Conversations, Workspaces, Memory, Web UI & Telegram:**
-  - General-purpose multi-turn `CHAT` mode, canonical provider-independent conversation history (`message_id`, `conversation_id`, `workspace_id`, model/effort attribution), and full non-coding Workspace workflows
+  - Full non-coding Workspace workflows
   - 4-layer Memory (Personal, Workspace, Conversation, Operational State) with view/edit/export/delete controls and strict cross-workspace isolation
   - **Native Web UI (Optional, Localhost-First):** responsive UI with **Simple Mode** (default) and **Expert Mode**, light/dark themes, **English & Turkish** i18n, live quota/policy controls, approvals, and artifact browser
   - (Native Oksoko Telegram Bot is in v0.2 section B.)
-  - Optional **Hermes Agent** MCP integration
 
-## v0.3 — Out-of-Process Plugins, Specialized Adapters, Artifacts & Tool Connectors
-- **Out-of-Process Plugin Host (`P1-10`):** subprocess-isolated execution host for untrusted third-party adapters (`requires_process_isolation=True`) and persistent CLI plugin discovery
-- Additional specialized CLI adapters: Kimi Code CLI, DeepSeek CLI, Qwen Code, Gemini CLI, Aider
+## v0.3 — Agent Orchestration, Collaboration & Performance-Based Routing
+
+### Shipped in v0.3.0
+
+- The conversation panel runs read-only TEAM analysis from a plain-language request, with optional project context, progress tracking, and cancellation. CLI TEAM supports isolated write workers and digest-approved deliveries.
+- Panel routing can use comparable verified outcomes and latency for eligible roles and task categories. Existing quota routing remains the fallback when there is insufficient comparable evidence.
+
+### Agent modes and collaboration
+
+- **`AUTO`** selects the appropriate execution mode, using deterministic routing for simple requests and respecting the permissions granted to the task.
+- **`CHAT`** supports general-purpose multi-turn conversations with provider-independent message, conversation and workspace identifiers and model and effort attribution.
+- **Council** collects independent agent perspectives and synthesizes them.
+- **AI Court** uses author, critic, and independent evidence-backed judge roles to evaluate a result.
+- **AI Tournament** compares isolated solutions against the same fixed acceptance tests under quota and policy limits.
+- **Shadow Agent** monitors risk with read-only access and surfaces alerts.
+- **`AUTOPILOT`** runs bounded, pre-authorized workflows, including scheduled agent tasks, within their assigned permissions and budgets.
+
+### Agent execution, providers and oversight
+
+- Extend panel TEAM to project-writing workflows. Extend performance-based routing to model tiers and reasoning effort by task type, model version, and effort level.
+- Add **External Director (`EXTERNAL_DIRECTOR`) and native orchestration** so an operator-started MCP or native Director can delegate to authorized managed workers under the same controls as `TEAM`. Support provider-native planning and execution while preserving Oksoko role and auditor requirements. Verify provider terms, external identity and consent, isolation, billing, leases and fencing, worker scopes, MCP lifecycle, cancellation, process cleanup, disconnect recovery, replay protection, and audit-log integrity. Include the optional Hermes Agent MCP integration.
+- Expand **quota and resource policies** to evaluate model quota pools across the `5h` and `7d` windows and configured reserves. Check distinct pools within the same provider before switching providers. Support `SUBSCRIPTION_ONLY` by default, `FREE_ONLY`, `LOCAL_ONLY`, `MAX_QUALITY`, and `AUTO`, alongside explicitly approved paid API fallback with strict budgets.
+- Add **providers and adapters** for Kimi Code CLI, DeepSeek CLI, Qwen Code, Gemini CLI, Aider, OpenCode, Ollama and other local models, Gemini API free tier, and OpenRouter. Include a free-tier catalog and a zero-dependency generic OpenAI-compatible HTTP adapter. Account for local hardware and concurrency limits and distinguish free access from paid credits.
+- Implement the **Out-of-Process Plugin Host (`P1-10`)** for subprocess-isolated execution of untrusted third-party adapters (`requires_process_isolation=True`) and persistent CLI plugin discovery. Provide an initial Agent Adapter SDK compatibility test kit.
+- Extend **agent execution controls** with live mid-task handover (`P2-10`), automated post-task verification against acceptance criteria (`P1-07`), provenance-tagged memory (`P2-08`), external multi-profile auth binding (`P2-09`), and optional OS-level read-only sandbox wrappers (`P1-09`).
+- **Smart Context** (minimal secret-filtered context bundles) and **Failure Memory**.
+- Add **agent observability and project oversight** through AI Flight Recorder, AI Time Machine, and opt-in Project Guardian health, dependency, and security checks.
+
+### Other planned work
+
 - **Tool Connector SDK** (distinct from Agent Adapter SDK): authorized connectors for GitHub, GitLab, web research, email/calendar, social channels, and custom MCP/APIs with per-workspace permissions and approval gates
 - **General Artifact & Media Pipeline:** workspace-isolated handling for PDF, Word, Excel, image, audio, and video files via authorized agents + optional external tools (FFmpeg, Whisper, ImageMagick, Python) with size and resource caps
 - Expanded async MCP (including `notifications/cancelled`) & ACP protocol bridges
-- **Smart Context** (minimal secret-filtered context bundles) and **Failure Memory**
 
-## v0.4 — Collective Intelligence
-- **AI Court** (author, critic, independent evidence-backed judge)
-- **AI Tournament** (isolated solutions evaluated against immutable acceptance tests with quota/policy caps)
-- Read-only **Shadow Agent** risk alerts
-- Enhanced **Council** mode
-- Empirical performance-based routing separated by task type, model version, and effort level
+## v0.4 — Scope to be determined
 
-## v0.5 — Automation, Onboarding & Portability
+## v0.5 — Onboarding, Portability & Workspaces
 - **Setup Wizard:** terminal-free guided installation (system check, local/CLI/free-model detection, official sign-in, resource policy selection, first workspace/chat, optional Telegram setup)
 - **Local Mode & Remote Mode** polish (authenticated remote access, Linux-first with verified macOS and Windows compatibility)
-- General-purpose `AUTOPILOT` (bounded pre-authorized workflows) and scheduled tasks
 - Dedicated **Social Media** and **Research** workspace workflows
-- **Project Guardian** (opt-in health, dependency, and security checks)
-- **AI Flight Recorder** and **AI Time Machine**
 - Optional **Terminal UI (TUI)**
 
 ## v1.0 — Stable Universal AI Platform

@@ -7,6 +7,32 @@ oksoko agents      # Show registered adapters, capabilities, and availability
 oksoko quota       # Show normalized quota snapshots, reserves, and freshness
 ```
 
+### Local conversation and projects
+
+On a desktop with a browser, run `oksoko web --open`. On a headless machine, run `oksoko web`, use the loopback address with your local browser or a trusted port forward, and enter the access key from the private file shown by the command. Use `--port` to choose another port.
+
+The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. Configure the provider using its supported native sign-in. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
+
+Conversation history is stored under the private data directory. A bounded number of recent turns and the most recent completed report can supply context for a follow-up.
+
+### Work with an optional server folder
+
+Choose **İş ver** from a conversation or **Yeni iş** from **İşler**. Describe the outcome in your own words. **Analiz ekibi** plans two bounded subtasks, runs them through managed `TEAM`, and synthesizes the report. Follow the stages in the conversation or **İşler**. These workflows use the chat-only scope, the existing quota and billing gates, and isolated internal workspaces. They do not write to user projects. An attached UTF-8 text file (up to 20 KB) is available to participating agents. Attaching a PNG, JPEG, or WebP image (up to 2 MB) requires an eligible image-capable provider. That provider's visual observations supply context for the remaining stages.
+
+Every work mode can optionally use a folder selected in **Proje veya klasör**. The panel browses the server's `~/projects` directory by default. Set `OKSOKO_WEB_PROJECT_ROOT` to an absolute directory to choose a different browsing root. Oksoko prepares one private copy of eligible text and source files for the job and makes the same context available to its stages. A registered project supplies the provider allowlist and quota reserves for its folder and descendants. The copy excludes hidden paths, links, common dependency and export directories, provider instruction files, and detected secrets. Choose a smaller folder if the context exceeds the copy limits. Leaving the selector empty works for everyday questions and analyses.
+
+For a new job that directly asks agents to inspect named local files, select their folder or attach the source text. Folder work allows up to five minutes per attempt, within the configured task timeout. A Tournament can finish with feedback and no winner when neither answer meets both scope and grounding.
+
+- **Oksoko seçsin** picks a direct summary for simple summarization requests and a team analysis for other requests.
+- **Council** uses two distinct agent families and quota pools to gather different perspectives. **Court** uses separate author, critic, and judge agents. **Tournament** uses two distinct candidates and a separate judge, and compares the candidates against the same criteria. Court and Tournament require three eligible agents. Multiple profiles of the same agent do not count as separate agents.
+- **Shadow Agent** reviews available context for risks when invoked. **Autopilot** schedules one read-only workflow for an explicitly approved time, up to 30 days ahead. It runs the approved input using the configured quota and billing policy. If the panel is closed at the scheduled time, it runs when the panel next opens. Scheduled, queued, and completed jobs are retained across restarts. A worker interrupted by a restart is shown as interrupted. A quota-paused job can be resumed without rerunning its completed stages.
+
+The job details show launched agents, elapsed time, reported tokens when available, and comparable account quota changes observed around a stage. Account quota changes can include concurrent use. Selection uses available quota and permissions as eligibility conditions. With at least three comparable verified jobs for each competing eligible profile in the last 60 days, Oksoko compares the verified outcomes within the same task category and role. Report reviews use an agent outside the producing roles when available. You can also mark an eligible report as suitable or incomplete. With insufficient comparable evidence, Oksoko uses existing quota routing.
+
+To share a completed result in Telegram, configure the bot in the same Oksoko installation, preview the exact text and destination, then confirm. Sharing is limited to the configured bot owner. An ambiguous delivery is retained for review and is never sent again automatically.
+
+Choose **Projeler** in settings to open the project panel. Select a registered project to view active and recent tasks, inspect results, and see the latest saved provider quota, with stale and unknown readings labeled. Choose Automatic or an allowed starting provider for a new job. To try the optional offline pilot, [enable it for the project](ADAPTER_SDK.md#7-offline-process-pilot) and select `offline-process` explicitly. The panel dispatches one read-only SOLO job at a time with a two-minute timeout per provider attempt. Up to eight submissions can wait in memory. Once admitted, tasks appear in normal Oksoko state. Ctrl+C discards waiting submissions and lets the active job finish.
+
 ### Optional Claude subscription quota
 
 Run `oksoko doctor` and copy the `statusLine` snippet for your Claude auth profile (`default` for the built-in profile). Add the entry to your Claude user settings (`~/.claude/settings.json` by default), or save the snippet as a standalone JSON file and start Claude with `claude --settings /path/to/statusline.json`. Use the matching Claude profile and the same Oksoko state environment (including `OKSOKO_HOME`, if set) for Claude and `oksoko quota`.
@@ -16,6 +42,8 @@ The snippet uses the resolved absolute path of the installed `oksoko` wrapper wh
 After the first response on a supported Claude subscription, `oksoko quota` can report the active 5-hour and 7-day windows. The snapshot expires after 300 seconds by default. Set `OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS` to an integer from 60 to 1800 in the environment running Oksoko to change the TTL.
 
 Oksoko stores the snapshot at `<state_dir>/telemetry/claude/<profile>.json`. To stop collection, remove the user settings entry or start Claude without the interactive settings override, depending on where you enabled it. Remove the snapshot file to clear the local telemetry.
+
+When the web panel and Telegram bot have separate Oksoko state directories and both use the same default Claude login, set `OKSOKO_CLAUDE_DEFAULT_STATUSLINE_STATE_DIR` in the web panel service to the absolute Oksoko state directory that receives the status-line snapshots. The panel can read the latest usable default-profile measurement from that directory. It labels expired measurements with unreset windows as stale and only uses fresh measurements for routing. Named or overridden Claude profiles keep their own readings.
 
 ## 2. Project Registration & Configuration
 ```bash
@@ -65,6 +93,8 @@ oksoko --project /path/to/project config --project-max-parallel-workers default
 The director receives results in delegation order. In parallel mode, a worker failure leaves siblings free to finish, and required workers still gate director execution. Canceling the parent stops its running worker process groups and skips pending workers. Every attempt rechecks quota before launch. Set the global worker cap to `1` for legacy sequential dispatch, which stops at the first worker result that gates the director.
 
 Claude and Codex can serve as Director or Worker. When automatic failover is enabled, an eligible Codex run may take over from Claude and an eligible Claude run may take over from Codex. The side-effect, quota and billing gates still apply.
+
+The opt-in `offline-process` pilot runs a bundled peer through managed dispatch and returns a fixed result without contacting a provider. See the [offline process pilot setup and commands](ADAPTER_SDK.md#7-offline-process-pilot).
 
 ### Antigravity
 
@@ -128,6 +158,8 @@ oksoko deliverables apply <task-id> --confirm --expect-manifest-sha256 <approved
 ```
 
 Apply requires `--confirm` and the approved `manifest_sha256` from `deliverables inspect` (64 lowercase hexadecimal characters). An approved digest can be applied once per project and task, even if the affected files are later restored to their base contents.
+
+Successful write workers report a test outcome to the TEAM director as `passed`, `failed`, `not_run`, or `unknown`. Oksoko keeps this worker-reported status with its execution diagnostics so the director can read it after a restart. Test verification requires running the checks on the delivered changes.
 
 ## 7. MCP Server Permission Modes
 ```bash

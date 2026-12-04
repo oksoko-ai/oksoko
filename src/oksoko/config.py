@@ -19,6 +19,8 @@ from oksoko.platform import PlatformAdapter, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, validate_option_operand
 from oksoko.state_ownership import ensure_roots, inspect_roots, runtime_guard
 
+CONVERSATION_WORKSPACE_NAME = "general_chat"
+SHARED_DEFAULT_STATUSLINE_STATE_ENV = "OKSOKO_CLAUDE_DEFAULT_STATUSLINE_STATE_DIR"
 DEFAULT_PROVIDERS = ["claude", "codex"]
 DEFAULT_SENSITIVE_EXCLUDES = [
     ".oksoko-restore",
@@ -93,6 +95,13 @@ class OksokoPaths:
         return self.data_dir / "state.db"
 
     @property
+    def conversation_workspace_dir(self) -> Path:
+        return self.state_dir / CONVERSATION_WORKSPACE_NAME
+
+    def is_conversation_workspace(self, path: str | Path) -> bool:
+        return Path(path).is_relative_to(self.conversation_workspace_dir)
+
+    @property
     def logs_dir(self) -> Path:
         return self.state_dir / "logs"
 
@@ -147,6 +156,14 @@ def resolve_paths(
     return OksokoPaths(config_dir=config_dir, data_dir=data_dir, state_dir=state_dir)
 
 
+def shared_default_claude_statusline_state() -> Path | None:
+    reference = os.environ.get(SHARED_DEFAULT_STATUSLINE_STATE_ENV)
+    if not reference or os.environ.get("CLAUDE_CONFIG_DIR"):
+        return None
+    path = Path(reference)
+    return path if path.is_absolute() else None
+
+
 @dataclass
 class GlobalConfig:
     allowed_providers: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDERS))
@@ -175,6 +192,7 @@ class GlobalConfig:
     agy_model: str = "default"
     max_parallel_workers: int = 2
     max_parallel_workers_per_pool: int = 1
+    enable_offline_process_adapter: bool = False
 
     def __post_init__(self) -> None:
         validate_worker_limit(self.max_parallel_workers, "max_parallel_workers")
@@ -311,6 +329,7 @@ class GlobalConfig:
             max_parallel_workers_per_pool=data.get(
                 "max_parallel_workers_per_pool", defaults.max_parallel_workers_per_pool
             ),
+            enable_offline_process_adapter=cls._strict_bool(data, "enable_offline_process_adapter", False),
         )
 
 

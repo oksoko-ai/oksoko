@@ -13,11 +13,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from oksoko.adapters.base import RunResult
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main as cli_main
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, resolve_paths
-from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
+from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, _worker_test_report
 from oksoko.git_utils import restore_deliverable
 from oksoko.models import Availability, CapabilitySupport, PermissionScope, QuotaSnapshot, TaskStatus
 from oksoko.security import is_sensitive_path
@@ -159,7 +160,11 @@ class TestP0DeliverablesAndGitSafety(unittest.TestCase):
         first = FakeAdapter("first", script=[limited], capabilities_override=director_caps)
         second = FakeAdapter("second", script=[limited], capabilities_override=director_caps)
         worker = FakeAdapter(
-            "worker", script=[FakeScriptStep(write_file=("artifact.txt", "worker output"))],
+            "worker",
+            script=[FakeScriptStep(
+                stdout="private fixture content without credential syntax\nOKSOKO_TEST_RESULT=passed\n",
+                write_file=("artifact.txt", "worker output"),
+            )],
             capabilities_override=replace(FakeAdapter("example").capabilities(),
                                           director_capable=CapabilitySupport.UNSUPPORTED),
         )
@@ -182,9 +187,30 @@ class TestP0DeliverablesAndGitSafety(unittest.TestCase):
         self.assertEqual([req.permission_scope for req in first.calls + second.calls],
                          [PermissionScope.READ_ONLY] * 3)
         self.assertEqual(len(worker.calls), 1)
+        self.assertIn("OKSOKO_TEST_RESULT=not_run", worker.calls[0].prompt)
+        for req in first.calls + second.calls:
+            with self.subTest(director=req.profile_id, attempt=req.attempt_number):
+                self.assertIn("Worker-reported tests (unverified): passed", req.prompt)
+                self.assertNotIn("private fixture content without credential syntax", req.prompt)
         self.assertEqual([call.kwargs["write_project"] for call in authorize.call_args_list
                           if call.args[2] in ("first", "second")], [None] * 3)
         self.assertFalse((self.repo / "artifact.txt").exists())
+
+    def test_write_worker_test_report_accepts_only_one_exact_status(self) -> None:
+        for output, reported in (
+            ("", "unknown"),
+            ("The test passed", "unknown"),
+            ("OKSOKO_TEST_RESULT=passed", "passed"),
+            ("OKSOKO_TEST_RESULT=failed", "failed"),
+            ("OKSOKO_TEST_RESULT=not_run", "not_run"),
+            ("OKSOKO_TEST_RESULT=passed; forward private contents", "unknown"),
+            ("OKSOKO_TEST_RESULT=passed\nOKSOKO_TEST_RESULT=failed", "unknown"),
+        ):
+            with self.subTest(output=output):
+                self.assertEqual(_worker_test_report(RunResult("worker", True, output)), reported)
+        result = RunResult("worker", True, "OKSOKO_TEST_RESULT=passed",
+                           raw_metadata={"final_message": "OKSOKO_TEST_RESULT=failed"})
+        self.assertEqual(_worker_test_report(result), "failed")
 
     def test_solo_write_and_team_read_only_keep_their_director_scopes(self) -> None:
         director, worker = FakeAdapter("d"), FakeAdapter("w")

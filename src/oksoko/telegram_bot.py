@@ -899,18 +899,26 @@ class Project:
 
 
 def registered_projects(paths: OksokoPaths) -> list[Project]:
+    from oksoko.conversation import is_conversation_project
     from oksoko.store import StateStore
 
     if not paths.db_file.exists():
         return []
     store = StateStore(paths.db_file, create=False, read_only=True)
-    return [Project(name=p.name, path=p.canonical_path) for p in store.list_projects()]
+    return [
+        Project(name=project.name, path=project.canonical_path)
+        for project in store.list_projects()
+        if not is_conversation_project(project.canonical_path, paths)
+    ]
 
 
 def registered_project_identity(paths: OksokoPaths, project: Path) -> str | None:
+    from oksoko.conversation import is_conversation_project
     from oksoko.store import StateStore, StoreError
 
     try:
+        if is_conversation_project(project.resolve(), paths):
+            return None
         store = StateStore(paths.db_file, create=False, read_only=True)
         return store.registered_directory_identity(project)
     except (StoreError, OSError, sqlite3.Error):

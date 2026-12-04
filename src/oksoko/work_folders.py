@@ -1,0 +1,181 @@
+"""Folder selection and private read-only context for panel work."""
+
+from __future__ import annotations
+
+import os
+import stat
+import tempfile
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
+from oksoko.security import contains_private_key_content, is_sensitive_path, redact_secrets
+
+_ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
+_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_EXCLUDES = [
+    *DEFAULT_SENSITIVE_EXCLUDES, "node_modules", "dist", "build", "coverage", "vendor", "__pycache__",
+    "firebase-export-*", "*-backups", "brag-output*", "secrets", "credentials", "service-account*",
+]
+_AGENT_CONFIG = {"agents.md", "agents.override.md", "claude.md", "gemini.md", "gemini.local.md", "claude.local.md"}
+_TEXT_SUFFIXES = {
+    ".md", ".mdx", ".txt", ".rst", ".py", ".js", ".jsx", ".ts", ".tsx", ".json",
+    ".toml", ".yaml", ".yml", ".ini", ".cfg", ".xml", ".html", ".css", ".scss",
+    ".sql", ".sh", ".go", ".rs", ".rb", ".java", ".kt", ".swift", ".c", ".h",
+    ".cpp", ".cs", ".php", ".vue", ".svelte", ".ex", ".exs", ".tf", ".proto", ".dart",
+}
+_TEXT_NAMES = {"dockerfile", "makefile", "license", "readme", "changelog", "firestore.rules", "storage.rules"}
+_MAX_FILE = 512 * 1024
+_MAX_BYTES = 40 * 1024 * 1024
+_MAX_FILES = 4_000
+_MAX_ENTRIES = 30_000
+
+
+class FolderError(Exception):
+    """The requested folder cannot be used as work context."""
+
+
+class WorkFolders:
+    def __init__(self, excludes: list[str], state_roots: tuple[Path, ...]) -> None:
+        self.root = Path(os.environ.get(_ROOT_ENV) or Path.home() / "projects")
+        self.excludes = [*_EXCLUDES, *excludes]
+        self.state_roots = state_roots
+
+    def _allowed(self, path: str) -> bool:
+        name = path.rsplit("/", 1)[-1]
+        return (
+            bool(name) and not name.startswith(".") and "\\" not in name
+            and all(character.isprintable() for character in name)
+            and redact_secrets(name) == name and not is_sensitive_path(path, self.excludes)
+        )
+
+    @contextmanager
+    def _open(self, path: str) -> Iterator[int]:
+        parts = path.split("/") if path else []
+        if not self.root.is_absolute() or len(path) > 1024 or len(parts) > 32 or any(
+            not self._allowed("/".join(parts[:index + 1])) for index in range(len(parts))
+        ):
+            raise FolderError("Klasör proje dizinine ait olmalı.")
+        with ExitStack() as stack:
+            try:
+                fd = os.open(self.root, _DIRECTORY)
+                stack.callback(os.close, fd)
+                for part in parts:
+                    child = os.open(part, _DIRECTORY, dir_fd=fd)
+                    stack.callback(os.close, child)
+                    fd = child
+            except OSError:
+                raise FolderError("Klasör bulunamadı veya açılamadı.") from None
+            yield fd
+
+    @staticmethod
+    def _identity(fd: int) -> str:
+        info = os.fstat(fd)
+        return f"{info.st_dev}:{info.st_ino}"
+
+    def _overlaps_state(self, path: str) -> bool:
+        selected = self.root.resolve() / path
+        return any(selected.is_relative_to(root) or root.is_relative_to(selected) for root in self.state_roots)
+
+    def list(self, parent: str) -> dict:
+        if not parent and not self.root.is_dir():
+            return {"parent": "", "folders": []}
+        with self._open(parent) as fd, os.scandir(fd) as entries:
+            folders = []
+            for entry in entries:
+                path = f"{parent}/{entry.name}" if parent else entry.name
+                if self._allowed(path) and entry.is_dir(follow_symlinks=False) and not self._overlaps_state(path):
+                    folders.append({"path": path, "name": entry.name})
+        return {"parent": parent, "folders": sorted(folders, key=lambda item: item["name"].casefold())}
+
+    def bind(self, path: str) -> dict[str, str]:
+        if not path:
+            raise FolderError("Bir proje klasörü seç.")
+        with self._open(path) as fd:
+            if self._overlaps_state(path):
+                raise FolderError("Oksoko veri klasörü iş bağlamı olarak kullanılamaz.")
+            return {"path": path, "identity": self._identity(fd)}
+
+    def check(self, binding: dict[str, str]) -> None:
+        if self.bind(binding["path"]) != binding:
+            raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlat.")
+
+    def _copy_context(self, fd: int, destination: Path) -> int:
+        """Copy regular project text through directory descriptors without following links."""
+        budget = {"files": 0, "bytes": 0, "entries": 0}
+
+        def visit(directory: int, target: Path, prefix: str, depth: int) -> None:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    budget["entries"] += 1
+                    if budget["entries"] > _MAX_ENTRIES:
+                        raise FolderError("Klasör çok büyük. Daha dar bir alt klasör seç.")
+                    path = f"{prefix}/{entry.name}" if prefix else entry.name
+                    if not self._allowed(path):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth >= 24:
+                            raise FolderError("Klasör ağacı çok derin. Daha dar bir alt klasör seç.")
+                        try:
+                            child = os.open(entry.name, _DIRECTORY, dir_fd=directory)
+                        except OSError:
+                            continue
+                        try:
+                            visit(child, target / entry.name, path, depth + 1)
+                        finally:
+                            os.close(child)
+                    elif entry.is_file(follow_symlinks=False):
+                        copy_text(directory, entry.name, target)
+
+        def copy_text(directory: int, name: str, target: Path) -> None:
+            lowered = name.casefold()
+            if lowered in _AGENT_CONFIG or (Path(lowered).suffix not in _TEXT_SUFFIXES and lowered not in _TEXT_NAMES):
+                return
+            try:
+                file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                with os.fdopen(file, "rb") as stream:
+                    initial = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_size > _MAX_FILE:
+                        return
+                    content = stream.read(_MAX_FILE + 1)
+                    final = os.fstat(stream.fileno())
+            except OSError:
+                return
+            if (len(content) > _MAX_FILE or len(content) != initial.st_size or final.st_nlink != 1
+                    or initial.st_mtime_ns != final.st_mtime_ns or b"\0" in content):
+                return
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError:
+                return
+            if contains_private_key_content(content):
+                return
+            content = redact_secrets(text).encode("utf-8")
+            budget["files"] += 1
+            budget["bytes"] += len(content)
+            if budget["files"] > _MAX_FILES or budget["bytes"] > _MAX_BYTES:
+                raise FolderError("Klasör çok büyük. Daha dar bir alt klasör seç.")
+            target.mkdir(parents=True, mode=0o700, exist_ok=True)
+            with open(target / name, "xb", opener=_private_file) as output:
+                output.write(content)
+
+        visit(fd, destination, "", 0)
+        return budget["files"]
+
+    def snapshot(self, binding: dict[str, str], destination: Path) -> None:
+        with self._open(binding["path"]) as fd:
+            if self._identity(fd) != binding["identity"]:
+                raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlat.")
+            if destination.is_dir():
+                return
+            with tempfile.TemporaryDirectory(prefix=".folder-", dir=destination.parent) as directory:
+                copy = Path(directory) / "project"
+                copy.mkdir(mode=0o700)
+                if not self._copy_context(fd, copy):
+                    raise FolderError("Klasörde okunabilecek proje veya belge dosyası bulunamadı.")
+                os.rename(copy, destination)
+
+
+def _private_file(path: str, flags: int) -> int:
+    return os.open(path, flags, 0o600)

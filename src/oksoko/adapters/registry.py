@@ -19,6 +19,7 @@ from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.process_host import OfflineProcessAdapter
 from oksoko.billing import BillingEvidence
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
@@ -86,17 +87,21 @@ class AdapterRegistry:
             raise AdapterContractError("Adapter or profile must have a non-empty name/profile_id")
 
         self.validate_contract_version(adapter.contract_version)
-        eff_manifest = manifest or adapter.manifest()
+        declared_manifest = adapter.manifest()
+        eff_manifest = manifest or declared_manifest
         self.validate_contract_version(eff_manifest.contract_version)
 
-        if eff_manifest.requires_process_isolation:
+        if adapter_type is OfflineProcessAdapter:
+            if manifest is not None:
+                raise SecurityError("The shipped process proxy uses its fixed host manifest")
+        elif eff_manifest.requires_process_isolation or declared_manifest.requires_process_isolation:
             raise SecurityError(
                 f"Refusing to load adapter {reg_name!r} in-process: manifest requires process isolation "
-                "(out-of-process plugin host is not yet available in v0.1)"
+                "(no compatible host proxy is registered)"
             )
         if shipped and manifest is None:
             eff_manifest = replace(eff_manifest, source="builtin", trusted=True)
-        if not shipped:
+        if not shipped and adapter_type is not OfflineProcessAdapter:
             eff_manifest = replace(
                 eff_manifest, source="external" if eff_manifest.source == "builtin" else eff_manifest.source,
                 trusted=False,
@@ -172,6 +177,12 @@ class AdapterRegistry:
     def is_native_agy(self, name: str | None) -> bool:
         return name is not None and type(self._adapters.get(name)) is AgyAdapter
 
+    def is_offline_process(self, name: str) -> bool:
+        return type(self._adapters.get(name)) is OfflineProcessAdapter
+
+    def requires_explicit_selection(self, name: str | None) -> bool:
+        return name is not None and (self.is_offline_process(name) or self.explicit_dispatch_only(name))
+
     def native_agy_names(self) -> set[str]:
         """Registered Antigravity adapters: the default account and any named auth profiles."""
         return {name for name, adapter in self._adapters.items() if type(adapter) is AgyAdapter}
@@ -226,7 +237,8 @@ class AdapterRegistry:
         evidence = discovery.billing
         if not isinstance(evidence, BillingEvidence):
             return BillingEvidence(provenance="invalid adapter evidence")
-        if evidence.mode == "paid_api" or type(self._adapters.get(name)) in _SHIPPED_ADAPTER_TYPES:
+        if (evidence.mode == "paid_api" or self.is_offline_process(name)
+                or type(self._adapters.get(name)) in _SHIPPED_ADAPTER_TYPES):
             return evidence.for_executable(discovery.binary_path, discovery.version)
         return BillingEvidence(provenance="unverified external adapter")
 
@@ -384,8 +396,13 @@ class AdapterRegistry:
         }
 
 
-def default_registry(disabled_names: set[str] | None = None) -> AdapterRegistry:
-    return AdapterRegistry(
+def default_registry(
+    disabled_names: set[str] | None = None, *, enable_offline_process_adapter: bool = False,
+) -> AdapterRegistry:
+    registry = AdapterRegistry(
         [ClaudeAdapter(), CodexAdapter(), AgyAdapter()],
         disabled_names=disabled_names,
     )
+    if enable_offline_process_adapter is True:
+        registry.register(OfflineProcessAdapter(), opt_in_approved=True)
+    return registry
