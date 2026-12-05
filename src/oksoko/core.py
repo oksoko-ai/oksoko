@@ -1868,10 +1868,14 @@ class OksokoEngine:
                 reason = "settings_override"
             elif disc.project_context_blocked:
                 reason = "project_context"
-            raise ProviderAdmissionDenied(
-                f"Adapter {provider!r} is unavailable or unhealthy: {disc.notes or 'not installed'}",
-                reason=reason,
-            )
+            message = f"Adapter {provider!r} is unavailable or unhealthy: {disc.notes or 'not installed'}"
+            if reason == "settings_override":
+                message += (
+                    ". Keep those settings and register a separate configuration root for Oksoko with "
+                    "`oksoko agents profile-add <provider>-<name> --provider <provider> --config-root DIR --confirm` "
+                    "(docs/USAGE.md, \"Separate agent profiles\")"
+                )
+            raise ProviderAdmissionDenied(message, reason=reason)
         self._require_billing(provider)
         self._require_adapter_capabilities(provider, role, scope)
 

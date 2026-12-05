@@ -2,6 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.5]
+
+- Refusals for agent settings with command-bearing or billing overrides (for example Codex `notify`) now point to a separate configuration root registered with `oksoko agents profile-add`, in the CLI and the Panel. The refusal itself is unchanged. The usage guide has a new "Separate agent profiles" section for Codex (`CODEX_HOME`) and Claude Code (`CLAUDE_CONFIG_DIR`).
+- Documented how to finish Antigravity's browser-code login in a system terminal when pasting into an app terminal is awkward.
+
 ## [0.4.4]
 
 - Verify selected provider profiles before approving Panel setup, including profiles outside the current allowlist. Verification checks native session metadata and can be repeated after a Panel restart. Approval rechecks the selected accounts and billing eligibility.

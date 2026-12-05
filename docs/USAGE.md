@@ -78,6 +78,25 @@ oksoko config --reserve claude=20 --reserve codex=10
 oksoko config --auto-resume on
 ```
 
+### Separate agent profiles
+
+Oksoko refuses to launch an agent whose own settings contain a command-bearing or billing override. Examples are Codex `notify`, `hooks`, `profiles` or `shell_environment_policy` in `~/.codex/config.toml`, or Claude `hooks`, `env` or `apiKeyHelper` in its user settings. The refusal is intentional and stays in place. Keep your interactive settings and give Oksoko a separate configuration root with its own official login:
+
+```bash
+# Codex: a separate CODEX_HOME
+mkdir -m 700 ~/.codex-oksoko
+CODEX_HOME=~/.codex-oksoko codex login          # or: codex login --device-auth
+oksoko agents profile-add codex-oksoko --provider codex --config-root ~/.codex-oksoko --label "Oksoko" --confirm
+oksoko config --allow claude,codex-oksoko
+
+# Claude Code: a separate CLAUDE_CONFIG_DIR
+mkdir -m 700 ~/.claude-oksoko
+CLAUDE_CONFIG_DIR=~/.claude-oksoko claude       # sign in with /login, then exit
+oksoko agents profile-add claude-oksoko --provider claude --config-root ~/.claude-oksoko --confirm
+```
+
+Copy only settings you want Oksoko to use into the new root; leave out the command-bearing keys. `oksoko agents profile-list` shows each profile's root status, and `oksoko agents inspect <name>` its sign-in and billing evidence. The CLI and Panel refusals point here. Antigravity profiles use `HOME` as their root; see the Antigravity section.
+
 Use `oksoko config --route-named-accounts on` to let `MAX_QUOTA` consider named auth profiles such as `codex-2` when automatically selecting the initial director or an unpinned worker for a new task. Add the profile to the project's allowlist first. The setting is global and defaults to `off`.
 
 Use `oksoko config --cross-account-failover on` to prefer another account of the same agent when a managed launch is denied for quota or a running attempt exhausts its quota. For example, an eligible `codex-2` takes priority over Claude after `codex` runs out. Both accounts must be allowed by the project. The same preference applies when Oksoko prepares a quota handover or selects an account to resume a quota-paused task.
@@ -161,6 +180,8 @@ oksoko agents profile-add agy-2 --provider agy --config-root ~/agy-2 --label "Se
 oksoko config --allow claude,codex,agy,agy-2
 oksoko run --agent agy-2 "Review this project with the second account"
 ```
+
+If the Antigravity login opens a browser page and then asks for a code, finish it in a system terminal when pasting into an app terminal (for example a Panel, IDE or phone terminal) is awkward. Open Terminal, a desktop terminal or an SSH session on the Oksoko host, run the same command (`HOME=~/agy-2 agy`), open the printed URL in any browser, sign in, copy the code and paste it into that terminal. Then exit the CLI and continue with `profile-add` from any terminal. The login state stays under `~/agy-2/.gemini`, so it does not matter which terminal completed it.
 
 The root must be a private directory that does not contain your home directory, a registered project or Oksoko state, and does not overlap `~/.gemini`. Oksoko runs discovery, `/usage` and `/credits` probes and managed turns with `HOME` set to the root and drops explicit `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, so the CLI derives them from the profile home. Your own `~/.gitconfig` and other dotfiles are not visible to that run. A positive credit balance needs its own `oksoko agents billing-ack agy-2 --confirm`.
 

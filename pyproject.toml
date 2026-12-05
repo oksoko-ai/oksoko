@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oksoko"
-version = "0.4.4"
+version = "0.4.5"
 description = "Self-hosted, provider-independent, quota-aware multi-agent orchestration platform."
 readme = "README.md"
 license = { text = "Apache-2.0" }

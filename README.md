@@ -21,7 +21,7 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.4.4 adds explicit profile verification during Panel setup and shows actionable reasons when the Panel refuses a job before launch. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+Version 0.4.5 points refusals of overridden agent settings to a separate agent profile (`oksoko agents profile-add`) in the CLI and the Panel. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
 
 ### New in v0.4
 

@@ -442,8 +442,12 @@ class RC12StabilizationTests(unittest.TestCase):
                 '[features]\ncodex_hooks = true\n',
             ):
                 (home / ".codex" / "config.toml").write_text(bad_toml, encoding="utf-8")
-                with self.assertRaises(PolicyViolationError, msg=f"Codex did not block {bad_toml}"):
+                with self.assertRaises(PolicyViolationError, msg=f"Codex did not block {bad_toml}") as refused:
                     engine.run_managed_task(project_path=self.repo, prompt="x", director_provider="codex")
+                if bad_toml.startswith("notify"):
+                    # The refusal stays, and points to a separate configuration root for Oksoko.
+                    self.assertIn("oksoko agents profile-add", str(refused.exception))
+                    self.assertNotIn("/bin/echo", str(refused.exception))
             (home / ".codex" / "config.toml").unlink()
             (home / ".codex" / "hooks.json").write_text("{}", encoding="utf-8")
             with self.assertRaises(PolicyViolationError):

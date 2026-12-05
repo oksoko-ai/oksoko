@@ -2,7 +2,7 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.4.4 verification scope
+## v0.4.5 verification scope
 
 - **Physical Windows walkthrough deferred.** The offline Windows CI slice covers setup, state ownership, managed processes and Git delivery. Native installation, first-run setup, and user workflows on physical Windows still need a recorded walkthrough.
 - **Physical macOS walkthrough.** The [Apple Silicon field test](docs/RELEASE_V1_CHECKLIST.md#physical-macos-evidence-from-v043) covers v0.4.3. A native Claude Code first-run walkthrough for the updated Panel setup remains open.

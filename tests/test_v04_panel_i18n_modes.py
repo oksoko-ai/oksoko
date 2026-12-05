@@ -210,6 +210,7 @@ class PanelI18nModesTests(unittest.TestCase):
             self.assertEqual(row["id"], job_id)
             self.assertEqual(row["requested_provider"], profile.profile_id)
             self.assertEqual(row["error"], get_catalog(lang)["error.project_provider_settings"])
+            self.assertIn("oksoko agents profile-add", row["error"])
             for private in ("notify", "CODEX_HOME", "/private/custom-command",
                             "private-account@example.invalid", str(config)):
                 self.assertNotIn(private, json.dumps(row))
