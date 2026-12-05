@@ -8,7 +8,7 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-v0.4.5 points agent-setting refusals to separate agent profiles and documents the Antigravity login fallback. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
+v0.4.6 lets the project Panel start write jobs and apply their reviewed deliverables. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
 ## v0.4 — Implemented for 0.4.0
 

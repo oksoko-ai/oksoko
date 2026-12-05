@@ -157,6 +157,8 @@ class TestWebPanel(unittest.TestCase):
             (b" " * (MAX_BODY + 1), 413),
             ('{"prompt":"Read","prompt":"Read again"}', 400),
             (json.dumps({"project_id": self.project.project_id, "prompt": "Read", "mode": "team"}), 400),
+            *((json.dumps({"project_id": self.project.project_id, "prompt": "Read", "scope": scope}), 400)
+              for scope in ("chat_only", "team", "", 1, None)),
             ('{"project_id":"../../tmp","prompt":"Read"}', 400),
             ('{"project_id":"unregistered","prompt":"Read"}', 404),
         ]:
@@ -164,6 +166,22 @@ class TestWebPanel(unittest.TestCase):
         self.assertEqual(self.submit("Read", headers={"Content-Type": "text/plain"})[0], 415)
         self.assertEqual(self.submit("Read", provider="not-allowed")[0], 400)
         self.assertEqual(self.state()["jobs"], [])
+
+    def test_write_jobs_wait_in_their_own_lane(self) -> None:
+        self.assertEqual(self.submit("First read")[0], 202)
+        self.assertTrue(self.launched.wait(timeout=5))
+        body = {"project_id": self.project.project_id, "prompt": "Change a file", "scope": "workspace_write"}
+        with patch("oksoko.web.PanelJobs._dispatch", return_value=None) as dispatch:
+            status, queued, _ = self.request("POST", "/api/jobs", body=json.dumps(body))
+            self.assertEqual(status, 202, queued)
+            until = time.monotonic() + 5
+            while not dispatch.called and time.monotonic() < until:
+                time.sleep(0.02)
+        # The write lane dispatched while the read lane was still busy with its first job.
+        (job,), _ = dispatch.call_args
+        self.assertEqual((job.key, job.scope, job.prompt), (queued["id"], "workspace_write", "Change a file"))
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.release.set()
 
     def test_pending_queue_is_bounded(self) -> None:
         self.assertEqual(self.submit("First job")[0], 202)

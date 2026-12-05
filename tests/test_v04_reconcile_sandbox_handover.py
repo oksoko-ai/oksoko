@@ -239,10 +239,18 @@ class PanelDeliveryTests(OfflineFixture):
         self.assertEqual(self.request(project.project_id, approved)[0], 409)
         self.assertEqual(target.read_text(), "Local changes\n")
         target.write_text("Original\n", encoding="utf-8")
+        self.assertEqual(self.listed(project), [(self.task_id, False)])
         status, applied = self.request(project.project_id, approved)
         self.assertEqual(status, 200, applied)
         self.assertEqual(applied["applied_files"], ["report.txt"])
         self.assertEqual(target.read_text(), "Delivered\n")
+        self.assertEqual(self.listed(project), [(self.task_id, True)])
+
+    def listed(self, project):
+        handler = _PanelHandler.__new__(_PanelHandler)
+        handler.server = self.server
+        items = handler._deliverables_api(project, None)["deliverables"]
+        return [(item["task_id"], item["applied"]) for item in items]
 
 
 class SandboxTests(OfflineFixture):

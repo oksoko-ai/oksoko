@@ -118,7 +118,7 @@ class PanelI18nModesTests(unittest.TestCase):
             status, payload, _ = self.request("GET", f"/api/projects/{project.project_id}", lang=lang)
             self.assertEqual(status, 200, payload)
             self.assertEqual(payload["jobs"], [{
-                "id": job_id, "title": "Inspect the project", "status": "failed",
+                "id": job_id, "title": "Inspect the project", "status": "failed", "scope": "read_only",
                 "requested_provider": self.adapter.name, "updated_at": "2026-05-08T12:00:00Z",
                 "error": get_catalog(lang)["error.project_provider_disabled"],
             }])

@@ -25,8 +25,8 @@ from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
 from oksoko.core import (
-    BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, WorkerUnavailable,
-    parse_mode_prefix,
+    BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, SubtaskSpec,
+    WorkerUnavailable, parse_mode_prefix,
 )
 from oksoko.git_utils import GitError
 from oksoko.models import (
@@ -51,6 +51,20 @@ MAX_BODY = 16_384
 MAX_PROMPT = 2_000
 MAX_WAITING = 8
 ATTEMPT_TIMEOUT = 120
+WRITE_TIMEOUT = 1800
+SUBMISSION_SCOPES = (PermissionScope.READ_ONLY.value, PermissionScope.WORKSPACE_WRITE.value)
+# A Panel write job is a TEAM: one worker edits an isolated worktree, and the read-only coordinator reports.
+WRITE_COORDINATOR_PROMPT = (
+    "Review the worker's verified deliverable and summarize the result for the owner. Write in the language "
+    "of the owner's request. Say plainly which files changed and what, or that nothing changed. If the request "
+    "asked for something the worker could not do, such as starting a server, say so and tell the owner how to "
+    "do it themselves. Do not edit any files. The owner reviews and applies the deliverable in the Panel."
+)
+WRITE_WORKER_NOTE = (
+    "\n\nWork on the project's files only. Do not install dependencies, start servers, or copy environment "
+    "files such as .env.local into the checkout: the run ends when you finish, so nothing stays running for the "
+    "owner, and generated or sensitive files block the deliverable."
+)
 RECENT_LIMIT = 25
 OPEN_STATUSES = [TaskStatus.PENDING, TaskStatus.LEASED, TaskStatus.RUNNING,
                  TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED, TaskStatus.NEEDS_REVIEW]
@@ -120,6 +134,11 @@ class Submission:
     project_id: str
     prompt: str
     provider: str | None = None
+    scope: str = PermissionScope.READ_ONLY.value
+
+    @property
+    def writes(self) -> bool:
+        return self.scope == PermissionScope.WORKSPACE_WRITE.value
 
 
 def _text(value: str | None, limit: int = 240) -> str:
@@ -138,6 +157,7 @@ def _task_payload(task: TaskRecord) -> dict[str, Any]:
         "result": _text(task.result_summary, 8_000),
         "error": _text(task.error_message, 1_000),
         "provider": _text(task.assigned_provider),
+        "scope": task.permission_scope.value,
         "updated_at": task.updated_at,
         "next_retry_at": task.next_retry_at,
     }
@@ -167,40 +187,80 @@ def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _delivery_applied(engine: OksokoEngine, project: ProjectRecord, item: dict[str, Any]) -> bool:
+    """Whether an application receipt covers this manifest, matching the store's replay check."""
+    events = engine.store.list_events(project_id=project.project_id, event_type="deliverable.applied",
+                                      task_id=item["task_id"], limit=20)
+    for event in events:
+        payload = event["payload"]
+        previous = payload.get("manifest_sha256") if isinstance(payload, dict) else None
+        if previous is None or previous == item["manifest_sha256"]:
+            return True
+    return False
+
+
 class PanelJobs:
-    """Bounded FIFO for submissions that have yet to enter the engine."""
+    """Bounded FIFO lanes for submissions that have yet to enter the engine.
+
+    Read-only jobs and write jobs wait in separate lanes, so a long write job never holds up a short read.
+    """
 
     def __init__(self, engine: OksokoEngine) -> None:
         self.engine = engine
         self.waiting: deque[Submission] = deque()
+        self.write_waiting: deque[Submission] = deque()
         self.active: Submission | None = None
+        self.write_active: Submission | None = None
         self.failures: deque[tuple[str, dict[str, Any], str]] = deque(maxlen=RECENT_LIMIT)
         self.changed = threading.Condition()
         self.quota_refresh = threading.Lock()
         self.closing = False
         self.worker = threading.Thread(target=self._work, name="oksoko-web-jobs")
+        self.write_worker = threading.Thread(target=self._work, args=(True,), name="oksoko-web-writes")
         self.worker.start()
+        self.write_worker.start()
 
-    def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None) -> str:
+    def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
+               scope: str = PermissionScope.READ_ONLY.value) -> str:
+        job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope)
         with self.changed:
-            if self.closing or len(self.waiting) >= MAX_WAITING:
+            lane = self.write_waiting if job.writes else self.waiting
+            if self.closing or len(lane) >= MAX_WAITING:
                 raise RequestError(503, "error.queue_full")
-            key = f"web-{uuid.uuid4().hex}"
-            self.waiting.append(Submission(key, project.project_id, prompt, provider))
-            self.changed.notify()
-            return key
+            lane.append(job)
+            self.changed.notify_all()
+            return job.key
 
     def stop_accepting(self) -> None:
         with self.changed:
             self.closing = True
             self.waiting.clear()
+            self.write_waiting.clear()
             self.changed.notify_all()
+
+    def join(self) -> None:
+        self.worker.join()
+        self.write_worker.join()
 
     def _dispatch(self, job: Submission) -> str | None:
         try:
             project = self.engine.store.get_project(job.project_id)
             if project is None:
                 return "error.project_removed"
+            if job.writes:
+                self.engine.run_managed_task(
+                    project_path=Path(project.canonical_path), prompt=WRITE_COORDINATOR_PROMPT,
+                    expected_project_id=job.project_id,
+                    director_provider=job.provider,
+                    permission_scope=PermissionScope.WORKSPACE_WRITE,
+                    subtasks=[SubtaskSpec(
+                        description=job.prompt + WRITE_WORKER_NOTE,
+                        permission_scope=PermissionScope.WORKSPACE_WRITE, timeout_seconds=WRITE_TIMEOUT,
+                    )],
+                    timeout_seconds=WRITE_TIMEOUT, idempotency_key=job.key,
+                    allow_paid_api_fallback=False,
+                )
+                return None
             self.engine.run_managed_task(
                 project_path=Path(project.canonical_path), prompt=job.prompt,
                 expected_project_id=job.project_id,
@@ -225,33 +285,34 @@ class PanelJobs:
             return "error.project_failed"
         return None
 
-    def _work(self) -> None:
+    def _work(self, writes: bool = False) -> None:
+        lane = self.write_waiting if writes else self.waiting
+        attribute = "write_active" if writes else "active"
         while True:
             with self.changed:
-                self.changed.wait_for(lambda: self.closing or self.waiting)
+                self.changed.wait_for(lambda: self.closing or lane)
                 if self.closing:
                     return
-                job = self.waiting.popleft()
-                self.active = job
+                job = lane.popleft()
+                setattr(self, attribute, job)
             error = self._dispatch(job)
             with self.changed:
                 if error:
                     failure = self._submission_payload(job, "failed")
                     failure.update(requested_provider=_text(job.provider) or None, updated_at=utc_now_iso())
                     self.failures.appendleft((job.project_id, failure, error))
-                self.active = None
+                setattr(self, attribute, None)
                 self.changed.notify_all()
 
     @staticmethod
     def _submission_payload(job: Submission, status: str) -> dict[str, Any]:
-        return {"id": job.key, "title": _text(job.prompt), "status": status, "error": ""}
+        return {"id": job.key, "title": _text(job.prompt), "status": status, "error": "", "scope": job.scope}
 
     def state(self, project: ProjectRecord, *, expert: bool = False, lang: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
         with self.changed:
-            submissions = []
-            if self.active and self.active.project_id == project.project_id:
-                submissions.append(self._submission_payload(self.active, "starting"))
-            submissions.extend(self._submission_payload(job, "queued") for job in self.waiting
+            submissions = [self._submission_payload(job, "starting") for job in (self.active, self.write_active)
+                           if job and job.project_id == project.project_id]
+            submissions.extend(self._submission_payload(job, "queued") for job in (*self.waiting, *self.write_waiting)
                                if job.project_id == project.project_id)
             failures = [(job, error) for project_id, job, error in self.failures if project_id == project.project_id]
 
@@ -443,7 +504,7 @@ class PanelServer(http.server.ThreadingHTTPServer):
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
             if jobs is not None:
-                jobs.worker.join()
+                jobs.join()
 
 
 class _PanelHandler(http.server.BaseHTTPRequestHandler):
@@ -529,13 +590,20 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 items = engine.list_deliverables(
                     project_path, expected_project_id=project.project_id, include_manifest=True,
                 )
-                return {"project_id": project.project_id, "deliverables": [_deliverable_payload(item) for item in items]}
+                deliverables = [_deliverable_payload(item) for item in items]
+                for item in deliverables:
+                    if item["verified"]:
+                        item["applied"] = _delivery_applied(engine, project, item)
+                return {"project_id": project.project_id, "deliverables": deliverables}
             item = engine.inspect_deliverable(project_path, task_id, expected_project_id=project.project_id)
         except (StoreError, PolicyViolationError) as exc:
             raise RequestError(404, "error.deliverable_missing") from exc
         except (GitError, OSError, ValueError) as exc:
             raise RequestError(409, "error.deliverable_unverified") from exc
-        return {"project_id": project.project_id, **_deliverable_payload(item)}
+        payload = _deliverable_payload(item)
+        if payload["verified"]:
+            payload["applied"] = _delivery_applied(engine, project, payload)
+        return {"project_id": project.project_id, **payload}
 
     def _apply_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
         data = self._read_json()
@@ -577,10 +645,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(400, "error.object")
         return data
 
-    def _read_submission(self) -> tuple[ProjectRecord, str, str | None]:
+    def _read_submission(self) -> tuple[ProjectRecord, str, str | None, str]:
         data = self._read_json()
-        if (data.keys() not in ({"project_id", "prompt"}, {"project_id", "prompt", "provider"})
-                or not all(isinstance(value, str) for value in data.values())):
+        if (not {"project_id", "prompt"} <= data.keys() <= {"project_id", "prompt", "provider", "scope"}
+                or not all(isinstance(value, str) for value in data.values())
+                or data.get("scope", SUBMISSION_SCOPES[0]) not in SUBMISSION_SCOPES):
             raise RequestError(400, "error.submission")
         prompt = data["prompt"]
         if (len(prompt) > MAX_PROMPT or not parse_mode_prefix(prompt, explicit_mode=Mode.SOLO)[1]
@@ -593,7 +662,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         provider = data.get("provider")
         if provider is not None and provider not in project.allowed_providers:
             raise RequestError(400, "error.provider_not_allowed")
-        return project, prompt.strip(), provider
+        return project, prompt.strip(), provider, data.get("scope", SUBMISSION_SCOPES[0])
 
     def _chat_api(self) -> tuple[int, dict[str, Any]]:
         service = self.server.conversations
@@ -801,8 +870,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         project = self._project(data["project_id"])
                 status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
             elif self.command == "POST" and self.path == "/api/jobs":
-                project, prompt, provider = self._read_submission()
-                key = self.server.jobs.submit(project, prompt, provider)
+                project, prompt, provider, scope = self._read_submission()
+                key = self.server.jobs.submit(project, prompt, provider, scope)
                 status, payload = 202, {"id": key, "status": "queued"}
             elif self.command == "GET" and self.path == "/api/projects":
                 projects = self.server.jobs.engine.store.list_projects()

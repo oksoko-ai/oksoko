@@ -146,6 +146,7 @@ class DeliveryPreviewTests(unittest.TestCase):
         self.assertTrue(detail["verified"])
         self.assertEqual(detail["task_id"], self.task_id)
         self.assertEqual(detail["manifest_sha256"], digest)
+        self.assertFalse(detail["applied"])
         self.assertEqual(detail["base_ref"], head.decode().strip())
         self.assertEqual(detail["diff_summary"], {"added": 1, "modified": 1, "deleted": 1})
         self.assertEqual({entry["path"]: entry["status"] for entry in detail["files"]},

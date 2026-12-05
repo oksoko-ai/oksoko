@@ -2,6 +2,10 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.6]
+
+- The project Panel can start write jobs. A write job runs as a TEAM with one worker in an isolated Git worktree and a read-only coordinator, with a 30-minute limit, in its own queue lane. The new "Pending changes" section lists verified deliverables from Panel, Telegram and CLI write jobs, shows their files and applies one after explicit confirmation with its manifest digest.
+
 ## [0.4.5]
 
 - Refusals for agent settings with command-bearing or billing overrides (for example Codex `notify`) now point to a separate configuration root registered with `oksoko agents profile-add`, in the CLI and the Panel. The refusal itself is unchanged. The usage guide has a new "Separate agent profiles" section for Codex (`CODEX_HOME`) and Claude Code (`CLAUDE_CONFIG_DIR`).

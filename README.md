@@ -21,7 +21,7 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.4.5 points refusals of overridden agent settings to a separate agent profile (`oksoko agents profile-add`) in the CLI and the Panel. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+Version 0.4.6 lets the project Panel start write jobs in an isolated worktree and apply their reviewed changes after confirmation. See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
 
 ### New in v0.4
 
@@ -39,7 +39,7 @@ Version 0.4.5 points refusals of overridden agent settings to a separate agent p
 
 ### New in v0.3
 
-- Run `oksoko web` to open a local panel with persistent conversations, read-only jobs, provider quota, and an optional server folder for project context.
+- Run `oksoko web` to open a local panel with persistent conversations, read-only and reviewed write jobs, provider quota, and an optional server folder for project context.
 - Choose Analysis, Auto, Council, Court, Tournament, Shadow Agent, or one-time Autopilot. Oksoko filters and snapshots the selected folder before passing its contents to the job.
 - Eligible panel jobs can use comparable verified outcomes and elapsed time for agent selection. With insufficient evidence, Oksoko falls back to quota-based routing.
 - CLI TEAM write deliveries report the worker's test outcome as unverified. Review the delivery digest and run your own checks before applying it.

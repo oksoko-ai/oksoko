@@ -143,10 +143,11 @@ class PermissionParityTests(unittest.TestCase):
         return store.job(job_id), dispatched
 
     @staticmethod
-    def panel_project(engine, project, text, provider):
+    def panel_project(engine, project, text, provider, scope=READ):
         # Dispatch the same queued submission as the panel worker without a socket or a scheduler.
         jobs = SimpleNamespace(engine=engine)
-        return PanelJobs._dispatch(jobs, Submission(f"panel-{uuid4().hex}", project.project_id, text, provider))
+        return PanelJobs._dispatch(jobs, Submission(f"panel-{uuid4().hex}", project.project_id, text, provider,
+                                                    scope.value))
 
     def panel_work(self, engine, project, text, **extra):
         service = WorkService(ConversationService(engine), start=False)
@@ -219,7 +220,7 @@ class PermissionParityTests(unittest.TestCase):
         self.assertIsNone(engine.store.get_lease(project.project_id))
 
     def test_write_team_director_is_read_only_and_worker_writes_only_in_worktree(self):
-        for surface in ("CLI", "Telegram", "MCP"):
+        for surface in ("CLI", "Telegram", "Panel project", "MCP"):
             with self.subTest(surface=surface):
                 director = FakeAdapter("primary")
                 director._caps = replace(director.capabilities(), file_editing=CapabilitySupport.UNSUPPORTED)
@@ -235,6 +236,8 @@ class PermissionParityTests(unittest.TestCase):
                 elif surface == "Telegram":
                     _, codes = self.telegram(engine, project, "SOLO: Write fixture", director.name, scope=WRITE)
                     self.assertEqual(codes, [0])
+                elif surface == "Panel project":
+                    self.assertIsNone(self.panel_project(engine, project, "Write fixture", director.name, WRITE))
                 else:
                     server = self.mcp(engine, project, "--allow-write", "--allow-workspace-write")
                     ok, session = self.register(server, director.name, WRITE)

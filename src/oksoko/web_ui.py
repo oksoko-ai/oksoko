@@ -34,10 +34,15 @@ HTML = localize_html("""<!doctype html>
             <label for="provider" data-i18n="panel.starting_agent">{{panel.starting_agent}}</label>
             <select id="provider"></select>
           </div>
-          <label for="prompt" data-i18n="panel.read_only_job">{{panel.read_only_job}}</label>
-          <textarea id="prompt" required maxlength="2000" rows="4" data-i18n-placeholder="panel.project_prompt" placeholder="{{panel.project_prompt}}"></textarea>
+          <fieldset id="scope">
+            <legend data-i18n="panel.job_kind">{{panel.job_kind}}</legend>
+            <label><input type="radio" name="scope" value="read_only" checked> <span data-i18n="panel.read_only_job">{{panel.read_only_job}}</span></label>
+            <label><input type="radio" name="scope" value="workspace_write"> <span data-i18n="panel.write_job">{{panel.write_job}}</span></label>
+          </fieldset>
+          <textarea id="prompt" required maxlength="2000" rows="4" aria-labelledby="scope" data-i18n-placeholder="panel.project_prompt" placeholder="{{panel.project_prompt}}"></textarea>
           <button id="submit" data-i18n="panel.queue_job">{{panel.queue_job}}</button>
-          <p data-i18n="panel.queue_help">{{panel.queue_help}}</p>
+          <p id="read-help" data-i18n="panel.queue_help">{{panel.queue_help}}</p>
+          <p id="write-help" hidden data-i18n="panel.write_help">{{panel.write_help}}</p>
           <p id="queue-message" role="status"></p>
         </form>
       </section>
@@ -45,6 +50,11 @@ HTML = localize_html("""<!doctype html>
         <h2 id="jobs-title"><span data-i18n="panel.project_jobs">{{panel.project_jobs}}</span></h2>
         <p id="queue-state"></p>
         <div id="jobs"></div>
+      </section>
+      <section id="deliverables-section" aria-labelledby="deliverables-title" hidden>
+        <h2 id="deliverables-title"><span data-i18n="panel.deliverables">{{panel.deliverables}}</span></h2>
+        <p id="deliverable-message" role="status"></p>
+        <div id="deliverables"></div>
       </section>
       <section aria-labelledby="quota-title" data-expert hidden>
         <div class="quota-heading">
@@ -91,6 +101,13 @@ details { border-top: 1px solid var(--rule); padding: .65rem 0; }
 .status { color: var(--accent); font-weight: 650; margin-right: .45rem; }
 pre { margin: .5rem 0; padding: .75rem; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--paper); border-radius: .3rem; }
 ul { margin: .5rem 0; padding-left: 1.2rem; overflow-wrap: anywhere; }
+fieldset { border: 0; margin: .45rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; }
+legend { font-weight: 650; padding: 0; margin-bottom: .3rem; }
+fieldset label { font-weight: 500; display: flex; align-items: center; gap: .4rem; }
+fieldset input { width: auto; margin: 0; }
+.badge { color: var(--attention); font-size: .85em; margin-left: .45rem; }
+#deliverable-message { color: var(--attention); }
+#deliverable-message:empty { display: none; }
 """
 
 JS = """
@@ -111,6 +128,10 @@ const quotas = element('quotas');
 const quotaRefresh = element('quota-refresh');
 const quotaMessage = element('quota-message');
 const queueMessage = element('queue-message');
+const deliverables = element('deliverables');
+const deliverableMessage = element('deliverable-message');
+const scopeInputs = Array.from(document.querySelectorAll('input[name="scope"]'));
+let deliveryKey = null;
 const active = new Set(['starting', 'leased', 'running']);
 const waiting = new Set(['queued', 'pending', 'paused_quota', 'blocked', 'needs_review']);
 let token = '';
@@ -187,6 +208,7 @@ function render(state) {
     row.open = opened.has(job.id);
     const summary = node('summary', '');
     summary.append(node('span', t('status.' + job.status, {}, t('status.unknown')), 'status'), job.title || job.id);
+    if (job.scope === 'workspace_write') summary.append(node('span', t('panel.write_badge'), 'badge'));
     row.append(summary);
     const metadata = [localDate(job.updated_at)];
     if (job.requested_provider !== undefined) {
@@ -204,6 +226,83 @@ function render(state) {
     jobs.append(row);
   }
   renderQuotas(state);
+  // Deliverables are verified on disk, so list them again only when a job finishes or starts.
+  const key = projects.value + '|' + finished.map(job => job.id + job.status).join(',') + '|' + running.length;
+  if (key !== deliveryKey) {
+    deliveryKey = key;
+    void loadDeliverables(generation);
+  }
+}
+
+function selectedScope() {
+  return scopeInputs.find(input => input.checked)?.value || 'read_only';
+}
+
+function showScope() {
+  const writes = selectedScope() === 'workspace_write';
+  element('read-help').hidden = writes;
+  element('write-help').hidden = !writes;
+  prompt.placeholder = t(writes ? 'panel.write_prompt' : 'panel.project_prompt');
+}
+
+async function loadDeliverables(current) {
+  const project = projects.value;
+  if (!project || !token) return;
+  try {
+    const data = await request('/api/projects/' + encodeURIComponent(project) + '/deliverables');
+    if (current !== generation || project !== projects.value) return;
+    renderDeliverables(project, data.deliverables || []);
+  } catch (error) {
+    if (current === generation) deliverableMessage.textContent = error.message;
+  }
+}
+
+function renderDeliverables(project, items) {
+  const pending = items.filter(item => !item.applied).reverse();
+  element('deliverables-section').hidden = !items.length;
+  deliverables.replaceChildren();
+  if (!pending.length) deliverables.append(node('p', t('panel.deliverables_empty')));
+  for (const item of pending) {
+    const row = node('details', '');
+    const summary = node('summary', '');
+    summary.append(node('span', item.verified ? localDate(item.created_at) : t('panel.deliverable_unverified'), 'status'),
+      item.branch_name || item.task_id);
+    row.append(summary);
+    if (!item.verified) {
+      deliverables.append(row);
+      continue;
+    }
+    const counts = item.diff_summary;
+    row.append(node('p', t('panel.deliverable_files', {
+      count: item.file_count, added: counts.added, modified: counts.modified, deleted: counts.deleted,
+    })));
+    const list = node('ul', '');
+    for (const file of item.files) list.append(node('li', file.status + ' · ' + file.path));
+    row.append(list);
+    if (item.skipped_sensitive_files.length) {
+      row.append(node('p', t('panel.deliverable_skipped', {files: item.skipped_sensitive_files.join(', ')})));
+    }
+    const apply = node('button', t('panel.deliverable_apply'));
+    apply.type = 'button';
+    apply.addEventListener('click', async () => {
+      if (!confirm(t('panel.deliverable_apply_confirm', {count: item.file_count}))) return;
+      const current = generation;
+      apply.disabled = true;
+      deliverableMessage.textContent = '';
+      try {
+        const result = await request('/api/projects/' + encodeURIComponent(project) + '/deliverables/'
+          + encodeURIComponent(item.task_id) + '/apply', {confirm: true, manifest_sha256: item.manifest_sha256});
+        if (current !== generation) return;
+        deliverableMessage.textContent = t('panel.deliverable_applied', {count: result.applied_count});
+        await loadDeliverables(current);
+      } catch (error) {
+        if (current === generation) deliverableMessage.textContent = error.message;
+        apply.disabled = false;
+      }
+    });
+    row.append(apply);
+    deliverables.append(row);
+  }
 }
 
 function renderQuotas(state) {
@@ -247,6 +346,10 @@ function selectProject() {
   renderedState = null;
   jobs.replaceChildren();
   quotas.replaceChildren();
+  deliverables.replaceChildren();
+  deliverableMessage.textContent = '';
+  element('deliverables-section').hidden = true;
+  deliveryKey = null;
   element('project-expert').replaceChildren();
   element('queue-state').textContent = '';
   element('quota-status').textContent = t('panel.loading_quota');
@@ -303,6 +406,8 @@ function redrawPreferences() {
     element('project-path').textContent = t('panel.empty_projects');
   }
   previousState = '';
+  deliveryKey = null;
+  showScope();
   if (renderedState) render(renderedState);
   void refresh(generation);
 }
@@ -326,8 +431,11 @@ lock.addEventListener('click', () => {
   catalog = [];
   previousState = '';
   renderedState = null;
+  deliveryKey = null;
+  element('deliverables-section').hidden = true;
   for (const item of [jobs, quotas, projects, provider, element('project-path'), element('queue-state'),
-                      element('project-expert'), notice, queueMessage, quotaMessage]) item.replaceChildren();
+                      element('project-expert'), notice, queueMessage, quotaMessage, deliverables,
+                      deliverableMessage]) item.replaceChildren();
   prompt.value = '';
   panel.hidden = true;
   lock.hidden = true;
@@ -359,10 +467,13 @@ queue.addEventListener('submit', async event => {
   event.preventDefault();
   const current = generation;
   const text = prompt.value;
+  const scope = selectedScope();
+  if (scope === 'workspace_write' && !confirm(t('panel.write_confirm'))) return;
   queueMessage.textContent = '';
   submit.disabled = true;
   try {
     const job = {project_id: projects.value, prompt: text};
+    if (scope === 'workspace_write') job.scope = scope;
     if (panelLocale.expert && provider.value) job.provider = provider.value;
     await request('/api/jobs', job);
     if (current !== generation) return;
@@ -374,6 +485,7 @@ queue.addEventListener('submit', async event => {
     submit.disabled = false;
   }
 });
+for (const input of scopeInputs) input.addEventListener('change', showScope);
 """.encode("utf-8")
 
 PANEL_ASSETS = {
