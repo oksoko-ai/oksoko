@@ -2,6 +2,10 @@
 
 Notable changes to Oksoko are documented here.
 
+## [Unreleased]
+
+- Fixed a macOS-only failure of every managed task after the agent CLI exited: the process start gate, which runs as its own `python -I -c` interpreter, called `strip_free_tier_credentials`, a name that exists only in `oksoko.platform`. Its `/bin/ps` group check now gets a minimal explicit environment (`PATH=/usr/bin:/bin`, `LC_ALL=C`), so no credentials reach the child. A new test checks every separate-interpreter code string for undefined names and runs the gate's macOS branch on Linux.
+
 ## [0.4.2]
 
 - Windows deliverable restore staging preserves inherited repository DACLs on Python 3.12+.

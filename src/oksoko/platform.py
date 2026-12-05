@@ -68,6 +68,8 @@ def compare_process_identity(recorded: str | None, current: str | None) -> Proce
 
 
 # If the supervisor dies before registration, closing the pipe aborts startup.
+# The gate runs as a separate `python -I -c` interpreter: it must stay self-contained and
+# never reference names from this module (tests/test_start_gate_script.py checks this).
 _START_GATE = """
 import os
 import signal
@@ -139,7 +141,8 @@ def group_has_members():
         result = subprocess.run(
             ["/bin/ps", "-axo", "pid=,pgid=,stat="], stdin=subprocess.DEVNULL, capture_output=True, text=True,
             start_new_session=True, check=True, timeout=1,
-            env=strip_free_tier_credentials({**os.environ, "LC_ALL": "C"}),
+            # The gate runs as its own interpreter: give ps a minimal environment, no inherited credentials.
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError):
         return True
