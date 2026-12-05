@@ -2,9 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
-## [Unreleased]
+## [0.4.3]
 
 - Fixed a macOS-only failure of every managed task after the agent CLI exited: the process start gate, which runs as its own `python -I -c` interpreter, called `strip_free_tier_credentials`, a name that exists only in `oksoko.platform`. Its `/bin/ps` group check now gets a minimal explicit environment (`PATH=/usr/bin:/bin`, `LC_ALL=C`), so no credentials reach the child. A new test checks every separate-interpreter code string for undefined names and runs the gate's macOS branch on Linux.
+- Added bounded concurrent read-only execution on the same project (`SHARED_READ_DIRECTOR = "shared_read_pool"`) for both CLI `oksoko run --scope read_only` / `chat_only` and MCP External Director read-only jobs, preserving strict mutual exclusion with `workspace_write` / `deliverable-restore` / exclusive directors and keeping SQLite at schema 7.
+- Added headless read-only and chat-only prompt guidance for native Antigravity (`agy`) runs so `--sandbox --mode plan` uses built-in read-only file/search tools instead of requesting interactive shell commands, without loosening sandbox flags or mutating stored task descriptions.
 
 ## [0.4.2]
 

@@ -114,6 +114,7 @@ SCHEMA_VERSION = 7
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
 EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
+SHARED_READ_DIRECTOR = "shared_read_pool"
 
 SCHEMA_SQL = """
 
@@ -721,21 +722,28 @@ class StateStore:
         project_id: str,
         expected_session_id: str,
         expected_fencing_token: int,
+        *,
+        require_exclusive: bool = False,
     ) -> None:
         sess = tx.execute(
-            "SELECT role, status FROM sessions WHERE session_id = ? AND project_id = ?",
+            "SELECT role, status, parent_session_id, permission_scope FROM sessions WHERE session_id = ? AND project_id = ?",
             (expected_session_id, project_id),
         ).fetchone()
         if not sess or sess["role"] != Role.DIRECTOR.value or sess["status"] != "active":
             raise FencingTokenError(f"Session {expected_session_id} is not an active DIRECTOR")
         lease = tx.execute(
-            "SELECT session_id, fencing_token, active FROM leases WHERE project_id = ?",
+            "SELECT session_id, provider, fencing_token, active FROM leases WHERE project_id = ?",
             (project_id,),
         ).fetchone()
         if (
             not lease
             or int(lease["active"]) != 1
-            or lease["session_id"] != expected_session_id
+            or (
+                lease["provider"] == SHARED_READ_DIRECTOR
+                and (require_exclusive or sess["parent_session_id"] != lease["session_id"]
+                     or sess["permission_scope"] not in (PermissionScope.READ_ONLY.value, PermissionScope.CHAT_ONLY.value))
+            )
+            or (lease["provider"] != SHARED_READ_DIRECTOR and lease["session_id"] != expected_session_id)
             or int(lease["fencing_token"]) != expected_fencing_token
         ):
             raise FencingTokenError(
@@ -752,12 +760,15 @@ class StateStore:
                for row in (task, parent)):
             raise TaskCanceledError(f"Task {task['task_id']} is canceled")
 
-    def _verify_execution_session_tx(self, tx: sqlite3.Connection, session_id: str) -> sqlite3.Row:
+    def _verify_execution_session_tx(
+        self, tx: sqlite3.Connection, session_id: str, *, require_exclusive: bool = False,
+    ) -> sqlite3.Row:
         session = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         if not session or session["status"] != "active":
             raise FencingTokenError(f"Execution session {session_id} is inactive")
         director_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session_id
-        self._verify_fencing_tx(tx, session["project_id"], director_id, session["fencing_token"])
+        self._verify_fencing_tx(tx, session["project_id"], director_id, session["fencing_token"],
+                                require_exclusive=require_exclusive)
         return session
 
     @staticmethod
@@ -782,6 +793,73 @@ class StateStore:
         if identity is ProcessIdentity.REUSED:
             return True, "owner_pid_reused_or_rebooted"
         return False, "alive" if identity is ProcessIdentity.MATCH else "owner_identity_uncertain"
+
+    @staticmethod
+    def _active_shared_read_members(conn: sqlite3.Connection, pool_id: str) -> list[sqlite3.Row]:
+        return conn.execute(
+            """SELECT * FROM sessions WHERE parent_session_id = ? AND role = 'director' AND status = 'active'
+               ORDER BY created_at, session_id""",
+            (pool_id,),
+        ).fetchall()
+
+    def _shared_read_owners(
+        self, conn: sqlite3.Connection, pool_id: str, pid_alive_fn: Callable[[int | None], bool],
+    ) -> tuple[list[sqlite3.Row], list[tuple[sqlite3.Row, str]]]:
+        live = []
+        stale = []
+        for member in self._active_shared_read_members(conn, pool_id):
+            is_stale, reason = self._is_lease_stale(member, pid_alive_fn)
+            if is_stale:
+                stale.append((member, reason))
+            else:
+                live.append(member)
+        return live, stale
+
+    @staticmethod
+    def _set_shared_read_owner_tx(
+        tx: sqlite3.Connection, pool_id: str, pid: int | None, start_id: str | None, now: str,
+    ) -> None:
+        tx.execute("UPDATE leases SET pid = ?, owner_pid = ?, owner_start_id = ? WHERE session_id = ?",
+                   (pid, pid, start_id, pool_id))
+        tx.execute("UPDATE sessions SET pid = ?, owner_pid = ?, owner_start_id = ?, updated_at = ? WHERE session_id = ?",
+                   (pid, pid, start_id, now, pool_id))
+
+    @staticmethod
+    def _close_shared_read_pool_tx(tx: sqlite3.Connection, pool_id: str, status: str, now: str) -> None:
+        tx.execute("UPDATE sessions SET status = ?, child_pid = NULL, updated_at = ? WHERE session_id = ?",
+                   (status, now, pool_id))
+        tx.execute("UPDATE leases SET active = 0, child_pid = NULL WHERE session_id = ?", (pool_id,))
+
+    @staticmethod
+    def _shared_read_owner_matches(lease: sqlite3.Row, member: sqlite3.Row) -> bool:
+        return (lease["owner_pid"] == member["owner_pid"]
+                and lease["owner_start_id"] == member["owner_start_id"])
+
+    def _reclaim_shared_read_members_tx(
+        self, tx: sqlite3.Connection, lease: sqlite3.Row, stale: list[tuple[sqlite3.Row, str]], now: str,
+    ) -> list[str]:
+        orphans = []
+        for member, reason in stale:
+            orphans.extend(self._reclaim_session_orphans_tx(
+                tx, lease["project_id"], member["session_id"], now, reason, verify_only=True,
+            ))
+        return orphans
+
+    def _stop_stale_director_groups(
+        self, conn: sqlite3.Connection, lease: sqlite3.Row,
+        pid_alive_fn: Callable[[int | None], bool], *, allow_live_siblings: bool,
+    ) -> bool:
+        if lease["provider"] == SHARED_READ_DIRECTOR:
+            live, stale = self._shared_read_owners(conn, lease["session_id"], pid_alive_fn)
+            if live and not allow_live_siblings:
+                return False
+            for member, _ in stale:
+                self._stop_session_groups(conn, member["session_id"], workers_only=True)
+            return bool(stale) or not any(self._shared_read_owner_matches(lease, member) for member in live)
+        if self._is_lease_stale(lease, pid_alive_fn)[0]:
+            self._stop_session_groups(conn, lease["session_id"])
+            return True
+        return False
 
     @staticmethod
     def _stop_attempt_group(attempt: sqlite3.Row, grace_seconds: float, *, verify_only: bool = False) -> None:
@@ -822,11 +900,14 @@ class StateStore:
         if failure is not None:
             raise failure
 
-    def _stop_session_groups(self, conn: sqlite3.Connection, session_id: str) -> None:
+    def _stop_session_groups(
+        self, conn: sqlite3.Connection, session_id: str, *, workers_only: bool = False,
+    ) -> None:
         attempts = conn.execute(
             """SELECT a.* FROM attempts a JOIN sessions s ON s.session_id = a.session_id
-               WHERE (s.session_id = ? OR s.parent_session_id = ?) AND a.status = 'running'""",
-            (session_id, session_id),
+               WHERE (s.session_id = ? OR (s.parent_session_id = ? AND (NOT ? OR s.role = 'worker')))
+                 AND a.status = 'running'""",
+            (session_id, session_id, workers_only),
         ).fetchall()
         self._stop_attempt_groups(attempts, 0.5)
 
@@ -1051,7 +1132,8 @@ class StateStore:
     ) -> bool:
         """Check for a receipt or record a committed restore under the current fence."""
         with self.transaction() as tx:
-            self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token)
+            self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
+                                    require_exclusive=True)
             rows = tx.execute(
                 """SELECT payload_json FROM events
                    WHERE project_id = ? AND task_id = ? AND event_type = 'deliverable.applied'""",
@@ -1433,6 +1515,83 @@ class StateStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _insert_director_tx(
+        tx: sqlite3.Connection, session_id: str, project_id: str, provider: str,
+        mode: Mode, permission_scope: PermissionScope, fencing_token: int,
+        owner_pid: int, owner_start_id: str | None, now: str, *, parent_session_id: str | None = None,
+    ) -> None:
+        tx.execute(
+            """INSERT INTO sessions(
+                session_id, project_id, provider, role, mode, parent_session_id, delegation_depth,
+                fencing_token, status, pid, owner_pid, owner_start_id, child_pid, created_at, updated_at,
+                permission_scope
+            ) VALUES (?, ?, ?, 'director', ?, ?, 0, ?, 'active', ?, ?, ?, NULL, ?, ?, ?)""",
+            (session_id, project_id, provider, mode.value, parent_session_id, fencing_token,
+             owner_pid, owner_pid, owner_start_id, now, now, permission_scope.value),
+        )
+
+    @staticmethod
+    def _activate_lease_tx(
+        tx: sqlite3.Connection, project_id: str, session_id: str, provider: str, fencing_token: int,
+        owner_pid: int, owner_start_id: str | None, now: str, expires: str,
+    ) -> None:
+        tx.execute(
+            """
+            INSERT INTO leases(
+                project_id, session_id, provider, fencing_token, pid,
+                owner_pid, owner_start_id, child_pid, heartbeat_at,
+                acquired_at, expires_at, active
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1)
+            ON CONFLICT(project_id) DO UPDATE SET
+                session_id = excluded.session_id,
+                provider = excluded.provider,
+                fencing_token = excluded.fencing_token,
+                pid = excluded.pid,
+                owner_pid = excluded.owner_pid,
+                owner_start_id = excluded.owner_start_id,
+                child_pid = NULL,
+                heartbeat_at = excluded.heartbeat_at,
+                acquired_at = excluded.acquired_at,
+                expires_at = excluded.expires_at,
+                active = 1
+            """,
+            (
+                project_id,
+                session_id,
+                provider,
+                fencing_token,
+                owner_pid,
+                owner_pid,
+                owner_start_id,
+                now,
+                now,
+                expires,
+            ),
+        )
+
+    @staticmethod
+    def _project_lease_row(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row | None:
+        return conn.execute(
+            """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
+               LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ?""",
+            (project_id,),
+        ).fetchone()
+
+    def _prepare_director_acquisition(
+        self, project_id: str, pid_alive_fn: Callable[[int | None], bool],
+        *, reclaim_stale: bool, shared_read: bool,
+    ) -> None:
+        conn = self._connect()
+        try:
+            self._verify_project_identity_tx(conn, project_id, record=False)
+            incumbent = self._project_lease_row(conn, project_id)
+            if reclaim_stale and incumbent and incumbent["active"]:
+                self._stop_stale_director_groups(conn, incumbent, pid_alive_fn, allow_live_siblings=shared_read)
+        finally:
+            conn.close()
+
     def create_director_session(
         self,
         project_id: str,
@@ -1446,6 +1605,8 @@ class StateStore:
         reclaim_stale: bool = True,
     ) -> SessionRecord:
         """Create a DIRECTOR session and acquire the exclusive project write lease."""
+        if provider == SHARED_READ_DIRECTOR:
+            raise ValueError("The shared read pool provider is reserved")
         session_id = f"ses-{uuid.uuid4().hex[:12]}"
         now_dt = datetime.now(timezone.utc)
         now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1453,42 +1614,32 @@ class StateStore:
         owner_pid = pid if pid is not None else os.getpid()
         owner_start_id = get_platform().process_start_id(owner_pid)
 
-        conn = self._connect()
-        try:
-            self._verify_project_identity_tx(conn, project_id, record=False)
-            incumbent = conn.execute(
-                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
-                   LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ? AND l.active = 1""",
-                (project_id,),
-            ).fetchone()
-            if reclaim_stale and incumbent is not None and self._is_lease_stale(incumbent, pid_alive_fn)[0]:
-                self._stop_session_groups(conn, incumbent["session_id"])
-        finally:
-            conn.close()
+        self._prepare_director_acquisition(project_id, pid_alive_fn, reclaim_stale=reclaim_stale, shared_read=False)
 
         with self.transaction() as tx:
             self._verify_project_identity_tx(tx, project_id)
-            lease_row = tx.execute(
-                """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
-                   LEFT JOIN sessions s ON s.session_id = l.session_id WHERE l.project_id = ?""", (project_id,),
-            ).fetchone()
+            lease_row = self._project_lease_row(tx, project_id)
 
             next_token = 1
             if lease_row:
                 next_token = int(lease_row["fencing_token"]) + 1
                 if int(lease_row["active"]) == 1:
-                    is_stale, stale_reason = self._is_lease_stale(
-                        lease_row, pid_alive_fn=pid_alive_fn
-                    )
+                    stale_members = []
+                    if lease_row["provider"] == SHARED_READ_DIRECTOR:
+                        live, stale_members = self._shared_read_owners(tx, lease_row["session_id"], pid_alive_fn)
+                        is_stale, stale_reason = not live, "no_live_shared_read_members"
+                    else:
+                        is_stale, stale_reason = self._is_lease_stale(lease_row, pid_alive_fn)
                     if not is_stale or not reclaim_stale:
                         raise LeaseConflictError(
                             f"Project {project_id} already has active director session "
                             f"{lease_row['session_id']} ({lease_row['provider']})"
                         )
                     # P1-03: Reclaim stale lease AND recover its orphaned sessions/tasks/attempts atomically!
-                    orphans = self._reclaim_session_orphans_tx(
+                    orphans = self._reclaim_shared_read_members_tx(tx, lease_row, stale_members, now)
+                    orphans.extend(self._reclaim_session_orphans_tx(
                         tx, project_id, lease_row["session_id"], now, stale_reason, verify_only=True,
-                    )
+                    ))
                     self.append_event(
                         "lease.stale_reclaimed",
                         "oksoko.core",
@@ -1504,64 +1655,13 @@ class StateStore:
                         conn=tx,
                     )
 
-            tx.execute(
-                """
-                INSERT INTO sessions(
-                    session_id, project_id, provider, role, mode, parent_session_id,
-                    delegation_depth, fencing_token, status, pid, owner_pid, owner_start_id,
-                    child_pid, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, NULL, 0, ?, 'active', ?, ?, ?, NULL, ?, ?)
-                """,
-                (
-                    session_id,
-                    project_id,
-                    provider,
-                    Role.DIRECTOR.value,
-                    mode.value,
-                    next_token,
-                    owner_pid,
-                    owner_pid,
-                    owner_start_id,
-                    now,
-                    now,
-                ),
+            self._insert_director_tx(
+                tx, session_id, project_id, provider, mode,
+                PermissionScope.CHAT_ONLY if mode == Mode.CHAT else permission_scope,
+                next_token, owner_pid, owner_start_id, now,
             )
-            tx.execute("UPDATE sessions SET permission_scope = ? WHERE session_id = ?",
-                       ((PermissionScope.CHAT_ONLY if mode == Mode.CHAT else permission_scope).value,
-                        session_id))
-            tx.execute(
-                """
-                INSERT INTO leases(
-                    project_id, session_id, provider, fencing_token, pid,
-                    owner_pid, owner_start_id, child_pid, heartbeat_at,
-                    acquired_at, expires_at, active
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 1)
-                ON CONFLICT(project_id) DO UPDATE SET
-                    session_id = excluded.session_id,
-                    provider = excluded.provider,
-                    fencing_token = excluded.fencing_token,
-                    pid = excluded.pid,
-                    owner_pid = excluded.owner_pid,
-                    owner_start_id = excluded.owner_start_id,
-                    child_pid = NULL,
-                    heartbeat_at = excluded.heartbeat_at,
-                    acquired_at = excluded.acquired_at,
-                    expires_at = excluded.expires_at,
-                    active = 1
-                """,
-                (
-                    project_id,
-                    session_id,
-                    provider,
-                    next_token,
-                    owner_pid,
-                    owner_pid,
-                    owner_start_id,
-                    now,
-                    now,
-                    expires,
-                ),
+            self._activate_lease_tx(
+                tx, project_id, session_id, provider, next_token, owner_pid, owner_start_id, now, expires,
             )
             self.append_event(
                 "session.director_started",
@@ -1575,6 +1675,107 @@ class StateStore:
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
             ).fetchone()
         return self._row_to_session(row)
+
+    def acquire_shared_read_session(
+        self,
+        project_id: str,
+        provider: str,
+        mode: Mode,
+        *,
+        pid: int | None = None,
+        lease_ttl_seconds: int = 3600,
+        permission_scope: PermissionScope = PermissionScope.READ_ONLY,
+        max_parallel_readers: int = 3,
+        pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+        reclaim_stale: bool = True,
+    ) -> SessionRecord:
+        """Acquire a read-only member slot while the pool holds the project lease."""
+        if permission_scope not in (PermissionScope.READ_ONLY, PermissionScope.CHAT_ONLY):
+            raise ValueError("Shared execution requires read_only or chat_only scope")
+        if type(max_parallel_readers) is not int or max_parallel_readers < 1:
+            raise ValueError("max_parallel_readers must be a positive integer")
+        if provider == SHARED_READ_DIRECTOR:
+            raise ValueError("The shared read pool provider is reserved")
+        self._prepare_director_acquisition(project_id, pid_alive_fn, reclaim_stale=reclaim_stale, shared_read=True)
+        session_id = f"ses-{uuid.uuid4().hex[:12]}"
+        owner_pid = pid if pid is not None else os.getpid()
+        owner_start_id = get_platform().process_start_id(owner_pid)
+
+        with self.transaction() as tx:
+            self._verify_project_identity_tx(tx, project_id)
+            now_dt = datetime.now(timezone.utc)
+            now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+            expires = (now_dt + timedelta(seconds=lease_ttl_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            lease = self._project_lease_row(tx, project_id)
+            pool_token = int(lease["fencing_token"]) + 1 if lease else 1
+            pool_id = None
+            if lease and lease["active"] and lease["provider"] == SHARED_READ_DIRECTOR:
+                incumbent_id = lease["session_id"]
+                live, stale = self._shared_read_owners(tx, incumbent_id, pid_alive_fn)
+                if reclaim_stale:
+                    self._reclaim_shared_read_members_tx(tx, lease, stale, now)
+                active = self._active_shared_read_members(tx, incumbent_id)
+                if not active:
+                    self._close_shared_read_pool_tx(tx, incumbent_id, "completed", now)
+                else:
+                    if len(active) >= max_parallel_readers:
+                        raise LeaseConflictError(
+                            f"Project {project_id} reached max concurrent read-only sessions ({max_parallel_readers})"
+                        )
+                    pool_id, pool_token = incumbent_id, int(lease["fencing_token"])
+                    tx.execute("UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE session_id = ?",
+                               (now, expires, pool_id))
+                    if not any(self._shared_read_owner_matches(lease, member) for member in live):
+                        self._set_shared_read_owner_tx(tx, pool_id, owner_pid, owner_start_id, now)
+            elif lease and lease["active"]:
+                stale, reason = self._is_lease_stale(lease, pid_alive_fn)
+                if not reclaim_stale or not stale:
+                    raise LeaseConflictError(
+                        f"Project {project_id} already has active director session "
+                        f"{lease['session_id']} ({lease['provider']})"
+                    )
+                orphans = self._reclaim_session_orphans_tx(tx, project_id, lease["session_id"], now, reason,
+                                                           verify_only=True)
+                self.append_event(
+                    "lease.stale_reclaimed", "oksoko.core",
+                    {"stale_session_id": lease["session_id"], "stale_owner_pid": lease["owner_pid"] or lease["pid"],
+                     "reason": reason, "orphaned_tasks": orphans, "new_fencing_token": pool_token},
+                    project_id=project_id, session_id=session_id, conn=tx,
+                )
+
+            if pool_id is None:
+                pool_id = f"ses-{uuid.uuid4().hex[:12]}"
+                self._insert_director_tx(tx, pool_id, project_id, SHARED_READ_DIRECTOR, Mode.TEAM,
+                                         PermissionScope.READ_ONLY, pool_token, owner_pid, owner_start_id, now)
+                self._activate_lease_tx(tx, project_id, pool_id, SHARED_READ_DIRECTOR, pool_token,
+                                        owner_pid, owner_start_id, now, expires)
+
+            self._insert_director_tx(
+                tx, session_id, project_id, provider, mode,
+                PermissionScope.CHAT_ONLY if mode == Mode.CHAT else permission_scope,
+                pool_token, owner_pid, owner_start_id, now, parent_session_id=pool_id,
+            )
+            self.append_event(
+                "session.director_started", provider,
+                {"mode": mode.value, "fencing_token": pool_token, "owner_pid": owner_pid,
+                 "shared_read": True, "pool_session_id": pool_id},
+                project_id=project_id, session_id=session_id, conn=tx,
+            )
+            row = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return self._row_to_session(row)
+
+    def active_shared_read_providers(self, project_id: str) -> list[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """SELECT s.provider FROM leases l JOIN sessions s ON s.parent_session_id = l.session_id
+                   WHERE l.project_id = ? AND l.active = 1 AND l.provider = ?
+                     AND s.role = 'director' AND s.status = 'active'""",
+                (project_id, SHARED_READ_DIRECTOR),
+            ).fetchall()
+            return [row["provider"] for row in rows]
+        finally:
+            conn.close()
 
     def create_worker_session(
         self,
@@ -1689,6 +1890,8 @@ class StateStore:
         pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
     ) -> SessionRecord:
         """Atomically fence out old director, transfer lease, and optionally rebind active task."""
+        if new_provider == SHARED_READ_DIRECTOR:
+            raise ValueError("The shared read pool provider is reserved")
         new_session_id = f"ses-{uuid.uuid4().hex[:12]}"
         now_dt = datetime.now(timezone.utc)
         now = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1710,7 +1913,10 @@ class StateStore:
             lease = tx.execute(
                 "SELECT * FROM leases WHERE project_id = ?", (project_id,)
             ).fetchone()
-            if not lease or lease["session_id"] != old_session_id:
+            shared_read = bool(lease and lease["provider"] == SHARED_READ_DIRECTOR)
+            if shared_read and lease["session_id"] == old_session_id:
+                raise LeaseConflictError("Shared read pool handover requires a member session")
+            if not lease or (not shared_read and lease["session_id"] != old_session_id):
                 raise FencingTokenError(
                     f"Cannot transfer lease: {old_session_id} does not hold the current lease"
                 )
@@ -1726,73 +1932,37 @@ class StateStore:
             ).fetchone():
                 raise LeaseConflictError("Refusing handover while an attempt or worker is active")
             # Check both old child process AND (if different supervisor) old owner process!
-            old_child = lease["child_pid"] or old_session["child_pid"]
+            old_owner_row = old_session if shared_read else lease
+            old_child = old_owner_row["child_pid"] or old_session["child_pid"]
             session_owner_pid = old_session["owner_pid"] or old_session["pid"]
-            old_owner = lease["owner_pid"] or lease["pid"] or session_owner_pid
+            old_owner = old_owner_row["owner_pid"] or old_owner_row["pid"] or session_owner_pid
             if old_child is not None and get_platform().is_process_group_alive(old_child):
                 raise LeaseConflictError("Refusing handover while the previous child group is live")
             self._verify_project_identity_tx(tx, project_id)
-            stale, stale_reason = self._is_lease_stale(lease, pid_alive_fn, session_owner_pid=session_owner_pid)
+            stale, stale_reason = self._is_lease_stale(old_owner_row, pid_alive_fn, session_owner_pid=session_owner_pid)
             if not stale and not (
                 old_owner == os.getpid() == owner_pid
-                and compare_process_identity(lease["owner_start_id"], owner_start_id) is ProcessIdentity.MATCH
+                and compare_process_identity(old_owner_row["owner_start_id"], owner_start_id) is ProcessIdentity.MATCH
             ):
                 raise LeaseConflictError("Refusing handover while director ownership is live or uncertain")
 
             if stale and rebind_task_id is None:
                 self._reclaim_session_orphans_tx(tx, project_id, old_session_id, now, stale_reason, verify_only=True)
 
-            next_token = int(lease["fencing_token"]) + 1
+            next_token = int(lease["fencing_token"]) + (0 if shared_read else 1)
             tx.execute(
                 "UPDATE sessions SET status = 'handed_over', child_pid = NULL, updated_at = ? WHERE session_id = ?",
                 (now, old_session_id),
             )
-            tx.execute(
-                """
-                INSERT INTO sessions(
-                    session_id, project_id, provider, role, mode, parent_session_id,
-                    delegation_depth, fencing_token, status, pid, owner_pid, owner_start_id,
-                    child_pid, created_at, updated_at
-                ) VALUES (?, ?, ?, 'director', ?, ?, 0, ?, 'active', ?, ?, ?, NULL, ?, ?)
-                """,
-                (
-                    new_session_id,
-                    project_id,
-                    new_provider,
-                    old_session["mode"],
-                    old_session_id,
-                    next_token,
-                    owner_pid,
-                    owner_pid,
-                    owner_start_id,
-                    now,
-                    now,
-                ),
+            self._insert_director_tx(
+                tx, new_session_id, project_id, new_provider, Mode(old_session["mode"]),
+                PermissionScope(old_session["permission_scope"]), next_token, owner_pid, owner_start_id, now,
+                parent_session_id=lease["session_id"] if shared_read else old_session_id,
             )
-            tx.execute(
-                """
-                UPDATE leases
-                SET session_id = ?, provider = ?, fencing_token = ?, pid = ?,
-                    owner_pid = ?, owner_start_id = ?, child_pid = NULL,
-                    heartbeat_at = ?, acquired_at = ?, expires_at = ?, active = 1
-                WHERE project_id = ?
-                """,
-                (
-                    new_session_id,
-                    new_provider,
-                    next_token,
-                    owner_pid,
-                    owner_pid,
-                    owner_start_id,
-                    now,
-                    now,
-                    expires,
-                    project_id,
-                ),
-            )
-
-            tx.execute("UPDATE sessions SET permission_scope = ? WHERE session_id = ?",
-                       (old_session["permission_scope"], new_session_id))
+            if not shared_read:
+                self._activate_lease_tx(
+                    tx, project_id, new_session_id, new_provider, next_token, owner_pid, owner_start_id, now, expires,
+                )
 
             # P1-03: Atomically rebind the task to the new session inside the SAME transaction!
             if rebind_task_id is not None:
@@ -1870,8 +2040,9 @@ class StateStore:
                 row = conn.execute("SELECT status FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 if row is None or row["status"] != "active":
                     return
-                self._verify_execution_session_tx(conn, session_id)
-                self._stop_session_groups(conn, session_id)
+                sess = self._verify_execution_session_tx(conn, session_id)
+                lease = self._project_lease_row(conn, sess["project_id"])
+                self._stop_session_groups(conn, session_id, workers_only=lease["provider"] == SHARED_READ_DIRECTOR)
             finally:
                 conn.close()
             self._release_stopped_session(session_id, status)
@@ -1879,15 +2050,16 @@ class StateStore:
     def _release_stopped_session(self, session_id: str, status: str) -> None:
         now = utc_now_iso()
         with self.transaction() as tx:
-            sess = tx.execute(
-                "SELECT project_id, role, status FROM sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
+            sess = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
             if not sess or sess["status"] != "active":
                 return
             self._verify_execution_session_tx(tx, session_id)
+            lease = self._project_lease_row(tx, sess["project_id"])
+            shared_read = lease["provider"] == SHARED_READ_DIRECTOR
             children = tx.execute(
-                "SELECT session_id FROM sessions WHERE parent_session_id = ? AND status = 'active'",
-                (session_id,),
+                """SELECT session_id FROM sessions WHERE parent_session_id = ? AND status = 'active'
+                   AND (NOT ? OR role = 'worker')""",
+                (session_id, shared_read),
             ).fetchall()
             session_ids = [session_id, *(child["session_id"] for child in children)]
             self._stop_session_attempts_tx(tx, session_ids, verify_only=True)
@@ -1945,10 +2117,19 @@ class StateStore:
                 (status, now, session_id),
             )
             if sess["role"] == Role.DIRECTOR.value:
-                tx.execute(
-                    "UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ? AND session_id = ?",
-                    (sess["project_id"], session_id),
-                )
+                if shared_read:
+                    pool_id = lease["session_id"]
+                    remaining = self._active_shared_read_members(tx, pool_id)
+                    if not remaining:
+                        self._close_shared_read_pool_tx(tx, pool_id, "completed", now)
+                    elif lease["owner_pid"] == sess["owner_pid"]:
+                        member = remaining[0]
+                        self._set_shared_read_owner_tx(tx, pool_id, member["owner_pid"], member["owner_start_id"], now)
+                else:
+                    tx.execute(
+                        "UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ? AND session_id = ?",
+                        (sess["project_id"], session_id),
+                    )
             self.append_event(
                 "session.closed",
                 "oksoko.core",
@@ -1961,13 +2142,17 @@ class StateStore:
     def renew_execution_lease(self, session_id: str, ttl_seconds: int = 3600) -> None:
         with self.transaction(busy_timeout_ms=HEARTBEAT_BUSY_TIMEOUT_MS) as tx:
             session = self._verify_execution_session_tx(tx, session_id)
-            director_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session_id
             now = datetime.now(timezone.utc)
             expires = now + timedelta(seconds=ttl_seconds)
+            heartbeat = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+            lease = self._project_lease_row(tx, session["project_id"])
             tx.execute(
                 "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE session_id = ?",
-                (now.strftime("%Y-%m-%dT%H:%M:%SZ"), expires.strftime("%Y-%m-%dT%H:%M:%SZ"), director_id),
+                (heartbeat, expires.strftime("%Y-%m-%dT%H:%M:%SZ"), lease["session_id"]),
             )
+            if lease["provider"] == SHARED_READ_DIRECTOR:
+                member_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session_id
+                tx.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (heartbeat, member_id))
 
     def update_session_child_pid(self, session_id: str, child_pid: int | None) -> None:
         """Compatibility entry point; only registered process groups may be attached."""
@@ -2016,20 +2201,26 @@ class StateStore:
         findings: list[dict[str, Any]] = []
         live_sessions = set()
         legacy_children = set()
-        for lease in self._active_lease_rows(project_id):
-            stale, reason = self._is_lease_stale(lease)
-            session_id = lease["session_id"]
-            if stale:
-                findings.append({"kind": "stale_lease", "session_id": session_id, "reason": reason})
-                if lease["child_pid"]:
-                    legacy_children.add((session_id, lease["child_pid"]))
-            else:
-                live_sessions.add(session_id)
-
         conn = self._connect()
         try:
+            conn.execute("BEGIN")
+            lease = self._project_lease_row(conn, project_id)
+            if lease and lease["active"]:
+                session_id = lease["session_id"]
+                if lease["provider"] == SHARED_READ_DIRECTOR:
+                    live, _ = self._shared_read_owners(conn, session_id, default_pid_alive)
+                    stale, reason = not live, "no_live_shared_read_members"
+                    live_sessions.update(member["session_id"] for member in live)
+                else:
+                    stale, reason = self._is_lease_stale(lease)
+                if stale:
+                    findings.append({"kind": "stale_lease", "session_id": session_id, "reason": reason})
+                    if lease["child_pid"]:
+                        legacy_children.add((session_id, lease["child_pid"]))
+                else:
+                    live_sessions.add(session_id)
             sessions = conn.execute(
-                """SELECT session_id, parent_session_id, status, child_pid FROM sessions
+                """SELECT session_id, parent_session_id, role, status, child_pid FROM sessions
                    WHERE project_id = ?""",
                 (project_id,),
             ).fetchall()
@@ -2043,7 +2234,8 @@ class StateStore:
             conn.close()
         healthy_sessions = {
             row["session_id"] for row in sessions
-            if row["status"] == "active" and (row["parent_session_id"] or row["session_id"]) in live_sessions
+            if row["status"] == "active"
+            and (row["parent_session_id"] if row["role"] == Role.WORKER.value else row["session_id"]) in live_sessions
         }
         for row in sessions:
             if row["session_id"] not in healthy_sessions and row["child_pid"]:
@@ -2077,52 +2269,50 @@ class StateStore:
 
         requested_project = project_id
         for lease in self._active_lease_rows(requested_project):
-            is_stale, reason = self._is_lease_stale(lease, pid_alive_fn=pid_alive_fn)
-            if not is_stale:
-                continue
             project_id = lease["project_id"]
             session_id = lease["session_id"]
-            # Stop running process groups outside the SQLite write lock first.
-            conn = self._connect()
             try:
-                sess_rows = conn.execute(
-                    "SELECT session_id FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
-                    (project_id, session_id, session_id),
-                ).fetchall()
-                sids = [r["session_id"] for r in sess_rows] or [session_id]
-                ph = ",".join("?" for _ in sids)
-                running_atts = conn.execute(
-                    f"SELECT * FROM attempts WHERE session_id IN ({ph}) AND status = 'running'",
-                    sids,
-                ).fetchall()
-            finally:
-                conn.close()
-            try:
-                self._stop_attempt_groups(running_atts, 0.5)
+                # Verify shutdown again in the transaction, without signaling under the writer lock.
+                conn = self._connect()
+                try:
+                    if not self._stop_stale_director_groups(conn, lease, pid_alive_fn, allow_live_siblings=True):
+                        continue
+                finally:
+                    conn.close()
                 with self.transaction() as tx:
-                    cur_lease = tx.execute(
-                        """SELECT l.*, COALESCE(s.owner_pid, s.pid) AS session_owner_pid FROM leases l
-                           LEFT JOIN sessions s ON s.session_id = l.session_id
-                           WHERE l.project_id = ? AND l.session_id = ? AND l.active = 1""",
-                        (project_id, session_id),
-                    ).fetchone()
-                    if not cur_lease:
+                    cur_lease = self._project_lease_row(tx, project_id)
+                    if not cur_lease or not cur_lease["active"] or cur_lease["session_id"] != session_id:
                         continue
-                    cur_stale, cur_reason = self._is_lease_stale(cur_lease, pid_alive_fn=pid_alive_fn)
-                    if not cur_stale:
-                        continue
-                    orphans = self._reclaim_session_orphans_tx(tx, project_id, session_id, now, cur_reason, verify_only=True)
-                    tx.execute(
-                        "UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ?",
-                        (project_id,),
-                    )
                     info = {
                         "project_id": project_id,
                         "session_id": session_id,
                         "stale_owner_pid": cur_lease["owner_pid"] or cur_lease["pid"],
-                        "reason": cur_reason,
-                        "orphaned_tasks": orphans,
                     }
+                    if cur_lease["provider"] == SHARED_READ_DIRECTOR:
+                        live, stale = self._shared_read_owners(tx, session_id, pid_alive_fn)
+                        orphans = self._reclaim_shared_read_members_tx(tx, cur_lease, stale, now)
+                        if live:
+                            if not any(self._shared_read_owner_matches(cur_lease, member) for member in live):
+                                member = live[0]
+                                self._set_shared_read_owner_tx(
+                                    tx, session_id, member["owner_pid"], member["owner_start_id"], now,
+                                )
+                            if not stale:
+                                continue
+                        else:
+                            self._close_shared_read_pool_tx(tx, session_id, "failed", now)
+                        reason = "stale_shared_read_members" if live else "no_live_shared_read_members"
+                        info.update(stale_members=[member["session_id"] for member, _ in stale],
+                                    lease_released=not live)
+                    else:
+                        cur_stale, reason = self._is_lease_stale(cur_lease, pid_alive_fn)
+                        if not cur_stale:
+                            continue
+                        orphans = self._reclaim_session_orphans_tx(
+                            tx, project_id, session_id, now, reason, verify_only=True,
+                        )
+                        tx.execute("UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ?", (project_id,))
+                    info.update(reason=reason, orphaned_tasks=orphans)
                     recovered.append(info)
                     self.append_event(
                         "recovery.stale_lease_reconciled",
@@ -2471,15 +2661,22 @@ class StateStore:
         conn = self._connect()
         try:
             row = conn.execute(
-                """SELECT t.*, l.active AS lease_active, l.owner_pid, l.owner_start_id, l.pid,
+                """SELECT t.*, l.active AS lease_active,
+                          CASE WHEN l.provider = :shared THEN d.owner_pid ELSE l.owner_pid END AS owner_pid,
+                          CASE WHEN l.provider = :shared THEN d.owner_start_id ELSE l.owner_start_id END AS owner_start_id,
+                          CASE WHEN l.provider = :shared THEN d.pid ELSE l.pid END AS pid,
                           COALESCE(d.owner_pid, d.pid) AS session_owner_pid
                    FROM tasks t
                    JOIN sessions s ON s.session_id = t.session_id
-                   LEFT JOIN leases l ON l.project_id = t.project_id AND s.status = 'active'
-                     AND l.session_id = COALESCE(s.parent_session_id, s.session_id)
-                     AND l.fencing_token = s.fencing_token AND l.active = 1
-                   LEFT JOIN sessions d ON d.session_id = l.session_id
-                   WHERE t.project_id = ? AND t.idempotency_key = ?""", (project_id, key),
+                   LEFT JOIN sessions d ON d.session_id = CASE WHEN s.role = 'worker'
+                     THEN s.parent_session_id ELSE s.session_id END AND d.status = 'active'
+                   LEFT JOIN leases l ON l.project_id = t.project_id AND s.status = 'active' AND l.active = 1
+                     AND l.fencing_token = s.fencing_token
+                     AND ((l.provider != :shared AND l.session_id = d.session_id)
+                       OR (l.provider = :shared AND l.session_id = d.parent_session_id
+                           AND d.permission_scope IN ('read_only', 'chat_only')))
+                   WHERE t.project_id = :project AND t.idempotency_key = :key""",
+                {"shared": SHARED_READ_DIRECTOR, "project": project_id, "key": key},
             ).fetchone()
             if row is None:
                 return None, False
@@ -2558,7 +2755,9 @@ class StateStore:
                 "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, rerun_of),
             ).fetchone() is None:
                 raise TaskAdmissionError("Original task not found in the requested project")
-            session = self._verify_execution_session_tx(tx, session_id)
+            session = self._verify_execution_session_tx(
+                tx, session_id, require_exclusive=has_external_side_effects or rerun_of is not None,
+            )
             if session["project_id"] != project_id or session["role"] != role.value:
                 raise FencingTokenError("Task does not match its execution session")
             if not scope_allows(PermissionScope(session["permission_scope"]), permission_scope):
@@ -2749,7 +2948,12 @@ class StateStore:
                 raise StoreError(f"Task not found: {task_id}")
             if expected_session_id is None or expected_fencing_token is None:
                 raise FencingTokenError("Task transition requires director fencing credentials")
-            self._verify_fencing_tx(tx, row["project_id"], expected_session_id, expected_fencing_token)
+            self._verify_fencing_tx(
+                tx, row["project_id"], expected_session_id, expected_fencing_token,
+                require_exclusive=(row["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                                   or bool(row["has_external_side_effects"])
+                                   or (session_id is not None and session_id != row["session_id"])),
+            )
             execution = self._verify_execution_session_tx(tx, session_id or row["session_id"])
             director_id = (execution["parent_session_id"] if execution["role"] == Role.WORKER.value
                            else execution["session_id"])

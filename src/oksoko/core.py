@@ -2291,6 +2291,26 @@ class OksokoEngine:
             parts.append(f"User Goal:\n{goal}")
         return "\n\n".join(parts)
 
+    def _augment_provider_prompt(self, provider: str, prompt: str, scope: PermissionScope) -> str:
+        """Guide native Antigravity in headless sessions while preserving slash-command rejection."""
+        if not self.registry.is_native_agy(provider) or prompt.lstrip().startswith("/"):
+            return prompt
+        if scope == PermissionScope.CHAT_ONLY:
+            return (
+                "Headless chat-only mode: interactive approvals are unavailable. "
+                "Do not run shell commands or tools; answer directly from the provided prompt.\n\n"
+                + prompt
+            )
+        if scope == PermissionScope.READ_ONLY:
+            return (
+                "Headless read-only mode: interactive command approvals are unavailable. "
+                "Never run shell/terminal commands (such as run_command); inspect repository files only with "
+                "built-in read-only file/search tools (read_file, grep, glob/find) or answer directly from the "
+                "provided text.\n\n"
+                + prompt
+            )
+        return prompt
+
     @staticmethod
     def _is_ambiguous_replay_risk(task_rec: TaskRecord) -> bool:
         """Fail-safe: write/side-effecting tasks must NOT blindly replay on failover unless idempotent=True."""
@@ -2377,6 +2397,11 @@ class OksokoEngine:
                     next_reconcile = now + LEASE_HEARTBEAT_SECONDS
                 time.sleep(0.1)
 
+    def _shared_read_limit(self, project: ProjectRecord) -> int:
+        if project.max_parallel_workers is not None:
+            return project.max_parallel_workers
+        return max(self.config.max_parallel_workers, 3)
+
     def dispatch_external_job(self, *, project_path: Path, job_id: str, worker: str, description: str) -> None:
         """Drive a claimed read-only receipt through the normal managed worker lifecycle."""
         session = None
@@ -2384,7 +2409,10 @@ class OksokoEngine:
         output = message = None
         try:
             project = self.require_project(project_path)
-            session = self.store.create_director_session(project.project_id, EXTERNAL_DIRECTOR_PROVIDER, Mode.TEAM)
+            session = self.store.acquire_shared_read_session(
+                project.project_id, EXTERNAL_DIRECTOR_PROVIDER, Mode.TEAM,
+                permission_scope=PermissionScope.READ_ONLY, max_parallel_readers=self._shared_read_limit(project),
+            )
             result = self.delegate_subtask(
                 project_path=project_path,
                 parent_session_id=session.session_id,
@@ -2607,6 +2635,10 @@ class OksokoEngine:
             worker_timeout = existing_w.timeout_seconds if existing_w else self.config.default_timeout_seconds
         validate_task_timeout(worker_timeout)
 
+        worker_limit = self.config.max_parallel_workers
+        if external_job_id is not None:
+            worker_limit = max(worker_limit, self._shared_read_limit(project))
+
         def reserve_worker() -> SessionRecord:
             if request_cancel_event is not None and request_cancel_event.is_set():
                 raise TaskCanceledError("Request canceled before worker admission")
@@ -2618,7 +2650,7 @@ class OksokoEngine:
                 max_delegation_depth=self.config.max_delegation_depth,
                 permission_scope=spec.permission_scope,
                 parent_task_id=parent_task_id,
-                max_parallel_workers=self.config.max_parallel_workers,
+                max_parallel_workers=worker_limit,
             )
 
         worker_session = self._wait_for_worker_capacity(reserve_worker)
@@ -2740,7 +2772,7 @@ class OksokoEngine:
                         "Use failed if any test failed. Use not_run if none ran."
                     )
                 req = RunRequest(
-                    prompt=worker_prompt,
+                    prompt=self._augment_provider_prompt(current_provider, worker_prompt, spec.permission_scope),
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
                     timeout_seconds=task_rec.timeout_seconds,
@@ -3591,7 +3623,18 @@ class OksokoEngine:
         if director_provider is None and len(incompatible) == len(project.allowed_providers):
             raise PolicyViolationError("No allowed adapter supports this model and effort selection")
 
+        shared_read = (
+            resolved_mode in (Mode.SOLO, Mode.CHAT)
+            and permission_scope in (PermissionScope.READ_ONLY, PermissionScope.CHAT_ONLY)
+            and not has_external_side_effects and not is_rerun and existing_task is None
+        )
+
         def acquire_session(provider: str) -> SessionRecord:
+            if shared_read:
+                return self.store.acquire_shared_read_session(
+                    project.project_id, provider, resolved_mode, permission_scope=permission_scope,
+                    max_parallel_readers=self._shared_read_limit(project),
+                )
             session = self.store.create_director_session(
                 project.project_id, provider, resolved_mode, permission_scope=permission_scope,
                 reclaim_stale=not is_rerun,
@@ -3613,7 +3656,7 @@ class OksokoEngine:
 
         def create_director_task(session: SessionRecord) -> tuple[TaskRecord, bool]:
             try:
-                return self.store.create_task(
+                task, created = self.store.create_task(
                     project_id=project.project_id,
                     session_id=session.session_id,
                     director_provider=session.provider,
@@ -3634,6 +3677,9 @@ class OksokoEngine:
                     rerun_of=_rerun_source.task_id if _rerun_source is not None else None,
                     from_checkpoint_id=_rerun_checkpoint.checkpoint_id if _rerun_checkpoint else None,
                 )
+                if shared_read and not created and task.status not in _CACHED_TASK_STATES:
+                    raise LeaseConflictError("An existing task requires an exclusive director session")
+                return task, created
             except EffortBindingError as exc:
                 raise PolicyViolationError(str(exc)) from exc
 
@@ -3796,7 +3842,6 @@ class OksokoEngine:
                 )
             chosen = routing_decision.selected_provider
 
-        # Acquire exclusive DIRECTOR write lease (prevents dual-director write conflicts).
         session = acquire_session(chosen)
 
         try:
@@ -4075,7 +4120,7 @@ class OksokoEngine:
                 if acceptance_criteria:
                     full_prompt += f"\n\nAcceptance criteria:\n{acceptance_criteria}"
                 req = RunRequest(
-                    prompt=full_prompt,
+                    prompt=self._augment_provider_prompt(current_provider, full_prompt, director_scope),
                     working_dir=director_cwd,
                     permission_scope=director_scope,
                     timeout_seconds=task_rec.timeout_seconds,

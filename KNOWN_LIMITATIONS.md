@@ -2,7 +2,7 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.4.2 verification scope
+## v0.4.3 verification scope
 
 - **Physical Windows walkthrough deferred.** The offline Windows CI slice covers setup, state ownership, managed processes and Git delivery. Native installation, first-run setup, and user workflows on physical Windows still need a recorded walkthrough.
 - **Local ACP scope.** The bridge serves text-only, standalone prompts over stdio for one registered project and read-only worker profile. The detached supervisor uses POSIX process support. Client-supplied MCP servers, attachments, and native ACP client interoperability verification are outside this release's ACP fixture coverage.

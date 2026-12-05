@@ -31,7 +31,10 @@ from oksoko.models import (
 from oksoko.observability import TaskTimelineNotFoundError
 from oksoko.platform import UnsafePathError, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
-from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, FencingTokenError, LeaseConflictError, StoreError, sqlite_error_message
+from oksoko.store import (
+    EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, FencingTokenError, LeaseConflictError, StoreError,
+    sqlite_error_message,
+)
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
 from oksoko.work_execution import MODES
 
@@ -540,7 +543,12 @@ class OksokoMCPServer:
             proj_path = self._resolve_allowed_project_path(args["project_path"])
             status = self.engine.get_status(proj_path)
             status["tasks"] = [task for task in status["tasks"] if task["director"] != EXTERNAL_DIRECTOR_PROVIDER]
-            if (status["lease"] or {}).get("provider") == EXTERNAL_DIRECTOR_PROVIDER:
+            lease_provider = (status["lease"] or {}).get("provider")
+            if lease_provider == EXTERNAL_DIRECTOR_PROVIDER or (
+                lease_provider == SHARED_READ_DIRECTOR
+                and all(provider == EXTERNAL_DIRECTOR_PROVIDER
+                        for provider in self.engine.store.active_shared_read_providers(self._bound_project_id))
+            ):
                 status["lease"] = None
             return status
 

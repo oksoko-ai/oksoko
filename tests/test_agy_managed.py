@@ -18,9 +18,21 @@ from oksoko.cli import main
 from oksoko.config import load_global_config, resolve_paths, set_agy_model
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.adapters.context import ProviderContextError
-from oksoko.models import AgentProfile, Availability, ErrorKind, PermissionScope, TaskStatus
+from oksoko.models import AgentProfile, Availability, ErrorKind, Mode, PermissionScope, TaskStatus
 from oksoko.runner import ProcessResult
 import test_rc5_stabilization as fixtures
+
+
+_READ_ONLY_GUIDANCE = (
+    "Headless read-only mode: interactive command approvals are unavailable. "
+    "Never run shell/terminal commands (such as run_command); inspect repository files only with "
+    "built-in read-only file/search tools (read_file, grep, glob/find) or answer directly from the "
+    "provided text.\n\n"
+)
+_CHAT_ONLY_GUIDANCE = (
+    "Headless chat-only mode: interactive approvals are unavailable. "
+    "Do not run shell commands or tools; answer directly from the provided prompt.\n\n"
+)
 
 
 _AGY_FIXTURE = r"""
@@ -130,7 +142,7 @@ class AgyManagedTests(unittest.TestCase):
         return self.eng.run_managed_task(project_path=self.repo, prompt="fixture", director_provider="agy", **kwargs)
 
     def test_pin_read_only_argv_environment_and_probe_order(self):
-        result = self.run_pin(timeout_seconds=60, model="gemini-4-neon")
+        result = self.run_pin(mode=Mode.SOLO, timeout_seconds=60, model="gemini-4-neon")
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
         self.assertEqual(result.final_output.strip(), "OKSOKO_AGY_OK")
         call, = self.turns()
@@ -139,6 +151,9 @@ class AgyManagedTests(unittest.TestCase):
             '--settings={"useG1Credits":false}', "--sandbox", "--mode", "plan", "--model", "gemini-4-neon",
         ])
         self.assertTrue(call["argv"][-1].startswith("-p="))
+        self.assertTrue(call["argv"][-1].startswith("-p=" + _READ_ONLY_GUIDANCE + "Oksoko Role: DIRECTOR"))
+        self.assertTrue(call["argv"][-1].endswith("User Goal:\nfixture"))
+        self.assertEqual(self.eng.store.get_task(result.task.task_id).description, "fixture")
         self.assertTrue(Path(call["cwd"]).is_relative_to(self.eng.paths.worktrees_dir))
         self.assertFalse(Path(call["cwd"]).exists())
         self.assertIsNone(result.task.deliverable_path)
@@ -148,6 +163,45 @@ class AgyManagedTests(unittest.TestCase):
             self.assertFalse(invocation["has_tty"])
             self.assertEqual(invocation["stdin"], "")
             self.assertFalse(set(self.adapter.strip_env_keys(False)) & set(invocation["env"]))
+
+    def test_delegated_read_only_worker_has_headless_guidance(self):
+        description = "Inspect fixture files\nReport the findings verbatim."
+        team = self.eng.run_managed_task(
+            project_path=self.repo, prompt="fixture", director_provider="claude",
+            subtasks=[SubtaskSpec(description, "agy", permission_scope=PermissionScope.READ_ONLY)],
+        )
+        worker, = team.worker_results
+        self.assertEqual(worker["status"], "succeeded", worker)
+        call, = self.turns()
+        argv = call["argv"]
+        sandbox = argv.index("--sandbox")
+        self.assertEqual(argv[sandbox:sandbox + 3], ["--sandbox", "--mode", "plan"])
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertTrue(argv[-1].startswith("-p=" + _READ_ONLY_GUIDANCE + "Oksoko Role: WORKER"))
+        self.assertTrue(argv[-1].endswith(f"Subtask:\n{description}"))
+        self.assertEqual(self.eng.store.get_task(worker["task_id"]).description, description)
+
+    def test_chat_only_has_headless_guidance(self):
+        result = self.run_pin(mode=Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY)
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
+        call, = self.turns()
+        self.assertTrue(call["argv"][-1].startswith("-p=" + _CHAT_ONLY_GUIDANCE + "Oksoko Role: DIRECTOR"))
+        self.assertTrue(call["argv"][-1].endswith("User Goal:\nfixture"))
+
+    def test_non_agy_providers_receive_standard_prompts(self):
+        codex = self.routing_project()
+        claude = FakeAdapter("claude", quota_snapshot=fixtures.quota("claude", 100))
+        self.eng.registry.register(claude)
+        self.eng.update_project_config(self.repo, allowed_providers=["codex", "claude", "agy"])
+        team = self.eng.run_managed_task(
+            project_path=self.repo, prompt="fixture", director_provider="codex",
+            subtasks=[SubtaskSpec("fixture worker", "claude")],
+        )
+        self.assertEqual(team.task.status, TaskStatus.SUCCEEDED, team.needs_human_action)
+        director_request, = codex.calls
+        worker_request, = claude.calls
+        self.assertTrue(director_request.prompt.startswith("Oksoko Role: DIRECTOR"))
+        self.assertTrue(worker_request.prompt.startswith("Oksoko Role: WORKER"))
 
     def test_pin_and_delegate_write_deliver_verified_patch(self):
         self.configure(write="agy-output.txt")
@@ -168,6 +222,7 @@ class AgyManagedTests(unittest.TestCase):
         for turn in self.turns():
             self.assertEqual(turn["argv"][-4:-1], ["--mode", "accept-edits", "--disable-slash-commands"])
             self.assertIn("--sandbox", turn["argv"])
+            self.assertTrue(turn["argv"][-1].startswith("-p=Oksoko Role: "))
             self.assertTrue(Path(turn["cwd"]).is_relative_to(self.eng.paths.worktrees_dir))
 
     def test_read_only_worker_preserves_changed_checkout_without_delivery(self):
@@ -193,8 +248,10 @@ class AgyManagedTests(unittest.TestCase):
         self.assertFalse((self.repo / "unexpected").exists())
 
     def test_read_only_refuses_slash_prompt(self):
+        prompt = "  /usage"
+        self.assertEqual(self.eng._augment_provider_prompt("agy", prompt, PermissionScope.READ_ONLY), prompt)
         with self.assertRaisesRegex(PolicyViolationError, "slash command"):
-            self.eng.run_managed_task(project_path=self.repo, prompt="  /usage", director_provider="agy")
+            self.eng.run_managed_task(project_path=self.repo, prompt=prompt, director_provider="agy")
         self.assertEqual(self.calls(), [])
 
     def test_billing_gate_refuses_unknown_or_api_key_sessions(self):
