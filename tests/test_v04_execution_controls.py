@@ -24,7 +24,7 @@ from oksoko.verification import verify_deliverable
 class SmartContextTests(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())
-        self.project = Path(temp) / "project"
+        self.project = Path(temp).resolve(strict=True) / "project"
         self.project.mkdir()
 
     def test_bundle_caps_serialized_bytes_and_redacts_before_truncating(self):

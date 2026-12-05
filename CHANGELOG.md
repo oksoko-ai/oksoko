@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.4]
+
+- Verify selected provider profiles before approving Panel setup, including profiles outside the current allowlist. Verification checks native session metadata and can be repeated after a Panel restart. Approval rechecks the selected accounts and billing eligibility.
+- Show the requested provider profile, timestamp, and a localized reason when the project Panel refuses a job before launch.
+- Align the English and Turkish installation guides with the five read-only MCP tools.
+- Fix macOS test fixtures that assumed temporary paths had no aliases and isolate the terminal viewer test's clock mock. SQLite remains on schema 7.
+
 ## [0.4.3]
 
 - Fixed a macOS-only failure of every managed task after the agent CLI exited: the process start gate, which runs as its own `python -I -c` interpreter, called `strip_free_tier_credentials`, a name that exists only in `oksoko.platform`. Its `/bin/ps` group check now gets a minimal explicit environment (`PATH=/usr/bin:/bin`, `LC_ALL=C`), so no credentials reach the child. A new test checks every separate-interpreter code string for undefined names and runs the gate's macOS branch on Linux.

@@ -38,7 +38,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-The version should match the approved source. For the v0.4.3 source, expect `oksoko 0.4.3`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
+The version should match the approved source. For the v0.4.4 source, expect `oksoko 0.4.4`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -54,7 +54,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
   "$OKSOKO" --project "$PROJECT" mcp-serve --read-only
 ```
 
-Run this block in a dedicated shell to keep its state override scoped to verification. Confirm the canonical project, zero tasks, inactive lease, and exactly `oksoko_status`, `oksoko_quota`, `oksoko_read_memory`, and `oksoko_route_explain` in MCP discovery. Discovery lists tools without calling them. During this offline check use no `run`, `doctor`, `agents`, `quota` or MCP quota calls because those paths may launch provider CLIs or probe accounts. The allowlist above exercises local registration only. For a real project use only provider names explicitly approved by the user.
+Run this block in a dedicated shell to keep its state override scoped to verification. Confirm the canonical project, zero tasks, inactive lease, and exactly `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain`, and `oksoko_read_memory` in MCP discovery. Discovery lists tools without calling them. During this offline check use no `run`, `doctor`, `agents`, `quota` or MCP quota calls because those paths may launch provider CLIs or probe accounts. The allowlist above exercises local registration only. For a real project use only provider names explicitly approved by the user.
 
 ### 3. Propose native MCP configuration
 
@@ -65,6 +65,8 @@ Run this block in a dedicated shell to keep its state override scoped to verific
 5. If sign-in is necessary, stop and ask the user to authorize official sign-in for the selected profile and perform authentication themselves. Keep passwords, tokens and OAuth material out of the terminal output and chat. Use the subscription workflow with overage disabled for any separately approved live verification. Leave paid API fallback disabled. Native provider and device verification follows the [live smoke plan](LIVE_SMOKE_TEST_PLAN.md).
 
 For an explicitly approved read-only external delegation or shared workflow, follow the [opt-in local MCP procedure](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) and the [Oksoko skill](skills/oksoko/SKILL.md). Check project, owner and worker scope before enabling dispatch.
+
+In the Panel setup screen, select the profiles you want to use and choose **Verify selected profiles** after signing in to their official apps. This checks their session metadata before you approve the setup plan. You can repeat the check after a Panel restart or a change of account.
 
 ### 4. Update, verify, and uninstall
 
@@ -87,8 +89,8 @@ Bu işlem Linux ve macOS’ta mevcut kullanıcı düzeyi kurulum betiğini kulla
 ### 2. Kur ve çevrimdışı doğrula
 
 1. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.4.3 kaynağı için `oksoko 0.4.3` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
-3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_read_memory` ve `oksoko_route_explain` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.4.4 kaynağı için `oksoko 0.4.4` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 3. Yerel MCP yapılandırmasını öner
 
@@ -99,6 +101,8 @@ Bu işlem Linux ve macOS’ta mevcut kullanıcı düzeyi kurulum betiğini kulla
 5. Oturum açılması gerekiyorsa durun, profil için resmî girişe onay isteyin ve kimlik doğrulamayı kullanıcıya bırakın. Parola, token veya OAuth verilerini terminale ya da sohbete taşımayın. Ayrı onaylanmış canlı doğrulamada abonelik kullanın ve aşım ücretlerini kapalı tutun. Ücretli API geri dönüşü kapalı kalır. Canlı sağlayıcı ve cihaz kontrolleri [duman testi planını](LIVE_SMOKE_TEST_PLAN.md) izler.
 
 Salt okunur görev devri veya ortak çalışma modları açıkça onaylandığında [yerel MCP kurulumunu](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) ve [Oksoko skill’ini](skills/oksoko/SKILL.md) izleyin. Gönderimi açmadan önce proje, iş sahibi ve çalışacak profilin kapsamını doğrulayın.
+
+Panelin kurulum ekranında kullanacağınız profilleri seçin. Ajanların resmî uygulamalarında giriş yaptıktan sonra **Seçili profilleri doğrula** düğmesine basın. Bu adım, kurulum planını onaylamadan önce oturum bilgilerini denetler. Panel yeniden açılırsa veya hesap değişirse denetimi tekrarlayabilirsiniz.
 
 ### 4. Güncelle, doğrula ve kaldır
 

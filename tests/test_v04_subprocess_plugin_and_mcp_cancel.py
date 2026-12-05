@@ -25,6 +25,9 @@ from oksoko.models import ErrorKind, PermissionScope, TaskStatus, WorkspaceType
 from oksoko.platform import get_platform
 
 
+HAS_PLUGIN_SNAPSHOTS = hasattr(os, "memfd_create") and Path("/proc/self/fd").is_dir()
+
+
 class _Replies(io.BytesIO):
     def __init__(self):
         super().__init__()
@@ -39,7 +42,7 @@ class SubprocessPluginAndMCPCancelTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve(strict=True)
         self.paths = resolve_paths(self.root / "state")
         save_global_config(self.paths, GlobalConfig(max_retries=0, max_output_bytes=128))
         self.project = self.root / "project"
@@ -64,6 +67,19 @@ class SubprocessPluginAndMCPCancelTests(unittest.TestCase):
     def run_peer(self, engine, **kwargs):
         return engine.run_managed_task(project_path=self.project, prompt="Text fixture", director_provider="peer",
                                        timeout_seconds=kwargs.pop("timeout_seconds", 5), **kwargs)
+
+    def cancellation_engine(self, *, director=False):
+        if HAS_PLUGIN_SNAPSHOTS:
+            return self.engine(self.sleeping_peer(), director=director)
+        peer = FakeAdapter("peer")
+        self.enterContext(patch.object(peer, "build_command", return_value=[
+            sys.executable, "-I", "-c", self.sleeping_peer(),
+        ]))
+        adapters = [FakeAdapter("fixture-director"), peer] if director else [peer]
+        engine = OksokoEngine(paths=self.paths, registry=AdapterRegistry(adapters))
+        engine.init_project(self.project, allowed_providers=[adapter.name for adapter in adapters],
+                            auto_failover=False, workspace_type=WorkspaceType.GENERAL_CHAT)
+        return engine
 
     def sleeping_peer(self):
         return f"""
@@ -117,10 +133,15 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
             self.run_peer(engine, permission_scope=PermissionScope.WORKSPACE_WRITE)
         with patch.dict(os.environ, {"FIXTURE_SECRET": "unset-in-child"}):
             outcome = self.run_peer(engine, permission_scope=PermissionScope.CHAT_ONLY)
-        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED, outcome)
-        self.assertEqual(outcome.final_output, "é" * 64)
-        self.assertTrue(self.marker.exists())
-        self.marker.unlink()
+        if HAS_PLUGIN_SNAPSHOTS:
+            self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED, outcome)
+            self.assertEqual(outcome.final_output, "é" * 64)
+            self.assertTrue(self.marker.exists())
+            self.marker.unlink()
+        else:
+            self.assertEqual(outcome.task.status, TaskStatus.BLOCKED, outcome)
+            self.assertIn("Linux executable snapshots", outcome.task.error_message)
+            self.assertFalse(self.marker.exists())
 
         approved = self.peer.rename(self.root / "approved")
         for problem in ("modified", "missing", "symlinked"):
@@ -135,6 +156,7 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
                 self.assertFalse(self.marker.exists())
                 self.peer.unlink(missing_ok=True)
 
+    @unittest.skipUnless(HAS_PLUGIN_SNAPSHOTS, "requires Linux executable snapshots")
     def test_digest_rechecked_before_startup(self):
         engine = self.engine(f"open({str(self.marker)!r}, 'w').close()")
         run = engine.runner.run
@@ -148,6 +170,7 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
         self.assertEqual(outcome.task.error_kind, ErrorKind.PROCESS_ERROR, outcome)
         self.assertFalse(self.marker.exists())
 
+    @unittest.skipUnless(HAS_PLUGIN_SNAPSHOTS, "requires Linux executable snapshots")
     def test_malformed_and_oversized_replies_never_surface_peer_bytes(self):
         for reply in (
             "sys.stdout.write('fixture-private-output')",
@@ -162,6 +185,7 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
                 self.assertNotIn("fixture-private-output", Path(attempt["log_path"]).read_text())
                 engine.unregister_external_plugin("peer", confirm=True)
 
+    @unittest.skipUnless(HAS_PLUGIN_SNAPSHOTS, "requires Linux executable snapshots")
     def test_timeout_stops_plugin_and_descendant(self):
         engine = self.engine(self.sleeping_peer())
         outcome = self.run_peer(engine, timeout_seconds=1)
@@ -199,7 +223,7 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
         return send, replies.frames
 
     def test_cancel_live_delegation_and_keep_content_length_session_open(self):
-        engine = self.engine(self.sleeping_peer(), director=True)
+        engine = self.cancellation_engine(director=True)
         server = OksokoMCPServer(engine, bound_project_path=self.project, read_only=False)
         send, replies = self.stdio(server, content_length=True)
         send("tools/call", 1, name="oksoko_register_session", arguments={
@@ -221,7 +245,7 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
         self.assert_group_stopped()
 
     def test_external_rpc_and_job_cancellation_require_ownership(self):
-        engine = self.engine(self.sleeping_peer())
+        engine = self.cancellation_engine()
         project = engine.require_project(self.project)
         other = self.root / "other"
         other.mkdir()

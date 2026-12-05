@@ -45,7 +45,10 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
     def test_workflow_integration_preserves_configured_folder_root_without_writing_state(self) -> None:
         key = self.root / "owner.key"
         flags = ["--external-workflows", "--external-owner-key-file", str(key)]
-        settings = {"OKSOKO_HOME": str(self.root / "oksoko_home"), "OKSOKO_WEB_PROJECT_ROOT": str(self.root)}
+        settings = {
+            "OKSOKO_HOME": str(self.root.resolve(strict=True) / "oksoko_home"),
+            "OKSOKO_WEB_PROJECT_ROOT": str(self.root),
+        }
         with patch.dict(os.environ, settings):
             output = io.StringIO()
             with redirect_stdout(output):

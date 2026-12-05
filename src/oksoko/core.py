@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import oksoko
 
@@ -30,6 +30,7 @@ from oksoko.adapters.base import (
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
+from oksoko.adapters.context import NativeContext
 from oksoko.adapters.registry import AdapterRegistry, default_registry
 from oksoko.artifacts import ArtifactRegistry
 from oksoko.auth_profiles import (
@@ -143,6 +144,16 @@ class QuotaAdmissionDenied(PolicyViolationError):
     """A dispatch was refused before the agent started."""
 
 
+class ProviderAdmissionDenied(PolicyViolationError):
+    """An explicitly requested provider did not pass prelaunch eligibility checks."""
+
+    def __init__(
+        self, message: str, *, reason: Literal["disabled", "unavailable", "project_context", "settings_override"],
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 class CachedDeliveryError(PolicyViolationError):
     """Persisted completion cannot be used because its delivery needs review."""
 
@@ -153,6 +164,14 @@ class CachedDeliveryError(PolicyViolationError):
 
 class WorkerUnavailable(PolicyViolationError):
     """A worker lacks an eligible execution target."""
+
+
+class BillingAdmissionDenied(WorkerUnavailable):
+    """The provider's billing evidence did not authorize the launch."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 _CACHED_TASK_STATES = {TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW, TaskStatus.FAILED, TaskStatus.CANCELED}
@@ -1359,6 +1378,21 @@ class OksokoEngine:
             self._record_billing_evidence(provider, discovery.billing)
         return discovery
 
+    def discover_onboarding_billing(self, provider: str) -> tuple[AdapterDiscovery, NativeContext | None] | None:
+        """Read billing metadata without touching routing observations or acknowledgements."""
+        adapter = self.registry.get(provider)
+        manifest = self.registry.get_manifest(provider)
+        if adapter is None or not self.registry.is_enabled(provider) or self.registry.managed_execution_block(provider):
+            return None
+        if type(adapter) in (ClaudeAdapter, CodexAdapter, AgyAdapter):
+            context = adapter.native_context(Path("/"), expected_state_roots=self._expected_state_roots())
+            discovery = adapter.discover_native(context)
+            return replace(discovery, billing=self.registry.billing_evidence(provider, discovery)), context
+        if (manifest is not None and manifest.source == "builtin" and manifest.trusted
+                or self.registry.is_offline_process(provider)):
+            return self.registry.safe_discover(provider), None
+        return None
+
     def billing_acknowledged(self, provider: str, discovery: AdapterDiscovery) -> bool:
         acks = load_global_config(self.paths).billing_acks
         return (self.registry.managed_execution_block(provider) is None
@@ -1389,7 +1423,7 @@ class OksokoEngine:
         records = load_global_config(self.paths).billing_acks if acks is None else acks
         result = self._billing_denial(provider, records)
         if result:
-            raise WorkerUnavailable(result[1])
+            raise BillingAdmissionDenied(*result)
 
     def _require_managed_execution(self, provider: str) -> None:
         if reason := self.registry.managed_execution_block(provider):
@@ -1825,12 +1859,18 @@ class OksokoEngine:
         project_root: Path | None = None,
     ) -> None:
         if not self.registry.is_enabled(provider):
-            raise PolicyViolationError(f"Adapter {provider!r} is disabled")
+            raise ProviderAdmissionDenied(f"Adapter {provider!r} is disabled", reason="disabled")
         self._require_managed_execution(provider)
         disc = self._discover_billing(provider, cwd=cwd, project_root=project_root)
         if not disc.installed or not disc.healthy:
-            raise PolicyViolationError(
-                f"Adapter {provider!r} is unavailable or unhealthy: {disc.notes or 'not installed'}"
+            reason: Literal["unavailable", "project_context", "settings_override"] = "unavailable"
+            if disc.settings_override_blocked:
+                reason = "settings_override"
+            elif disc.project_context_blocked:
+                reason = "project_context"
+            raise ProviderAdmissionDenied(
+                f"Adapter {provider!r} is unavailable or unhealthy: {disc.notes or 'not installed'}",
+                reason=reason,
             )
         self._require_billing(provider)
         self._require_adapter_capabilities(provider, role, scope)

@@ -345,6 +345,7 @@ class AdapterDiscovery:
     billing: BillingEvidence = field(default_factory=BillingEvidence)
     managed_execution_block: str | None = None
     project_context_blocked: bool = False
+    settings_override_blocked: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {

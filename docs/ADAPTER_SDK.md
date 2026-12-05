@@ -67,6 +67,8 @@ oksoko adapters unregister my-adapter --confirm
 
 Registration and removal require operator context and `--confirm`. Use a readable regular file with an absolute, symlink-free path. The contract version defaults to `1.0`. Repeat `--permission` to declare any of `subprocess`, `workspace_read`, `workspace_write`, and `network`.
 
+Running a registered process adapter requires Linux with sealed executable snapshots through `memfd_create` and `/proc/self/fd`.
+
 Oksoko stores the descriptor and the approved SHA-256 digest in global configuration. Registration and listing only read plugin files as bytes. Permissions are metadata, and registered descriptors are for inspection only. If the executable changes or becomes inaccessible, the listing reports `digest_verified: false`. To approve new bytes, remove the registration and register the executable again with `--confirm`.
 
 ## 5. Planned Future Adapters (Post-v0.1)

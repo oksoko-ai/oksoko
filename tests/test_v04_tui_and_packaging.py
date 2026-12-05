@@ -13,7 +13,8 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from importlib import resources
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from oksoko.adapter_kit import AdapterContractChecks
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
@@ -190,11 +191,12 @@ class TerminalViewerTests(unittest.TestCase):
                 raise KeyboardInterrupt
             writer.close()
 
+        sleep = Mock(side_effect=wait)
         with (
             redirect_stdout(stdout),
             patch("sys.stdin.isatty", return_value=True),
             patch.object(stdout, "isatty", return_value=True),
-            patch("oksoko.tui.time.sleep", side_effect=wait) as sleep,
+            patch("oksoko.tui.time", SimpleNamespace(sleep=sleep)),
         ):
             self.assertEqual(cli_main(["--project", str(self.project), "tui"]), 0)
         self.assertEqual(sleep.call_count, 2)
