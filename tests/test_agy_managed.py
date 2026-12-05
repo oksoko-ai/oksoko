@@ -98,6 +98,8 @@ class AgyManagedTests(unittest.TestCase):
 
     def setUp(self):
         fixtures.RC5StabilizationTests.setUp(self)
+        self.root = self.root.resolve(strict=True)
+        self.repo = self.repo.resolve(strict=True)
         self.home = self.root / "home"
         self.home.mkdir()
         binary = self.home / "agy"

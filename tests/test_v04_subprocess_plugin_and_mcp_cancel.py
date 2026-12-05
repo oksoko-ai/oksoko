@@ -39,7 +39,7 @@ class SubprocessPluginAndMCPCancelTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve(strict=True)
         self.paths = resolve_paths(self.root / "state")
         save_global_config(self.paths, GlobalConfig(max_retries=0, max_output_bytes=128))
         self.project = self.root / "project"

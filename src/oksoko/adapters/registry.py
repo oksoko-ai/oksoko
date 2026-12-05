@@ -17,7 +17,7 @@ from oksoko.adapters.base import (
 )
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
-from oksoko.adapters.context import ProviderContextError
+from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
 from oksoko.adapters.process_host import (
@@ -365,6 +365,7 @@ class AdapterRegistry:
                 profile=prof,
                 managed_execution_block=self.managed_execution_block(name),
                 project_context_blocked=disc.project_context_blocked,
+                settings_override_blocked=disc.settings_override_blocked,
             )
         except Exception as exc:
             return AdapterDiscovery(
@@ -381,6 +382,7 @@ class AdapterRegistry:
                 profile=prof,
                 managed_execution_block=self.managed_execution_block(name),
                 project_context_blocked=isinstance(exc, ProviderContextError) and exc.project_scoped,
+                settings_override_blocked=isinstance(exc, ProviderSettingsOverrideError),
             )
 
     def bind_quota_observation(self, name: str, snap: QuotaSnapshot) -> QuotaSnapshot:

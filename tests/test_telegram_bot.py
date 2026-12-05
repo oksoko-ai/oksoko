@@ -137,7 +137,7 @@ def press(data, sender=OWNER, update_id=2):
 class TelegramBotTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve(strict=True)
         self.now = 1_000_000.0
         self.api = FakeApi()
         self.launcher = FakeLauncher()
@@ -624,7 +624,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertNotIn("Working", self.api.texts()[-1])
 
     def attachment_project(self):
-        project = self.root.resolve() / "oksoko"
+        project = self.root / "oksoko"
         project.mkdir()
         StateStore(self.oksoko_paths.db_file).register_project(project, allowed_providers=["codex"])
         self.projects = [tb.Project("oksoko", str(project))]

@@ -189,6 +189,9 @@ function render(state) {
     summary.append(node('span', t('status.' + job.status, {}, t('status.unknown')), 'status'), job.title || job.id);
     row.append(summary);
     const metadata = [localDate(job.updated_at)];
+    if (job.requested_provider !== undefined) {
+      metadata.push(job.requested_provider || t('workflow.auto'));
+    }
     if (panelLocale.expert) {
       metadata.push(job.provider, job.id);
       if (job.model) metadata.push(t('panel.model') + ' · ' + job.model);

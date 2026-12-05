@@ -8,7 +8,9 @@ import io
 import json
 import stat
 import tempfile
+import threading
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from itertools import product
@@ -16,8 +18,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
+from oksoko.billing import BillingEvidence
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
@@ -87,6 +91,128 @@ class PanelI18nModesTests(unittest.TestCase):
             if response.headers["Content-Type"].startswith("application/json"):
                 body = json.loads(body)
             return response.status, body, response.headers
+
+    def project(self, name, **options):
+        path = self.engine.paths.state_dir / name
+        path.mkdir()
+        return self.engine.init_project(path, **options)
+
+    def submit_project_refusal(self, project, *, provider=None):
+        submission = {"project_id": project.project_id, "prompt": "Inspect the project"}
+        if provider is not None:
+            submission["provider"] = provider
+        with patch("oksoko.web.utc_now_iso", return_value="2026-05-08T12:00:00Z"):
+            status, payload, _ = self.request("POST", "/api/jobs", submission)
+            self.assertEqual(status, 202, payload)
+            jobs = self.server.jobs
+            with jobs.changed:
+                self.assertTrue(jobs.changed.wait_for(lambda: not jobs.active and not jobs.waiting, timeout=5))
+        self.assertIsNone(self.engine.store.find_task_by_idempotency_key(project.project_id, payload["id"]))
+        return payload["id"]
+
+    def test_rejected_named_profile_has_timestamp_and_localized_reason(self):
+        project = self.project("named-project")
+        self.engine.registry.disable(self.adapter.name)
+        job_id = self.submit_project_refusal(project, provider=self.adapter.name)
+        for lang in ("tr", "en"):
+            status, payload, _ = self.request("GET", f"/api/projects/{project.project_id}", lang=lang)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload["jobs"], [{
+                "id": job_id, "title": "Inspect the project", "status": "failed",
+                "requested_provider": self.adapter.name, "updated_at": "2026-05-08T12:00:00Z",
+                "error": get_catalog(lang)["error.project_provider_disabled"],
+            }])
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_project_panel_distinguishes_paid_and_unverified_sign_in(self):
+        for mode, key in (("paid_api", "error.project_paid_session"),
+                          ("unknown", "error.project_billing_unverified")):
+            with self.subTest(mode=mode):
+                adapter = FakeAdapter(mode, billing=BillingEvidence(mode, "Private provider status"))
+                self.engine.registry.register(adapter)
+                project = self.project(mode, allowed_providers=[mode])
+                self.submit_project_refusal(project, provider=mode)
+                _, payload, _ = self.request("GET", f"/api/projects/{project.project_id}", lang="en")
+                self.assertEqual(payload["jobs"][0]["error"], get_catalog("en")[key])
+                self.assertNotIn("Private provider status", json.dumps(payload))
+                self.assertEqual(adapter.calls, [])
+
+    def test_automatic_refusal_recency_and_queue_priority(self):
+        project = self.project("automatic-project")
+        other = self.project("other-project")
+        path = Path(project.canonical_path)
+        with patch("oksoko.store.utc_now_iso", return_value="2026-05-08T11:00:00Z"):
+            older = self.engine.run_managed_task(project_path=path, prompt="Older task").task
+        with patch.object(self.engine, "run_managed_task", side_effect=RuntimeError(
+            "Provider settings contain an active billing or command override: /private/example"
+        )):
+            rejected = self.submit_project_refusal(project)
+        with patch("oksoko.store.utc_now_iso", return_value="2026-05-08T13:00:00Z"):
+            newer = self.engine.run_managed_task(project_path=path, prompt="Newer task").task
+
+        path = f"/api/projects/{project.project_id}"
+        launch = threading.Event()
+        release = threading.Event()
+
+        def block_dispatch(**kwargs):
+            launch.set()
+            release.wait(timeout=5)
+
+        with patch.object(self.engine, "run_managed_task", side_effect=block_dispatch):
+            try:
+                status, starting, _ = self.request("POST", "/api/jobs", {
+                    "project_id": project.project_id, "prompt": "Starting job",
+                })
+                self.assertEqual(status, 202)
+                self.assertTrue(launch.wait(timeout=5))
+                status, queued, _ = self.request("POST", "/api/jobs", {
+                    "project_id": project.project_id, "prompt": "Queued job",
+                })
+                self.assertEqual(status, 202)
+                status, payload, _ = self.request("GET", path, lang="en")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual([(row["id"], row["status"]) for row in payload["jobs"]], [
+                    (starting["id"], "starting"), (queued["id"], "queued"),
+                    (newer.task_id, "succeeded"), (rejected, "failed"), (older.task_id, "succeeded"),
+                ])
+                refusal = payload["jobs"][3]
+                self.assertIsNone(refusal["requested_provider"])
+                self.assertEqual(refusal["updated_at"], "2026-05-08T12:00:00Z")
+                self.assertEqual(refusal["error"], get_catalog("en")["error.project_failed"])
+                self.assertEqual(self.request("GET", f"/api/projects/{other.project_id}")[1]["jobs"], [])
+            finally:
+                release.set()
+                jobs = self.server.jobs
+                with jobs.changed:
+                    self.assertTrue(jobs.changed.wait_for(lambda: not jobs.active and not jobs.waiting, timeout=5))
+
+    def test_codex_override_refusal_is_sanitized_and_blocks_discovery(self):
+        config = self.engine.paths.state_dir / "private-codex-config"
+        config.mkdir()
+        (config / "config.toml").write_text(
+            'notify = ["/private/custom-command", "private-account@example.invalid"]\n', encoding="utf-8",
+        )
+        binary = config / "fixture-codex"
+        binary.touch(mode=0o700)
+        adapter = CodexAdapter(config_root=config)
+        profile = replace(adapter.default_profile(), profile_id="codex-fixture")
+        self.engine.registry.register(adapter, profile=profile)
+        project = self.project("codex-project", allowed_providers=[profile.profile_id])
+        with patch.object(adapter, "_find_binary", return_value=str(binary)), patch.object(
+            adapter, "discover_native", side_effect=AssertionError("The fixture binary must not be probed"),
+        ) as discover:
+            job_id = self.submit_project_refusal(project, provider=profile.profile_id)
+        discover.assert_not_called()
+        for lang in ("tr", "en"):
+            status, payload, _ = self.request("GET", f"/api/projects/{project.project_id}", lang=lang)
+            self.assertEqual(status, 200, payload)
+            row, = payload["jobs"]
+            self.assertEqual(row["id"], job_id)
+            self.assertEqual(row["requested_provider"], profile.profile_id)
+            self.assertEqual(row["error"], get_catalog(lang)["error.project_provider_settings"])
+            for private in ("notify", "CODEX_HOME", "/private/custom-command",
+                            "private-account@example.invalid", str(config)):
+                self.assertNotIn(private, json.dumps(row))
 
     def test_catalogs_are_complete_and_have_turkish_defaults(self):
         tr, en = get_catalog("tr"), get_catalog("en")

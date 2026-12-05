@@ -36,6 +36,12 @@ Run the focused regression pack offline and record the exit status and expected 
 PYTHONPATH=src:tests python3 -B -W default -m unittest -v test_v04_release_invariants_v1 test_v04_tui_and_packaging test_v04_acp_and_release_docs test_v04_observability.EventCatalogTests
 ```
 
+## Physical macOS evidence from v0.4.3
+
+The December 5, 2026 field test on Apple Silicon (Darwin 27.2.0, Python 3.13.2) covered wrapper installation and update from v0.4.2 to v0.4.3 (`80ad3b0`), offline MCP discovery, migration from schema 1 to 7 with the project and checkpoint preserved, and a connected Claude Code read-only MCP entry. Claude Code, Codex with a separate profile, and Antigravity completed read-only Panel jobs. All three start-gate regression tests passed on that Mac.
+
+The full macOS suite still needs a passing result on the release candidate. The earlier hosted run on `bd55c56` failed on all three Python versions. The candidate plan also covers wheel and lifecycle checks, write and handover flows, failover, model-group quota, Telegram, and ACP beyond this field test. [Hosted run](https://github.com/oksoko-ai/oksoko/actions/runs/47494812543) · [Validation plan](../LIVE_SMOKE_TEST_PLAN.md#v040--v10-consolidated-independent-validation-plan)
+
 ## Scheduled post-stabilization gates
 
 - [ ] **Physical Windows walkthrough.** Deferred to dedicated Windows test session (offline CI active on `windows-latest`). Record installation, first-run setup, supported operations, and expected refusals.

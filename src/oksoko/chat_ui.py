@@ -113,6 +113,7 @@ _HTML = """<!doctype html>
           <fieldset id="onboarding-providers" hidden>
             <legend data-i18n="onboarding.providers">{{onboarding.providers}}</legend>
             <ul id="onboarding-provider-list"></ul>
+            <button id="onboarding-verify" class="outline" type="button" data-i18n="onboarding.verify">{{onboarding.verify}}</button>
           </fieldset>
           <div id="onboarding-form" hidden>
             <label for="onboarding-policy" data-i18n="onboarding.routing_policy">{{onboarding.routing_policy}}</label>
@@ -546,6 +547,7 @@ function setLocked(message = '', focus = true) {
   approval = null;
   onboardingStatus = null;
   onboardingPlan = null;
+  byId('onboarding-verify').disabled = byId('onboarding-plan').disabled = false;
   byId('onboarding-folder').value = '';
   byId('onboarding-provider-list').replaceChildren();
   drawOnboarding();
@@ -871,6 +873,7 @@ function drawOnboarding() {
   tools.append(element('p', t('onboarding.tools')), toolList,
     element('p', t(data.workspace_ready ? 'onboarding.workspace_ready' : 'onboarding.workspace_missing')));
   const list = byId('onboarding-provider-list');
+  const initialized = list.childElementCount > 0;
   const checked = new Set([...list.querySelectorAll('input:checked')].map(input => input.value));
   list.replaceChildren();
   for (const item of data.providers) {
@@ -880,7 +883,8 @@ function drawOnboarding() {
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = item.name;
-    box.checked = checked.size ? checked.has(item.name) : item.allowed;
+    box.disabled = ['unknown_profile', 'disabled', 'discovery_only'].includes(item.reason);
+    box.checked = !box.disabled && (initialized ? checked.has(item.name) : item.allowed);
     label.append(box, element('span', item.name + ' · ' + onboardingReason(item)));
     if (!item.admitted) label.dataset.blocked = '';
     const hint = element('p', t(item.sign_in.key) + (item.sign_in.command ? ' (' + item.sign_in.command + ')' : ''));
@@ -947,10 +951,42 @@ async function refreshOnboarding() {
   }
 }
 
+function selectedOnboardingProviders() {
+  return [...byId('onboarding-provider-list').querySelectorAll('input:checked')].map(input => input.value);
+}
+
+async function verifyOnboarding() {
+  const owner = session;
+  const providers = selectedOnboardingProviders();
+  const note = byId('onboarding-note');
+  if (!providers.length) {
+    note.textContent = t('onboarding.select_provider');
+    return;
+  }
+  const button = byId('onboarding-verify');
+  const planButton = byId('onboarding-plan');
+  button.disabled = planButton.disabled = true;
+  onboardingPlan = null;
+  drawOnboardingPlan();
+  note.textContent = t('onboarding.verifying');
+  try {
+    const data = await api('/api/onboarding/verify', {providers}, owner);
+    if (owner !== session) return;
+    const results = new Map(data.providers.map(item => [item.name, item]));
+    onboardingStatus.providers = onboardingStatus.providers.map(item => ({...item, ...results.get(item.name)}));
+    drawOnboarding();
+    note.textContent = t(data.providers.every(item => item.admitted)
+      ? 'onboarding.verified' : 'onboarding.verification_blocked');
+  } catch (error) {
+    if (owner === session) note.textContent = error.message;
+  } finally {
+    if (owner === session) button.disabled = planButton.disabled = false;
+  }
+}
+
 function onboardingRequest() {
-  const providers = [...byId('onboarding-provider-list').querySelectorAll('input:checked')].map(input => input.value);
   const request = {
-    providers,
+    providers: selectedOnboardingProviders(),
     routing_policy: byId('onboarding-policy').value,
     integration_preview: byId('onboarding-preview').checked
   };
@@ -967,16 +1003,17 @@ async function planOnboarding() {
     return;
   }
   const button = byId('onboarding-plan');
-  button.disabled = true;
+  const verifyButton = byId('onboarding-verify');
+  button.disabled = verifyButton.disabled = true;
   try {
     const data = await api('/api/onboarding/plan', request, owner);
-    if (owner !== session) return;
+    if (owner !== session || JSON.stringify(request) !== JSON.stringify(onboardingRequest())) return;
     onboardingPlan = data.plan;
     drawOnboardingPlan();
   } catch (error) {
     if (owner === session) byId('onboarding-note').textContent = error.message;
   } finally {
-    if (owner === session) button.disabled = false;
+    if (owner === session) button.disabled = verifyButton.disabled = false;
   }
 }
 
@@ -1650,6 +1687,7 @@ byId('open-settings').addEventListener('click', () => {
 });
 byId('refresh-status').addEventListener('click', refreshStatus);
 byId('onboarding-check').addEventListener('click', refreshOnboarding);
+byId('onboarding-verify').addEventListener('click', verifyOnboarding);
 byId('onboarding-plan').addEventListener('click', planOnboarding);
 byId('onboarding-apply').addEventListener('click', applyOnboarding);
 for (const id of ['onboarding-policy', 'onboarding-folder', 'onboarding-type', 'onboarding-preview']) {

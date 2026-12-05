@@ -8,7 +8,7 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-v0.4.3 stabilizes the v0.4.0 feature program across Linux, Windows, and macOS start-gate execution. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
+v0.4.4 improves profile verification and job feedback in the Panel and fixes macOS test fixtures. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
 ## v0.4 — Implemented for 0.4.0
 

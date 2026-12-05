@@ -16,20 +16,22 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.codex import CodexAdapter
+from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.cli import build_parser
 from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine
-from oksoko.models import WorkspaceType
+from oksoko.models import WorkspaceType, utc_now_iso
 from oksoko.observability import EVENT_CATALOG
 from oksoko.panel_i18n import check_catalogs, get_catalog
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler, validate_remote_origin
 from oksoko.work import WorkService
 
 ROOT = Path(__file__).resolve().parents[1]
-STATUS, PLAN, COMPLETE = "/api/onboarding/status", "/api/onboarding/plan", "/api/onboarding/complete"
+STATUS, VERIFY, PLAN, COMPLETE = (f"/api/onboarding/{action}" for action in ("status", "verify", "plan", "complete"))
 REMOTE = "https://oksoko-box.tail12345.ts.net"
 
 
@@ -49,8 +51,6 @@ class PanelHarness(unittest.TestCase):
             config=GlobalConfig(allowed_providers=[self.adapter.name], max_retries=0),
             registry=AdapterRegistry([self.adapter, self.unverified]),
         )
-        # Saved billing observations only; onboarding never discovers providers itself.
-        self.engine._billing_observations[self.adapter.name] = self.adapter.discover().billing
         self.binds = []
 
         def bind(server, address, handler):
@@ -101,6 +101,11 @@ class PanelHarness(unittest.TestCase):
 
 
 class OnboardingTests(PanelHarness):
+    def verify(self, *providers):
+        code, payload, _ = self.request("POST", VERIFY, {"providers": list(providers)})
+        self.assertEqual(code, 200, payload)
+        return payload["providers"]
+
     def plan(self, body, expected=200):
         code, payload, _ = self.request("POST", PLAN, body)
         self.assertEqual(code, expected, payload)
@@ -114,7 +119,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(set(status["setup_check"]), {"platform", "tools", "provider_checks"})
         self.assertEqual(status["setup_check"]["provider_checks"]["authentication"], "unchecked")
         providers = {item["name"]: item for item in status["providers"]}
-        self.assertTrue(providers["fixture"]["admitted"])
+        self.assertEqual(providers["fixture"]["reason"], "billing_unverified")
         self.assertEqual(providers["unverified"]["reason"], "billing_unverified")
         # The default allowlist names providers that are not registered here.
         self.assertEqual(providers["claude"]["reason"], "unknown_profile")
@@ -127,6 +132,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(self.adapter.calls, [])
 
     def test_plan_is_a_deterministic_dry_run_with_zero_writes(self):
+        self.verify("fixture")
         before = self.snapshot()
         body = {"providers": ["fixture"], "routing_policy": "SUBSCRIPTION_ONLY",
                 "workspace": {"folder": "first-site", "workspace_type": "research"}, "integration_preview": True}
@@ -147,6 +153,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(self.adapter.calls, [])
 
     def test_invalid_requests_billing_denial_and_digest_mismatch_are_rejected_without_writes(self):
+        self.verify("fixture")
         before = self.snapshot()
         for body in (
             {}, {"providers": []}, {"providers": "fixture"}, {"providers": ["fixture", "fixture"]},
@@ -188,15 +195,15 @@ class OnboardingTests(PanelHarness):
         strict = {"providers": ["fixture"], "routing_policy": "LOCAL_ONLY"}
         self.assertEqual(self.plan(strict)["blockers"], [{"provider": "fixture", "reason": "routing_policy"}])
 
-        # A paid session observed after planning blocks the approved plan.
+        # A paid session discovered on approval blocks the approved plan.
         plan = self.plan(good)
-        self.engine._billing_observations["fixture"] = BillingEvidence("paid_api", "Console billing", "fixture")
-        code, payload, _ = self.request("POST", COMPLETE, {"plan": good, "digest": plan["digest"], "approved": True})
+        with patch.object(self.adapter, "_billing", BillingEvidence("paid_api", "Console billing", "fixture")):
+            code, payload, _ = self.request("POST", COMPLETE, {"plan": good, "digest": plan["digest"], "approved": True})
         self.assertEqual(code, 409, payload)
-        self.engine._billing_observations["fixture"] = self.adapter.discover().billing
         self.assertEqual(self.snapshot(), before)
 
         # Settings that change after planning make the approval stale.
+        self.verify("fixture")
         plan = self.plan(good)
         save_global_config(self.engine.paths, GlobalConfig(allowed_providers=["fixture"], routing_policy="AUTO"))
         code, payload, _ = self.request("POST", COMPLETE, {"plan": good, "digest": plan["digest"], "approved": True})
@@ -204,6 +211,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(self.engine.store.list_projects(), [])
 
     def test_approved_plan_registers_first_workspace_once(self):
+        self.verify("fixture")
         body = {"providers": ["fixture"], "routing_policy": "SUBSCRIPTION_ONLY",
                 "workspace": {"folder": "first-site", "workspace_type": "research"}}
         plan = self.plan(body)
@@ -229,6 +237,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(self.adapter.calls, [])
 
     def test_global_completion_updates_only_oksoko_settings(self):
+        self.verify("fixture")
         body = {"providers": ["fixture"], "routing_policy": "AUTO"}
         plan = self.plan(body)
         self.assertEqual(plan["changes"]["target"], "global")
@@ -241,7 +250,8 @@ class OnboardingTests(PanelHarness):
 
     def test_onboarding_requires_access_key_origin_and_methods(self):
         body = {"providers": ["fixture"]}
-        for method, path, payload in (("GET", STATUS, None), ("POST", PLAN, body), ("POST", COMPLETE, body)):
+        for method, path, payload in (("GET", STATUS, None), ("POST", VERIFY, body),
+                                      ("POST", PLAN, body), ("POST", COMPLETE, body)):
             with self.subTest(path=path):
                 self.assertEqual(self.request(method, path, payload, auth=False)[0], 401)
                 self.assertEqual(self.request(method, path, payload, auth="0" * 64)[0], 401)
@@ -253,6 +263,118 @@ class OnboardingTests(PanelHarness):
         code, payload, _ = self.request("POST", COMPLETE, {"plan": body, "digest": self.server.token, "approved": True})
         self.assertEqual(code, 400)
         self.assertNotIn(self.server.token, json.dumps(payload))
+
+    def test_selected_pending_profile_can_be_verified_and_applied_after_restart(self):
+        pending = FakeAdapter("pending")
+        registry = AdapterRegistry([self.adapter, pending])
+        config = GlobalConfig(allowed_providers=["fixture"], routing_policy="SUBSCRIPTION_ONLY")
+        save_global_config(self.engine.paths, config)
+        self.engine = OksokoEngine(paths=self.engine.paths, registry=registry)
+        self.server = self.enterContext(PanelServer(self.engine))
+        before = self.snapshot()
+        body = {"providers": ["pending"]}
+        with (patch.object(pending, "discover", wraps=pending.discover) as discovery,
+              patch.object(self.adapter, "discover", side_effect=AssertionError("unselected provider")),
+              patch.object(pending, "probe_quota", side_effect=AssertionError("quota probe"))):
+            self.assertEqual(self.request("GET", STATUS)[0], 200)
+            self.assertEqual(self.plan(body)["blockers"], [{"provider": "pending", "reason": "billing_unverified"}])
+            discovery.assert_not_called()
+            self.assertEqual(self.verify("pending"), [{"name": "pending", "admitted": True, "reason": None}])
+            discovery.assert_called_once_with()
+            plan = self.plan(body)
+            self.assertEqual(plan["blockers"], [])
+            discovery.assert_called_once_with()
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.engine._billing_observations, {})
+            code, payload, _ = self.request("POST", COMPLETE, {"plan": body, "digest": plan["digest"], "approved": True})
+            self.assertEqual(code, 200, payload)
+            self.assertEqual(discovery.call_count, 2)
+        self.assertEqual(load_global_config(self.engine.paths).allowed_providers, ["pending"])
+        self.assertEqual(load_global_config(self.engine.paths).billing_acks, {})
+        self.assertEqual(pending.calls, [])
+
+    def test_verification_rejects_paid_unknown_disabled_and_invalid_requests(self):
+        paid = FakeAdapter("paid", billing=BillingEvidence("paid_api", "Paid", "fixture"))
+        self.engine.registry.register(paid)
+        self.engine.registry.disable("fixture")
+        before = self.snapshot()
+        with patch.object(paid, "discover", wraps=paid.discover) as discovery:
+            for body in ({}, {"providers": ["paid", "paid"]}, {"providers": ["paid", "missing"]},
+                         {"providers": ["paid", "../bad"]}, {"providers": ["paid"], "ack": True}):
+                self.assertEqual(self.request("POST", VERIFY, body)[0], 400)
+            self.assertEqual(self.request("POST", VERIFY, {"providers": ["paid"]}, origin=False)[0], 403)
+            self.assertEqual(self.request("GET", VERIFY)[0], 405)
+            discovery.assert_not_called()
+            with patch.object(self.adapter, "discover") as disabled:
+                results = self.verify("paid", "unverified", "fixture")
+                disabled.assert_not_called()
+            self.assertEqual([item["reason"] for item in results], ["paid_session", "billing_unverified", "disabled"])
+            discovery.assert_called_once_with()
+        self.assertEqual(len(self.plan({"providers": ["paid", "unverified", "fixture"]})["blockers"]), 3)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_existing_profile_acknowledgement_is_used_and_revocation_blocks_plan(self):
+        provider = FakeAdapter("pending", billing=BillingEvidence(
+            summary="Profile acknowledgement required", account_evidence="fixture-profile", profile_only=True,
+        ))
+        registry = self.engine.registry
+        registry.register(provider)
+        evidence = registry.billing_evidence(provider.name, provider.discover())
+        binding = evidence.binding(registry.get_profile(provider.name))
+        self.assertIsNotNone(binding)
+        config = load_global_config(self.engine.paths)
+        config.billing_acks[provider.name] = {"binding": binding, "confirmed_at": utc_now_iso()}
+        save_global_config(self.engine.paths, config)
+
+        self.assertTrue(self.verify(provider.name)[0]["admitted"])
+        plan = self.plan({"providers": [provider.name]})
+        self.assertEqual(plan["blockers"], [])
+        config.billing_acks.clear()
+        save_global_config(self.engine.paths, config)
+        self.assertEqual(self.plan(plan["request"])["blockers"], [
+            {"provider": provider.name, "reason": "billing_unverified"},
+        ])
+        code, _, _ = self.request("POST", COMPLETE, {
+            "plan": plan["request"], "digest": plan["digest"], "approved": True,
+        })
+        self.assertEqual(code, 409)
+        self.assertEqual(provider.calls, [])
+
+    def test_expired_verification_and_changed_account_block_approval(self):
+        body = {"providers": ["fixture"]}
+        account = BillingEvidence("subscription", "Fixture", "fixture", account="first", account_evidence="identity")
+        with patch.object(self.adapter, "_billing", account), patch("oksoko.onboarding.time.monotonic", return_value=0):
+            self.verify("fixture")
+            plan = self.plan(body)
+        approval = {"plan": body, "digest": plan["digest"], "approved": True}
+        with (patch("oksoko.onboarding.time.monotonic", return_value=300),
+              patch.object(self.adapter, "discover") as discovery):
+            self.assertEqual(self.plan(body)["blockers"][0]["reason"], "verification_stale")
+            self.assertEqual(self.request("POST", COMPLETE, approval)[0], 409)
+            discovery.assert_not_called()
+        with (patch("oksoko.onboarding.time.monotonic", return_value=1),
+              patch.object(self.adapter, "_billing", BillingEvidence("subscription", "Fixture", "fixture",
+                                                                    account="second", account_evidence="identity"))):
+            self.assertEqual(self.request("POST", COMPLETE, approval)[0], 409)
+            self.assertEqual(self.plan(body)["blockers"][0]["reason"], "billing_unverified")
+        self.assertFalse(self.engine.paths.config_file.exists())
+
+    def test_native_context_drift_and_metadata_failure_discard_verification(self):
+        native = CodexAdapter()
+        context = SimpleNamespace(account_context="test-account", verify=lambda: None)
+        self.engine.registry.register(native)
+        body = {"providers": [native.name]}
+        with (patch.object(native, "native_context", return_value=context) as capture,
+              patch.object(native, "discover_native", return_value=self.adapter.discover()) as discovery):
+            self.assertTrue(self.verify(native.name)[0]["admitted"])
+            capture.assert_called_once_with(Path("/"), expected_state_roots=self.engine._expected_state_roots())
+            discovery.assert_called_once_with(context)
+            with patch.object(context, "verify", side_effect=ProviderContextError("settings changed")):
+                self.assertEqual(self.plan(body)["blockers"][0]["reason"], "verification_stale")
+            discovery.assert_called_once_with(context)
+            discovery.side_effect = RuntimeError("metadata unavailable")
+            self.assertEqual(self.verify(native.name)[0]["reason"], "verification_failed")
+            self.assertEqual(self.plan(body)["blockers"][0]["reason"], "verification_failed")
 
 
 class RemoteOriginTests(PanelHarness):

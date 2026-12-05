@@ -40,6 +40,10 @@ class ProviderContextError(ValueError):
         self.project_scoped = project_scoped
 
 
+class ProviderSettingsOverrideError(ProviderContextError):
+    """Provider settings contain an override that managed execution blocks."""
+
+
 _CLAUDE_FORBIDDEN_SETTINGS = frozenset({
     "env", "apiKey", "primaryApiKey", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
     "hooks", "enabledPlugins", "appendPlugins", "prependPlugins", "extraKnownMarketplaces",
@@ -740,7 +744,7 @@ def _inspect_and_project_claude_json(
     if any(settings.get(name) for name in _CLAUDE_FORBIDDEN_SETTINGS) or _blocked_claude_statusline(
         settings, watch_statusline_cb
     ):
-        raise ProviderContextError("Provider settings contain an active billing or command override")
+        raise ProviderSettingsOverrideError("Provider settings contain an active billing or command override")
     if settings.get("forceLoginMethod", "claudeai") not in ("claudeai", "claude.ai"):
         raise ProviderContextError("Claude settings require a non-subscription or unknown login")
     # Managed Claude starts with `--strict-mcp-config` and an empty `--mcp-config`, so MCP servers
@@ -956,7 +960,7 @@ class NativeContext:
                 if any(values.get(name) for name in forbidden) or (
                     provider == "claude" and _blocked_claude_statusline(values, watch_statusline)
                 ):
-                    raise ProviderContextError("Provider settings contain an active billing or command override")
+                    raise ProviderSettingsOverrideError("Provider settings contain an active billing or command override")
                 if provider == "claude" and values.get("forceLoginMethod", "claudeai") not in ("claudeai", "claude.ai"):
                     raise ProviderContextError("Claude settings require a non-subscription or unknown login")
                 if provider == "codex":

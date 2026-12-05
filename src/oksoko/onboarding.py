@@ -3,7 +3,8 @@
 Status and plan requests are read-only: they never write configuration, project
 records, events, or native provider settings. A plan carries a digest over the
 normalized request and the current local state, and completion applies only an
-explicitly approved plan whose digest still matches.
+explicitly approved plan whose digest still matches. Verification is explicitly
+requested and uses native metadata discovery, with a fresh check on approval.
 
 Oksoko never collects raw credentials or OAuth tokens. Provider sign-in happens
 in each provider's own official CLI or app; onboarding only shows how.
@@ -15,18 +16,24 @@ import hashlib
 import hmac
 import json
 import re
+import threading
+import time
+from dataclasses import dataclass
 from typing import Any
 
+from oksoko.adapters.context import NativeContext, ProviderContextError, ProviderSettingsOverrideError
+from oksoko.billing import BillingEvidence
 from oksoko.config import load_global_config, save_global_config
 from oksoko.conversation import is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
-from oksoko.models import RoutingPolicy, WorkspaceType
+from oksoko.models import AgentProfile, RoutingPolicy, WorkspaceType
 from oksoko.security import sanitize_persisted_text
 from oksoko.work_folders import FolderError, WorkFolders
 
 PLAN_VERSION = 1
 MAX_PROVIDERS = 16
+VERIFICATION_TTL = 300
 PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 PLAN_FIELDS = {"providers", "routing_policy", "workspace", "integration_preview"}
@@ -59,12 +66,22 @@ def _canonical(data: Any) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+@dataclass(frozen=True)
+class Verification:
+    checked_at: float
+    profile_digest: str
+    reason: str | None
+    evidence: BillingEvidence | None = None
+    context: NativeContext | None = None
+    binding: str | None = None
+
+
 class OnboardingService:
     def __init__(self, engine: OksokoEngine, folders: WorkFolders | None) -> None:
         self.engine = engine
         self.folders = folders
-
-    # -- read-only views -------------------------------------------------
+        self._verified: dict[str, Verification] = {}
+        self._verification_lock = threading.Lock()
 
     def _workspaces(self) -> list[dict[str, Any]]:
         return [
@@ -73,35 +90,90 @@ class OnboardingService:
             if not is_conversation_project(project.canonical_path, self.engine.paths)
         ]
 
-    def _admission(self, provider: str, policy: RoutingPolicy, acks: dict[str, dict[str, str]]) -> dict[str, Any]:
-        engine = self.engine
-        registry = engine.registry
-        profile = registry.get_profile(provider)
+    def _profile_block(self, provider: str, profile: AgentProfile | None) -> str | None:
         if profile is None:
-            return {"admitted": False, "reason": "unknown_profile"}
-        if provider not in registry.names(only_enabled=True):
-            return {"admitted": False, "reason": "disabled"}
-        if registry.managed_execution_block(provider):
-            return {"admitted": False, "reason": "discovery_only"}
-        # Use saved observations only: onboarding never launches provider CLIs.
-        denial = engine._billing_denial(provider, acks)
-        if denial is not None:
-            return {"admitted": False, "reason": denial[0]}
-        if not policy.allows_billing_class(engine._provider_billing_class(provider, None)):
-            return {"admitted": False, "reason": "routing_policy"}
-        return {"admitted": True, "reason": None}
+            return "unknown_profile"
+        if not profile.enabled:
+            return "disabled"
+        if self.engine.registry.managed_execution_block(provider):
+            return "discovery_only"
+        return None
 
-    def _provider(self, name: str, policy: RoutingPolicy, acks: dict[str, dict[str, str]],
-                  allowed: list[str]) -> dict[str, Any]:
+    def _verification_reason(self, name: str, profile: AgentProfile | None, check: Verification | None,
+                             acks: dict[str, dict[str, str]]) -> str | None:
+        block = self._profile_block(name, profile)
+        if block:
+            return block
+        if check is None:
+            return "billing_unverified"
+        assert profile is not None
+        if (time.monotonic() - check.checked_at >= VERIFICATION_TTL
+                or check.profile_digest != self._profile_digest(profile)):
+            return "verification_stale"
+        if check.context is not None:
+            try:
+                check.context.verify()
+            except ProviderContextError:
+                return "verification_stale"
+        if check.reason is not None:
+            return check.reason
+        assert check.evidence is not None
+        denial = self.engine._billing_denial(name, acks, evidence=check.evidence)
+        return denial[0] if denial else None
+
+    @staticmethod
+    def _profile_digest(profile: AgentProfile) -> str:
+        return hashlib.sha256(_canonical(profile.to_dict())).hexdigest()
+
+    def _discover(self, name: str, profile: AgentProfile) -> Verification:
+        checked_at = time.monotonic()
+        profile_digest = self._profile_digest(profile)
+        reason = self._profile_block(name, profile)
+        if reason is not None:
+            return Verification(checked_at, profile_digest, reason)
+        try:
+            result = self.engine.discover_onboarding_billing(name)
+        except ProviderSettingsOverrideError:
+            return Verification(checked_at, profile_digest, "settings_override")
+        except Exception:
+            # Never expose CLI output, local account details or executable paths.
+            return Verification(checked_at, profile_digest, "verification_failed")
+        if result is None:
+            return Verification(checked_at, profile_digest, "verification_failed")
+        discovery, context = result
+        evidence = discovery.billing
+        if evidence.mode in {"paid", "paid_api"}:
+            reason = "paid_session"
+        elif not discovery.installed:
+            reason = "provider_unavailable"
+        elif not discovery.healthy or discovery.project_context_blocked:
+            reason = "verification_failed"
+        elif discovery.authenticated is not True and evidence.mode != "offline":
+            reason = "billing_unverified" if evidence.mode == "unknown" else "sign_in_required"
+        binding = hashlib.sha256(_canonical((
+            profile_digest, discovery.binary_path, discovery.version,
+            evidence.mode, evidence.provenance, evidence.account, evidence.account_evidence,
+            context.account_context if context else None,
+        ))).hexdigest()
+        return Verification(checked_at, profile_digest, reason, evidence, context, binding)
+
+    def _provider(self, name: str, policy: RoutingPolicy, allowed: list[str], check: Verification | None,
+                  acks: dict[str, dict[str, str]]) -> dict[str, Any]:
         profile = self.engine.registry.get_profile(name)
         agent = profile.agent if profile is not None else None
         sign_in = SIGN_IN.get(agent or "", GENERIC_SIGN_IN)
+        reason = self._verification_reason(name, profile, check, acks)
+        if reason is None:
+            assert check is not None and check.evidence is not None
+            if not policy.allows_billing_class(self.engine._provider_billing_class(name, None, evidence=check.evidence)):
+                reason = "routing_policy"
         return {
             "name": _text(name),
             "agent": _text(agent),
             "allowed": name in allowed,
             "sign_in": dict(sign_in),
-            **self._admission(name, policy, acks),
+            "admitted": reason is None,
+            "reason": reason,
         }
 
     def status(self) -> dict[str, Any]:
@@ -110,7 +182,8 @@ class OnboardingService:
         config = load_global_config(self.engine.paths)
         policy = RoutingPolicy(config.routing_policy)
         names = list(dict.fromkeys([*self.engine.registry.names(), *config.allowed_providers]))
-        providers = [self._provider(name, policy, config.billing_acks, config.allowed_providers)
+        verified = self._verified
+        providers = [self._provider(name, policy, config.allowed_providers, verified.get(name), config.billing_acks)
                      for name in names if PROVIDER_NAME.fullmatch(name)]
         workspaces = self._workspaces()
         return {
@@ -128,14 +201,43 @@ class OnboardingService:
 
     # -- plans -----------------------------------------------------------
 
-    def _request(self, data: Any) -> dict[str, Any]:
-        if not isinstance(data, dict) or not data.keys() <= PLAN_FIELDS or "providers" not in data:
-            raise OnboardingError(400, "error.onboarding_request")
-        providers = data["providers"]
+    def _profiles(self, providers: Any) -> dict[str, AgentProfile]:
         if (not isinstance(providers, list) or not 1 <= len(providers) <= MAX_PROVIDERS
                 or not all(isinstance(item, str) and PROVIDER_NAME.fullmatch(item) for item in providers)
                 or len(set(providers)) != len(providers)):
             raise OnboardingError(400, "error.onboarding_request")
+        profiles = {}
+        for name in providers:
+            profile = self.engine.registry.get_profile(name)
+            if profile is None:
+                raise OnboardingError(400, "error.onboarding_provider")
+            profiles[name] = profile
+        return profiles
+
+    def verify(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or data.keys() != {"providers"}:
+            raise OnboardingError(400, "error.onboarding_request")
+        self.engine.require_control_context()
+        with self._verification_lock:
+            profiles = self._profiles(data["providers"])
+            checks = {name: self._discover(name, profile) for name, profile in profiles.items()}
+            current = time.monotonic()
+            self._verified = {
+                **{name: check for name, check in self._verified.items()
+                   if current - check.checked_at < VERIFICATION_TTL and self.engine.registry.get(name) is not None},
+                **checks,
+            }
+            acks = load_global_config(self.engine.paths).billing_acks
+            results = []
+            for name, check in checks.items():
+                reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
+                results.append({"name": name, "admitted": reason is None, "reason": reason})
+            return {"providers": results}
+
+    def _request(self, data: Any) -> dict[str, Any]:
+        if not isinstance(data, dict) or not data.keys() <= PLAN_FIELDS or "providers" not in data:
+            raise OnboardingError(400, "error.onboarding_request")
+        providers = list(self._profiles(data["providers"]))
         policy = data.get("routing_policy")
         if policy is None:
             policy = load_global_config(self.engine.paths).routing_policy
@@ -153,7 +255,7 @@ class OnboardingService:
             if not isinstance(kind, str) or kind not in {item.value for item in WorkspaceType}:
                 raise OnboardingError(400, "error.onboarding_request")
             workspace = {"folder": workspace["folder"], "workspace_type": kind}
-        return {"providers": list(providers), "routing_policy": policy,
+        return {"providers": providers, "routing_policy": policy,
                 "workspace": workspace, "integration_preview": preview}
 
     def _build(self, data: Any) -> dict[str, Any]:
@@ -161,10 +263,8 @@ class OnboardingService:
         engine = self.engine
         config = load_global_config(engine.paths)
         policy = RoutingPolicy(request["routing_policy"])
-        for name in request["providers"]:
-            if engine.registry.get_profile(name) is None:
-                raise OnboardingError(400, "error.onboarding_provider")
-        providers = [self._provider(name, policy, config.billing_acks, request["providers"])
+        verified = self._verified
+        providers = [self._provider(name, policy, request["providers"], verified.get(name), config.billing_acks)
                      for name in request["providers"]]
         blockers = [{"provider": item["name"], "reason": item["reason"]} for item in providers if not item["admitted"]]
 
@@ -227,6 +327,8 @@ class OnboardingService:
             "global_allowed": list(config.allowed_providers),
             "global_policy": config.routing_policy,
             "acks": {name: config.billing_acks.get(name) for name in request["providers"]},
+            "verification": {name: (check.checked_at, check.binding)
+                             for name in request["providers"] if (check := verified.get(name)) is not None},
             "project": project_state,
             "folder_identity": folder_identity,
         }
@@ -247,11 +349,29 @@ class OnboardingService:
                 or not DIGEST.fullmatch(data["digest"])):
             raise OnboardingError(400, "error.onboarding_approval")
         self.engine.require_control_context()
+        with self._verification_lock:
+            return self._complete(data)
+
+    def _approved_plan(self, data: dict[str, Any]) -> dict[str, Any]:
         plan = self.plan(data["plan"])
         if plan["blockers"]:
             raise OnboardingError(409, "error.onboarding_blocked")
         if not hmac.compare_digest(plan["digest"], data["digest"]):
             raise OnboardingError(409, "error.onboarding_stale")
+        return plan
+
+    def _complete(self, data: dict[str, Any]) -> dict[str, Any]:
+        plan = self._approved_plan(data)
+        for name, profile in self._profiles(plan["request"]["providers"]).items():
+            check = self._discover(name, profile)
+            acks = load_global_config(self.engine.paths).billing_acks
+            reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
+            if reason is not None or check.binding != self._verified[name].binding:
+                self._verified = {key: value for key, value in self._verified.items() if key != name}
+                key = "error.onboarding_blocked" if reason else "error.onboarding_stale"
+                raise OnboardingError(409, key)
+        # Revalidate settings, cached context and expiry after the native checks.
+        plan = self._approved_plan(data)
         request = plan["request"]
         engine = self.engine
         result: dict[str, Any] = {"digest": plan["digest"], "native_provider_configs": "unchanged"}

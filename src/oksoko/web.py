@@ -24,10 +24,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
-from oksoko.core import OksokoEngine, PolicyViolationError, parse_mode_prefix
+from oksoko.core import (
+    BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, WorkerUnavailable,
+    parse_mode_prefix,
+)
 from oksoko.git_utils import GitError
 from oksoko.models import (
-    Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus,
+    Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, utc_now_iso,
 )
 from oksoko.observability import TaskTimelineNotFoundError
 from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
@@ -51,13 +54,19 @@ ATTEMPT_TIMEOUT = 120
 RECENT_LIMIT = 25
 OPEN_STATUSES = [TaskStatus.PENDING, TaskStatus.LEASED, TaskStatus.RUNNING,
                  TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED, TaskStatus.NEEDS_REVIEW]
+PROVIDER_REFUSAL_KEYS = {
+    "disabled": "error.project_provider_disabled",
+    "unavailable": "error.project_provider_unavailable",
+    "project_context": "error.project_provider_context",
+    "settings_override": "error.project_provider_settings",
+}
 CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})(/messages|/work)?")
 WORK_PATH = re.compile(r"/api/work/([0-9a-f]{32})(/(?:cancel|resume|approve|review|share|share/confirm))?")
 TRACE_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/trace")
 DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?")
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
-ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/plan", "/api/onboarding/complete"}
+ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/verify", "/api/onboarding/plan", "/api/onboarding/complete"}
 # Exact lowercase https://host[:port]; no path, query, userinfo, wildcard or escape.
 REMOTE_ORIGIN = re.compile(r"https://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::([0-9]{1,5}))?")
 # Private DNS suffixes accepted for an opt-in remote gateway origin. Public names
@@ -165,7 +174,7 @@ class PanelJobs:
         self.engine = engine
         self.waiting: deque[Submission] = deque()
         self.active: Submission | None = None
-        self.failures: deque[tuple[str, dict[str, Any]]] = deque(maxlen=RECENT_LIMIT)
+        self.failures: deque[tuple[str, dict[str, Any], str]] = deque(maxlen=RECENT_LIMIT)
         self.changed = threading.Condition()
         self.quota_refresh = threading.Lock()
         self.closing = False
@@ -202,6 +211,14 @@ class PanelJobs:
             )
         except LeaseConflictError:
             return "error.project_busy"
+        except ProviderAdmissionDenied as exc:
+            return PROVIDER_REFUSAL_KEYS.get(exc.reason, "error.project_policy")
+        except QuotaAdmissionDenied:
+            return "error.project_quota_denied"
+        except BillingAdmissionDenied as exc:
+            return "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
+        except WorkerUnavailable:
+            return "error.project_no_eligible_provider"
         except PolicyViolationError:
             return "error.project_policy"
         except Exception:
@@ -219,22 +236,24 @@ class PanelJobs:
             error = self._dispatch(job)
             with self.changed:
                 if error:
-                    self.failures.appendleft((job.project_id, self._submission_payload(job, "failed", error)))
+                    failure = self._submission_payload(job, "failed")
+                    failure.update(requested_provider=_text(job.provider) or None, updated_at=utc_now_iso())
+                    self.failures.appendleft((job.project_id, failure, error))
                 self.active = None
+                self.changed.notify_all()
 
     @staticmethod
-    def _submission_payload(job: Submission, status: str, error_key: str = "") -> dict[str, Any]:
-        return {"id": job.key, "title": _text(job.prompt), "status": status,
-                "error": translate(DEFAULT_LANGUAGE, error_key) if error_key else ""}
+    def _submission_payload(job: Submission, status: str) -> dict[str, Any]:
+        return {"id": job.key, "title": _text(job.prompt), "status": status, "error": ""}
 
-    def state(self, project: ProjectRecord, *, expert: bool = False) -> dict[str, Any]:
+    def state(self, project: ProjectRecord, *, expert: bool = False, lang: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
         with self.changed:
             submissions = []
             if self.active and self.active.project_id == project.project_id:
                 submissions.append(self._submission_payload(self.active, "starting"))
             submissions.extend(self._submission_payload(job, "queued") for job in self.waiting
                                if job.project_id == project.project_id)
-            submissions.extend(job.copy() for project_id, job in self.failures if project_id == project.project_id)
+            failures = [(job, error) for project_id, job, error in self.failures if project_id == project.project_id]
 
         store = self.engine.store
         open_tasks = store.list_tasks(project_id=project.project_id, statuses=OPEN_STATUSES, limit=RECENT_LIMIT)
@@ -242,7 +261,12 @@ class PanelJobs:
         tasks = {task.task_id: task for task in (*open_tasks, *recent)}
         admitted = {task.idempotency_key for task in tasks.values()}
         jobs = [job for job in submissions if job["id"] not in admitted]
-        jobs.extend(_task_payload(task) for task in tasks.values())
+        finished = []
+        for task in tasks.values():
+            (jobs if task.status in OPEN_STATUSES else finished).append(_task_payload(task))
+        finished.extend({**job, "error": translate(lang, error)} for job, error in failures
+                        if job["id"] not in admitted)
+        jobs.extend(sorted(finished, key=lambda job: job["updated_at"], reverse=True))
 
         if expert:
             for job in jobs:
@@ -694,6 +718,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         service = self.server.onboarding
         if path == "/api/onboarding/status" and self.command == "GET":
             return 200, service.status()
+        if path == "/api/onboarding/verify" and self.command == "POST":
+            data = self._read_json()
+            if self.server.token in json.dumps(data):
+                raise RequestError(400, "error.onboarding_request")
+            return 200, service.verify(data)
         if path == "/api/onboarding/plan" and self.command == "POST":
             return 200, {"plan": service.plan(self._read_json())}
         if path == "/api/onboarding/complete" and self.command == "POST":
@@ -784,7 +813,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 ]}
             elif self.command == "GET" and self.path.startswith("/api/projects/"):
                 project = self._project(unquote(self.path.removeprefix("/api/projects/")))
-                status, payload = 200, self.server.jobs.state(project, expert=expert)
+                status, payload = 200, self.server.jobs.state(project, expert=expert, lang=lang)
             else:
                 raise RequestError(404, "error.page_missing")
             self._present_jobs(payload, lang)
