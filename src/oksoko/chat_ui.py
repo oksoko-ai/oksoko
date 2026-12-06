@@ -13,6 +13,7 @@ _HTML = """<!doctype html>
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/chat.css">
   <script src="/panel-i18n.js" defer></script>
+  <script src="/work-attribution.js" defer></script>
   <script src="/chat.js" defer></script>
 </head>
 <body>
@@ -1108,68 +1109,20 @@ function workDetails(label, items) {
   return details;
 }
 
-function attributionFields(row) {
-  const unavailable = t('panel.attribution_unavailable');
-  return [
-    t('panel.agent_profile') + ' · ' + (row.profile || unavailable),
-    t('panel.model') + ' · ' + (row.model || unavailable),
-    t('panel.effort') + ' · ' + (row.effort || unavailable),
-    row.tokens == null ? t('panel.tokens_unavailable')
-      : t('panel.tokens', {value: panelLocale.number(row.tokens)}),
-  ];
-}
-
-function attributionRow(row) {
-  const label = row.subtask ? t('phase.child', {count: row.subtask}) : t('panel.coordinator');
-  const item = element('li', redact([label, ...attributionFields(row)].join(' · ')));
-  const attempts = row.attempts.map(attempt => [
-    t('panel.attempt_number', {number: panelLocale.number(attempt.number)}),
-    attempt.provider_switch ? t('panel.retry_provider_switch') : attempt.retry && t('panel.attempt_retry'),
-    t('status.' + attempt.status, {}, t('status.unknown')),
-    ...attributionFields(attempt),
-  ].filter(Boolean).join(' · '));
-  item.append(attempts.length ? workDetails(t('panel.launched_attempts'), attempts)
-    : element('p', t('panel.no_launched_attempts')));
-
-  const quota = row.account_quota.flatMap(account => {
-    const fields = [account.profile];
-    if (!account.windows.length) return [[...fields, t('panel.no_windows')].join(' · ')];
-    const observed = workDate(account.observed_at);
-    if (observed) fields.push(t('panel.quota_observed', {date: observed}));
-    return account.windows.map(window => {
-      const unavailable = t('panel.attribution_unavailable');
-      return [
-        ...fields, panelLocale.quotaName(window.name || unavailable),
-        window.remaining_pct == null ? t('panel.remaining_unavailable')
-          : t('panel.remaining', {percent: panelLocale.percent(window.remaining_pct)}),
-        window.reset_at ? t('panel.recorded_reset', {date: workDate(window.reset_at)})
-          : t('panel.reset_unavailable'),
-        window.stale && t('quota.stale'),
-      ].filter(Boolean).join(' · ');
-    });
-  });
-  item.append(workDetails(t('panel.cached_account_quota'), quota.length ? quota : [t('panel.no_windows')]));
-  return item;
-}
-
-function teamAttribution(jobId) {
-  const details = element('details');
-  const content = element('div');
-  details.append(element('summary', t('panel.execution_details')), content);
+function delegatedWorkAttribution(job) {
+  const details = workAttribution.details();
+  const content = details.lastElementChild;
   let loading = false;
-  let loaded = false;
   details.addEventListener('toggle', async () => {
     const owner = session;
-    if (!details.open || !owner || loading || loaded) return;
+    if (!details.open || !owner || loading) return;
     loading = true;
     content.textContent = t('panel.loading');
     try {
-      const {attribution} = await api(workPath(jobId) + '?include=attribution', undefined, owner);
-      if (owner !== session || !details.isConnected) return;
-      const list = element('ul');
-      for (const row of attribution) list.append(attributionRow(row));
-      content.replaceChildren(list.childElementCount ? list : element('p', t('panel.attribution_unavailable')));
-      loaded = true;
+      const data = await api(workPath(job.id) + '?include=who_did_the_work', undefined, owner);
+      if (owner === session && details.isConnected) {
+        workAttribution.render(details, data.who_did_the_work, workDate);
+      }
     } catch (error) {
       if (owner === session) content.textContent = error.message;
     } finally {
@@ -1203,8 +1156,8 @@ function jobCard(job, inChat) {
     details.append(element('summary', t('panel.show_result')), report);
     card.append(details);
   }
-  if (job.steps.find(step => step.phase === 'team')?.status === 'succeeded') {
-    card.append(teamAttribution(job.id));
+  if (job.steps.some(step => step.phase === 'team')) {
+    card.append(delegatedWorkAttribution(job));
   }
   if (panelLocale.expert && job.verification.length) {
     card.append(workDetails(t('panel.verification'), job.verification.map(check => [

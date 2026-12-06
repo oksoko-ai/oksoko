@@ -26,16 +26,18 @@ from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
-from oksoko.models import Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso
+from oksoko.models import Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key
 from oksoko.outcomes import OutcomeEvidence
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
+from oksoko.store import StateStore
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
 from oksoko.work_execution import (
-    INDEPENDENT_AGENT_COUNTS, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels,
-    recovered_stage, stage_key, work_providers, work_workspace,
+    DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
+    MIN_TOURNAMENT_CANDIDATES, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
+    stage_key, work_providers, work_workspace,
 )
 from oksoko.work_folders import FolderError, WorkFolders
 
@@ -84,6 +86,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     share_state TEXT,
     owner_scope TEXT,
     owner_project_id TEXT,
+    candidate_count INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -149,7 +152,8 @@ CREATE TABLE IF NOT EXISTS telegram_thread_updates (
 TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
-    "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id"
+    "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
+    "candidate_count"
 )
 _METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort"
 _ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
@@ -219,6 +223,61 @@ def _attribution_label(value: Any) -> str | None:
     return None
 
 
+def _reported_count(value: Any) -> int | str:
+    return value if type(value) is int and 0 <= value < 2**60 else "unknown"
+
+
+def team_work_summary(store: StateStore, director: TaskRecord) -> list[dict[str, Any]]:
+    if director.mode != Mode.TEAM or director.parent_task_id is not None:
+        return []
+    children = store.list_child_tasks(director.task_id, project_id=director.project_id)
+    recipe = team_recipe(director.execution_spec)
+    if recipe:
+        by_key = {child.idempotency_key: child for child in children}
+        workers = [by_key.get(team_worker_key(director.task_id, index, spec.get("idempotency_key")))
+                   for index, spec in enumerate(recipe)]
+    else:
+        workers = children
+    if not workers:
+        return []
+    return [_summarize_attempts(store, task, index) for index, task in enumerate((director, *workers))]
+
+
+def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int) -> dict[str, Any]:
+    fields = {key: "unknown" for key in ("profile", "model", "effort", "input_tokens", "output_tokens")}
+    history = []
+    previous_profile = None
+    attempts = store.list_attributed_attempts(task.task_id) if task else ()
+    for attempt in attempts:
+        if not attempt.get("launch_acknowledged", attempt.get("launch_authorized")):
+            continue
+        profile = attempt["provider"]
+        report = json.loads(attempt.get("report") or "{}")
+        fields = {
+            "profile": _attribution_label(profile) or "unknown",
+            "model": _attribution_label(report.get("model")) or _attribution_label(attempt.get("model")) or "unknown",
+            "effort": (_attribution_label(report.get("reasoning_effort")) or _attribution_label(attempt.get("effort"))
+                       or "unknown"),
+            "input_tokens": _reported_count(report.get("input_tokens")),
+            "output_tokens": _reported_count(report.get("output_tokens")),
+        }
+        observations = []
+        for phase, column in (("before", "before_quota"), ("after", "after_quota")):
+            saved = json.loads(attempt.get(column) or "null")
+            observations.append({
+                "kind": "account_quota_observation", "phase": phase,
+                "observed_at": saved["observed_at"] if saved else None,
+                "windows": saved["windows"] if saved else [],
+            })
+        history.append({
+            **fields, "number": attempt["attempt_number"], "status": attempt["status"],
+            "retry": bool(history), "provider_switch": bool(history) and profile != previous_profile,
+            "account_quota_observations": observations,
+        })
+        previous_profile = profile
+    return {"subtask": subtask, "status": task.status.value if task else "pending", **fields, "attempts": history}
+
+
 class WorkService:
     def __init__(self, conversations: ConversationService, *, start: bool = True) -> None:
         self.conversations = conversations
@@ -240,6 +299,8 @@ class WorkService:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_scope TEXT")
             if "owner_project_id" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_project_id TEXT")
+            if "candidate_count" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN candidate_count INTEGER")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
             if "model" not in metric_columns:
                 connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN model TEXT")
@@ -286,6 +347,8 @@ class WorkService:
             "id", "chat_id", "title", "text", "mode", "status", "phase", "run_at",
             "result", "error", "selection", "share_state", "created_at", "updated_at",
         )}
+        if row["mode"] == "tournament":
+            data["candidate_count"] = row["candidate_count"] or DEFAULT_TOURNAMENT_CANDIDATES
         steps = json.loads(row["steps"])
         data["steps"] = self._active_steps(row, steps)
         data["verification"] = json.loads(row["verification"])
@@ -339,6 +402,8 @@ class WorkService:
                 columns = columns.replace(", folder", ", NULL AS folder")
             if "owner_project_id" not in available:
                 columns = columns.replace(", owner_project_id", ", NULL AS owner_project_id")
+            if "candidate_count" not in available:
+                columns = columns.replace(", candidate_count", ", NULL AS candidate_count")
             available_metrics = self._columns(connection, "panel_work_metrics")
             metrics = ", ".join(
                 column if column in available_metrics else f"NULL AS {column}"
@@ -385,9 +450,31 @@ class WorkService:
             ):
                 raise ConversationError(404, "İş bulunamadı.")
             job = self._public(connection, row, metric_columns=metrics)
+            job["who_did_the_work"] = self._who_did_the_work(connection, job)
             if include_attribution:
                 job["attribution"] = self._team_attribution(connection, job)
             return job
+
+    def _who_did_the_work(self, connection: sqlite3.Connection, job: dict[str, Any]) -> list[dict[str, Any]]:
+        if not any(step.get("phase") == "team" for step in job["steps"]):
+            return []
+        store = self.engine.store
+        key = stage_key(job["id"], "team")
+        director = None
+        if {"work_id", "stage", "project_id", "idempotency_key"} <= self._columns(connection, "panel_work_dispatches"):
+            dispatch = connection.execute(
+                "SELECT project_id FROM panel_work_dispatches WHERE work_id = ? AND stage = 'team' AND idempotency_key = ?",
+                (job["id"], key),
+            ).fetchone()
+            if dispatch is not None:
+                director = store.find_task_by_idempotency_key(dispatch["project_id"], key)
+        if director is None and {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
+            saved = connection.execute(
+                "SELECT result FROM panel_work_stages WHERE work_id = ? AND stage = 'team'", (job["id"],),
+            ).fetchone()
+            if saved is not None and (task_id := json.loads(saved["result"]).get("task_id")):
+                director = store.get_task(task_id)
+        return team_work_summary(store, director) if director and director.idempotency_key == key else []
 
     def _team_attribution(self, connection: sqlite3.Connection, job: dict[str, Any]) -> list[dict[str, Any]]:
         stage = next((step for step in job["steps"] if step.get("phase") == "team"), None)
@@ -533,7 +620,7 @@ class WorkService:
         if (owner_scope is None) != (owner_project_id is None) or (owner_scope is not None and chat_id is not None):
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
-            "text", "mode", "request_id", "run_at", "attachment", "folder",
+            "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count",
         }:
             raise ConversationError(400, "İş isteği geçersiz.")
         text = _checked_text(data["text"], "request", MAX_MESSAGE_BYTES)
@@ -542,6 +629,15 @@ class WorkService:
         mode = data["mode"]
         if not isinstance(mode, str) or mode not in MODES:
             raise ConversationError(400, "Geçerli bir çalışma biçimi seç.")
+        candidate_count = data.get("candidate_count", DEFAULT_TOURNAMENT_CANDIDATES)
+        if "candidate_count" in data and (
+            mode != "tournament" or type(candidate_count) is not int
+            or not MIN_TOURNAMENT_CANDIDATES <= candidate_count <= MAX_TOURNAMENT_CANDIDATES
+        ):
+            raise ConversationError(
+                400, f"candidate_count requires Tournament mode and an integer from "
+                f"{MIN_TOURNAMENT_CANDIDATES} to {MAX_TOURNAMENT_CANDIDATES}.",
+            )
         raw_time = data.get("run_at")
         stamp = None
         if mode == "autopilot":
@@ -569,6 +665,8 @@ class WorkService:
             digest_inputs = [mode, text, stamp, attachment]
             if folder:
                 digest_inputs.append(folder)
+            if candidate_count != DEFAULT_TOURNAMENT_CANDIDATES:
+                digest_inputs.append({"candidate_count": candidate_count})
             digest = _digest(digest_inputs)
             connection.execute("BEGIN IMMEDIATE")
             if chat_id is None:
@@ -587,7 +685,8 @@ class WorkService:
             context = "" if chat_id is None or mode == "autopilot" else recent_context(connection, chat_id)
             if not (folder or context or (attachment and "text" in attachment)) and _explicit_file_request(text):
                 raise ConversationError(400, "Bu iş dosya incelemesi istiyor. Proje veya klasör seç ya da dosyayı ekle.")
-            if required := INDEPENDENT_AGENT_COUNTS.get(mode):
+            required = candidate_count + 1 if mode == "tournament" else INDEPENDENT_AGENT_COUNTS.get(mode)
+            if required:
                 profiles = self.engine.registry.profiles_map()
                 enabled = self.engine.registry.names(only_enabled=True)
                 families = {profiles[name].agent for name in self.folder_policy(folder, owner_project_id)[0]
@@ -616,12 +715,12 @@ class WorkService:
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
                    attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
-                   owner_project_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   owner_project_id, candidate_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
                  json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
-                 owner_scope, owner_project_id),
+                 owner_scope, owner_project_id, candidate_count if mode == "tournament" else None),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE

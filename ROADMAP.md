@@ -8,7 +8,7 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-Version 0.4.8 adds opt-in release discovery and an updater for owned local source wrappers.
+Version 0.4.9 adds the expandable "Who did the work?" attribution view, optional-provider IDE/CLI discovery, multi-candidate Arena runs, a fail-closed Grok Build adapter, local/Ollama RAM and concurrency limits, an extended provider catalog, Adapter/Connector SDK 1.0 verifiers, and a workspace-isolated media validator. Version 0.4.8 adds opt-in release discovery and an updater for owned local source wrappers.
 
 v0.4.6 lets the project Panel start write jobs and apply their reviewed deliverables. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 

@@ -15,11 +15,14 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
+import sys
 import threading
 import time
 from concurrent.futures import Future, wait
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from oksoko.adapters.context import NativeContext, ProviderContextError, ProviderSettingsOverrideError
@@ -29,6 +32,7 @@ from oksoko.conversation import is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
 from oksoko.models import AgentProfile, RoutingPolicy, WorkspaceType
+from oksoko.platform import find_executable_on_path
 from oksoko.security import sanitize_persisted_text
 from oksoko.work_folders import FolderError, WorkFolders
 
@@ -51,6 +55,141 @@ SIGN_IN = {
     "agy": {"command": "agy", "key": "onboarding.signin_agy"},
 }
 GENERIC_SIGN_IN = {"command": None, "key": "onboarding.signin_other"}
+
+_OPTIONAL_INSTALL = {
+    "claude": ("https://code.claude.com/docs/en/setup", {
+        "darwin": "Use Anthropic's native installer or the Claude Code Homebrew cask.",
+        "linux": "Use Anthropic's native Linux installer.",
+        "win32": "Use Anthropic's PowerShell installer or the Claude Code WinGet package.",
+    }),
+    "codex": ("https://developers.openai.com/codex/cli/", {
+        "darwin": "Install the Codex Homebrew cask or the official npm package @openai/codex.",
+        "linux": "Install the official npm package @openai/codex or download the Linux release binary.",
+        "win32": "Install the official npm package @openai/codex or download the Windows release binary.",
+    }),
+    "agy": ("https://antigravity.google/download#antigravity-cli", {
+        "darwin": "Use Google's macOS installer from the Antigravity CLI section.",
+        "linux": "Use Google's Linux installer from the Antigravity CLI section.",
+        "win32": "Use Google's PowerShell or CMD installer from the Antigravity CLI section.",
+    }),
+    "grok": ("https://x.ai/news/grok-build-cli", {
+        "darwin": "Use the official Grok Build installer in a macOS terminal.",
+        "linux": "Use the official Grok Build installer in a Linux terminal.",
+        "win32": "Use the official Grok Build installer in Git for Windows or MSYS2 Bash.",
+    }),
+}
+
+
+def _is_executable(path: Path) -> bool:
+    try:
+        return path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _macos_antigravity_ide(home: Path, system_apps: Path = Path("/Applications")) -> str | None:
+    for directory in (home / "Applications", system_apps):
+        bundle = directory / "Antigravity IDE.app"
+        launcher = bundle / "Contents" / "Resources" / "app" / "bin" / "antigravity-ide"
+        try:
+            if _is_executable(launcher) and (bundle / "Contents" / "Info.plist").is_file():
+                return str(bundle)
+        except OSError:
+            continue
+    return None
+
+
+def _optional_executable(name: str) -> str | None:
+    try:
+        return find_executable_on_path(name)
+    except OSError:
+        return None
+
+
+def _antigravity_ide(host: str, home: Path | None) -> str | None:
+    if launcher := _optional_executable("antigravity-ide"):
+        return launcher
+    if host == "darwin" and home is not None:
+        return _macos_antigravity_ide(home)
+    directories = []
+    if host == "linux":
+        directories.extend((Path("/usr/share/antigravity-ide"), Path("/opt/antigravity-ide")))
+        if home is not None:
+            directories.insert(0, home / ".local" / "share" / "antigravity-ide")
+        executables = [directory / "bin" / "antigravity-ide" for directory in directories]
+    elif host == "win32":
+        if appdata := _windows_local_appdata(home):
+            directories.append(appdata / "Programs")
+        if program_files := os.environ.get("ProgramFiles"):
+            directories.append(Path(program_files))
+        executables = [directory / "Antigravity IDE" / "Antigravity IDE.exe" for directory in directories]
+    else:
+        return None
+    return next((str(path) for path in executables if _is_executable(path)), None)
+
+
+def _windows_local_appdata(home: Path | None) -> Path | None:
+    if appdata := os.environ.get("LOCALAPPDATA"):
+        return Path(appdata)
+    return home / "AppData" / "Local" if home is not None else None
+
+
+def discover_optional_providers(
+    initiating_client: str | None = None, *, installation_blocked: bool = False,
+) -> dict[str, Any]:
+    """Report local launcher presence and manual install options without probing accounts.
+
+    The caller supplies device policy and the identity of its current client.
+    Either can be used independently of the local launcher checks.
+    """
+    host = "linux" if sys.platform.startswith("linux") else sys.platform
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        home = None
+    defaults = {}
+    if home is not None and host in {"darwin", "linux"}:
+        defaults = {name: home / ".local" / "bin" / name for name in _OPTIONAL_INSTALL}
+        defaults["grok"] = home / ".grok" / "bin" / "grok"
+    elif home is not None and host == "win32":
+        appdata = _windows_local_appdata(home)
+        defaults = {
+            "claude": home / ".local" / "bin" / "claude.exe",
+            "grok": home / ".grok" / "bin" / "grok.exe",
+        }
+        if appdata is not None:
+            defaults["agy"] = appdata / "agy" / "bin" / "agy.exe"
+
+    providers = {}
+    for name, (url, instructions) in _OPTIONAL_INSTALL.items():
+        path = _optional_executable(name)
+        source = "PATH" if path else None
+        default = defaults.get(name)
+        if path is None and default is not None and _is_executable(default):
+            path, source = str(default), "default install"
+        ide_path = _antigravity_ide(host, home) if name == "agy" and path is None else None
+        blocker = None
+        if path is None:
+            if installation_blocked:
+                blocker = "device_policy"
+            elif host not in instructions:
+                blocker = "unsupported_platform"
+        providers[name] = {
+            "optional": True,
+            "client_status": "cli_found" if path else ("ide_only" if ide_path else "cli_missing"),
+            "cli_path": path,
+            "source": source,
+            "ide_path": ide_path,
+            "next_action": "verify_cli_and_account" if path else ("skip" if blocker else "offer_cli_install"),
+            "blocker": blocker,
+            "install_url": url if path is None else None,
+            "guidance": instructions.get(host) if path is None and blocker is None else None,
+        }
+    return {
+        "platform": host,
+        "providers": providers,
+        "fallback": {"action": "continue_with_initiating_client", "client": initiating_client},
+    }
 
 
 class OnboardingError(Exception):
@@ -191,6 +330,7 @@ class OnboardingService:
         workspaces = self._workspaces()
         return {
             "setup_check": _setup_check(),
+            "optional_provider_discovery": discover_optional_providers(),
             "providers": providers,
             "allowed_providers": [_text(name) for name in config.allowed_providers],
             "routing_policy": policy.value,

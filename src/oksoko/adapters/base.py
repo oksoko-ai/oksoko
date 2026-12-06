@@ -217,6 +217,21 @@ class BoundedJsonObserver:
                     or (parsed.get("type") == "result" and parsed.get("status") is None)
                 )
             )
+        elif self.mode == "grok":
+            # Grok Build's non-streaming JSON result uses camelCase fields.
+            if parsed.get("type") == "error":
+                return False, self._error_text(parsed.get("message"))
+            session_id = parsed.get("sessionId")
+            text_val = parsed.get("text")
+            stop_reason = parsed.get("stopReason")
+            metadata = {}
+            failed = False
+            completed = (
+                isinstance(session_id, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id))
+                and isinstance(text_val, str) and stop_reason in ("end_turn", "max_tokens")
+            )
+            if not completed:
+                return False, None
         else:
             return False, None
 

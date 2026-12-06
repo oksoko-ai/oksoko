@@ -29,3 +29,23 @@ Claude Code, OpenAI Codex, and Antigravity support managed execution subject to 
 > Antigravity requires an allowlisted profile and an isolated Git worktree. Resume starts a new provider turn from the Oksoko checkpoint. Native MCP client behavior and effective billing still need separate verification. See [provider usage](USAGE.md#antigravity).
 
 Unsupported capabilities never crash Core; they are enforced during routing and reported via `oksoko agents capabilities <name>` and `oksoko adapters validate`.
+
+## Grok Build pilot
+
+Oksoko lists `grok` when it finds the Grok Build binary. The stock adapter reports unverified billing and quota and denies execution. A trusted embedding can supply a `GrokAdapter(access_probe=...)` that observes the actual CLI session. Explicit read-only runs require an authenticated account, verified disabled overage, and either free or subscription evidence or an account-scoped billing confirmation. API-key environments and automatic routing are blocked. The adapter requests Grok's read-only sandbox and limits the tool list. OS-level enforcement depends on the CLI and host. [Grok Build sandbox guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
+
+## Extended provider catalog
+
+`AdapterRegistry.extended_provider_catalog()` inventories Kimi Code, DeepSeek, Qwen Code, Gemini CLI, Aider, OpenCode, OpenRouter, and Gemini API free tier. Each descriptor links to official setup or billing documentation and lists documented access paths as `local`, `free`, `subscription`, or `paid_api`. The tier describes the path under its stated conditions. For example, the same OpenRouter key can reach both free and paid models, and Gemini API free use depends on the project's billing tier. [OpenRouter free models](https://openrouter.ai/collections/free-models/) · [Gemini API billing](https://ai.google.dev/gemini-api/docs/billing)
+
+Discovery checks executable metadata on absolute `PATH` entries. DeepSeek checks for the optional `dsh` harness, while OpenRouter and the Gemini API have no executable check. Discovery launches no commands, reads no credentials or provider configuration, and makes no network calls. An executable match leaves access, quota, and billing unverified. [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)
+
+Catalog entries have a `read_only` permission ceiling and require verified zero overage with paid fallback disabled. Every entry is ineligible for execution and automatic routing through the catalog. Calling the inventory does not register adapters or profiles.
+
+## Local model limits
+
+Set `max_concurrent_requests` on an enabled `local-*` adapter to limit simultaneous requests to that adapter. It defaults to one and accepts the existing `max_concurrency` spelling. If both settings are supplied, their values must agree.
+
+Set `max_model_memory_gb` to a model memory budget in GiB. With an optional `model_memory_gb` estimate, Oksoko checks that the estimate fits both the configured budget and detected host RAM. Without an estimate, it checks the full budget against detected RAM. If RAM telemetry is unavailable, Oksoko still enforces the configured estimate versus budget and the concurrency limit. The RAM preflight uses host memory and does not measure model allocations or GPU memory.
+
+For Ollama, configure a loopback OpenAI-compatible endpoint such as `http://127.0.0.1:11434/v1` backed by a local-only server. Oksoko rejects explicit cloud model tags. Enable Ollama's local-only mode to enforce that aliases and server-side configuration also stay local. [Ollama local-only mode](https://github.com/ollama/ollama/blob/main/docs/faq.mdx)

@@ -88,8 +88,7 @@ def render_tui_snapshot(
         data["jobs"] = jobs
         if job_id is not None:
             try:
-                selected = next((job for job in jobs if job["id"] == job_id), None)
-                data["selected_job"] = selected if selected is not None else work.get(job_id, project_id=project_id)
+                data["selected_job"] = work.get(job_id, project_id=project_id)
             except ConversationError as exc:
                 if exc.status != 404:
                     raise

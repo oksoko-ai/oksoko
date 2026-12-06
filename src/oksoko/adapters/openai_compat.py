@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from oksoko.adapters.base import (
     AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, ModelOption, RunRequest, RunResult,
 )
+from oksoko.adapters.local_openai import LocalModelLimits
 from oksoko.billing import BillingEvidence
 from oksoko.free_tier import free_tier_endpoint, protect_credential_env
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
@@ -88,7 +89,9 @@ class OpenAICompatLocalAdapter(BaseAdapter):
     _name_prefix = "local-"
 
     def __init__(
-        self, name: str, *, base_url: str, model: str, max_concurrency: int = 1,
+        self, name: str, *, base_url: str, model: str, max_concurrency: int | None = None,
+        max_concurrent_requests: int | None = None, max_model_memory_gb: float | None = None,
+        model_memory_gb: float | None = None,
         max_request_bytes: int = _DEFAULT_MAX_BYTES, max_response_bytes: int = _DEFAULT_MAX_BYTES,
     ) -> None:
         if not re.fullmatch(self._name_prefix + r"[a-z0-9][a-z0-9_-]{0,57}", name):
@@ -96,15 +99,19 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         validate_option_operand(model, "model")
         if not isinstance(model, str) or len(model) > 256 or redact_secrets(model) != model:
             raise ValueError("Invalid local adapter model")
-        if type(max_concurrency) is not int or not 1 <= max_concurrency <= 1024:
-            raise ValueError("Local adapter max_concurrency must be between 1 and 1024")
+        if self.billing_class == "local" and re.search(r"(?:-cloud|:cloud)(?:$|:)", model, re.IGNORECASE):
+            raise ValueError("Ollama cloud models cannot use a local adapter")
+        self._limits = LocalModelLimits.from_settings(
+            max_concurrency=max_concurrency, max_concurrent_requests=max_concurrent_requests,
+            max_model_memory_gb=max_model_memory_gb, model_memory_gb=model_memory_gb,
+        )
         for limit in (max_request_bytes, max_response_bytes):
             if type(limit) is not int or not 1 <= limit <= _MAX_BYTES:
                 raise ValueError("Local adapter byte limits must be between 1 and 4194304")
         self._configure_endpoint(base_url)
         self.name = name
         self.default_model = model
-        self.max_concurrency = max_concurrency
+        self.max_concurrent_requests = self._limits.max_concurrent_requests
         self._max_request_bytes = max_request_bytes
         self._max_response_bytes = max_response_bytes
         self._capacity_lock = threading.Lock()
@@ -112,6 +119,11 @@ class OpenAICompatLocalAdapter(BaseAdapter):
 
     def _configure_endpoint(self, base_url: str) -> None:
         self._address, self._port, self._path = _endpoint(base_url)
+
+    @property
+    def max_concurrency(self) -> int:
+        """Legacy setting retained for worker pool admission."""
+        return self.max_concurrent_requests
 
     def _request_credential(self) -> str | None:
         return None
@@ -145,15 +157,17 @@ class OpenAICompatLocalAdapter(BaseAdapter):
     def model_catalog(self) -> tuple[ModelOption, ...]:
         return (ModelOption(self.default_model, billing_class=self.billing_class),)
 
-    def _quota_snapshot(self, availability: Availability) -> QuotaSnapshot:
+    def _quota_snapshot(self, availability: Availability, *, error_message: str | None = None) -> QuotaSnapshot:
         return QuotaSnapshot(
             self.name, availability, source="local_capacity", confidence="high",
-            model_scope=self.default_model, quota_model=self.quota_model,
+            model_scope=self.default_model, quota_model=self.quota_model, error_message=error_message,
         )
 
     def probe_quota(self) -> QuotaSnapshot:
         with self._capacity_lock:
-            available = self._active < self.max_concurrency
+            available = self._active < self.max_concurrent_requests
+        if reason := self._limits.memory_denial():
+            return self._quota_snapshot(Availability.OFFLINE, error_message=reason)
         return self._quota_snapshot(Availability.AVAILABLE if available else Availability.EXHAUSTED)
 
     def build_command(self, request: RunRequest) -> list[str]:
@@ -223,8 +237,10 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         credential = self._request_credential()
         if self.billing_class == "free" and not credential:
             return fail(ErrorKind.AUTH_REQUIRED, "Free-tier credential is missing or invalid", admission_denied=True)
+        if reason := self._limits.memory_denial():
+            return fail(ErrorKind.PROCESS_ERROR, reason, admission_denied=True)
         with self._capacity_lock:
-            if self._active >= self.max_concurrency:
+            if self._active >= self.max_concurrent_requests:
                 return fail(ErrorKind.QUOTA_EXHAUSTED, "Local adapter concurrency limit reached", admission_denied=True)
             self._active += 1
         try:
@@ -393,8 +409,12 @@ class OpenAICompatFreeTierAdapter(OpenAICompatLocalAdapter):
     quota_model = QuotaModelType.API_BUDGET
     _name_prefix = "free-"
 
-    def __init__(self, name: str, *, credential_env: str, **settings) -> None:
-        super().__init__(name, **settings)
+    def __init__(
+        self, name: str, *, base_url: str, model: str, credential_env: str, max_concurrency: int = 1,
+        max_request_bytes: int = _DEFAULT_MAX_BYTES, max_response_bytes: int = _DEFAULT_MAX_BYTES,
+    ) -> None:
+        super().__init__(name, base_url=base_url, model=model, max_concurrency=max_concurrency,
+                         max_request_bytes=max_request_bytes, max_response_bytes=max_response_bytes)
         protect_credential_env(credential_env)
         self._credential_env = credential_env
         self._paid_hold = threading.Event()

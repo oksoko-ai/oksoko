@@ -28,7 +28,10 @@ if TYPE_CHECKING:
     from oksoko.work import WorkService
 
 MODES = frozenset({"analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"})
-INDEPENDENT_AGENT_COUNTS = {"council": 2, "court": 3, "tournament": 3}
+INDEPENDENT_AGENT_COUNTS = {"council": 2, "court": 3}
+TOURNAMENT_LABELS = ("A", "B", "C", "D")
+MIN_TOURNAMENT_CANDIDATES = DEFAULT_TOURNAMENT_CANDIDATES = 2
+MAX_TOURNAMENT_CANDIDATES = len(TOURNAMENT_LABELS)
 phase_labels = {key.removeprefix("phase."): value for key, value in get_catalog("tr").items()
                 if key.startswith("phase.") and key != "phase.child"}
 _TIMEOUT = 120
@@ -173,6 +176,7 @@ class WorkExecution:
         self.job = job
         self.job_id = job["id"]
         self.mode = job["mode"]
+        self.candidate_count = job.get("candidate_count") or DEFAULT_TOURNAMENT_CANDIDATES
         self.attachment = json.loads(job["attachment"] or "null")
         self.folder = json.loads(job.get("folder") or "null")
         self.owner_project_id = job.get("owner_project_id")
@@ -260,7 +264,7 @@ class WorkExecution:
     def _independent(self) -> list[str]:
         if chosen := self.service.completed_stage(self.job_id, "roles"):
             return chosen["providers"]
-        count = INDEPENDENT_AGENT_COUNTS[self.mode]
+        count = self.candidate_count + 1 if self.mode == "tournament" else INDEPENDENT_AGENT_COUNTS[self.mode]
         selected = []
         for _ in range(count):
             provider = self._choose(self._remaining(set(selected)))
@@ -568,41 +572,54 @@ class WorkExecution:
         return _clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"), checks
 
     def _tournament(self) -> tuple[str, list[dict[str, Any]]]:
-        first, second, judge = self._independent()
+        *authors, judge = self._independent()
+        labels = TOURNAMENT_LABELS[:self.candidate_count]
+        answer_limit = min(_TOURNAMENT_ANSWER_LIMIT, (MAX_REPLY_CHARS - 512) // self.candidate_count)
         choices = []
         verdicts = []
-        scores = []
-        qualified = []
-        for label, provider in (("a", first), ("b", second)):
-            outcome, text = self._stage(f"candidate-{label}", self._prompt(
-                "Independently produce an answer to the request. The same criteria apply to both candidates. "
+        scores: dict[str, int] = {}
+        qualified: dict[str, int] = {}
+        for label, provider in zip(labels, authors, strict=True):
+            outcome, text = self._stage(f"candidate-{label.lower()}", self._prompt(
+                "Independently produce an answer to the request. The same criteria apply to all candidates. "
                 "Omit details identifying the agent producing the answer.",
                 criteria=_rubric_criteria(),
             ), allowed=[provider], pinned=provider)
             # Use the same sanitized answer prefix for judging and reporting.
-            answer = text[:_TOURNAMENT_ANSWER_LIMIT]
+            answer = text[:answer_limit]
             checks, passed = self._review(
-                f"judge-{label}", answer, [judge], pinned=judge, candidate_label=f"Candidate {label.upper()}",
+                f"judge-{label.lower()}", answer, [judge], pinned=judge, candidate_label=f"Candidate {label}",
             )
             if passed is not None:
                 self._record_agent_verdict(outcome.task_id, passed, checks)
+                criteria = {check["criterion_id"]: check["passed"] for check in checks}
+                scores[label] = sum(criteria.values())
+                if criteria["scope"] and criteria["grounding"]:
+                    qualified[label] = scores[label]
             choices.append(answer)
-            verdicts.extend({**check, "label": f"{label.upper()} · {check['label']}"} for check in checks)
-            scores.append(sum(bool(check["passed"]) for check in checks) if passed is not None else None)
-            qualified.append(passed is not None and all(check["passed"] for check in checks[:2]))
-        if None in scores:
+            verdicts.extend({**check, "label": f"{label} · {check['label']}"} for check in checks)
+        score_summary = ", ".join(f"{label} {score}/{len(_CRITERIA)}" for label, score in scores.items())
+        if len(scores) != self.candidate_count:
             heading = "Değerlendirme tamamlanamadı. Karşılaştırılabilir bir kazanan belirlenmedi."
-        elif not any(qualified):
-            heading = "İki yanıt da kapsam ve dayanak ölçütlerini birlikte karşılayamadı. Kazanan belirlenmedi."
-        elif qualified[0] != qualified[1] and scores[0] == scores[1]:
-            winner = "A" if qualified[0] else "B"
-            heading = f"{winner} yanıtı kapsam ve dayanak ölçütlerini karşıladığı için seçildi."
-        elif scores[0] == scores[1]:
-            heading = f"Berabere. İki yanıt da {scores[0]} ölçütü karşıladı."
+        elif not qualified:
+            prefix = "İki yanıt da" if self.candidate_count == 2 else "Hiçbir yanıt"
+            heading = f"{prefix} kapsam ve dayanak ölçütlerini birlikte karşılayamadı. Kazanan belirlenmedi."
         else:
-            winner = "A" if scores[0] > scores[1] else "B"
-            heading = f"{winner} yanıtı daha fazla ölçütü karşıladı. A {scores[0]}/3, B {scores[1]}/3."
-        return _clean(f"{heading}\n\n## Yanıt A\n{choices[0]}\n\n## Yanıt B\n{choices[1]}"), verdicts
+            best = max(qualified.values())
+            leaders = [label for label, score in qualified.items() if score == best]
+            if len(leaders) > 1:
+                tied = "İki yanıt da" if self.candidate_count == 2 else f"{', '.join(leaders)} yanıtları"
+                heading = f"Berabere. {tied} {best} ölçütü karşıladı."
+            elif best == max(scores[label] for label in labels if label != leaders[0]):
+                heading = f"{leaders[0]} yanıtı kapsam ve dayanak ölçütlerini karşıladığı için seçildi."
+            else:
+                heading = f"{leaders[0]} yanıtı daha fazla ölçütü karşıladı."
+                if self.candidate_count == 2:
+                    heading += f" {score_summary}."
+        if self.candidate_count > 2 and score_summary:
+            heading += f" {score_summary}."
+        sections = [f"## Yanıt {label}\n{answer}" for label, answer in zip(labels, choices, strict=True)]
+        return _clean("\n\n".join([heading, *sections])), verdicts
 
     def _shadow(self) -> tuple[str, list[dict[str, Any]]]:
         outcome, text = self._stage("watch", self._prompt(

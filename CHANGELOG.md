@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.9]
+
+- Add an expandable "Who did the work?" ("İşi kim yaptı?") delegated subtask attribution summary across Panel (EN/TR), CLI, and MCP work output, reporting per-subtask profile, actual model, reasoning effort, token counts, retry/provider-switch attribution, and labeled before/after account quota window observations without extra probes.
+- Add optional-provider discovery distinguishing Antigravity IDE-only installations from usable CLIs with OS-specific guidance and policy-blocker fallbacks, plus configurable 2–4 candidate anonymous Arena/Tournament runs with fixed-rubric score aggregation.
+- Add a fail-closed, fixture-first Grok Build adapter (discoverable when installed, read-only default, zero-overage guard, outside automatic routing), host RAM and concurrency guardrails (`max_concurrent_requests`, `max_model_memory_gb`) for local OpenAI-compatible/Ollama models, and a fail-closed extended provider catalog (Kimi Code, DeepSeek, Qwen Code, Gemini CLI, Aider, OpenCode, OpenRouter, Gemini API free-tier).
+- Version the Agent Adapter SDK (`1.0`) and Tool Connector SDK (`1.0`) with programmatic offline verifiers (`verify_adapter_contract`, `verify_connector_contract`), five offline reference connector descriptors, a workspace-isolated media/document validator (`media_pipeline.py`), and the Hermes Agent MCP bridge evaluation note.
+
 ## [0.4.8]
 
 - Offer the latest stable update before interactive Panel and terminal requests. Submissions remain available when the release service is unavailable.

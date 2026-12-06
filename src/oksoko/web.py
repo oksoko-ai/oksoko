@@ -43,7 +43,7 @@ from oksoko.security import redact_data, redact_secrets, sanitize_persisted_text
 from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.web_ui import PANEL_ASSETS
-from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
+from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, team_work_summary
 from oksoko.work_execution import work_providers
 from oksoko.work_folders import FolderError
 
@@ -371,7 +371,10 @@ class PanelJobs:
         jobs = [job for job in submissions if job["id"] not in admitted]
         finished = []
         for task in tasks.values():
-            (jobs if task.status in OPEN_STATUSES else finished).append(_task_payload(task))
+            job = _task_payload(task)
+            if task.mode == Mode.TEAM and task.parent_task_id is None:
+                job["who_did_the_work"] = team_work_summary(store, task)
+            (jobs if task.status in OPEN_STATUSES else finished).append(job)
         finished.extend({**job, "error": translate(lang, error)} for job, error in failures
                         if job["id"] not in admitted)
         jobs.extend(sorted(finished, key=lambda job: job["updated_at"], reverse=True))
@@ -797,15 +800,17 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET":
                 return 200, {"jobs": service.list()}
             return self._submit_work(None)
-        attribution = self.command == "GET" and self.path == target.path + "?include=attribution"
+        include = target.query.removeprefix("include=")
+        attribution = (self.command == "GET" and include in {"attribution", "who_did_the_work"}
+                       and target.query == "include=" + include)
         match = WORK_PATH.fullmatch(target.path if attribution else self.path)
         if match is None or (attribution and match[2] is not None):
             raise RequestError(404, "error.job_missing")
         key, action = match.groups()
         if self.command == "GET" and action is None:
             if attribution:
-                job = service.get(key, include_attribution=True)
-                return 200, {"attribution": job["attribution"]}
+                job = service.get(key, include_attribution=include == "attribution")
+                return 200, {include: job[include]}
             return 200, {"job": service.get(key)}
         if self.command == "POST" and action:
             data = self._read_json()

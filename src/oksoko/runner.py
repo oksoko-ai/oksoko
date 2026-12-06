@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import selectors
 import stat
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -21,6 +23,74 @@ from oksoko.security import SecurityError, redact_secrets, validate_argv_text
 DEFAULT_MAX_OUTPUT_BYTES = 262_144
 MAX_RECORD_BYTES = 1_048_576
 OUTPUT_TRUNCATION_MARKER = "\n...[output truncated by Oksoko]\n"
+
+_terminal_report: ContextVar[dict[str, Any] | None] = ContextVar("terminal_report", default=None)
+
+
+@contextmanager
+def capture_terminal_report(enabled: bool):
+    report: dict[str, Any] = {}
+    token = _terminal_report.set(report if enabled else None)
+    try:
+        yield report
+    finally:
+        _terminal_report.reset(token)
+
+
+class _TerminalReport:
+    """Collect numeric usage and model metadata from a validated CLI response."""
+
+    def __init__(self, observer) -> None:
+        self.observer = observer
+        self.line_oriented = getattr(observer, "line_oriented", True)
+        self.buffer = bytearray()
+        self.fields: dict[str, Any] = {}
+        self.overflow = False
+
+    def feed(self, chunk: bytes | None) -> None:
+        self.observer.feed(chunk)
+        if chunk is None:
+            return
+        if self.line_oriented:
+            self._read(chunk, event_stream=True)
+        elif not self.overflow:
+            if len(chunk) + len(self.buffer) <= self.observer.MAX_PARSE_BYTES:
+                self.buffer.extend(chunk)
+            else:
+                self.overflow = True
+                self.buffer.clear()
+
+    def _read(self, raw: bytes | bytearray, *, event_stream: bool) -> None:
+        try:
+            value = json.loads(raw, object_pairs_hook=self._unique_fields)
+        except (ValueError, RecursionError):
+            return
+        if not isinstance(value, dict):
+            return
+        kind = value.get("type")
+        if event_stream and kind not in ("thread.started", "turn.completed"):
+            return
+        for key in ("model", "reasoning_effort"):
+            if isinstance(value.get(key), str):
+                self.fields[key] = value[key]
+        usage = value.get("usage")
+        if isinstance(usage, dict) and (not event_stream or kind == "turn.completed"):
+            for key in ("input_tokens", "output_tokens"):
+                count = usage.get(key)
+                if type(count) is int and 0 <= count < 2**60:
+                    self.fields[key] = count
+
+    @staticmethod
+    def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate JSON key")
+        return fields
+
+    def result(self) -> dict[str, Any]:
+        if not self.line_oriented and not self.overflow:
+            self._read(self.buffer, event_stream=False)
+        return self.fields
 
 
 @contextmanager
@@ -438,11 +508,14 @@ class ProcessRunner:
                 stats["read_failed"] = True
                 stream.close()
 
+        destination = _terminal_report.get()
+        report = _TerminalReport(stdout_observer) if destination is not None and stdout_observer is not None else None
+        observer = report or stdout_observer
         t_out = threading.Thread(
             target=read_output,
             args=(proc.stdout, raw_capture_limit, out_chunks, "stdout", on_output_chunk,
-                  stdout_observer.feed if stdout_observer else None, out_stats),
-            kwargs={"line_oriented": getattr(stdout_observer, "line_oriented", True)},
+                  observer.feed if observer else None, out_stats),
+            kwargs={"line_oriented": getattr(observer, "line_oriented", True)},
             daemon=True,
         )
         t_err = threading.Thread(
@@ -644,6 +717,8 @@ class ProcessRunner:
                     output_summary = getattr(stdout_observer, "output_summary", None)
                     if output_summary is not None:
                         stdout_json = output_summary(capture_limit)
+                    if validation[0] and report is not None and destination is not None:
+                        destination.update(report.result())
                 except Exception:
                     validation = (False, None)
 

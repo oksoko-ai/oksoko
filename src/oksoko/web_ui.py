@@ -11,6 +11,7 @@ HTML = localize_html("""<!doctype html>
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/panel.css">
   <script src="/panel-i18n.js" defer></script>
+  <script src="/work-attribution.js" defer></script>
   <script src="/panel.js" defer></script>
 </head>
 <body>
@@ -199,7 +200,9 @@ function render(state) {
   if (encoded === previousState) return;
   previousState = encoded;
   renderedState = state;
-  const opened = new Set(Array.from(jobs.querySelectorAll('details[open]'), row => row.dataset.id));
+  const opened = new Set(Array.from(jobs.querySelectorAll('details[open][data-id]'), row => row.dataset.id));
+  const openedAttribution = new Set(Array.from(
+    jobs.querySelectorAll('details.work-attribution[open]'), section => section.closest('[data-id]').dataset.id));
   jobs.replaceChildren();
   const running = state.jobs.filter(job => active.has(job.status));
   const queued = state.jobs.filter(job => waiting.has(job.status));
@@ -229,6 +232,12 @@ function render(state) {
     if (job.next_retry_at) row.append(node('p', t('panel.next_attempt', {date: localDate(job.next_retry_at)})));
     if (job.error) row.append(node('pre', job.error));
     if (job.result) row.append(node('pre', job.result));
+    if (job.who_did_the_work?.length) {
+      const attribution = workAttribution.details();
+      attribution.open = openedAttribution.has(job.id);
+      workAttribution.render(attribution, job.who_did_the_work, localDate);
+      row.append(attribution);
+    }
     jobs.append(row);
   }
   renderQuotas(state);
@@ -540,8 +549,82 @@ queue.addEventListener('submit', async event => {
 for (const input of scopeInputs) input.addEventListener('change', showScope);
 """.encode("utf-8")
 
+WORK_ATTRIBUTION_JS = """
+'use strict';
+const workAttribution = (() => {
+  function node(tag, text) {
+    const element = document.createElement(tag);
+    if (text !== undefined) element.textContent = text;
+    return element;
+  }
+  function section(label) {
+    const details = node('details');
+    details.append(node('summary', label), node('div'));
+    return details;
+  }
+  function details() {
+    const summary = section(t('panel.who_did_the_work'));
+    summary.className = 'work-attribution';
+    return summary;
+  }
+  function fields(row) {
+    const labels = {
+      profile: 'agent_profile', model: 'model', effort: 'effort',
+      input_tokens: 'reported_input_tokens', output_tokens: 'reported_output_tokens',
+    };
+    return Object.entries(labels).map(([key, label]) => {
+      const value = row[key];
+      const text = value == null || value === 'unknown' ? t('panel.attribution_unknown')
+        : typeof value === 'number' ? panelLocale.number(value) : value;
+      return t('panel.' + label) + ' · ' + text;
+    }).join(' · ');
+  }
+  function quotaLine(window, date) {
+    return [
+      panelLocale.quotaName(window.name || t('panel.attribution_unknown')),
+      window.remaining_pct == null ? t('panel.remaining_unavailable')
+        : t('panel.remaining', {percent: panelLocale.percent(window.remaining_pct)}),
+      window.reset_at ? t('panel.recorded_reset', {date: date(window.reset_at)}) : t('panel.reset_unavailable'),
+    ].join(' · ');
+  }
+  function render(details, rows, date) {
+    const list = node('ul');
+    for (const row of rows) {
+      const label = row.subtask ? t('phase.child', {count: panelLocale.number(row.subtask)}) : t('panel.coordinator');
+      const status = value => t('status.' + value, {}, t('status.unknown'));
+      const item = node('li');
+      item.append(node('strong', label + ' · ' + status(row.status)), node('p', fields(row)));
+      if (!row.attempts.length) item.append(node('p', t('panel.no_launched_attempts')));
+      for (const attempt of row.attempts) {
+        const heading = [
+          t('panel.attempt_number', {number: panelLocale.number(attempt.number)}),
+          attempt.provider_switch ? t('panel.retry_provider_switch') : attempt.retry && t('panel.attempt_retry'),
+          status(attempt.status),
+        ].filter(Boolean).join(' · ');
+        const entry = section(heading);
+        entry.lastElementChild.append(node('p', fields(attempt)));
+        for (const observation of attempt.account_quota_observations) {
+          const label = t('panel.quota_' + observation.phase);
+          const time = observation.observed_at ? t('panel.quota_observed', {date: date(observation.observed_at)}) : '';
+          entry.lastElementChild.append(node('p', [label, time].filter(Boolean).join(' · ')));
+          const windows = node('ul');
+          const lines = observation.windows.map(window => quotaLine(window, date));
+          for (const line of lines.length ? lines : [t('panel.no_windows')]) windows.append(node('li', line));
+          entry.lastElementChild.append(windows);
+        }
+        item.append(entry);
+      }
+      list.append(item);
+    }
+    details.lastElementChild.replaceChildren(rows.length ? list : node('p', t('panel.attribution_unavailable')));
+  }
+  return {details, render};
+})();
+""".encode("utf-8")
+
 PANEL_ASSETS = {
     "/": (HTML, "text/html; charset=utf-8"),
     "/panel.css": (CSS + UPDATE_CSS, "text/css; charset=utf-8"),
     "/panel.js": (JS, "text/javascript; charset=utf-8"),
+    "/work-attribution.js": (WORK_ATTRIBUTION_JS, "text/javascript; charset=utf-8"),
 }

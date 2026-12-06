@@ -19,10 +19,12 @@ from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
 from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.grok import GrokAdapter
 from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
 from oksoko.adapters.process_host import (
     OfflineProcessAdapter, ProcessExecutableError, executable_digest,
 )
+from oksoko.adapters.provider_catalog import ProviderDiscovery, discover_providers
 from oksoko.billing import BillingEvidence
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
@@ -33,9 +35,9 @@ class AdapterContractError(Exception):
 
 
 _OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter)
-_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
+_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
 _BUILTIN_ADAPTER_NAMES = frozenset(
-    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, OfflineProcessAdapter)
+    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OfflineProcessAdapter)
 )
 
 
@@ -60,6 +62,11 @@ class AdapterRegistry:
         self._expected_state_roots: Callable[[], tuple[Path, Path, Path] | None] = lambda: None
         for adapter in adapters or []:
             self.register(adapter, opt_in_approved=opt_in_approved)
+
+    @staticmethod
+    def extended_provider_catalog() -> tuple[ProviderDiscovery, ...]:
+        """Report offline provider candidates without registering adapters or profiles."""
+        return discover_providers()
 
     @staticmethod
     def validate_contract_version(version_str: str) -> None:
@@ -493,6 +500,9 @@ def default_registry(
         [ClaudeAdapter(), CodexAdapter(), AgyAdapter()],
         disabled_names=disabled_names,
     )
+    grok = GrokAdapter()
+    if grok.discover().installed:
+        registry.register(grok)
     if enable_offline_process_adapter is True:
         registry.register(OfflineProcessAdapter(), opt_in_approved=True)
     for name, settings in (local_adapter_configs or {}).items():

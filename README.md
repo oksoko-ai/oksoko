@@ -21,7 +21,7 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.4.8 adds update discovery before interactive jobs, with explicit confirmation for supported local source installations. Version 0.4.7 added a line-by-line diff preview for isolated write deliverables in the project Panel before digest-bound approval. It also adds bounded profile preflight, TEAM attempt attribution, and an offline [Tool Connector SDK compatibility kit](docs/CONNECTOR_SDK.md). See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+Version 0.4.9 adds the expandable "Who did the work?" subtask attribution view (EN/TR), optional-provider IDE/CLI discovery, multi-candidate anonymous Arena runs, a fail-closed Grok Build adapter, local/Ollama RAM and concurrency guardrails, an extended provider catalog, versioned Adapter/Connector SDK 1.0 verifiers, and a workspace-isolated media validator. Version 0.4.8 adds update discovery before interactive jobs, with explicit confirmation for supported local source installations. Version 0.4.7 added a line-by-line diff preview for isolated write deliverables in the project Panel before digest-bound approval. It also adds bounded profile preflight, TEAM attempt attribution, and an offline [Tool Connector SDK compatibility kit](docs/CONNECTOR_SDK.md). See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
 
 ### New in v0.4
 

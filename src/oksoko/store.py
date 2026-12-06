@@ -116,6 +116,15 @@ HEARTBEAT_BUSY_TIMEOUT_MS = 200
 EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
 SHARED_READ_DIRECTOR = "shared_read_pool"
 
+_ATTEMPT_ATTRIBUTION_SQL = """
+CREATE TABLE IF NOT EXISTS attempt_attribution (
+    attempt_id TEXT PRIMARY KEY REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+    before_quota TEXT,
+    after_quota TEXT,
+    report TEXT
+)
+"""
+
 SCHEMA_SQL = """
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -569,8 +578,12 @@ class StateStore:
         conn = self._connect()
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            # The preceding schema has all the read fields except the opt-in, which defaults off.
-            if version == SCHEMA_VERSION or (self._immutable and version == 6):
+            if version == SCHEMA_VERSION:
+                if not self._read_only and not self._has_attempt_attribution(conn):
+                    conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
+                return
+            # The preceding schema has all the required read fields except the opt-in, which defaults off.
+            if self._immutable and version == 6:
                 return
             if version > SCHEMA_VERSION:
                 raise StoreError("State database was created by a newer version of Oksoko")
@@ -585,6 +598,7 @@ class StateStore:
                 if version > SCHEMA_VERSION:
                     raise StoreError("State database was created by a newer version of Oksoko")
                 if version == SCHEMA_VERSION:
+                    conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -635,6 +649,7 @@ class StateStore:
                 self._ensure_column(conn, "external_job_receipts", "task_id", "TEXT REFERENCES tasks(task_id)")
                 self._ensure_column(conn, "external_job_receipts", "result_text", "TEXT")
                 self._ensure_column(conn, "external_job_receipts", "error_text", "TEXT")
+                conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -3653,10 +3668,16 @@ class StateStore:
                 project = tx.execute("SELECT * FROM projects WHERE project_id = ?",
                                      (task["project_id"],)).fetchone()
                 self._verify_project_identity_tx(tx, task["project_id"])
-                admit(self.list_quota_snapshots(conn=tx), self._row_to_project(project))
+                snapshots = self.list_quota_snapshots(conn=tx)
+                admit(snapshots, self._row_to_project(project))
                 if pre_commit_check is not None:
                     pre_commit_check()
                 tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
+                if task["mode"] == Mode.TEAM.value or task["parent_task_id"] is not None:
+                    tx.execute(
+                        "INSERT INTO attempt_attribution (attempt_id, before_quota) VALUES (?, ?)",
+                        (attempt_id, self._quota_evidence(snapshots.get(attempt["provider"]), attempt["model"])),
+                    )
             # This callback may wait for a child. The grant has committed and
             # unrelated projects remain free to write to SQLite.
             launch()
@@ -3679,6 +3700,7 @@ class StateStore:
         output_summary: str | None = None,
         log_path: str | None = None,
         completion_verified: bool = False,
+        report: dict[str, Any] | None = None,
     ) -> bool:
         now = utc_now_iso()
         clean_error = sanitize_persisted_text(error_message)
@@ -3718,7 +3740,57 @@ class StateStore:
                     attempt_id,
                 ),
             )
+            if tx.execute("SELECT 1 FROM attempt_attribution WHERE attempt_id = ?", (attempt_id,)).fetchone():
+                row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
+                                 (attempt["provider"],)).fetchone()
+                quota = self._decode_quota_snapshot(attempt["provider"], row[0]) if row else None
+                reported = {}
+                for key in ("input_tokens", "output_tokens"):
+                    count = (report or {}).get(key)
+                    if type(count) is int and 0 <= count < 2**60:
+                        reported[key] = count
+                for key in ("model", "reasoning_effort"):
+                    label = (report or {}).get(key)
+                    if isinstance(label, str) and len(label) <= 240:
+                        reported[key] = sanitize_persisted_text(label, 240)
+                tx.execute(
+                    "UPDATE attempt_attribution SET after_quota = ?, report = ? WHERE attempt_id = ?",
+                    (self._quota_evidence(quota, attempt["model"]), json.dumps(reported), attempt_id),
+                )
             return bool(attempt["launch_authorized"])
+
+    @staticmethod
+    def _quota_evidence(snapshot: QuotaSnapshot | None, model: str | None) -> str | None:
+        if snapshot is None or not snapshot.windows or snapshot.model_scope not in ("default", model):
+            return None
+        observed = parse_iso(snapshot.observed_at)
+        windows = []
+        for window in snapshot.windows:
+            reset = parse_iso(window.reset_at)
+            windows.append({
+                "name": sanitize_persisted_text(window.name, 120),
+                "remaining_pct": window.remaining_pct,
+                "reset_at": reset.isoformat() if reset else None,
+            })
+        return json.dumps({"observed_at": observed.isoformat() if observed else None, "windows": windows})
+
+    @staticmethod
+    def _has_attempt_attribution(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'attempt_attribution'",
+        ).fetchone() is not None
+
+    def list_attributed_attempts(self, task_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if not self._has_attempt_attribution(conn):
+                return self.list_attempts(task_id)
+            rows = conn.execute(
+                """SELECT a.*, e.before_quota, e.after_quota, e.report FROM attempts AS a
+                   LEFT JOIN attempt_attribution AS e USING (attempt_id)
+                   WHERE a.task_id = ? ORDER BY a.attempt_number, a.rowid""",
+                (task_id,),
+            )
+            return [dict(row) for row in rows]
 
     def list_attempts(self, task_id: str) -> list[dict[str, Any]]:
         conn = self._connect()

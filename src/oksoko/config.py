@@ -261,14 +261,16 @@ class GlobalConfig:
 
     def local_adapter_configs(self) -> dict[str, dict[str, Any]]:
         """Return the explicitly enabled configurations for built-in local adapters."""
+        from oksoko.adapters.local_openai import LocalModelLimits
+
+        limit_fields = {"max_concurrency", "max_concurrent_requests", "max_model_memory_gb", "model_memory_gb"}
         enabled = {}
         for name, settings in self.adapter_configs.items():
             if not name.startswith("local-"):
                 continue
-            if settings.keys() - {
-                "enabled", "base_url", "model", "max_concurrency", "max_request_bytes", "max_response_bytes",
-            }:
+            if settings.keys() - {"enabled", "base_url", "model", "max_request_bytes", "max_response_bytes"} - limit_fields:
                 raise ValueError("Unknown field in local adapter configuration")
+            LocalModelLimits.from_settings(**{key: settings[key] for key in limit_fields & settings.keys()})
             base_url = settings.get("base_url")
             model = settings.get("model")
             if isinstance(base_url, str) and (set("@?#") & set(base_url) or redact_secrets(base_url) != base_url):

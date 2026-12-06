@@ -40,7 +40,7 @@ from oksoko.store import (
     sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
-from oksoko.work_execution import MODES
+from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
 
 
 _SETUP_TOOLS = {
@@ -497,6 +497,10 @@ def build_parser() -> argparse.ArgumentParser:
     work.add_parser("list", help="List local workflows")
     p_submit = work.add_parser("submit", help="Queue a workflow or prepare an Autopilot approval")
     p_submit.add_argument("--mode", choices=sorted(MODES), required=True)
+    p_submit.add_argument(
+        "--candidate-count", type=int, choices=range(MIN_TOURNAMENT_CANDIDATES, MAX_TOURNAMENT_CANDIDATES + 1),
+        help="Tournament only. Number of candidates (default: 2).",
+    )
     p_submit.add_argument("--request-id", help="Reuse this identifier when retrying the same request")
     p_submit.add_argument("--folder", help="Optional folder relative to the configured workflow root")
     p_submit.add_argument("--attach", type=Path, help="Optional text or image attachment")
@@ -590,6 +594,8 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["attachment"] = _work_attachment(args.attach)
             if args.run_at is not None:
                 data["run_at"] = args.run_at
+            if args.candidate_count is not None:
+                data["candidate_count"] = args.candidate_count
             _print_output(service.submit(None, data), args.json)
         elif args.action == "approve":
             _print_output(service.approve(args.job_id, args.digest), args.json)
@@ -1344,15 +1350,9 @@ def _setup_check() -> dict[str, Any]:
 def _find_antigravity_ide() -> str | None:
     if sys.platform != "darwin":
         return None
-    # The standalone macOS IDE ships this launcher inside its app bundle.
-    # https://formulae.brew.sh/cask/antigravity-ide
-    for directory in (Path.home() / "Applications", _MACOS_APPLICATIONS):
-        bundle = directory / "Antigravity IDE.app"
-        launcher = bundle / "Contents" / "Resources" / "app" / "bin" / "antigravity-ide"
-        if (bundle.is_absolute() and (bundle / "Contents" / "Info.plist").is_file()
-                and launcher.is_file() and os.access(launcher, os.X_OK)):
-            return str(bundle)
-    return None
+    from oksoko.onboarding import _macos_antigravity_ide
+
+    return _macos_antigravity_ide(Path.home(), _MACOS_APPLICATIONS)
 
 
 def _print_guardian(report: dict[str, Any]) -> None:

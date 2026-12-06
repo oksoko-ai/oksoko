@@ -37,7 +37,7 @@ from oksoko.store import (
     sqlite_error_message,
 )
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
-from oksoko.work_execution import MODES
+from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MAX_FRAME_BYTES = 1_048_576  # 1 MiB
@@ -258,7 +258,12 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
         "list": ("List workflows belonging to the bound owner and project.", {}, []),
         "submit": ("Queue an existing Oksoko workflow for the bound project.",
                    {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
-                    "run_at": text, "attachment": {"type": "object"}},
+                    "run_at": text, "attachment": {"type": "object"},
+                    "candidate_count": {
+                        "type": "integer", "minimum": MIN_TOURNAMENT_CANDIDATES,
+                        "maximum": MAX_TOURNAMENT_CANDIDATES,
+                        "description": "Tournament only. Number of candidates. Defaults to two.",
+                    }},
                    ["text", "request_id", "mode"]),
         "get": ("Read a workflow's status and result, optionally with TEAM attempts and cached quota.",
                 {**by_id, "include_attribution": {"type": "boolean"}}, ["job_id"]),

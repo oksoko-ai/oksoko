@@ -98,7 +98,7 @@ from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, j
 from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.platform import PlatformUnsupportedError, get_platform
 from oksoko.quota import QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity
-from oksoko.runner import ProcessRunner
+from oksoko.runner import ProcessRunner, capture_terminal_report
 from oksoko.security import (
     REDACTION_PREFIX,
     SecurityError,
@@ -1983,6 +1983,7 @@ class OksokoEngine:
         worktree: WorktreeHandle | None = None,
         cancel_event=None,
         is_canceled_fn=None,
+        report_attribution: bool = False,
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core."""
         adapter = self.registry.get(provider)
@@ -2104,20 +2105,24 @@ class OksokoEngine:
             check_readonly = (native_admission and worktree is not None
                               and req.permission_scope != PermissionScope.WORKSPACE_WRITE)
             before = worktree_contents(worktree) if check_readonly else None
-            result = adapter.execute(
-                replace(
-                    req,
-                    billing_check=check_current_billing,
-                    isolated_worktree=worktree.worktree_path if worktree else None,
-                    quota_check=check_current_quota if native_admission else None,
-                    project_root=current_project_root,
-                    expected_state_roots=self._expected_state_roots(),
-                ),
-                runner,
-                on_start=on_start,
-                cancel_event=cancel_event,
-                is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
-            )
+            capture_report = report_attribution and isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
+            with capture_terminal_report(capture_report) as report:
+                result = adapter.execute(
+                    replace(
+                        req,
+                        billing_check=check_current_billing,
+                        isolated_worktree=worktree.worktree_path if worktree else None,
+                        quota_check=check_current_quota if native_admission else None,
+                        project_root=current_project_root,
+                        expected_state_roots=self._expected_state_roots(),
+                    ),
+                    runner,
+                    on_start=on_start,
+                    cancel_event=cancel_event,
+                    is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
+                )
+            if report:
+                result = replace(result, raw_metadata={**result.raw_metadata, **report})
             changed = False
             if before is not None:
                 try:
@@ -2902,6 +2907,7 @@ class OksokoEngine:
                     project=project, priority=priority, on_start=None if in_process_openai else _record_worker_pid,
                     requested_provider=spec.provider, worktree=worktree_handle, cancel_event=cancel_evt,
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
+                    report_attribution=task_rec.parent_task_id is not None,
                 )
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 agy_prelaunch = native_agy and denied_before_launch and not res.ok
@@ -2939,6 +2945,7 @@ class OksokoEngine:
                     log_path=res.log_path,
                     output_summary=panel_output,
                     completion_verified=res.ok,
+                    report=res.raw_metadata,
                 )
                 denied_before_launch = denied_before_launch and not launched
                 run_attempts += int(launched)
@@ -4248,6 +4255,7 @@ class OksokoEngine:
                     project=project, priority=priority, on_start=_record_pid,
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
+                    report_attribution=mode == Mode.TEAM,
                 )
                 director_delivery = None
                 delivery_review = None
@@ -4301,6 +4309,7 @@ class OksokoEngine:
                         else None
                     ),
                     completion_verified=res.ok,
+                    report=res.raw_metadata,
                 )
                 denied_before_launch = denied_before_launch and not launched
                 run_attempts += int(launched)
