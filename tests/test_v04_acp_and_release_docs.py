@@ -12,7 +12,8 @@ import tomllib
 import unittest
 from pathlib import Path
 from queue import Queue
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from oksoko import __version__
 from oksoko.acp_bridge import OksokoACPBridge
@@ -112,6 +113,37 @@ class ACPBridgeTests(unittest.TestCase):
     def new_session(self, send, replies, path):
         send("session/new", 1, cwd=str(path), mcpServers=[])
         return replies.get(timeout=5)["result"]["sessionId"]
+
+    def test_initialize_includes_cached_update_metadata_without_interaction(self):
+        cached = {"status": "update_available", "current_version": "0.4.8", "latest_version": "0.4.9",
+                  "release_url": "https://github.com/oksoko-ai/oksoko/releases/tag/v0.4.9",
+                  "apply_supported": True}
+        status = Mock(return_value={**cached, "cache_path": str(self.root)})
+        self.enterContext(patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=status)}))
+        launcher = Mock()
+        bridge = OksokoACPBridge(self.engine, bound_project_path=self.project, external_launcher=launcher)
+        initialization = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": 1}}
+
+        def initialize():
+            output = io.BytesIO()
+            bridge.serve_stdio(io.BytesIO(json.dumps(initialization).encode() + b"\n"), output)
+            replies = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(len(replies), 1)
+            return replies[0]
+
+        self.assertEqual(initialize()["result"]["_meta"]["oksokoUpdate"], cached)
+        status.assert_called_once_with(self.engine.paths, refresh=False)
+        status.reset_mock()
+        with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}):
+            self.assertIn("Managed workers", initialize()["error"]["message"])
+        status.assert_not_called()
+
+        status.side_effect = OSError("unavailable cache")
+        result = initialize()["result"]
+        self.assertEqual(result["protocolVersion"], 1)
+        self.assertEqual(result["_meta"]["oksokoUpdate"]["status"], "unknown")
+        launcher.assert_not_called()
+        self.assertEqual(self.worker.calls, [])
 
     def test_prompt_returns_receipt_and_text_and_replays_without_new_launch(self):
         key = "a" * 64
@@ -240,7 +272,7 @@ class ACPCLIAndReleaseDocsTests(unittest.TestCase):
         def read(name):
             return (ROOT / name).read_text(encoding="utf-8")
 
-        self.assertEqual(__version__, "0.4.7")
+        self.assertEqual(__version__, "0.4.8")
         self.assertEqual(tomllib.loads(read("pyproject.toml"))["project"]["version"], __version__)
         release_headings = [line for line in read("CHANGELOG.md").splitlines() if line.startswith("## [")]
         self.assertEqual(release_headings[0], f"## [{__version__}]")

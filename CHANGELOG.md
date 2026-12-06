@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.8]
+
+- Offer the latest stable update before interactive Panel and terminal requests. Submissions remain available when the release service is unavailable.
+- Report release status before native MCP and ACP dispatch. Preserve a pending request through the operator's confirmation and reconnect.
+- Add explicit, verified updates for user-local Linux and macOS source wrappers, including a legacy bootstrap helper and a retained rollback wrapper.
+- Guide packaged and service-managed installations through their existing deployment procedures.
+
 ## [0.4.7]
 
 - Preview a redacted, size-limited line diff of a verified isolated-worktree deliverable in the project Panel. Applying changes still requires explicit approval tied to the manifest digest.

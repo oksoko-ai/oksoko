@@ -1,0 +1,54 @@
+"""Interactive update confirmation for direct CLI job submissions."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from oksoko.config import OksokoPaths
+from oksoko.updates import get_update_status
+
+
+def offer_job_update(
+    paths: OksokoPaths,
+    argv: Sequence[str],
+    apply: Callable[[str], int],
+) -> int | None:
+    """Return None to submit on the current version, or an update exit status."""
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        return None
+    status = get_update_status(paths, refresh=False)
+    if status.get("status") == "unknown":
+        status = get_update_status(paths, refresh=True)
+    if status.get("status") != "available":
+        return None
+    version = status.get("latest_version")
+    if not isinstance(version, str) or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None:
+        return None
+
+    can_apply = status.get("apply_supported") is True
+    question = "Update and submit this job?" if can_apply else "Pause this job to update first?"
+    print(f"Oksoko {version} is available. {question} [y/N] ", end="", file=sys.stderr, flush=True)
+    try:
+        decision = input().strip().casefold()
+    except EOFError:
+        return None
+    if decision not in {"y", "yes"}:
+        return None
+    if not can_apply:
+        print("Update through your package or service manager, then rerun the original command.",
+              file=sys.stderr)
+        return 1
+
+    result = apply(version)
+    if result:
+        print("The job has not been submitted. Run the original command again to retry.",
+              file=sys.stderr)
+        return result
+
+    wrapper = str(Path.home() / ".local" / "bin" / "oksoko")
+    os.execv(wrapper, [wrapper, *argv])
+    return 0

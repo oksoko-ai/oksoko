@@ -21,6 +21,7 @@ from typing import Any, BinaryIO, Callable
 from oksoko import __version__
 from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
+from oksoko.config import OksokoPaths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
@@ -40,6 +41,7 @@ from oksoko.work_execution import MODES
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MAX_FRAME_BYTES = 1_048_576  # 1 MiB
+UPDATE_CHECK = "oksoko_update_check"
 EXTERNAL_WORKER_PREFLIGHT = "oksoko_external_worker_preflight"
 EXTERNAL_JOB_RESERVE = "oksoko_external_job_reserve"
 EXTERNAL_JOB_RECEIPT = "oksoko_external_job_receipt"
@@ -58,6 +60,25 @@ _WORKFLOW_ACTIONS = {
 
 class MCPInvalidParamsError(Exception):
     """Raised when an MCP tool call violates tool schema or names an unknown tool (-32602)."""
+
+
+def client_update_status(paths: OksokoPaths, *, refresh: bool = False) -> dict[str, Any]:
+    """Expose only public release metadata through the local client protocols."""
+    status = {
+        "status": "unknown", "current_version": __version__, "latest_version": None,
+        "release_url": None, "apply_supported": False,
+    }
+    try:
+        from oksoko.updates import get_update_status
+
+        update = get_update_status(paths, refresh=refresh)
+    except ModuleNotFoundError as exc:
+        if exc.name != "oksoko.updates":
+            raise
+        return status
+    except OSError:
+        return status
+    return {key: update.get(key, default) for key, default in status.items()}
 
 
 TOOLS_SPEC: list[dict[str, Any]] = [
@@ -113,7 +134,12 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": EXTERNAL_WORKER_PREFLIGHT,
-        "description": "Inspect the operator-bound worker profile and cached quota without starting a provider.",
+        "description": "Inspect the operator-bound worker profile, cached quota, and cached Oksoko update status.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": UPDATE_CHECK,
+        "description": "Explicitly refresh Oksoko release status. This check does not install or apply an update.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -407,6 +433,8 @@ class OksokoMCPServer:
         hidden = set(_WRITE_TOOLS) if self.read_only else set()
         if self.external_worker is None:
             hidden.add(EXTERNAL_WORKER_PREFLIGHT)
+            if not self._external_workflows:
+                hidden.add(UPDATE_CHECK)
         if self._external_owner_fingerprint is None or self.external_worker is None:
             hidden.update(_EXTERNAL_RECEIPT_TOOLS)
         if not self._external_dispatch:
@@ -579,6 +607,13 @@ class OksokoMCPServer:
         if name == EXTERNAL_WORKER_PREFLIGHT:
             return self._external_worker_preflight()
 
+        if name == UPDATE_CHECK:
+            if self._external_workflows:
+                self._bound_project(str(self.bound_project_path))
+            else:
+                self._require_external_worker()
+            return client_update_status(self.engine.paths, refresh=True)
+
         if name in _EXTERNAL_RECEIPT_TOOLS:
             return self._external_job_receipt(name, args, pending=pending)
 
@@ -729,6 +764,7 @@ class OksokoMCPServer:
             "cached_quota_observation": observation,
             "dispatch_enabled": self._external_dispatch,
             "dispatch_authorized": False,
+            "update": client_update_status(self.engine.paths),
         }
 
     def _cancel_bound_job(self, target: str | int) -> None:

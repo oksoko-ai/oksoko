@@ -298,6 +298,13 @@ belongs outside the project. Use `--external-workflows` with the owner key
 to preview workflow tools. The standard dry run provides the project's
 read-only MCP tools.
 
+External worker preflight includes cached release metadata under `update`.
+An opted-in worker or shared-workflow connection can explicitly refresh it
+by calling `oksoko_update_check` with an empty arguments object. Both results
+provide `status`, `current_version`, `latest_version`, `release_url`, and
+`apply_supported`. Follow the originating agent's update procedure before
+reserving or submitting work. [Oksoko skill](../skills/oksoko/SKILL.md#check-for-updates-before-forwarding-work)
+
 Call `oksoko_trace` with a `task_id` from the bound project to read its
 redacted Flight Recorder timeline. The local panel exposes the same timeline
 at `GET /api/projects/<project_id>/tasks/<task_id>/trace` with the panel's
@@ -480,6 +487,9 @@ The bridge exchanges UTF-8 JSON-RPC 2.0 messages, one per line.
 
 1. Send `initialize` with `protocolVersion: 1`, then `session/new` with
    `cwd` set to the bound absolute project directory and `mcpServers: []`.
+   The `initialize` response includes cached release metadata in
+   `_meta.oksokoUpdate`. An interactive originating agent can use this before
+   forwarding a prompt. Unattended clients continue without interaction.
 2. Send `session/prompt` with the returned `sessionId` and a `prompt` array
    containing text blocks such as `{"type":"text","text":"Summarize the README"}`.
    Each prompt is a standalone job. The final text arrives in a

@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Offline CI covers setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v047-verification-scope) tracks open verification for v0.4.7. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v048-verification-scope) tracks open verification for v0.4.8. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -35,6 +35,51 @@ oksoko --version
 oksoko paths
 ```
 
+## Update prompts and local source upgrades
+
+Before a job is dispatched, the Panel and the initiating Claude Code, Codex, or
+Antigravity client can show an available stable release. Continuing submits
+the original job. Choosing an update leaves it undispatched while the owner
+uses the supported installation method. The Panel checks in the background,
+and an interactive terminal checks when its cache is empty. Automated callers
+can continue when release information is absent.
+
+For an owned Linux or macOS source wrapper:
+
+```bash
+oksoko update check --refresh
+oksoko update apply VERSION --confirm
+oksoko --version
+```
+
+Replace `VERSION` with the selected stable version. The update stages the
+official Git tag at its verified commit in separate local storage. It checks
+the package version and atomically switches the wrapper, retaining the previous
+source and a copy of the previous wrapper. The command prints the backup
+location. When rolling back, restore the saved wrapper atomically and use the
+matching state backup if the newer release migrated the database.
+
+Use the owning package manager for package installations. Use the operator's
+service deployment procedure for processes bound to a specific release directory.
+Let active jobs settle, take a consistent state backup, and verify the service
+after restarting it. For native MCP or ACP sessions, reconnect and confirm the
+running version before sending the original request with the same request ID.
+
+### First update from an older CLI
+
+Use the helper from a reviewed official release checkout when the installed
+`oksoko` predates the built-in updater. Keep the installed executable on PATH:
+
+```bash
+python3 -I -B /path/to/reviewed-release/scripts/update_from_legacy.py check
+python3 -I -B /path/to/reviewed-release/scripts/update_from_legacy.py apply VERSION --confirm
+```
+
+The check compares the installed CLI, rather than the helper checkout, with the
+official stable release. Apply is available for the owned user-local source
+wrapper. The initiating client should ask for approval in the existing chat
+before using apply and reconnect before handing over the pending job.
+
 ## Non-Invasive Native CLI MCP Integration
 
 Inspect the exact configuration snippet without modifying any CLI files:
@@ -49,12 +94,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.4.7 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.4.7`. The first writable state open migrates
+2. Install v0.4.8 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.4.8`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.4.7 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.4.8 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version

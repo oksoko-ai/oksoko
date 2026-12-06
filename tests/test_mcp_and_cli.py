@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -14,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from queue import Queue
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from oksoko.adapters.base import AdapterCapabilities
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
@@ -25,7 +27,7 @@ from oksoko.core import OksokoEngine
 from oksoko.external_jobs import ExternalDispatchRequest, supervise_external_job
 from oksoko.mcp_server import (
     EXTERNAL_JOB_CANCEL, EXTERNAL_JOB_RECEIPT, EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_START,
-    EXTERNAL_WORKER_PREFLIGHT, OksokoMCPServer,
+    EXTERNAL_WORKER_PREFLIGHT, UPDATE_CHECK, OksokoMCPServer,
 )
 from oksoko.models import Availability, CapabilitySupport, PermissionScope, QuotaSnapshot
 from oksoko.platform import get_platform
@@ -81,7 +83,8 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
         self.assertTrue(request(default, "tools/call", name=EXTERNAL_WORKER_PREFLIGHT)["result"]["isError"])
         self.assertEqual(
             {tool["name"] for tool in request(opted_in, "tools/list")["result"]["tools"]},
-            {"oksoko_status", "oksoko_quota", "oksoko_read_memory", "oksoko_trace", "oksoko_route_explain", EXTERNAL_WORKER_PREFLIGHT},
+            {"oksoko_status", "oksoko_quota", "oksoko_read_memory", "oksoko_trace", "oksoko_route_explain",
+             EXTERNAL_WORKER_PREFLIGHT, UPDATE_CHECK},
         )
         override = request(opted_in, "tools/call", name=EXTERNAL_WORKER_PREFLIGHT, arguments={"provider": "claude"})
         self.assertEqual(override["error"]["code"], -32602)
@@ -109,6 +112,66 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
         self.assertTrue(revoked["isError"])
         self.assertIn("not allowed", revoked["content"][0]["text"])
         self.assertIsNone(engine.store.get_lease(project.project_id))
+
+    def test_update_check_uses_only_the_authorized_external_client_scope(self) -> None:
+        engine = OksokoEngine(paths=self.paths, registry=AdapterRegistry([FakeAdapter("codex")]))
+        engine.init_project(self.proj, allowed_providers=["codex"])
+        cached = {"status": "unknown", "current_version": "0.4.8", "latest_version": None,
+                  "release_url": None, "apply_supported": True}
+        available = {**cached, "status": "update_available", "latest_version": "0.4.9",
+                     "release_url": "https://github.com/oksoko-ai/oksoko/releases/tag/v0.4.9"}
+        status = Mock(side_effect=lambda paths, *, refresh: {
+            **(available if refresh else cached), "cache_path": str(self.root),
+        })
+        self.enterContext(patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=status)}))
+
+        def connect(**options):
+            server = OksokoMCPServer(engine, bound_project_path=self.proj, **options)
+            server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            return server
+
+        def list_tools(server):
+            reply = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            return {tool["name"] for tool in reply["result"]["tools"]}
+
+        def call(server, name=UPDATE_CHECK, **arguments):
+            return server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                          "params": {"name": name, "arguments": arguments}})
+
+        def read(reply):
+            result = reply["result"]
+            self.assertFalse(result["isError"], result)
+            return json.loads(result["content"][0]["text"])
+
+        default = connect()
+        control = connect(read_only=False)
+        worker = connect(external_worker="codex")
+        workflows = connect(external_workflows=True, external_owner_fingerprint="a" * 64)
+        self.assertEqual(len(list_tools(default)), 5)
+        for server in (default, control):
+            self.assertNotIn(UPDATE_CHECK, list_tools(server))
+            self.assertTrue(call(server)["result"]["isError"])
+        self.assertIn(UPDATE_CHECK, list_tools(workflows))
+        self.assertNotIn(EXTERNAL_WORKER_PREFLIGHT, list_tools(workflows))
+        self.assertEqual(call(workflows, apply=True)["error"]["code"], -32602)
+        with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}):
+            self.assertEqual(list_tools(worker), set())
+            self.assertTrue(call(worker)["result"]["isError"])
+            self.assertTrue(call(workflows)["result"]["isError"])
+        with patch.object(engine.store, "get_project_by_path", return_value=None):
+            self.assertTrue(call(workflows)["result"]["isError"])
+        status.assert_not_called()
+
+        self.assertEqual(read(call(worker, EXTERNAL_WORKER_PREFLIGHT))["update"], cached)
+        status.assert_called_once_with(self.paths, refresh=False)
+        for server in (worker, workflows):
+            self.assertEqual(read(call(server)), available)
+            status.assert_called_with(self.paths, refresh=True)
+
+        status.reset_mock()
+        engine.update_project_config(self.proj, allowed_providers=[])
+        self.assertTrue(call(worker)["result"]["isError"])
+        status.assert_not_called()
 
     def test_external_receipt_survives_reconnect_and_is_scoped_to_its_owner(self) -> None:
         engine = OksokoEngine(

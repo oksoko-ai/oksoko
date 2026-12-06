@@ -1,6 +1,6 @@
 """Packaged assets for the project-free conversation screen."""
 
-from oksoko.panel_i18n import localize_html
+from oksoko.panel_i18n import UPDATE_CSS, localize_html
 from oksoko.web_theme import THEME_CSS
 
 _HTML = """<!doctype html>
@@ -204,6 +204,7 @@ _HTML = """<!doctype html>
       </div>
     </dialog>
   </div>
+  {update_dialog}
 </body>
 </html>
 """
@@ -532,6 +533,7 @@ function setMenu(open) {
 function setLocked(message = '', focus = true) {
   session?.controller.abort();
   session = null;
+  panelUpdates.reset();
   storedKey('');
   status = null;
   chats = [];
@@ -1448,9 +1450,10 @@ async function sendWork() {
       if (!Number.isFinite(at.getTime())) throw new Error(t('error.missing_time'));
       data.run_at = at.toISOString();
     }
-    if (session !== owner) return;
+    if (session !== owner || workRequest !== request) return;
     const signature = JSON.stringify(data);
     if (signature.includes(owner.key)) throw new Error(t('error.key_in_work'));
+    if (!await panelUpdates.confirmSubmission() || session !== owner || workRequest !== request) return;
     if (request.signature !== signature) {
       request.signature = signature;
       request.id = newRequestId();
@@ -1570,10 +1573,12 @@ async function submitMessage() {
   const operation = {id: current?.id, key: originalKey, text};
   sending = operation;
   byId('chat-error').textContent = '';
-  editor.focus();
-  drawChat(true);
+  updateComposer();
   let delivered = false;
   try {
+    if (!await panelUpdates.confirmSubmission() || owner !== session) return;
+    editor.focus();
+    drawChat(true);
     if (!operation.id) {
       const data = await api('/api/chats', {});
       if (owner !== session) return;
@@ -1645,6 +1650,7 @@ async function unlock(key) {
     byId('checking').hidden = true;
     app.hidden = false;
     byId('refresh-status').disabled = false;
+    void panelUpdates.start(path => api(path, undefined, owner));
     drawStatus();
     showChat(transferFocus);
     void refreshHistory();
@@ -1814,6 +1820,6 @@ else setLocked('', false);
 CHAT_ASSETS = {
     "/": (localize_html(_HTML), "text/html; charset=utf-8"),
     "/theme.css": (THEME_CSS, "text/css; charset=utf-8"),
-    "/chat.css": (_CSS.encode("utf-8"), "text/css; charset=utf-8"),
+    "/chat.css": (_CSS.encode("utf-8") + UPDATE_CSS, "text/css; charset=utf-8"),
     "/chat.js": (_JS.encode("utf-8"), "application/javascript; charset=utf-8"),
 }

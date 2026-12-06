@@ -501,6 +501,7 @@ class PanelServer(http.server.ThreadingHTTPServer):
         remote = validate_remote_origin(remote_origin) if remote_origin is not None else None
         self.token = secrets.token_hex(32)
         self.slots = threading.BoundedSemaphore(8)
+        self.update_refresh = threading.Lock()
         super().__init__((LOOPBACK, port), _PanelHandler)
         self.host = LOOPBACK if self.server_port == 80 else f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -870,6 +871,24 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return 200, {"result": service.complete(data)}
         raise RequestError(405, "error.method")
 
+    def _update_api(self) -> dict[str, Any]:
+        if self.command != "GET":
+            raise RequestError(405, "error.method")
+        if self.path not in {"/api/update", "/api/update?refresh=1"}:
+            raise RequestError(400, "error.update_request")
+
+        from oksoko.updates import get_update_status
+
+        paths = self.server.jobs.engine.paths
+        # Each browser session initiates one refresh. Concurrent sessions share
+        # the updater's cache and at most one Panel handler waits on a refresh.
+        if self.path.endswith("?refresh=1") and self.server.update_refresh.acquire(blocking=False):
+            try:
+                return get_update_status(paths, refresh=True)
+            finally:
+                self.server.update_refresh.release()
+        return get_update_status(paths)
+
     def _present_jobs(self, payload: dict[str, Any], lang: str) -> None:
         jobs = payload.get("jobs", [])
         if "job" in payload:
@@ -887,6 +906,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         try:
             self._authenticate()
             path = self.path.partition("?")[0]
+            if path == "/api/update":
+                self._json(200, self._update_api())
+                return
             if apply := DELIVERABLE_APPLY_PATH.fullmatch(path):
                 if self.command != "POST":
                     raise RequestError(405, "error.method")

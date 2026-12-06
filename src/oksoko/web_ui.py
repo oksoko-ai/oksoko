@@ -1,6 +1,6 @@
 """Packaged browser assets for the standard-library panel."""
 
-from oksoko.panel_i18n import localize_html
+from oksoko.panel_i18n import UPDATE_CSS, localize_html
 
 HTML = localize_html("""<!doctype html>
 <html lang="tr">
@@ -68,6 +68,7 @@ HTML = localize_html("""<!doctype html>
       </section>
     </div>
   </main>
+  {update_dialog}
 </body>
 </html>
 """)
@@ -427,6 +428,7 @@ async function unlockPanel(accessKey) {
     lock.hidden = false;
     notice.textContent = '';
     selectProject();
+    void panelUpdates.start(request);
   } catch (error) {
     token = '';
     storedKey('');
@@ -474,6 +476,7 @@ lock.addEventListener('click', () => {
   clearTimeout(timer);
   generation++;
   token = '';
+  panelUpdates.reset();
   storedKey('');
   catalog = [];
   previousState = '';
@@ -512,6 +515,7 @@ quotaRefresh.addEventListener('click', async () => {
 });
 queue.addEventListener('submit', async event => {
   event.preventDefault();
+  if (!token || submit.disabled || !projects.value) return;
   const current = generation;
   const text = prompt.value;
   const scope = selectedScope();
@@ -522,6 +526,7 @@ queue.addEventListener('submit', async event => {
     const job = {project_id: projects.value, prompt: text};
     if (scope === 'workspace_write') job.scope = scope;
     if (panelLocale.expert && provider.value) job.provider = provider.value;
+    if (!await panelUpdates.confirmSubmission() || current !== generation) return;
     await request('/api/jobs', job);
     if (current !== generation) return;
     if (prompt.value === text) prompt.value = '';
@@ -537,6 +542,6 @@ for (const input of scopeInputs) input.addEventListener('change', showScope);
 
 PANEL_ASSETS = {
     "/": (HTML, "text/html; charset=utf-8"),
-    "/panel.css": (CSS, "text/css; charset=utf-8"),
+    "/panel.css": (CSS + UPDATE_CSS, "text/css; charset=utf-8"),
     "/panel.js": (JS, "text/javascript; charset=utf-8"),
 }

@@ -21,7 +21,7 @@ Oksoko is inspired by Öksökö, the mythical multi-headed eagle of Sakha epic t
 
 ## Implementation Status
 
-Version 0.4.7 adds a line-by-line diff preview for isolated write deliverables in the project Panel before digest-bound approval. It also adds bounded profile preflight, TEAM attempt attribution, and an offline [Tool Connector SDK compatibility kit](docs/CONNECTOR_SDK.md). See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
+Version 0.4.8 adds update discovery before interactive jobs, with explicit confirmation for supported local source installations. Version 0.4.7 added a line-by-line diff preview for isolated write deliverables in the project Panel before digest-bound approval. It also adds bounded profile preflight, TEAM attempt attribution, and an offline [Tool Connector SDK compatibility kit](docs/CONNECTOR_SDK.md). See the [installation guide](docs/INSTALLATION.md) for platform coverage and schema 7 upgrade and rollback.
 
 ### New in v0.4
 

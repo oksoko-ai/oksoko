@@ -47,6 +47,18 @@ Giriş gerekiyorsa onay isteyin. Kullanıcı resmî Claude Code (`claude`), Code
 
 Run `oksoko --project "$PROJECT" --json integrate --dry-run` with the absolute project path and intended Oksoko state. Review the proposed read-only stdio entry and the selected client profile or file. Preserve the generated absolute command, arguments, and environment. The preview provides Claude Code JSON, Codex TOML, and the Antigravity server entry. Antigravity CLI can register the entry with `agy mcp add` in the intended native profile. An ACP host can pass the entry as a stdio server when creating a session. Apply client configuration and restart the session when authorized. After setup, discover tools and confirm the project binding.
 
+## Check for updates before forwarding work
+
+The native agent that receives the user's request checks Oksoko before reserving a job, submitting shared work, or starting execution. Pick the intended stable request ID first. Read `update` from `oksoko_external_worker_preflight`, or `_meta.oksokoUpdate` from the ACP `initialize` result. If cached status is unknown for an interactive request, refresh once using `oksoko_update_check` on an operator-enabled external MCP connection, including a workflow-only connection. A local operator can also run `oksoko --json update check --refresh` with the installed CLI. Keep unattended requests moving without a prompt.
+
+When a newer release is known in an interactive session, show the installed version, available version and official release link. Ask the operator in the same chat whether to update before forwarding their request. Apply an update only with explicit approval and use the documented apply path if `apply_supported` is true. Continue immediately on the current installation if the operator declines, release status is unknown, or the request is unattended. After an approved update, reconnect to a newly started Oksoko process, verify its version and the same project and owner binding, then forward the original request with its original ID. For ACP use `_meta.idempotencyKey` and keep the same owner and worker binding across reconnects. If work was already sent, look up its existing receipt before retrying.
+
+If an older binary has no updater or update capability, use this updated skill to guide discovery. Use `python3 -I -B /path/to/reviewed-release/scripts/update_from_legacy.py check` from a vetted
+[official stable release checkout](https://github.com/oksoko-ai/oksoko/releases), with the old executable
+on PATH. Use the helper's `apply VERSION --confirm` action only after the operator accepts the version and the
+check reports `apply_supported`. For service-managed or packaged installs, use the installation owner's
+deployment method and keep the request undispatched until the owner decides to continue. Apply still requires explicit approval. Older binaries keep their normal behavior when the update capability or helper is unavailable.
+
 ## Submit and verify bounded work
 
 Agree on the project, profile, requested output, allowed paths and effects, permission scope, and timeout. Use `chat_only` for conversation, `read_only` for inspection, or `workspace_write` for explicitly approved edits. Keep the same idempotency key for the same request. This example uses an approved `codex-2` profile.

@@ -116,6 +116,17 @@ _TRANSLATIONS = {
     'panel.project_jobs': ('Proje işleri', 'Project jobs'),
     'panel.quotas': ('Ajan kotaları', 'Agent quotas'),
     'panel.update': ('Güncelle', 'Update'),
+    'update.available': ('Oksoko {version} hazır', 'Oksoko {version} is available'),
+    'update.instructions': ('Güncelleme adımları', 'View update instructions'),
+    'update.continue': ('Devam et ve gönder', 'Continue and submit'),
+    'update.pending': ('Güncelleme henüz uygulanmadı. Taslağın formda duruyor. Paneli yeniden başlatmadan veya yeniden bağlanmadan önce taslağın bir kopyasını al.', 'The update still needs to be applied. Your draft is still in the form. Save a copy before restarting or reconnecting to the Panel.'),
+    'update.local': ('Sıradaki ve çalışan işler bitince Oksoko’nun kurulu olduğu cihazda resmi güncelleme adımlarını izle.', 'Let queued and running jobs finish, then follow the official update guide on the Oksoko host.'),
+    'update.manual': ('Bu kurulum için yerel güncelleyici desteği yok. Sıradaki ve çalışan işler bitince kurulum sahibi resmi kılavuzu izlemeli.', 'This installation requires a manual update. Let queued and running jobs finish, then have the installation owner follow the official guide.'),
+    'update.supervisor': ('Paneli systemd veya başka bir hizmet yöneticisi başlatıyorsa kurulum sahibi hizmeti yeni sürümden başlatacak şekilde yönetmeli.', 'If systemd or another local supervisor starts the Panel, the installation owner must use that supervisor to run the new release.'),
+    'update.guide': ('Resmi kurulum ve güncelleme kılavuzu', 'Official installation and update guide'),
+    'update.release': ('Sürüm notları', 'Release notes'),
+    'update.back': ('Taslağa dön', 'Back to draft'),
+    'error.update_request': ('Geçersiz güncelleme durumu isteği.', 'Invalid update status request.'),
     'panel.last_observations': ('Kayıtlı son ölçümler gösteriliyor.', 'Showing the last saved observations.'),
     'panel.codex_quota_conflict': (
         'Aynı Codex hesabında kota ölçümleri farklı. Ajan seçiminde ortak havuzun düşük değeri esas alınır.',
@@ -539,8 +550,34 @@ _PREFERENCES_HTML = """
 def localize_html(template: str) -> bytes:
     return re.sub(
         r"\{\{([\w.-]+)\}\}", lambda match: html.escape(_CATALOGS[DEFAULT_LANGUAGE][match[1]]),
-        template.replace("{preferences}", _PREFERENCES_HTML),
+        template.replace("{preferences}", _PREFERENCES_HTML).replace("{update_dialog}", _UPDATE_HTML),
     ).encode("utf-8")
+
+
+_UPDATE_HTML = """
+<dialog id="update-dialog" aria-labelledby="update-title">
+  <h2 id="update-title"></h2>
+  <div id="update-choice" class="update-actions">
+    <button type="button" id="update-instructions" data-i18n="update.instructions">{{update.instructions}}</button>
+    <button type="button" id="update-continue" data-i18n="update.continue">{{update.continue}}</button>
+  </div>
+  <div id="update-details" hidden>
+    <p data-i18n="update.pending">{{update.pending}}</p>
+    <p id="update-local" data-i18n="update.local">{{update.local}}</p>
+    <p data-i18n="update.supervisor">{{update.supervisor}}</p>
+    <p><a href="https://github.com/oksoko-ai/oksoko/blob/main/AI_INSTALL.md" target="_blank" rel="noopener noreferrer" data-i18n="update.guide">{{update.guide}}</a></p>
+    <p><a id="update-release" target="_blank" rel="noopener noreferrer" data-i18n="update.release">{{update.release}}</a></p>
+    <button type="button" id="update-back" data-i18n="update.back">{{update.back}}</button>
+  </div>
+</dialog>
+"""
+
+UPDATE_CSS = b"""
+#update-dialog { width: min(32rem, calc(100% - 2rem)); padding: 1.25rem; border: 1px solid var(--rule); border-radius: .7rem; background: var(--surface); color: var(--ink); }
+#update-dialog::backdrop { background: rgb(0 0 0 / .45); }
+#update-dialog a { color: var(--accent); }
+.update-actions:not([hidden]) { display: flex; flex-wrap: wrap; gap: .5rem; }
+"""
 
 
 _BROWSER_JS = """
@@ -649,6 +686,91 @@ const panelLocale = {
 function t(key, values = {}, fallback = key) {
   return (panelLocale.catalog[key] ?? fallback).replace(/\\{(\\w+)\\}/g, (match, name) => values[name] ?? match);
 }
+
+const panelUpdates = (() => {
+  const element = id => document.getElementById(id);
+  const used = new Set();
+  let owner;
+  let known;
+  let pending;
+
+  function usedInSession(key) {
+    if (used.has(key)) return true;
+    try { return sessionStorage.getItem(key) === '1'; } catch { return false; }
+  }
+
+  function remember(key) {
+    used.add(key);
+    try { sessionStorage.setItem(key, '1'); } catch { /* Keep the in-page fallback. */ }
+  }
+
+  async function start(read) {
+    const session = owner = {};
+    known = undefined;
+    const refreshKey = 'oksoko.update.refreshed';
+    async function check(path) {
+      try {
+        const status = await read(path);
+        if (owner === session) known = status;
+      } catch { /* A status check can fail independently of a submission. */ }
+    }
+    await check('/api/update');
+    if (owner !== session || usedInSession(refreshKey)) return;
+    remember(refreshKey);
+    await check('/api/update?refresh=1');
+  }
+
+  function finish(proceed) {
+    if (!pending) return;
+    const resolve = pending;
+    pending = undefined;
+    element('update-dialog').close();
+    resolve(proceed);
+  }
+
+  function reset() {
+    owner = known = undefined;
+    finish(false);
+  }
+
+  function confirmSubmission() {
+    if (pending) return false;
+    const status = known;
+    if (status?.status !== 'available' || !status.latest_version) return true;
+    const seen = 'oksoko.update.seen.' + status.latest_version;
+    if (usedInSession(seen)) return true;
+    const dialog = element('update-dialog');
+    if (typeof dialog?.showModal !== 'function') return true;
+
+    const choice = element('update-choice');
+    const details = element('update-details');
+    const back = element('update-back');
+    const proceed = element('update-continue');
+    const guidance = element('update-local');
+    const releases = 'https://github.com/oksoko-ai/oksoko/releases';
+    const tag = /^https:\\/\\/github\\.com\\/oksoko-ai\\/oksoko\\/releases\\/tag\\/[a-z0-9._%+-]+$/i;
+    element('update-release').href = tag.test(status.release_url) ? status.release_url : releases;
+    element('update-title').textContent = t('update.available', {version: status.latest_version});
+    guidance.dataset.i18n = status.apply_supported ? 'update.local' : 'update.manual';
+    guidance.textContent = t(guidance.dataset.i18n);
+    choice.hidden = false;
+    details.hidden = true;
+    element('update-instructions').onclick = () => {
+      choice.hidden = true;
+      details.hidden = false;
+      back.focus();
+    };
+    proceed.onclick = () => { if (!choice.hidden) finish(true); };
+    back.onclick = () => finish(false);
+    dialog.oncancel = event => { event.preventDefault(); finish(false); };
+    dialog.showModal();
+    proceed.focus();
+    remember(seen);
+    return new Promise(resolve => { pending = resolve; });
+  }
+
+  return {start, reset, confirmSubmission};
+})();
 """
 
 BROWSER_I18N = (

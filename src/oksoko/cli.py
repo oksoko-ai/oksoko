@@ -126,6 +126,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    update = sub.add_parser("update", help="Check for or apply an official Oksoko release")
+    update_commands = update.add_subparsers(dest="update_action", required=True)
+    update_check = update_commands.add_parser("check", help="Read the cached release status")
+    update_check.add_argument("--refresh", action="store_true", help="Refresh release status from GitHub")
+    update_apply = update_commands.add_parser("apply", help="Update an owned user-local source wrapper")
+    update_apply.add_argument("version", metavar="VERSION", help="Stable release version (MAJOR.MINOR.PATCH)")
+    update_apply.add_argument("--confirm", action="store_true", help="Confirm the requested update")
+
     memory = sub.add_parser(
         "memory", help="Manage private memory and inspect workspace state",
         description="Use --project before memory to select a workspace. Conversation memory without --project "
@@ -608,6 +616,27 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
     try:
         if has_managed_worker_marker():
             raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "update":
+            from oksoko.updates import apply_update, get_update_status
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            if args.update_action == "check":
+                _print_output(get_update_status(paths, refresh=args.refresh), args.json, _print_update_status)
+            else:
+                _print_output(apply_update(paths, args.version, confirm=args.confirm), args.json, _print_update_applied)
+            return 0
+        submits_job = args.command == "run" or (args.command == "work" and args.action == "submit")
+        if engine is None and submits_job and not args.json and sys.stdin.isatty() and sys.stderr.isatty():
+            from oksoko.interactive_update import offer_job_update
+
+            paths = resolve_paths()
+            if not is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+                result = offer_job_update(
+                    paths, sys.argv[1:] if argv is None else argv,
+                    lambda version: main(["update", "apply", version, "--confirm"]),
+                )
+                if result is not None:
+                    return result
         if args.command == "adapters":
             _validate_adapter_arguments(args)
         if args.command == "setup":
@@ -1231,6 +1260,24 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
     except Exception:
         print(redact_secrets(traceback.format_exc().rstrip()), file=sys.stderr)
         return 1
+
+
+def _print_update_status(data: dict[str, Any]) -> None:
+    print(f"Installed Oksoko {data['current_version']}")
+    if data["status"] == "available":
+        print(f"Oksoko {data['latest_version']} is available at {data['release_url']}")
+    elif data["status"] == "current":
+        print("The installed version is current.")
+    else:
+        print("The latest release is unknown. Use 'oksoko update check --refresh' to check GitHub.")
+    if not data["apply_supported"]:
+        print("Use your package manager or original deployment method to apply updates for this installation.")
+
+
+def _print_update_applied(data: dict[str, Any]) -> None:
+    print(f"Updated {data['wrapper_path']} to Oksoko {data['version']} ({data['commit']})")
+    print(f"Previous wrapper saved at {data['rollback_path']}")
+    print("To roll back, atomically replace the active wrapper with a copy of the saved wrapper.")
 
 
 def _validate_adapter_arguments(args: argparse.Namespace) -> None:

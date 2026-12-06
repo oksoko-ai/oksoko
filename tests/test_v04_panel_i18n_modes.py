@@ -8,6 +8,7 @@ import io
 import json
 import os
 import stat
+import sys
 import tempfile
 import threading
 import unittest
@@ -17,7 +18,7 @@ from html.parser import HTMLParser
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter
@@ -98,6 +99,28 @@ class PanelI18nModesTests(unittest.TestCase):
         path = self.engine.paths.state_dir / name
         path.mkdir()
         return self.engine.init_project(path, **options)
+
+    def test_update_status_is_authenticated_and_read_only(self):
+        status = {
+            "status": "available", "current_version": "0.4.8", "latest_version": "0.4.9",
+            "release_url": "https://github.com/oksoko-ai/oksoko/releases/tag/v0.4.9", "apply_supported": False,
+        }
+        read_status = Mock(return_value=status)
+        with patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=read_status)}):
+            self.assertEqual(self.request("GET", "/api/update?refresh=1", auth=False)[0], 401)
+            self.assertEqual(self.request("POST", "/api/update", {"apply": True})[0], 405)
+            self.assertEqual(self.request("GET", "/api/update?refresh=1&refresh=1")[0], 400)
+            read_status.assert_not_called()
+            code, data, headers = self.request("GET", "/api/update")
+            self.assertEqual((code, data), (200, status))
+            self.assertEqual(headers["Cache-Control"], "no-store")
+            self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2], (200, status))
+            # A second caller reads the cache while another refresh owns the lock.
+            with self.server.update_refresh:
+                self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2], (200, status))
+            self.assertEqual(read_status.call_args_list, [
+                call(self.engine.paths), call(self.engine.paths, refresh=True), call(self.engine.paths),
+            ])
 
     def submit_project_refusal(self, project, *, provider=None):
         submission = {"project_id": project.project_id, "prompt": "Inspect the project"}

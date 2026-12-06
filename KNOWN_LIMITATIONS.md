@@ -2,6 +2,11 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
+## v0.4.8 verification scope
+
+- The automatic apply command supports owned Linux and macOS source wrappers. Use the package manager or deployment supervisor for other installation types. The interactive Panel preserves the unsent form while showing update instructions. The operator reconnects after applying an update.
+- Old installations can use the legacy helper from a reviewed release checkout. Current MCP or ACP clients obtain update metadata before submitting a job and ask for approval in the originating session.
+
 ## v0.4.7 verification scope
 
 - **Physical Windows walkthrough deferred.** The offline Windows CI slice covers setup, state ownership, managed processes and Git delivery. Native installation, first-run setup, and user workflows on physical Windows still need a recorded walkthrough.

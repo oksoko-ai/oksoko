@@ -8,6 +8,8 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
+Version 0.4.8 adds opt-in release discovery and an updater for owned local source wrappers.
+
 v0.4.6 lets the project Panel start write jobs and apply their reviewed deliverables. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
 ## Next release — Development and verification backlog

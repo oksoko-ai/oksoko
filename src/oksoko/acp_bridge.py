@@ -19,6 +19,7 @@ from typing import Any, BinaryIO, Callable
 from oksoko import __version__
 from oksoko.core import OksokoEngine, PolicyViolationError
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
+from oksoko.mcp_server import client_update_status
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import StoreError
 
@@ -217,7 +218,8 @@ class OksokoACPBridge:
                     initialized = True
                     result = {"protocolVersion": 1, "agentInfo": {"name": "oksoko", "version": __version__},
                               "agentCapabilities": {"loadSession": False, "promptCapabilities": {}},
-                              "authMethods": []}
+                              "authMethods": [],
+                              "_meta": {"oksokoUpdate": redact_data(client_update_status(self.engine.paths))}}
                 else:
                     if not initialized:
                         raise _RPCError(-32000, "Initialize the ACP connection first")
