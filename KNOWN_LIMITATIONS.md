@@ -2,7 +2,7 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.4.9 verification scope
+## v0.5.0 verification scope
 
 - The automatic apply command supports owned Linux and macOS source wrappers. Use the package manager or deployment supervisor for other installation types. The interactive Panel preserves the unsent form while showing update instructions. The operator reconnects after applying an update.
 - Old installations can use the legacy helper from a reviewed release checkout. Current MCP or ACP clients obtain update metadata before submitting a job and ask for approval in the originating session.

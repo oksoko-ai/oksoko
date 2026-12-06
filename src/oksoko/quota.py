@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from hashlib import sha256
 from typing import Any
 
@@ -240,7 +241,8 @@ class QuotaRouter:
 
     @staticmethod
     def _pool_capacity(snapshots: dict[str, QuotaSnapshot], pool_map: dict[str, str],
-                       aliases: dict[str, str], now: datetime) -> tuple[set[str], dict[str, float]]:
+                       aliases: dict[str, str], now: datetime, *,
+                       active_windows_only: bool = False) -> tuple[set[str], dict[str, float]]:
         exhausted: set[str] = set()
         capacity: dict[str, float] = {}
         for provider, snap in snapshots.items():
@@ -253,16 +255,36 @@ class QuotaRouter:
                 reported_pool = snap.effective_quota_pool
                 exhausted.update((pool, aliases.get(reported_pool, reported_pool)))
             elif (snap.quota_pool is None or base_pool == snap.effective_quota_pool) and snap.is_fresh(now):
-                raw = snap.bottleneck_remaining_pct()
+                if active_windows_only:
+                    raw = min((window.remaining_pct for window in snap.windows
+                               if type(window.remaining_pct) in (int, float)
+                               and 0 <= window.remaining_pct <= 100
+                               and (window.reset_at is None or (
+                                   (reset := parse_iso(window.reset_at)) is not None and reset > now
+                               ))), default=None)
+                else:
+                    raw = snap.bottleneck_remaining_pct()
                 if raw is not None:
                     capacity[pool] = min(capacity.get(pool, raw), raw)
         return exhausted, capacity
 
-    @staticmethod
-    def _usable_capacity(raw: float | None, priority: TaskPriority, reserve: float) -> float | None:
-        if raw is None:
+    def _usable_capacity(self, raw: float | None, priority: TaskPriority, reserve: float) -> float | None:
+        if raw is None or priority == TaskPriority.CRITICAL:
+            return raw
+        if self.config.hard_quota_threshold_pct is not None:
+            # Preserve equality at a decimal cutoff after subtracting the reserve.
+            return max(0.0, float(Decimal(str(raw)) - Decimal(str(reserve))))
+        return max(0.0, raw - reserve)
+
+    def _hard_threshold_denial(self, usable: float | None) -> tuple[str, str] | None:
+        threshold = self.config.hard_quota_threshold_pct
+        if threshold is None:
             return None
-        return raw if priority == TaskPriority.CRITICAL else max(0.0, raw - reserve)
+        if usable is None:
+            return ("hard_quota_unknown", f"Hard quota threshold ({threshold:g}%) requires fresh quota telemetry")
+        if usable < threshold:
+            return ("hard_quota_threshold", f"Usable capacity {usable:g}% is below hard quota threshold {threshold:g}%")
+        return None
 
     def compute_usable_pct(
         self, snapshot: QuotaSnapshot, *, priority: TaskPriority, reserve_pct: float, now: datetime | None = None,
@@ -384,7 +406,10 @@ class QuotaRouter:
         aliases = _account_pool_aliases(observations, pool_map, ref_now, agent_families)
         pool = aliases.get(pool, pool)
         reserve = self.effective_reserve_pct(provider, project_reserves)
-        exhausted, capacity = self._pool_capacity(observations, pool_map, aliases, ref_now)
+        exhausted, capacity = self._pool_capacity(
+            observations, pool_map, aliases, ref_now,
+            active_windows_only=self.config.hard_quota_threshold_pct is not None,
+        )
         if pool in exhausted:
             return ProactiveDecision("unavailable", 0.0, 0.0, reserve, f"Quota pool {pool} is exhausted",
                                      quota_limited=True)
@@ -393,6 +418,8 @@ class QuotaRouter:
 
         raw = capacity.get(pool)
         usable = self._usable_capacity(raw, priority, reserve)
+        if denial := self._hard_threshold_denial(usable):
+            return ProactiveDecision("unavailable", usable, raw, reserve, denial[1], quota_limited=True)
         if usable is None:
             return ProactiveDecision(
                 "unknown", None, None, reserve, "Quota telemetry is unknown or stale; using reactive checkpoint mode",
@@ -483,7 +510,10 @@ class QuotaRouter:
         req_caps = required_capabilities or set()
         priority_order = {p: idx for idx, p in enumerate(self.config.provider_priority)}
 
-        exhausted_pools, pool_min_raw = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
+        exhausted_pools, pool_min_raw = self._pool_capacity(
+            snapshots, pool_map, aliases, ref_now,
+            active_windows_only=self.config.hard_quota_threshold_pct is not None,
+        )
 
         known_candidates: list[dict[str, Any]] = []
         unknown_candidates: list[dict[str, Any]] = []
@@ -591,15 +621,20 @@ class QuotaRouter:
             entry["usable_pct"] = usable
             entry["raw_pct"] = raw
 
+            if usable is not None and usable <= 0.0:
+                entry["status"] = "reserved_for_critical"
+                entry["note"] = (
+                    f"raw {raw:.1f}% held by {entry['reserve_pct']:.1f}% quota reserve "
+                    f"for critical tasks"
+                )
+                report_candidates.append(entry)
+                continue
+            if denial := self._hard_threshold_denial(usable):
+                entry["status"], entry["note"] = denial
+                report_candidates.append(entry)
+                continue
+
             if usable is not None:
-                if usable <= 0.0:
-                    entry["status"] = "reserved_for_critical"
-                    entry["note"] = (
-                        f"raw {raw:.1f}% held by {entry['reserve_pct']:.1f}% quota reserve "
-                        f"for critical tasks"
-                    )
-                    report_candidates.append(entry)
-                    continue
                 entry["eligible"] = True
                 entry["status"] = "known_fresh"
                 entry["note"] = (

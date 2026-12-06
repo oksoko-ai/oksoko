@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.0]
+
+- Add native Windows PowerShell installation and uninstallation (`scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/windows-python.ps1`) creating an owned user-local `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` wrapper pinned to a verified Python 3.11+ interpreter, refusing foreign files and reparse points, and supporting `-PurgeState` / `-DryRun` via existing state ownership checks.
+- Extend verified source updates (`update_install.py`) to recognize owned user-local Windows `.cmd` wrappers alongside POSIX wrappers with atomic replacement and `previous-wrapper.cmd` rollback retention.
+- Add deterministic evidence-based `(provider, model, effort)` selection (`smart_routing.py`) using verified outcome pass rate, latency, token usage, and recency with automatic fallback to quota routing when comparable evidence is insufficient, plus an optional opt-in `hard_quota_threshold_pct` fail-closed admission cutoff alongside the existing advisory low-quota warning.
+- Add live mid-task handover execution (`handover_exec.py`) preserving completed stage/subtask evidence without replay under strict quota, reserve, permission, and billing gates, plus an automated post-task `acceptance_criteria` runner (`acceptance.py`, strictly `shell=False`, workspace-confined, timeout/output bounded, secret-redacted, SHA-256 digest-bindable).
+
 ## [0.4.9]
 
 - Add an expandable "Who did the work?" ("İşi kim yaptı?") delegated subtask attribution summary across Panel (EN/TR), CLI, and MCP work output, reporting per-subtask profile, actual model, reasoning effort, token counts, retry/provider-switch attribution, and labeled before/after account quota window observations without extra probes.

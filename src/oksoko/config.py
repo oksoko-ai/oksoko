@@ -252,8 +252,14 @@ class GlobalConfig:
     max_parallel_workers_per_pool: int = 1
     enable_offline_process_adapter: bool = False
     registered_plugins: dict[str, dict[str, Any]] = field(default_factory=dict)
+    hard_quota_threshold_pct: float | None = None
 
     def __post_init__(self) -> None:
+        threshold = self.hard_quota_threshold_pct
+        if threshold is not None:
+            if type(threshold) not in (int, float) or not 0 <= threshold <= 100:
+                raise ValueError("Config field 'hard_quota_threshold_pct' must be null or a number from 0 to 100")
+            self.hard_quota_threshold_pct = float(threshold)
         validate_worker_limit(self.max_parallel_workers, "max_parallel_workers")
         validate_worker_limit(self.max_parallel_workers_per_pool, "max_parallel_workers_per_pool")
         self.local_adapter_configs()
@@ -423,6 +429,7 @@ class GlobalConfig:
             ),
             allow_paid_api_fallback=False,
             quota_reserves=reserves,
+            hard_quota_threshold_pct=data.get("hard_quota_threshold_pct"),
             proactive_warn_pct=cls._strict_float(data, "proactive_warn_pct", defaults.proactive_warn_pct),
             proactive_soft_stop_pct=cls._strict_float(
                 data, "proactive_soft_stop_pct", defaults.proactive_soft_stop_pct

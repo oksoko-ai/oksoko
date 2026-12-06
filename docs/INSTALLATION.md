@@ -3,7 +3,7 @@
 ## Requirements & Platform Support
 
 - **Python 3.11+** with zero external runtime dependencies
-- `git` (optional; required only for `development` workspaces using Git worktree isolation)
+- `git` (optional for installation, required for verified source updates and `development` workspaces using Git worktree isolation)
 - Managed execution supports Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) with official sign-in and billing admission. Antigravity requires an allowlisted profile, a Git project, and fail-closed native usage and credit checks. Paid API fallback is disabled.
 
 | Platform | Architecture | Verification evidence and open checks | Native Paths / Service Manager |
@@ -11,9 +11,9 @@
 | **Linux** (Ubuntu 24.04) | `x86_64` | Offline source, wrapper, and packaging checks. The prior External Director pilot exercised six routes on the owner's server. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
 | **macOS** (Apple Silicon) | `arm64` | Historical native preflight evidence is available. Native verification for the current release is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
-| **Windows** | `x86_64` | Offline CI covers setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
+| **Windows** | `x86_64` | Offline CI covers the user-local installer and wrapper, setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v049-verification-scope) tracks open verification for v0.4.9. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v050-verification-scope) tracks open verification for v0.5.0. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -34,6 +34,24 @@ Verify installation:
 oksoko --version
 oksoko paths
 ```
+
+## User-local install on Windows
+
+From the root of a reviewed checkout or extracted release, run in PowerShell:
+
+```powershell
+.\scripts\install.ps1
+$Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
+& $Oksoko --version
+& $Oksoko paths
+```
+
+The wrapper pins the absolute Python executable and the release's `src`
+directory. Keep the source there, and rerun the installer if Python or the
+checkout moves. Use the absolute wrapper path in scripts. The installer
+leaves your PATH and system Python unchanged. If it cannot find Python 3.11
+or newer, install a compatible Python for your Windows user, keep your existing
+Python, and reopen PowerShell before retrying. [Official Python downloads for Windows](https://www.python.org/downloads/windows/)
 
 ## Update prompts and local source upgrades
 
@@ -58,6 +76,30 @@ the package version and atomically switches the wrapper, retaining the previous
 source and a copy of the previous wrapper. The command prints the backup
 location. When rolling back, restore the saved wrapper atomically and use the
 matching state backup if the newer release migrated the database.
+
+On Windows, make Git for Windows available on PATH and run through the installed
+wrapper:
+
+```powershell
+$Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
+& $Oksoko update check --refresh
+& $Oksoko update apply VERSION --confirm
+& $Oksoko --version
+```
+
+Update apply keeps the verified source and `previous-wrapper.cmd` under
+`%LOCALAPPDATA%\oksoko\updates`. To restore a saved wrapper, stop Oksoko
+sessions, keep the previous source available, and use the backup path printed
+by update apply. Copy the backup beside the active wrapper and replace the
+active wrapper in one operation:
+
+```powershell
+$Backup = 'C:\path\from\update-output\previous-wrapper.cmd'
+$Staged = Join-Path (Split-Path $Oksoko) ([IO.Path]::GetRandomFileName())
+[IO.File]::Copy($Backup, $Staged)
+[IO.File]::Replace($Staged, $Oksoko, [NullString]::Value)
+& $Oksoko --version
+```
 
 Use the owning package manager for package installations. Use the operator's
 service deployment procedure for processes bound to a specific release directory.
@@ -94,12 +136,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.4.9 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.4.9`. The first writable state open migrates
+2. Install v0.5.0 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.5.0`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.4.9 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.5.0 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version
@@ -136,3 +178,15 @@ To roll back, stop v0.2.0 and save its state in a separate backup so that work c
 ```
 
 This removes `~/.local/bin/oksoko`. Your projects, `devam.md` files, and existing AI CLI configurations remain untouched. After stopping sessions, run `oksoko paths` and `./scripts/uninstall.sh --purge-state --dry-run` to review the resolved removal plan. Explicit purge only removes state whose ownership and unused contents can be established. Existing or mixed roots, populated state and retained work survive.
+
+On Windows, run `.\scripts\uninstall.ps1` from a reviewed checkout to remove the
+user-local wrapper. To review and then remove verified unused state, stop
+sessions and run:
+
+```powershell
+.\scripts\uninstall.ps1 -PurgeState -DryRun
+.\scripts\uninstall.ps1 -PurgeState
+```
+
+The dry run leaves the wrapper in place. Update sources and rollback copies are
+retained separately from runtime state.

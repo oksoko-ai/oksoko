@@ -4,14 +4,14 @@
 
 ## English
 
-Use the language of the current conversation for questions, explanations, and results. Run the local checks yourself and tell the user what you found in plain language. This guide uses the user-local Oksoko installer on Linux and macOS. Report attempted steps as `PASS`, `FAIL` or `BLOCKED`, with the exit status or reason. Stop the affected step on an unexpected result. A skipped or blocked optional client can be left out while setup continues with an approved client that works.
+Use the language of the current conversation for questions, explanations, and results. Run the local checks yourself and tell the user what you found in plain language. This guide uses the user-local Oksoko installer on Linux, macOS, and Windows. Report attempted steps as `PASS`, `FAIL` or `BLOCKED`, with the exit status or reason. Stop the affected step on an unexpected result. A skipped or blocked optional client can be left out while setup continues with an approved client that works.
 
 ### 1. Confirm the source and check the host
 
 - If given a repository URL and an installation request, use the supplied GitHub HTTPS URL only. Choose a new absolute directory that will stay in place, then use `GIT_TERMINAL_PROMPT=0 git clone -- "$REPOSITORY_URL" "$SOURCE"`. Stop on authentication failure and ask before using an account. Record `git -C "$SOURCE" rev-parse HEAD` and inspect the bundled installer before executing it. If already given an approved local checkout or extracted audit archive, use its absolute path. Confirm the requested commit or archive SHA-256 before using it. Keep this directory in place because the installed wrapper loads its source from there.
 - If the user specifies a release tag or supplies a GitHub release page, use the repository URL to clone and check out the requested tag before installing. Confirm that `HEAD` matches the tag's commit and that the installed version matches the release.
-- Run `uname -s`, `uname -m`, and `python3 --version`. Check that Python is at least 3.11 with `python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))'`. Linux uses the user's XDG directories by default. macOS uses the corresponding directories under `~/Library` unless XDG or `OKSOKO_HOME` overrides them. Installation pins the absolute Python interpreter that passed the version check. Run the installer again if that executable moves. Git is needed for Git workspaces and write-worker delivery. The offline CHAT check below can run without Git.
-- If Python is missing or older than 3.11, say what you found and pause Oksoko installation. First look for a compatible Python already installed and make it available as `python3` for the installer shell. Otherwise propose the supported Python package for the Linux distribution or the official Python installer for macOS or Windows. On Windows, check with `py -3 --version` or `python --version` and use the approved release's Windows instructions if available. The Bash installer below is for Linux and macOS. [Official Python downloads](https://www.python.org/downloads/)
+- On Linux and macOS, run `uname -s`, `uname -m`, and `python3 --version`. Check that Python is at least 3.11 with `python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 11))'`. On Windows, use the [PowerShell steps](#windows-powershell) for installation and offline verification. Linux uses the user's XDG directories by default. macOS uses the corresponding directories under `~/Library` unless XDG or `OKSOKO_HOME` overrides them. Installation pins the absolute Python interpreter that passed the version check. Run the installer again if that executable moves. Git is needed for Git workspaces and write-worker delivery. The offline CHAT check below can run without Git.
+- If Python is missing or older than 3.11, say what you found and pause Oksoko installation. First look for a compatible Python already installed. On Linux and macOS, make it available as `python3` for the installer shell. On Windows, the PowerShell installer checks PATH and registered Python installations. If a compatible version is unavailable, propose the platform's supported Python distribution. On Windows, choose a current-user installation and keep system Python in place. [Official Python downloads](https://www.python.org/downloads/)
 - Show the proposed install command or installer, source, and destination, and get explicit approval before installing Python. Administrator actions and system package changes require explicit approval. The Oksoko installer itself runs as the current user. If device policy or file permissions block a step, explain which step and path are blocked and stop it. Continue with any permitted setup using an existing client. A symlinked HOME or override ancestor is supported. Keep the final Oksoko state and delivery directories as real directories.
 
 ### 2. Find command-line clients and offer account choices
@@ -44,7 +44,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-The version should match the approved source. For the v0.4.9 source, expect `oksoko 0.4.9`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
+The version should match the approved source. For the v0.5.0 source, expect `oksoko 0.5.0`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -73,26 +73,50 @@ Run this block in a dedicated shell to keep its state override scoped to verific
 
 For an explicitly approved read-only external delegation or shared workflow, follow the [opt-in local MCP procedure](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) and the [Oksoko skill](skills/oksoko/SKILL.md). Check project, owner and worker scope before enabling dispatch.
 
+### Windows PowerShell
+
+Run these commands from the approved source directory. Use the same absolute
+wrapper path for offline CLI checks.
+
+```powershell
+.\scripts\install.ps1
+$Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
+& $Oksoko --version
+& $Oksoko paths
+& $Oksoko --json setup check
+```
+
+For an approved update, use Git for Windows on PATH and run
+`& $Oksoko update check --refresh`, then
+`& $Oksoko update apply VERSION --confirm` with the selected version.
+Verify with `& $Oksoko --version` and record the rollback path. To install from
+a separate approved checkout, run its `scripts\install.ps1`.
+
+Run `.\scripts\uninstall.ps1` for wrapper-only removal. For state removal, stop
+sessions, run `.\scripts\uninstall.ps1 -PurgeState -DryRun`, and show the
+plan. After explicit approval, run `.\scripts\uninstall.ps1 -PurgeState`.
+Follow the Windows rollback instructions if the version check fails. [Windows installation and rollback](docs/INSTALLATION.md#user-local-install-on-windows)
+
 ### 5. Update, verify, and uninstall
 
 In a native originating chat, use the [Oksoko skill's pre-dispatch update check](skills/oksoko/SKILL.md#check-for-updates-before-forwarding-work) before reserving or starting a job, including shared workflows. If a newer release is known, ask the operator in that chat and apply only with explicit approval. Keep the intended request ID and reconnect to the new Oksoko process before forwarding the job. Continue immediately if the operator declines, update status is unknown, or the client is unattended.
 
 For an older installed executable without update discovery, load the updated Oksoko skill or use the updater helper from a vetted [official release checkout](https://github.com/oksoko-ai/oksoko/releases). Follow the checkout's helper instructions and target the exact installed executable. Existing CLI, MCP, and ACP paths continue to work on older versions.
 
-- **Update.** Use an approved new checkout or archive in a separate directory. Record the old source and keep it available. Close the affected fixture or approved local sessions, then run `bash "$NEW_SOURCE/scripts/install.sh"`. Repeat the offline check against fresh temporary state before using the update on a real project. Reinstall from the previous approved source if the wrapper check fails. When upgrading from v0.3.x to v0.4.9, back up the existing state before the first writable open. The main database migrates to schema 7. Restore the matching backup before returning to v0.3.x. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x).
+- **Update.** Use an approved new checkout or archive in a separate directory. Record the old source and keep it available. Close the affected fixture or approved local sessions, then run `bash "$NEW_SOURCE/scripts/install.sh"`. Repeat the offline check against fresh temporary state before using the update on a real project. Reinstall from the previous approved source if the wrapper check fails. When upgrading from v0.3.x to v0.5.0, back up the existing state before the first writable open. The main database migrates to schema 7. Restore the matching backup before returning to v0.3.x. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x).
 - **Uninstall.** Run `bash "$SOURCE/scripts/uninstall.sh"` and confirm the managed wrapper at `$HOME/.local/bin/oksoko` is gone. The ordinary uninstall retains Oksoko state, projects and native client configuration. If a native MCP entry was added, show the exact entry to remove and obtain approval before changing that configuration.
 - **State removal.** Inspect the resolved directories with `oksoko paths`. Stop sessions, retain any needed backup and run `bash "$SOURCE/scripts/uninstall.sh" --purge-state --dry-run`. Present the plan and obtain explicit approval before running `--purge-state`. Purge accepts only independently verifiable unused state. Existing, mixed or uncertain content stays in place, including database files and populated runtime directories. Keep user projects outside Oksoko's managed state paths. See the [macOS state location and cleanup limitation](KNOWN_LIMITATIONS.md#10-rc9-operating-boundaries).
 
 ## Türkçe
 
-Soruları, açıklamaları ve sonuçları sohbetin dilinde yazın. Yerel kontrolleri kendiniz yapın ve bulduklarınızı anlaşılır bir dille anlatın. Bu kılavuz Linux ve macOS’ta Oksoko’nun kullanıcı düzeyinde çalışan kurulum betiğini kullanır. Denediğiniz her adımı çıkış kodu veya gerekçesiyle `PASS`, `FAIL` ya da `BLOCKED` olarak kaydedin. Beklenmedik bir sonuçta ilgili adımı durdurun. Atlanan veya engellenen isteğe bağlı istemcileri dışarıda bırakıp çalışan ve onaylanmış istemciyle devam edebilirsiniz.
+Soruları, açıklamaları ve sonuçları sohbetin dilinde yazın. Yerel kontrolleri kendiniz yapın ve bulduklarınızı anlaşılır bir dille anlatın. Bu kılavuz Linux, macOS ve Windows’ta Oksoko’nun kullanıcı düzeyinde çalışan kurulum betiğini kullanır. Denediğiniz her adımı çıkış kodu veya gerekçesiyle `PASS`, `FAIL` ya da `BLOCKED` olarak kaydedin. Beklenmedik bir sonuçta ilgili adımı durdurun. Atlanan veya engellenen isteğe bağlı istemcileri dışarıda bırakıp çalışan ve onaylanmış istemciyle devam edebilirsiniz.
 
 ### 1. Kaynağı ve ortamı doğrula
 
 - Yalnızca depo adresi ve kurulum isteği verilmişse kullanıcının paylaştığı GitHub HTTPS adresini kullanın. Kalıcı ve yeni bir mutlak dizine `GIT_TERMINAL_PROMPT=0 git clone -- "$REPOSITORY_URL" "$SOURCE"` ile alın. Kimlik doğrulama gerekirse durup onay isteyin. `git -C "$SOURCE" rev-parse HEAD` çıktısını kaydedin ve kurulum betiğini çalıştırmadan önce inceleyin. Onaylı checkout veya açılmış denetim arşivi hazırsa onun mutlak yolunu kullanın. Başlamadan önce istenen commit’i veya arşiv SHA-256 özetini karşılaştırın. Kurulan komut bu konumdaki kaynak dosyalarını kullandığı için dizini yerinde tutun.
 - Kullanıcı bir sürüm etiketi veya GitHub sürüm sayfası paylaşırsa depoyu klonlayın ve kurulumdan önce belirtilen etikete geçin. `HEAD` ile etiketin commit’ini ve kurulum sonrası sürüm numarasını doğrulayın.
-- `uname -s`, `uname -m` ve `python3 --version` ile platformu ve Python’u kontrol edin. Yukarıdaki Python kontrol komutu en az 3.11 gerektirir. Linux varsayılan olarak kullanıcının XDG dizinlerini, macOS ise XDG veya `OKSOKO_HOME` ile değiştirilmedikçe `~/Library` altındaki dizinleri kullanır. Kurulum, sürüm denetimini geçen Python yorumlayıcısının mutlak yolunu kaydeder. Yürütülebilir dosya taşınırsa kurulum betiğini yeniden çalıştırın. Git çalışma alanları ve yazma yetkili worker teslimatları için Git gerekir. Çevrimdışı CHAT kontrolü Git olmadan yapılabilir.
-- Python yoksa veya sürümü 3.11’den eskiyse ne bulduğunuzu söyleyin ve Oksoko kurulumunu bekletin. Önce cihazda uygun bir Python sürümü arayın ve varsa kurulum kabuğunda `python3` olarak erişilebilir olmasını sağlayın. Yoksa Linux dağıtımının desteklediği paketi veya macOS ya da Windows için resmî Python kurucusunu önerin. Windows’ta `py -3 --version` veya `python --version` ile kontrol edin ve varsa onaylı sürümün Windows yönergelerini izleyin. Bu kılavuzdaki Bash betiği Linux ve macOS içindir. [Resmî Python indirmeleri](https://www.python.org/downloads/)
+- Linux ve macOS’ta `uname -s`, `uname -m` ve `python3 --version` ile platformu ve Python’u kontrol edin. Yukarıdaki Python kontrol komutu en az 3.11 gerektirir. Windows kurulumu ve çevrimdışı doğrulama için [PowerShell adımlarını](#windows-powershell-1) izleyin. Linux varsayılan olarak kullanıcının XDG dizinlerini, macOS ise XDG veya `OKSOKO_HOME` ile değiştirilmedikçe `~/Library` altındaki dizinleri kullanır. Kurulum, sürüm denetimini geçen Python yorumlayıcısının mutlak yolunu kaydeder. Yürütülebilir dosya taşınırsa kurulum betiğini yeniden çalıştırın. Git çalışma alanları ve yazma yetkili worker teslimatları için Git gerekir. Çevrimdışı CHAT kontrolü Git olmadan yapılabilir.
+- Python yoksa veya sürümü 3.11’den eskiyse ne bulduğunuzu söyleyin ve Oksoko kurulumunu bekletin. Önce cihazda uygun bir Python sürümü arayın. Linux ve macOS’ta kurulum kabuğunda `python3` olarak erişilebilir olmasını sağlayın. Windows’ta PowerShell betiği PATH’i ve kayıtlı Python kurulumlarını denetler. Uygun sürüm yoksa işletim sisteminin desteklediği Python dağıtımını önerin. Windows’ta mevcut sistem Python’unu koruyup yalnızca geçerli kullanıcı için kurulum yapın. [Resmî Python indirmeleri](https://www.python.org/downloads/)
 - Python kurmadan önce önerilen komutu veya kurucuyu, kaynağını ve kurulum konumunu gösterip açık onay alın. Yönetici işlemleri ve sistem paketi değişiklikleri açık onay gerektirir. Oksoko betiği mevcut kullanıcıyla çalışır. Cihaz politikası veya dosya izinleri engel olursa hangi adımın ve yolun etkilendiğini açıklayıp o adımı durdurun. Mevcut istemciyle izin verilen adımlara devam edin. HOME veya durum yolu için sembolik bağlantılı üst dizinler kullanılabilir. Oksoko durum ve teslimat dizinleri gerçek dizin olarak kalmalıdır.
 
 ### 2. Komut satırı istemcilerini bul ve hesap seçeneklerini sun
@@ -104,7 +128,7 @@ Soruları, açıklamaları ve sonuçları sohbetin dilinde yazın. Yerel kontrol
 ### 3. Oksoko’yu kur ve çevrimdışı doğrula
 
 1. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.4.9 kaynağı için `oksoko 0.4.9` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.5.0 kaynağı için `oksoko 0.5.0` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
 3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 4. Oturumu doğrula ve yerel MCP yapılandırmasını öner
@@ -118,12 +142,31 @@ Soruları, açıklamaları ve sonuçları sohbetin dilinde yazın. Yerel kontrol
 
 Salt okunur görev devri veya ortak çalışma modları açıkça onaylandığında [yerel MCP kurulumunu](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) ve [Oksoko skill’ini](skills/oksoko/SKILL.md) izleyin. Gönderimi açmadan önce proje, iş sahibi ve çalışacak profilin kapsamını doğrulayın.
 
+### Windows PowerShell
+
+Onaylı kaynak dizininde `.\scripts\install.ps1` çalıştırın.
+`$Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'` ile tam yolu
+belirleyip `& $Oksoko --version`, `& $Oksoko paths` ve
+`& $Oksoko --json setup check` komutlarını çalıştırın.
+
+Onaylı güncelleme için Git for Windows PATH’teyken
+`& $Oksoko update check --refresh` çalıştırın. Seçilen sürümü
+`& $Oksoko update apply VERSION --confirm` ile kurun.
+`& $Oksoko --version` ile sürümü doğrulayın ve geri alma yolunu kaydedin.
+Ayrı bir onaylı kaynaktan kurmak için o dizindeki `scripts\install.ps1`
+betiğini çalıştırın.
+
+Komutu kaldırmak için `.\scripts\uninstall.ps1` çalıştırın. Durumu
+kaldırmak için oturumları durdurun ve `.\scripts\uninstall.ps1 -PurgeState -DryRun`
+ile planı gösterin. Açık onaydan sonra `.\scripts\uninstall.ps1 -PurgeState`
+çalıştırın. Sürüm kontrolü başarısız olursa Windows geri alma adımlarını izleyin. [Windows kurulumu ve geri alma](docs/INSTALLATION.md#user-local-install-on-windows)
+
 ### 5. Güncelle, doğrula ve kaldır
 
 Yerel istemcide bir işi ayırmadan veya başlatmadan önce, ortak çalışma işleri dahil, [Oksoko skill’indeki güncelleme kontrolünü](skills/oksoko/SKILL.md#check-for-updates-before-forwarding-work) kullanın. Yeni bir sürüm biliniyorsa aynı sohbette operatöre sorun ve yalnızca açık onayla uygulayın. İstek kimliğini koruyun ve işi iletmeden önce yeni Oksoko sürecine bağlanın. Operatör reddederse, sürüm durumu bilinmiyorsa veya istemci gözetimsiz çalışıyorsa hemen devam edin.
 
 Eski kurulu komut güncelleme keşfi sunmuyorsa güncel Oksoko skill’ini yükleyin veya doğrulanmış [resmî sürüm kaynağındaki](https://github.com/oksoko-ai/oksoko/releases) yardımcıyı kendi yönergelerine göre tam kurulu komut yolunu hedefleyerek kullanın. Eski sürümlerde mevcut CLI, MCP ve ACP işleyişi devam eder.
 
-- **Güncelleme.** Yeni onaylı kaynağı ayrı bir dizine açın. Önceki kaynağı kaydedin ve saklayın. Etkilenen oturumları kapattıktan sonra `bash "$NEW_SOURCE/scripts/install.sh"` çalıştırın. Gerçek projeye geçmeden önce yeni geçici durum diziniyle çevrimdışı doğrulamayı tekrarlayın. Komut doğrulanamazsa önceki onaylı kaynaktan yeniden kurun. v0.3.x’ten v0.4.9’ye geçerken ilk yazılabilir açılıştan önce durumu yedekleyin. Ana veritabanı şema 7’ye geçer. v0.3.x’e dönmeden önce o sürümün yedeğini geri yükleyin. [Güncelleme ve geri alma adımlarına](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x) bakın.
+- **Güncelleme.** Yeni onaylı kaynağı ayrı bir dizine açın. Önceki kaynağı kaydedin ve saklayın. Etkilenen oturumları kapattıktan sonra `bash "$NEW_SOURCE/scripts/install.sh"` çalıştırın. Gerçek projeye geçmeden önce yeni geçici durum diziniyle çevrimdışı doğrulamayı tekrarlayın. Komut doğrulanamazsa önceki onaylı kaynaktan yeniden kurun. v0.3.x’ten v0.5.0’ye geçerken ilk yazılabilir açılıştan önce durumu yedekleyin. Ana veritabanı şema 7’ye geçer. v0.3.x’e dönmeden önce o sürümün yedeğini geri yükleyin. [Güncelleme ve geri alma adımlarına](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x) bakın.
 - **Kaldırma.** `bash "$SOURCE/scripts/uninstall.sh"` çalıştırın ve yönetilen `$HOME/.local/bin/oksoko` dosyasının kaldırıldığını doğrulayın. Varsayılan kaldırma durumu, projeleri ve istemci ayarlarını korur. Eklenmiş MCP girdisini kaldırmak için tam girdiyi gösterip ayrıca onay isteyin.
 - **Durumu silme.** Önce `oksoko paths` ile çözümlenmiş dizinleri görün. Oturumları durdurup gerekli yedeği saklayın ve `bash "$SOURCE/scripts/uninstall.sh" --purge-state --dry-run` çalıştırın. Silme planını gösterip açık onay aldıktan sonra `--purge-state` kullanın. Purge yalnızca sahipliği kanıtlanan ve kullanılmamış durum dizinlerini kaldırır. Önceden var olan, karma veya belirsiz içerikler, veritabanı ve dolu çalışma dizinleri korunur. Kullanıcı projelerini Oksoko’nun yönettiği durum dizinleri dışında tutun. [macOS durum yolu ve temizleme sınırlamasına](KNOWN_LIMITATIONS.md#10-rc9-operating-boundaries) bakın.

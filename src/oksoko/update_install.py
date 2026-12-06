@@ -16,7 +16,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from oksoko.platform import configured_xdg_path, get_platform
+from oksoko import windows_install
+from oksoko.platform import configured_xdg_path, find_executable_on_path, get_platform
 from oksoko.updates import _REPOSITORY, UpdateError, parse_version, resolve_release
 
 _GIT_URL = f"https://github.com/{_REPOSITORY}.git"
@@ -41,6 +42,7 @@ class _Installation:
     source: Path
     contents: bytes
     wrapper_stat: os.stat_result
+    windows: bool = False
 
 
 def _wrapper_contents(interpreter: Path, source: Path) -> bytes:
@@ -107,8 +109,10 @@ def _wrapper_directory(home: Path):
 
 
 def _installation(*, bootstrap: bool = False) -> _Installation:
+    if os.name == "nt":
+        return _windows_installation(bootstrap=bootstrap)
     if sys.platform not in ("linux", "darwin") or os.geteuid() == 0 or os.getuid() != os.geteuid():
-        raise UpdateError("In-place updates require an unprivileged Linux or macOS source wrapper. " + _MANUAL)
+        raise UpdateError("In-place updates require an owned user-local source wrapper. " + _MANUAL)
 
     home = Path.home().resolve(strict=True)
     source = Path(__file__).resolve().parents[1]
@@ -143,13 +147,42 @@ def _installation(*, bootstrap: bool = False) -> _Installation:
     raise UpdateError("The existing wrapper does not match this Oksoko source installation. " + _MANUAL)
 
 
+def _windows_installation(*, bootstrap: bool = False) -> _Installation:
+    try:
+        wrapper = windows_install.wrapper_path()
+        if not bootstrap and Path(sys.argv[0]).absolute() != wrapper:
+            raise UpdateError("Run update apply through the installer-generated user-local oksoko.cmd. " + _MANUAL)
+        current = windows_install.read_wrapper(wrapper)
+        if current is not None:
+            contents, info = current
+            pinned_python, pinned_source = windows_install.wrapper_paths(contents)
+            interpreter = Path(pinned_python)
+            source = Path(pinned_source).resolve(strict=True)
+            if (source.name == "src"
+                    and interpreter.resolve(strict=True) == Path(sys.executable).resolve(strict=True)
+                    and (bootstrap or source == Path(__file__).resolve().parents[1])):
+                _declared_version(source.parent)
+                return _Installation(wrapper.parents[1], wrapper, interpreter, source, contents, info, windows=True)
+    except UpdateError:
+        raise
+    except (OSError, ValueError, RuntimeError, SyntaxError) as exc:
+        raise UpdateError("Could not verify the installed Oksoko source wrapper. " + _MANUAL) from exc
+    raise UpdateError("The existing wrapper does not match this Oksoko source installation. " + _MANUAL)
+
+
+def _find_git() -> str | None:
+    if os.name == "nt":
+        return find_executable_on_path("git.exe")
+    return shutil.which("git", path=os.defpath)
+
+
 def supports_apply(*, bootstrap: bool = False) -> bool:
     try:
         installation = _installation(bootstrap=True) if bootstrap else _installation()
-        _storage(installation.home, create=False)
+        _storage(installation, create=False)
     except (OSError, ValueError, RuntimeError):
         return False
-    return shutil.which("git", path=os.defpath) is not None
+    return _find_git() is not None
 
 
 def _git(git: str, repo: Path, *args: str, timeout: int = 15) -> bytes:
@@ -162,19 +195,32 @@ def _git(git: str, repo: Path, *args: str, timeout: int = 15) -> bytes:
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_REPLACE_OBJECTS": "1",
     }
+    disabled_config = "/dev/null"
+    if os.name == "nt":
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        disabled_config = (Path(git_home) / "disabled-config").as_posix()
+        env.update({
+            "SystemRoot": system_root, "USERPROFILE": git_home, "APPDATA": git_home,
+            "LOCALAPPDATA": git_home, "TMP": git_home, "TEMP": git_home,
+            "PATH": os.pathsep.join((str(Path(git).parent), str(Path(system_root) / "System32"))),
+            "GIT_CONFIG_GLOBAL": disabled_config,
+        })
     try:
         with subprocess.Popen(
             [git, "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
              "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
-             "-c", "credential.helper=", "-c", "core.hooksPath=/dev/null",
-             "-c", "core.attributesFile=/dev/null", "-c", "submodule.recurse=false", *args],
+             "-c", "credential.helper=", "-c", f"core.hooksPath={disabled_config}",
+             "-c", f"core.attributesFile={disabled_config}", "-c", "submodule.recurse=false", *args],
             cwd=repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, start_new_session=True,
+            stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
         ) as process:
             try:
                 output, _ = process.communicate(timeout=timeout)
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                get_platform().terminate_process_group(process.pid, grace_seconds=0.2)
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    get_platform().terminate_process_group(process.pid, grace_seconds=0.2)
                 raise
             if process.returncode:
                 raise UpdateError(f"Git could not complete {args[0]} for the official Oksoko release.")
@@ -236,8 +282,23 @@ def _verify_version(repo: Path, version: str) -> None:
         raise UpdateError("The staged Oksoko source does not declare the requested version.")
 
 
-def _storage(home: Path, *, create: bool) -> Path:
-    share = home / ".local/share"
+def _storage(installation: _Installation, *, create: bool) -> Path:
+    if installation.windows:
+        storage = installation.wrapper.parents[1] / "updates"
+        if create:
+            windows_install.ensure_directory(storage)
+        else:
+            platform = get_platform()
+            try:
+                info = platform.lstat(storage)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise UpdateError("The update storage is not a directory.")
+                platform.verified_acl(storage)
+        return storage
+    share = installation.home / ".local/share"
     storage = share / "oksoko-updates"
     for directory in (share, storage):
         if create:
@@ -253,13 +314,20 @@ def _storage(home: Path, *, create: bool) -> Path:
 
 def _write_wrapper(fd: int, contents: bytes, mode: int) -> None:
     with os.fdopen(fd, "wb") as file:
-        os.fchmod(file.fileno(), mode)
+        if os.name != "nt":
+            os.fchmod(file.fileno(), mode)
         file.write(contents)
         file.flush()
         os.fsync(file.fileno())
 
 
-def _activate(installation: _Installation, directory_fd: int, source: Path) -> None:
+def _activate(installation: _Installation, directory_fd: int | None, source: Path) -> None:
+    if installation.windows:
+        windows_install.activate(
+            installation.wrapper, windows_install.wrapper_contents(installation.interpreter, source),
+            (installation.contents, installation.wrapper_stat),
+        )
+        return
     fd, filename = tempfile.mkstemp(prefix=".oksoko-update-", dir=installation.wrapper.parent)
     temporary = Path(filename)
     try:
@@ -279,26 +347,37 @@ def _activate(installation: _Installation, directory_fd: int, source: Path) -> N
             pass
 
 
+@contextmanager
+def _locked_wrapper(installation: _Installation):
+    if installation.windows:
+        with windows_install.directory_lock(installation.wrapper):
+            windows_install.check_wrapper(installation.wrapper, (installation.contents, installation.wrapper_stat))
+            yield None
+        return
+    with _wrapper_directory(installation.home) as directory_fd:
+        try:
+            get_platform().lock_directory(directory_fd, exclusive=True, blocking=False)
+        except BlockingIOError as exc:
+            raise UpdateError("Another Oksoko update is already in progress.") from exc
+        contents, info = _read_wrapper(directory_fd)
+        if contents != installation.contents or not os.path.samestat(info, installation.wrapper_stat):
+            raise UpdateError("The installed wrapper changed. Retry through the current wrapper.")
+        yield directory_fd
+
+
 def _install_release(version: str, *, bootstrap: bool = False) -> dict:
     """Stage a verified release and retain the previous source and wrapper for rollback."""
     try:
         installation = _installation(bootstrap=True) if bootstrap else _installation()
-        git = shutil.which("git", path=os.defpath)
+        git = _find_git()
         if git is None:
             raise UpdateError("Install system Git before applying an Oksoko update.")
-        with _wrapper_directory(installation.home) as directory_fd:
-            try:
-                get_platform().lock_directory(directory_fd, exclusive=True, blocking=False)
-            except BlockingIOError as exc:
-                raise UpdateError("Another Oksoko update is already in progress.") from exc
-            contents, info = _read_wrapper(directory_fd)
-            if contents != installation.contents or not os.path.samestat(info, installation.wrapper_stat):
-                raise UpdateError("The installed wrapper changed. Retry through the current wrapper.")
+        with _locked_wrapper(installation) as directory_fd:
             if parse_version(version) <= parse_version(_declared_version(installation.source.parent)):
                 raise UpdateError("Choose a stable release newer than the installed Oksoko version.")
-            _storage(installation.home, create=False)
+            _storage(installation, create=False)
             resolve_release(version)
-            storage = _storage(installation.home, create=True)
+            storage = _storage(installation, create=True)
             release = Path(tempfile.mkdtemp(prefix=f"v{version}-", dir=storage))
             keep = False
             try:
@@ -307,18 +386,28 @@ def _install_release(version: str, *, bootstrap: bool = False) -> dict:
                 (release / "git-home").mkdir(mode=0o700)
                 commit = _stage_source(git, repo, version)
                 _verify_version(repo, version)
-                backup = release / "previous-wrapper"
-                fd = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
+                backup = release / ("previous-wrapper.cmd" if installation.windows else "previous-wrapper")
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                fd = os.open(backup, flags | getattr(os, "O_BINARY", 0), 0o700)
                 _write_wrapper(fd, installation.contents, stat.S_IMODE(installation.wrapper_stat.st_mode))
                 # Once activation starts, retain the source even if the process is interrupted.
                 keep = True
                 _activate(installation, directory_fd, repo / "src")
             finally:
                 if not keep:
-                    shutil.rmtree(release)
+                    if installation.windows:
+                        from oksoko.git_utils import _rmtree_readonly
+
+                        _rmtree_readonly(release)
+                    else:
+                        shutil.rmtree(release)
         return {
             "status": "applied", "version": version, "commit": commit,
             "wrapper_path": str(installation.wrapper), "rollback_path": str(backup),
         }
-    except (OSError, SyntaxError, UnicodeError, tomllib.TOMLDecodeError, RuntimeError) as exc:
+    except windows_install.WrapperChangedError as exc:
+        raise UpdateError(str(exc)) from exc
+    except UpdateError:
+        raise
+    except (OSError, SyntaxError, ValueError, RuntimeError) as exc:
         raise UpdateError("Could not stage or activate the verified Oksoko release. Check the local installation and retry.") from exc
