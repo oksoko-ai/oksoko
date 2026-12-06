@@ -247,7 +247,7 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
 
 
 @contextmanager
-def _pinned_path(path: Path, *, private: bool = True):
+def _pinned_path(path: Path, *, private: bool = True, ancestor_only: bool = False):
     """Pin every component against replacement and inspect its open handle."""
     from oksoko.platform import get_platform
 
@@ -271,7 +271,7 @@ def _pinned_path(path: Path, *, private: bool = True):
                 raise ctypes.WinError(ctypes.get_last_error())
             if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise UnsafePathError(f"Windows reparse point: {entry}")
-            acl = _private_acl(handle, ancestor=entry != path, private=private)
+            acl = _private_acl(handle, ancestor=ancestor_only or entry != path, private=private)
         yield acl
 
 
@@ -303,7 +303,7 @@ def open_verified_file(path: Path, flags: int) -> int:
     access_mode = flags & (os.O_WRONLY | os.O_RDWR)
     access = {os.O_RDONLY: 0x80000000, os.O_WRONLY: 0x40000000, os.O_RDWR: 0xC0000000}[access_mode]
     disposition = 1 if flags & os.O_EXCL else 4 if flags & os.O_CREAT else 3
-    with _pinned_path(path.parent):
+    with _pinned_path(path.parent, ancestor_only=True):
         create = kernel("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p,
                         w.DWORD, w.DWORD, w.HANDLE)
         handle = create(str(path), access | 0x20000, 3, None, disposition, 0x00200000, None)

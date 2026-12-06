@@ -2,6 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.1]
+
+- Fix Windows `mcp-serve --read-only` (and other read-only state commands) failing on checkpointed SQLite databases by automatically using `mode=ro&immutable=1` when no `-wal` sidecar is present, while keeping the fail-closed WAL guard for explicit immutable views (#2).
+- Fix Windows Claude Code verification failing on domain-joined PCs where `C:\Users\<user>` is owned by `NT AUTHORITY\SYSTEM` by verifying `path.parent` as an ancestor directory in `open_verified_file()`, while keeping strict leaf ownership and private DACL verification on `.claude.json` itself (#3).
+
 ## [0.5.0]
 
 - Add native Windows PowerShell installation and uninstallation (`scripts/install.ps1`, `scripts/uninstall.ps1`, `scripts/windows-python.ps1`) creating an owned user-local `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` wrapper pinned to a verified Python 3.11+ interpreter, refusing foreign files and reparse points, and supporting `-PurgeState` / `-DryRun` via existing state ownership checks.

@@ -189,3 +189,87 @@ assert isinstance(get_platform(), WindowsPlatform)
         result = subprocess.run([sys.executable, "-B", "-I", "-c", script, str(source)],
                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_windows_readonly_store_opens_checkpointed_db_and_keeps_immutable_wal_guard(self) -> None:
+        from oksoko.store import StateStore, StoreError
+
+        db_path = self.root / "state.db"
+        store = StateStore(db_path)
+        self.assertEqual(store.list_tasks(), [])
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        self.assertFalse(wal_path.exists())
+
+        with patch("oksoko.store.get_platform", return_value=self.platform):
+            readonly = StateStore(db_path, read_only=True)
+            self.assertEqual(readonly.list_tasks(), [])
+
+            wal_path.write_bytes(b"synthetic-wal")
+            try:
+                with self.assertRaisesRegex(StoreError, "Windows read-only state requires an immutable, checkpointed database"):
+                    StateStore(db_path, immutable=True)
+            finally:
+                wal_path.unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "nt", "requires native Windows")
+    def test_windows_mcp_serve_readonly_lists_five_tools(self) -> None:
+        import json
+
+        source = Path(__file__).resolve().parents[1] / "src"
+        with tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]) as local_base:
+            base = Path(local_base).resolve()
+            project = base / "proj"
+            project.mkdir()
+            home = base / "oksoko-home"
+            home.mkdir()
+            env = {**os.environ, "PYTHONPATH": str(source), "OKSOKO_HOME": str(home)}
+            init = subprocess.run(
+                [sys.executable, "-B", "-m", "oksoko", "--project", str(project), "--json",
+                 "init", "--workspace-type", "general_chat", "--allow", "claude,codex",
+                 "--auto-failover", "off", "--auto-resume", "off"],
+                env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(init.returncode, 0, init.stderr)
+            payload = (
+                '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n'
+                '{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+            )
+            mcp = subprocess.run(
+                [sys.executable, "-B", "-m", "oksoko", "--project", str(project), "mcp-serve", "--read-only"],
+                input=payload, env=env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(mcp.returncode, 0, mcp.stderr)
+            responses = [json.loads(line) for line in mcp.stdout.splitlines() if line.strip()]
+            tools = {tool["name"] for tool in responses[1]["result"]["tools"]}
+            self.assertEqual(tools, {"oksoko_status", "oksoko_quota", "oksoko_trace", "oksoko_route_explain", "oksoko_read_memory"})
+
+    def test_windows_open_verified_file_treats_parent_directory_as_ancestor(self) -> None:
+        from contextlib import contextmanager
+        from oksoko import _windows
+
+        target = self.root / ".claude.json"
+        target.write_text("{}", encoding="utf-8")
+        pinned_calls: list[tuple[Path, dict[str, object]]] = []
+        leaf_acl_calls: list[tuple[int, dict[str, object]]] = []
+
+        @contextmanager
+        def fake_pinned(path: Path, **kwargs: object):
+            pinned_calls.append((path, kwargs))
+            yield b""
+
+        def fake_private_acl(handle: int, **kwargs: object) -> bytes:
+            leaf_acl_calls.append((handle, kwargs))
+            return b""
+
+        fake_msvcrt = type("FakeMsvcrt", (), {"open_osfhandle": staticmethod(lambda _h, _f: 99)})()
+        with patch.object(_windows, "_pinned_path", side_effect=fake_pinned), \
+                patch.object(_windows, "_private_acl", side_effect=fake_private_acl), \
+                patch.object(_windows, "kernel", return_value=lambda *args: 42), \
+                patch("oksoko.platform.get_platform", return_value=self.platform), \
+                patch.object(self.platform, "canonical_state_path", side_effect=lambda p: p), \
+                patch.object(self.platform, "lstat", side_effect=Path.lstat), \
+                patch.object(os, "O_BINARY", 0, create=True), \
+                patch.dict(sys.modules, {"msvcrt": fake_msvcrt}):
+            fd = _windows.open_verified_file(target, os.O_RDONLY)
+        self.assertEqual(fd, 99)
+        self.assertEqual(pinned_calls, [(target.parent, {"ancestor_only": True})])
+        self.assertEqual(leaf_acl_calls, [(42, {})])

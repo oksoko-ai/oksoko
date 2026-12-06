@@ -527,12 +527,19 @@ class StateStore:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
+        platform = get_platform()
+        use_immutable = False
         if self._read_only:
             database = self.db_path.absolute().as_uri() + "?mode=ro"
-            if get_platform().os_family == "windows":
-                if not self._immutable or os.path.lexists(self.db_path.with_name(self.db_path.name + "-wal")):
-                    raise StoreError("Windows read-only state requires an immutable, checkpointed database")
-            if self._immutable:
+            use_immutable = self._immutable
+            if platform.os_family == "windows":
+                wal_exists = os.path.lexists(self.db_path.with_name(self.db_path.name + "-wal"))
+                if self._immutable:
+                    if wal_exists:
+                        raise StoreError("Windows read-only state requires an immutable, checkpointed database")
+                elif not wal_exists:
+                    use_immutable = True
+            if use_immutable:
                 database += "&immutable=1"
             use_uri = True
         elif self._create:
@@ -541,8 +548,7 @@ class StateStore:
         else:
             database = self.db_path.absolute().as_uri() + "?mode=rw"
             use_uri = True
-        platform = get_platform()
-        if isinstance(platform, WindowsPlatform) and not self._read_only:
+        if isinstance(platform, WindowsPlatform) and not (self._read_only and use_immutable):
             for suffix in ("", "-wal", "-shm", "-journal"):
                 path = self.db_path.with_name(self.db_path.name + suffix)
                 try:
