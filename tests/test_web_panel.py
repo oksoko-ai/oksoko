@@ -207,3 +207,131 @@ class TestWebPanel(unittest.TestCase):
             self.assertEqual(main(["web", "--port", "0"], engine=self.engine), 0)
         self.assertIsNotNone(key_path)
         self.assertFalse(key_path.exists())
+
+
+class TestDeliveryPreview(unittest.TestCase):
+    """Drive the handler in memory, so no listening socket is needed."""
+
+    def setUp(self) -> None:
+        import io
+        import os
+        import subprocess
+        from types import SimpleNamespace
+
+        from oksoko.config import GlobalConfig
+        from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree, remove_isolated_worktree
+        from oksoko.web import LOOPBACK
+
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_HOME": str(self.root / "state"), "OKSOKO_MANAGED_ROLE": ""}))
+        self.repo = self.root / "project"
+        self.repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", "--no-optional-locks", *args], cwd=self.repo, check=True, capture_output=True)
+
+        git("init", "-b", "main")
+        (self.repo / "report.txt").write_text("Original\n", encoding="utf-8")
+        git("add", "report.txt")
+        git("-c", "user.name=Fixture", "-c", "user.email=f@example.invalid", "commit", "-m", "Fixture")
+        self.core = OksokoEngine(paths=resolve_paths(self.root / "state"), registry=AdapterRegistry([]),
+                                 config=GlobalConfig())
+        self.project = self.core.init_project(self.repo)
+        other = self.root / "other"
+        other.mkdir()
+        self.other = self.core.init_project(other)
+        self.task_id = "preview-fixture"
+        worktree = create_isolated_worktree(self.repo, self.root / "worktrees", self.task_id)
+        try:
+            (worktree.worktree_path / "report.txt").write_text(
+                'Delivered\nAPI_KEY="fake-secret-value"\n<img src=x onerror=alert(1)>\x1b[31m\n', encoding="utf-8")
+            self.bundle = capture_worktree_deliverable(
+                worktree, self.core.paths.deliverables_dir / self.project.project_id, self.task_id)
+        finally:
+            remove_isolated_worktree(worktree)
+        host = f"{LOOPBACK}:3100"
+        self.server = SimpleNamespace(host=host, origin=f"http://{host}", token="fixture-token",
+                                      jobs=SimpleNamespace(engine=self.core))
+        self._io = io
+
+    def call(self, method, project_id, suffix, *, auth=True, body=None):
+        from types import SimpleNamespace
+
+        from oksoko.web import LOOPBACK, _PanelHandler
+        path = f"/api/projects/{project_id}/deliverables/{self.task_id}/{suffix}"
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {self.server.host}", "Accept-Language: en"]
+        payload = b""
+        if body is not None:
+            payload = json.dumps(body).encode()
+            lines += [f"Origin: {self.server.origin}", "Content-Type: application/json",
+                      f"Content-Length: {len(payload)}"]
+        if auth:
+            lines.append(f"Authorization: Bearer {self.server.token}")
+        handler = _PanelHandler.__new__(_PanelHandler)
+        handler.server = self.server
+        handler.client_address = (LOOPBACK, 12345)
+        handler.rfile = self._io.BytesIO(("\r\n".join(lines) + "\r\n\r\n").encode() + payload)
+        handler.wfile = self._io.BytesIO()
+        handler.handle_one_request()
+        handler.wfile.seek(0)
+        with http.client.HTTPResponse(SimpleNamespace(makefile=lambda *_: handler.wfile)) as response:
+            response.begin()
+            return response.status, json.loads(response.read())
+
+    def test_preview_is_authenticated_project_scoped_and_sanitized(self) -> None:
+        pid = self.project.project_id
+        self.assertEqual(self.call("GET", pid, "preview", auth=False)[0], 401)
+        self.assertEqual(self.call("GET", self.other.project_id, "preview")[0], 404)
+        self.assertEqual(self.call("POST", pid, "preview", body={})[0], 405)
+        status, data = self.call("GET", pid, "preview")
+        self.assertEqual(status, 200, data)
+        self.assertEqual(data["manifest_sha256"], self.bundle.manifest_sha256)
+        self.assertFalse(data["binary"])
+        self.assertFalse(data["truncated"])
+        kinds = {line["kind"] for line in data["lines"]}
+        self.assertLessEqual({"meta", "hunk", "add", "del"}, kinds)
+        text = "\n".join(line["text"] for line in data["lines"])
+        self.assertIn("+Delivered", text)
+        self.assertNotIn("fake-secret-value", text)
+        self.assertNotIn("\x1b", text)
+        self.assertIn("<img src=x onerror=alert(1)>", text)  # inert text, rendered with textContent
+
+    def test_corrupted_or_replaced_patch_is_refused_and_preview_does_not_change_apply(self) -> None:
+        pid = self.project.project_id
+        patch_path = self.bundle.patch_path
+        original = patch_path.read_bytes()
+        for damaged in (original + b"+extra\n", original[:-5], b""):
+            patch_path.write_bytes(damaged)
+            status, data = self.call("GET", pid, "preview")
+            self.assertEqual(status, 409, data)
+        patch_path.unlink()
+        patch_path.symlink_to(self.repo / "report.txt")
+        self.assertEqual(self.call("GET", pid, "preview")[0], 409)
+        patch_path.unlink()
+        patch_path.write_bytes(original)
+        self.assertEqual(self.call("GET", pid, "preview")[0], 200)
+        approved = {"confirm": True, "manifest_sha256": self.bundle.manifest_sha256}
+        status, applied = self.call("POST", pid, "apply", body=approved)
+        self.assertEqual(status, 200, applied)
+        self.assertEqual(applied["applied_files"], ["report.txt"])
+        self.assertIn("Delivered", (self.repo / "report.txt").read_text(encoding="utf-8"))
+
+    def test_binary_and_oversize_limits_are_explicit(self) -> None:
+        from oksoko.git_utils import read_verified_patch_preview
+        from oksoko.web import PREVIEW_LINES, _preview_lines
+        self.assertEqual(_preview_lines(b"a\0b\n", 4), {"binary": True, "truncated": False, "lines": []})
+        self.assertTrue(_preview_lines(b"\xff\xfe\n", 2)["binary"])
+        native_binary = b"diff --git a/a b/a\nGIT binary patch\nliteral 3\nabc\n"
+        self.assertTrue(_preview_lines(native_binary, len(native_binary))["binary"])
+        many_lines = b"+x\n" * (PREVIEW_LINES + 1)
+        preview = _preview_lines(many_lines, len(many_lines))
+        self.assertTrue(preview["truncated"])
+        self.assertEqual(len(preview["lines"]), PREVIEW_LINES)
+        cut = "+é\n+é".encode()[:-1]  # ends inside a multibyte character
+        shown = _preview_lines(cut, len(cut) + 10)
+        self.assertTrue(shown["truncated"])
+        self.assertFalse(shown["binary"])
+        self.assertEqual([line["text"] for line in shown["lines"]], ["+é"])
+        digest = json.loads(self.bundle.manifest_path.read_text())["patch_sha256"]
+        head, size = read_verified_patch_preview(self.bundle.patch_path.parent, digest, 10)
+        self.assertEqual((len(head), size > 10), (10, True))

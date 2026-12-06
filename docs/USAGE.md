@@ -9,6 +9,7 @@ provider executables without contacting providers or creating state.
 oksoko doctor      # Verify Python, Git, XDG store, CLI versions & auth status
 oksoko agents      # Show registered adapters, capabilities, and availability
 oksoko quota       # Show normalized quota snapshots, reserves, and freshness
+oksoko setup verify PROFILE --request-id CHECK_ID  # Refresh one profile's sign-in and billing evidence
 ```
 
 ### Local conversation and projects
@@ -80,6 +81,8 @@ oksoko config --auto-resume on
 
 ### Separate agent profiles
 
+The built-in `codex` profile uses `.codex` under your platform's normal user home directory. An inherited `CODEX_HOME` from an interactive Codex session has no effect on that profile. Register a named profile to use a different root. Oksoko uses that registered root for quota probes, login and billing checks, and managed runs.
+
 Oksoko refuses to launch an agent whose own settings contain a command-bearing or billing override. Examples are Codex `notify`, `hooks`, `profiles` or `shell_environment_policy` in `~/.codex/config.toml`, or Claude `hooks`, `env` or `apiKeyHelper` in its user settings. The refusal is intentional and stays in place. Keep your interactive settings and give Oksoko a separate configuration root with its own official login:
 
 ```bash
@@ -96,6 +99,8 @@ oksoko agents profile-add claude-oksoko --provider claude --config-root ~/.claud
 ```
 
 Copy only settings you want Oksoko to use into the new root; leave out the command-bearing keys. `oksoko agents profile-list` shows each profile's root status, and `oksoko agents inspect <name>` its sign-in and billing evidence. The CLI and Panel refusals point here. Antigravity profiles use `HOME` as their root; see the Antigravity section.
+
+Run `oksoko --project /path/to/your/project quota` to refresh quota for the project's allowed profiles and see each reading under its registered name. Outside a registered project, `oksoko quota` checks all enabled profiles. For example, allow `codex` and `codex-oksoko` on the project to compare their observations. Profiles that report the same account can share a routing pool, even when their roots or percentages differ.
 
 Use `oksoko config --route-named-accounts on` to let `MAX_QUOTA` consider named auth profiles such as `codex-2` when automatically selecting the initial director or an unpinned worker for a new task. Add the profile to the project's allowlist first. The setting is global and defaults to `off`.
 
@@ -344,7 +349,9 @@ root, or use a registered `--project` within that root. Without either, the
 work starts without a project folder. MCP workflow requests use the project
 bound to the server and the operator's owner key. Its `oksoko_work_*` tools
 support submission, status, cancellation, quota resume, listing, and schedule
-approval for that owner and project. When using a custom `OKSOKO_WEB_PROJECT_ROOT`,
+approval for that owner and project. Use `oksoko work status JOB_ID --attribution` or
+pass `include_attribution: true` to `oksoko_work_status` to see recorded TEAM
+attempts and cached account quota. When using a custom `OKSOKO_WEB_PROJECT_ROOT`,
 set it to the absolute directory containing the projects in the queue runner
 and the integration preview environment.
 
@@ -383,6 +390,12 @@ oksoko --project /path/to/project mcp-serve --allow-write --allow-workspace-writ
 ## 8. State review, billing and prompt recovery
 
 Use `oksoko config --routing-policy POLICY` to set a project's policy. `MAX_QUOTA` ranks eligible providers by usable quota. `SUBSCRIPTION_ONLY` admits subscription providers, `FREE_ONLY` admits free and local providers, and `LOCAL_ONLY` admits local providers. `AUTO` ranks eligible subscription, free, and local providers by quota. `MAX_QUALITY` uses comparable verified outcomes for the same work category, role, model, and effort when available, with quota ranking as the fallback. Project permissions, billing checks, and quota reserves apply to every policy.
+
+Quota reserves protect capacity for critical tasks. Provider holds and exhausted pools
+block admission at every priority. The proactive quota warnings at 20% and 10%
+usable capacity are advisory by default. The 10% warning uses the existing
+`quota.proactive_soft_stop` event. At the default 5% handover threshold, Oksoko
+attempts a checkpointed handover when an eligible peer is available.
 
 `oksoko route explain --json` previews the initial director selection for the current project. Use `--policy`, `--mode`, `--scope`, `--model`, `--effort`, or `--prompt` to inspect a specific request. The read-only MCP tool `oksoko_route_explain` previews the same selection for its bound project. The preview uses cached evidence and can report unverifiable billing for a provider that would require live discovery. The CLI requires checkpointed state to avoid creating SQLite sidecars.
 

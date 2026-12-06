@@ -17,7 +17,7 @@ from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import load_global_config, resolve_paths, set_agy_model
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
-from oksoko.adapters.context import ProviderContextError
+from oksoko.adapters.context import NativeContext, ProviderContextError
 from oksoko.models import AgentProfile, Availability, ErrorKind, Mode, PermissionScope, TaskStatus
 from oksoko.runner import ProcessResult
 import test_rc5_stabilization as fixtures
@@ -57,6 +57,10 @@ with (home / "calls.jsonl").open("a") as ledger:
         "isolated_session": os.getsid(0) == os.getpgrp(), "has_tty": has_tty, "stdin": sys.stdin.read(),
     }) + "\n")
 if argv == ["--version"]:
+    if Path.cwd().name.startswith("tsk-") and config.get("isolated_version_rc", 0) != 0:
+        if config.get("probe_stderr"):
+            print(config["probe_stderr"], file=sys.stderr)
+        sys.exit(config["isolated_version_rc"])
     print("agy 1.5.20")
     sys.exit(0)
 if argv == ["models"]:
@@ -71,9 +75,13 @@ if command:
     status = config.get(f"{command}_status", "SUCCESS")
     if command == "credits" and Path.cwd().name.startswith("tsk-"):
         rc = config.get("isolated_credits_rc", rc)
+        if "isolated_credits_balance" in config:
+            data = {**data, "remaining_credits": config["isolated_credits_balance"]}
     if "-p=/usage" in argv and os.getcwd() != "/" and config.get("reject_isolated"):
         if Path.cwd().name.startswith("tsk-"):
             status = "ERROR"
+    if Path.cwd().name.startswith("tsk-") and config.get("probe_stderr"):
+        print(config["probe_stderr"], file=sys.stderr)
     if command == "usage" and Path.cwd().name.startswith("tsk-") and config.get("exhausted_isolated"):
         data["groups"][0]["buckets"][1]["remaining_fraction"] = 0
     print(json.dumps({"conversation_id": "", "status": status, "response": "table",
@@ -287,7 +295,9 @@ class AgyManagedTests(unittest.TestCase):
         self.configure(reject_isolated=True)
         outcome = self.run_pin()
         self.assertEqual(outcome.task.status, TaskStatus.BLOCKED)
-        self.assertIn("could not be verified", outcome.needs_human_action)
+        error = "auth_required (phase=usage_probe, reason=metadata_probe_failed)"
+        self.assertEqual(outcome.needs_human_action, error)
+        self.assert_prelaunch_attempt(outcome.task.task_id, "usage_probe", "metadata_probe_failed")
         self.assertFalse(self.turns())
 
     def test_quota_reports_two_profile_pools_and_only_denies_matching_model(self):
@@ -601,6 +611,151 @@ class AgyManagedTests(unittest.TestCase):
                 self.assertEqual(load_global_config(self.eng.paths).agy_model, "default")
 
 
+    def assert_prelaunch_attempt(self, task_id, phase, reason, *, timeline_task_id=None, private_marker=None):
+        from oksoko.observability import format_timeline
+
+        attempt, = self.eng.store.list_attempts(task_id)
+        error = f"auth_required (phase={phase}, reason={reason})" if phase else "auth_required"
+        self.assertEqual((attempt["status"], attempt["launch_authorized"]), ("not_started", 0))
+        self.assertEqual((attempt["error_kind"], attempt["error_message"]), ("auth_required", error))
+        self.assertIsNone(attempt["log_path"])
+        self.assertIsNone(attempt["output_summary"])
+        project = self.eng.require_project(self.repo)
+        timeline = self.eng.get_task_timeline(project.project_id, timeline_task_id or task_id)
+        traced = next(
+            entry["data"] for entry in timeline["entries"]
+            if entry["kind"] == "attempt" and entry["data"]["task_id"] == task_id
+        )
+        self.assertEqual(traced["status"], "not_started")
+        self.assertEqual(traced["error_message"], error)
+        self.assertEqual(traced.get("prelaunch_phase"), phase)
+        self.assertEqual(traced.get("prelaunch_reason"), reason)
+        rendered = format_timeline(timeline)
+        if phase:
+            self.assertIn(f"phase={phase} reason={reason}", rendered)
+        else:
+            self.assertNotIn("reason=", rendered)
+        if private_marker:
+            self.assertNotIn(private_marker, json.dumps(attempt))
+            self.assertNotIn(private_marker, json.dumps(timeline))
+            self.assertNotIn(private_marker, rendered)
+
+    def test_workspace_write_worker_prelaunch_diagnostics_survive_persistence_and_trace(self):
+        from contextlib import nullcontext
+
+        private_marker = "/private/path/ACCOUNT_user@example.invalid_FIXTURE_CREDENTIAL"
+        native_context = AgyAdapter.native_context
+        discover_native = AgyAdapter.discover_native
+
+        def reject_isolated_context(adapter, cwd, **kwargs):
+            if cwd.name.startswith("tsk-"):
+                raise ProviderContextError(private_marker)
+            return native_context(adapter, cwd, **kwargs)
+
+        def reject_isolated_verification(adapter, context):
+            if context is not None and context.cwd.name.startswith("tsk-"):
+                with patch.object(NativeContext, "verify", side_effect=ProviderContextError(private_marker)):
+                    return discover_native(adapter, context)
+            return discover_native(adapter, context)
+
+        cases = (
+            ("usage_probe", "metadata_probe_failed", {"reject_isolated": True}, nullcontext()),
+            ("credits_probe", "metadata_probe_failed", {"isolated_credits_rc": 3}, nullcontext()),
+            ("version_probe", "metadata_probe_failed", {"isolated_version_rc": 1}, nullcontext()),
+            ("billing", "billing_denied", {"isolated_credits_rc": 2}, nullcontext()),
+            ("billing", "billing_denied", {"isolated_credits_balance": 5}, nullcontext()),
+            (
+                "provider_context", "provider_context_invalid", {},
+                patch.object(AgyAdapter, "native_context", autospec=True, side_effect=reject_isolated_context),
+            ),
+            (
+                "metadata_discovery", "provider_context_changed", {},
+                patch.object(AgyAdapter, "discover_native", autospec=True, side_effect=reject_isolated_verification),
+            ),
+        )
+        default_config = self.config.copy()
+        for phase, reason, updates, simulated_context in cases:
+            with self.subTest(phase=phase, updates=updates):
+                self.config = default_config.copy()
+                self.configure(probe_stderr=private_marker, **updates)
+                with simulated_context:
+                    team = self.eng.run_managed_task(
+                        project_path=self.repo, prompt="fixture diagnostics", director_provider="claude",
+                        permission_scope=PermissionScope.WORKSPACE_WRITE,
+                        subtasks=[SubtaskSpec("Write fixture", "agy", permission_scope=PermissionScope.WORKSPACE_WRITE)],
+                    )
+                worker, = team.worker_results
+                self.assertEqual(worker["status"], TaskStatus.BLOCKED.value)
+                self.assertEqual(worker["error_kind"], ErrorKind.AUTH_REQUIRED.value)
+                error = f"auth_required (phase={phase}, reason={reason})"
+                self.assertEqual(worker["error_message"], error)
+                persisted = self.eng.store.get_task(worker["task_id"])
+                self.assertEqual((persisted.status, persisted.error_kind), (TaskStatus.BLOCKED, ErrorKind.AUTH_REQUIRED))
+                self.assertEqual(persisted.error_message, error)
+                self.assert_prelaunch_attempt(
+                    worker["task_id"], phase, reason,
+                    timeline_task_id=team.task.task_id, private_marker=private_marker,
+                )
+        self.assertEqual(self.turns(), [])
+
+    def test_isolation_diagnostic_is_retained_for_read_only_worker(self):
+        iso_result = self.adapter.execute(RunRequest("x", self.repo, isolated_worktree=None))
+        self.assertEqual(iso_result.error_kind, ErrorKind.AUTH_REQUIRED)
+        with patch.object(AgyAdapter, "execute", return_value=iso_result):
+            team = self.eng.run_managed_task(
+                project_path=self.repo, prompt="fixture isolation", director_provider="claude",
+                subtasks=[SubtaskSpec("Inspect fixture", "agy")],
+            )
+        worker, = team.worker_results
+        self.assertEqual(worker["error_message"], "auth_required (phase=isolation, reason=isolation_required)")
+        self.assert_prelaunch_attempt(
+            worker["task_id"], "isolation", "isolation_required", timeline_task_id=team.task.task_id,
+        )
+        self.assertEqual(self.turns(), [])
+
+    def test_director_records_launch_gate_context_and_billing_denials(self):
+        marker = "/private/launch-settings/FIXTURE_CREDENTIAL"
+        run = self.eng.runner.run
+        cases = (
+            ("launch_verification", "provider_context_changed",
+             patch("oksoko.adapters.context.NativeContext.verify", side_effect=ProviderContextError(marker))),
+            ("launch_billing", "billing_denied",
+             patch.object(self.eng, "_billing_denial", return_value=("billing_unverified", marker))),
+        )
+        for phase, reason, gate_change in cases:
+            with self.subTest(phase=phase):
+                def run_with_changed_admission(*args, **kwargs):
+                    with gate_change:
+                        return run(*args, **kwargs)
+
+                with patch.object(self.eng.runner, "run", side_effect=run_with_changed_admission):
+                    outcome = self.run_pin()
+                self.assertEqual(outcome.task.status, TaskStatus.BLOCKED)
+                self.assert_prelaunch_attempt(outcome.task.task_id, phase, reason, private_marker=marker)
+        self.assertEqual(self.turns(), [])
+
+    def test_director_prelaunch_persistence_rejects_untrusted_fields_and_pairs(self):
+        from oksoko.adapters.base import RunResult
+
+        private_marker = "/private/path/ACCOUNT_user@example.invalid_FIXTURE_CREDENTIAL"
+        for phase, reason in (("billing", private_marker), (private_marker, "billing_denied"),
+                              ("isolation", "billing_denied"), ("billing", {"value": private_marker})):
+            with self.subTest(phase=phase, reason=reason):
+                forged = RunResult(
+                    "agy", False, private_marker, ErrorKind.AUTH_REQUIRED, private_marker, returncode=-1,
+                    log_path=private_marker,
+                    raw_metadata={"admission_denied": True, "prelaunch_phase": phase, "prelaunch_reason": reason,
+                                  "parse_error": private_marker, "final_message": private_marker},
+                )
+                with patch.object(AgyAdapter, "execute", return_value=forged):
+                    outcome = self.run_pin()
+                self.assertEqual(outcome.task.status, TaskStatus.BLOCKED)
+                self.assertEqual(outcome.task.error_message, "auth_required")
+                self.assertEqual(outcome.final_output, "")
+                self.assert_prelaunch_attempt(outcome.task.task_id, None, None, private_marker=private_marker)
+        self.assertEqual(self.turns(), [])
+
+
 class AgyModelGroupMatchingTests(unittest.TestCase):
     def test_catalog_ids_with_effort_suffix_map_to_their_group(self):
         adapter = AgyAdapter()
@@ -637,7 +792,7 @@ class AgyModelGroupMatchingTests(unittest.TestCase):
 class AgyLaunchCheckTests(unittest.TestCase):
     def test_catalog_context_change_denies_launch_instead_of_raising(self):
         from oksoko.adapters.agy import AgyDiscovery
-        from oksoko.adapters.context import ProviderContextError
+        from oksoko.adapters.context import NativeContext, ProviderContextError
         from oksoko.billing import BillingEvidence
 
         adapter = AgyAdapter()
@@ -654,6 +809,8 @@ class AgyLaunchCheckTests(unittest.TestCase):
         self.assertIsNotNone(denial)
         self.assertEqual(denial.error_kind, ErrorKind.AUTH_REQUIRED)
         self.assertTrue(denial.raw_metadata["admission_denied"])
+        self.assertEqual(denial.raw_metadata["prelaunch_phase"], "model_catalog")
+        self.assertEqual(denial.raw_metadata["prelaunch_reason"], "provider_context_changed")
 
     def test_resume_request_is_denied_before_any_probe(self):
         adapter = AgyAdapter()

@@ -55,9 +55,12 @@ def checked_answer(request, _):
         evidence = "fixture written answer" if stage != "verify-worker-1" else "fixture worker findings"
         if stage == "verify-worker-2":
             evidence = "fixture worker findings"
-        return FakeScriptStep(stdout=json.dumps({
-            "checks": [{"passed": passed, "evidence": evidence, "reason": "Grounded fixture criterion."}] * 3,
-        }))
+        check = {"passed": passed, "evidence": evidence, "reason": "Grounded fixture criterion."}
+        checks = [check] * 3
+        if stage.startswith("judge-"):
+            checks = [dict(check, criterion_id=criterion_id)
+                      for criterion_id in ("scope", "grounding", "uncertainty")]
+        return FakeScriptStep(stdout=json.dumps({"checks": checks}))
     if (request.env_overrides or {}).get("OKSOKO_MANAGED_ROLE") == "worker":
         return FakeScriptStep(stdout="fixture worker findings")
     if stage == "critic":
@@ -230,6 +233,14 @@ class WorkPanelTests(unittest.TestCase):
                         self.execute(service, submitted)
                 cli_result = cli("status", cli_job["id"])
                 mcp_result = mcp(owner, "status", job_id=job["id"])
+                cli_details = cli("status", cli_job["id"], "--attribution")
+                mcp_details = mcp(owner, "status", job_id=job["id"], include_attribution=True)
+                self.assertNotIn("attribution", cli_result)
+                self.assertNotIn("attribution", mcp_result)
+                self.assertEqual(bool(cli_details["attribution"]), bool(mcp_details["attribution"]))
+                if mode == "analysis":
+                    self.assertTrue(mcp_details["attribution"])
+                self.assertIsNone(mcp(stranger, "status", job_id=job["id"], include_attribution=True))
                 http_status, http_result, _ = work_request(panel, "GET", f"/api/work/{panel_job['id']}")
                 self.assertEqual(http_status, 200, http_result)
                 for entry in (cli_result, mcp_result):
@@ -483,9 +494,10 @@ class WorkPanelTests(unittest.TestCase):
             if request.working_dir.name.startswith("judge"):
                 self.assertIn("fail both scope and grounding", request.prompt)
                 return FakeScriptStep(stdout=json.dumps({"checks": [
-                    {"passed": False, "reason": "Essential task skipped."},
-                    {"passed": False, "reason": "Necessary evidence unavailable."},
-                    {"passed": True, "reason": "The limitation is stated.", "evidence": "could not verify the source"},
+                    {"criterion_id": "scope", "passed": False, "reason": "Essential task skipped."},
+                    {"criterion_id": "grounding", "passed": False, "reason": "Necessary evidence unavailable."},
+                    {"criterion_id": "uncertainty", "passed": True, "reason": "The limitation is stated.",
+                     "evidence": "could not verify the source"},
                 ]}))
             return FakeScriptStep(stdout="I could not verify the source.")
 
@@ -495,6 +507,215 @@ class WorkPanelTests(unittest.TestCase):
         self.assertIn("Kazanan belirlenmedi", result["result"])
         self.assertEqual([check["passed"] for check in result["verification"]],
                          [False, False, True, False, False, True])
+
+    def test_tournament_anonymous_evaluation_omits_candidate_metadata_and_keeps_operator_attribution(self):
+        tail_marker = "TAIL-BEYOND-LIMIT-MARKER"
+        opening = "Candidate A grounded opening. "
+        boundary_quote = "final visible evidence"
+        visible_answer = opening.ljust(7000 - len(boundary_quote), "é") + boundary_quote
+        long_answer = visible_answer + tail_marker
+        short_answer = "Candidate B concise grounded answer."
+        judge_prompts = {}
+
+        def answer(request, _):
+            stage = request.working_dir.name
+            if stage == "candidate-a":
+                return FakeScriptStep(stdout=long_answer)
+            if stage == "candidate-b":
+                return FakeScriptStep(stdout=short_answer)
+            if stage == "judge-a":
+                judge_prompts[stage] = request.prompt
+                return FakeScriptStep(stdout=json.dumps({"checks": [
+                    {"criterion_id": cid, "passed": True, "evidence": boundary_quote,
+                     "reason": f"{cid} satisfied.", "provider": "untrusted-claim"}
+                    for cid in ("scope", "grounding", "uncertainty")
+                ]}))
+            if stage == "judge-b":
+                judge_prompts[stage] = request.prompt
+                return FakeScriptStep(stdout=json.dumps({"checks": [
+                    {"criterion_id": "scope", "passed": True, "evidence": "Candidate B concise grounded answer.",
+                     "reason": "Scope satisfied."},
+                    {"criterion_id": "grounding", "passed": False, "reason": "Missing supporting detail."},
+                    {"criterion_id": "uncertainty", "passed": True, "evidence": "Candidate B concise grounded answer.",
+                     "reason": "Limits noted."},
+                ]}))
+            self.fail(f"Unexpected stage: {stage}")
+
+        specs = (
+            ("alpha-profile", "model-alpha-9"),
+            ("beta-profile", "model-beta-7"),
+            ("gamma-judge", "model-gamma-3"),
+        )
+        adapters = []
+        for name, model in specs:
+            adapter = FakeAdapter(name, dynamic_handler=answer)
+            adapter.default_model = model
+            adapters.append(adapter)
+        work = self.make_service(providers=adapters)
+        models = dict(specs)
+        run_managed_task = work.engine.run_managed_task
+
+        def run_with_fixture_model(**options):
+            return run_managed_task(**options, model=models[options["director_provider"]])
+
+        with patch.object(work.engine, "run_managed_task", side_effect=run_with_fixture_model):
+            result = self.execute(work, work.submit(None, self.data(mode="tournament")))
+
+        self.assertEqual(set(judge_prompts), {"judge-a", "judge-b"})
+        with work.conversations._database() as connection:
+            metric_rows = [dict(row) for row in connection.execute(
+                "SELECT stage, task_id, attempt_id, provider, model, verification, verifier "
+                "FROM panel_work_metrics WHERE work_id = ?", (result["id"],),
+            )]
+        by_stage = {row["stage"]: row for row in metric_rows}
+        forbidden_tokens = [
+            "alpha-profile", "beta-profile", "model-alpha-9", "model-beta-7",
+            by_stage["candidate-a"]["task_id"], by_stage["candidate-b"]["task_id"],
+            by_stage["candidate-a"]["attempt_id"], by_stage["candidate-b"]["attempt_id"],
+            tail_marker, "usage_tokens", "duration_seconds", "quota_points",
+        ]
+        for stage, expected_label in (("judge-a", "Candidate A"), ("judge-b", "Candidate B")):
+            prompt = judge_prompts[stage]
+            materials = json.loads(prompt.rsplit("\n", 1)[1])
+            self.assertEqual(set(materials), {"candidate_label", "criteria", "answer"})
+            self.assertEqual(materials["candidate_label"], expected_label)
+            self.assertEqual([item["id"] for item in materials["criteria"]], ["scope", "grounding", "uncertainty"])
+            for token in forbidden_tokens:
+                self.assertNotIn(token, prompt)
+            expected_answer = visible_answer if stage == "judge-a" else short_answer
+            self.assertEqual(materials["answer"], expected_answer)
+
+        self.assertEqual((by_stage["candidate-a"]["provider"], by_stage["candidate-a"]["model"],
+                          by_stage["candidate-a"]["verification"], by_stage["candidate-a"]["verifier"]),
+                         ("alpha-profile", "model-alpha-9", 1, "independent_agent"))
+        self.assertEqual((by_stage["candidate-b"]["provider"], by_stage["candidate-b"]["model"],
+                          by_stage["candidate-b"]["verification"], by_stage["candidate-b"]["verifier"]),
+                         ("beta-profile", "model-beta-7", 0, "independent_agent"))
+        self.assertEqual((by_stage["judge-a"]["provider"], by_stage["judge-a"]["model"]),
+                         ("gamma-judge", "model-gamma-3"))
+        self.assertEqual((by_stage["judge-b"]["provider"], by_stage["judge-b"]["model"]),
+                         ("gamma-judge", "model-gamma-3"))
+        self.assertEqual(
+            [(step["phase"], step["provider"]) for step in result["steps"]],
+            [("candidate-a", "alpha-profile"), ("judge-a", "gamma-judge"),
+             ("candidate-b", "beta-profile"), ("judge-b", "gamma-judge")],
+        )
+        self.assertEqual([check["criterion_id"] for check in result["verification"]],
+                         ["scope", "grounding", "uncertainty"] * 2)
+        self.assertEqual({check["provider"] for check in result["verification"]}, {"gamma-judge"})
+        self.assertIn("A yanıtı daha fazla ölçütü karşıladı. A 3/3, B 2/3.", result["result"])
+        self.assertTrue(result["result"].endswith(f"## Yanıt A\n{visible_answer}\n\n## Yanıt B\n{short_answer}"))
+        for token in forbidden_tokens:
+            self.assertNotIn(token, result["result"])
+
+    def test_tournament_anonymous_evaluation_rejects_malformed_checks(self):
+        opening = "Candidate A valid start."
+        invalid_check = "Değerlendirme doğrulanamadı"
+        work = self.make_service()
+        job = work.submit(None, self.data(mode="tournament"))
+        execution = WorkExecution(work, work._claim())
+        self.assertEqual(execution.job_id, job["id"])
+
+        def valid_checks():
+            return [{"criterion_id": cid, "passed": True, "reason": "Grounded.", "evidence": opening}
+                    for cid in ("scope", "grounding", "uncertainty")]
+
+        scenarios = (
+            ("unknown ID", lambda checks: checks[1].update(criterion_id="wrong-id"), invalid_check),
+            ("missing ID", lambda checks: checks[1].pop("criterion_id"), invalid_check),
+            ("repeated ID", lambda checks: checks[1].update(criterion_id="scope"), invalid_check),
+            ("unordered IDs", lambda checks: checks.reverse(), invalid_check),
+            ("missing check", lambda checks: checks.pop(), invalid_check),
+            ("non-boolean verdict", lambda checks: checks[1].update(passed=1), invalid_check),
+            ("missing reason", lambda checks: checks[1].pop("reason"), "Değerlendirmenin gerekçesi eksik"),
+        )
+        malformed = [
+            ("duplicate JSON key", json.dumps({"checks": valid_checks()}).replace(
+                '"passed": true', '"passed": false, "passed": true', 1), invalid_check),
+            ("invalid JSON", '{"checks":', invalid_check),
+        ]
+        for name, modify, expected_label in scenarios:
+            checks = valid_checks()
+            modify(checks)
+            malformed.append((name, json.dumps({"checks": checks}), expected_label))
+
+        outcome = SimpleNamespace(director_provider="three")
+        for name, judge_output, expected_label in malformed:
+            with self.subTest(scenario=name), patch.object(execution, "_stage", return_value=(outcome, judge_output)):
+                checks, passed = execution._review("judge-a", opening, ["three"], candidate_label="Candidate A")
+                self.assertEqual(checks, [{"label": expected_label, "passed": None}])
+                self.assertIsNone(passed)
+
+    def test_tournament_rejects_out_of_bounds_evidence_without_declaring_a_winner(self):
+        tail_marker = "TAIL-OUT-OF-BOUNDS-QUOTE"
+        long_answer = "Candidate A valid start." + (" padding" * 1000) + tail_marker
+        short_answer = "Candidate B valid."
+
+        def answer(request, _):
+            stage = request.working_dir.name
+            if stage == "candidate-a":
+                return FakeScriptStep(stdout=long_answer)
+            if stage == "candidate-b":
+                return FakeScriptStep(stdout=short_answer)
+            return FakeScriptStep(stdout=json.dumps({"checks": [
+                {"criterion_id": cid, "passed": True, "reason": "Grounded.",
+                 "evidence": tail_marker if stage == "judge-a" else short_answer}
+                for cid in ("scope", "grounding", "uncertainty")
+            ]}))
+
+        adapters = [FakeAdapter(profile, dynamic_handler=answer) for profile in ("one", "two", "three")]
+        work = self.make_service(providers=adapters)
+        result = self.execute(work, work.submit(None, self.data(mode="tournament")))
+        self.assertIn("Değerlendirme tamamlanamadı. Karşılaştırılabilir bir kazanan belirlenmedi.", result["result"])
+        self.assertEqual(result["verification"][0],
+                         {"label": "A · Değerlendirmenin dayanağı doğrulanamadı", "passed": None})
+        by_stage = {metric["stage"]: metric for metric in result["metrics"]}
+        self.assertIsNone(by_stage["candidate-a"]["verification"])
+        self.assertEqual(by_stage["candidate-b"]["verification"], 1)
+
+    def test_tournament_restart_preserves_roles_completed_stages_and_tie_contract(self):
+        def tie_answer(request, count):
+            stage = request.working_dir.name
+            if stage.startswith("judge-"):
+                return FakeScriptStep(stdout=json.dumps({"checks": [
+                    {"criterion_id": cid, "passed": True, "evidence": "fixture written answer",
+                     "reason": "Grounded fixture criterion."}
+                    for cid in ("scope", "grounding", "uncertainty")
+                ]}))
+            return checked_answer(request, count)
+
+        adapters = [FakeAdapter(name, dynamic_handler=tie_answer) for name in ("one", "two", "three")]
+        by_provider = {adapter.name: adapter for adapter in adapters}
+        work = self.make_service(providers=adapters)
+        job = work.submit(None, self.data(mode="tournament"))
+        original_run = work.engine.run_managed_task
+
+        def deny_candidate_b(**options):
+            if options["project_path"].name == "candidate-b":
+                raise QuotaAdmissionDenied("fixture quota pause")
+            return original_run(**options)
+
+        with patch.object(work.engine, "run_managed_task", side_effect=deny_candidate_b):
+            work._run(work._claim())
+        self.assertEqual(work.get(job["id"])["status"], "paused_quota")
+        roles = work.completed_stage(job["id"], "roles")
+        first, second, judge = [by_provider[provider] for provider in roles["providers"]]
+        self.assertEqual([call.working_dir.name for call in first.calls], ["candidate-a"])
+        self.assertEqual([call.working_dir.name for call in judge.calls], ["judge-a"])
+        self.assertEqual(second.calls, [])
+        work.close()
+
+        reopened = self.make_service(providers=adapters)
+        self.assertEqual(reopened.resume(job["id"])["status"], "queued")
+        finished = self.execute(reopened, job)
+        self.assertIn("Berabere. İki yanıt da 3 ölçütü karşıladı.", finished["result"])
+        self.assertEqual(reopened.completed_stage(job["id"], "roles"), roles)
+        self.assertEqual([call.working_dir.name for call in first.calls], ["candidate-a"])
+        self.assertEqual([call.working_dir.name for call in second.calls], ["candidate-b"])
+        self.assertEqual([call.working_dir.name for call in judge.calls], ["judge-a", "judge-b"])
+        by_stage = {metric["stage"]: metric for metric in finished["metrics"]}
+        self.assertEqual(by_stage["candidate-a"]["verification"], 1)
+        self.assertEqual(by_stage["candidate-b"]["verification"], 1)
 
     def test_optional_folder_context_reaches_every_work_mode(self):
         projects = self.root / "projects"

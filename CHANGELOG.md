@@ -2,6 +2,16 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.4.7]
+
+- Preview a redacted, size-limited line diff of a verified isolated-worktree deliverable in the project Panel. Applying changes still requires explicit approval tied to the manifest digest.
+- Bound profile verification with a shared deadline and report the request ID, elapsed time, stage, and refusal reason in the Panel and CLI. Refresh sign-in and billing evidence for a selected profile, including one pending approval after a restart.
+- Show TEAM attempt attribution in the Panel and on request in CLI and MCP job status. Include recorded profile, model, effort, and token counts when available, flag retries and provider switches, and display cached account quota observations separately from per-attempt usage.
+- Add an offline Tool Connector SDK 1.0 compatibility kit covering capability discovery, project and workspace grants, digest-bound confirmation, replay rejection, and approval consumption when dispatch fails.
+- Find supported Python versions during installation and distinguish the Antigravity IDE from its CLI during macOS setup. The assisted installation guide covers optional client discovery, account selection, and official sign-in.
+- Keep the built-in Codex profile bound to the standard user home and report conflicting quota observations for the same account. Low-quota warnings are advisory. Reserves and holds still govern admission.
+- Retain partial Codex replies for conversation work on certain connection failures and record redacted Antigravity prelaunch refusal reasons. Hide agent metadata from Tournament judges and validate their rubric responses against the candidate answer.
+
 ## [0.4.6]
 
 - The project Panel can start write jobs. A write job runs as a TEAM with one worker in an isolated Git worktree and a read-only coordinator, with a 30-minute limit, in its own queue lane. The new "Pending changes" section lists verified deliverables from Panel, Telegram and CLI write jobs, shows their files and applies one after explicit confirmation with its manifest digest.

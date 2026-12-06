@@ -1012,6 +1012,34 @@ def verify_deliverable_with_digest(
     return manifest, digest
 
 
+def read_verified_patch_preview(deliverable_dir: Path, expected_sha256: object, limit: int) -> tuple[bytes, int]:
+    """Read a bounded prefix of changes.patch after proving the whole file matches the verified digest.
+
+    The file is opened without following links and must be a regular file. It is hashed while it is read, so the
+    returned bytes come from the same stream the digest covers. Returns the first ``limit`` bytes and the file size.
+    """
+    if not isinstance(expected_sha256, str) or limit < 0:
+        raise GitError("Deliverable patch missing or corrupted")
+    try:
+        fd = get_platform().open_nofollow(deliverable_dir / "changes.patch", os.O_RDONLY, nonblocking=True)
+    except (OSError, UnsafePathError) as exc:
+        raise GitError("Deliverable patch missing or corrupted") from exc
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise GitError("Deliverable patch missing or corrupted")
+        digest = hashlib.sha256()
+        head = bytearray()
+        size = 0
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+            size += len(chunk)
+            if len(head) < limit:
+                head += chunk[: limit - len(head)]
+    if digest.hexdigest() != expected_sha256:
+        raise GitError("Deliverable patch missing or corrupted")
+    return bytes(head), size
+
+
 def _posix_access_acl(path: Path | int) -> bytes | None:
     if not sys.platform.startswith("linux"):
         return None

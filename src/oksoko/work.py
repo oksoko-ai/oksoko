@@ -26,7 +26,7 @@ from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
-from oksoko.models import ProjectRecord, TaskStatus, parse_iso
+from oksoko.models import Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso
 from oksoko.outcomes import OutcomeEvidence
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
@@ -152,6 +152,7 @@ _SUMMARY_COLUMNS = (
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id"
 )
 _METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort"
+_ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
 
 
 def _digest(data: Any) -> str:
@@ -210,6 +211,12 @@ def _attachment(value: Any) -> dict[str, str] | None:
             raise ConversationError(413, "Görsel en fazla 2 MB olabilir.")
         return {"name": name, "media_type": media, "data": base64.b64encode(image).decode("ascii")}
     raise ConversationError(400, "Desteklenen bir metin dosyası veya görsel ekle.")
+
+
+def _attribution_label(value: Any) -> str | None:
+    if isinstance(value, str) and _ATTRIBUTION_VALUE.fullmatch(value) and sanitize_persisted_text(value) == value:
+        return value
+    return None
 
 
 class WorkService:
@@ -367,6 +374,7 @@ class WorkService:
 
     def get(
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
+        include_attribution: bool = False,
     ) -> dict[str, Any]:
         with self._job_database(owner_scope) as (connection, columns, metrics):
             if connection is None:
@@ -376,7 +384,103 @@ class WorkService:
                 row, project_id, self.engine.store.list_projects(),
             ):
                 raise ConversationError(404, "İş bulunamadı.")
-            return self._public(connection, row, metric_columns=metrics)
+            job = self._public(connection, row, metric_columns=metrics)
+            if include_attribution:
+                job["attribution"] = self._team_attribution(connection, job)
+            return job
+
+    def _team_attribution(self, connection: sqlite3.Connection, job: dict[str, Any]) -> list[dict[str, Any]]:
+        stage = next((step for step in job["steps"] if step.get("phase") == "team"), None)
+        if stage is None or stage["status"] != "succeeded":
+            return []
+        if not {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
+            return []
+        saved = connection.execute(
+            "SELECT result FROM panel_work_stages WHERE work_id = ? AND stage = 'team'", (job["id"],),
+        ).fetchone()
+        if saved is None:
+            return []
+        result = json.loads(saved["result"])
+        store = self.engine.store
+        task_id = result.get("task_id")
+        director = store.get_task(task_id) if task_id else None
+        if (director is None or director.mode != Mode.TEAM or director.parent_task_id is not None
+                or director.idempotency_key != stage_key(job["id"], "team")):
+            return []
+        workers = {task.task_id: task for task in store.list_child_tasks(director.task_id, project_id=director.project_id)}
+        tokens = {}
+        if {"work_id", "stage", "task_id", "attempt_id", "tokens"} <= self._columns(connection, "panel_work_metrics"):
+            tokens = {
+                (row["task_id"], row["attempt_id"]): row["tokens"]
+                for row in connection.execute(
+                    "SELECT task_id, attempt_id, tokens FROM panel_work_metrics WHERE work_id = ? AND stage = 'team'",
+                    (job["id"],),
+                )
+            }
+        rows = [self._attempt_attribution(director, 0, tokens)]
+        rows.extend(
+            self._attempt_attribution(workers.get(worker.get("task_id")), index, tokens)
+            for index, worker in enumerate(result.get("worker_results") or (), start=1)
+        )
+        now = datetime.now(timezone.utc)
+        quotas = {}
+        for row in rows:
+            profiles = dict.fromkeys(attempt["profile"] for attempt in row["attempts"] if attempt["profile"])
+            for profile in profiles:
+                if profile not in quotas:
+                    quotas[profile] = self._cached_account_quota(profile, now)
+            row["account_quota"] = [quotas[profile] for profile in profiles]
+        return rows
+
+    def _cached_account_quota(self, profile: str, now: datetime) -> dict[str, Any]:
+        snapshot = self.engine.store.get_quota_snapshot(profile)
+        result = {"profile": profile, "observed_at": None, "windows": []}
+        if snapshot is None or not snapshot.windows:
+            return result
+        observed = parse_iso(snapshot.observed_at)
+        result["observed_at"] = observed.isoformat() if observed else None
+        fresh = snapshot.is_fresh(now)
+        for window in snapshot.windows:
+            reset = parse_iso(window.reset_at)
+            result["windows"].append({
+                "name": sanitize_persisted_text(window.name, 120),
+                "remaining_pct": window.remaining_pct,
+                "reset_at": reset.isoformat() if reset else None,
+                "stale": not fresh or (reset is not None and reset <= now),
+            })
+        return result
+
+    def _attempt_attribution(
+        self, task: TaskRecord | None, subtask: int, tokens: dict[tuple[str, str], int | None],
+    ) -> dict[str, Any]:
+        history = []
+        values = {"subtask": subtask, "profile": None, "model": None, "effort": None, "tokens": None,
+                  "attempts": history}
+        if task is None:
+            return values
+        attempts = self.engine.store.list_attempts(task.task_id)
+        previous_provider = None
+        for attempt in attempts:
+            provider = attempt["provider"]
+            count = tokens.get((task.task_id, attempt["attempt_id"]))
+            fields = {
+                "profile": _attribution_label(provider),
+                "model": _attribution_label(attempt.get("model")),
+                "effort": _attribution_label(attempt.get("effort")),
+                "tokens": count if type(count) is int and count >= 0 else None,
+            }
+            if (attempt is attempts[-1] and task.status == TaskStatus.SUCCEEDED
+                    and attempt["status"] == "succeeded" and attempt.get("completion_verified")
+                    and attempt["session_id"] == task.session_id and provider == task.assigned_provider):
+                values.update(fields)
+            # Legacy stores used launch_authorized only after receiving the launch acknowledgement.
+            if attempt.get("launch_acknowledged", attempt.get("launch_authorized")):
+                history.append({
+                    **fields, "number": attempt["attempt_number"], "status": _attribution_label(attempt["status"]),
+                    "retry": bool(history), "provider_switch": bool(history) and provider != previous_provider,
+                })
+                previous_provider = provider
+        return values
 
     def list(
         self, *, owner_scope: str | None = None, project_id: str | None = None,

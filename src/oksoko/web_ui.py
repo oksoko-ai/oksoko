@@ -106,6 +106,11 @@ legend { font-weight: 650; padding: 0; margin-bottom: .3rem; }
 fieldset label { font-weight: 500; display: flex; align-items: center; gap: .4rem; }
 fieldset input { width: auto; margin: 0; }
 .badge { color: var(--attention); font-size: .85em; margin-left: .45rem; }
+.diff { overflow-x: auto; white-space: pre; }
+.diff div { white-space: pre-wrap; }
+.diff-add { color: var(--accent); }
+.diff-del { color: var(--attention); }
+.diff-hunk, .diff-meta { font-weight: 650; }
 #deliverable-message { color: var(--attention); }
 #deliverable-message:empty { display: none; }
 """
@@ -282,6 +287,32 @@ function renderDeliverables(project, items) {
     if (item.skipped_sensitive_files.length) {
       row.append(node('p', t('panel.deliverable_skipped', {files: item.skipped_sensitive_files.join(', ')})));
     }
+    const preview = node('button', t('panel.deliverable_preview'));
+    preview.type = 'button';
+    const diff = node('div', '');
+    preview.addEventListener('click', async () => {
+      const current = generation;
+      preview.disabled = true;
+      deliverableMessage.textContent = '';
+      diff.replaceChildren(node('p', t('panel.deliverable_preview_loading')));
+      try {
+        const data = await request('/api/projects/' + encodeURIComponent(project) + '/deliverables/'
+          + encodeURIComponent(item.task_id) + '/preview');
+        if (current !== generation) return;
+        if (data.manifest_sha256 !== item.manifest_sha256) {
+          diff.replaceChildren();
+          deliverableMessage.textContent = t('panel.deliverable_preview_mismatch');
+          await loadDeliverables(current);
+          return;
+        }
+        renderPreview(diff, data);
+      } catch (error) {
+        diff.replaceChildren();
+        if (current === generation) deliverableMessage.textContent = error.message;
+      }
+      preview.disabled = false;
+    });
+    row.append(preview, diff);
     const apply = node('button', t('panel.deliverable_apply'));
     apply.type = 'button';
     apply.addEventListener('click', async () => {
@@ -305,6 +336,21 @@ function renderDeliverables(project, items) {
   }
 }
 
+function renderPreview(target, data) {
+  target.replaceChildren();
+  if (data.binary) target.append(node('p', t('panel.deliverable_preview_binary')));
+  else if (!data.lines.length) target.append(node('p', t('panel.deliverable_preview_empty')));
+  else {
+    const block = node('div', '');
+    block.className = 'diff';
+    for (const line of data.lines) block.append(node('div', line.text + (line.clipped ? ' …' : ''), 'diff-' + line.kind));
+    target.append(block);
+  }
+  if (data.truncated) {
+    target.append(node('p', t('panel.deliverable_preview_truncated', {bytes: data.limit_bytes, lines: data.limit_lines})));
+  }
+}
+
 function renderQuotas(state) {
   if (!panelLocale.expert) return;
   quotas.replaceChildren();
@@ -317,8 +363,9 @@ function renderQuotas(state) {
     quotas.append(node('li', fields.join(' · ')));
   }
   if (!state.quotas.length) quotas.append(node('li', t('panel.no_agents')));
-  element('quota-status').textContent = state.clock_skew_suspected
-    ? t('panel.clock_skew') : t('panel.last_observations');
+  const status = [t(state.clock_skew_suspected ? 'panel.clock_skew' : 'panel.last_observations')];
+  if (state.expert?.codex_quota_conflict) status.push(t('panel.codex_quota_conflict'));
+  element('quota-status').textContent = status.join(' ');
   panelLocale.renderExpert(element('project-expert'), state.expert);
 }
 

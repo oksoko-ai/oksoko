@@ -10,6 +10,42 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 v0.4.6 lets the project Panel start write jobs and apply their reviewed deliverables. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
+## Next release — Development and verification backlog
+
+Target the release after v0.4.6. Verify existing implementations against these acceptance checks before extending them.
+
+### Guided setup and first job
+
+- [ ] **AI-assisted setup without technical knowledge.** Start from a plain-language install request in Claude Code, Codex, or Antigravity. Guide official sign-in and account selection, reuse approved local subscriptions, and show progress and actionable explanations in plain language. Verify that a first project result returns to the originating conversation without requiring the user to run terminal commands, choose a Python version, or edit a configuration file.
+- [ ] **Handle missing or unsupported Python before installation.** Detect the OS and find any compatible installed Python. If none is available, guide or perform a supported user-scoped installation where possible, preserve the existing system Python, and request authorization for any system package change. Resume setup automatically after the prerequisite is available. Test both missing and outdated Python on Linux and in native macOS and Windows walkthroughs, including a restricted computer where installation is blocked.
+- [ ] **Discover and offer existing provider clients.** Identify the initiating client and detect other supported local clients without launching them or reading credentials. Offer to connect each discovered client in plain language. Apply only the user's selections, guide official sign-in when needed, and verify the intended profile before enabling it for managed jobs.
+- [ ] **Offer optional providers even when their clients are missing.** During AI-assisted setup, ask once whether the user wants to connect any other supported accounts, including when only the initiating client is installed. Keep the first job available if the user skips this step. For a selected provider, detect whether its supported client is present and distinguish an IDE-only installation from a usable CLI. Offer to install any missing client through a provider-supported path for the current OS, then perform the approved installation, guide official sign-in, and verify the intended profile. If the platform or device policy blocks installation, explain the blocker and continue with the initiating client. Verify the same-chat setup with Claude Code alone, a Codex account without its CLI, and Antigravity installed as an IDE only or present with no active sign-in.
+- [ ] Reverify live project-writing jobs in the Panel, including a line-by-line diff preview, scope review, explicit digest approval, and application of only the approved changes.
+- [ ] Bound preflight time and show request ID, elapsed time, stage, and refusal reason in the CLI and Panel. Allow profile-scoped billing refresh after a restart, including profiles pending approval, while retaining account binding and evidence freshness. Verify deadlines across physical macOS suspend and resume and make hosted macOS redaction regression coverage reliable.
+- [ ] Guide optional Telegram setup and verify the first job and handoff on a phone.
+
+### Job execution and continuity
+
+- [ ] Select agents, model tiers, and reasoning effort using verified quality, latency, and quota or token usage on comparable tasks. Record the actual model and reported input/output tokens per attempt, and preserve quota-based routing when evidence is insufficient.
+- [ ] Show an expandable "Who did the work?" section with each delegated subtask result in the Panel and the initiating agent's conversation. Show the agent profile, actual model and reasoning effort, and per-task usage when the provider reports it. Separately show remaining account quota by window and reset time when available. Label before-and-after account readings as observations, since shared account activity can affect the difference. Show missing values as unknown and attribute retries or provider switches to the attempts that ran.
+- [ ] Exercise quota-driven switching to an eligible account. Check the limiting quota windows, eligible model pools, permissions, and configured reserves before switching. Preserve completed work and keep paid fallback subject to explicit authorization and a strict budget. Explain the advisory low-quota warning and evaluate a separately configured admission threshold.
+- [ ] Verify safe reconnect, cancellation, interruption recovery, and duplicate suppression on retry across the CLI, Panel, and MCP. Preserve available Codex output on connection errors and distinguish output availability, provider completion, and subprocess exit.
+- [ ] Develop Arena in stages, starting with anonymous artifact handoff and rubric-based score aggregation, then configurable multi-candidate runs. Validate with a repeatable benchmark and independent judging against a matched single-agent control.
+
+### Providers and clients
+
+- [ ] **Grok Build as the first new-provider pilot.** Start with an official Free account and try Plus if the Free allowance is insufficient. Submit a scoped read-only project job from Claude Code or Codex, run the Grok Build CLI non-interactively, and return the result to the originating chat. Verify account binding, usage against the correct plan allowance, remaining quota and reset reporting, and that the job uses no paid overage.
+- [ ] Add Grok to TEAM and automatic routing once the worker pilot passes quota, permissions, and cancellation checks. Separately pilot Grok Build as an External Director that can delegate to other approved providers.
+- [ ] Add Kimi Code, DeepSeek, Qwen Code, Gemini CLI, Aider, OpenCode, OpenRouter, and Gemini API free-tier coverage incrementally. Verify official sign-in or credentials, account binding, quota and billing policy, project permissions, and the first job before enabling each path.
+- [ ] Extend the existing loopback OpenAI-compatible support for Ollama and other local models. Validate hardware and concurrency limits, and keep local, free, subscription, and explicitly approved paid access distinct.
+- [ ] Extend authenticated remote access, MCP, and the ACP bridge. Verify job submission, results, and cancellation in native clients, including External Director account and project scope. Evaluate Hermes Agent as an optional bridge.
+
+### Connectors, files, and plugins
+
+- [ ] Expand scoped connectors for GitHub, GitLab, web research, email, calendars, social channels, and custom MCP/API tools. Verify workspace permissions and approvals for external actions.
+- [ ] Expand workspace-isolated handling for PDF, Office documents, images, audio, and video, with file size and resource limits and optional local processing tools.
+- [ ] Version the Agent Adapter SDK and Tool Connector SDK and add third-party compatibility checks for capability discovery, permissions, process isolation, and failure handling.
+
 ## v0.4 — Implemented for 0.4.0
 
 - **Onboarding and portability.** Offline setup discovery, guided panel onboarding, opt-in HTTPS remote-origin configuration, offline packaging checks, and Windows state, process supervision and Git delivery support covered by fixtures.

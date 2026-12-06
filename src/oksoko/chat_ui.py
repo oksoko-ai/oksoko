@@ -547,7 +547,7 @@ function setLocked(message = '', focus = true) {
   approval = null;
   onboardingStatus = null;
   onboardingPlan = null;
-  byId('onboarding-verify').disabled = byId('onboarding-plan').disabled = false;
+  byId('onboarding-check').disabled = byId('onboarding-verify').disabled = byId('onboarding-plan').disabled = false;
   byId('onboarding-folder').value = '';
   byId('onboarding-provider-list').replaceChildren();
   drawOnboarding();
@@ -935,6 +935,7 @@ async function refreshOnboarding() {
   const owner = session;
   if (!owner || !settingsOpen) return;
   const button = byId('onboarding-check');
+  if (button.disabled) return;
   button.disabled = true;
   byId('onboarding-note').textContent = t('onboarding.checking');
   try {
@@ -957,6 +958,8 @@ function selectedOnboardingProviders() {
 
 async function verifyOnboarding() {
   const owner = session;
+  const checkButton = byId('onboarding-check');
+  if (!owner || !onboardingStatus || checkButton.disabled) return;
   const providers = selectedOnboardingProviders();
   const note = byId('onboarding-note');
   if (!providers.length) {
@@ -965,22 +968,29 @@ async function verifyOnboarding() {
   }
   const button = byId('onboarding-verify');
   const planButton = byId('onboarding-plan');
-  button.disabled = planButton.disabled = true;
+  checkButton.disabled = button.disabled = planButton.disabled = true;
   onboardingPlan = null;
   drawOnboardingPlan();
   note.textContent = t('onboarding.verifying');
   try {
-    const data = await api('/api/onboarding/verify', {providers}, owner);
+    const requestId = newRequestId();
+    const data = await api('/api/onboarding/verify', {providers, request_id: requestId}, owner);
     if (owner !== session) return;
-    const results = new Map(data.providers.map(item => [item.name, item]));
-    onboardingStatus.providers = onboardingStatus.providers.map(item => ({...item, ...results.get(item.name)}));
-    drawOnboarding();
-    note.textContent = t(data.providers.every(item => item.admitted)
-      ? 'onboarding.verified' : 'onboarding.verification_blocked');
+    if (data.request_id !== requestId) throw new Error(t('error.action'));
+    if (data.status !== 'timed_out') {
+      const results = new Map(data.providers.map(item => [item.name, item]));
+      onboardingStatus.providers = onboardingStatus.providers.map(item => ({...item, ...results.get(item.name)}));
+      drawOnboarding();
+    }
+    const message = data.status === 'timed_out' ? 'onboarding.verification_timeout'
+      : data.status === 'verified' ? 'onboarding.verified' : 'onboarding.verification_blocked';
+    note.textContent = t(message) + ' ' + t('onboarding.verification_detail', {
+      stage: t('onboarding.stage.' + data.stage), milliseconds: data.elapsed_ms
+    });
   } catch (error) {
     if (owner === session) note.textContent = error.message;
   } finally {
-    if (owner === session) button.disabled = planButton.disabled = false;
+    if (owner === session) checkButton.disabled = button.disabled = planButton.disabled = false;
   }
 }
 
@@ -1096,6 +1106,77 @@ function workDetails(label, items) {
   return details;
 }
 
+function attributionFields(row) {
+  const unavailable = t('panel.attribution_unavailable');
+  return [
+    t('panel.agent_profile') + ' · ' + (row.profile || unavailable),
+    t('panel.model') + ' · ' + (row.model || unavailable),
+    t('panel.effort') + ' · ' + (row.effort || unavailable),
+    row.tokens == null ? t('panel.tokens_unavailable')
+      : t('panel.tokens', {value: panelLocale.number(row.tokens)}),
+  ];
+}
+
+function attributionRow(row) {
+  const label = row.subtask ? t('phase.child', {count: row.subtask}) : t('panel.coordinator');
+  const item = element('li', redact([label, ...attributionFields(row)].join(' · ')));
+  const attempts = row.attempts.map(attempt => [
+    t('panel.attempt_number', {number: panelLocale.number(attempt.number)}),
+    attempt.provider_switch ? t('panel.retry_provider_switch') : attempt.retry && t('panel.attempt_retry'),
+    t('status.' + attempt.status, {}, t('status.unknown')),
+    ...attributionFields(attempt),
+  ].filter(Boolean).join(' · '));
+  item.append(attempts.length ? workDetails(t('panel.launched_attempts'), attempts)
+    : element('p', t('panel.no_launched_attempts')));
+
+  const quota = row.account_quota.flatMap(account => {
+    const fields = [account.profile];
+    if (!account.windows.length) return [[...fields, t('panel.no_windows')].join(' · ')];
+    const observed = workDate(account.observed_at);
+    if (observed) fields.push(t('panel.quota_observed', {date: observed}));
+    return account.windows.map(window => {
+      const unavailable = t('panel.attribution_unavailable');
+      return [
+        ...fields, panelLocale.quotaName(window.name || unavailable),
+        window.remaining_pct == null ? t('panel.remaining_unavailable')
+          : t('panel.remaining', {percent: panelLocale.percent(window.remaining_pct)}),
+        window.reset_at ? t('panel.recorded_reset', {date: workDate(window.reset_at)})
+          : t('panel.reset_unavailable'),
+        window.stale && t('quota.stale'),
+      ].filter(Boolean).join(' · ');
+    });
+  });
+  item.append(workDetails(t('panel.cached_account_quota'), quota.length ? quota : [t('panel.no_windows')]));
+  return item;
+}
+
+function teamAttribution(jobId) {
+  const details = element('details');
+  const content = element('div');
+  details.append(element('summary', t('panel.execution_details')), content);
+  let loading = false;
+  let loaded = false;
+  details.addEventListener('toggle', async () => {
+    const owner = session;
+    if (!details.open || !owner || loading || loaded) return;
+    loading = true;
+    content.textContent = t('panel.loading');
+    try {
+      const {attribution} = await api(workPath(jobId) + '?include=attribution', undefined, owner);
+      if (owner !== session || !details.isConnected) return;
+      const list = element('ul');
+      for (const row of attribution) list.append(attributionRow(row));
+      content.replaceChildren(list.childElementCount ? list : element('p', t('panel.attribution_unavailable')));
+      loaded = true;
+    } catch (error) {
+      if (owner === session) content.textContent = error.message;
+    } finally {
+      loading = false;
+    }
+  });
+  return details;
+}
+
 function jobCard(job, inChat) {
   const card = element('article', undefined, 'work-card');
   card.dataset.jobId = job.id;
@@ -1119,6 +1200,9 @@ function jobCard(job, inChat) {
     richText(report, redact(job.result));
     details.append(element('summary', t('panel.show_result')), report);
     card.append(details);
+  }
+  if (job.steps.find(step => step.phase === 'team')?.status === 'succeeded') {
+    card.append(teamAttribution(job.id));
   }
   if (panelLocale.expert && job.verification.length) {
     card.append(workDetails(t('panel.verification'), job.verification.map(check => [

@@ -4,7 +4,9 @@ import json
 import random
 import time
 import unittest
+from functools import partial
 from pathlib import Path
+from timeit import Timer
 
 from oksoko.security import frame_untrusted_memory, redact_data, redact_secrets, sanitize_persisted_text
 
@@ -31,19 +33,25 @@ class RedactionTests(unittest.TestCase):
             ("separator whitespace", "A" * 40 + " " * 1024 + ":" + "\t" * 1024),
         )
         for name, unit in rows:
-            timings = []
-            for size in (64 * 1024, 256 * 1024):
-                text = (unit * (size // len(unit) + 1))[:size]
-                durations = []
-                for _ in range(3):
-                    start = time.perf_counter()
-                    redact_secrets(text)
-                    durations.append(time.perf_counter() - start)
-                timings.append(min(durations))
-            with self.subTest(name=name, timings=timings):
-                self.assertLessEqual(timings[1], 0.5)
-                self.assertLessEqual(timings[1] / timings[0], 6)
-            print(f"RC9 redaction {name}: {timings[0]:.5f}s / {timings[1]:.5f}s")
+            small_size = 64 * 1024
+            large_size = 4 * small_size
+            large_text = (unit * (large_size // len(unit) + 1))[:large_size]
+            small_timer = Timer(partial(redact_secrets, large_text[:small_size]), timer=time.process_time)
+            large_timer = Timer(partial(redact_secrets, large_text), timer=time.process_time)
+
+            # Batch the fast cases so the smaller input uses at least 10 ms of CPU time.
+            calls = 1
+            while small_timer.timeit(number=calls) < 0.01:
+                calls *= 2
+            small_seconds = min(small_timer.repeat(repeat=3, number=calls)) / calls
+            large_seconds = min(large_timer.repeat(repeat=3, number=calls)) / calls
+
+            with self.subTest(name=name, small_seconds=small_seconds, large_seconds=large_seconds):
+                self.assertLessEqual(large_seconds, 0.5)
+                # A 4x input allows 8x growth with headroom for linear scaling.
+                # Quadratic growth would take 16x as long.
+                self.assertLessEqual(large_seconds, 8 * small_seconds)
+            print(f"RC9 redaction {name}: {small_seconds:.5f}s / {large_seconds:.5f}s CPU per call")
 
     def test_redact_then_truncate_never_leaks_partial_secret(self):
         secret = "fixture-private-" * 8

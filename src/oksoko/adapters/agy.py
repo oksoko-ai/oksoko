@@ -20,6 +20,7 @@ from oksoko.adapters.base import (
     RunRequest,
     RunResult,
     parse_json_terminal,
+    prelaunch_denial_metadata,
     run_probe_cmd,
 )
 from oksoko.adapters.context import NativeContext, ProviderContextError
@@ -180,11 +181,14 @@ class AgyAdapter(BaseAdapter):
         groups = self._groups(usage)
         balance = credits.get("remaining_credits")
         provenance = "agy /usage and /credits"
+        diagnostic = None
         if rc_usage == 2 or rc_credits == 2:
             billing = BillingEvidence("paid_api", "Antigravity reports an API-key session", provenance)
+            diagnostic = ("billing", "billing_denied")
         elif not groups or type(balance) not in (int, float) or not 0 <= balance < math.inf:
             billing = BillingEvidence(summary="Antigravity usage or credits could not be verified",
                                       provenance=provenance)
+            diagnostic = ("usage_probe" if not groups else "credits_probe", "metadata_probe_failed")
         elif balance == 0:
             billing = BillingEvidence("subscription", "Antigravity reports zero credits", provenance)
         else:
@@ -198,7 +202,8 @@ class AgyAdapter(BaseAdapter):
         return AgyDiscovery(
             self.name, True, context.binary, version, authenticated,
             "Antigravity subscription" if authenticated else None, self.capabilities(),
-            notes=billing.summary, healthy=version is not None, billing=billing, groups=groups,
+            notes=billing.summary, healthy=version is not None, billing=billing,
+            prelaunch_diagnostic=diagnostic, groups=groups,
         )
 
     def model_catalog(self) -> tuple[ModelOption, ...]:
@@ -247,7 +252,8 @@ class AgyAdapter(BaseAdapter):
         if (request.isolated_worktree is None
                 or not request.working_dir.resolve().is_relative_to(request.isolated_worktree.resolve())):
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, "Antigravity requires an isolated worktree",
-                             returncode=-1, raw_metadata={"admission_denied": True})
+                             returncode=-1,
+                             raw_metadata=prelaunch_denial_metadata("isolation", "isolation_required"))
         if request.permission_scope != PermissionScope.WORKSPACE_WRITE and request.prompt.lstrip().startswith("/"):
             return RunResult(self.name, False, "", ErrorKind.PROCESS_ERROR,
                              "Antigravity read-only prompts cannot begin with a slash command",
@@ -307,8 +313,9 @@ class AgyAdapter(BaseAdapter):
         self, request: RunRequest, discovery: AdapterDiscovery, *, context: NativeContext | None = None,
     ) -> RunResult | None:
         if not isinstance(discovery, AgyDiscovery) or discovery.authenticated is not True:
+            diagnostic = discovery.prelaunch_diagnostic or ("metadata_discovery", "metadata_probe_failed")
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, discovery.billing.summary,
-                             returncode=-1, raw_metadata={"admission_denied": True})
+                             returncode=-1, raw_metadata=prelaunch_denial_metadata(*diagnostic))
         try:
             snapshot = self._snapshot(
                 discovery.groups, request.model, self.default_profile(),
@@ -317,7 +324,7 @@ class AgyAdapter(BaseAdapter):
         except ProviderContextError as exc:
             # The catalog probe re-verifies the context; a change since discovery denies the launch.
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc), returncode=-1,
-                             raw_metadata={"admission_denied": True})
+                             raw_metadata=prelaunch_denial_metadata("model_catalog", "provider_context_changed"))
         if request.quota_check:
             request.quota_check(snapshot)
         if snapshot.availability == Availability.EXHAUSTED:

@@ -18,6 +18,7 @@ import json
 import re
 import threading
 import time
+from concurrent.futures import Future, wait
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,7 +35,9 @@ from oksoko.work_folders import FolderError, WorkFolders
 PLAN_VERSION = 1
 MAX_PROVIDERS = 16
 VERIFICATION_TTL = 300
+VERIFICATION_TIMEOUT = 35.0
 PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
+VERIFY_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 PLAN_FIELDS = {"providers", "routing_policy", "workspace", "integration_preview"}
 WORKSPACE_FIELDS = {"folder", "workspace_type"}
@@ -201,11 +204,15 @@ class OnboardingService:
 
     # -- plans -----------------------------------------------------------
 
-    def _profiles(self, providers: Any) -> dict[str, AgentProfile]:
+    @staticmethod
+    def _provider_names(providers: Any) -> list[str]:
         if (not isinstance(providers, list) or not 1 <= len(providers) <= MAX_PROVIDERS
                 or not all(isinstance(item, str) and PROVIDER_NAME.fullmatch(item) for item in providers)
                 or len(set(providers)) != len(providers)):
             raise OnboardingError(400, "error.onboarding_request")
+        return providers
+
+    def _profiles(self, providers: list[str]) -> dict[str, AgentProfile]:
         profiles = {}
         for name in providers:
             profile = self.engine.registry.get_profile(name)
@@ -215,29 +222,113 @@ class OnboardingService:
         return profiles
 
     def verify(self, data: Any) -> dict[str, Any]:
-        if not isinstance(data, dict) or data.keys() != {"providers"}:
+        started = time.monotonic()
+        deadline = started + VERIFICATION_TIMEOUT
+        if not isinstance(data, dict) or not {"providers"} <= data.keys() <= {"providers", "request_id"}:
             raise OnboardingError(400, "error.onboarding_request")
-        self.engine.require_control_context()
-        with self._verification_lock:
-            profiles = self._profiles(data["providers"])
-            checks = {name: self._discover(name, profile) for name, profile in profiles.items()}
+        response: dict[str, Any] = {}
+        if "request_id" in data:
+            request_id = data["request_id"]
+            if not isinstance(request_id, str) or not VERIFY_REQUEST_ID.fullmatch(request_id):
+                raise OnboardingError(400, "error.onboarding_request")
+            response["request_id"] = request_id
+        names = self._provider_names(data["providers"])
+        stage = "waiting"
+
+        def respond(status: str, results: list[dict[str, Any]]) -> dict[str, Any]:
+            if "request_id" in response:
+                response.update(status=status, stage=stage, elapsed_ms=int((time.monotonic() - started) * 1000))
+            response["providers"] = results
+            return response
+
+        def timed_out() -> dict[str, Any]:
+            return respond("timed_out", [
+                {"name": name, "admitted": False, "reason": "verification_timeout"} for name in names
+            ])
+
+        if not self._verification_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return timed_out()
+        if time.monotonic() >= deadline:
+            self._verification_lock.release()
+            return timed_out()
+
+        prepared: Future[tuple[dict[str, Verification], list[dict[str, Any]]] | None] = Future()
+        request_finished = threading.Event()
+
+        def prepare() -> tuple[dict[str, Verification], list[dict[str, Any]]] | None:
+            nonlocal stage
+            if time.monotonic() >= deadline:
+                return None
+            stage = "validation"
+            self.engine.require_control_context()
+            if time.monotonic() >= deadline:
+                return None
+            profiles = self._profiles(names)
+            if time.monotonic() >= deadline:
+                return None
+            stage = "discovery"
+            checks = {}
+            for name, profile in profiles.items():
+                if time.monotonic() >= deadline:
+                    return None
+                checks[name] = self._discover(name, profile)
+
+            if time.monotonic() >= deadline:
+                return None
+            stage = "admission"
+            acks = load_global_config(self.engine.paths).billing_acks
+            results = []
+            for name, check in checks.items():
+                if time.monotonic() >= deadline:
+                    return None
+                reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
+                results.append({"name": name, "admitted": reason is None, "reason": reason})
             current = time.monotonic()
-            self._verified = {
+            if current >= deadline:
+                return None
+            verified = {
                 **{name: check for name, check in self._verified.items()
                    if current - check.checked_at < VERIFICATION_TTL and self.engine.registry.get(name) is not None},
                 **checks,
             }
-            acks = load_global_config(self.engine.paths).billing_acks
-            results = []
-            for name, check in checks.items():
-                reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
-                results.append({"name": name, "admitted": reason is None, "reason": reason})
-            return {"providers": results}
+            return verified, results
+
+        def run() -> None:
+            try:
+                prepared.set_result(prepare())
+            except BaseException as exc:
+                prepared.set_exception(exc)
+            finally:
+                # Serialize with approval and retries until both the request and any
+                # in-flight probe finish. Only the request thread can publish evidence.
+                request_finished.wait()
+                self._verification_lock.release()
+
+        try:
+            threading.Thread(target=run, name="onboarding-verification", daemon=True).start()
+        except BaseException:
+            self._verification_lock.release()
+            raise
+        try:
+            finished, _ = wait([prepared], timeout=max(0, deadline - time.monotonic()))
+            if not finished or time.monotonic() >= deadline:
+                return timed_out()
+            batch = prepared.result()
+            if batch is None:
+                return timed_out()
+            verified, results = batch
+            if time.monotonic() >= deadline:
+                return timed_out()
+            self._verified = verified
+            return respond("verified" if all(item["admitted"] for item in results) else "refused", results)
+        finally:
+            request_finished.set()
 
     def _request(self, data: Any) -> dict[str, Any]:
         if not isinstance(data, dict) or not data.keys() <= PLAN_FIELDS or "providers" not in data:
             raise OnboardingError(400, "error.onboarding_request")
-        providers = list(self._profiles(data["providers"]))
+        providers = self._provider_names(data["providers"])
+        self._profiles(providers)
         policy = data.get("routing_policy")
         if policy is None:
             policy = load_global_config(self.engine.paths).routing_policy
@@ -255,7 +346,7 @@ class OnboardingService:
             if not isinstance(kind, str) or kind not in {item.value for item in WorkspaceType}:
                 raise OnboardingError(400, "error.onboarding_request")
             workspace = {"folder": workspace["folder"], "workspace_type": kind}
-        return {"providers": providers, "routing_policy": policy,
+        return {"providers": list(providers), "routing_policy": policy,
                 "workspace": workspace, "integration_preview": preview}
 
     def _build(self, data: Any) -> dict[str, Any]:

@@ -138,8 +138,10 @@ class PythonCompatibilityTests(unittest.TestCase):
             text = sh.read_text(encoding="utf-8")
             for idx, m in enumerate(re.finditer(r"python3[^\n]*?-c '(.*?)'", text, re.S)):
                 snippets.append((f"{sh.name}:python3#{idx + 1}", m.group(1)))
-            for idx, m in enumerate(re.finditer(r"\$\{PYTHON_BIN\}[^\n]*?-c '(.*?)'", text, re.S)):
-                snippets.append((f"{sh.name}:PYTHON_BIN#{idx + 1}", m.group(1)))
+            for variable in ("PYTHON_BIN", "candidate"):
+                pattern = rf"\$\{{{variable}\}}[^\n]*?-c '(.*?)'"
+                for idx, m in enumerate(re.finditer(pattern, text, re.S)):
+                    snippets.append((f"{sh.name}:{variable}#{idx + 1}", m.group(1)))
             for idx, m in enumerate(re.finditer(r"<<'PY_WRAPPER'\n(.*?)\nPY_WRAPPER", text, re.S)):
                 snippets.append((f"{sh.name}:PY_WRAPPER#{idx + 1}", m.group(1)))
 

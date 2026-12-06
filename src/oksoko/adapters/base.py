@@ -39,6 +39,32 @@ from oksoko.runner import (
 ADAPTER_CONTRACT_VERSION = "1.0"
 ADAPTER_CONTRACT_MAJOR = 1
 
+_PRELAUNCH_DENIALS = frozenset({
+    ("isolation", "isolation_required"),
+    ("provider_context", "provider_context_invalid"),
+    ("metadata_discovery", "provider_context_changed"),
+    ("metadata_discovery", "metadata_probe_failed"),
+    ("version_probe", "metadata_probe_failed"),
+    ("usage_probe", "metadata_probe_failed"),
+    ("credits_probe", "metadata_probe_failed"),
+    ("billing", "billing_denied"),
+    ("model_catalog", "provider_context_changed"),
+    ("launch_verification", "provider_context_changed"),
+    ("launch_billing", "billing_denied"),
+})
+
+
+def curated_prelaunch_diagnostic(phase: object, reason: object) -> tuple[str, str] | None:
+    """Accept only recognized phase and reason pairs at the persistence and display boundaries."""
+    if type(phase) is str and type(reason) is str and (phase, reason) in _PRELAUNCH_DENIALS:
+        return phase, reason
+    return None
+
+
+def prelaunch_denial_metadata(phase: str, reason: str) -> dict[str, Any]:
+    return {"admission_denied": True, "prelaunch_phase": phase, "prelaunch_reason": reason}
+
+
 _QUOTA_PATTERNS = re.compile(
     r"(?i)(rate[\s_-]?limit|quota[\s_-]?(exceeded|exhausted|reached)|usage[\s_-]?limit|"
     r"too many requests|\b429\b|hit your limit|credit balance|resets?\s+in|limit reached)"
@@ -346,6 +372,7 @@ class AdapterDiscovery:
     managed_execution_block: str | None = None
     project_context_blocked: bool = False
     settings_override_blocked: bool = False
+    prelaunch_diagnostic: tuple[str, str] | None = field(default=None, kw_only=True)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -730,7 +757,8 @@ class BaseAdapter(ABC):
         }:
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED,
                              "Execution environment cannot override the observed provider identity",
-                             returncode=-1, raw_metadata={"admission_denied": True})
+                             returncode=-1,
+                             raw_metadata=prelaunch_denial_metadata("provider_context", "provider_context_invalid"))
         context = None
         if self.uses_native_context:
             if set(request.env_overrides or ()) - {
@@ -738,7 +766,9 @@ class BaseAdapter(ABC):
             }:
                 return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED,
                                  "Execution environment cannot override the native provider context",
-                                 returncode=-1, raw_metadata={"admission_denied": True})
+                                 returncode=-1,
+                                 raw_metadata=prelaunch_denial_metadata("provider_context", "provider_context_invalid"))
+            diagnostic = ("provider_context", "provider_context_invalid")
             try:
                 context = self.native_context(
                     request.working_dir,
@@ -747,17 +777,23 @@ class BaseAdapter(ABC):
                 )
                 if context is None:
                     raise ProviderContextError("Native provider executable is unavailable")
+                diagnostic = ("metadata_discovery", "provider_context_changed")
                 discovery = self.discover_native(context)
                 context.verify()
                 if self.config_root is not None and discovery.authenticated is False:
+                    diagnostic = discovery.prelaunch_diagnostic or ("provider_context", "provider_context_invalid")
                     raise ProviderContextError(discovery.notes or "Bound auth profile is not authenticated")
                 if not discovery.healthy:
+                    diagnostic = ("version_probe", "metadata_probe_failed")
                     raise ProviderContextError("Native provider version cannot be verified")
             except ProviderContextError as exc:
                 return RunResult(
                     self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc),
                     returncode=-1,
-                    raw_metadata={"admission_denied": True, "project_context_blocked": exc.project_scoped},
+                    raw_metadata={
+                        **prelaunch_denial_metadata(*diagnostic),
+                        "project_context_blocked": exc.project_scoped,
+                    },
                 )
         else:
             discovery = self.discover()
@@ -771,16 +807,23 @@ class BaseAdapter(ABC):
         else:
             reason = None
         if reason:
+            diagnostic = discovery.prelaunch_diagnostic or ("billing", "billing_denied")
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, reason,
-                             returncode=-1, raw_metadata={"admission_denied": True})
+                             returncode=-1,
+                             raw_metadata=prelaunch_denial_metadata(*diagnostic))
         if context and (denial := self.check_native_launch(request, discovery, context=context)) is not None:
             return denial
         argv = self.build_command(replace(request, binary_path=context.binary) if context else request)
         allow_keys = self.allow_env_keys(request.allow_paid_api_fallback)
 
+        launch_diagnostic = ("launch_verification", "provider_context_changed")
+
         def verify_launch() -> None:
+            nonlocal launch_diagnostic
+            launch_diagnostic = ("launch_verification", "provider_context_changed")
             context.verify()
             if request.billing_check and (reason := request.billing_check(discovery)):
+                launch_diagnostic = ("launch_billing", "billing_denied")
                 raise ProviderContextError(reason)
 
         preparation = (
@@ -812,7 +855,10 @@ class BaseAdapter(ABC):
             return RunResult(
                 self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc),
                 returncode=-1,
-                raw_metadata={"admission_denied": True, "project_context_blocked": exc.project_scoped},
+                raw_metadata={
+                    **prelaunch_denial_metadata(*launch_diagnostic),
+                    "project_context_blocked": exc.project_scoped,
+                },
             )
         if proc.output_incomplete and not (proc.canceled or proc.timed_out):
             return RunResult(

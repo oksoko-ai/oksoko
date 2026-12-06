@@ -2,12 +2,12 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.4.6 verification scope
+## v0.4.7 verification scope
 
 - **Physical Windows walkthrough deferred.** The offline Windows CI slice covers setup, state ownership, managed processes and Git delivery. Native installation, first-run setup, and user workflows on physical Windows still need a recorded walkthrough.
 - **Physical macOS walkthrough.** The [Apple Silicon field test](docs/RELEASE_V1_CHECKLIST.md#physical-macos-evidence-from-v043) covers v0.4.3. A native Claude Code first-run walkthrough for the updated Panel setup remains open.
 - **Registered process adapters.** Execution requires Linux support for a sealed executable snapshot. The macOS test suite verifies the refusal and exercises MCP cancellation with an ordinary managed test agent.
-- **Panel write jobs.** Offline fixtures cover Panel write jobs, their worktree isolation and digest-bound application. A live Panel write job with a native provider has not been recorded yet. The Panel lists changed files but does not show a line diff.
+- **Panel write jobs.** Offline fixtures cover worktree isolation, bounded line diff preview, and digest-bound application. A native-provider walkthrough of the Panel write and review flow remains open.
 - **Local ACP scope.** The bridge serves text-only, standalone prompts over stdio for one registered project and read-only worker profile. The detached supervisor uses POSIX process support. Client-supplied MCP servers, attachments, and native ACP client interoperability verification are outside this release's ACP fixture coverage.
 - **Consolidated independent validation pending.** After stabilization, complete the independent technical audit and live checks for native providers and billing, platform walkthroughs, phone and client integration, and crash and recovery behavior before the v1.0 release decision. See the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 

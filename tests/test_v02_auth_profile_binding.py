@@ -34,10 +34,13 @@ class AuthProfileBindingTests(unittest.TestCase):
         self.project = self.base / "project"
         for directory in (self.home, self.bin_dir, self.project):
             directory.mkdir(mode=0o700)
+        self.default_codex_root = self.profile_root("codex")
         self.codex_root = self.profile_root("codex-2")
+        self.foreign_codex_root = self.profile_root("codex-3")
         self.claude_root = self.profile_root("claude-2")
         self.enterContext(patch.dict(os.environ, {
             "HOME": str(self.home),
+            "CODEX_HOME": str(self.foreign_codex_root),
             "OKSOKO_HOME": str(self.base / "oksoko"),
             "PATH": str(self.bin_dir),
         }, clear=True))
@@ -57,13 +60,19 @@ class AuthProfileBindingTests(unittest.TestCase):
             import json
             import os
             import sys
+            from pathlib import Path
 
             args = sys.argv[1:]
-            root = os.environ.get("CODEX_HOME")
+            root = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+            account, used = {
+                ".codex": ("fixture-default", 17),
+                ".codex-2": ("fixture-second", 10),
+                ".codex-3": ("fixture-foreign", 98),
+            }[root.name]
             if args == ["--version"]:
                 print("codex fixture")
             elif args == ["login", "status"]:
-                print("Logged in using ChatGPT")
+                print("Logged in using ChatGPT: " + account)
             elif args == ["app-server"]:
                 for line in sys.stdin:
                     request = json.loads(line)
@@ -71,9 +80,11 @@ class AuthProfileBindingTests(unittest.TestCase):
                         result = {}
                     elif request["method"] == "account/rateLimits/read":
                         result = {
-                            "accountId": "fixture-second" if root else "fixture-default",
-                            "ordinaryUsageAllowed": bool(root),
-                            "rateLimits": {"primary": {"usedPercent": 10 if root else 100}},
+                            "accountId": account,
+                            "ordinaryUsageAllowed": True,
+                            "rateLimits": {
+                                "secondary": {"usedPercent": used, "windowDurationMins": 10080},
+                            },
                         }
                     else:
                         continue
@@ -81,7 +92,7 @@ class AuthProfileBindingTests(unittest.TestCase):
             elif args[0] == "exec":
                 print(json.dumps({
                     "type": "item.completed",
-                    "item": {"type": "agent_message", "text": root or "unbound"},
+                    "item": {"type": "agent_message", "text": str(root)},
                 }))
                 print(json.dumps({"type": "turn.completed", "usage": {}}))
             else:
@@ -124,31 +135,58 @@ class AuthProfileBindingTests(unittest.TestCase):
             with self.subTest(provider=adapter_type.name):
                 with patch.object(NativeContext, "capture", wraps=NativeContext.capture) as capture:
                     default = adapter_type().native_context(Path("/"))
-                    self.assertTrue({"CODEX_HOME", "CLAUDE_CONFIG_DIR"}.isdisjoint(capture.call_args.args[3]))
+                    self.assertNotIn(key, capture.call_args.args[3])
                     bound = adapter_type(config_root=root).native_context(Path("/"))
                     self.assertEqual(capture.call_args.args[3][key], str(root))
                 self.assertIsNotNone(default)
                 self.assertIsNotNone(bound)
-                self.assertTrue({"CODEX_HOME", "CLAUDE_CONFIG_DIR"}.isdisjoint(default.env))
+                self.assertNotIn(key, default.env)
                 self.assertEqual(bound.env[key], str(root))
                 self.assertNotEqual(bound.account_context, default.account_context)
+        self.assertEqual(os.environ["CODEX_HOME"], str(self.foreign_codex_root))
+        self.assertEqual(ClaudeAdapter().native_context(Path("/")).env["CODEX_HOME"], str(self.foreign_codex_root))
+
+    def test_default_account_binding_is_independent_of_inherited_codex_home(self) -> None:
+        self.fake_codex()
+        inherited = CodexAdapter().native_context(self.project)
+        with patch.dict(os.environ):
+            os.environ.pop("CODEX_HOME")
+            clean = CodexAdapter().native_context(self.project)
+        self.assertEqual(inherited.account_context, clean.account_context)
+
+    def test_codex_uses_standard_home_resolution_without_home_env(self) -> None:
+        self.fake_codex()
+        os.environ.pop("HOME")
+        with patch.object(Path, "home", return_value=self.home):
+            context = CodexAdapter().native_context(self.project)
+        self.assertEqual(Path(context.env["HOME"]) / ".codex", self.default_codex_root)
+        self.assertNotIn("CODEX_HOME", context.env)
 
     def test_bound_roots_reach_discovery_and_execution(self) -> None:
         self.fake_codex()
         self.fake_claude()
         runner = ProcessRunner(self.base / "logs")
-        for adapter, root in (
-            (CodexAdapter(config_root=self.codex_root), self.codex_root),
-            (ClaudeAdapter(config_root=self.claude_root), self.claude_root),
+        for adapter, root, auth_method in (
+            (CodexAdapter(), self.default_codex_root, "Logged in using ChatGPT: fixture-default"),
+            (CodexAdapter(config_root=self.codex_root), self.codex_root, "Logged in using ChatGPT: fixture-second"),
+            (ClaudeAdapter(config_root=self.claude_root), self.claude_root, "claude.ai"),
         ):
-            with self.subTest(provider=adapter.name):
-                self.assertIs(adapter.discover().authenticated, True)
-                result = adapter.execute(RunRequest("Report the fixture config root", Path("/")), runner)
+            with self.subTest(root=root):
+                discovery = adapter.discover()
+                self.assertIs(discovery.authenticated, True)
+                self.assertEqual(discovery.auth_method, auth_method)
+                self.assertEqual(discovery.billing.mode, "subscription")
+                billing_check = Mock(return_value=None)
+                result = adapter.execute(
+                    RunRequest("Report the fixture config root", self.project, billing_check=billing_check), runner,
+                )
                 self.assertTrue(result.ok, result.error_message)
                 self.assertEqual(result.output_text, str(root))
+                billing_check.assert_called_with(discovery)
 
     def test_request_cannot_override_bound_identity(self) -> None:
         for adapter, key in (
+            (CodexAdapter(), "CODEX_HOME"),
             (CodexAdapter(config_root=self.codex_root), "CODEX_HOME"),
             (ClaudeAdapter(config_root=self.claude_root), "CLAUDE_CONFIG_DIR"),
         ):
@@ -205,18 +243,41 @@ class AuthProfileBindingTests(unittest.TestCase):
         self.fake_codex()
         save_global_config(resolve_paths(), GlobalConfig(auth_profiles={
             "codex-2": {"provider": "codex", "config_root": str(self.codex_root)},
+            "codex-3": {"provider": "codex", "config_root": str(self.foreign_codex_root)},
         }))
         engine = OksokoEngine()
-        hold = engine.refresh_quotas(["codex"])["codex"]
-        second = engine.refresh_quotas(["codex-2"])["codex-2"]
+        snapshots = engine.refresh_quotas(["codex", "codex-2", "codex-3"])
+        default, second, foreign = (snapshots[name] for name in ("codex", "codex-2", "codex-3"))
 
-        self.assertTrue(hold.has_provider_denial)
-        self.assertEqual(hold.availability, Availability.EXHAUSTED)
+        self.assertEqual(default.availability, Availability.AVAILABLE)
         self.assertEqual(second.availability, Availability.AVAILABLE)
         self.assertEqual(second.auth_profile, "codex-2")
-        self.assertNotEqual(hold.effective_quota_pool, second.effective_quota_pool)
-        self.assertNotEqual(hold.account_scope, second.account_scope)
-        self.assertEqual(engine.store.list_quota_snapshots(), {"codex": hold, "codex-2": second})
+        self.assertEqual(default.auth_profile, "default")
+        self.assertEqual(foreign.auth_profile, "codex-3")
+        self.assertEqual(
+            [(snap.windows[0].name, snap.windows[0].remaining_pct) for snap in (default, second, foreign)],
+            [("7d", 83), ("7d", 90), ("7d", 2)],
+        )
+        self.assertEqual(len({snap.account_scope for snap in snapshots.values()}), 3)
+        self.assertEqual(engine.store.list_quota_snapshots(), snapshots)
+
+    def test_automatic_codex_selection_under_foreign_home_respects_policy(self) -> None:
+        self.fake_codex()
+        for route_named, allowed, reserves, expected in (
+            (False, ["codex", "codex-2"], {}, "codex"),
+            (True, ["codex"], {}, "codex"),
+            (True, ["codex", "codex-2"], {"codex-2": 95}, "codex"),
+            (True, ["codex", "codex-2"], {}, "codex-2"),
+        ):
+            with self.subTest(route_named=route_named, allowed=allowed, reserves=reserves):
+                save_global_config(resolve_paths(), GlobalConfig(route_named_accounts=route_named, auth_profiles={
+                    "codex-2": {"provider": "codex", "config_root": str(self.codex_root)},
+                }))
+                engine = OksokoEngine()
+                engine.init_project(self.project, allowed_providers=allowed, quota_reserves=reserves)
+                outcome = engine.run_managed_task(project_path=self.project, prompt="Automatic Codex director")
+                self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+                self.assertEqual(outcome.director_provider, expected)
 
     def test_claude_directory_mismatch_fails_closed_without_exposing_email(self) -> None:
         self.fake_claude(reported_root=self.codex_root)

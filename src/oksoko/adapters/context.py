@@ -339,9 +339,8 @@ def inspect_provider_project_paths(
         return
     name = f".{provider}"
     if user_root is None:
-        env_key = {"claude": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}[provider]
         default_root = (home / name).resolve()
-        configured = Path(os.environ.get(env_key, default_root))
+        configured = Path(os.environ.get("CLAUDE_CONFIG_DIR", default_root)) if provider == "claude" else default_root
         if not configured.is_absolute():
             raise ProviderContextError("Relative provider configuration root")
         user_root = configured.resolve()
@@ -1070,7 +1069,7 @@ class NativeContext:
                 isolated_user_root = "CODEX_HOME" in launch_env and user_root != default_root
                 non_home_codex_dirs = {path / ".codex" for path in roots if not (isolated_user_root and path == home)}
                 if isolated_user_root and (
-                    (cwd != Path("/") and user_root.is_relative_to(cwd))
+                    (cwd != cwd.parent and user_root.is_relative_to(cwd))
                     or (resolved_project_root is not None and user_root.is_relative_to(resolved_project_root))
                     or user_root in non_home_codex_dirs
                 ):

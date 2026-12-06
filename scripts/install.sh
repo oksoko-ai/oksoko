@@ -3,13 +3,30 @@
 # Requires no sudo and never modifies existing AI CLI configs, OS services, or foreign binaries.
 set -euo pipefail
 
-if ! PYTHON_BIN="$(python3 -I -B -c '
+PYTHON_BIN=""
+python_diagnostic="No usable Python interpreter was found on PATH."
+# Check every PATH match, including those shadowed by an older python3.
+while IFS= read -r candidate; do
+  if resolved_python="$("${candidate}" -I -B -c '
 import os, sys
-if sys.version_info < (3, 11) or not sys.executable:
+if sys.version_info < (3, 11):
+    raise SystemExit(42)
+if not sys.executable:
     raise SystemExit(1)
 print(os.path.realpath(sys.executable))
-' 2>/dev/null)" || [ ! -x "${PYTHON_BIN}" ]; then
+' 2>/dev/null)"; then
+    if [[ "${resolved_python}" = /* && -f "${resolved_python}" && -x "${resolved_python}" ]]; then
+      PYTHON_BIN="${resolved_python}"
+      break
+    fi
+  elif [ "$?" -eq 42 ]; then
+    python_diagnostic="A Python interpreter on PATH reported a version below 3.11."
+  fi
+done < <(type -aP python3 python3.14 python3.13 python3.12 python3.11 2>/dev/null)
+
+if [ -z "${PYTHON_BIN}" ]; then
   echo "Oksoko requires an executable Python 3.11 or newer" >&2
+  echo "${python_diagnostic}" >&2
   exit 1
 fi
 

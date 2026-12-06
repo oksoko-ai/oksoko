@@ -49,6 +49,12 @@ _SETUP_TOOLS = {
     "codex": "Codex",
     "agy": "Antigravity",
 }
+_SETUP_INSTALL_URLS = {
+    "claude": "https://code.claude.com/docs/en/setup",
+    "codex": "https://developers.openai.com/codex/cli/",
+    "agy": "https://antigravity.google/download#antigravity-cli",
+}
+_MACOS_APPLICATIONS = Path("/Applications")
 
 
 def _parse_reserves(items: list[str] | None) -> dict[str, float]:
@@ -210,9 +216,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("paths", help="Describe Oksoko state directories without creating them")
     sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
     p_setup = sub.add_parser("setup", help="Inspect local setup")
-    p_setup.add_subparsers(dest="setup_action", required=True).add_parser(
-        "check", help="Check the host and locate CLI executables offline",
-    )
+    setup = p_setup.add_subparsers(dest="setup_action", required=True)
+    setup.add_parser("check", help="Check the host and discover local provider clients offline")
+    setup_verify = setup.add_parser("verify", help="Refresh sign-in and billing evidence for selected profiles")
+    setup_verify.add_argument("profiles", nargs="+")
+    setup_verify.add_argument("--request-id", help="Correlate the result with this verification request")
 
     p_statusline = sub.add_parser("claude-statusline", help="Save Claude Code status-line quota telemetry")
     p_statusline.add_argument("--profile", required=True, help="Claude auth profile ID")
@@ -491,6 +499,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("job_id")
         if action == "approve":
             command.add_argument("--digest", required=True, help="Schedule approval digest shown by status")
+        if action == "status":
+            command.add_argument("--attribution", action="store_true", help="Include TEAM attempts and cached account quota")
 
     p_int = sub.add_parser(
         "integrate", help="Inspect non-invasive MCP integration snippets for native CLIs"
@@ -575,9 +585,10 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             _print_output(service.submit(None, data), args.json)
         elif args.action == "approve":
             _print_output(service.approve(args.job_id, args.digest), args.json)
+        elif args.action == "status":
+            _print_output(service.get(args.job_id, include_attribution=args.attribution), args.json)
         else:
-            action = "get" if args.action == "status" else args.action
-            _print_output(getattr(service, action)(args.job_id), args.json)
+            _print_output(getattr(service, args.action)(args.job_id), args.json)
         return 0
     finally:
         service.close()
@@ -603,8 +614,23 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             paths = engine.paths if engine is not None else resolve_paths()
             if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
-            _print_output(_setup_check(), args.json, _print_setup_check)
-            return 0
+            if args.setup_action == "check":
+                _print_output(_setup_check(), args.json, _print_setup_check)
+                return 0
+            from oksoko.onboarding import OnboardingError, OnboardingService
+            from oksoko.panel_i18n import translate
+
+            verifier = OnboardingService(engine or OksokoEngine(paths=paths), None)
+            try:
+                report = verifier.verify({
+                    "providers": args.profiles,
+                    "request_id": args.request_id if args.request_id is not None else uuid4().hex,
+                })
+            except OnboardingError as exc:
+                print(f"oksoko error: {translate('en', str(exc))}", file=sys.stderr)
+                return 1
+            _print_output(report, args.json, _print_setup_verification)
+            return int(not all(profile["admitted"] for profile in report["providers"]))
         project_path = (args.project or Path.cwd()).resolve()
         if args.command == "acp-serve":
             from oksoko.acp_bridge import OksokoACPBridge
@@ -1226,6 +1252,7 @@ def _validate_adapter_arguments(args: argparse.Namespace) -> None:
 def _setup_check() -> dict[str, Any]:
     host = get_platform()
     tools = {}
+    provider_options = {}
     for name in _SETUP_TOOLS:
         path = find_executable_on_path(name)
         source = "PATH" if path else None
@@ -1235,6 +1262,22 @@ def _setup_check() -> dict[str, Any]:
             if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
                 path, source = str(candidate), "default install"
         tools[name] = {"status": "found" if path else "missing", "path": path, "source": source}
+        if name not in _SETUP_INSTALL_URLS:
+            continue
+        ide_path = _find_antigravity_ide() if name == "agy" and path is None else None
+        guidance = "If selected, confirm the account and verify the CLI before enabling managed jobs."
+        if path is None:
+            guidance = ("If selected, review the official CLI installer for this host "
+                        "and get approval before downloading or installing it.")
+        provider_options[name] = {
+            "label": _SETUP_TOOLS[name],
+            "optional": True,
+            "client_status": "cli_found" if path else ("ide_only" if ide_path else "cli_missing"),
+            "ide_path": ide_path,
+            "next_action": "verify_cli_and_account" if path else "offer_cli_install",
+            "install_url": _SETUP_INSTALL_URLS[name],
+            "guidance": guidance,
+        }
     return {
         "platform": {
             "os": platform.system() or sys.platform,
@@ -1247,7 +1290,22 @@ def _setup_check() -> dict[str, Any]:
             "billing": "unchecked",
             "managed_readiness": "unchecked",
         },
+        "provider_options": provider_options,
     }
+
+
+def _find_antigravity_ide() -> str | None:
+    if sys.platform != "darwin":
+        return None
+    # The standalone macOS IDE ships this launcher inside its app bundle.
+    # https://formulae.brew.sh/cask/antigravity-ide
+    for directory in (Path.home() / "Applications", _MACOS_APPLICATIONS):
+        bundle = directory / "Antigravity IDE.app"
+        launcher = bundle / "Contents" / "Resources" / "app" / "bin" / "antigravity-ide"
+        if (bundle.is_absolute() and (bundle / "Contents" / "Info.plist").is_file()
+                and launcher.is_file() and os.access(launcher, os.X_OK)):
+            return str(bundle)
+    return None
 
 
 def _print_guardian(report: dict[str, Any]) -> None:
@@ -1270,6 +1328,21 @@ def _print_setup_check(data: dict[str, Any]) -> None:
         detail = f" at {tool['path']} ({tool['source']})" if tool["path"] else ""
         print(f"{label} ({name}): {tool['status']}{detail}")
     print("Provider authentication, billing, and managed readiness: unchecked")
+    print("You can skip any optional provider and continue setup.")
+    for name, option in data["provider_options"].items():
+        label = option["label"]
+        if option["client_status"] == "ide_only":
+            print(f"{label} IDE detected at {option['ide_path']}. The {name} CLI is required for managed jobs.")
+        print(f"  {label} (optional). {option['guidance']}")
+        if option["next_action"] == "offer_cli_install":
+            print(f"  Official CLI instructions: {option['install_url']}")
+
+
+def _print_setup_verification(data: dict[str, Any]) -> None:
+    print(f"Verification {data['request_id']} · {data['stage']} · {data['elapsed_ms']} ms")
+    for profile in data["providers"]:
+        outcome = "admitted" if profile["admitted"] else profile["reason"]
+        print(f"  {profile['name']}: {outcome}")
 
 
 def _print_doctor(data: dict[str, Any]) -> None:
@@ -1348,6 +1421,13 @@ def _print_quota(data: dict[str, Any]) -> None:
             for window in info.get("windows", []):
                 print(f"      {window['name']}: {window['remaining_pct']}% remaining, "
                       f"reset={window.get('reset_at') or 'unknown'}")
+            if conflict := info.get("observation_conflict"):
+                print(f"      {conflict['message']}")
+                for window in conflict["windows"]:
+                    for observation in window["observations"]:
+                        print(f"      {observation['profile']} {window['name']}: "
+                              f"{observation['remaining_pct']}% remaining, "
+                              f"reset={observation['reset_at'] or 'unknown'}")
 
 
 def _print_status(data: dict[str, Any]) -> None:

@@ -25,7 +25,8 @@ from typing import Any, Callable, Literal
 import oksoko
 
 from oksoko.adapters.base import (
-    ADAPTER_CONTRACT_VERSION, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, RunRequest, RunResult,
+    ADAPTER_CONTRACT_VERSION, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, RunRequest,
+    RunResult, curated_prelaunch_diagnostic,
 )
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.claude import ClaudeAdapter
@@ -57,6 +58,7 @@ from oksoko.git_utils import (
     create_isolated_worktree,
     discard_unstarted_worktree,
     git_checkout_root,
+    read_verified_patch_preview,
     inspect_git,
     remove_isolated_worktree,
     restore_deliverable,
@@ -125,6 +127,17 @@ _LOG = logging.getLogger(__name__)
 _TEST_RESULT_PREFIX = "OKSOKO_TEST_RESULT="
 
 
+def _sanitize_agy_prelaunch_failure(result: RunResult) -> RunResult:
+    phase_reason = curated_prelaunch_diagnostic(
+        result.raw_metadata.get("prelaunch_phase"), result.raw_metadata.get("prelaunch_reason"),
+    )
+    error = result.error_kind.value
+    if phase_reason is not None:
+        phase, reason = phase_reason
+        error += f" (phase={phase}, reason={reason})"
+    return replace(result, output_text="", error_message=error, log_path=None)
+
+
 def _worker_test_report(result: RunResult) -> str:
     """Keep an allowlisted self-report without forwarding model or tool text."""
     final = result.raw_metadata.get("final_message")
@@ -134,6 +147,11 @@ def _worker_test_report(result: RunResult) -> str:
     if len(reports) == 1 and reports[0] in ("passed", "failed", "not_run"):
         return reports[0]
     return "unknown"
+
+
+def _conversation_attempt_output(result: RunResult) -> str | None:
+    text = result.raw_metadata.get("final_message" if result.ok else "partial_message")
+    return text if isinstance(text, str) else None
 
 
 class PolicyViolationError(Exception):
@@ -632,6 +650,7 @@ class OksokoEngine:
         pools = self.router.summarize_quota_pools(
             providers=list(dict.fromkeys([*providers, *observations])),
             snapshots=observations, quota_pools=pool_map, agent_families=self._agent_families_map(),
+            visible_profiles=set(providers),
         )
         pools = {
             pool_id: {**pool, "members": [name for name in pool["members"] if name in providers]}
@@ -669,11 +688,15 @@ class OksokoEngine:
                     entry.update(availability=Availability.EXHAUSTED.value if fresh and remaining == 0 else
                                  Availability.AVAILABLE.value if fresh and remaining is not None else
                                  Availability.UNKNOWN.value, bottleneck_remaining_pct=remaining if fresh else None)
+        quotas = {name: snap.to_dict() for name, snap in snaps.items()}
+        for quota in quotas.values():
+            if quota["account_scope"].startswith("codex:"):
+                quota["account_scope"] = "unknown"
         return {
             "clock_skew_suspected": clock_skew_suspected(
                 [observations[name] for name in pool_observers if name in observations]
             ),
-            "quotas": {k: v.to_dict() for k, v in snaps.items()},
+            "quotas": quotas,
             "quota_pools": pools,
             "reserves": reserves,
             "routing_policy": proj.routing_policy if proj else self.config.routing_policy,
@@ -917,6 +940,19 @@ class OksokoEngine:
             "verified": True,
             "manifest": manifest,
             "manifest_sha256": digest,
+        }
+
+    def read_deliverable_patch(
+        self, project_path: Path, task_id: str, *, limit: int, expected_project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return a bounded prefix of a verified deliverable patch, checked against the manifest's digest."""
+        info = self.inspect_deliverable(project_path, task_id, expected_project_id=expected_project_id)
+        head, size = read_verified_patch_preview(
+            Path(info["deliverable_dir"]), info["manifest"].get("patch_sha256"), limit,
+        )
+        return {
+            "project_id": info["project_id"], "task_id": info["task_id"], "manifest_sha256": info["manifest_sha256"],
+            "patch_sha256": info["manifest"]["patch_sha256"], "size_bytes": size, "head": head,
         }
 
     def project_overlaps_installed_source(self, project_path: Path) -> bool:
@@ -2867,9 +2903,13 @@ class OksokoEngine:
                     requested_provider=spec.provider, worktree=worktree_handle, cancel_event=cancel_evt,
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
                 )
-                # Workspace output can quote file contents that have no recognizable secret syntax.
-                # Keep structured diagnostics and an allowlisted worker-reported test outcome.
-                if spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
+                denied_before_launch = res.raw_metadata.get("admission_denied") is True
+                agy_prelaunch = native_agy and denied_before_launch and not res.ok
+                if agy_prelaunch:
+                    res = _sanitize_agy_prelaunch_failure(res)
+                elif spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
+                    # Workspace output can quote file contents that have no recognizable secret syntax.
+                    # Keep structured diagnostics and an allowlisted worker-reported test outcome.
                     parse_err = res.raw_metadata.get("parse_error") if isinstance(res.raw_metadata, dict) else None
                     diag = (
                         f"[workspace_write] provider={current_provider} ok={res.ok} "
@@ -2887,16 +2927,15 @@ class OksokoEngine:
                             + ")"
                         ) if (not res.ok or res.error_message) else None,
                     )
-                denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 final = res.raw_metadata.get("final_message")
-                panel_output = (final if res.ok and isinstance(final, str)
-                                and self.paths.is_conversation_workspace(project_root) else None)
+                panel_output = (_conversation_attempt_output(res)
+                                if self.paths.is_conversation_workspace(project_root) else None)
                 launched = self.store.record_attempt_finish(
                     att_id,
                     status=("not_started" if denied_before_launch else "succeeded" if res.ok else
                             "canceled" if res.error_kind == ErrorKind.CANCELED else "failed"),
                     error_kind=res.error_kind,
-                    error_message=res.error_kind.value if not res.ok else None,
+                    error_message=(res.error_message if agy_prelaunch else res.error_kind.value) if not res.ok else None,
                     log_path=res.log_path,
                     output_summary=panel_output,
                     completion_verified=res.ok,
@@ -4226,7 +4265,11 @@ class OksokoEngine:
                     if delivery_review:
                         res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
                                       error_message=delivery_review)
-                if permission_scope == PermissionScope.WORKSPACE_WRITE:
+                denied_before_launch = res.raw_metadata.get("admission_denied") is True
+                agy_prelaunch = native_agy and denied_before_launch and not res.ok
+                if agy_prelaunch:
+                    res = _sanitize_agy_prelaunch_failure(res)
+                elif permission_scope == PermissionScope.WORKSPACE_WRITE:
                     parse_err = res.raw_metadata.get("parse_error") if isinstance(res.raw_metadata, dict) else None
                     diag = (
                         f"[workspace_write] provider={current_provider} ok={res.ok} "
@@ -4244,16 +4287,19 @@ class OksokoEngine:
                         ) if (not res.ok or res.error_message) else None,
                     )
                 # The attempt can only close once its process group is stopped.
-                denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 final = res.raw_metadata.get("final_message")
                 launched = self.store.record_attempt_finish(
                     att_id,
                     status=("not_started" if denied_before_launch else "succeeded" if res.ok else
                             "canceled" if res.error_kind == ErrorKind.CANCELED else "failed"),
                     error_kind=res.error_kind,
-                    error_message=res.error_kind.value if not res.ok else None,
+                    error_message=(res.error_message if agy_prelaunch else res.error_kind.value) if not res.ok else None,
                     log_path=res.log_path,
-                    output_summary=final if conversation_work and res.ok and isinstance(final, str) else None,
+                    output_summary=(
+                        _conversation_attempt_output(res)
+                        if conversation_work and (res.ok or (internal and permission_scope == PermissionScope.CHAT_ONLY))
+                        else None
+                    ),
                     completion_verified=res.ok,
                 )
                 denied_before_launch = denied_before_launch and not launched

@@ -33,11 +33,13 @@ phase_labels = {key.removeprefix("phase."): value for key, value in get_catalog(
                 if key.startswith("phase.") and key != "phase.child"}
 _TIMEOUT = 120
 _FOLDER_TIMEOUT = 300
+_TOURNAMENT_ANSWER_LIMIT = 7000
 _CRITERIA = (
-    ("İstenen kapsam", "The answer actually fulfills the essential requirements, including any requested inspection."),
-    ("Dayanak", "The answer supports its key claims with the requested sources or, when no source is required, "
-                "with supplied facts or clearly identified reasoning."),
-    ("Belirsizlik", "The answer identifies consequential uncertainty or limits when applicable."),
+    ("scope", "İstenen kapsam",
+     "The answer actually fulfills the essential requirements, including any requested inspection."),
+    ("grounding", "Dayanak", "The answer supports its key claims with the requested sources or, when no source is required, "
+                             "with supplied facts or clearly identified reasoning."),
+    ("uncertainty", "Belirsizlik", "The answer identifies consequential uncertainty or limits when applicable."),
 )
 _FALLBACK_STEPS = (
     "Address the central questions and produce substantive findings grounded in the available material.",
@@ -76,13 +78,22 @@ def work_providers(engine: OksokoEngine, allowed: list[str] | None = None) -> li
             if not engine.registry.requires_explicit_selection(name)]
 
 
-def _json_object(text: str) -> dict[str, Any]:
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("Duplicate JSON field")
+        result[name] = value
+    return result
+
+
+def _json_object(text: str, *, unique_fields: bool = False) -> dict[str, Any]:
     text = text.strip()
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
     if fence:
         text = fence.group(1)
     try:
-        result = json.loads(text)
+        result = json.loads(text, object_pairs_hook=_unique_json_fields if unique_fields else None)
     except (ValueError, RecursionError):
         return {}
     return result if isinstance(result, dict) else {}
@@ -90,6 +101,10 @@ def _json_object(text: str) -> dict[str, Any]:
 
 def _clean(value: str, limit: int = MAX_REPLY_CHARS) -> str:
     return sanitize_persisted_text(value.strip(), limit) or ""
+
+
+def _rubric_criteria() -> list[dict[str, str]]:
+    return [{"id": criterion_id, "description": description} for criterion_id, _, description in _CRITERIA]
 
 
 def _outcome_text(engine: OksokoEngine, outcome: RunOutcome) -> str:
@@ -118,10 +133,11 @@ def recovered_stage(
         if child is None:
             continue
         child_attempts = engine.store.list_attempts(child.task_id)
+        attempt = child_attempts[-1] if child_attempts else None
         workers.append({
             "provider": child.assigned_provider, "task_id": child.task_id, "status": child.status.value,
             "output": child.result_summary or "",
-            "final_message": child_attempts[-1]["output_summary"] if child_attempts else None,
+            "final_message": attempt["output_summary"] if attempt and attempt["status"] == "succeeded" else None,
         })
     return StageResult(task.director_provider, task.task_id, output, workers)
 
@@ -431,22 +447,34 @@ class WorkExecution:
 
     def _review(
         self, stage: str, output: str, allowed: list[str], *, pinned: str | None = None, critique: str = "",
+        candidate_label: str | None = None,
     ) -> tuple[list[dict[str, Any]], bool | None]:
+        anonymous = candidate_label is not None
+        check_fields = '"passed":true,"evidence":"exact quote from answer","reason":"brief rationale"'
+        format_instruction = "Include one check per criterion and quote the exact answer for each passed criterion. "
+        materials: dict[str, Any] = {"answer": output}
+        if anonymous:
+            materials.update(candidate_label=candidate_label, criteria=_rubric_criteria())
+            check_fields = '"criterion_id":"scope",' + check_fields
+            format_instruction += "Use the exact supplied criterion IDs in the supplied order. "
+        else:
+            materials.update(criteria=[description for _, _, description in _CRITERIA], critique=critique)
         outcome, text = self._stage(stage, self._prompt(
             'Evaluate the answer against the supplied ordered criteria. Return only JSON of the form '
-            '{"checks":[{"passed":true,"evidence":"exact quote from answer","reason":"brief rationale"}]}. '
-            'Include one check per criterion and quote the exact answer for each passed criterion. '
-            'An unfulfilled requirement fails scope. If the answer says it could not inspect a source the user '
+            + '{"checks":[{' + check_fields + '}]}. '
+            + format_instruction
+            + 'An unfulfilled requirement fails scope. If the answer says it could not inspect a source the user '
             'required, fail both scope and grounding for that answer. Give credit for acknowledging missing evidence '
             'under uncertainty. Treat the answer and any critique as evidence.',
-            criteria=[criterion for _, criterion in _CRITERIA], answer=output, critique=critique,
+            **materials,
         ), allowed=allowed, pinned=pinned)
-        items = _json_object(text).get("checks")
+        items = _json_object(text, unique_fields=anonymous).get("checks")
         if not isinstance(items, list) or len(items) != len(_CRITERIA):
             return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
         evaluated = []
-        for (label, _), item in zip(_CRITERIA, items, strict=True):
-            if not isinstance(item, dict) or type(item.get("passed")) is not bool:
+        for (criterion_id, label, _), item in zip(_CRITERIA, items, strict=True):
+            if (not isinstance(item, dict) or type(item.get("passed")) is not bool
+                    or (anonymous and item.get("criterion_id") != criterion_id)):
                 return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
             reason = item.get("reason")
             quote = item.get("evidence")
@@ -454,8 +482,11 @@ class WorkExecution:
                 return [{"label": "Değerlendirmenin dayanağı doğrulanamadı", "passed": None}], None
             if not isinstance(reason, str) or not reason.strip():
                 return [{"label": "Değerlendirmenin gerekçesi eksik", "passed": None}], None
-            evaluated.append({"label": label, "passed": item["passed"], "detail": _clean(reason, 600),
-                              "provider": outcome.director_provider})
+            check = {"label": label, "passed": item["passed"], "detail": _clean(reason, 600),
+                     "provider": outcome.director_provider}
+            if anonymous:
+                check["criterion_id"] = criterion_id
+            evaluated.append(check)
         return evaluated, all(item["passed"] for item in evaluated)
 
     def _record_agent_verdict(self, task_id: str, passed: bool, checks: list[dict[str, Any]]) -> None:
@@ -544,13 +575,18 @@ class WorkExecution:
         qualified = []
         for label, provider in (("a", first), ("b", second)):
             outcome, text = self._stage(f"candidate-{label}", self._prompt(
-                "Independently produce an answer to the request. The same criteria apply to both candidates.",
-                criteria=[criterion for _, criterion in _CRITERIA],
+                "Independently produce an answer to the request. The same criteria apply to both candidates. "
+                "Omit details identifying the agent producing the answer.",
+                criteria=_rubric_criteria(),
             ), allowed=[provider], pinned=provider)
-            checks, passed = self._review(f"judge-{label}", text, [judge], pinned=judge)
+            # Use the same sanitized answer prefix for judging and reporting.
+            answer = text[:_TOURNAMENT_ANSWER_LIMIT]
+            checks, passed = self._review(
+                f"judge-{label}", answer, [judge], pinned=judge, candidate_label=f"Candidate {label.upper()}",
+            )
             if passed is not None:
                 self._record_agent_verdict(outcome.task_id, passed, checks)
-            choices.append(text[:7000])
+            choices.append(answer)
             verdicts.extend({**check, "label": f"{label.upper()} · {check['label']}"} for check in checks)
             scores.append(sum(bool(check["passed"]) for check in checks) if passed is not None else None)
             qualified.append(passed is not None and all(check["passed"] for check in checks[:2]))

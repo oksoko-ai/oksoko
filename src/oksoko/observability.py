@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from oksoko.adapters.base import curated_prelaunch_diagnostic
 from oksoko.models import Role, TaskRecord, parse_iso
 from oksoko.runner import open_private_text
 from oksoko.security import redact_data
@@ -50,8 +51,8 @@ EVENT_CATALOG = {
     "project.registered": "A project was registered.",
     "queue.auto_resume_skipped": "The automatic queue resume was skipped.",
     "quota.manual_recovered": "Operator cleared runtime quota exhaustion after live verification.",
-    "quota.proactive_soft_stop": "Usable capacity reached the proactive soft-stop threshold.",
-    "quota.proactive_warn": "Usable capacity reached the proactive warning threshold.",
+    "quota.proactive_soft_stop": "Advisory low-quota warning. Quota reserves and holds govern admission.",
+    "quota.proactive_warn": "Advisory quota warning. Usable capacity reached the warning threshold.",
     "quota.updated": "A quota observation was recorded.",
     "recovery.delivery_review": "Recovery requires manual review of delivery evidence.",
     "recovery.orphan_task_skipped": "An orphan task could not be safely reconciled.",
@@ -167,6 +168,7 @@ def _attempt_details(
             _timestamp(event["created_at"]) < _timestamp(attempt["started_at"]))
     ), None)
     return {
+        **_prelaunch_fields(attempt),
         **{key: attempt[key] for key in (
             "attempt_id", "task_id", "session_id", "provider", "attempt_number", "pid", "pgid",
             "status", "error_kind", "error_message", "log_path", "started_at", "finished_at",
@@ -275,6 +277,19 @@ def build_timeline(store: StateStore, project_id: str, task_id: str) -> dict[str
     })
 
 
+def _prelaunch_fields(attempt: dict[str, Any]) -> dict[str, str]:
+    if attempt["status"] != "not_started" or attempt["launch_authorized"]:
+        return {}
+    message = attempt["error_message"]
+    prefix = f"{attempt['error_kind']} (phase="
+    if not isinstance(message, str) or not message.startswith(prefix) or not message.endswith(")"):
+        return {}
+    phase, _, reason = message[len(prefix):-1].partition(", reason=")
+    if curated_prelaunch_diagnostic(phase, reason) is None:
+        return {}
+    return {"prelaunch_phase": phase, "prelaunch_reason": reason}
+
+
 def format_timeline(timeline: dict[str, Any]) -> str:
     """Render a redacted timeline for operators."""
     task = timeline["task"]
@@ -293,6 +308,10 @@ def format_timeline(timeline: dict[str, Any]) -> str:
                 details += f"  {data['duration_seconds']:g}s"
             if data["error_kind"] != "none":
                 details += f"  {data['error_kind']}"
+                diagnostic = curated_prelaunch_diagnostic(data.get("prelaunch_phase"), data.get("prelaunch_reason"))
+                if diagnostic is not None and data["status"] == "not_started":
+                    phase, reason = diagnostic
+                    details += f"  phase={phase} reason={reason}"
             for key in ("auth_profile", "model", "effort", "pid", "pgid", "log_path"):
                 if data[key] is not None:
                     details += f"  {key}={data[key]}"

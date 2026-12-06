@@ -481,7 +481,11 @@ class CodexAdapter(BaseAdapter):
     def strip_env_keys(self, allow_paid_api_fallback: bool) -> tuple[str, ...]:
         if allow_paid_api_fallback:
             return ()
-        return ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+        keys = ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL")
+        if self.config_root is None:
+            # An interactive session's home is not the built-in Oksoko profile.
+            return (*keys, "CODEX_HOME")
+        return keys
 
     def discover(self) -> AdapterDiscovery:
         return self.discover_for(Path("/"))
@@ -601,14 +605,24 @@ class CodexAdapter(BaseAdapter):
             err_kind = ErrorKind.PROCESS_ERROR
             metadata["parse_error"] = "Missing or invalid Codex turn completion"
 
-        if isinstance(final := summary.metadata.get("final_message"), str) and final:
-            metadata["final_message"] = final
         if (tokens := summary.metadata.get("usage_tokens")) is not None:
             metadata["usage_tokens"] = tokens
         output_text = summary.text or proc.stdout.strip()
         evidence_text = terminal_error or f"{proc.stderr}\n{output_text}"
         retry_after = extract_retry_after_seconds(evidence_text) if err_kind == ErrorKind.QUOTA_EXHAUSTED else None
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
+        if isinstance(message := summary.metadata.get("final_message"), str) and message:
+            if ok:
+                metadata["final_message"] = message
+            elif err_kind in (ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
+                # Codex can report a websocket idle failure as a generic process error.
+                diagnostic = (terminal_error or proc.stderr).strip().lower()
+                if diagnostic and (err_kind == ErrorKind.NETWORK_ERROR
+                                   or "stream disconnected before completion" in diagnostic
+                                   or ("websocket" in diagnostic and any(
+                                       word in diagnostic for word in ("idle", "connection", "closed", "ended")
+                                   ))):
+                    metadata["partial_message"] = message
         err_msg = None if ok else sanitize_persisted_text(
             terminal_error or proc.stderr.strip() or output_text or f"exit code {proc.returncode}"
         )

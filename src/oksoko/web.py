@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import hmac
 import html
 import http.server
@@ -38,7 +39,7 @@ from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
     normalize_language, normalize_ui_mode, translate, translate_service_text,
 )
-from oksoko.security import redact_data, sanitize_persisted_text
+from oksoko.security import redact_data, redact_secrets, sanitize_persisted_text
 from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.web_ui import PANEL_ASSETS
@@ -66,6 +67,9 @@ WRITE_WORKER_NOTE = (
     "owner, and generated or sensitive files block the deliverable."
 )
 RECENT_LIMIT = 25
+PREVIEW_BYTES = 65_536
+PREVIEW_LINE_CHARS = 400
+PREVIEW_LINES = 1_500
 OPEN_STATUSES = [TaskStatus.PENDING, TaskStatus.LEASED, TaskStatus.RUNNING,
                  TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED, TaskStatus.NEEDS_REVIEW]
 PROVIDER_REFUSAL_KEYS = {
@@ -78,6 +82,7 @@ CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})(/messages|/work)?")
 WORK_PATH = re.compile(r"/api/work/([0-9a-f]{32})(/(?:cancel|resume|approve|review|share|share/confirm))?")
 TRACE_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/trace")
 DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?")
+DELIVERABLE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/preview")
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
 ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/verify", "/api/onboarding/plan", "/api/onboarding/complete"}
@@ -185,6 +190,48 @@ def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
         "diff_summary": {"added": counts["A"], "modified": counts["M"], "deleted": counts["D"]},
     })
     return payload
+
+
+_PREVIEW_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩﻿]")
+_PREVIEW_META = ("+++", "---", "diff ", "index ", "new file", "deleted file", "similarity", "rename ", "old mode", "new mode")
+
+
+def _preview_lines(head: bytes, size: int) -> dict[str, Any]:
+    """Format digest-verified patch bytes as sanitized text lines, or report why no text is shown."""
+    truncated = size > len(head)
+    if b"\0" in head:
+        return {"binary": True, "truncated": truncated, "lines": []}
+    try:
+        text = codecs.getincrementaldecoder("utf-8")("strict").decode(head, final=not truncated)
+    except UnicodeDecodeError:
+        return {"binary": True, "truncated": truncated, "lines": []}
+    if truncated:
+        text = text[: text.rfind("\n") + 1]
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if any(line == "GIT binary patch" or (line.startswith("Binary files ") and line.endswith(" differ"))
+           for line in text.split("\n")):
+        return {"binary": True, "truncated": truncated, "lines": []}
+    clean = redact_secrets(text)
+    raw_lines = clean.removesuffix("\n").split("\n") if clean else []
+    truncated = truncated or len(raw_lines) > PREVIEW_LINES
+    lines = []
+    for raw in raw_lines[:PREVIEW_LINES]:
+        if raw.startswith("@@"):
+            kind = "hunk"
+        elif raw.startswith(_PREVIEW_META):
+            kind = "meta"
+        elif raw.startswith("+"):
+            kind = "add"
+        elif raw.startswith("-"):
+            kind = "del"
+        else:
+            kind = "ctx"
+        shown = _PREVIEW_CONTROLS.sub("�", raw.replace("\t", "    "))
+        entry: dict[str, Any] = {"kind": kind, "text": shown[:PREVIEW_LINE_CHARS]}
+        if len(shown) > PREVIEW_LINE_CHARS:
+            entry["clipped"] = True
+        lines.append(entry)
+    return {"binary": False, "truncated": truncated, "lines": lines}
 
 
 def _delivery_applied(engine: OksokoEngine, project: ProjectRecord, item: dict[str, Any]) -> bool:
@@ -389,11 +436,11 @@ class PanelJobs:
                 Role.DIRECTOR, PermissionScope.READ_ONLY if project else PermissionScope.CHAT_ONLY,
             ),
         )
-        windows_by_pool: dict[str, list[dict[str, Any]]] = {
-            name: [] for name in engine.router.summarize_quota_pools(
-                providers=providers, snapshots=snapshots, quota_pools=pools, now=now,
-            )
-        }
+        pool_summaries = engine.router.summarize_quota_pools(
+            providers=providers, snapshots=snapshots, quota_pools=pools,
+            agent_families=engine._agent_families_map(), now=now,
+        )
+        windows_by_pool: dict[str, list[dict[str, Any]]] = {name: [] for name in pool_summaries}
         for name, snapshot in snapshots.items():
             if not snapshot.is_fresh(now):
                 continue
@@ -408,6 +455,7 @@ class PanelJobs:
         return {
             "eligible_agents": [_text(item["provider"]) for item in decision.candidates if item["eligible"]],
             "routing_policy": policy.value,
+            "codex_quota_conflict": any(pool.get("observation_conflict") for pool in pool_summaries.values()),
             "quota_pools": [{"name": _text(name), "windows": windows} for name, windows in windows_by_pool.items()],
         }
 
@@ -605,6 +653,23 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             payload["applied"] = _delivery_applied(engine, project, payload)
         return {"project_id": project.project_id, **payload}
 
+    def _preview_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        try:
+            item = engine.read_deliverable_patch(
+                Path(project.canonical_path), task_id, limit=PREVIEW_BYTES, expected_project_id=project.project_id,
+            )
+        except (StoreError, PolicyViolationError) as exc:
+            raise RequestError(404, "error.deliverable_missing") from exc
+        except (GitError, OSError, ValueError) as exc:
+            raise RequestError(409, "error.deliverable_unverified") from exc
+        return {
+            "project_id": item["project_id"], "task_id": _text(item["task_id"]),
+            "manifest_sha256": item["manifest_sha256"], "patch_sha256": item["patch_sha256"],
+            "size_bytes": item["size_bytes"], "limit_bytes": PREVIEW_BYTES, "limit_lines": PREVIEW_LINES,
+            **_preview_lines(item["head"], item["size_bytes"]),
+        }
+
     def _apply_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
         data = self._read_json()
         digest = data.get("manifest_sha256")
@@ -731,11 +796,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET":
                 return 200, {"jobs": service.list()}
             return self._submit_work(None)
-        match = WORK_PATH.fullmatch(self.path)
-        if match is None:
+        attribution = self.command == "GET" and self.path == target.path + "?include=attribution"
+        match = WORK_PATH.fullmatch(target.path if attribution else self.path)
+        if match is None or (attribution and match[2] is not None):
             raise RequestError(404, "error.job_missing")
         key, action = match.groups()
         if self.command == "GET" and action is None:
+            if attribution:
+                job = service.get(key, include_attribution=True)
+                return 200, {"attribution": job["attribution"]}
             return 200, {"job": service.get(key)}
         if self.command == "POST" and action:
             data = self._read_json()
@@ -823,6 +892,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     raise RequestError(405, "error.method")
                 project = self._project(unquote(apply[1]))
                 self._json(200, self._apply_delivery(project, unquote(apply[2])))
+                return
+            if preview := DELIVERABLE_PREVIEW_PATH.fullmatch(path):
+                if self.command != "GET":
+                    raise RequestError(405, "error.method")
+                project = self._project(unquote(preview[1]))
+                self._json(200, self._preview_delivery(project, unquote(preview[2])))
                 return
             if delivery := DELIVERABLES_PATH.fullmatch(path):
                 if self.command != "GET":

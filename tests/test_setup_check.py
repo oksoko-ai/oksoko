@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import platform
@@ -11,8 +12,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
+from oksoko.cli import _print_setup_check, _setup_check
 from oksoko.config import resolve_paths
 
 
@@ -83,13 +87,89 @@ class SetupCheckTests(unittest.TestCase):
         self.assertEqual(report["provider_checks"], {
             "authentication": "unchecked", "billing": "unchecked", "managed_readiness": "unchecked",
         })
+        options = report["provider_options"]
+        self.assertEqual(set(options), {"claude", "codex", "agy"})
+        self.assertTrue(all(option["optional"] for option in options.values()))
+        self.assertEqual(options["claude"]["client_status"], "cli_found")
+        self.assertEqual(options["claude"]["next_action"], "verify_cli_and_account")
+        self.assertEqual(options["codex"]["client_status"], "cli_missing")
+        self.assertEqual(options["codex"]["next_action"], "offer_cli_install")
+        self.assertEqual(options["codex"]["install_url"], "https://developers.openai.com/codex/cli/")
+        self.assertIn("get approval", options["codex"]["guidance"])
         human = self.run_setup()
         self.assertEqual(human.returncode, 0, human.stderr)
         self.assertIn("Codex (codex): missing", human.stdout)
         self.assertIn("Provider authentication, billing, and managed readiness: unchecked", human.stdout)
+        self.assertIn("You can skip any optional provider and continue setup.", human.stdout)
+        self.assertIn("Official CLI instructions: https://developers.openai.com/codex/cli/", human.stdout)
         self.assertEqual(set(self.root.rglob("*")), original_paths)
         self.assertFalse(self.state.exists())
         self.assertFalse((self.root / "trap-invoked").exists())
+
+    def test_macos_antigravity_ide_requires_bundle_artifacts_and_defers_to_cli(self) -> None:
+        system_apps = self.root / "Applications"
+        bundle = system_apps / "Antigravity IDE.app"
+        launcher = bundle / "Contents" / "Resources" / "app" / "bin" / "antigravity-ide"
+        launcher.parent.mkdir(parents=True)
+        (bundle / "Contents" / "Info.plist").touch()
+        # The newer Antigravity desktop app has a different bundle and purpose.
+        other_app = self.home / "Applications" / "Antigravity.app" / "Contents"
+        other_app.mkdir(parents=True)
+        (other_app / "Info.plist").touch()
+        with (
+            patch("oksoko.cli.sys.platform", "darwin"),
+            patch("oksoko.cli._MACOS_APPLICATIONS", system_apps),
+            patch.object(Path, "home", return_value=self.home),
+            patch("oksoko.cli.find_executable_on_path", return_value=None) as find_cli,
+        ):
+            option = _setup_check()["provider_options"]["agy"]
+            self.assertEqual(option["client_status"], "cli_missing")
+            self.assertIsNone(option["ide_path"])
+            self.trap(launcher)
+
+            with patch.object(Path, "open", side_effect=AssertionError("setup opened a file")):
+                report = _setup_check()
+            self.assertEqual(report["tools"]["agy"], {"status": "missing", "path": None, "source": None})
+            option = report["provider_options"]["agy"]
+            self.assertEqual(option["client_status"], "ide_only")
+            self.assertEqual(option["ide_path"], str(bundle))
+            self.assertEqual(option["next_action"], "offer_cli_install")
+            self.assertEqual(option["install_url"], "https://antigravity.google/download#antigravity-cli")
+            with redirect_stdout(io.StringIO()) as stream:
+                _print_setup_check(report)
+            self.assertIn(f"Antigravity IDE detected at {bundle}.", stream.getvalue())
+            self.assertIn("The agy CLI is required for managed jobs.", stream.getvalue())
+
+            user_bundle = self.home / "Applications" / bundle.name
+            shutil.copytree(bundle, user_bundle)
+            self.assertEqual(_setup_check()["provider_options"]["agy"]["ide_path"], str(user_bundle))
+
+            agy = self.bin_dir / "agy"
+            self.trap(agy)
+            find_cli.side_effect = lambda name: str(agy) if name == "agy" else None
+            report = _setup_check()
+            self.assertEqual(report["tools"]["agy"], {"status": "found", "path": str(agy), "source": "PATH"})
+            self.assertEqual(report["provider_options"]["agy"]["client_status"], "cli_found")
+            self.assertIsNone(report["provider_options"]["agy"]["ide_path"])
+
+    def test_claude_only_setup_still_offers_both_optional_cli_installations(self) -> None:
+        with (
+            patch("oksoko.cli.sys.platform", "linux"),
+            patch.object(Path, "home", return_value=self.home),
+            patch("oksoko.cli.find_executable_on_path") as find_cli,
+        ):
+            claude = self.bin_dir / "claude"
+            self.trap(claude)
+            find_cli.side_effect = lambda name: str(claude) if name == "claude" else None
+            options = _setup_check()["provider_options"]
+        self.assertEqual(options["claude"]["client_status"], "cli_found")
+        for provider in ("codex", "agy"):
+            with self.subTest(provider=provider):
+                self.assertTrue(options[provider]["optional"])
+                self.assertEqual(options[provider]["client_status"], "cli_missing")
+                self.assertEqual(options[provider]["next_action"], "offer_cli_install")
+                self.assertIsNone(options[provider]["ide_path"])
+        self.assertFalse(self.state.exists())
 
     def test_managed_worker_is_rejected_without_creating_state(self) -> None:
         result = self.run_setup("--json", OKSOKO_MANAGED_ROLE="worker")

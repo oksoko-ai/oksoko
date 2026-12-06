@@ -1,5 +1,7 @@
 """Offline installer wrapper guarantees with special-character paths."""
 
+import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,6 +12,69 @@ from tempfile import TemporaryDirectory
 
 from installer_fixture import installer_path
 from oksoko import __version__
+
+
+class PythonDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.first_bin = root / "first bin"
+        self.second_bin = root / "second bin"
+        home = root / "home"
+        for directory in (self.first_bin, self.second_bin, home):
+            directory.mkdir()
+        self.env = {"HOME": str(home), "TMPDIR": str(root),
+                    "PATH": os.pathsep.join(map(str, (self.first_bin, self.second_bin)))}
+        self.bash = shutil.which("bash")
+        self.installer = Path(__file__).resolve().parents[1] / "scripts/install.sh"
+        self.python = Path(sys.executable).resolve(strict=True)
+        self.wrapper = home / ".local/bin/oksoko"
+
+    def add_outdated_python(self):
+        executable = self.first_bin / "python3"
+        executable.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(str(self.python))} "$1" "$2" "$3" '
+            "'import sys; sys.version_info = (3, 10); '\"$4\"\n"
+        )
+        executable.chmod(0o755)
+
+    def run_installer(self):
+        return subprocess.run([self.bash, str(self.installer)], env=self.env,
+                              capture_output=True, text=True, timeout=10)
+
+    def test_skips_outdated_python_for_supported_path_candidates(self):
+        self.add_outdated_python()
+        for utility in ("dirname", "mkdir", "sed", "mktemp", "chmod", "mv", "rm"):
+            (self.second_bin / utility).symlink_to(shutil.which(utility))
+        for name in ("python3", "python3.11", "python3.14"):
+            with self.subTest(candidate=name):
+                candidate = self.second_bin / name
+                candidate.symlink_to(self.python)
+                try:
+                    result = self.run_installer()
+                finally:
+                    candidate.unlink()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"exec {shlex.quote(str(self.python))} -I -B -c",
+                              self.wrapper.read_text())
+                version = subprocess.run([str(self.wrapper), "--version"],
+                                         env={**self.env, "PATH": ""}, check=True,
+                                         capture_output=True, text=True, timeout=10)
+                self.assertEqual(version.stdout.strip(), f"oksoko {__version__}")
+
+    def test_missing_python_exits_before_creating_state(self):
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Oksoko requires an executable Python 3.11 or newer", result.stderr)
+        self.assertIn("No usable Python interpreter was found on PATH", result.stderr)
+        self.assertEqual(list(Path(self.env["HOME"]).iterdir()), [])
+
+    def test_outdated_python_exits_before_creating_state(self):
+        self.add_outdated_python()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Oksoko requires an executable Python 3.11 or newer", result.stderr)
+        self.assertIn("reported a version below 3.11", result.stderr)
+        self.assertEqual(list(Path(self.env["HOME"]).iterdir()), [])
 
 
 class WrapperTests(unittest.TestCase):

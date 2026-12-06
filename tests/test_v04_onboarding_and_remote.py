@@ -10,7 +10,10 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -21,7 +24,7 @@ from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
 from oksoko.chat_ui import CHAT_ASSETS
-from oksoko.cli import build_parser
+from oksoko.cli import build_parser, main as cli_main
 from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine
 from oksoko.models import WorkspaceType, utc_now_iso
@@ -116,7 +119,8 @@ class OnboardingTests(PanelHarness):
         code, status, headers = self.request("GET", STATUS)
         self.assertEqual(code, 200, status)
         self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(set(status["setup_check"]), {"platform", "tools", "provider_checks"})
+        self.assertEqual(set(status["setup_check"]), {"platform", "tools", "provider_checks", "provider_options"})
+        self.assertEqual(set(status["setup_check"]["provider_options"]), {"claude", "codex", "agy"})
         self.assertEqual(status["setup_check"]["provider_checks"]["authentication"], "unchecked")
         providers = {item["name"]: item for item in status["providers"]}
         self.assertEqual(providers["fixture"]["reason"], "billing_unverified")
@@ -312,6 +316,157 @@ class OnboardingTests(PanelHarness):
             discovery.assert_called_once_with()
         self.assertEqual(len(self.plan({"providers": ["paid", "unverified", "fixture"]})["blockers"]), 3)
         self.assertEqual(self.snapshot(), before)
+
+    def test_cli_verification_refreshes_only_the_selected_pending_profile(self):
+        before = self.snapshot()
+        with (redirect_stdout(io.StringIO()) as output,
+              patch.object(self.engine, "discover_onboarding_billing",
+                           wraps=self.engine.discover_onboarding_billing) as discover):
+            code = cli_main(["--json", "setup", "verify", "unverified",
+                             "--request-id", "cli.fixture"], engine=self.engine)
+        self.assertEqual(code, 1)
+        discover.assert_called_once_with("unverified")
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["request_id"], "cli.fixture")
+        self.assertEqual(report["stage"], "admission")
+        self.assertEqual(report["status"], "refused")
+        self.assertGreaterEqual(report["elapsed_ms"], 0)
+        self.assertEqual(report["providers"], [
+            {"name": "unverified", "admitted": False, "reason": "billing_unverified"},
+        ])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_verification_reports_correlated_outcome_without_changing_legacy_response(self):
+        body = {"providers": ["fixture", "unverified"]}
+        before = self.snapshot()
+        with (patch.object(self.engine, "discover_onboarding_billing",
+                           wraps=self.engine.discover_onboarding_billing) as discover,
+              patch("oksoko.onboarding.time.monotonic", return_value=42)):
+            for invalid_id in (None, 7, "", " preflight", "preflight\n", "réf", "../ref", "a" * 129,
+                               self.server.token):
+                code, payload, _ = self.request("POST", VERIFY, {**body, "request_id": invalid_id})
+                self.assertEqual((code, payload), (400, {"error": get_catalog("en")["error.onboarding_request"]}))
+            discover.assert_not_called()
+
+            results = {"providers": [
+                {"name": "fixture", "admitted": True, "reason": None},
+                {"name": "unverified", "admitted": False, "reason": "billing_unverified"},
+            ]}
+            code, payload, _ = self.request("POST", VERIFY, body)
+            self.assertEqual((code, payload), (200, results))
+            plan = self.plan(body)
+
+            correlated = {**body, "request_id": "Panel:verify-01_test.v1"}
+            code, payload, _ = self.request("POST", VERIFY, correlated)
+            self.assertEqual((code, payload), (200, {
+                **results, "request_id": correlated["request_id"], "stage": "admission",
+                "status": "refused", "elapsed_ms": 0,
+            }))
+            self.assertEqual(self.plan(body), plan)
+            self.plan(correlated, 400)
+            code, payload, _ = self.request("POST", VERIFY, {"providers": ["fixture"], "request_id": "ok"})
+            self.assertEqual((code, payload), (200, {
+                "providers": results["providers"][:1], "request_id": "ok", "stage": "admission",
+                "status": "verified", "elapsed_ms": 0,
+            }))
+        self.assertEqual([call.args for call in discover.call_args_list],
+                         [(name,) for name in [*body["providers"] * 2, "fixture"]])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_verification_deadline_is_shared_across_profiles(self):
+        self.engine.registry.register(FakeAdapter("third"))
+        names = ["fixture", "unverified", "third"]
+        clock = 42.0
+        discover = self.engine.discover_onboarding_billing
+
+        def probe(name):
+            nonlocal clock
+            clock += 0.75
+            return discover(name)
+
+        with (patch("oksoko.onboarding.VERIFICATION_TIMEOUT", 1),
+              patch("oksoko.onboarding.time.monotonic", side_effect=lambda: clock),
+              patch.object(self.engine, "discover_onboarding_billing", side_effect=probe) as discovery):
+            code, payload, _ = self.request("POST", VERIFY, {"providers": names, "request_id": "batch"})
+        self.assertEqual((code, payload), (200, {
+            "request_id": "batch", "status": "timed_out", "stage": "discovery", "elapsed_ms": 1500,
+            "providers": [{"name": name, "admitted": False, "reason": "verification_timeout"} for name in names],
+        }))
+        self.assertEqual([call.args for call in discovery.call_args_list], [(name,) for name in names[:2]])
+        self.assertEqual(self.server.onboarding._verified, {})
+
+    def test_slow_probe_and_contended_retry_return_before_probe_finishes(self):
+        self.verify("fixture")
+        self.engine.registry.register(FakeAdapter("pending"))
+        service = self.server.onboarding
+        trusted = service._verified
+        entered = threading.Event()
+        release = threading.Event()
+        discover = self.engine.discover_onboarding_billing
+
+        def probe(name):
+            if name == "pending":
+                entered.set()
+                release.wait(5)
+            return discover(name)
+
+        names = ["fixture", "pending"]
+        results = [{"name": name, "admitted": False, "reason": "verification_timeout"} for name in names]
+        before = self.snapshot()
+        with (patch("oksoko.onboarding.VERIFICATION_TIMEOUT", 0.25),
+              patch.object(self.engine, "discover_onboarding_billing", side_effect=probe) as discovery):
+            started = time.monotonic()
+            try:
+                for request_id, stage in (("slow", "discovery"), ("retry", "waiting")):
+                    code, payload, headers = self.request("POST", VERIFY, {"providers": names, "request_id": request_id})
+                    self.assertTrue(entered.is_set())
+                    elapsed_ms = payload.pop("elapsed_ms")
+                    self.assertIs(type(elapsed_ms), int)
+                    self.assertGreaterEqual(elapsed_ms, 200)
+                    self.assertLess(elapsed_ms, 2000)
+                    self.assertEqual((code, payload), (200, {
+                        "request_id": request_id, "status": "timed_out", "stage": stage, "providers": results,
+                    }))
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+                code, payload, _ = self.request("POST", VERIFY, {"providers": names})
+                self.assertEqual((code, payload), (200, {"providers": results}))
+                self.assertLess(time.monotonic() - started, 4)
+                self.assertIs(service._verified, trusted)
+            finally:
+                release.set()
+                self.assertTrue(service._verification_lock.acquire(timeout=5))
+                service._verification_lock.release()
+        self.assertEqual([call.args for call in discovery.call_args_list], [(name,) for name in names])
+        self.assertIs(service._verified, trusted)
+        self.assertEqual(self.plan({"providers": names})["blockers"], [
+            {"provider": "pending", "reason": "billing_unverified"},
+        ])
+        self.assertEqual(self.engine._billing_observations, {})
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(self.verify("pending")[0]["admitted"])
+
+    def test_admission_finishing_after_deadline_cannot_publish_evidence(self):
+        body = {"providers": ["fixture"], "request_id": "eligibility"}
+        clock = 42.0
+        service = self.server.onboarding
+        reason = service._verification_reason
+
+        def late_reason(*args):
+            nonlocal clock
+            result = reason(*args)
+            clock += 1.0
+            return result
+
+        with (patch("oksoko.onboarding.VERIFICATION_TIMEOUT", 1),
+              patch("oksoko.onboarding.time.monotonic", side_effect=lambda: clock),
+              patch.object(service, "_verification_reason", side_effect=late_reason)):
+            code, payload, _ = self.request("POST", VERIFY, body)
+        self.assertEqual((code, payload), (200, {
+            "request_id": body["request_id"], "status": "timed_out", "stage": "admission", "elapsed_ms": 1000,
+            "providers": [{"name": "fixture", "admitted": False, "reason": "verification_timeout"}],
+        }))
+        self.assertEqual(service._verified, {})
 
     def test_existing_profile_acknowledgement_is_used_and_revocation_blocks_plan(self):
         provider = FakeAdapter("pending", billing=BillingEvidence(

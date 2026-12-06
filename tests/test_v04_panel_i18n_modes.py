@@ -6,6 +6,7 @@ import http.client
 import http.server
 import io
 import json
+import os
 import stat
 import tempfile
 import threading
@@ -23,6 +24,7 @@ from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
 from oksoko.config import GlobalConfig, resolve_paths
+from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
 from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode
@@ -289,6 +291,153 @@ class PanelI18nModesTests(unittest.TestCase):
         self.assertEqual((approved["job"]["id"], approved["job"]["status"]), (job["id"], "scheduled"))
         self.assertEqual(self.adapter.calls, [])
 
+    def test_completed_team_attribution_uses_verified_attempts_through_panel(self):
+        status, payload, _ = self.request("POST", "/api/work", {
+            "text": "Compare two approaches", "mode": "analysis", "request_id": "attribution-fixture",
+        })
+        self.assertEqual(status, 202, payload)
+        job_id = payload["job"]["id"]
+        path = f"/api/work/{job_id}"
+        detail = path + "?include=attribution"
+        self.assertEqual(self.request("GET", detail)[1], {"attribution": []})
+        self.assertEqual(self.request("GET", detail, auth=False)[0], 401)
+        self.assertEqual(self.request("GET", "/api/work/" + "0" * 32 + "?include=attribution")[0], 404)
+        work = self.server.work
+        work._run(work._claim())
+        ordinary = self.request("GET", path)[1]["job"]
+        self.assertEqual(ordinary["status"], "succeeded", ordinary)
+        self.assertNotIn("attribution", ordinary)
+        self.assertNotIn("attribution", self.request("GET", "/api/work")[1]["jobs"][0])
+
+        # Seed historical attempt evidence independently of the dispatch policy.
+        stage = work.completed_stage(job_id, "team")
+        first, second = (worker["task_id"] for worker in stage["worker_results"])
+        with self.engine.store.transaction() as db:
+            db.execute("""UPDATE attempts SET model = 'recorded-model', effort = 'high', attempt_number = 5
+                          WHERE task_id = ?""", (first,))
+            db.execute("UPDATE attempts SET model = 'private-account@example.invalid' WHERE task_id = ?", (second,))
+            db.executemany("""INSERT INTO attempts (attempt_id, task_id, session_id, provider, attempt_number,
+                               status, started_at, finished_at, model, effort, launch_authorized, launch_acknowledged)
+                               SELECT ?, task_id, session_id, ?, ?, ?, started_at, finished_at,
+                                      'earlier-model', 'low', ?, ?
+                               FROM attempts WHERE task_id = ? AND attempt_number = 5""", [
+                ("gate-refusal", "never-launched", 1, "not_started", 0, 0, first),
+                ("first-launch", "previous-profile", 2, "failed", 1, 1, first),
+                ("same-profile-retry", "previous-profile", 3, "failed", 1, 1, first),
+                ("unconfirmed-launch", "uncertain-profile", 4, "launch_uncertain", 1, 0, first),
+            ])
+
+        with work.conversations._database() as db:
+            db.execute("UPDATE panel_work_metrics SET tokens = 0 WHERE work_id = ? AND task_id = ?", (job_id, first))
+            db.executemany("""INSERT INTO panel_work_metrics (attempt_id, work_id, stage, task_id, category,
+                               role, provider, duration_seconds, tokens, created_at)
+                               VALUES (?, ?, 'team', ?, 'analysis', 'worker', 'previous-profile', 1, ?, ?)""", [
+                ("first-launch", job_id, first, 137, "2026-05-08T10:00:00Z"),
+                ("same-profile-retry", job_id, second, 999, "2026-05-08T10:00:00Z"),
+            ])
+        now = datetime(2026, 5, 8, 12, tzinfo=timezone.utc)
+        fresh = (now - timedelta(minutes=1)).isoformat()
+        old = (now - timedelta(hours=1)).isoformat()
+        reset = (now + timedelta(hours=1)).isoformat()
+        for profile, observed, windows in (
+            ("fixture", fresh, (QuotaWindow("five-hour", remaining_pct=82, reset_at=reset),
+                                QuotaWindow("earlier-window", remaining_pct=40, reset_at=old))),
+            ("previous-profile", old, (QuotaWindow("weekly"),)),
+        ):
+            self.engine.store.save_quota_snapshot(QuotaSnapshot(
+                profile, Availability.AVAILABLE, observed_at=observed, windows=windows,
+            ))
+        ordinary = self.request("GET", path)[1]["job"]
+
+        with (
+            patch("oksoko.work.datetime", wraps=datetime) as clock,
+            patch.object(self.engine, "refresh_quotas", side_effect=AssertionError("Unexpected quota refresh")),
+            patch.object(self.adapter, "discover", side_effect=AssertionError("Unexpected discovery")),
+            patch.object(self.adapter, "probe_quota", side_effect=AssertionError("Unexpected quota probe")),
+        ):
+            clock.now.return_value = now
+            status, payload, _ = self.request("GET", detail)
+        self.assertEqual(status, 200, payload)
+        rows = payload["attribution"]
+        self.assertEqual([{key: row[key] for key in ("subtask", "profile", "model", "effort", "tokens")}
+                          for row in rows], [
+            {"subtask": 0, "profile": "fixture", "model": None, "effort": None, "tokens": None},
+            {"subtask": 1, "profile": "fixture", "model": "recorded-model", "effort": "high", "tokens": 0},
+            {"subtask": 2, "profile": "fixture", "model": None, "effort": None, "tokens": None},
+        ])
+        self.assertEqual(rows[1]["attempts"], [
+            {"number": 2, "profile": "previous-profile", "model": "earlier-model", "effort": "low", "tokens": 137,
+             "status": "failed", "retry": False, "provider_switch": False},
+            {"number": 3, "profile": "previous-profile", "model": "earlier-model", "effort": "low", "tokens": None,
+             "status": "failed", "retry": True, "provider_switch": False},
+            {"number": 5, "profile": "fixture", "model": "recorded-model", "effort": "high", "tokens": 0,
+             "status": "succeeded", "retry": True, "provider_switch": True},
+        ])
+        self.assertIsNone(rows[2]["attempts"][0]["model"])
+        self.assertIsNone(rows[2]["attempts"][0]["tokens"])
+        self.assertEqual(rows[1]["account_quota"], [
+            {"profile": "previous-profile", "observed_at": old, "windows": [
+                {"name": "weekly", "remaining_pct": None, "reset_at": None, "stale": True},
+            ]},
+            {"profile": "fixture", "observed_at": fresh, "windows": [
+                {"name": "five-hour", "remaining_pct": 82, "reset_at": reset, "stale": False},
+                {"name": "earlier-window", "remaining_pct": 40, "reset_at": old, "stale": True},
+            ]},
+        ])
+        self.assertEqual(self.request("GET", path)[1]["job"], ordinary)
+
+    def test_existing_attribution_without_metrics_or_quota_is_read_only_and_scoped(self):
+        work = self.server.work
+        folder_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(folder_root)}))
+        work.folders.root = folder_root
+        source = folder_root / "owner-project"
+        source.mkdir()
+        (source / "README.md").write_text("Project fixture.", encoding="utf-8")
+        project = self.engine.init_project(source)
+        job = work.submit(None, {"text": "Compare approaches", "mode": "analysis", "request_id": "old-history",
+                                 "folder": source.name},
+                          owner_scope="owner", owner_project_id=project.project_id)
+        work._run(work._claim())
+        latest = work.get(job["id"])
+        self.assertEqual(latest["status"], "succeeded", latest)
+        stage = work.completed_stage(job["id"], "team")
+        with self.engine.store.transaction() as db:
+            db.execute("DELETE FROM quota_snapshots")
+            db.execute("DELETE FROM attempts WHERE task_id = ?", (stage["worker_results"][1]["task_id"],))
+        with work.conversations._database() as db:
+            db.execute("DROP TABLE panel_work_metrics")
+
+        reader = OksokoEngine(paths=self.engine.paths, config=self.engine.config,
+                              registry=self.engine.registry, read_only=True)
+        work_reader = WorkService(ConversationService(reader, read_only=True))
+        self.addCleanup(work_reader.close)
+        detail = f"/api/work/{job['id']}?include=attribution"
+        with (
+            patch.object(self.server, "work", work_reader),
+            patch.object(reader, "refresh_quotas", side_effect=AssertionError("Unexpected quota refresh")),
+            patch.object(self.adapter, "probe_quota", side_effect=AssertionError("Unexpected quota probe")),
+        ):
+            status, payload, _ = self.request("GET", detail)
+            self.assertEqual(status, 200, payload)
+            for scope in ({"owner_scope": "another-owner"}, {"project_id": "another-project"}):
+                with self.subTest(scope=scope), self.assertRaises(ConversationError) as error:
+                    work_reader.get(job["id"], include_attribution=True, **scope)
+                self.assertEqual(error.exception.status, 404)
+            self.assertEqual(work_reader.get(job["id"], owner_scope="owner", project_id=project.project_id,
+                                             include_attribution=True)["attribution"], payload["attribution"])
+
+        director, first, second = payload["attribution"]
+        for row in (director, first):
+            attempt, = row["attempts"]
+            self.assertEqual(attempt["profile"], "fixture")
+            self.assertIsNone(attempt["tokens"])
+            self.assertEqual(row["account_quota"], [{"profile": "fixture", "observed_at": None, "windows": []}])
+        self.assertEqual(second, {"subtask": 2, "profile": None, "model": None, "effort": None, "tokens": None,
+                                  "attempts": [], "account_quota": []})
+        with work_reader.conversations._read_database() as db:
+            self.assertEqual(work_reader._columns(db, "panel_work_metrics"), set())
+
     def test_expert_quota_details_use_saved_observations(self):
         self.engine._billing_observations[self.adapter.name] = self.adapter.discover().billing
         self.engine.store.save_quota_snapshot(QuotaSnapshot(
@@ -308,6 +457,18 @@ class PanelI18nModesTests(unittest.TestCase):
         self.assertEqual(expert["expert"]["quota_pools"][0]["windows"], [
             {"name": "five-hour", "remaining_pct": 82, "reset_at": None},
         ])
+
+    def test_expert_quota_surfaces_the_codex_conflict_without_an_extra_probe(self):
+        self.assertEqual(self.request("POST", PREFERENCES, {"lang": "en", "mode": "expert"})[0], 200)
+        summary = {"codex:shared": {"observation_conflict": {"windows": [{"name": "7d"}]}}}
+        with patch.object(self.engine.router, "summarize_quota_pools", return_value=summary), patch.object(
+            self.engine, "refresh_quotas", side_effect=AssertionError("Unexpected quota probe"),
+        ):
+            status, payload, _ = self.request("GET", "/api/quota")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["expert"]["codex_quota_conflict"])
+        for lang in ("en", "tr"):
+            self.assertIn("panel.codex_quota_conflict", get_catalog(lang))
 
     def test_security_guards_apply_to_preferences_and_catalog(self):
         update = {"lang": "en", "mode": "expert"}

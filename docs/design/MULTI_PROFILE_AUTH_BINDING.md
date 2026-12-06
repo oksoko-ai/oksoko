@@ -46,14 +46,14 @@ New `GlobalConfig.auth_profiles: dict[str, dict]` with strict validation:
 {"codex-2": {"provider": "codex", "config_root": "/home/me/.codex-2", "label": "Account 2"}}
 ```
 - `config_root` must be absolute, exist, be a directory owned by the current user, not be group/world-writable, and resolve (`realpath`) outside every registered project and the Oksoko state roots. It must also be unique across profiles and different from the provider's default root, unless the profile *is* the default.
-- The implicit default profile (`codex` → inherited env/`~/.codex`) stays exactly as in v0.1.
+- The built-in `codex` profile uses `.codex` under the platform's normal user home, regardless of inherited `CODEX_HOME`.
 - CLI: `oksoko agents profile add <id> --provider codex --config-root <dir> --confirm`, plus `profile list` and `profile remove <id> --confirm`. Adding or removing a profile appends an audit event.
 
 ### 4.2 Registration
 `core` registers one `AgentProfile` per configured profile: `profile_id=<id>`, `agent=provider`, `auth_profile=<id>`, and a shipped adapter instance that carries `config_root`. `--agent codex-2` and `allow=[...]` then work through the existing registry name paths.
 
 ### 4.3 Launch binding (identity-safe)
-- The adapter builds the launch env as today, then sets `CODEX_HOME` (or `CLAUDE_CONFIG_DIR`) from its **own** profile `config_root` *before* `NativeContext` is captured. `account_context` therefore covers the bound root, and the existing start/end fingerprint checks apply unchanged.
+- Before capturing `NativeContext`, the built-in Codex profile drops inherited `CODEX_HOME` and uses the native user home. Named Codex and Claude profiles set their registered configuration roots. `account_context` covers the selected root for the existing start/end fingerprint checks.
 - `request.env_overrides` keeps rejecting identity homes. The binding is never caller-supplied.
 - The quota probe (`codex app-server` `account/rateLimits/read`) runs with the same bound env, so probe identity = execution identity.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
@@ -13,6 +14,7 @@ from oksoko.models import (
     Availability,
     ProactiveDecision,
     QuotaSnapshot,
+    QuotaWindow,
     RoutingDecision,
     RoutingPolicy,
     TaskPriority,
@@ -72,6 +74,41 @@ def _account_pool_aliases(
         if source != peer:
             links[peer] = source
     return {pool: root(pool) for pool in links}
+
+
+def _codex_conflict_windows(
+    snapshots: dict[str, QuotaSnapshot], now: datetime, visible_profiles: set[str],
+) -> list[dict[str, Any]]:
+    """Compare active windows of the same name within each observed Codex account."""
+    windows: dict[tuple[str, str], list[tuple[str, QuotaWindow]]] = {}
+    for profile, snap in snapshots.items():
+        counts = Counter(window.name for window in snap.windows)
+        for window in snap.windows:
+            if counts[window.name] != 1 or window.remaining_pct is None:
+                continue
+            reset = parse_iso(window.reset_at)
+            if reset is not None and reset <= now:
+                continue
+            windows.setdefault((snap.account_scope, window.name), []).append((profile, window))
+
+    conflicts = []
+    for (_, name), readings in windows.items():
+        if len(readings) < 2:
+            continue
+        percentages = [window.remaining_pct for _, window in readings]
+        resets = [reset for _, window in readings if (reset := parse_iso(window.reset_at)) is not None]
+        # Ignore rounding and short sampling drift. These thresholds affect reporting only.
+        balance_differs = max(percentages) - min(percentages) >= 5.0
+        reset_differs = len(resets) > 1 and max(resets) - min(resets) > timedelta(minutes=1)
+        if not (balance_differs or reset_differs):
+            continue
+        evidence = [
+            {"profile": profile, "remaining_pct": window.remaining_pct, "reset_at": window.reset_at}
+            for profile, window in readings if profile in visible_profiles
+        ]
+        if evidence:
+            conflicts.append({"name": name, "observations": evidence})
+    return conflicts
 
 
 def _no_eligible_reason(candidates: list[dict[str, Any]]) -> str:
@@ -244,6 +281,7 @@ class QuotaRouter:
         quota_pools: dict[str, str] | None = None,
         agent_families: dict[str, str] | None = None,
         now: datetime | None = None,
+        visible_profiles: set[str] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Deduplicate shared quota pools so sibling profiles never double-count capacity."""
         ref_now = now or datetime.now(timezone.utc)
@@ -251,6 +289,9 @@ class QuotaRouter:
         aliases = _account_pool_aliases(snapshots, pool_map, ref_now, agent_families)
         exhausted_pools, _ = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
         pools: dict[str, dict[str, Any]] = {}
+        codex_observations: dict[str, dict[str, QuotaSnapshot]] = {}
+        if visible_profiles is None:
+            visible_profiles = set(providers)
         for prov in providers:
             snap = snapshots.get(prov)
             if snap is not None:
@@ -285,6 +326,11 @@ class QuotaRouter:
             }
             availability = Availability.EXHAUSTED if snap.has_provider_denial else snap.availability
             pool_matches = snap.quota_pool is None or base_pool == snap.effective_quota_pool
+            fresh = snap.is_fresh(ref_now)
+            if (pool_matches and fresh and snap.confidence == "high"
+                    and snap.source == "codex_app_server:account/rateLimits/read"
+                    and snap.account_scope.startswith("codex:")):
+                codex_observations.setdefault(pool_id, {})[prov] = snap
             if availability == Availability.EXHAUSTED:
                 entry["availability"] = Availability.EXHAUSTED.value
                 entry["bottleneck_remaining_pct"] = 0.0
@@ -293,7 +339,7 @@ class QuotaRouter:
                 continue
             if rank[availability.value] > rank[entry["availability"]]:
                 entry["availability"] = availability.value
-            if snap.is_fresh(ref_now):
+            if fresh:
                 entry["fresh"] = True
                 raw = snap.bottleneck_remaining_pct()
                 if raw is not None:
@@ -303,6 +349,16 @@ class QuotaRouter:
             if pool_id in exhausted_pools:
                 entry["availability"] = Availability.EXHAUSTED.value
                 entry["bottleneck_remaining_pct"] = 0.0
+            if pool_id in codex_observations:
+                conflicts = _codex_conflict_windows(codex_observations[pool_id], ref_now, visible_profiles)
+                if conflicts:
+                    entry["observation_conflict"] = {
+                        "message": (
+                            "Codex quota observation conflict for the same observed account. "
+                            "Routing uses the lowest shared reading, subject to reserves and quota holds."
+                        ),
+                        "windows": conflicts,
+                    }
         return pools
 
     def evaluate_proactive_handover(
@@ -361,8 +417,10 @@ class QuotaRouter:
                 raw_pct=raw,
                 reserve_pct=reserve,
                 reason=(
-                    f"Usable capacity {usable:.1f}% <= soft-stop threshold "
-                    f"{self.config.proactive_soft_stop_pct:.1f}%"
+                    f"Advisory low-quota warning: usable capacity {usable:.1f}% "
+                    f"(raw {raw:.1f}%, reserve {reserve:.1f}%) reached the "
+                    f"{self.config.proactive_soft_stop_pct:.1f}% warning threshold. "
+                    "Quota reserves and holds govern admission."
                 ),
             )
         if usable <= self.config.proactive_warn_pct:
@@ -372,8 +430,9 @@ class QuotaRouter:
                 raw_pct=raw,
                 reserve_pct=reserve,
                 reason=(
-                    f"Usable capacity {usable:.1f}% <= warning threshold "
-                    f"{self.config.proactive_warn_pct:.1f}%"
+                    f"Advisory quota warning: usable capacity {usable:.1f}% "
+                    f"(raw {raw:.1f}%, reserve {reserve:.1f}%) reached the "
+                    f"{self.config.proactive_warn_pct:.1f}% warning threshold."
                 ),
             )
         return ProactiveDecision(

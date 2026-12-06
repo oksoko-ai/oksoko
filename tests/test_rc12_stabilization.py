@@ -22,7 +22,7 @@ from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import codex_billing
-from oksoko.config import load_global_config, resolve_paths
+from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError, create_isolated_worktree
 from oksoko.mcp_server import OksokoMCPServer, render_integration_dry_run
@@ -263,7 +263,7 @@ class RC12StabilizationTests(unittest.TestCase):
                     with self.assertRaises(PolicyViolationError):
                         engine.run_managed_task(project_path=nested, prompt="blocked", director_provider="claude")
 
-    def test_f03_explicit_profile_env_does_not_false_block_home_projects(self) -> None:
+    def test_f03_explicit_profiles_do_not_false_block_home_projects(self) -> None:
         home, state_home, env = self._dual_env()
         (home / ".claude").mkdir()
         (home / ".claude" / "settings.json").write_text(json.dumps({"apiKeyHelper": "/bin/false"}), encoding="utf-8")
@@ -274,19 +274,24 @@ class RC12StabilizationTests(unittest.TestCase):
         clean_claude = self.root / "clean-claude-cfg"
         clean_codex = self.root / "clean-codex-home"
         clean_claude.mkdir()
-        clean_codex.mkdir()
+        clean_codex.mkdir(mode=0o700)
 
         proj = home / "workspace" / "app"
         _init_git_repo(proj)
 
         iso_env = {**env, "CLAUDE_CONFIG_DIR": str(clean_claude), "CODEX_HOME": str(clean_codex)}
         with patch.dict(os.environ, iso_env, clear=True):
-            registry = AdapterRegistry([ClaudeAdapter(), CodexAdapter()])
-            engine = OksokoEngine(paths=resolve_paths(state_home), registry=registry)
-            engine.init_project(proj, allowed_providers=["claude", "codex"])
+            paths = resolve_paths(state_home)
+            save_global_config(paths, GlobalConfig(auth_profiles={
+                "codex-clean": {"provider": "codex", "config_root": str(clean_codex)},
+            }))
+            engine = OksokoEngine(paths=paths)
+            engine.init_project(proj, allowed_providers=["claude", "codex", "codex-clean"])
             r1 = engine.run_managed_task(project_path=proj, prompt="hello", director_provider="claude")
             self.assertEqual(r1.task.status, TaskStatus.SUCCEEDED)
-            r2 = engine.run_managed_task(project_path=proj, prompt="hello", director_provider="codex")
+            with self.assertRaises(PolicyViolationError):
+                engine.run_managed_task(project_path=proj, prompt="blocked", director_provider="codex")
+            r2 = engine.run_managed_task(project_path=proj, prompt="hello", director_provider="codex-clean")
             self.assertEqual(r2.task.status, TaskStatus.SUCCEEDED)
 
             # Project settings.json is not loaded (`--setting-sources user`), so hooks there no longer block.
