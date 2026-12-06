@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.2]
+
+- Distinguish unprobed offline dry-runs (`billing_unprobed` with cached `usable_pct` and clear `--probe` guidance) from real billing refusals in `oksoko route explain`, and add an opt-in read-only `--probe` flag to verify live sign-in and billing evidence before previewing routing (#4).
+- Add bounded retry waiting (`wait_seconds` in `StateStore.checkpointed_read` and a 2.5s bounded retry loop in `oksoko route explain`) so read-only route explanations ride out transient WAL activity while `oksoko web` is running (#5).
+- Report refused providers in `oksoko doctor` and `oksoko agents list` as `refused (settings override)` / `refused (project context)` (and expose `settings_override_blocked`, `project_context_blocked`, and `refusal_reason` in JSON) instead of displaying them as `missing` / `installed=False` (#6).
+
 ## [0.5.1]
 
 - Fix Windows `mcp-serve --read-only` (and other read-only state commands) failing on checkpointed SQLite databases by automatically using `mode=ro&immutable=1` when no `-wal` sidecar is present, while keeping the fail-closed WAL guard for explicit immutable views (#2).

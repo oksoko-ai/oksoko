@@ -12,6 +12,7 @@ import os
 import platform
 import sys
 import threading
+import time
 import traceback
 from pathlib import Path
 from typing import Any
@@ -36,8 +37,8 @@ from oksoko.observability import REPLAY_RISKS, format_timeline
 from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
-    FencingTokenError, LeaseConflictError, StateStore, StoreError, has_managed_worker_marker, is_managed_worker_readonly,
-    sqlite_error_message,
+    CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, StateStore, StoreError,
+    has_managed_worker_marker, is_managed_worker_readonly, sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
@@ -336,6 +337,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_explain.add_argument("--model")
     p_explain.add_argument("--effort")
     p_explain.add_argument("--prompt", default="", help="Include prompt-dependent admission and outcome matching")
+    p_explain.add_argument("--probe", action="store_true",
+                           help="Run read-only provider billing/sign-in discovery before explaining routing")
     p_explain.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                            help="Emit machine-readable JSON output")
 
@@ -696,17 +699,28 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             def explain(reader: OksokoEngine) -> dict[str, Any]:
                 return reader.explain_route(
                     project_path, mode=Mode(args.mode), scope=PermissionScope(args.scope), routing_policy=args.policy,
-                    model=args.model, effort=args.effort, prompt=args.prompt,
+                    model=args.model, effort=args.effort, prompt=args.prompt, probe=bool(getattr(args, "probe", False)),
                 )
 
             if engine is not None:
                 report = explain(engine)
             else:
                 paths = resolve_paths()
-                with StateStore.checkpointed_read(paths.db_file, client="Route explanation"):
-                    reader = OksokoEngine(paths=paths, immutable=True)
-                    reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
-                    report = explain(reader)
+                deadline = time.monotonic() + 2.5
+                while True:
+                    remaining = max(0.0, deadline - time.monotonic())
+                    try:
+                        with StateStore.checkpointed_read(
+                            paths.db_file, client="Route explanation", wait_seconds=remaining,
+                        ):
+                            reader = OksokoEngine(paths=paths, immutable=True)
+                            reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
+                            report = explain(reader)
+                        break
+                    except CheckpointedReadBusyError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.05)
             _print_output(report, args.json, _print_route_explanation)
             return 0
         external_owner_fingerprint = None
@@ -1404,11 +1418,18 @@ def _print_doctor(data: dict[str, Any]) -> None:
     print(f"  Policy: {data['policy']['routing_policy']} (paid_api_fallback={data['policy']['allow_paid_api_fallback']})")
     print("  Adapters:")
     for a in data["adapters"]:
-        status = "installed" if a["installed"] else "missing"
-        auth = "authenticated" if a["authenticated"] else ("unauthenticated" if a["authenticated"] is False else "unknown")
+        if a.get("settings_override_blocked"):
+            status = "refused"
+            auth = "(settings override)"
+        elif a.get("project_context_blocked"):
+            status = "refused"
+            auth = "(project context)"
+        else:
+            status = "installed" if a["installed"] else "missing"
+            auth = "authenticated" if a["authenticated"] else ("unauthenticated" if a["authenticated"] is False else "unknown")
         scope = "discovery-only" if a.get("managed_execution_block") else "managed-capable"
         detail = redact_secrets(str(a["auth_method"] or a["notes"] or "-"))
-        print(f"    - {a['provider']:8s} {status:10s} {auth:15s} {scope} version={a['version'] or '-'} ({detail})")
+        print(f"    - {a['provider']:8s} {status:10s} {auth:19s} {scope} version={a['version'] or '-'} ({detail})")
 
     for profile, snippet in data.get("claude_statusline", {}).items():
         print(f"  Claude status line ({profile}, interactive settings)")
@@ -1422,9 +1443,15 @@ def _print_agents(adapters: list[dict[str, Any]]) -> None:
         pool = prof.get("quota_pool", "-")
         scope = "discovery-only" if a.get("managed_execution_block") else "managed-capable"
         caps = ", ".join(f"{k}={v}" for k, v in a["capabilities"].items())
+        if a.get("settings_override_blocked"):
+            state = "status=refused (settings override)"
+        elif a.get("project_context_blocked"):
+            state = "status=refused (project context)"
+        else:
+            state = f"installed={a['installed']} auth={a['authenticated']}"
         print(
-            f"{a['provider']:10s} enabled={enabled} installed={a['installed']} "
-            f"auth={a['authenticated']} scope={scope} pool={pool} | {caps}"
+            f"{a['provider']:10s} enabled={enabled} {state} "
+            f"scope={scope} pool={pool} | {caps}"
         )
 
 

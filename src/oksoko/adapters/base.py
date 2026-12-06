@@ -406,6 +406,12 @@ class AdapterDiscovery:
             "billing_provenance": self.billing.provenance,
             "managed_execution_supported": self.managed_execution_block is None,
             "managed_execution_block": self.managed_execution_block,
+            "project_context_blocked": self.project_context_blocked,
+            "settings_override_blocked": self.settings_override_blocked,
+            "refusal_reason": (
+                "settings_override" if self.settings_override_blocked
+                else ("project_context" if self.project_context_blocked else None)
+            ),
             "notes": self.notes,
         }
 

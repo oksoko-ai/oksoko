@@ -1558,18 +1558,18 @@ class OksokoEngine:
     def explain_route(
         self, project_path: Path, *, mode: Mode = Mode.SOLO, scope: PermissionScope = PermissionScope.READ_ONLY,
         routing_policy: RoutingPolicy | str | None = None, model: str | None = None, effort: str | None = None,
-        prompt: str = "",
+        prompt: str = "", probe: bool = False,
     ) -> dict[str, Any]:
-        """Explain admission using registered adapters and cached evidence."""
+        """Explain admission using registered adapters and cached (or opt-in probed) evidence."""
         return self._explain_project_route(
             self.require_project(project_path), mode=mode, scope=scope, routing_policy=routing_policy,
-            model=model, effort=effort, prompt=prompt,
+            model=model, effort=effort, prompt=prompt, probe=probe,
         )
 
     def _explain_project_route(
         self, project: ProjectRecord, *, mode: Mode, scope: PermissionScope,
         routing_policy: RoutingPolicy | str | None, model: str | None, effort: str | None, prompt: str,
-        handover: bool = False, target_provider: str | None = None,
+        handover: bool = False, target_provider: str | None = None, probe: bool = False,
     ) -> dict[str, Any]:
         root = Path(project.canonical_path)
         mode, prompt = parse_mode_prefix(prompt, explicit_mode=Mode(mode))
@@ -1583,14 +1583,26 @@ class OksokoEngine:
         installed = set()
         billing = {}
         exclusions = {}
+        unprobed_native: set[str] = set()
         for name in project.allowed_providers:
             if name in enabled and not self.registry.managed_execution_block(name):
-                available, evidence, context_denial = self.registry.passive_routing_discovery(name, root)
-                if available:
-                    installed.add(name)
-                if context_denial:
-                    exclusions[name] = ("provider_context_blocked", context_denial)
-                billing[name] = evidence or self._billing_observations.get(name, BillingEvidence())
+                if probe:
+                    disc = self.registry.safe_discover(name, cwd=root, project_root=root)
+                    if disc.installed and disc.healthy:
+                        installed.add(name)
+                    if disc.settings_override_blocked or disc.project_context_blocked:
+                        exclusions[name] = ("provider_context_blocked", disc.notes or "Provider settings or context blocked")
+                    billing[name] = disc.billing
+                else:
+                    available, evidence, context_denial = self.registry.passive_routing_discovery(name, root)
+                    if available:
+                        installed.add(name)
+                    if context_denial:
+                        exclusions[name] = ("provider_context_blocked", context_denial)
+                    cached_billing = evidence or self._billing_observations.get(name)
+                    if cached_billing is None and available and not context_denial:
+                        unprobed_native.add(name)
+                    billing[name] = cached_billing or BillingEvidence()
         snapshots = self.store.list_quota_snapshots()
         for name in self.registry.native_agy_names() & snapshots.keys():
             snap = snapshots[name]
@@ -1627,16 +1639,53 @@ class OksokoEngine:
             required_capabilities=self._required_capabilities_for(Role.DIRECTOR, director_scope),
             selection_denials=exclusions, exclude_quota_pools=excluded_pools,
         )
+        candidates: list[dict[str, Any]] = []
+        for candidate in decision.candidates:
+            item = {
+                **candidate,
+                "admission_status": candidate["status"],
+                "rejection_reason": None if candidate["eligible"] else candidate["note"],
+            }
+            if (
+                not probe
+                and item["provider"] in unprobed_native
+                and item["status"] == "billing_unverified"
+            ):
+                item["status"] = "billing_unprobed"
+                item["admission_status"] = "billing_unprobed"
+                item["note"] = (
+                    "Billing not verified in this process (offline dry-run; "
+                    "run with --probe to check live sign-in and billing)"
+                )
+                item["rejection_reason"] = item["note"]
+                snap = snapshots.get(item["provider"])
+                if item.get("usable_pct") is None and snap is not None:
+                    rem = [w.remaining_pct for w in snap.windows if w.remaining_pct is not None]
+                    if rem:
+                        item["usable_pct"] = min(rem)
+            candidates.append(item)
+        reason = decision.reason
+        if (
+            not probe
+            and decision.selected_provider is None
+            and candidates
+            and any(c["admission_status"] == "billing_unprobed" for c in candidates)
+            and all(
+                c["admission_status"] == "billing_unprobed" or not c.get("eligible")
+                for c in candidates
+            )
+        ):
+            reason = (
+                "Billing evidence was not probed in this offline dry-run. "
+                "Re-run with --probe to verify live billing and preview routing."
+            )
         report = {
-            "dry_run": True, "project_id": project.project_id, "mode": mode.value, "effective_scope": director_scope.value,
+            "dry_run": True, "probed": bool(probe),
+            "project_id": project.project_id, "mode": mode.value, "effective_scope": director_scope.value,
             "selected_provider": decision.selected_provider, "effective_policy": decision.policy.value,
-            "reason": decision.reason, "confidence": decision.confidence,
+            "reason": reason, "confidence": decision.confidence,
             "estimated_comparison": decision.estimated_comparison,
-            "candidates": [
-                {**candidate, "admission_status": candidate["status"],
-                 "rejection_reason": None if candidate["eligible"] else candidate["note"]}
-                for candidate in decision.candidates
-            ],
+            "candidates": candidates,
         }
         if handover:
             targets = {}

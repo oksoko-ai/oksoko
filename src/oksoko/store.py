@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 import uuid
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import asdict
@@ -667,16 +668,30 @@ class StateStore:
 
     @classmethod
     @contextmanager
-    def checkpointed_read(cls, db_path: Path, *, client: str = "Guardian") -> Iterator[StateStore]:
+    def checkpointed_read(
+        cls,
+        db_path: Path,
+        *,
+        client: str = "Guardian",
+        wait_seconds: float = 0.0,
+        poll_interval_seconds: float = 0.05,
+    ) -> Iterator[StateStore]:
         """Read a stable database without SQLite creating or updating WAL sidecars."""
         wal_path = db_path.with_name(db_path.name + "-wal")
         busy = f"{client} requires checkpointed Oksoko state. Retry when the state database is idle."
-        try:
-            before = get_platform().lstat(db_path)
-        except FileNotFoundError as exc:
-            raise StoreError(f"{client} requires existing Oksoko state. Run `oksoko init` first.") from exc
-        if os.path.lexists(wal_path):
-            raise CheckpointedReadBusyError(busy)
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        step = max(0.005, float(poll_interval_seconds))
+        while True:
+            try:
+                before = get_platform().lstat(db_path)
+            except FileNotFoundError as exc:
+                raise StoreError(f"{client} requires existing Oksoko state. Run `oksoko init` first.") from exc
+            if not os.path.lexists(wal_path):
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CheckpointedReadBusyError(busy)
+            time.sleep(min(step, remaining))
         yield cls(db_path, immutable=True)
         try:
             after = get_platform().lstat(db_path)
