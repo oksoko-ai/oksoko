@@ -15,6 +15,7 @@ from typing import BinaryIO, Iterator
 
 from oksoko.config import resolve_paths, shared_default_claude_statusline_state
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, QuotaWindow, parse_iso, utc_now_iso
+from oksoko.platform import PlatformAdapter, WindowsPlatform, get_platform
 
 SOURCE = "claude_statusline"
 MAX_BYTES = 64 * 1024
@@ -34,14 +35,15 @@ def _snapshot_name(profile: str) -> str:
 
 
 @contextmanager
-def _directory(state_dir: Path, *, create: bool = False) -> Iterator[tuple[Path, int]]:
+def _posix_directory(
+    platform: PlatformAdapter, state_dir: Path, *, create: bool = False,
+) -> Iterator[tuple[Path, int]]:
     if ".claude" in state_dir.parts:
         raise ValueError("Invalid telemetry state directory")
     if create:
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
-        fd = os.open(state_dir, flags)
+        fd = platform.open_directory(state_dir)
         stack.callback(os.close, fd)
         for part in (None, "telemetry", "claude"):
             if part is not None:
@@ -50,13 +52,56 @@ def _directory(state_dir: Path, *, create: bool = False) -> Iterator[tuple[Path,
                         os.mkdir(part, mode=0o700, dir_fd=fd)
                     except FileExistsError:
                         pass
-                fd = os.open(part, flags, dir_fd=fd)
+                fd = platform.open_directory(part, dir_fd=fd)
                 stack.callback(os.close, fd)
             info = os.fstat(fd)
-            if (info.st_uid != os.geteuid() or info.st_mode & 0o022
+            if (not platform.is_owned_by_current_user(info) or info.st_mode & 0o022
                     or (create and part is not None and stat.S_IMODE(info.st_mode) != 0o700)):
                 raise ValueError("Unsafe telemetry directory")
         yield state_dir / "telemetry" / "claude", fd
+
+
+@contextmanager
+def _windows_directory(platform: WindowsPlatform, state_dir: Path, *, create: bool = False) -> Iterator[Path]:
+    from oksoko._windows import _pinned_path
+
+    state_dir = platform.canonical_state_path(state_dir)
+    if any(part.casefold() == ".claude" for part in state_dir.parts):
+        raise ValueError("Invalid telemetry state directory")
+
+    # Locate the nearest existing ancestor without following junctions or links.
+    root = state_dir
+    missing = []
+    while True:
+        try:
+            info = platform.lstat(root)
+            break
+        except FileNotFoundError:
+            if not create or root == root.parent:
+                raise
+            missing.append(root)
+            root = root.parent
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Unsafe telemetry directory")
+
+    directory = state_dir / "telemetry" / "claude"
+    with ExitStack() as stack:
+        stack.enter_context(_pinned_path(root, ancestor_only=bool(missing)))
+        # Also reject aliases such as DOS short names for the Claude config directory.
+        if any(part.casefold() == ".claude" for part in root.resolve(strict=True).parts):
+            raise ValueError("Invalid telemetry state directory")
+        for path in (*reversed(missing), directory.parent, directory):
+            try:
+                info = platform.lstat(path)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                path.mkdir(mode=0o700, exist_ok=True)
+                info = platform.lstat(path)
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError("Unsafe telemetry directory")
+            stack.enter_context(_pinned_path(path))
+        yield directory
 
 
 def _reject_constant(_value: str) -> None:
@@ -75,7 +120,11 @@ def _window(data: object) -> tuple[int | float, int, datetime]:
 
 
 def _atomic_write(state_dir: Path, name: str, snapshot: dict) -> None:
-    with _directory(state_dir, create=True) as (directory, dir_fd):
+    platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        _write_windows_snapshot(platform, state_dir, name, snapshot)
+        return
+    with _posix_directory(platform, state_dir, create=True) as (directory, dir_fd):
         fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".snapshot-")
         tmp_name = Path(tmp_path).name
         try:
@@ -91,6 +140,34 @@ def _atomic_write(state_dir: Path, name: str, snapshot: dict) -> None:
                 os.unlink(tmp_name, dir_fd=dir_fd)
             except FileNotFoundError:
                 pass
+
+
+def _write_windows_snapshot(platform: WindowsPlatform, state_dir: Path, name: str, snapshot: dict) -> None:
+    from oksoko._windows import move
+
+    with _windows_directory(platform, state_dir, create=True) as directory:
+        target = directory / name
+        try:
+            info = platform.lstat(target)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe telemetry file")
+            platform.verified_acl(target)
+
+        fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".snapshot-")
+        temporary = Path(tmp_path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                # Check the inherited ACL before writing any telemetry.
+                platform.verified_acl(temporary)
+                json.dump(snapshot, stream, allow_nan=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            move(temporary, target, replace=True)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def write_statusline(profile: str, passthrough: bool, stdin: BinaryIO, stdout: BinaryIO) -> int:
@@ -148,12 +225,24 @@ def write_statusline(profile: str, passthrough: bool, stdin: BinaryIO, stdout: B
 
 
 def _read_snapshot(state_dir: Path, name: str) -> object:
-    with _directory(state_dir) as (_, dir_fd):
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    platform = get_platform()
+    with ExitStack() as stack:
+        if isinstance(platform, WindowsPlatform):
+            directory = stack.enter_context(_windows_directory(platform, state_dir))
+            path = directory / name
+            info = platform.lstat(path)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe telemetry file")
+            fd = platform.open_nofollow(path, os.O_RDONLY)
+        else:
+            _, dir_fd = stack.enter_context(_posix_directory(platform, state_dir))
+            fd = platform.open_nofollow(name, os.O_RDONLY, dir_fd=dir_fd, nonblocking=True)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                    or info.st_mode & 0o022 or info.st_nlink != 1):
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Unsafe telemetry file")
+            if not isinstance(platform, WindowsPlatform) and (
+                    not platform.is_owned_by_current_user(info) or info.st_mode & 0o022):
                 raise ValueError("Unsafe telemetry file")
             raw = stream.read(MAX_BYTES + 1)
             if len(raw) > MAX_BYTES:

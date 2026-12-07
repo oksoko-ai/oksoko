@@ -2,6 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.3]
+
+- Fix Windows Claude quota probing failing with `AttributeError: module 'os' has no attribute 'O_DIRECTORY'` in `src/oksoko/claude_statusline.py`, using pinned directories, verified ACLs, and atomic updates on Windows while preserving POSIX descriptor-relative checks (#7).
+- Fix Windows Codex quota probing failing with `AttributeError: module 'os' has no attribute 'getpgid'` in `src/oksoko/adapters/codex.py`, using Windows process creation flags, Windows-compatible stdout reads, and `PlatformAdapter` process-group termination (#8).
+
 ## [0.5.2]
 
 - Distinguish unprobed offline dry-runs (`billing_unprobed` with cached `usable_pct` and clear `--probe` guidance) from real billing refusals in `oksoko route explain`, and add an opt-in read-only `--probe` flag to verify live sign-in and billing evidence before previewing routing (#4).

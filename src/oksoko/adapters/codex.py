@@ -9,6 +9,7 @@ import selectors
 import subprocess
 import time
 from collections import deque
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -197,6 +198,10 @@ def _query_codex_app_server_rate_limits(
     """Query `codex app-server` `account/rateLimits/read` over stdio with zero model calls."""
     if context is not None:
         context.verify()
+    windows = os.name == "nt"
+    launch_options = (
+        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
+    )
     proc = subprocess.Popen(
         [binary, "app-server"],
         cwd=context.cwd if context else Path("/"),
@@ -204,21 +209,19 @@ def _query_codex_app_server_rate_limits(
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
-        start_new_session=True,
+        **launch_options,
     )
-    pgid: int | None = None
     sel: selectors.BaseSelector | None = None
     try:
-        try:
-            pgid = os.getpgid(proc.pid)
-        except OSError:
-            pgid = None
-
         assert proc.stdin is not None and proc.stdout is not None
         deadline = time.monotonic() + timeout_seconds
         fd = proc.stdout.fileno()
-        sel = selectors.DefaultSelector()
-        sel.register(fd, selectors.EVENT_READ)
+        if windows:
+            # Windows selectors support sockets only. Check the pipe before reading it.
+            from oksoko._windows import pipe_readable
+        else:
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
 
         def _send(obj: dict[str, Any]) -> None:
             proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
@@ -230,10 +233,11 @@ def _query_codex_app_server_rate_limits(
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
-                events = sel.select(min(0.25, remaining))
-                if not events:
-                    if proc.poll() is not None:
-                        return None
+                if sel is None:
+                    if not pipe_readable(fd):
+                        time.sleep(min(0.02, remaining))
+                        continue
+                elif not sel.select(min(0.25, remaining)):
                     continue
                 chunk = os.read(fd, 8192)
                 if not chunk:
@@ -279,30 +283,30 @@ def _query_codex_app_server_rate_limits(
             return None
         res = rl_resp.get("result")
         return res if isinstance(res, dict) else None
-    except (OSError, BrokenPipeError, ValueError):
+    except (OSError, ValueError):
         return None
     finally:
         if sel is not None:
-            try:
+            with suppress(OSError):
                 sel.close()
-            except OSError:
-                pass
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
-                try:
+                with suppress(OSError):
                     stream.close()
-                except OSError:
-                    pass
-        if pgid is not None:
-            get_platform().terminate_process_group(pgid, grace_seconds=1.0)
+        # A new POSIX session has the child's PID as its process group ID.
+        # Windows probes launched directly may have no Job Object to terminate.
+        group_stopped = False
+        with suppress(OSError):
+            group_stopped = get_platform().terminate_process_group(proc.pid, grace_seconds=1.0)
+        if not group_stopped:
+            with suppress(OSError):
+                proc.kill()
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
-            try:
+            with suppress(OSError, subprocess.TimeoutExpired):
                 proc.kill()
                 proc.wait(timeout=1.0)
-            except OSError:
-                pass
 
 
 class CodexTurnEvidence:

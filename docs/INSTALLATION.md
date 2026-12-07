@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Offline CI covers the user-local installer and wrapper, setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v052-verification-scope) tracks open verification for v0.5.2. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v053-verification-scope) tracks open verification for v0.5.3. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -136,12 +136,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.5.2 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.5.2`. The first writable state open migrates
+2. Install v0.5.3 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.5.3`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.5.2 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.5.3 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version
