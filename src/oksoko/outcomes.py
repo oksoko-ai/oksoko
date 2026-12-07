@@ -11,6 +11,8 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 
+from oksoko.platform import WindowsPlatform, get_platform
+
 _VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 2}
 _PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 2 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
 
@@ -39,12 +41,19 @@ class OutcomeEvidence:
     def read_only(cls, path: Path, family_for: Callable[[str], str]) -> OutcomeEvidence:
         @contextmanager
         def database():
-            directory = path.parent.lstat()
-            info = path.lstat()
-            if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
-                    or stat.S_IMODE(directory.st_mode) != 0o700 or not stat.S_ISREG(info.st_mode)
-                    or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
-                raise OSError("Unsafe outcome evidence database")
+            platform = get_platform()
+            try:
+                directory = platform.lstat(path.parent)
+                info = platform.lstat(path)
+                if (not stat.S_ISDIR(directory.st_mode)
+                        or not platform.verify_private_path(path.parent, directory, 0o700)
+                        or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not platform.verify_private_path(path, info, 0o600)):
+                    raise OSError("Unsafe outcome evidence database")
+                if isinstance(platform, WindowsPlatform):
+                    platform.verify_sqlite_sidecars(path)
+            except ValueError as exc:
+                raise OSError("Unsafe outcome evidence database") from exc
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
                 connection.execute("PRAGMA query_only = ON")
                 yield connection

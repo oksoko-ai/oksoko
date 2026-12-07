@@ -15,6 +15,11 @@ TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-227
 OWNER_RIGHTS_SID = "S-1-3-4"
 
 
+def is_transient_sidecar_error(error: OSError) -> bool:
+    # SQLite can remove its optional files between lstat and the ACL probe.
+    return getattr(error, "winerror", None) in (2, 3, 5, 32, 33)
+
+
 def _api(dll: str, name: str, result, *arguments):
     function = getattr(ctypes.WinDLL(dll, use_last_error=True), name)
     function.restype = result
@@ -201,6 +206,24 @@ def _trusted_sids():
             close_handle(token)
 
 
+def _sid_string(sid_ptr: int) -> str:
+    sid = w.LPWSTR()
+    convert = _security_api("ConvertSidToStringSidW", w.BOOL, ctypes.c_void_p, ctypes.POINTER(w.LPWSTR))
+    if not convert(sid_ptr, ctypes.byref(sid)):
+        error = ctypes.get_last_error()
+        if error == 1337:  # ERROR_INVALID_SID
+            raise UnsafePathError("Windows path ACL contains an invalid SID")
+        raise ctypes.WinError(error)
+    try:
+        return sid.value
+    finally:
+        kernel("LocalFree", ctypes.c_void_p, ctypes.c_void_p)(sid)
+
+
+def _is_capability_sid(sid_ptr: int) -> bool:
+    return _sid_string(sid_ptr).startswith("S-1-15-3-")
+
+
 def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -> bytes:
     owner, dacl, descriptor = (ctypes.c_void_p() for _ in range(3))
     ptr = ctypes.POINTER(ctypes.c_void_p)
@@ -213,8 +236,10 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
         equal_sid = _security_api("EqualSid", w.BOOL, ctypes.c_void_p, ctypes.c_void_p)
         with _trusted_sids() as (leaf_owners, ancestor_owners, trusted_aces, ancestor_aces):
             allowed_owners = ancestor_owners if ancestor else leaf_owners
-            if not dacl or not owner or not any(equal_sid(owner, sid) for sid in allowed_owners):
+            if not dacl or not owner:
                 raise UnsafePathError("Windows path has an unverified owner or DACL")
+            if not any(equal_sid(owner, sid) for sid in allowed_owners):
+                raise UnsafePathError(f"Windows path has an unverified owner: {_sid_string(owner.value)}")
             # OWNER RIGHTS applies to the object's verified owner.
             allowed_ace_sids = ancestor_aces if ancestor else trusted_aces
             # Reject grants to other principals. On ancestors, allow creation of
@@ -239,8 +264,12 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
                 if kind != 0 or size < 16:
                     raise UnsafePathError("Windows path has an unsupported access control entry")
                 mask = w.DWORD.from_address(ace.value + 4).value
-                if mask & forbidden and not any(equal_sid(ace.value + 8, sid) for sid in allowed_ace_sids):
-                    raise UnsafePathError("Windows path grants access to an unverified principal")
+                sid_ptr = ace.value + 8
+                if not mask & forbidden or any(equal_sid(sid_ptr, sid) for sid in allowed_ace_sids):
+                    continue
+                if (ancestor or flags & 0x10) and _is_capability_sid(sid_ptr):  # INHERITED_ACE
+                    continue
+                raise UnsafePathError(f"Windows path grants access to an unverified principal: {_sid_string(sid_ptr)}")
             return b"".join(entries)
     finally:
         kernel("LocalFree", ctypes.c_void_p, ctypes.c_void_p)(descriptor)
@@ -279,7 +308,10 @@ def _pinned_path(
                 raise ctypes.WinError(ctypes.get_last_error())
             if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise UnsafePathError(f"Windows reparse point: {entry}")
-            acl = _private_acl(handle, ancestor=ancestor_only or entry != path, private=private)
+            try:
+                acl = _private_acl(handle, ancestor=ancestor_only or entry != path, private=private)
+            except UnsafePathError as exc:
+                raise UnsafePathError(f"{exc} ({entry})") from exc
         yield acl
 
 
@@ -324,7 +356,10 @@ def open_verified_file(path: Path, flags: int) -> int:
                 raise FileExistsError(str(path))
             raise ctypes.WinError(error)
         try:
-            _private_acl(handle)
+            try:
+                _private_acl(handle)
+            except UnsafePathError as exc:
+                raise UnsafePathError(f"{exc} ({path})") from exc
             info = platform.lstat(path)
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise UnsafePathError(f"Windows path is not a single-link regular file: {path}")

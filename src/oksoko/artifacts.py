@@ -13,7 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from oksoko.models import utc_now_iso
-from oksoko.platform import get_platform
+from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.security import SecurityError
 from oksoko.store import StateStore
 
@@ -66,18 +66,24 @@ def _read_artifact(root: Path, relative: Path, identity: str, limit: int) -> byt
     platform = get_platform()
     try:
         with ExitStack() as stack:
-            directory = platform.open_directory(root.anchor)
-            stack.callback(os.close, directory)
-            for part in root.parts[1:]:
-                directory = platform.open_directory(part, dir_fd=directory)
+            if isinstance(platform, WindowsPlatform):
+                root_info = stack.enter_context(platform.pin_directory(root, private=False))
+                path, directory = root / relative, None
+            else:
+                directory = platform.open_directory(root.anchor)
                 stack.callback(os.close, directory)
-            root_info = os.fstat(directory)
+                for part in root.parts[1:]:
+                    directory = platform.open_directory(part, dir_fd=directory)
+                    stack.callback(os.close, directory)
+                root_info = os.fstat(directory)
+                path = relative.name
             if identity != f"{root_info.st_dev}:{root_info.st_ino}":
                 raise ArtifactError("Registered project directory changed during intake")
-            for part in relative.parts[:-1]:
-                directory = platform.open_directory(part, dir_fd=directory)
-                stack.callback(os.close, directory)
-            fd = platform.open_nofollow(relative.name, os.O_RDONLY, dir_fd=directory, nonblocking=True)
+            if directory is not None:
+                for part in relative.parts[:-1]:
+                    directory = platform.open_directory(part, dir_fd=directory)
+                    stack.callback(os.close, directory)
+            fd = platform.open_nofollow(path, os.O_RDONLY, dir_fd=directory, nonblocking=True)
             with os.fdopen(fd, "rb") as stream:
                 before = os.fstat(stream.fileno())
                 if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
@@ -127,9 +133,14 @@ class ArtifactRegistry:
             raise ArtifactError("Cannot safely open the private artifact database") from None
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or not platform.is_owned_by_current_user(info)
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.verify_private_path(self.path, info, 0o600)):
                 raise ArtifactError("Unsafe private artifact database")
+            if isinstance(platform, WindowsPlatform):
+                try:
+                    platform.verify_sqlite_sidecars(self.path)
+                except (OSError, ValueError):
+                    raise ArtifactError("Unsafe private artifact database directory or sidecar") from None
         finally:
             os.close(fd)
 

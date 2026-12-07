@@ -9,7 +9,7 @@ import re
 import sqlite3
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -19,7 +19,7 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import OksokoPaths
 from oksoko.core import OksokoEngine, PolicyViolationError, QuotaAdmissionDenied, RunOutcome
 from oksoko.models import ErrorKind, Mode, PermissionScope, Role, TaskStatus, WorkspaceType
-from oksoko.platform import get_platform
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import LeaseConflictError, is_sqlite_contention
 
@@ -97,21 +97,28 @@ def _timestamp() -> str:
 
 
 def _private_directory(directory: Path) -> None:
-    directory.mkdir(mode=0o700, exist_ok=True)
-    _validate_private_directory(directory)
+    platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        platform.ensure_private_directory(directory)
+    else:
+        directory.mkdir(mode=0o700, exist_ok=True)
+        _validate_private_directory(directory)
 
 
 def _validate_private_directory(directory: Path) -> None:
-    info = directory.lstat()
-    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o700):
+    platform = get_platform()
+    info = platform.lstat(directory)
+    if not stat.S_ISDIR(info.st_mode) or not platform.verify_private_path(directory, info, 0o700):
         raise OSError("Unsafe conversation directory")
 
 
-def _validate_history_file(info: os.stat_result) -> None:
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+def _validate_history_file(path: Path, info: os.stat_result) -> None:
+    platform = get_platform()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not platform.verify_private_path(path, info, 0o600)):
         raise OSError("Unsafe conversation database")
+    if isinstance(platform, WindowsPlatform):
+        platform.verify_sqlite_sidecars(path)
 
 
 def _checked_text(value: str, label: str, max_bytes: int) -> str:
@@ -213,9 +220,9 @@ class ConversationService:
         try:
             _private_directory(self._history_dir)
             path = self._history_dir / "history.db"
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            fd = get_platform().open_nofollow(path, os.O_CREAT | os.O_RDWR, nonblocking=True)
             try:
-                _validate_history_file(os.fstat(fd))
+                _validate_history_file(path, os.fstat(fd))
             finally:
                 os.close(fd)
             connection = sqlite3.connect(path)
@@ -228,7 +235,7 @@ class ConversationService:
                     yield connection
             finally:
                 connection.close()
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, PlatformUnsupportedError, UnsafePathError, sqlite3.Error) as exc:
             if is_sqlite_contention(exc):
                 raise ConversationError(409, _BUSY) from None
             raise ConversationError(500, _STORAGE_ERROR) from None
@@ -240,7 +247,7 @@ class ConversationService:
             path = self._history_dir / "history.db"
             try:
                 _validate_private_directory(self._history_dir)
-                _validate_history_file(path.lstat())
+                _validate_history_file(path, get_platform().lstat(path))
             except FileNotFoundError:
                 yield None
                 return
@@ -252,7 +259,7 @@ class ConversationService:
                 yield connection
             finally:
                 connection.close()
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, PlatformUnsupportedError, UnsafePathError, sqlite3.Error) as exc:
             if is_sqlite_contention(exc):
                 raise ConversationError(409, _BUSY) from None
             raise ConversationError(500, _STORAGE_ERROR) from None
@@ -271,21 +278,15 @@ class ConversationService:
     @contextmanager
     def _inference_slot(self) -> Iterator[None]:
         # A directory lock is shared by service instances and released on process exit.
-        try:
-            _private_directory(self._history_dir)
-            fd = os.open(self._history_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError:
-            raise ConversationError(500, _STORAGE_ERROR) from None
-        try:
+        with ExitStack() as lock:
             try:
-                get_platform().lock_directory(fd, exclusive=True, blocking=False)
+                _private_directory(self._history_dir)
+                lock.enter_context(get_platform().directory_lock(self._history_dir))
             except BlockingIOError:
                 raise ConversationError(409, _BUSY) from None
-            except OSError:
+            except (OSError, ValueError):
                 raise ConversationError(500, _STORAGE_ERROR) from None
             yield
-        finally:
-            os.close(fd)
 
     def _project_free_providers(self) -> list[str]:
         registry = self.engine.registry

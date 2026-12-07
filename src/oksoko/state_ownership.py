@@ -84,7 +84,8 @@ def classify_state_root(path: Path, kind: str) -> StateRoot:
             raise
         return StateRoot(kind, path, "unsafe")
     if (path.is_absolute() and path == Path(path.anchor)) or platform.path_is_within(home, path) or (
-        info and (not stat.S_ISDIR(info.st_mode) or not platform.verify_owned_path(path, info))
+        info and (not stat.S_ISDIR(info.st_mode) or (os.name != "nt" and info.st_mode & 0o022)
+                  or not platform.verify_owned_path(path, info))
     ):
         return StateRoot(kind, path, "unsafe", info)
     if info is None:

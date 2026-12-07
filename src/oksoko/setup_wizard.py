@@ -7,6 +7,7 @@ import json
 import platform
 import re
 import ssl
+import subprocess
 import sys
 import threading
 from dataclasses import replace
@@ -155,6 +156,23 @@ class SetupWizard:
 def telegram_get_me(token: str, timeout: float) -> bool:
     if BOT_TOKEN.fullmatch(token) is None:
         return False
+    # A process deadline also covers DNS and peers that send bytes slowly enough
+    # to keep each individual read within its socket timeout.
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import sys; sys.path.insert(0, sys.argv[1]); "
+             "from oksoko.setup_wizard import _telegram_get_me; "
+             "sys.exit(0 if _telegram_get_me(sys.stdin.read(), float(sys.argv[2])) else 1)",
+             str(Path(__file__).resolve().parents[1]), str(timeout)],
+            input=token.encode("ascii"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("Telegram setup probe deadline expired") from None
+    return result.returncode == 0
+
+
+def _telegram_get_me(token: str, timeout: float) -> bool:
     # A direct HTTPS request does not honor proxy variables or follow redirects.
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_default_certs()
@@ -210,33 +228,21 @@ class TelegramSetupWizard:
         return token, tuple(dict.fromkeys(ids))
 
     def _check_connection(self, token: str) -> None:
-        # The caller deadline also covers DNS and responses that drip bytes.
-        # Keep one probe in flight even if its caller has already timed out.
         if not self._probe.acquire(blocking=False):
             raise SetupError(503, "error.setup_telegram_busy")
-        done = threading.Event()
-        connected = False
-
-        def run() -> None:
-            nonlocal connected
-            try:
-                connected = self.get_me(token, TELEGRAM_TIMEOUT) is True
-            except Exception:
-                # Transport exceptions can include the URL, which contains the token.
-                pass
-            finally:
-                self._probe.release()
-                done.set()
-
         try:
-            threading.Thread(target=run, name="telegram-setup-check", daemon=True).start()
-        except BaseException:
+            connected = self.get_me(token, TELEGRAM_TIMEOUT) is True
+        except TimeoutError:
+            error = SetupError(504, "error.setup_telegram_timeout")
+        except Exception:
+            # Transport exceptions can include the URL, which contains the token.
+            error = SetupError(502, "error.setup_telegram_connection")
+        else:
+            error = None if connected else SetupError(502, "error.setup_telegram_connection")
+        finally:
             self._probe.release()
-            raise
-        if not done.wait(TELEGRAM_TIMEOUT):
-            raise SetupError(504, "error.setup_telegram_timeout")
-        if not connected:
-            raise SetupError(502, "error.setup_telegram_connection")
+        if error is not None:
+            raise error
 
     def check(self, data: dict[str, Any]) -> dict[str, Any]:
         token, _ = self._validate(data)

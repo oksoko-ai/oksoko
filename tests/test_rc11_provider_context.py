@@ -98,7 +98,8 @@ class NativeContextTests(unittest.TestCase):
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
         auth, execution = self.calls()[-2:]
         self.assertEqual([auth['event'], execution['event']], ['auth', 'exec'])
-        for name in ('cwd', 'home', 'exe', 'mode', 'env'):
+        self.assertEqual(auth['cwd'], '/')
+        for name in ('home', 'exe', 'mode', 'env'):
             self.assertEqual(auth[name], execution[name])
         self.assertEqual(execution['cwd'], str((self.repo / 'child').resolve()))
         self.assertNotIn('ANTHROPIC_API_KEY', execution['env'])
@@ -164,7 +165,7 @@ class NativeContextTests(unittest.TestCase):
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
         auth, execution = self.calls()[-2:]
         self.assertEqual([auth['event'], execution['event']], ['auth', 'exec'])
-        self.assertEqual(auth['cwd'], execution['cwd'])
+        self.assertEqual(auth['cwd'], '/')
         self.assertNotEqual(Path(execution['cwd']), self.repo)
         self.assertEqual(set(execution['env']) - set(auth['env']), {
             'OKSOKO_MANAGED_ROLE', 'OKSOKO_MANAGED_PROJECT_ID', 'OKSOKO_MANAGED_SESSION_ID',

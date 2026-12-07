@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterator
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
-from oksoko.platform import PlatformUnsupportedError, UnsafePathError, get_platform
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import contains_private_key_content, is_sensitive_path, redact_secrets
 
 _ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
@@ -51,7 +51,7 @@ class WorkFolders:
         )
 
     @contextmanager
-    def _open(self, path: str) -> Iterator[int]:
+    def _open(self, path: str) -> Iterator[tuple[int | Path, os.stat_result]]:
         parts = path.split("/") if path else []
         if not self.root.is_absolute() or len(path) > 1024 or len(parts) > 32 or any(
             not self._allowed("/".join(parts[:index + 1])) for index in range(len(parts))
@@ -60,23 +60,24 @@ class WorkFolders:
         platform = get_platform()
         with ExitStack() as stack:
             try:
-                if platform.os_family == "windows":
-                    platform.lstat(self.root / path)
-                fd = platform.open_directory(self.root)
-                stack.callback(os.close, fd)
-                for part in parts:
-                    child = platform.open_directory(part, dir_fd=fd)
-                    stack.callback(os.close, child)
-                    fd = child
+                if isinstance(platform, WindowsPlatform):
+                    directory = self.root / path
+                    info = stack.enter_context(platform.pin_directory(directory, private=False))
+                else:
+                    directory = platform.open_directory(self.root)
+                    stack.callback(os.close, directory)
+                    for part in parts:
+                        directory = platform.open_directory(part, dir_fd=directory)
+                        stack.callback(os.close, directory)
+                    info = os.fstat(directory)
             except (UnsafePathError, PlatformUnsupportedError) as exc:
                 raise FolderError(str(exc)) from exc
             except OSError:
                 raise FolderError("Klasör bulunamadı veya açılamadı.") from None
-            yield fd
+            yield directory, info
 
     @staticmethod
-    def _identity(fd: int) -> str:
-        info = os.fstat(fd)
+    def _identity(info: os.stat_result) -> str:
         return f"{info.st_dev}:{info.st_ino}"
 
     def _overlaps_state(self, path: str) -> bool:
@@ -99,32 +100,39 @@ class WorkFolders:
                 exists = self.root.is_dir()
             if not exists:
                 return {"parent": "", "folders": []}
-        with self._open(parent) as fd, os.scandir(fd) as entries:
+        platform = get_platform()
+        with self._open(parent) as (directory, _), os.scandir(directory) as entries:
             folders = []
             for entry in entries:
                 path = f"{parent}/{entry.name}" if parent else entry.name
                 if self._allowed(path) and entry.is_dir(follow_symlinks=False) and not self._overlaps_state(path):
+                    if isinstance(platform, WindowsPlatform):
+                        try:
+                            if not stat.S_ISDIR(platform.lstat(Path(entry.path)).st_mode):
+                                continue
+                        except (OSError, UnsafePathError):
+                            continue
                     folders.append({"path": path, "name": entry.name})
         return {"parent": parent, "folders": sorted(folders, key=lambda item: item["name"].casefold())}
 
     def bind(self, path: str) -> dict[str, str]:
         if not path:
             raise FolderError("Bir proje klasörü seç.")
-        with self._open(path) as fd:
+        with self._open(path) as (_, info):
             if self._overlaps_state(path):
                 raise FolderError("Oksoko veri klasörü iş bağlamı olarak kullanılamaz.")
-            return {"path": path, "identity": self._identity(fd)}
+            return {"path": path, "identity": self._identity(info)}
 
     def check(self, binding: dict[str, str]) -> None:
         if self.bind(binding["path"]) != binding:
             raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlat.")
 
-    def _copy_context(self, fd: int, destination: Path) -> int:
-        """Copy regular project text through directory descriptors without following links."""
+    def _copy_context(self, source: int | Path, destination: Path) -> int:
+        """Copy regular project text from pinned directories without following links."""
         platform = get_platform()
         budget = {"files": 0, "bytes": 0, "entries": 0}
 
-        def visit(directory: int, target: Path, prefix: str, depth: int) -> None:
+        def visit(directory: int | Path, target: Path, prefix: str, depth: int) -> None:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     budget["entries"] += 1
@@ -136,30 +144,34 @@ class WorkFolders:
                     if entry.is_dir(follow_symlinks=False):
                         if depth >= 24:
                             raise FolderError("Klasör ağacı çok derin. Daha dar bir alt klasör seç.")
-                        try:
-                            child = platform.open_directory(entry.name, dir_fd=directory)
-                        except OSError:
-                            continue
-                        try:
+                        with ExitStack() as resources:
+                            try:
+                                if isinstance(platform, WindowsPlatform):
+                                    child = Path(entry.path)
+                                    resources.enter_context(platform.pin_directory(child, private=False))
+                                else:
+                                    child = platform.open_directory(entry.name, dir_fd=directory)
+                                    resources.callback(os.close, child)
+                            except (OSError, UnsafePathError):
+                                continue
                             visit(child, target / entry.name, path, depth + 1)
-                        finally:
-                            os.close(child)
                     elif entry.is_file(follow_symlinks=False):
                         copy_text(directory, entry.name, target)
 
-        def copy_text(directory: int, name: str, target: Path) -> None:
+        def copy_text(directory: int | Path, name: str, target: Path) -> None:
             lowered = name.casefold()
             if lowered in _AGENT_CONFIG or (Path(lowered).suffix not in _TEXT_SUFFIXES and lowered not in _TEXT_NAMES):
                 return
             try:
-                file = platform.open_nofollow(name, os.O_RDONLY, dir_fd=directory, nonblocking=True)
+                path, parent_fd = (directory / name, None) if isinstance(directory, Path) else (name, directory)
+                file = platform.open_nofollow(path, os.O_RDONLY, dir_fd=parent_fd, nonblocking=True)
                 with os.fdopen(file, "rb") as stream:
                     initial = os.fstat(stream.fileno())
                     if not stat.S_ISREG(initial.st_mode) or initial.st_nlink != 1 or initial.st_size > _MAX_FILE:
                         return
                     content = stream.read(_MAX_FILE + 1)
                     final = os.fstat(stream.fileno())
-            except OSError:
+            except (OSError, UnsafePathError):
                 return
             if (len(content) > _MAX_FILE or len(content) != initial.st_size or final.st_nlink != 1
                     or initial.st_mtime_ns != final.st_mtime_ns or b"\0" in content):
@@ -179,19 +191,19 @@ class WorkFolders:
             with open(target / name, "xb", opener=_private_file) as output:
                 output.write(content)
 
-        visit(fd, destination, "", 0)
+        visit(source, destination, "", 0)
         return budget["files"]
 
     def snapshot(self, binding: dict[str, str], destination: Path) -> None:
-        with self._open(binding["path"]) as fd:
-            if self._identity(fd) != binding["identity"]:
+        with self._open(binding["path"]) as (source, info):
+            if self._identity(info) != binding["identity"]:
                 raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlat.")
             if destination.is_dir():
                 return
             with tempfile.TemporaryDirectory(prefix=".folder-", dir=destination.parent) as directory:
                 copy = Path(directory) / "project"
                 copy.mkdir(mode=0o700)
-                if not self._copy_context(fd, copy):
+                if not self._copy_context(source, copy):
                     raise FolderError("Klasörde okunabilecek proje veya belge dosyası bulunamadı.")
                 os.rename(copy, destination)
 

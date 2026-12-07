@@ -1904,12 +1904,12 @@ class OksokoEngine:
     ) -> None:
         """Apply the same shared pool and reserve admission as automatic routing."""
         self._require_routing_policy(project, provider, model)
-        if live_snapshot is None and (
-            self.registry.is_native_agy(provider) or (
-                self.registry.explicit_dispatch_only(provider) and not self.registry.is_in_process_openai(provider)
-            )
-        ):
-            # The launch probe checks the actual request model, which can override the profile model.
+        if live_snapshot is None and self.registry.is_native_agy(provider):
+            # Native Antigravity applies quota admission to its live request-model bucket.
+            return
+        if (live_snapshot is None and self.config.hard_quota_threshold_pct is None
+                and self.registry.explicit_dispatch_only(provider) and not self.registry.is_in_process_openai(provider)):
+            # Preserve deferred quota admission for these providers when no hard threshold is set.
             return
         observations = snapshots
         if not authoritative_view and (live_snapshot is None or observed_account(live_snapshot)):

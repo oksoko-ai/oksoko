@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from oksoko.adapters.base import (
@@ -31,6 +32,10 @@ CLAUDE_ISOLATION_ARGS = (
     "--setting-sources", "user",
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
+
+
+def _probe_cwd() -> Path:
+    return Path.home() if os.name == "nt" else Path("/")
 
 
 class ClaudeAdapter(BaseAdapter):
@@ -85,7 +90,7 @@ class ClaudeAdapter(BaseAdapter):
         )
 
     def discover(self) -> AdapterDiscovery:
-        return self.discover_for(Path("/"))
+        return self.discover_for(_probe_cwd())
 
     def discover_for(
         self,
@@ -112,11 +117,13 @@ class ClaudeAdapter(BaseAdapter):
             )
 
         binary = context.binary
-        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context)
+        # These commands do not need a project and may reject the managed launch flags.
+        probe_cwd = _probe_cwd()
+        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context, cwd=probe_cwd)
         version = out_v.splitlines()[0] if rc_v == 0 and out_v else None
 
         rc_a, out_a, err_a = run_probe_cmd(
-            [binary, "auth", "status"], context=context
+            [binary, "auth", "status"], context=context, cwd=probe_cwd
         )
         status_ok = rc_a == 0 and bool(out_a)
         authenticated: bool | None = None if status_ok else False
@@ -170,7 +177,7 @@ class ClaudeAdapter(BaseAdapter):
         profile = profile or self.default_profile()
         discovery = (
             self.discover() if expected_state_roots is None
-            else self.discover_for(Path("/"), expected_state_roots=expected_state_roots)
+            else self.discover_for(_probe_cwd(), expected_state_roots=expected_state_roots)
         )
         if not discovery.installed or discovery.authenticated is not True or discovery.billing.mode == "paid_api":
             availability = (

@@ -40,7 +40,7 @@ from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, OksokoPaths, load_global_config
 from oksoko.git_utils import DELIVERABLE_MANIFEST_CHANGED, _sensitive_entry
 from oksoko.models import QuotaSnapshot
-from oksoko.platform import ProcessIdentity, compare_process_identity, get_platform
+from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform
 from oksoko.runner import OUTPUT_TRUNCATION_MARKER
 from oksoko.security import contains_private_key_content, redact_secrets
 
@@ -545,14 +545,25 @@ def load_config(paths: OksokoPaths) -> BotConfig:
     from oksoko.telegram_miniapp import validate_miniapp_url
 
     path = config_path(paths)
+    platform = get_platform()
     try:
-        info = path.lstat()
+        fd = platform.open_nofollow(path, os.O_RDONLY, nonblocking=True)
     except FileNotFoundError:
         raise BotError("Telegram bot is not set up. Run: oksoko bot setup") from None
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise BotError(f"Refusing {path}: it must be a regular file owned by you with mode 0600")
+    except (OSError, ValueError):
+        raise BotError(f"Cannot safely open Telegram bot configuration at {path}") from None
+    with os.fdopen(fd, encoding="utf-8") as source:
+        info = os.fstat(source.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.verify_private_path(path, info, 0, mode_mask=0o077)):
+            if isinstance(platform, WindowsPlatform):
+                raise BotError(f"Refusing {path}: it must be a private regular file owned by you")
+            raise BotError(f"Refusing {path}: it must be a regular file owned by you with mode 0600")
+        try:
+            data = json.load(source)
+        except ValueError:
+            raise BotError(f"{path} is not a valid Telegram bot configuration") from None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
         token = str(data["token"])
         user_id = int(data["allowed_user_id"])
         additional = data.get("additional_user_ids", [])
@@ -591,9 +602,13 @@ def load_config(paths: OksokoPaths) -> BotConfig:
 
 def save_config(paths: OksokoPaths, config: BotConfig) -> Path:
     path = config_path(paths)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        platform.ensure_private_directory(path.parent, parents=True)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = platform.open_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     payload: dict[str, Any] = {
         "token": config.token,
         "allowed_user_id": config.allowed_user_id,
@@ -853,25 +868,25 @@ def default_cli(argv: list[str]) -> subprocess.CompletedProcess:
 @contextmanager
 def _open_project_file(root: Path, relative: Path, *, directory_identity: str | None = None):
     """Open a validated relative path without following any links below the root."""
-    directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open(root, directory)
-    try:
-        if directory_identity is not None:
+    platform = get_platform()
+    with ExitStack() as directories:
+        if isinstance(platform, WindowsPlatform):
+            info = directories.enter_context(platform.pin_directory(root, private=False))
+            path, fd = root / relative, None
+        else:
+            fd = platform.open_directory(root)
+            directories.callback(os.close, fd)
             info = os.fstat(fd)
-            if directory_identity != f"{info.st_dev}:{info.st_ino}":
-                raise BotError("file_not_allowed")
-        for part in relative.parts[:-1]:
-            child = os.open(part, directory, dir_fd=fd)
-            os.close(fd)
-            fd = child
-        file_fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        try:
-            with os.fdopen(file_fd, "rb", closefd=False) as handle:
-                yield handle
-        finally:
-            os.close(file_fd)
-    finally:
-        os.close(fd)
+            path = relative.name
+        if directory_identity is not None and directory_identity != f"{info.st_dev}:{info.st_ino}":
+            raise BotError("file_not_allowed")
+        if fd is not None:
+            for part in relative.parts[:-1]:
+                fd = platform.open_directory(part, dir_fd=fd)
+                directories.callback(os.close, fd)
+        file_fd = platform.open_nofollow(path, os.O_RDONLY, dir_fd=fd, nonblocking=True)
+        with os.fdopen(file_fd, "rb") as handle:
+            yield handle
 
 
 def _read_regular(root: Path, relative: Path) -> bytes | None:
@@ -886,7 +901,7 @@ def _read_regular(root: Path, relative: Path) -> bytes | None:
             return data if len(data) <= MAX_READ else None
     except FileNotFoundError:
         return b""
-    except OSError:
+    except (OSError, ValueError):
         return None
 
 
@@ -895,15 +910,22 @@ def _check_attachment(
 ) -> tuple[Path, Path, bytes]:
     """Return the mentioned path, its resolved path, and the checked file bytes."""
     try:
-        root = project.resolve(strict=True)
+        platform = get_platform()
+        if isinstance(platform, WindowsPlatform):
+            platform.lstat(project)
+            root = platform.canonical_state_path(project)
+        else:
+            root = project.resolve(strict=True)
         if any(part.lower() == ".git" for part in root.parts):
             raise BotError("file_not_allowed")
         relative = candidate
         if candidate.is_absolute():
             relative = candidate.relative_to(project if candidate.is_relative_to(project) else root)
-        if ".." in relative.parts:
+        if ".." in relative.parts or relative.anchor:
             raise BotError("file_not_allowed")
-        resolved = (root / relative).resolve(strict=True).relative_to(root)
+        resolved = relative
+        if not isinstance(platform, WindowsPlatform):
+            resolved = (root / relative).resolve(strict=True).relative_to(root)
         for path in (relative, resolved):
             if (not path.parts or any(part.lower() == ".git" for part in path.parts)
                     or _sensitive_entry(str(path), excludes)):
@@ -1498,7 +1520,7 @@ class Bot:
             # An interrupted write is never reused as evidence of a complete download.
             self._remove_inbox_dir(directory)
             dest = self._store_inbox_file(job_id, name, data, kind=kind)
-        except (BotError, OSError) as exc:
+        except (BotError, OSError, ValueError) as exc:
             self._remove_inbox_dir(directory)
             if isinstance(exc, OSError):
                 self.log(safe_text(f"incoming attachment save failed (job={job_id}): {exc}",
@@ -1512,32 +1534,40 @@ class Bot:
 
     def _store_inbox_file(self, job_id: int, name: str, data: bytes, *, kind: str) -> Path:
         safe_name = _sanitize_filename(name, kind=kind)
-        self.inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.inbox_dir.is_symlink():
-            raise OSError("inbox directory must not be a symlink")
-        os.chmod(self.inbox_dir, 0o700)
+        platform = get_platform()
+        if isinstance(platform, WindowsPlatform):
+            platform.ensure_private_directory(self.inbox_dir, parents=True)
+        else:
+            self.inbox_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         job_dir = self.inbox_dir / str(job_id)
-        os.mkdir(job_dir, 0o700)
-        os.chmod(job_dir, 0o700)
         dest = job_dir / safe_name
-        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
+        with ExitStack() as directories:
+            if isinstance(platform, WindowsPlatform):
+                directories.enter_context(platform.pin_directory(self.inbox_dir))
+            else:
+                if self.inbox_dir.is_symlink():
+                    raise OSError("inbox directory must not be a symlink")
+                os.chmod(self.inbox_dir, 0o700)
+            job_dir.mkdir(mode=0o700)
+            if isinstance(platform, WindowsPlatform):
+                directories.enter_context(platform.pin_directory(job_dir))
+            else:
+                os.chmod(job_dir, 0o700)
+            fd = platform.open_nofollow(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             with os.fdopen(fd, "wb") as handle:
-                fd = -1
+                if not isinstance(platform, WindowsPlatform):
+                    os.fchmod(handle.fileno(), 0o600)
                 handle.write(data)
                 handle.flush()
                 os.fsync(handle.fileno())
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        for directory in (job_dir, self.inbox_dir, self.inbox_dir.parent):
-            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(dir_fd)
-            finally:
-                os.close(dir_fd)
-        return dest.resolve()
+            if not isinstance(platform, WindowsPlatform):
+                for directory in (job_dir, self.inbox_dir, self.inbox_dir.parent):
+                    dir_fd = platform.open_directory(directory)
+                    try:
+                        os.fsync(dir_fd)
+                    finally:
+                        os.close(dir_fd)
+            return dest.resolve()
 
     def _attachment_file_present(self, attachment: dict[str, Any] | None) -> bool:
         if attachment is None:
@@ -2331,14 +2361,21 @@ def _panel_threads(paths: OksokoPaths, log: Callable[[str], None]) -> Any:
 def run(paths: OksokoPaths, *, once: bool = False) -> int:
     config = load_config(paths)
     state = _state_dir(paths)
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    platform = get_platform()
     with ExitStack() as resources:
-        lock_fd = os.open(state / "bot.lock", os.O_RDWR | os.O_CREAT, 0o600)
-        resources.callback(os.close, lock_fd)
         try:
-            get_platform().lock_directory(lock_fd, exclusive=True, blocking=False)
+            if isinstance(platform, WindowsPlatform):
+                platform.ensure_private_directory(state, parents=True)
+                resources.enter_context(platform.directory_lock(state, lock_name="bot.lock"))
+            else:
+                state.mkdir(parents=True, exist_ok=True, mode=0o700)
+                lock_fd = platform.open_nofollow(state / "bot.lock", os.O_RDWR | os.O_CREAT, nonblocking=True)
+                resources.callback(os.close, lock_fd)
+                platform.lock_directory(lock_fd, exclusive=True, blocking=False)
         except BlockingIOError:
             raise BotError("Another oksoko bot is already running for this Oksoko home") from None
+        except (OSError, ValueError):
+            raise BotError("Cannot safely acquire the Telegram bot lock") from None
         log = _file_logger(state / "bot.log")
         bot_db = state / "bot.db"
         store = resources.enter_context(closing(BotStore(bot_db)))

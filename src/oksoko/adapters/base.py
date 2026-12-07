@@ -232,6 +232,21 @@ class BoundedJsonObserver:
             )
             if not completed:
                 return False, None
+        elif self.mode == "opencode":
+            if parsed.get("type") == "error":
+                return False, self._error_text(parsed.get("message") or parsed.get("error"))
+            session_id = parsed.get("session_id") or parsed.get("sessionID")
+            text_val = parsed.get("result") if isinstance(parsed.get("result"), str) else parsed.get("text")
+            metadata = {key: parsed[key] for key in ("model", "is_error", "subtype") if key in parsed}
+            failed = parsed.get("is_error") is True or parsed.get("subtype") == "error"
+            completed = (
+                parsed.get("type") == "result"
+                and parsed.get("is_error", False) is False
+                and parsed.get("subtype", "success") in ("success", "completed", "ok")
+                and isinstance(text_val, str)
+            )
+            if not completed and not failed:
+                return False, None
         else:
             return False, None
 
@@ -518,6 +533,7 @@ def parse_json_terminal(proc: ProcessResult, provider: str) -> RunResult:
 def run_probe_cmd(
     argv: list[str], timeout: float = 10, *, strip_env_keys: tuple[str, ...] = (),
     context: NativeContext | None = None,
+    cwd: Path | None = None,
     max_output_bytes: int = 262_144,
 ) -> tuple[int, str, str]:
     try:
@@ -525,7 +541,7 @@ def run_probe_cmd(
             context.verify()
         proc = subprocess.Popen(
             argv,
-            cwd=context.cwd if context else Path("/"),
+            cwd=cwd if cwd is not None else (context.cwd if context else Path("/")),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -902,10 +918,19 @@ class BaseAdapter(ABC):
         found = find_executable_on_path(self.binary_name)
         if found:
             return found
-        for directory in get_platform().candidate_bin_dirs(Path.home()):
-            candidate = directory / self.binary_name
-            if candidate.is_file() and os.access(candidate, os.X_OK):
-                return str(candidate)
+        platform = get_platform()
+        if platform.os_family == "windows":
+            extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+            extensions = [ext.lower() for ext in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", ext)]
+            names = [self.binary_name] if Path(self.binary_name).suffix.lower() in extensions else []
+            names.extend(f"{self.binary_name}{ext}" for ext in (".exe", *(e for e in extensions if e != ".exe")))
+        else:
+            names = [self.binary_name]
+        for directory in platform.candidate_bin_dirs(Path.home()):
+            for name in names:
+                candidate = directory / name
+                if candidate.is_file() and (platform.os_family == "windows" or os.access(candidate, os.X_OK)):
+                    return str(candidate)
         return None
 
 

@@ -62,8 +62,8 @@ _CLAUDE_SEMANTIC_KEYS = _CLAUDE_ACTIVE_SETTINGS | frozenset({
 
 # Managed Claude starts with `--setting-sources user --strict-mcp-config` (see adapters/claude.py),
 # so project and local settings.json and project .mcp.json are not loaded at launch. The discovery
-# probes (`claude --version`, `claude auth status`) run in the same directory without those flags,
-# so project settings that pick credentials or billing still refuse.
+# probes (`claude --version`, `claude auth status`) run from a neutral directory. Keep rejecting
+# project settings that override credentials or billing as part of managed context verification.
 _CLAUDE_PROJECT_BILLING_SETTINGS = frozenset({
     "env", "apiKey", "primaryApiKey", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh",
     "otelHeadersHelper", "forceLoginGatewayUrl", "allowedProviders", "modelOverrides",
@@ -1115,7 +1115,10 @@ class NativeContext:
         except ProviderContextError:
             raise
         except (OSError, ValueError, RecursionError, RuntimeError) as exc:
-            raise ProviderContextError("Provider configuration or executable identity cannot be verified") from exc
+            detail = redact_secrets(str(exc).splitlines()[0].strip())[:200] if str(exc).strip() else type(exc).__name__
+            raise ProviderContextError(
+                f"Provider configuration or executable identity cannot be verified ({detail})"
+            ) from exc
 
     def verify(self) -> None:
         try:

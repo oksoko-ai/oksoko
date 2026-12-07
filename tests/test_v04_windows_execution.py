@@ -89,12 +89,17 @@ class WindowsAclTests(unittest.TestCase):
                 if name == "GetAce":
                     args[2]._obj.value = base + 8 + 16 * args[1]
                     return 1
+                if name == "ConvertSidToStringSidW":
+                    sid = ctypes.string_at(_address(args[0]), 8)
+                    name_index = sid[0]
+                    args[1]._obj.value = "S-1-1-0" if sid == self.sids["everyone"].raw else f"S-1-5-21-{name_index}"
+                    return 1
                 raise AssertionError(name)
             return invoke
 
         def kernel(name, _result, *_arguments):
             self.assertEqual(name, "LocalFree")
-            return lambda descriptor: freed.append(descriptor.value)
+            return lambda descriptor: freed.append(descriptor.value) if isinstance(descriptor, ctypes.c_void_p) else None
 
         @contextmanager
         def trusted_sids():
@@ -354,7 +359,10 @@ class WindowsJobTests(unittest.TestCase):
             platform.close_process_group(proc.pid)
             job.close.assert_called_once()
             self.assertTrue(platform.verify_or_stop_attempt(proc.pid, expected, 0, verify_only=True))
-            self.assertFalse(platform.verify_or_stop_attempt(proc.pid + 1, expected, 0, verify_only=False))
+            # Without a job handle, a live matching process must be left alone.
+            with patch.object(platform, "is_pid_alive", return_value=True), \
+                    patch.object(platform, "process_start_id", return_value=expected):
+                self.assertFalse(platform.verify_or_stop_attempt(proc.pid + 1, expected, 0, verify_only=False))
 
     def test_ambiguous_identity_and_assignment_failure_abort_the_gate(self) -> None:
         platform = WindowsPlatform()

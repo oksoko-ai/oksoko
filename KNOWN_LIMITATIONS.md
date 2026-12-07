@@ -2,14 +2,14 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.5.4 verification scope
+## v0.5.5 verification scope
 
-- The automatic apply command supports owned Linux and macOS source wrappers. Use the package manager or deployment supervisor for other installation types. The interactive Panel preserves the unsent form while showing update instructions. The operator reconnects after applying an update.
+- **Windows support.** Oksoko supports user-local installation and native runtime execution on Windows x86_64. Offline and native Windows CI cover the installer and wrapper, setup, state ownership, managed processes, Panel/Work/Memory/Telegram runtime, crash recovery, WAL sidecars, and Git delivery. Full physical Windows walkthrough deferred to post-v0.5.5 field validation. See [Installation](docs/INSTALLATION.md#user-local-install-on-windows).
+- The automatic apply command supports owned Linux, macOS, and Windows source wrappers. Use the package manager or deployment supervisor for other installation types. The interactive Panel preserves the unsent form while showing update instructions. The operator reconnects after applying an update.
 - Old installations can use the legacy helper from a reviewed release checkout. Current MCP or ACP clients obtain update metadata before submitting a job and ask for approval in the originating session.
 
 ## v0.4.7 verification scope
 
-- **Physical Windows walkthrough deferred.** The offline Windows CI slice covers setup, state ownership, managed processes and Git delivery. Native installation, first-run setup, and user workflows on physical Windows still need a recorded walkthrough.
 - **Physical macOS walkthrough.** The [Apple Silicon field test](docs/RELEASE_V1_CHECKLIST.md#physical-macos-evidence-from-v043) covers v0.4.3. A native Claude Code first-run walkthrough for the updated Panel setup remains open.
 - **Registered process adapters.** Execution requires Linux support for a sealed executable snapshot. The macOS test suite verifies the refusal and exercises MCP cancellation with an ordinary managed test agent.
 - **Panel write jobs.** Offline fixtures cover worktree isolation, bounded line diff preview, and digest-bound application. A native-provider walkthrough of the Panel write and review flow remains open.
@@ -63,7 +63,7 @@ See [Installation](docs/INSTALLATION.md) for platform coverage. The older audit 
 
 
 ## 4. Platform, CI & Brand Status
-- **macOS Hardware Verification Pending (`P3-03`):** `MacOSPlatformAdapter` (Apple Silicon `arm64` and Intel `x86_64`, including `proc_pidinfo`/`kern.bootsessionuuid` start identity, `renameatx_np` atomic no-replace restore, and `ps -axo pgid=,stat=` group checks) is unit-tested via mocks on Linux and has **not yet been verified on physical macOS hardware**. Windows is not targeted in v0.1.
+- **macOS Hardware Verification Pending (`P3-03`):** `MacOSPlatformAdapter` (Apple Silicon `arm64` and Intel `x86_64`, including `proc_pidinfo`/`kern.bootsessionuuid` start identity, `renameatx_np` atomic no-replace restore, and `ps -axo pgid=,stat=` group checks) is unit-tested via mocks on Linux and has **not yet been verified on physical macOS hardware**.
 - **GitHub Actions CI (`P3-03`):** `.github/workflows/ci.yml` runs the deterministic suite on `ubuntu-latest` with Python 3.11, 3.12 and 3.13 for pushes and pull requests to `main` and `release/**`. The `macos-latest` (Apple Silicon) jobs run only on manual `workflow_dispatch` because macOS minutes are billed at a higher rate on private repositories. A hosted macOS runner does not replace the physical Apple Silicon checks in the live smoke plan. `docs/ci.yml.example` keeps the original template.
 - **CLI Ergonomics (`P3-02`):** Git (with at least one commit) is required for isolated `workspace_write` worker worktrees in development workspaces.
 - **Native CLI MCP Registration Deferred:** `oksoko integrate --dry-run` prints non-invasive, project-scoped `--read-only` configuration blocks; automated registration into `~/.claude`, `~/.codex`, and `~/.gemini` remains withheld pending independent re-audit and explicit user approval.

@@ -6,12 +6,13 @@ import hashlib
 import os
 import stat
 import tempfile
-from typing import Callable
+from contextlib import ExitStack
 from pathlib import Path
+from typing import Callable
 
 from oksoko.models import CheckpointRecord
-from oksoko.platform import get_platform
-from oksoko.security import SecurityError, ensure_secure_dir, redact_secrets, validate_path_within
+from oksoko.platform import WindowsPlatform, get_platform
+from oksoko.security import SecurityError, ensure_secure_dir, redact_secrets
 
 STATE_START = "<!-- OKSOKO:STATE_START -->"
 STATE_END = "<!-- OKSOKO:STATE_END -->"
@@ -39,24 +40,29 @@ def read_project_instructions(project_root: Path, max_chars_each: int = 8000) ->
 
 
 def _read_literal_file(root: Path, name: str, byte_limit: int) -> bytes | None:
-    try:
-        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        raise SecurityError("Cannot open the project directory safely") from exc
-    try:
+    platform = get_platform()
+    with ExitStack() as directories:
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root_fd)
+            if isinstance(platform, WindowsPlatform):
+                directories.enter_context(platform.pin_directory(root, private=False))
+                path, root_fd = root / name, None
+            else:
+                root_fd = platform.open_directory(root)
+                directories.callback(os.close, root_fd)
+                path = name
+        except (OSError, ValueError) as exc:
+            raise SecurityError("Cannot open the project directory safely") from exc
+        try:
+            fd = platform.open_nofollow(path, os.O_RDONLY, dir_fd=root_fd, nonblocking=True)
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SecurityError("Cannot open the project file safely") from exc
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise SecurityError("Project file must be a regular, unaliased file")
             return source.read(byte_limit)
-    finally:
-        os.close(root_fd)
 
 
 def render_checkpoint_markdown(cp: CheckpointRecord) -> str:
@@ -122,8 +128,15 @@ class DevamMemoryManager:
     ) -> None:
         self.locks_dir = locks_dir
         if create:
-            ensure_secure_dir(self.locks_dir, 0o700)
+            self._ensure_locks_dir()
         self.checkpoint_lookup = checkpoint_lookup
+
+    def _ensure_locks_dir(self) -> None:
+        platform = get_platform()
+        if isinstance(platform, WindowsPlatform):
+            platform.ensure_private_directory(self.locks_dir, parents=True)
+        else:
+            ensure_secure_dir(self.locks_dir, 0o700)
 
     def _state_path(self, project_root: Path) -> Path:
         digest = hashlib.sha256(os.fsencode(project_root.resolve())).hexdigest()[:16]
@@ -146,7 +159,16 @@ class DevamMemoryManager:
             rendered = render_checkpoint_markdown(checkpoint) if checkpoint else ""
         else:
             state = self._state_path(project_root)
-            rendered = state.read_text(encoding="utf-8").strip() if state.exists() else ""
+            if isinstance(platform := get_platform(), WindowsPlatform):
+                try:
+                    fd = platform.open_nofollow(state, os.O_RDONLY)
+                except FileNotFoundError:
+                    rendered = ""
+                else:
+                    with os.fdopen(fd, encoding="utf-8") as source:
+                        rendered = source.read().strip()
+            else:
+                rendered = state.read_text(encoding="utf-8").strip() if state.exists() else ""
         content = self._merge_preserving_user_content(notes, rendered) if rendered else notes
         return content, hashlib.sha256(content.encode("utf-8")).hexdigest()
 
@@ -161,10 +183,19 @@ class DevamMemoryManager:
         """Persist the standalone manager's projection in private state."""
         if self.checkpoint_lookup is not None:
             raise RuntimeError("Managed checkpoints must be committed through the state store")
-        ensure_secure_dir(self.locks_dir, 0o700)
+        self._ensure_locks_dir()
         target = self._state_path(project_root)
+        lock_path = target.with_suffix(".lock")
         platform = get_platform()
-        with target.with_suffix(".lock").open("a+", encoding="utf-8") as lock:
+        with ExitStack() as resources:
+            if isinstance(platform, WindowsPlatform):
+                resources.enter_context(platform.pin_directory(target.parent))
+            fd = platform.open_nofollow(lock_path, os.O_CREAT | os.O_RDWR, nonblocking=True)
+            lock = resources.enter_context(os.fdopen(fd, "r+b", buffering=0))
+            info = os.fstat(lock.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.verify_owned_path(lock_path, info)):
+                raise SecurityError("Unsafe checkpoint lock")
             platform.lock_file(lock)
             try:
                 _, current_hash = self.read(project_root)
@@ -178,12 +209,17 @@ class DevamMemoryManager:
                         os.fsync(output.fileno())
                     if _pre_replace_hook is not None:
                         _pre_replace_hook()
+                    if isinstance(platform, WindowsPlatform):
+                        current = platform.lstat(Path(temporary))
+                        if not platform.verify_owned_path(Path(temporary), current):
+                            raise SecurityError("Unsafe checkpoint file")
                     os.replace(temporary, target)
-                    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    if not isinstance(platform, WindowsPlatform):
+                        directory = platform.open_directory(target.parent)
+                        try:
+                            os.fsync(directory)
+                        finally:
+                            os.close(directory)
                 finally:
                     Path(temporary).unlink(missing_ok=True)
             finally:

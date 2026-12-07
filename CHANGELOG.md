@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.5]
+
+- Port Windows runtime paths (`memory_layers.py`, `memory.py`, `conversation.py`, `work.py`, `outcomes.py`, `artifacts.py`, `context_bundle.py`, `telegram_bot.py`, `work_folders.py`, `interactive_update.py`) to `PlatformAdapter` so Panel, Work, Conversations, Memory, Artifacts, Outcomes, Telegram Bot, and Interactive Update work natively on Windows without POSIX-only `os.getuid` / `os.O_DIRECTORY` / `os.O_NOFOLLOW` calls (#10, #13, #14; Audit H-1, L-2), and add operational Windows runtime tests to Windows CI (Audit M-3).
+- Fix Windows crash/interrupt recovery (`WindowsPlatform.verify_or_stop_attempt`) so dead or recycled PIDs from a terminated supervisor process recover cleanly instead of blocking `cancel` and new runs with `"Cannot verify shutdown of Windows process group"` (#11).
+- Harden Windows SQLite `-wal`/`-shm`/`-journal` sidecar verification against transient Win32 sharing/delete-pending races while immediately failing closed on `UnsafePathError` (#12), and extend SQLite sidecar ownership/mode checks to POSIX (Audit L-4).
+- Allow inherited Windows 11 AppContainer Capability SIDs (`S-1-15-3-*`) on verified-owner ancestors/leaves while continuing to reject untrusted principals with offending path and SID diagnostics, add `%LOCALAPPDATA%\Microsoft\WinGet\Links` to `WindowsPlatform.candidate_bin_dirs()`, add `-InstallDir` to `scripts/install.ps1`, and include redacted diagnostic detail in `NativeContext.capture` errors.
+- Apply independent security audit hardening: isolate Claude discovery probes (`claude --version`, `claude auth status`) in a neutral working directory (Audit M-1), reject group/world-writable POSIX state roots (`st_mode & 0o022`, Audit M-2), apply `hard_quota_threshold_pct` uniformly to explicit-dispatch-only providers (Audit L-1), enforce total deadline & lock release on Telegram setup probes (Audit L-5), and update `docs/SECURITY.md` and `KNOWN_LIMITATIONS.md` (Audit L-3).
+- Add the fail-closed, explicitly selected OpenCode CLI adapter (`src/oksoko/adapters/opencode.py`) with zero-overage billing guards and Adapter SDK `1.0` validation.
+
 ## [0.5.4]
 
 - Fix Windows managed worker PID registration (`StateStore.update_attempt_pid` using `PlatformAdapter.is_managed_process_group` instead of POSIX-only `os.getsid`) and Windows SQLite `-wal`/`-shm`/`-journal` sidecar verification with leaf-only `FILE_SHARE_DELETE` and bounded transient-unlink retry (#9).

@@ -7,13 +7,12 @@ import binascii
 import hashlib
 import hmac
 import json
-import os
 import re
 import shutil
 import sqlite3
 import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -1115,16 +1114,17 @@ class WorkService:
         path = self.conversations._history_dir / "work-runner"
         try:
             _private_directory(path)
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
-        except OSError:
+        except (OSError, ValueError):
             return
-        try:
+        with ExitStack() as lock:
             while not self._stop.is_set():
                 try:
-                    get_platform().lock_directory(fd, exclusive=True, blocking=False)
+                    lock.enter_context(get_platform().directory_lock(path))
                     break
                 except BlockingIOError:
                     self._stop.wait(0.4)
+                except (OSError, ValueError):
+                    return
             while not self._stop.is_set():
                 try:
                     waiting = self._recover()
@@ -1143,8 +1143,6 @@ class WorkService:
                 except (ConversationError, sqlite3.Error):
                     pass
                 self._wake.wait(0.4)
-        finally:
-            os.close(fd)
 
     def _run(self, job: dict[str, Any]) -> None:
         job_id = job["id"]

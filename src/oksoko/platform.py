@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping
@@ -247,6 +248,16 @@ class PlatformAdapter(ABC):
         """Lock a stable directory without creating a lock-file path."""
         raise PlatformUnsupportedError("Directory locking is unavailable on this platform")
 
+    @contextmanager
+    def directory_lock(self, path: Path, *, lock_name: str = ".oksoko.lock"):
+        """Hold a nonblocking exclusive lock for the lifetime of the context."""
+        fd = self.open_directory(path)
+        try:
+            self.lock_directory(fd, exclusive=True, blocking=False)
+            yield
+        finally:
+            os.close(fd)
+
     def lstat(self, path: Path) -> os.stat_result:
         return path.lstat()
 
@@ -265,6 +276,12 @@ class PlatformAdapter(ABC):
 
     def verify_owned_path(self, path: Path, info: os.stat_result) -> bool:
         return self.is_owned_by_current_user(info)
+
+    def verify_private_path(
+        self, path: Path, info: os.stat_result, mode: int, *, mode_mask: int = 0o7777,
+    ) -> bool:
+        """Verify ownership and the required POSIX permission bits."""
+        return (stat.S_IMODE(info.st_mode) & mode_mask) == mode and self.verify_owned_path(path, info)
 
     def is_managed_process_group(self, pid: int, expected_start_id: str | None = None) -> bool:
         """Return whether `pid` is the verified leader of a managed child process group."""
@@ -693,7 +710,8 @@ class WindowsPlatform(PlatformAdapter):
         return roaming / "oksoko" / "config", local / "oksoko" / "data", local / "oksoko" / "state"
 
     def candidate_bin_dirs(self, home: Path) -> list[Path]:
-        return [home / ".local" / "bin", home / "bin"]
+        local = configured_xdg_path(os.environ, "LOCALAPPDATA") or home / "AppData" / "Local"
+        return [home / ".local" / "bin", home / "bin", local / "Microsoft" / "WinGet" / "Links"]
 
     def path_is_within(self, path: Path, root: Path) -> bool:
         normalized = PureWindowsPath(ntpath.normcase(ntpath.normpath(path)))
@@ -760,15 +778,101 @@ class WindowsPlatform(PlatformAdapter):
         return verified_acl(path, private=private)
 
     def verify_owned_path(self, path: Path, info: os.stat_result, *, share_delete: bool = False) -> bool:
+        if share_delete:
+            # SQLite sidecars can disappear while their ACL is being checked.
+            # Preserve both Win32 errors and explicit security rejections.
+            self.verified_acl(path, share_delete=True)
+            return os.path.samestat(info, self.lstat(path))
         try:
-            if share_delete:
-                self.verified_acl(path, share_delete=True)
-            else:
-                self.verified_acl(path)
+            self.verified_acl(path)
             current = self.lstat(path)
             return os.path.samestat(info, current)
         except (OSError, ValueError):
             return False
+
+    def verify_private_path(
+        self, path: Path, info: os.stat_result, mode: int, *, mode_mask: int = 0o7777,
+    ) -> bool:
+        return self.verify_owned_path(path, info)
+
+    @contextmanager
+    def pin_directory(self, path: Path, *, private: bool = True):
+        """Keep a verified directory and its ancestors from being redirected."""
+        if os.name != "nt":
+            self.lstat(path)
+        self.require_state_writes()
+        from oksoko._windows import _pinned_path
+
+        with _pinned_path(path, private=private):
+            info = self.lstat(path)
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "Expected a directory", path)
+            yield info
+
+    def ensure_private_directory(self, path: Path, *, parents: bool = False) -> None:
+        """Create a directory under a verified parent and check its inherited ACL."""
+        try:
+            self.lstat(path)
+        except FileNotFoundError:
+            if parents and not path.parent.exists():
+                self.ensure_private_directory(path.parent, parents=True)
+            with self.pin_directory(path.parent, private=False):
+                path.mkdir(exist_ok=True)
+        with self.pin_directory(path):
+            pass
+
+    @contextmanager
+    def directory_lock(self, path: Path, *, lock_name: str = ".oksoko.lock"):
+        with self.pin_directory(path):
+            lock_path = path / lock_name
+            fd = self.open_nofollow(lock_path, os.O_CREAT | os.O_RDWR)
+            with os.fdopen(fd, "r+b", buffering=0) as lock:
+                info = os.fstat(lock.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or not self.verify_owned_path(lock_path, info)):
+                    raise UnsafePathError("Unsafe Windows directory lock file")
+                self.lock_file(lock, blocking=False)
+                try:
+                    yield
+                finally:
+                    self.unlock_file(lock)
+
+    def verify_sqlite_sidecars(self, database: Path) -> None:
+        """Reject unsafe journal and WAL paths before SQLite opens them by name."""
+        self.verified_acl(database.parent)
+        for suffix in ("-journal", "-wal", "-shm"):
+            self.verify_sqlite_sidecar(database.with_name(database.name + suffix))
+
+    def verify_sqlite_sidecar(self, path: Path) -> None:
+        from oksoko._windows import is_transient_sidecar_error
+
+        for attempt in range(8):
+            try:
+                try:
+                    info = self.lstat(path)
+                except FileNotFoundError:
+                    return
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise UnsafePathError(f"Windows SQLite sidecar is not a single-link regular file: {path}")
+                if self.verify_owned_path(path, info, share_delete=True):
+                    return
+                if os.path.samestat(info, self.lstat(path)):
+                    raise UnsafePathError(f"Windows SQLite sidecar ownership could not be verified: {path}")
+                if attempt == 7:
+                    raise OSError(f"Windows SQLite sidecar kept changing during verification: {path}")
+            except FileNotFoundError:
+                # An ACL probe can lose a race with unlink or replacement.
+                # Confirm absence with lstat before letting SQLite proceed.
+                if attempt == 7:
+                    try:
+                        self.lstat(path)
+                    except FileNotFoundError:
+                        return
+                    raise
+            except OSError as exc:
+                if not is_transient_sidecar_error(exc) or attempt == 7:
+                    raise
+            time.sleep(min(0.02 * 2 ** attempt, 0.2))
 
     def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
                       dir_fd: int | None = None, nonblocking: bool = False) -> int:
@@ -783,7 +887,8 @@ class WindowsPlatform(PlatformAdapter):
         if os.name != "nt":
             raise PlatformUnsupportedError("Managed process groups require native Windows")
 
-    def process_start_id(self, pid: int | None) -> str | None:
+    def process_start_id(self, pid: int | None, *, strict: bool = False) -> str | None:
+        """In strict mode, propagate identity query failures for a possibly live PID."""
         if os.name != "nt" or pid is None or not 0 < pid <= 0xFFFFFFFF:
             return None
         from ctypes import wintypes as w
@@ -793,11 +898,19 @@ class WindowsPlatform(PlatformAdapter):
             handle = kernel("OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)(0x1000, False, pid)
             if handle:
                 try:
-                    return creation_time(handle)
+                    identity = creation_time(handle)
+                    if identity is None and strict:
+                        raise OSError("Cannot read Windows process creation time")
+                    return identity
                 finally:
                     close_handle(handle)
+            if strict:
+                error = ctypes.get_last_error()
+                if error != 87:  # ERROR_INVALID_PARAMETER: PID no longer exists.
+                    raise ctypes.WinError(error)
         except (AttributeError, OSError):
-            return None
+            if strict:
+                raise
         return None
 
     def attach_process(self, proc: subprocess.Popen) -> None:
@@ -845,9 +958,22 @@ class WindowsPlatform(PlatformAdapter):
 
     def verify_or_stop_attempt(self, pid: int, expected: str | None, grace_seconds: float,
                                *, verify_only: bool) -> bool:
-        """Use only a job or a shutdown record tied to the recorded identity."""
+        """Verify a managed job or recover after its supervisor handle closed."""
         with self._jobs_lock:
             record = self._jobs.get(pid)
+            if record is None and pid not in self._stopped_jobs:
+                if (not 0 < pid <= 0xFFFFFFFF or not expected or not expected.startswith("windows:filetime:")
+                        or compare_process_identity(expected, expected) is not ProcessIdentity.MATCH):
+                    return False
+                # The supervisor's noninheritable job handle kills its children
+                # on close. Never terminate a process using only its PID here.
+                try:
+                    if not self.is_pid_alive(pid):
+                        return True
+                    current = self.process_start_id(pid, strict=True)
+                except (AttributeError, OSError, PlatformUnsupportedError):
+                    return False
+                return current is None or compare_process_identity(expected, current) is ProcessIdentity.REUSED
             identity = record[0] if record else self._stopped_jobs.get(pid)
             if compare_process_identity(expected, identity) is not ProcessIdentity.MATCH:
                 return False
@@ -968,7 +1094,7 @@ class WindowsPlatform(PlatformAdapter):
         return {int(pid) for pid in raw} if isinstance(raw, (list, tuple, set)) else set()
 
     @staticmethod
-    def _file_lock(file_obj: Any, *, unlock: bool) -> None:
+    def _file_lock(file_obj: Any, *, unlock: bool, blocking: bool = True) -> None:
         try:
             import msvcrt
         except ImportError as exc:
@@ -978,12 +1104,18 @@ class WindowsPlatform(PlatformAdapter):
         try:
             os.lseek(fd, 0, os.SEEK_SET)
             # Windows permits locking past EOF. Keep empty lock files empty.
-            msvcrt.locking(fd, msvcrt.LK_UNLCK if unlock else msvcrt.LK_LOCK, 1)
+            mode = msvcrt.LK_UNLCK if unlock else msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+            try:
+                msvcrt.locking(fd, mode, 1)
+            except OSError as exc:
+                if not unlock and not blocking and exc.errno == errno.EACCES:
+                    raise BlockingIOError(errno.EAGAIN, "Windows file lock is held") from exc
+                raise
         finally:
             os.lseek(fd, offset, os.SEEK_SET)
 
-    def lock_file(self, file_obj: Any) -> None:
-        self._file_lock(file_obj, unlock=False)
+    def lock_file(self, file_obj: Any, *, blocking: bool = True) -> None:
+        self._file_lock(file_obj, unlock=False, blocking=blocking)
 
     def unlock_file(self, file_obj: Any) -> None:
         self._file_lock(file_obj, unlock=True)

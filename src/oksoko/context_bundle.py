@@ -14,7 +14,7 @@ from pathlib import Path
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.models import utc_now_iso
-from oksoko.platform import get_platform
+from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.security import (
     SecurityError, contains_private_key_content, is_sensitive_path, redact_data, redact_secrets, validate_path_within,
 )
@@ -51,6 +51,10 @@ def _json_size(value: object) -> int:
 def _read_context_file(root: Path, relative: Path) -> bytes:
     """Walk the resolved path using directory handles so a swapped link cannot redirect a read."""
     platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        fd = platform.open_nofollow(root / relative, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as file:
+            return file.read(_MAX_SOURCE_BYTES + 1)
     parent = platform.open_directory(root)
     try:
         for part in relative.parts[:-1]:
@@ -73,15 +77,18 @@ def _source_content(root: Path, source: str | Path | ContextSource) -> tuple[str
         return source.source_kind, source.source_ref, source.content, False
 
     path = Path(source)
-    if ".." in path.parts:
+    if ".." in path.parts or (path.anchor and not path.is_absolute()):
         raise SecurityError("Context source contains parent traversal")
     if path.is_absolute() and not path.is_relative_to(root):
         raise SecurityError("Context source is outside the project")
-    try:
-        resolved = validate_path_within(root, path).relative_to(root)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise SecurityError("Cannot resolve context source safely") from exc
     requested = (path if path.is_absolute() else root / path).relative_to(root)
+    if isinstance(get_platform(), WindowsPlatform):
+        resolved = requested
+    else:
+        try:
+            resolved = validate_path_within(root, path).relative_to(root)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise SecurityError("Cannot resolve context source safely") from exc
     if not resolved.parts:
         raise SecurityError("Context source must be a regular file")
     for relative in (requested, resolved):
@@ -92,7 +99,7 @@ def _source_content(root: Path, source: str | Path | ContextSource) -> tuple[str
 
     try:
         raw = _read_context_file(root, resolved)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         raise SecurityError("Cannot safely read context source") from exc
     if len(raw) > _MAX_SOURCE_BYTES:
         return "file", requested.as_posix(), "", True
@@ -161,9 +168,18 @@ def build_context_bundle(
     """
     if type(max_bytes) is not int or max_bytes < 2:
         raise ValueError("Context bundle needs at least two bytes for the JSON array")
-    root = Path(project_root).resolve(strict=True)
-    if not root.is_dir():
-        raise SecurityError("Context project root must be a directory")
+    platform = get_platform()
+    if isinstance(platform, WindowsPlatform):
+        try:
+            root = platform.canonical_state_path(Path(project_root))
+            if not stat.S_ISDIR(platform.lstat(root).st_mode):
+                raise SecurityError("Context project root must be a directory")
+        except (OSError, ValueError) as exc:
+            raise SecurityError("Cannot safely open context project root") from exc
+    else:
+        root = Path(project_root).resolve(strict=True)
+        if not root.is_dir():
+            raise SecurityError("Context project root must be a directory")
     entries: list[dict] = []
     remaining = max_bytes - 2
     for source in sources:
@@ -185,11 +201,14 @@ class FailureMemoryStore:
 
     @contextmanager
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
+        platform = get_platform()
         if write:
             if self.read_only:
                 raise SecurityError("Failure memory is read-only")
-            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        platform = get_platform()
+            if isinstance(platform, WindowsPlatform):
+                platform.ensure_private_directory(self.path.parent, parents=True)
+            else:
+                self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         flags = os.O_CREAT | os.O_RDWR if write else os.O_RDONLY
         try:
             fd = platform.open_nofollow(self.path, flags, 0o600, nonblocking=True)
@@ -198,13 +217,18 @@ class FailureMemoryStore:
                 raise
             yield None
             return
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SecurityError("Cannot safely open the failure memory database") from exc
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or not platform.is_owned_by_current_user(info)
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.verify_private_path(self.path, info, 0o600)):
                 raise SecurityError("Unsafe failure memory database")
+            if isinstance(platform, WindowsPlatform):
+                try:
+                    platform.verify_sqlite_sidecars(self.path)
+                except (OSError, ValueError) as exc:
+                    raise SecurityError("Unsafe failure memory database directory or sidecar") from exc
         finally:
             os.close(fd)
 

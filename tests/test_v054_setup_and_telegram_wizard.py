@@ -8,6 +8,7 @@ import stat
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -15,7 +16,7 @@ from oksoko.adapters.fake import FakeAdapter
 from oksoko.config import resolve_paths
 from oksoko.panel_i18n import check_catalogs, get_catalog
 from oksoko.setup_wizard import (
-    MASKED_TOKEN, TELEGRAM_TIMEOUT, SetupError, TelegramSetupWizard, evaluate_setup, telegram_get_me,
+    MASKED_TOKEN, TELEGRAM_TIMEOUT, SetupError, TelegramSetupWizard, _telegram_get_me, evaluate_setup,
 )
 from oksoko.telegram_bot import Bot, BotConfig, BotStore, config_path, load_config, save_config
 from oksoko.web_ui import PANEL_ASSETS
@@ -77,7 +78,7 @@ class TelegramWizardTests(unittest.TestCase):
             response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
             response.read.return_value = b'{"ok":true,"result":{"is_bot":true,"id":123}}'
-            self.assertTrue(telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
+            self.assertTrue(_telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
             tls = https.call_args.kwargs["context"]
             self.assertEqual(https.call_args.args, ("api.telegram.org",))
             self.assertEqual(https.call_args.kwargs["timeout"], TELEGRAM_TIMEOUT)
@@ -86,12 +87,12 @@ class TelegramWizardTests(unittest.TestCase):
             connection.close.assert_called_once()
             response.status = 302
             response.read.reset_mock()
-            self.assertFalse(telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
+            self.assertFalse(_telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
             response.read.assert_not_called()
             self.assertEqual(https.call_count, 2)
             response.status = 200
             response.read.return_value = b"x" * 8193
-            self.assertFalse(telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
+            self.assertFalse(_telegram_get_me(TOKEN, TELEGRAM_TIMEOUT))
 
     def test_probe_masks_secret_errors_and_does_not_write(self):
         payload = self.wizard.check(self.data)
@@ -108,29 +109,29 @@ class TelegramWizardTests(unittest.TestCase):
         self.assertIsNone(caught.exception.__context__)
         self.assertFalse(config_path(self.paths).exists())
 
-    def test_probe_deadline_does_not_allow_second_probe_or_late_save(self):
+    def test_probe_lock_rejects_concurrent_checks_and_releases_on_timeout(self):
         release = threading.Event()
         entered = threading.Event()
-        finished = threading.Event()
 
         def blocked(token, timeout):
             entered.set()
             release.wait(2)
-            finished.set()
-            return True
+            raise TimeoutError
 
         self.wizard.get_me = blocked
-        with patch("oksoko.setup_wizard.TELEGRAM_TIMEOUT", 0.05):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(self.wizard.save, {**self.data, "acknowledged": True})
             try:
-                with self.assertRaisesRegex(SetupError, "^error.setup_telegram_timeout$"):
-                    self.wizard.save({**self.data, "acknowledged": True})
                 self.assertTrue(entered.wait(1))
                 with self.assertRaisesRegex(SetupError, "^error.setup_telegram_busy$"):
                     self.wizard.check(self.data)
             finally:
                 release.set()
-                self.assertTrue(finished.wait(1))
+            with self.assertRaisesRegex(SetupError, "^error.setup_telegram_timeout$"):
+                pending.result(timeout=1)
         self.assertFalse(config_path(self.paths).exists())
+        self.wizard.get_me = self.probe
+        self.assertTrue(self.wizard.check(self.data)["connected"])
 
     def test_save_preserves_existing_options_and_allowlist_drives_bot(self):
         save_config(self.paths, BotConfig(TOKEN_2, 101, aliases={"project": "/p"}, miniapp_port=8765))

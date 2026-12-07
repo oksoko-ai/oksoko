@@ -17,6 +17,7 @@ from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.grok import GrokAccess, GrokAdapter
+from oksoko.adapters.opencode import OpenCodeAccess, OpenCodeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
 from oksoko.adapters.registry import AdapterContractError, AdapterRegistry, default_registry
 
@@ -39,6 +40,8 @@ __all__ = [
     "GrokAdapter",
     "ModelOption",
     "OpenAICompatLocalAdapter",
+    "OpenCodeAccess",
+    "OpenCodeAdapter",
     "RunRequest",
     "RunResult",
     "default_registry",

@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from oksoko.memory import MemoryConflictError
+from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.security import SecurityError, redact_data
 
 MEMORY_LAYERS = ("personal", "workspace", "conversation", "operational")
@@ -46,21 +47,27 @@ class PrivateMemoryStore:
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
         if write and self.read_only:
             raise SecurityError("Private memory is read-only")
-        flags = os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_CREAT | os.O_RDWR if write else os.O_RDONLY)
+        platform = get_platform()
+        flags = os.O_CREAT | os.O_RDWR if write else os.O_RDONLY
         try:
-            fd = os.open(self.path, flags, 0o600)
+            fd = platform.open_nofollow(self.path, flags, nonblocking=True)
         except FileNotFoundError:
             if write:
                 raise
             yield None
             return
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SecurityError("Cannot open the private memory database safely") from exc
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.verify_private_path(self.path, info, 0o600)):
                 raise SecurityError("Unsafe private memory database")
+            if isinstance(platform, WindowsPlatform):
+                try:
+                    platform.verify_sqlite_sidecars(self.path)
+                except (OSError, ValueError) as exc:
+                    raise SecurityError("Unsafe private memory database directory or sidecar") from exc
         finally:
             os.close(fd)
 

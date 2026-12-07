@@ -84,7 +84,8 @@ function Invoke-OksokoWindowsInstaller {
         [string]$Action,
         [string]$Source,
         [ValidateSet('none', 'install', 'remove')][string]$Services = 'none',
-        [switch]$InstallPython
+        [switch]$InstallPython,
+        [string]$InstallDir
     )
 
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -99,7 +100,11 @@ try:
     if sys.argv[3] == 'remove':
         from oksoko.windows_services import remove_source_services
         remove_source_services()
-    run(sys.argv[2])
+    if len(sys.argv) > 4:
+        from pathlib import Path
+        run(sys.argv[2], install_dir=Path(sys.argv[4]))
+    else:
+        run(sys.argv[2])
     if sys.argv[3] == 'install':
         from pathlib import Path
         from oksoko.windows_services import install_source_services
@@ -107,7 +112,11 @@ try:
 except (OSError, ValueError, RuntimeError) as exc:
     raise SystemExit(f'Oksoko {sys.argv[2]} refused: {exc}')
 '@
-    & $python -I -B -c $entry $Source $Action $Services
+    $arguments = @($Source, $Action, $Services)
+    if ($InstallDir) {
+        $arguments += $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+    }
+    & $python -I -B -c $entry @arguments
     if ($LASTEXITCODE -ne 0) {
         throw "Oksoko $Action failed (exit $LASTEXITCODE)."
     }

@@ -20,6 +20,7 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.grok import GrokAdapter
+from oksoko.adapters.opencode import OpenCodeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
 from oksoko.adapters.process_host import (
     OfflineProcessAdapter, ProcessExecutableError, executable_digest,
@@ -35,9 +36,9 @@ class AdapterContractError(Exception):
 
 
 _OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter)
-_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
+_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
 _BUILTIN_ADAPTER_NAMES = frozenset(
-    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OfflineProcessAdapter)
+    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, OfflineProcessAdapter)
 )
 
 
@@ -503,6 +504,9 @@ def default_registry(
     grok = GrokAdapter()
     if grok.discover().installed:
         registry.register(grok)
+    opencode = OpenCodeAdapter()
+    if opencode.discover().installed:
+        registry.register(opencode)
     if enable_offline_process_adapter is True:
         registry.register(OfflineProcessAdapter(), opt_in_approved=True)
     for name, settings in (local_adapter_configs or {}).items():

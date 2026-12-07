@@ -7,6 +7,7 @@ import re
 import stat
 import sys
 import tempfile
+from collections.abc import Sequence
 from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
@@ -72,7 +73,11 @@ def wrapper_paths(contents: bytes) -> tuple[PureWindowsPath, PureWindowsPath]:
     raise ValueError("The file does not match an Oksoko Windows source wrapper.")
 
 
-def wrapper_path() -> Path:
+def wrapper_path(install_dir: Path | None = None) -> Path:
+    if install_dir is not None:
+        if not install_dir.is_absolute():
+            raise ValueError("The Windows install directory must be absolute.")
+        return install_dir / "bin" / WRAPPER
     local = configured_xdg_path(os.environ, "LOCALAPPDATA")
     if local is None:
         raise ValueError("LOCALAPPDATA must point to an absolute user-local directory.")
@@ -118,6 +123,15 @@ def read_wrapper(wrapper: Path) -> tuple[bytes, os.stat_result] | None:
         return file.read(WRAPPER_LIMIT + 1), info
 
 
+def relaunch_command(wrapper: Path, argv: Sequence[str]) -> list[str]:
+    """Read the verified wrapper and invoke its Python launcher without cmd.exe."""
+    current = read_wrapper(wrapper)
+    if current is None:
+        raise FileNotFoundError(wrapper)
+    interpreter, source = wrapper_paths(current[0])
+    return [str(interpreter), "-I", "-B", "-c", _LAUNCHER, str(source).encode("utf-8").hex(), str(wrapper), *argv]
+
+
 def check_wrapper(wrapper: Path, expected: tuple[bytes, os.stat_result] | None) -> None:
     current = read_wrapper(wrapper)
     if current is None and expected is None:
@@ -156,11 +170,11 @@ def _owned_wrapper(wrapper: Path) -> tuple[bytes, os.stat_result] | None:
         raise ValueError(f"Refusing to modify an unverified Oksoko wrapper at {wrapper}: {exc}") from exc
 
 
-def run(action: str) -> None:
+def run(action: str, *, install_dir: Path | None = None) -> None:
     from oksoko.config import resolve_paths
     from oksoko.state_ownership import preflight, purge_state
 
-    wrapper = wrapper_path()
+    wrapper = wrapper_path(install_dir)
     paths = resolve_paths()
     if action == "install":
         source = Path(__file__).resolve().parents[1]

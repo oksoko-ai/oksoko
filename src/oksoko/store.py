@@ -51,7 +51,9 @@ from oksoko.models import (
     validate_worker_limit,
 )
 from oksoko.auth_profiles import is_agy_provider_name
-from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform
+from oksoko.platform import (
+    PosixPlatformAdapter, ProcessIdentity, UnsafePathError, WindowsPlatform, compare_process_identity, get_platform,
+)
 from oksoko.quota import quota_identity
 from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS, REDACTION_PREFIX, redact_data, redact_secrets, sanitize_persisted_text,
@@ -549,41 +551,45 @@ class StateStore:
         else:
             database = self.db_path.absolute().as_uri() + "?mode=rw"
             use_uri = True
-        if isinstance(platform, WindowsPlatform) and not (self._read_only and use_immutable):
-            for suffix in ("", "-wal", "-shm", "-journal"):
-                path = self.db_path.with_name(self.db_path.name + suffix)
-                if not suffix:
+        if isinstance(platform, WindowsPlatform):
+            if not use_immutable:
+                path = self.db_path
+                try:
                     info = platform.lstat(path)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not platform.verify_owned_path(path, info):
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or not platform.verify_owned_path(path, info)):
                         raise StoreError(f"Unsafe Windows state database file: {path}")
-                    continue
-                for attempt in range(4):
+                except UnsafePathError as exc:
+                    raise StoreError(f"Unsafe Windows state database file: {path}: {exc}") from exc
+                for suffix in ("-wal", "-shm", "-journal"):
+                    path = self.db_path.with_name(self.db_path.name + suffix)
+                    try:
+                        platform.verify_sqlite_sidecar(path)
+                    except UnsafePathError as exc:
+                        raise StoreError(f"Unsafe Windows state database file: {path}: {exc}") from exc
+                    except OSError as exc:
+                        raise StoreError(f"Cannot verify Windows SQLite sidecar: {path}: {exc}") from exc
+        elif isinstance(platform, PosixPlatformAdapter):
+            for suffix in ("-wal", "-shm", "-journal"):
+                path = self.db_path.with_name(self.db_path.name + suffix)
+                for attempt in range(10):
                     try:
                         info = platform.lstat(path)
                     except FileNotFoundError:
                         break
-                    except PermissionError:
-                        if attempt < 3:
-                            time.sleep(0.02)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1
+                            or not platform.is_owned_by_current_user(info)):
+                        raise StoreError(f"Unsafe state database sidecar: {path}")
+                    if info.st_nlink == 0 or (info.st_mode & 0o022):
+                        # SQLite unlinks -wal/-shm on checkpoint (st_nlink == 0 VFS race)
+                        # or briefly opens 0666 before fchmod 0600 under umask 0002.
+                        if attempt < 9:
+                            time.sleep(0.025)
                             continue
-                        raise StoreError(f"Unsafe Windows state database file: {path}")
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        raise StoreError(f"Unsafe Windows state database file: {path}")
-                    if platform.verify_owned_path(path, info, share_delete=True):
-                        break
-                    if not os.path.lexists(path):
-                        break
-                    if attempt < 3:
-                        try:
-                            current = platform.lstat(path)
-                        except FileNotFoundError:
+                        if info.st_nlink == 0 and not os.path.lexists(path):
                             break
-                        except PermissionError:
-                            time.sleep(0.02)
-                            continue
-                        if not os.path.samestat(info, current):
-                            continue
-                    raise StoreError(f"Unsafe Windows state database file: {path}")
+                        raise StoreError(f"Unsafe state database sidecar: {path}")
+                    break
         conn = sqlite3.connect(database, uri=use_uri,
                                timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
         try:

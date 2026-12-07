@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from oksoko.config import OksokoPaths
+from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.updates import get_update_status
 
 
@@ -48,6 +50,15 @@ def offer_job_update(
         print("The job has not been submitted. Run the original command again to retry.",
               file=sys.stderr)
         return result
+
+    if isinstance(get_platform(), WindowsPlatform):
+        from oksoko.windows_install import relaunch_command, wrapper_path
+
+        try:
+            return subprocess.call(relaunch_command(wrapper_path(), argv))
+        except (OSError, ValueError):
+            print("Oksoko was updated. Run the original command again to submit the job.", file=sys.stderr)
+            return 1
 
     wrapper = str(Path.home() / ".local" / "bin" / "oksoko")
     os.execv(wrapper, [wrapper, *argv])
