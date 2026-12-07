@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [switch]$PurgeState,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [switch]$RemoveServices
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,4 +13,8 @@ if ($DryRun -and -not $PurgeState) {
 . (Join-Path $PSScriptRoot 'windows-python.ps1')
 $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'src'
 $action = if ($DryRun) { 'dry-run' } elseif ($PurgeState) { 'purge' } else { 'uninstall' }
-Invoke-OksokoWindowsInstaller -Action $action -Source $source
+$services = if ($RemoveServices -and -not $DryRun) { 'remove' } else { 'none' }
+Invoke-OksokoWindowsInstaller -Action $action -Source $source -Services $services
+if ($RemoveServices -and $DryRun) {
+    Write-Host 'Scheduled tasks were left unchanged during dry-run.'
+}

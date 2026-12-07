@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oksoko"
-version = "0.5.3"
+version = "0.5.4"
 description = "Self-hosted, provider-independent, quota-aware multi-agent orchestration platform."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -20,6 +20,7 @@ classifiers = [
   "License :: OSI Approved :: Apache Software License",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
@@ -36,8 +37,13 @@ Issues = "https://github.com/oksoko-ai/oksoko/issues"
 [project.scripts]
 oksoko = "oksoko.cli:main"
 
+[tool.setuptools]
+include-package-data = false
+
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["oksoko", "oksoko.*"]
+namespaces = false
 
 [tool.setuptools.package-data]
 oksoko = ["assets/oksoko-symbol-transparent.png"]

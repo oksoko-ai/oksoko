@@ -27,7 +27,7 @@ import signal
 import subprocess
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -238,6 +238,11 @@ class _BoundedReader(threading.Thread):
                     self.truncated = True
         except (OSError, ValueError):
             return
+        finally:
+            try:
+                self._stream.close()
+            except OSError:
+                pass
 
 
 def _kill(proc: subprocess.Popen[bytes]) -> None:
@@ -263,6 +268,7 @@ def _finish_text(reader: _BoundedReader, limit: int) -> tuple[str, bool]:
 
 def _run_one(
     crit: AcceptanceCriterion, cwd: Path, timeout_s: float, max_output_bytes: int, env: dict[str, str],
+    *, deadline: float | None = None, canceled: Callable[[], bool] | None = None,
 ) -> CriterionResult:
     safe_argv = tuple(redact_secrets(a) for a in crit.argv)
     started = time.monotonic()
@@ -273,6 +279,11 @@ def _run_one(
             crit.criterion_id, status, safe_argv, code, out, err, ot, et,
             int((time.monotonic() - started) * 1000), detail,
         )
+
+    if canceled is not None and canceled():
+        return result(SKIPPED, detail="acceptance canceled")
+    if deadline is not None and started >= deadline:
+        return result(TIMEOUT, detail="acceptance deadline reached")
 
     try:
         proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False by construction
@@ -285,26 +296,38 @@ def _run_one(
     readers = (_BoundedReader(proc.stdout, max_output_bytes), _BoundedReader(proc.stderr, max_output_bytes))
     for reader in readers:
         reader.start()
-    timed_out = False
+    stop = None
+    command_deadline = started + timeout_s
+    if deadline is not None:
+        command_deadline = min(command_deadline, deadline)
     try:
-        proc.wait(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill(proc)
-        proc.wait()
+        while True:
+            if canceled is not None and canceled():
+                stop = SKIPPED
+                break
+            remaining = command_deadline - time.monotonic()
+            if remaining <= 0:
+                stop = TIMEOUT
+                break
+            try:
+                proc.wait(timeout=min(remaining, 0.05) if canceled is not None else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.returncode is None:
+            _kill(proc)
+            proc.wait()
     # Grandchildren holding the pipe open must not hang us; give readers a bounded window.
     for reader in readers:
-        reader.join(timeout=2.0)
+        reader.join(timeout=2.0 if deadline is None else max(0.0, min(2.0, deadline - time.monotonic())))
     if any(r.is_alive() for r in readers):
         _kill(proc)
-    for stream in (proc.stdout, proc.stderr):
-        try:
-            stream.close()
-        except OSError:
-            pass
     out, out_trunc = _finish_text(readers[0], max_output_bytes)
     err, err_trunc = _finish_text(readers[1], max_output_bytes)
-    if timed_out:
+    if stop == SKIPPED:
+        return result(SKIPPED, detail="acceptance canceled")
+    if stop == TIMEOUT:
         return result(TIMEOUT, None, out, err, out_trunc, err_trunc, f"timed out after {timeout_s:g}s")
     code = proc.returncode
     if code != crit.expect_exit:
@@ -324,6 +347,8 @@ def run_acceptance_criteria(
     max_output_bytes: int = MAX_OUTPUT_BYTES,
     env: Mapping[str, str] | None = None,
     bound_to: str | None = None,
+    deadline: float | None = None,
+    canceled: Callable[[], bool] | None = None,
 ) -> AcceptanceReport:
     """Run explicit argv checks in ``workspace`` and return a digest-bindable report.
 
@@ -331,6 +356,7 @@ def run_acceptance_criteria(
     missing workspace, bad limits). Per-criterion problems yield ``rejected`` results and no
     command is executed. ``bound_to`` (for example a deliverable manifest SHA-256) is part of
     the report digest so the report cannot be reattached to a different deliverable.
+    An optional absolute monotonic deadline and cancellation callback bound a suite.
     """
     if isinstance(criteria, (str, bytes, Mapping)) or not isinstance(criteria, Sequence):
         raise AcceptanceError("criteria must be a list")
@@ -392,7 +418,8 @@ def run_acceptance_criteria(
 
     child_env = _child_env(env)
     run = [
-        _run_one(crit, cwd, timeout, max_output_bytes, child_env)  # type: ignore[arg-type]
+        _run_one(crit, cwd, timeout, max_output_bytes, child_env,  # type: ignore[arg-type]
+                 deadline=deadline, canceled=canceled)
         for crit, _, cwd, timeout in prepared
     ]
     return AcceptanceReport(all(r.passed for r in run), tuple(run), created, name, bound_to)

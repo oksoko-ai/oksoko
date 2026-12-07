@@ -16,12 +16,15 @@ import threading
 import uuid
 import webbrowser
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from oksoko.adapters.local_openai import (
+    DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
+)
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
@@ -40,6 +43,7 @@ from oksoko.panel_i18n import (
     normalize_language, normalize_ui_mode, translate, translate_service_text,
 )
 from oksoko.security import redact_data, redact_secrets, sanitize_persisted_text
+from oksoko.setup_wizard import SetupError, SetupWizard, TelegramSetupWizard
 from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.web_ui import PANEL_ASSETS
@@ -86,6 +90,12 @@ DELIVERABLE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
 ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/verify", "/api/onboarding/plan", "/api/onboarding/complete"}
+OLLAMA_MODELS_PATH = "/api/setup/ollama/models"
+SETUP_PATHS = {
+    OLLAMA_MODELS_PATH,
+    "/api/setup/status", "/api/setup/providers", "/api/setup/workspace",
+    "/api/setup/telegram/status", "/api/setup/telegram/check", "/api/setup/telegram/save",
+}
 # Exact lowercase https://host[:port]; no path, query, userinfo, wildcard or escape.
 REMOTE_ORIGIN = re.compile(r"https://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::([0-9]{1,5}))?")
 # Private DNS suffixes accepted for an opt-in remote gateway origin. Public names
@@ -520,6 +530,8 @@ class PanelServer(http.server.ThreadingHTTPServer):
                 self.work = None
             self.jobs = PanelJobs(engine)
             self.onboarding = OnboardingService(engine, self.work.folders if self.work is not None else None)
+            self.setup_wizard = SetupWizard(self.onboarding)
+            self.telegram_wizard = TelegramSetupWizard(engine.paths)
         except BaseException:
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
@@ -876,6 +888,85 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return 200, {"result": service.complete(data)}
         raise RequestError(405, "error.method")
 
+    def _ollama_models_api(self) -> dict[str, Any]:
+        if self.command != "GET":
+            raise RequestError(405, "error.method")
+        _, separator, query = self.path.partition("?")
+        provider = None
+        if separator:
+            try:
+                search = parse_qs(query, keep_blank_values=True, strict_parsing=True)
+            except ValueError:
+                raise RequestError(400, "error.setup_request") from None
+            if search.keys() != {"provider"} or len(search["provider"]) != 1:
+                raise RequestError(400, "error.setup_request")
+            provider = search["provider"][0]
+        engine = self.server.jobs.engine
+        configs = engine.config.local_adapter_configs()
+        if provider is not None and (provider not in configs or not engine.registry.is_local_openai(provider)):
+            raise RequestError(400, "error.provider_not_allowed")
+        settings = configs.get(provider, {})
+        base_url = settings.get("base_url", DEFAULT_OLLAMA_URL)
+        try:
+            origin = ollama_origin(base_url)
+            models = discover_ollama_models(base_url, max_model_memory_gb=settings.get("max_model_memory_gb"))
+        except OllamaDiscoveryError:
+            raise RequestError(503, "setup.ollama_unavailable") from None
+        models_by_name = {model.name: model for model in models}
+        providers_by_model: dict[str, list[str]] = {}
+        for name, config in configs.items():
+            model_name = config["model"]
+            model = models_by_name.get(model_name)
+            if model is None and ":" not in model_name.rsplit("/", 1)[-1]:
+                model = models_by_name.get(model_name + ":latest")
+            if model is None or not engine.registry.is_local_openai(name) or _text(name) != name:
+                continue
+            budget = config.get("max_model_memory_gb")
+            if (budget is not None and model.estimated_memory_gb is not None
+                    and model.estimated_memory_gb > budget):
+                continue
+            try:
+                if ollama_origin(config["base_url"]) != origin:
+                    continue
+            except OllamaDiscoveryError:
+                continue
+            providers_by_model.setdefault(model.name, []).append(name)
+        return {"models": [
+            {**asdict(model), "providers": providers_by_model.get(model.name, [])}
+            for model in models if _text(model.name, 256) == model.name
+        ]}
+
+    def _setup_api(self, path: str, lang: str) -> tuple[int, dict[str, Any]]:
+        if path == OLLAMA_MODELS_PATH:
+            return 200, self._ollama_models_api()
+        if self.path != path:
+            raise RequestError(400, "error.setup_request")
+        setup, telegram = self.server.setup_wizard, self.server.telegram_wizard
+        if self.command == "GET":
+            if path == "/api/setup/status":
+                return 200, setup.status()
+            if path == "/api/setup/telegram/status":
+                return 200, {**telegram.status(), "notice": translate(lang, "setup.telegram_notice")}
+        elif self.command == "POST" and not path.endswith("/status"):
+            engine = self.server.jobs.engine
+            if engine.store._read_only and path in {"/api/setup/workspace", "/api/setup/telegram/save"}:
+                raise RequestError(403, "error.setup_read_only")
+            data = self._read_json()
+            if self.server.token in json.dumps(data):
+                raise RequestError(400, "error.setup_request")
+            if path == "/api/setup/providers":
+                return 200, setup.verify_providers(data)
+            if path == "/api/setup/workspace":
+                workspace = setup.create_workspace(data)
+                return (201 if workspace["created"] else 200), {"workspace": workspace}
+            if path == "/api/setup/telegram/save":
+                engine.require_control_context()
+                payload = telegram.save(data)
+            else:
+                payload = telegram.check(data)
+            return 200, {**payload, "notice": translate(lang, "setup.telegram_notice")}
+        raise RequestError(405, "error.method")
+
     def _update_api(self) -> dict[str, Any]:
         if self.command != "GET":
             raise RequestError(405, "error.method")
@@ -957,6 +1048,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = 200, self._ui_api(path)
             elif path in ONBOARDING_PATHS:
                 status, payload = self._onboarding_api(path)
+            elif path in SETUP_PATHS:
+                status, payload = self._setup_api(path, lang)
             elif self.path == "/api/chat/status" or path == "/api/chats" or path.startswith("/api/chats/"):
                 status, payload = self._chat_api()
             elif self.path == "/api/work" or self.path.startswith("/api/work/"):
@@ -988,7 +1081,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             else:
                 raise RequestError(404, "error.page_missing")
             self._present_jobs(payload, lang)
-        except OnboardingError as exc:
+        except (OnboardingError, SetupError) as exc:
             status, payload = exc.status, {"error": translate(lang, str(exc))}
         except OnboardingFolderError as exc:
             status, payload = 400, {"error": translate_service_text(lang, str(exc))}

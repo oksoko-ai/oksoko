@@ -5,7 +5,7 @@ process, so routing, quota, leases, checkpoints and redaction stay in the engine
 
 Security model (docs/design/TELEGRAM_MULTI_JOB_CONTROL.md section 5):
 - outbound long polling only, standard library ``urllib``;
-- one allowlisted Telegram user, private chats only, everyone else ignored;
+- allowlisted Telegram users, private chats only, everyone else ignored;
 - buttons carry opaque single-use ids that expire;
 - outgoing text is redacted and size-capped; no arbitrary shell.
 """
@@ -525,11 +525,16 @@ class TelegramAPI:
 
 @dataclass
 class BotConfig:
-    token: str
+    token: str = field(repr=False)
     allowed_user_id: int
     aliases: dict[str, str] = field(default_factory=dict)
     miniapp_port: int | None = None
     miniapp_url: str | None = None
+    additional_user_ids: tuple[int, ...] = ()
+
+    @property
+    def allowed_user_ids(self) -> tuple[int, ...]:
+        return (self.allowed_user_id, *self.additional_user_ids)
 
 
 def config_path(paths: OksokoPaths) -> Path:
@@ -550,6 +555,11 @@ def load_config(paths: OksokoPaths) -> BotConfig:
         data = json.loads(path.read_text(encoding="utf-8"))
         token = str(data["token"])
         user_id = int(data["allowed_user_id"])
+        additional = data.get("additional_user_ids", [])
+        if not isinstance(additional, list) or not all(
+            type(item) is int and 0 < item < 2**52 for item in additional
+        ):
+            raise ValueError("Invalid Telegram user IDs")
         aliases = {str(k): str(v) for k, v in (data.get("aliases") or {}).items()}
         raw_port = data.get("miniapp_port")
         raw_url = data.get("miniapp_url")
@@ -575,6 +585,7 @@ def load_config(paths: OksokoPaths) -> BotConfig:
         aliases=aliases,
         miniapp_port=miniapp_port,
         miniapp_url=miniapp_url,
+        additional_user_ids=tuple(item for item in dict.fromkeys(additional) if item != user_id),
     )
 
 
@@ -592,6 +603,8 @@ def save_config(paths: OksokoPaths, config: BotConfig) -> Path:
         payload["miniapp_port"] = config.miniapp_port
     if config.miniapp_url is not None:
         payload["miniapp_url"] = config.miniapp_url
+    if config.additional_user_ids:
+        payload["additional_user_ids"] = config.additional_user_ids
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2, ensure_ascii=False)
@@ -762,8 +775,13 @@ class BotStore:
     def job(self, job_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
 
-    def jobs(self, statuses: Iterable[str] | None = None, limit: int = 20) -> list[sqlite3.Row]:
+    def jobs(self, statuses: Iterable[str] | None = None, limit: int = 20, *,
+             chat_id: int | None = None) -> list[sqlite3.Row]:
         if statuses is None:
+            if chat_id is not None:
+                return self.conn.execute(
+                    "SELECT * FROM jobs WHERE chat_id=? ORDER BY id DESC LIMIT ?", (chat_id, limit),
+                ).fetchall()
             return self.conn.execute("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         wanted = tuple(statuses)
         marks = ",".join("?" * len(wanted))
@@ -771,10 +789,14 @@ class BotStore:
                                  (*wanted, max(limit, 50))).fetchall()
 
     def cancel_jobs_not_owned_by(self, owner_id: int, now: float) -> int:
+        return self.cancel_jobs_outside_allowlist((owner_id,), now)
+
+    def cancel_jobs_outside_allowlist(self, user_ids: tuple[int, ...], now: float) -> int:
+        marks = ",".join("?" * len(user_ids))
         return self.conn.execute(
             "UPDATE jobs SET status='canceled', finished_at=? "
-            "WHERE status IN ('queued', 'staging_attachment') AND chat_id != ?",
-            (now, owner_id)).rowcount
+            f"WHERE status IN ('queued', 'staging_attachment') AND chat_id NOT IN ({marks})",
+            (now, *user_ids)).rowcount
 
     def update_job(self, job_id: int, **values: Any) -> None:
         columns = ", ".join(f"{name}=?" for name in values)
@@ -1009,7 +1031,7 @@ class Bot:
         web_app: tuple[str, str] | None = None,
     ) -> int | None:
         """Send one message to the owner and return its Telegram message id when known."""
-        if chat_id != self.config.allowed_user_id:
+        if type(chat_id) is not int or chat_id not in self.config.allowed_user_ids:
             self.log("suppressed a message to a chat that is not the current owner")
             return None
         params: dict[str, Any] = {"chat_id": chat_id, "text": safe_text(text, scrub=(self.config.token,))}
@@ -1029,8 +1051,8 @@ class Bot:
         message_id = sent.get("message_id") if isinstance(sent, dict) else None
         return message_id if type(message_id) is int else None
 
-    def _miniapp_button(self) -> tuple[str, str] | None:
-        if self.config.miniapp_url:
+    def _miniapp_button(self, chat_id: int) -> tuple[str, str] | None:
+        if chat_id == self.config.allowed_user_id and self.config.miniapp_url:
             return msg("btn_miniapp"), self.config.miniapp_url
         return None
 
@@ -1084,8 +1106,9 @@ class Bot:
             return  # edited messages, channel posts and other update types are ignored
         sender = (message.get("from") or {}).get("id")
         chat = message.get("chat") or {}
-        if sender != self.config.allowed_user_id or chat.get("type") != "private" or chat.get("id") != sender:
-            self.log(f"ignored message from unauthorized user or non-private chat (user={sender})")
+        if (type(sender) is not int or sender not in self.config.allowed_user_ids
+                or chat.get("type") != "private" or chat.get("id") != sender):
+            self.log("ignored message from unauthorized user or non-private chat")
             return
         if any(key in message for key in ("forward_origin", "forward_from", "forward_from_chat", "forward_date")):
             self.send(int(chat["id"]), msg("forward_ignored"))
@@ -1205,7 +1228,7 @@ class Bot:
     def _on_text(self, chat_id: int, text: str, *, parent: sqlite3.Row | None = None) -> None:
         norm = normalize(text)
         if norm in _HELP_WORDS or text in _HELP_WORDS:
-            self.send(chat_id, msg("greeting"), web_app=self._miniapp_button())
+            self.send(chat_id, msg("greeting"), web_app=self._miniapp_button(chat_id))
             return
         if norm in _STATUS_WORDS or text in _STATUS_WORDS:
             self._send_status(chat_id)
@@ -1301,9 +1324,9 @@ class Bot:
         message = query.get("message") or {}
         chat = message.get("chat") or {}
         chat_id = chat.get("id")
-        if sender != self.config.allowed_user_id or chat_id != sender or chat.get("type") != "private":
-            self.log(safe_text(f"ignored button press from unauthorized user (user={sender})",
-                               scrub=(self.config.token,)))
+        if (type(sender) is not int or sender not in self.config.allowed_user_ids
+                or chat_id != sender or chat.get("type") != "private"):
+            self.log("ignored button press from unauthorized user or non-private chat")
             return
         created: list[int] = []
         missing_attachment = False
@@ -1571,10 +1594,10 @@ class Bot:
             self.log(f"{method} failed: {exc}")
 
     def _send_status(self, chat_id: int) -> None:
-        jobs = [j for j in self.store.jobs() if j["chat_id"] == chat_id and (
+        jobs = [j for j in self.store.jobs(chat_id=chat_id) if (
             j["status"] in (*_ACTIVE, "paused_quota") or (j["finished_at"] or 0) > self.clock() - 24 * 3600)][:10]
         if not jobs:
-            self.send(chat_id, msg("no_jobs"), web_app=self._miniapp_button())
+            self.send(chat_id, msg("no_jobs"), web_app=self._miniapp_button(chat_id))
             return
         lines = [msg("status_header")] + [
             msg("status_line", job=j["id"], project=j["project_name"], state=msg(f"state_{j['status']}"))
@@ -1582,7 +1605,7 @@ class Bot:
         buttons = [[self._button(self._new_card(), msg("btn_quota_job", job=j["id"]), "switch",
                                  {"job": j["id"]}, chat_id)]
                    for j in jobs if j["status"] == "paused_quota"]
-        self.send(chat_id, "\n".join(lines), buttons, web_app=self._miniapp_button())
+        self.send(chat_id, "\n".join(lines), buttons, web_app=self._miniapp_button(chat_id))
 
     # ---- job lifecycle
     def _stop_job(self, chat_id: int, job_id: int) -> None:
@@ -1922,7 +1945,7 @@ class Bot:
     def tick(self) -> None:
         """Reap finished jobs, retry pending stops and start queued jobs within the caps."""
         now = self.clock()
-        self.store.cancel_jobs_not_owned_by(self.config.allowed_user_id, now)
+        self.store.cancel_jobs_outside_allowlist(self.config.allowed_user_ids, now)
         for job in self.store.jobs(["staging_attachment"]):
             self._prepare_attachment(job)
         for job in self.store.jobs(["running"]):
@@ -2156,7 +2179,7 @@ class Bot:
             except OSError:
                 pass
         job = self.store.job(job["id"])
-        if job["chat_id"] != self.config.allowed_user_id:
+        if job["chat_id"] not in self.config.allowed_user_ids:
             return
         if state == "paused_quota":
             self._send_quota_card(job)

@@ -216,6 +216,8 @@ class Verification:
     evidence: BillingEvidence | None = None
     context: NativeContext | None = None
     binding: str | None = None
+    authenticated: bool | None = None
+    installed: bool | None = None
 
 
 class OnboardingService:
@@ -297,10 +299,11 @@ class OnboardingService:
             evidence.mode, evidence.provenance, evidence.account, evidence.account_evidence,
             context.account_context if context else None,
         ))).hexdigest()
-        return Verification(checked_at, profile_digest, reason, evidence, context, binding)
+        return Verification(checked_at, profile_digest, reason, evidence, context, binding,
+                            discovery.authenticated, discovery.installed)
 
     def _provider(self, name: str, policy: RoutingPolicy, allowed: list[str], check: Verification | None,
-                  acks: dict[str, dict[str, str]]) -> dict[str, Any]:
+                  acks: dict[str, dict[str, str]], *, include_discovery: bool = False) -> dict[str, Any]:
         profile = self.engine.registry.get_profile(name)
         agent = profile.agent if profile is not None else None
         sign_in = SIGN_IN.get(agent or "", GENERIC_SIGN_IN)
@@ -309,7 +312,7 @@ class OnboardingService:
             assert check is not None and check.evidence is not None
             if not policy.allows_billing_class(self.engine._provider_billing_class(name, None, evidence=check.evidence)):
                 reason = "routing_policy"
-        return {
+        result = {
             "name": _text(name),
             "agent": _text(agent),
             "allowed": name in allowed,
@@ -317,15 +320,23 @@ class OnboardingService:
             "admitted": reason is None,
             "reason": reason,
         }
+        if include_discovery:
+            current = check if reason not in {
+                "verification_stale", "disabled", "unknown_profile", "discovery_only",
+            } else None
+            result.update(authenticated=current.authenticated if current else None,
+                          installed=current.installed if current else None)
+        return result
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_discovery: bool = False) -> dict[str, Any]:
         from oksoko.cli import _setup_check
 
         config = load_global_config(self.engine.paths)
         policy = RoutingPolicy(config.routing_policy)
         names = list(dict.fromkeys([*self.engine.registry.names(), *config.allowed_providers]))
         verified = self._verified
-        providers = [self._provider(name, policy, config.allowed_providers, verified.get(name), config.billing_acks)
+        providers = [self._provider(name, policy, config.allowed_providers, verified.get(name), config.billing_acks,
+                                    include_discovery=include_discovery)
                      for name in names if PROVIDER_NAME.fullmatch(name)]
         workspaces = self._workspaces()
         return {

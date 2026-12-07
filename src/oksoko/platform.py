@@ -266,6 +266,10 @@ class PlatformAdapter(ABC):
     def verify_owned_path(self, path: Path, info: os.stat_result) -> bool:
         return self.is_owned_by_current_user(info)
 
+    def is_managed_process_group(self, pid: int, expected_start_id: str | None = None) -> bool:
+        """Return whether `pid` is the verified leader of a managed child process group."""
+        return False
+
     def open_directory(self, path: str | Path, *, dir_fd: int | None = None, nofollow: bool = True) -> int:
         raise PlatformUnsupportedError("Secure directory descriptors are unavailable on this platform")
 
@@ -297,6 +301,14 @@ class PosixPlatformAdapter(PlatformAdapter):
 
     def is_owned_by_current_user(self, info: os.stat_result) -> bool:
         return info.st_uid == os.geteuid()
+
+    def is_managed_process_group(self, pid: int, expected_start_id: str | None = None) -> bool:
+        if pid <= 0:
+            return False
+        try:
+            return os.getsid(pid) == pid
+        except OSError:
+            return False
 
     def open_directory(self, path: str | Path, *, dir_fd: int | None = None, nofollow: bool = True) -> int:
         flags = os.O_RDONLY | os.O_DIRECTORY
@@ -739,15 +751,20 @@ class WindowsPlatform(PlatformAdapter):
         if os.name != "nt":
             raise PlatformUnsupportedError("Windows state writes require native ownership and ACL verification")
 
-    def verified_acl(self, path: Path, *, private: bool = True) -> bytes:
+    def verified_acl(self, path: Path, *, private: bool = True, share_delete: bool = False) -> bytes:
         self.require_state_writes()
         from oksoko._windows import verified_acl
 
+        if share_delete:
+            return verified_acl(path, private=private, share_delete=True)
         return verified_acl(path, private=private)
 
-    def verify_owned_path(self, path: Path, info: os.stat_result) -> bool:
+    def verify_owned_path(self, path: Path, info: os.stat_result, *, share_delete: bool = False) -> bool:
         try:
-            self.verified_acl(path)
+            if share_delete:
+                self.verified_acl(path, share_delete=True)
+            else:
+                self.verified_acl(path)
             current = self.lstat(path)
             return os.path.samestat(info, current)
         except (OSError, ValueError):
@@ -799,6 +816,18 @@ class WindowsPlatform(PlatformAdapter):
                 job.close()
                 raise
             self._jobs[proc.pid] = (identity, job)
+
+    def is_managed_process_group(self, pid: int, expected_start_id: str | None = None) -> bool:
+        if pid <= 0:
+            return False
+        with self._jobs_lock:
+            record = self._jobs.get(pid)
+        if record is None:
+            return False
+        identity = record[0]
+        if expected_start_id is not None:
+            return compare_process_identity(expected_start_id, identity) is ProcessIdentity.MATCH
+        return bool(identity)
 
     def close_process_group(self, pid: int) -> None:
         with self._jobs_lock:

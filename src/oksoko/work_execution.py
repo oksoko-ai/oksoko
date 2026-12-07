@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import threading
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -37,6 +38,10 @@ phase_labels = {key.removeprefix("phase."): value for key, value in get_catalog(
 _TIMEOUT = 120
 _FOLDER_TIMEOUT = 300
 _TOURNAMENT_ANSWER_LIMIT = 7000
+ANONYMOUS_CANDIDATE_INSTRUCTIONS = (
+    "Independently produce an answer to the request. The same criteria apply to all candidates. "
+    "Omit details identifying the agent producing the answer."
+)
 _CRITERIA = (
     ("scope", "İstenen kapsam",
      "The answer actually fulfills the essential requirements, including any requested inspection."),
@@ -108,6 +113,18 @@ def _clean(value: str, limit: int = MAX_REPLY_CHARS) -> str:
 
 def _rubric_criteria() -> list[dict[str, str]]:
     return [{"id": criterion_id, "description": description} for criterion_id, _, description in _CRITERIA]
+
+
+def tournament_answer_limit(candidate_count: int) -> int:
+    return min(_TOURNAMENT_ANSWER_LIMIT, (MAX_REPLY_CHARS - 512) // candidate_count)
+
+
+def tournament_leaders(qualified_scores: Mapping[str, int]) -> tuple[str, ...]:
+    """Return the highest-scoring qualified labels, preserving ties and input order."""
+    if not qualified_scores:
+        return ()
+    best = max(qualified_scores.values())
+    return tuple(label for label, score in qualified_scores.items() if score == best)
 
 
 def _outcome_text(engine: OksokoEngine, outcome: RunOutcome) -> str:
@@ -574,15 +591,14 @@ class WorkExecution:
     def _tournament(self) -> tuple[str, list[dict[str, Any]]]:
         *authors, judge = self._independent()
         labels = TOURNAMENT_LABELS[:self.candidate_count]
-        answer_limit = min(_TOURNAMENT_ANSWER_LIMIT, (MAX_REPLY_CHARS - 512) // self.candidate_count)
+        answer_limit = tournament_answer_limit(self.candidate_count)
         choices = []
         verdicts = []
         scores: dict[str, int] = {}
         qualified: dict[str, int] = {}
         for label, provider in zip(labels, authors, strict=True):
             outcome, text = self._stage(f"candidate-{label.lower()}", self._prompt(
-                "Independently produce an answer to the request. The same criteria apply to all candidates. "
-                "Omit details identifying the agent producing the answer.",
+                ANONYMOUS_CANDIDATE_INSTRUCTIONS,
                 criteria=_rubric_criteria(),
             ), allowed=[provider], pinned=provider)
             # Use the same sanitized answer prefix for judging and reporting.
@@ -605,8 +621,8 @@ class WorkExecution:
             prefix = "İki yanıt da" if self.candidate_count == 2 else "Hiçbir yanıt"
             heading = f"{prefix} kapsam ve dayanak ölçütlerini birlikte karşılayamadı. Kazanan belirlenmedi."
         else:
-            best = max(qualified.values())
-            leaders = [label for label, score in qualified.items() if score == best]
+            leaders = tournament_leaders(qualified)
+            best = qualified[leaders[0]]
             if len(leaders) > 1:
                 tied = "İki yanıt da" if self.candidate_count == 2 else f"{', '.join(leaders)} yanıtları"
                 heading = f"Berabere. {tied} {best} ölçütü karşıladı."

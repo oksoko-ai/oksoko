@@ -49,26 +49,65 @@ function Find-OksokoPython {
     } else {
         Write-Host 'No usable Python 3.11 or newer interpreter was found.'
     }
-    throw 'Install Python 3.11 or newer for your Windows user from https://www.python.org/downloads/windows/. Choose the current-user installation and enable its PATH option if offered. Keep your existing system Python and its settings in place. Open a new PowerShell window and run this script again.'
+    return $null
+}
+
+function Get-OksokoPython {
+    param([switch]$InstallPython)
+
+    $python = Find-OksokoPython
+    if ($python) {
+        return $python
+    }
+    $guidance = 'Install Python 3.11 or newer from https://www.python.org/downloads/windows/. Choose the current-user installation, leave any all-users launcher option unchecked, and enable the PATH option if offered. Keep your existing system Python and its settings in place. Open a new PowerShell window and run this script again.'
+    $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        throw "WinGet is unavailable. $guidance"
+    }
+    if (-not $InstallPython) {
+        throw "Run install.ps1 -InstallPython for a user-scoped WinGet installation. $guidance"
+    }
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $winget.Path install --id Python.Python.3.13 --exact --source winget --scope user --custom 'InstallLauncherAllUsers=0' | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        throw "The user-scoped WinGet installation failed. $guidance"
+    }
+    $python = Find-OksokoPython
+    if (-not $python) {
+        throw 'WinGet finished, but Python 3.11 or newer is not visible in this PowerShell window. Open a new PowerShell window and run install.ps1 again.'
+    }
+    return $python
 }
 
 function Invoke-OksokoWindowsInstaller {
-    param([string]$Action, [string]$Source)
+    param(
+        [string]$Action,
+        [string]$Source,
+        [ValidateSet('none', 'install', 'remove')][string]$Services = 'none',
+        [switch]$InstallPython
+    )
 
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         throw 'This installer requires native Windows.'
     }
-    $python = Find-OksokoPython
+    $python = Get-OksokoPython -InstallPython:$InstallPython
     $entry = @'
 import sys
 sys.path.insert(0, sys.argv[1])
 from oksoko.windows_install import run
 try:
+    if sys.argv[3] == 'remove':
+        from oksoko.windows_services import remove_source_services
+        remove_source_services()
     run(sys.argv[2])
+    if sys.argv[3] == 'install':
+        from pathlib import Path
+        from oksoko.windows_services import install_source_services
+        install_source_services(Path(sys.argv[1]))
 except (OSError, ValueError, RuntimeError) as exc:
     raise SystemExit(f'Oksoko {sys.argv[2]} refused: {exc}')
 '@
-    & $python -I -B -c $entry $Source $Action
+    & $python -I -B -c $entry $Source $Action $Services
     if ($LASTEXITCODE -ne 0) {
         throw "Oksoko $Action failed (exit $LASTEXITCODE)."
     }

@@ -1,27 +1,30 @@
-"""Workspace-isolated validation of PDF, Office, image, audio, and video files.
-
-The validator only reads: it confines paths to a workspace root, checks size,
-extension, and magic header, and inspects ZIP metadata without extracting. It
-never executes a binary. Optional local tools are discovered by scanning PATH
-entries for executable files and are never run.
-"""
+"""Validate and extract media in private, workspace-local directories."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
+import signal
 import stat
+import subprocess
+import sys
+import tempfile
 import time
 import zipfile
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO
 
+from oksoko.platform import get_platform
 from oksoko.security import SecurityError
 
 __all__ = [
     "MEDIA_TOOLS",
+    "MediaExtractor",
     "MediaLimits",
     "MediaPipelineError",
     "MediaReport",
@@ -37,7 +40,12 @@ _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
 class MediaPipelineError(SecurityError):
-    """A media file was rejected by confinement, size, type, or resource checks."""
+    """A media file or extraction was rejected."""
+
+    def __init__(self, message: str, *, code: str = "invalid_media", tool: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.tool = tool
 
 
 @dataclass(frozen=True)
@@ -53,7 +61,7 @@ class MediaLimits:
     max_zip_uncompressed_bytes: int = 256 * 1024 * 1024
     max_zip_ratio: int = 200
     timeout_seconds: float = 10.0
-    """Wall-clock cap for one validation, and the cap a caller should pass to any tool it runs."""
+    max_output_bytes: int = 16 * 1024 * 1024
 
     def limit_for(self, kind: str) -> int:
         return self.max_bytes.get(kind, self.default_max_bytes)
@@ -127,19 +135,30 @@ class ToolDiscovery:
     reason: str = ""
 
 
+def _is_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _reject_link_components(path: Path) -> None:
+    for component in (*reversed(path.parents), path):
+        if _is_link(component.lstat()):
+            raise MediaPipelineError("Media path must not traverse a symlink or reparse point")
+
+
 def _confine(workspace_root: Path | str, relative_path: str) -> tuple[Path, Path]:
     """Return (root, candidate) after rejecting traversal and any symlink component."""
     if not isinstance(relative_path, str) or not relative_path or "\x00" in relative_path:
         raise MediaPipelineError("Media path must be a non-empty relative string")
-    if "\\" in relative_path or relative_path.startswith("/") or Path(relative_path).is_absolute():
+    if any(char in relative_path for char in "\\:") or Path(relative_path).is_absolute():
         raise MediaPipelineError("Media path must be relative to the workspace")
     parts = relative_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise MediaPipelineError("Media path must not contain empty, '.', or '..' components")
-    root = Path(workspace_root)
+    root = Path(workspace_root).absolute()
     try:
-        if stat.S_ISLNK(root.lstat().st_mode):
-            raise MediaPipelineError("Workspace root must not be a symlink")
+        _reject_link_components(root)
         resolved_root = root.resolve(strict=True)
     except OSError as exc:
         raise MediaPipelineError("Workspace root is not accessible") from exc
@@ -149,11 +168,11 @@ def _confine(workspace_root: Path | str, relative_path: str) -> tuple[Path, Path
     for part in parts:
         current = current / part
         try:
-            mode = current.lstat().st_mode
+            info = current.lstat()
         except OSError as exc:
             raise MediaPipelineError("Media file does not exist in the workspace") from exc
-        if stat.S_ISLNK(mode):
-            raise MediaPipelineError("Media path must not traverse a symlink")
+        if _is_link(info):
+            raise MediaPipelineError("Media path must not traverse a symlink or reparse point")
     return resolved_root, current
 
 
@@ -167,7 +186,7 @@ def _inspect_zip(source: IO[bytes], limits: MediaLimits, deadline: float, clock:
             total = 0
             for info in infos:
                 if clock() > deadline:
-                    raise MediaPipelineError("Media validation exceeded its time limit")
+                    raise MediaPipelineError("Media validation exceeded its time limit", code="timeout")
                 name = info.filename
                 if name.startswith("/") or ".." in name.split("/") or "\\" in name:
                     raise MediaPipelineError("Office archive contains an unsafe entry name")
@@ -180,6 +199,23 @@ def _inspect_zip(source: IO[bytes], limits: MediaLimits, deadline: float, clock:
                     raise MediaPipelineError("Office archive compression ratio is suspicious")
     except zipfile.BadZipFile as exc:
         raise MediaPipelineError("Office file is not a valid ZIP container") from exc
+
+
+def _open_media(path: Path) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        _reject_link_components(path)
+        return os.open(path, flags | getattr(os, "O_BINARY", 0))
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path.anchor, directory_flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, directory_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return os.open(path.name, flags, dir_fd=fd)
+    finally:
+        os.close(fd)
 
 
 def validate_media_file(
@@ -199,9 +235,8 @@ def validate_media_file(
         raise MediaPipelineError("Unsupported media file extension")
     kind, mime, magic_ok = spec
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        fd = os.open(candidate, flags)
+        fd = _open_media(candidate)
     except OSError as exc:
         raise MediaPipelineError("Media file cannot be opened without following links") from exc
     try:
@@ -227,7 +262,7 @@ def validate_media_file(
                 if read > limits.limit_for(kind):
                     raise MediaPipelineError(f"Media file exceeds the {kind} size limit")
                 if clock() > deadline:
-                    raise MediaPipelineError("Media validation exceeded its time limit")
+                    raise MediaPipelineError("Media validation exceeded its time limit", code="timeout")
                 digest.update(chunk)
             if suffix in (".docx", ".xlsx", ".pptx", ".odt"):
                 handle.seek(0)
@@ -282,3 +317,278 @@ def discover_media_tools(
             break
         found[name] = result
     return found
+
+
+# Apply the file limit in a fresh interpreter before exec. This avoids using
+# preexec_fn in a process that can have multiple Oksoko threads.
+_LIMITED_EXEC = """
+import os, resource, sys
+size = int(sys.argv[1])
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+size = min(size, hard) if hard != resource.RLIM_INFINITY else size
+resource.setrlimit(resource.RLIMIT_FSIZE, (size, size))
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+_FFMPEG_INPUT = (
+    "-protocol_whitelist", "file,pipe",
+    "-format_whitelist", "wav,mp3,flac,ogg,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
+)
+_IMAGE_CODERS = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".gif": "GIF", ".webp": "WEBP", ".bmp": "BMP"}
+_MAGICK_POLICY = """<policymap>
+  <policy domain="delegate" rights="none" pattern="*" />
+  <policy domain="filter" rights="none" pattern="*" />
+  <policy domain="path" rights="none" pattern="@*" />
+  <policy domain="resource" name="width" value="16KP" />
+  <policy domain="resource" name="height" value="16KP" />
+  <policy domain="resource" name="memory" value="128MiB" />
+  <policy domain="resource" name="map" value="128MiB" />
+  <policy domain="resource" name="disk" value="0" />
+  <policy domain="resource" name="list-length" value="32" />
+</policymap>
+"""
+
+
+def _run_media_process(argv: list[str], *, cwd: Path, env: dict[str, str], shell: bool,
+                       timeout: float, max_output_bytes: int) -> subprocess.CompletedProcess:
+    if os.name != "posix" or shell:
+        raise MediaPipelineError("A bounded media process runner is unavailable on this platform",
+                                 code="unsupported_platform", tool=Path(argv[0]).name)
+    with tempfile.TemporaryFile(dir=cwd) as stdout:
+        command = [sys.executable, "-I", "-S", "-c", _LIMITED_EXEC, str(max_output_bytes + 1), *argv]
+        with subprocess.Popen(command, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL,
+                              stdout=stdout, stderr=subprocess.DEVNULL, start_new_session=True) as child:
+            try:
+                child.wait(timeout=timeout)
+            finally:
+                try:
+                    get_platform().terminate_process_group(child.pid, grace_seconds=0.1)
+                except OSError:
+                    pass
+                child.wait()
+        stdout.seek(0)
+        return subprocess.CompletedProcess(argv, child.returncode, stdout.read(max_output_bytes + 1))
+
+
+def _trusted_tool_path(path: str | Path, root: Path, *, executable: bool) -> Path:
+    candidate = Path(path)
+    if (not candidate.is_absolute() or ".." in candidate.parts
+            or candidate == root or root in candidate.parents):
+        raise ValueError
+    _reject_link_components(candidate)
+    mode = candidate.stat().st_mode
+    if (not stat.S_ISREG(mode) or mode & (stat.S_IWGRP | stat.S_IWOTH)
+            or executable and not os.access(candidate, os.X_OK)):
+        raise ValueError
+    for parent in candidate.parents:
+        mode = parent.stat().st_mode
+        if mode & (stat.S_IWGRP | stat.S_IWOTH) and not mode & stat.S_ISVTX:
+            raise ValueError
+        if executable and (os.pathsep in str(parent) or not str(parent)):
+            raise ValueError
+    return candidate
+
+
+class MediaExtractor:
+    """Run optional tools against a validated snapshot and return bounded results.
+
+    Whisper requires an operator-trusted local OpenAI Whisper checkpoint.
+    The default runner uses POSIX process groups and hard file-size limits.
+    A replacement runner takes argv, cwd, env, shell, timeout, and max_output_bytes.
+    """
+
+    def __init__(self, workspace_root: Path | str, *, limits: MediaLimits | None = None,
+                 binary_resolver: Callable[[str], str | Path | None] | None = None,
+                 process_runner: Callable = _run_media_process,
+                 whisper_model: str | Path | None = None) -> None:
+        self.workspace_root = Path(workspace_root)
+        self.limits = limits or MediaLimits()
+        timeout = self.limits.timeout_seconds
+        output = self.limits.max_output_bytes
+        if (type(timeout) not in (int, float) or not 0 < timeout <= 86400 or not math.isfinite(timeout)
+                or type(output) is not int or not 0 < output <= 1024 * 1024 * 1024):
+            raise ValueError("Invalid media extraction limits")
+        self.binary_resolver = binary_resolver
+        self.process_runner = process_runner
+        self.whisper_model = whisper_model
+
+    def _binary(self, name: str, root: Path) -> Path:
+        try:
+            path = (self.binary_resolver(name) if self.binary_resolver is not None
+                    else discover_media_tools(names=(name,), workspace_root=root)[name].path)
+            if path is not None:
+                return _trusted_tool_path(path, root, executable=True)
+        except (OSError, ValueError, TypeError, MediaPipelineError):
+            raise MediaPipelineError(f"Unsafe executable path for {name}", code="unsafe_tool", tool=name) from None
+        raise MediaPipelineError(f"Required media tool is not installed: {name}", code="missing_tool", tool=name)
+
+    def _remaining(self, deadline: float, tool: str | None = None) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MediaPipelineError("Media extraction exceeded its time limit", code="timeout", tool=tool)
+        return remaining
+
+    def _snapshot(self, source: Path, destination: Path, report: MediaReport, deadline: float) -> None:
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(_open_media(source), "rb") as original, destination.open("xb") as copy:
+            info = os.fstat(original.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise MediaPipelineError("Media extraction requires a regular file without hard links")
+            while chunk := original.read(1024 * 1024):
+                self._remaining(deadline)
+                size += len(chunk)
+                if size > report.size_bytes:
+                    raise MediaPipelineError("Media input changed during extraction")
+                digest.update(chunk)
+                copy.write(chunk)
+        if size != report.size_bytes or digest.hexdigest() != report.sha256:
+            raise MediaPipelineError("Media input changed during extraction")
+
+    def _run(self, name: str, binary: Path, args: list[str], directory: Path, deadline: float, *,
+             output: Path | None = None, path: Path | None = None) -> bytes:
+        limit = self.limits.max_output_bytes
+        env = {
+            "HOME": str(directory), "TMPDIR": str(directory), "TEMP": str(directory), "TMP": str(directory),
+            "XDG_CACHE_HOME": str(directory), "XDG_CONFIG_HOME": str(directory),
+            "PATH": os.defpath if path is None else os.pathsep.join((str(path), os.defpath)),
+            "LC_ALL": "C", "PYTHONUTF8": "1",
+        }
+        if name == "magick":
+            env.update(MAGICK_CONFIGURE_PATH=str(directory), MAGICK_TEMPORARY_PATH=str(directory))
+        try:
+            result = self.process_runner([str(binary), *args], cwd=directory, env=env, shell=False,
+                                         timeout=self._remaining(deadline, name), max_output_bytes=limit)
+        except subprocess.TimeoutExpired:
+            raise MediaPipelineError("Media extraction exceeded its time limit", code="timeout", tool=name) from None
+        except (OSError, subprocess.SubprocessError):
+            raise MediaPipelineError(f"Could not start {name}", code="tool_failed", tool=name) from None
+        self._remaining(deadline, name)
+        if len(result.stdout) > limit or result.returncode == -getattr(signal, "SIGXFSZ", 25):
+            raise MediaPipelineError("Media output exceeds its byte limit", code="output_limit", tool=name)
+        if output is not None:
+            try:
+                info = output.lstat()
+            except OSError:
+                info = None
+            if info is not None:
+                if _is_link(info) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise MediaPipelineError("Media tool produced an unsafe output file", code="invalid_output", tool=name)
+                if info.st_size > limit:
+                    raise MediaPipelineError("Media output exceeds its byte limit", code="output_limit", tool=name)
+        if result.returncode:
+            raise MediaPipelineError(f"{name} could not extract the media", code="tool_failed", tool=name)
+        if output is None:
+            return result.stdout
+        try:
+            with os.fdopen(_open_media(output), "rb") as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise MediaPipelineError("Media tool produced an unsafe output file", code="invalid_output", tool=name)
+                data = handle.read(limit + 1)
+        except OSError:
+            raise MediaPipelineError(f"{name} did not produce a readable output file",
+                                     code="invalid_output", tool=name) from None
+        if len(data) > limit:
+            raise MediaPipelineError("Media output exceeds its byte limit", code="output_limit", tool=name)
+        self._remaining(deadline, name)
+        return data
+
+    @contextmanager
+    def _prepare(self, relative_path: str, kinds: tuple[str, ...], tools: tuple[str, ...]):
+        deadline = time.monotonic() + self.limits.timeout_seconds
+        root, source = _confine(self.workspace_root, relative_path)
+        report = validate_media_file(root, relative_path, limits=self.limits)
+        self._remaining(deadline)
+        if report.kind not in kinds:
+            raise MediaPipelineError("This media type does not support the requested extraction")
+        binaries = [self._binary(name, root) for name in tools]
+        try:
+            with tempfile.TemporaryDirectory(prefix=".oksoko-media-", dir=root) as temp:
+                directory = Path(temp)
+                snapshot = directory / ("input" + source.suffix.lower())
+                self._snapshot(source, snapshot, report, deadline)
+                yield directory, snapshot, binaries, deadline
+        except OSError:
+            raise MediaPipelineError("Could not use the workspace media directory", code="workspace_io") from None
+
+    def extract_pdf_text(self, relative_path: str) -> str:
+        with self._prepare(relative_path, ("pdf",), ("pdftotext",)) as (directory, source, binaries, deadline):
+            data = self._run("pdftotext", binaries[0], ["-enc", "UTF-8", str(source), "-"], directory, deadline)
+        return self._text(data, "pdftotext")
+
+    def probe_media(self, relative_path: str) -> dict:
+        with self._prepare(relative_path, ("audio", "video"), ("ffprobe",)) as (directory, source, binaries, deadline):
+            data = self._run("ffprobe", binaries[0], ["-v", "error", *_FFMPEG_INPUT,
+                             "-show_format", "-show_streams", "-of", "json", str(source)], directory, deadline)
+        return self._json(data, "ffprobe")
+
+    def _audio(self, binary: Path, source: Path, output: Path, deadline: float) -> bytes:
+        return self._run("ffmpeg", binary, ["-nostdin", "-v", "error", *_FFMPEG_INPUT, "-i", str(source),
+                         "-map", "0:a:0", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+                         "-f", "wav", str(output)], source.parent, deadline, output=output)
+
+    def extract_audio(self, relative_path: str) -> bytes:
+        """Extract the first audio stream as mono 16 kHz PCM WAV."""
+        with self._prepare(relative_path, ("audio", "video"), ("ffmpeg",)) as (directory, source, binaries, deadline):
+            return self._audio(binaries[0], source, directory / "audio.wav", deadline)
+
+    def transcribe_audio(self, relative_path: str) -> str:
+        with self._prepare(relative_path, ("audio", "video"), ("whisper", "ffmpeg")) as (
+            directory, source, (whisper, ffmpeg), deadline,
+        ):
+            try:
+                if self.whisper_model is None:
+                    raise ValueError
+                model = _trusted_tool_path(self.whisper_model, directory.parent, executable=False)
+            except (OSError, ValueError, MediaPipelineError):
+                raise MediaPipelineError("Whisper requires a trusted local model checkpoint",
+                                         code="invalid_model", tool="whisper") from None
+            # Whisper invokes ffmpeg itself. Use the validated executable even
+            # when the operator's PATH contains another copy.
+            if ffmpeg.name != "ffmpeg":
+                raise MediaPipelineError("Whisper requires a validated executable named ffmpeg",
+                                         code="unsafe_tool", tool="ffmpeg")
+            audio = directory / "audio.wav"
+            self._audio(ffmpeg, source, audio, deadline)
+            data = self._run("whisper", whisper, ["--model", str(model), "--device", "cpu", "--threads", "1",
+                             "--output_dir", str(directory), "--output_format", "txt", "--verbose", "False",
+                             "--", str(audio)], directory, deadline, output=directory / "audio.txt", path=ffmpeg.parent)
+        return self._text(data, "whisper")
+
+    def _image(self, relative_path: str, output_format: str | None) -> bytes:
+        with self._prepare(relative_path, ("image",), ("magick",)) as (directory, source, binaries, deadline):
+            (directory / "policy.xml").write_text(_MAGICK_POLICY, encoding="ascii")
+            image = f"{_IMAGE_CODERS[source.suffix]}:./{source.name}[0]"
+            if output_format is None:
+                args = ["identify", "-ping", "-format", '{"format":"%m","width":%w,"height":%h}', image]
+            else:
+                args = [image, "-strip", f"{output_format}:-"]
+            return self._run("magick", binaries[0], args, directory, deadline)
+
+    def inspect_image(self, relative_path: str) -> dict:
+        """Read the format and dimensions of the first frame."""
+        return self._json(self._image(relative_path, None), "magick")
+
+    def convert_image(self, relative_path: str, *, output_format: str = "png") -> bytes:
+        """Convert the first frame to PNG, JPEG, or WebP and strip metadata."""
+        formats = {"png": "PNG", "jpeg": "JPEG", "jpg": "JPEG", "webp": "WEBP"}
+        if not isinstance(output_format, str) or output_format not in formats:
+            raise MediaPipelineError("Unsupported image output format")
+        return self._image(relative_path, formats[output_format])
+
+    @staticmethod
+    def _text(data: bytes, tool: str) -> str:
+        try:
+            return data.decode("utf-8")
+        except UnicodeError:
+            raise MediaPipelineError(f"{tool} produced invalid UTF-8", code="invalid_output", tool=tool) from None
+
+    @staticmethod
+    def _json(data: bytes, tool: str) -> dict:
+        try:
+            value = json.loads(data)
+            if isinstance(value, dict):
+                return value
+        except (ValueError, RecursionError):
+            pass
+        raise MediaPipelineError(f"{tool} produced invalid metadata", code="invalid_output", tool=tool)

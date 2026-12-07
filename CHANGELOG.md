@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.4]
+
+- Fix Windows managed worker PID registration (`StateStore.update_attempt_pid` using `PlatformAdapter.is_managed_process_group` instead of POSIX-only `os.getsid`) and Windows SQLite `-wal`/`-shm`/`-journal` sidecar verification with leaf-only `FILE_SHARE_DELETE` and bounded transient-unlink retry (#9).
+- Add user-scoped Windows Task Scheduler background service management (`src/oksoko/windows_services.py`, `-InstallServices` / `-RemoveServices` in `scripts/install.ps1` and `scripts/uninstall.ps1`, `-InstallPython` bootstrap in `scripts/windows-python.ps1`) and PyPI/wheel packaging metadata updates.
+- Add the Panel First-Run Setup Wizard and Step-by-Step Telegram Setup Wizard (`src/oksoko/setup_wizard.py`, `src/oksoko/web.py`, `src/oksoko/web_ui.py`, `src/oksoko/panel_i18n.py`) with English and Turkish localization, masked token handling, and explicit E2EE guidance.
+- Add loopback-only Ollama local model discovery (`/api/tags`, `/v1/models`) with RAM-fit checks and Panel model selection, plus workspace-isolated local media and document extractors (`pdftotext`, `ffprobe`, `ffmpeg`, `whisper`, `magick`) in `src/oksoko/media_pipeline.py`.
+- Add approval-gated GitHub (`src/oksoko/connector_github.py`) and SSRF/DNS-pinning-protected Web Research (`src/oksoko/connector_web_research.py`) connectors, bounded permission-safe `COUNCIL` / `COURT` / `AUTOPILOT` orchestrators (`src/oksoko/modes_advanced.py`), and a fixed-seed Arena Benchmark runner with matched single-agent control (`src/oksoko/arena_benchmark.py`).
+- Fix macOS CI test portability (`test_mcp_and_cli.py` temp symlink resolution and `test_v053_windows_codex_quota.py` `/bin/ps` subprocess passthrough).
+
 ## [0.5.3]
 
 - Fix Windows Claude quota probing failing with `AttributeError: module 'os' has no attribute 'O_DIRECTORY'` in `src/oksoko/claude_statusline.py`, using pinned directories, verified ACLs, and atomic updates on Windows while preserving POSIX descriptor-relative checks (#7).

@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 from oksoko.adapters.base import (
     AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, ModelOption, RunRequest, RunResult,
 )
-from oksoko.adapters.local_openai import LocalModelLimits
+from oksoko.adapters.local_openai import LocalModelLimits, is_ollama_cloud_model
 from oksoko.billing import BillingEvidence
 from oksoko.free_tier import free_tier_endpoint, protect_credential_env
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
@@ -99,7 +99,7 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         validate_option_operand(model, "model")
         if not isinstance(model, str) or len(model) > 256 or redact_secrets(model) != model:
             raise ValueError("Invalid local adapter model")
-        if self.billing_class == "local" and re.search(r"(?:-cloud|:cloud)(?:$|:)", model, re.IGNORECASE):
+        if self.billing_class == "local" and is_ollama_cloud_model(model):
             raise ValueError("Ollama cloud models cannot use a local adapter")
         self._limits = LocalModelLimits.from_settings(
             max_concurrency=max_concurrency, max_concurrent_requests=max_concurrent_requests,

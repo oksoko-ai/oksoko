@@ -1,0 +1,256 @@
+"""First-run status, workspace registration and private Telegram setup."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import platform
+import re
+import ssl
+import sys
+import threading
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, Callable
+
+from oksoko.conversation import is_conversation_project
+from oksoko.models import WorkspaceType
+from oksoko.onboarding import OnboardingService
+from oksoko.platform import find_executable_on_path
+from oksoko.telegram_bot import BotConfig, BotError, config_path, load_config, save_config
+from oksoko.work_folders import FolderError
+
+WORKSPACE_TYPES = (
+    WorkspaceType.DEVELOPMENT, WorkspaceType.RESEARCH, WorkspaceType.SOCIAL_MEDIA, WorkspaceType.GENERAL_CHAT,
+)
+NATIVE_PROVIDERS = ("claude", "codex", "agy")
+BOT_TOKEN = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,64}")
+MASKED_TOKEN = "********"
+TELEGRAM_HOST = "api.telegram.org"
+TELEGRAM_TIMEOUT = 5.0
+MAX_TELEGRAM_RESPONSE = 8192
+E2EE_NOTICE = "Telegram bot chats are not end-to-end encrypted. Avoid sending sensitive information."
+
+
+class SetupError(Exception):
+    def __init__(self, status: int, key: str) -> None:
+        super().__init__(key)
+        self.status = status
+
+
+def evaluate_setup(
+    python_version: tuple[int, ...], providers: list[dict[str, Any]], workspace_ready: bool,
+) -> dict[str, Any]:
+    steps = {
+        "system": python_version >= (3, 11),
+        "providers": any(provider["ready"] for provider in providers),
+        "workspace": workspace_ready,
+    }
+    pending = [step for step, ready in steps.items() if not ready]
+    return {"steps": steps, "ready": not pending, "pending": pending, "next_step": next(iter(pending), None)}
+
+
+class SetupWizard:
+    def __init__(self, onboarding: OnboardingService) -> None:
+        self.onboarding = onboarding
+        self.engine = onboarding.engine
+        self._workspace_lock = threading.Lock()
+
+    def _workspaces(self):
+        return [project for project in self.engine.store.list_projects()
+                if not is_conversation_project(project.canonical_path, self.engine.paths)
+                and Path(project.canonical_path).is_dir()]
+
+    def _profiles(self) -> dict[str, str]:
+        groups = dict.fromkeys(NATIVE_PROVIDERS)
+        for name in self.engine.registry.names():
+            if BOT_TOKEN.search(name):
+                continue
+            profile = self.engine.registry.get_profile(name)
+            if name.startswith("local-") or name in {"local", "ollama"}:
+                groups[name] = "local"
+            elif profile is not None and profile.agent in NATIVE_PROVIDERS:
+                groups[name] = profile.agent
+        return {name: group or name for name, group in groups.items()}
+
+    def status(self) -> dict[str, Any]:
+        workspaces = self._workspaces()
+        status = self.onboarding.status(include_discovery=True)
+        checks = {item["name"]: item for item in status["providers"]}
+        optional = status["optional_provider_discovery"]["providers"]
+        ollama = bool(find_executable_on_path("ollama"))
+        providers = []
+        for name, group in self._profiles().items():
+            check = checks.get(name, {})
+            reason = check.get("reason")
+            admitted = check.get("admitted", False)
+            auth = check.get("authenticated")
+            detected = (admitted or check.get("installed") is True or
+                        (group == "local" and (ollama or name in checks)) or
+                        optional.get(group, {}).get("client_status") == "cli_found")
+            allowed = (any(name in workspace.allowed_providers for workspace in workspaces) if workspaces
+                       else name in self.engine.config.allowed_providers)
+            state = (
+                "missing" if not detected else
+                "sign_in" if auth is False and group != "local" else
+                "blocked" if reason not in {None, "billing_unverified", "verification_stale"}
+                or (admitted and not allowed) else
+                "ready" if admitted else "unchecked"
+            )
+            providers.append({"id": name, "kind": group, "detected": detected, "authenticated": auth,
+                              "ready": admitted and allowed, "state": state,
+                              "checkable": name in checks and reason not in {
+                                  "unknown_profile", "disabled", "discovery_only",
+                              }})
+        if not any(item["kind"] == "local" for item in providers):
+            providers.append({"id": "ollama", "kind": "local", "detected": ollama, "authenticated": None,
+                              "ready": False, "state": "unconfigured" if ollama else "missing", "checkable": False})
+        python = tuple(sys.version_info[:3])
+        return {
+            "system": {"platform": platform.system(), "python_version": ".".join(map(str, python))},
+            "providers": providers,
+            "workspace_types": [kind.value for kind in WORKSPACE_TYPES],
+            "workspace_available": self.onboarding.folders is not None,
+            **evaluate_setup(python, providers, bool(workspaces)),
+        }
+
+    def verify_providers(self, data: dict[str, Any]) -> dict[str, Any]:
+        names = data.get("providers")
+        if (data.keys() != {"providers"} or not isinstance(names, list)
+                or not all(isinstance(name, str) and name in self._profiles() for name in names)):
+            raise SetupError(400, "error.setup_request")
+        result = self.onboarding.verify(data)
+        return {**self.status(), "verification_timed_out": any(
+            item["reason"] == "verification_timeout" for item in result["providers"]
+        )}
+
+    def create_workspace(self, data: dict[str, Any]) -> dict[str, Any]:
+        folder, kind = data.get("folder"), data.get("workspace_type")
+        if (data.keys() != {"folder", "workspace_type"} or not isinstance(folder, str)
+                or BOT_TOKEN.search(folder) or not isinstance(kind, str)
+                or kind not in {item.value for item in WORKSPACE_TYPES}):
+            raise SetupError(400, "error.setup_request")
+        self.engine.require_control_context()
+        folders = self.onboarding.folders
+        if folders is None:
+            raise SetupError(503, "error.work_history")
+        with self._workspace_lock:
+            try:
+                binding = folders.bind(folder)
+                path = (folders.root / binding["path"]).resolve()
+                if self.engine.project_overlaps_installed_source(path):
+                    raise SetupError(400, "error.setup_folder")
+                folders.check(binding)
+            except (FolderError, OSError, ValueError):
+                raise SetupError(400, "error.setup_folder") from None
+            existing = self.engine.store.get_project_by_path(path)
+            if existing is not None and existing.workspace_type.value == kind:
+                return {"id": existing.project_id, "workspace_type": kind, "created": False}
+            if existing is not None or self._workspaces():
+                raise SetupError(409, "error.setup_workspace_exists")
+            project = self.engine.init_project(path, workspace_type=WorkspaceType(kind))
+            return {"id": project.project_id, "workspace_type": kind, "created": True}
+
+
+def telegram_get_me(token: str, timeout: float) -> bool:
+    if BOT_TOKEN.fullmatch(token) is None:
+        return False
+    # A direct HTTPS request does not honor proxy variables or follow redirects.
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_default_certs()
+    connection = http.client.HTTPSConnection(TELEGRAM_HOST, timeout=timeout, context=tls)
+    connection.set_debuglevel(0)
+    try:
+        connection.request("GET", f"/bot{token}/getMe")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                return False
+            body = response.read(MAX_TELEGRAM_RESPONSE + 1)
+        if len(body) > MAX_TELEGRAM_RESPONSE:
+            return False
+        payload = json.loads(body)
+        result = payload.get("result") if isinstance(payload, dict) else None
+        return (isinstance(result, dict) and payload.get("ok") is True and result.get("is_bot") is True
+                and type(result.get("id")) is int and result["id"] > 0)
+    finally:
+        connection.close()
+
+
+class TelegramSetupWizard:
+    def __init__(self, paths, *, get_me: Callable[[str, float], bool] = telegram_get_me) -> None:
+        self.paths = paths
+        self.get_me = get_me
+        self._probe = threading.Lock()
+        self._save = threading.Lock()
+
+    def status(self) -> dict[str, Any]:
+        try:
+            load_config(self.paths)
+        except (OSError, BotError, ValueError):
+            configured = False
+        else:
+            configured = True
+        return {"configured": configured, "token": MASKED_TOKEN,
+                "end_to_end_encrypted": False, "notice": E2EE_NOTICE}
+
+    @staticmethod
+    def _validate(data: dict[str, Any], *, save: bool = False) -> tuple[str, tuple[int, ...]]:
+        fields = {"token", "allowed_user_ids", "acknowledged"} if save else {"token", "allowed_user_ids"}
+        if data.keys() != fields:
+            raise SetupError(400, "error.setup_request")
+        token = data["token"]
+        if not isinstance(token, str) or BOT_TOKEN.fullmatch(token) is None:
+            raise SetupError(400, "error.setup_telegram_token")
+        ids = data["allowed_user_ids"]
+        if (not isinstance(ids, list) or not ids
+                or not all(type(user_id) is int and 0 < user_id < 2**52 for user_id in ids)):
+            raise SetupError(400, "error.setup_telegram_users")
+        if save and data["acknowledged"] is not True:
+            raise SetupError(400, "error.setup_telegram_acknowledge")
+        return token, tuple(dict.fromkeys(ids))
+
+    def _check_connection(self, token: str) -> None:
+        # The caller deadline also covers DNS and responses that drip bytes.
+        # Keep one probe in flight even if its caller has already timed out.
+        if not self._probe.acquire(blocking=False):
+            raise SetupError(503, "error.setup_telegram_busy")
+        done = threading.Event()
+        connected = False
+
+        def run() -> None:
+            nonlocal connected
+            try:
+                connected = self.get_me(token, TELEGRAM_TIMEOUT) is True
+            except Exception:
+                # Transport exceptions can include the URL, which contains the token.
+                pass
+            finally:
+                self._probe.release()
+                done.set()
+
+        try:
+            threading.Thread(target=run, name="telegram-setup-check", daemon=True).start()
+        except BaseException:
+            self._probe.release()
+            raise
+        if not done.wait(TELEGRAM_TIMEOUT):
+            raise SetupError(504, "error.setup_telegram_timeout")
+        if not connected:
+            raise SetupError(502, "error.setup_telegram_connection")
+
+    def check(self, data: dict[str, Any]) -> dict[str, Any]:
+        token, _ = self._validate(data)
+        self._check_connection(token)
+        return {**self.status(), "connected": True}
+
+    def save(self, data: dict[str, Any]) -> dict[str, Any]:
+        token, ids = self._validate(data, save=True)
+        self._check_connection(token)
+        with self._save:
+            try:
+                previous = load_config(self.paths) if config_path(self.paths).exists() else BotConfig(token, ids[0])
+                save_config(self.paths, replace(previous, token=token, allowed_user_id=ids[0],
+                                                additional_user_ids=ids[1:]))
+            except (OSError, BotError, ValueError):
+                raise SetupError(409, "error.setup_telegram_save") from None
+        return {**self.status(), "connected": True}

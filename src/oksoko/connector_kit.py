@@ -182,6 +182,9 @@ def verify_connector_contract(
     dry_run and execute with stubs, so connector handlers never run. Only
     metadata and requires_approval() are called. The function returns a report
     and does not raise for contract violations.
+
+    With no explicit approval_action, a read-only connector is checked for
+    tokenless execution and for single-use confirmation when supplied.
     """
     raw_id = getattr(connector, "connector_id", "")
     connector_id = raw_id if isinstance(raw_id, str) else ""
@@ -198,7 +201,7 @@ def verify_connector_contract(
         declared = sorted(connector.allowed_actions)
         action = approval_action
         if action is None:
-            action = next((a for a in declared if connector.requires_approval(a) is not False), "")
+            action = next((a for a in declared if connector.requires_approval(a) is not False), declared[0])
     except Exception as exc:  # noqa: BLE001
         checks.append(("registration", False, _describe(exc)))
         return ConnectorContractReport(connector_id, CONNECTOR_SDK_VERSION, tuple(checks))
@@ -240,15 +243,21 @@ def verify_connector_contract(
         return None
 
     def approval(registry: ConnectorRegistry) -> str | None:
-        if connector.requires_approval(action) is False:
+        requires_approval = connector.requires_approval(action) is not False
+        if not requires_approval and approval_action is not None:
             return "approval action does not require approval"
         registry.allow(*request)
         params = {"probe": "approval"}
         with patch.object(connector, "dry_run", return_value={"preview": "offline"}), \
                 patch.object(connector, "execute", return_value={"status": "ok"}) as execute:
             ticket = registry.prepare_approval(*request, params)
-            if not _raises(lambda: registry.execute(*request, params)):
-                return "executed without approval"
+            if requires_approval:
+                if not _raises(lambda: registry.execute(*request, params)):
+                    return "executed without approval"
+            else:
+                if registry.execute(*request, params) != {"status": "ok"} or execute.call_count != 1:
+                    return "read-only execution did not dispatch without approval"
+                execute.reset_mock()
             wrong = "0" * 64 if ticket.digest != "0" * 64 else "1" * 64
             if not _raises(lambda: registry.execute(
                     *request, params, approval_token=ticket.token, approval_digest=wrong)):

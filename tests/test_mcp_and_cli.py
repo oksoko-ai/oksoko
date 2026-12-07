@@ -36,7 +36,7 @@ from oksoko.platform import get_platform
 class TestMcpCliAndExtensibility(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve(strict=True)
         self.proj = self.root / "mcp_proj"
         self.proj.mkdir()
         self.paths = resolve_paths(self.root / "oksoko_home")

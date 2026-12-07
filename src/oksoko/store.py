@@ -552,13 +552,37 @@ class StateStore:
         if isinstance(platform, WindowsPlatform) and not (self._read_only and use_immutable):
             for suffix in ("", "-wal", "-shm", "-journal"):
                 path = self.db_path.with_name(self.db_path.name + suffix)
-                try:
+                if not suffix:
                     info = platform.lstat(path)
-                except FileNotFoundError:
-                    if suffix:
-                        continue
-                    raise
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not platform.verify_owned_path(path, info):
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not platform.verify_owned_path(path, info):
+                        raise StoreError(f"Unsafe Windows state database file: {path}")
+                    continue
+                for attempt in range(4):
+                    try:
+                        info = platform.lstat(path)
+                    except FileNotFoundError:
+                        break
+                    except PermissionError:
+                        if attempt < 3:
+                            time.sleep(0.02)
+                            continue
+                        raise StoreError(f"Unsafe Windows state database file: {path}")
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise StoreError(f"Unsafe Windows state database file: {path}")
+                    if platform.verify_owned_path(path, info, share_delete=True):
+                        break
+                    if not os.path.lexists(path):
+                        break
+                    if attempt < 3:
+                        try:
+                            current = platform.lstat(path)
+                        except FileNotFoundError:
+                            break
+                        except PermissionError:
+                            time.sleep(0.02)
+                            continue
+                        if not os.path.samestat(info, current):
+                            continue
                     raise StoreError(f"Unsafe Windows state database file: {path}")
         conn = sqlite3.connect(database, uri=use_uri,
                                timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
@@ -3634,8 +3658,9 @@ class StateStore:
 
     def update_attempt_pid(self, attempt_id: str, pid: int, pgid: int | None = None) -> None:
         eff_pgid = pgid if pgid is not None else pid
-        start_id = get_platform().process_start_id(pid)
-        if not start_id or eff_pgid != pid or os.getsid(pid) != pid:
+        platform = get_platform()
+        start_id = platform.process_start_id(pid)
+        if not start_id or eff_pgid != pid or not platform.is_managed_process_group(pid, start_id):
             raise StoreError("Cannot identify managed child process group")
         with self.transaction() as tx:
             attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()

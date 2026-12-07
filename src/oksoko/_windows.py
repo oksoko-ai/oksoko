@@ -247,7 +247,13 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
 
 
 @contextmanager
-def _pinned_path(path: Path, *, private: bool = True, ancestor_only: bool = False):
+def _pinned_path(
+    path: Path,
+    *,
+    private: bool = True,
+    ancestor_only: bool = False,
+    share_delete: bool = False,
+):
     """Pin every component against replacement and inspect its open handle."""
     from oksoko.platform import get_platform
 
@@ -258,8 +264,10 @@ def _pinned_path(path: Path, *, private: bool = True, ancestor_only: bool = Fals
                     w.DWORD, w.DWORD, w.HANDLE)
     with ExitStack() as handles:
         for entry in (*reversed(path.parents), path):
-            handle = create(str(entry), 0x20080, 3, None, 3, 0x02200000, None)
-            # READ_CONTROL | FILE_READ_ATTRIBUTES, no FILE_SHARE_DELETE,
+            share_mode = 7 if share_delete and entry == path else 3
+            handle = create(str(entry), 0x20080, share_mode, None, 3, 0x02200000, None)
+            # READ_CONTROL | FILE_READ_ATTRIBUTES,
+            # FILE_SHARE_READ | FILE_SHARE_WRITE (plus FILE_SHARE_DELETE on leaf when requested),
             # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
             if handle == ctypes.c_void_p(-1).value:
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -275,7 +283,10 @@ def _pinned_path(path: Path, *, private: bool = True, ancestor_only: bool = Fals
         yield acl
 
 
-def verified_acl(path: Path, *, private: bool = True) -> bytes:
+def verified_acl(path: Path, *, private: bool = True, share_delete: bool = False) -> bytes:
+    if share_delete:
+        with _pinned_path(path, private=private, share_delete=True) as acl:
+            return acl
     with _pinned_path(path, private=private) as acl:
         return acl
 

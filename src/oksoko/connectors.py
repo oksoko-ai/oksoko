@@ -11,6 +11,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,25 @@ class ToolConnector(ABC):
     @abstractmethod
     def execute(self, action: str, parameters: dict[str, Any]) -> Any:
         """Perform the action. Operators should dispatch via ConnectorRegistry."""
+
+
+_verified_request: ContextVar[tuple[ToolConnector, str, dict[str, Any], str] | None] = ContextVar(
+    "_verified_request", default=None,
+)
+
+
+def _consume_verified_approval(connector: ToolConnector, action: str, parameters: dict[str, Any]) -> None:
+    """Require a verified registry dispatch for this exact request snapshot."""
+    request = _verified_request.get()
+    if request is None or request[0] is not connector or request[1] != action or request[2] is not parameters:
+        raise ConnectorError("A verified registry approval is required")
+    _verified_request.set(None)
+    try:
+        serialized = json.dumps(parameters, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        raise ConnectorError("Connector parameters changed after approval") from None
+    if serialized != request[3]:
+        raise ConnectorError("Connector parameters changed after approval")
 
 
 class LocalEchoConnector(ToolConnector):
@@ -183,6 +203,7 @@ class ConnectorRegistry:
         """Execute an authorized action. Presenting its token and digest confirms it."""
         connector, digest, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
         confirmation_supplied = approval_token is not None or approval_digest is not None
+        verified = None
         if connector.requires_approval(action) is not False or confirmation_supplied:
             if (not isinstance(approval_token, str) or len(approval_token) != 64 or not approval_token.isascii()
                     or not isinstance(approval_digest, str) or not approval_digest.isascii()
@@ -196,4 +217,17 @@ class ConnectorRegistry:
                     raise ConnectorError("Connector approval is expired, already used, or does not match the action")
                 # Consume before dispatch, even if the connector later fails.
                 del self._pending[key]
-        return connector.execute(action, snapshot)
+            verified = (connector, action, snapshot, json.dumps(snapshot, sort_keys=True, allow_nan=False))
+        context_token = _verified_request.set(verified)
+        try:
+            return connector.execute(action, snapshot)
+        finally:
+            _verified_request.reset(context_token)
+
+
+def real_connectors() -> list[ToolConnector]:
+    """Create the opt-in real connectors. Registration and grants remain explicit."""
+    from oksoko.connector_github import GitHubConnector
+    from oksoko.connector_web_research import WebResearchConnector
+
+    return [GitHubConnector(), WebResearchConnector()]

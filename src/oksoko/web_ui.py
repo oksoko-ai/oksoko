@@ -26,6 +26,57 @@ HTML = localize_html("""<!doctype html>
     <p id="notice" role="status"></p>
     <div id="panel" hidden>
       <section>{preferences}</section>
+      <section aria-labelledby="setup-title">
+        <h2 id="setup-title" data-i18n="setup.title">{{setup.title}}</h2>
+        <p id="setup-summary"></p>
+        <ol>
+          <li id="setup-system"></li>
+          <li>
+            <span data-i18n="setup.providers">{{setup.providers}}</span>
+            <ul id="setup-providers"></ul>
+            <button id="setup-verify" type="button" disabled data-i18n="setup.check_providers">{{setup.check_providers}}</button>
+          </li>
+          <li>
+            <span id="setup-workspace"></span>
+            <form id="setup-workspace-form" hidden>
+              <label for="setup-folder" data-i18n="setup.folder">{{setup.folder}}</label>
+              <input id="setup-folder" required maxlength="1024" autocomplete="off" spellcheck="false" aria-describedby="setup-folder-help">
+              <p id="setup-folder-help" data-i18n="setup.folder_help">{{setup.folder_help}}</p>
+              <label for="setup-type" data-i18n="setup.workspace_type">{{setup.workspace_type}}</label>
+              <select id="setup-type"></select>
+              <button data-i18n="setup.create_workspace">{{setup.create_workspace}}</button>
+            </form>
+          </li>
+        </ol>
+        <p id="setup-message" role="status"></p>
+      </section>
+      <section aria-labelledby="telegram-title">
+        <h2 id="telegram-title" data-i18n="setup.telegram_title">{{setup.telegram_title}}</h2>
+        <p id="telegram-configured"></p>
+        <p id="telegram-notice" data-i18n="setup.telegram_notice">{{setup.telegram_notice}}</p>
+        <form id="telegram-setup" aria-describedby="telegram-notice">
+          <ol>
+            <li>
+              <label for="telegram-token" data-i18n="setup.telegram_token">{{setup.telegram_token}}</label>
+              <p data-i18n="setup.telegram_token_help">{{setup.telegram_token_help}}</p>
+              <input id="telegram-token" type="password" required maxlength="85" autocomplete="off" spellcheck="false">
+            </li>
+            <li>
+              <label for="telegram-users" data-i18n="setup.telegram_users">{{setup.telegram_users}}</label>
+              <p data-i18n="setup.telegram_users_help">{{setup.telegram_users_help}}</p>
+              <input id="telegram-users" required maxlength="4096" autocomplete="off" spellcheck="false">
+            </li>
+            <li>
+              <button id="telegram-check" type="button" disabled data-i18n="setup.telegram_check">{{setup.telegram_check}}</button>
+            </li>
+            <li id="telegram-confirm" hidden>
+              <label><input id="telegram-acknowledge" type="checkbox"> <span data-i18n="setup.telegram_acknowledge">{{setup.telegram_acknowledge}}</span></label>
+              <button id="telegram-save" disabled data-i18n="setup.telegram_save">{{setup.telegram_save}}</button>
+            </li>
+          </ol>
+        </form>
+        <p id="telegram-message" role="status"></p>
+      </section>
       <section>
         <label for="projects" data-i18n="panel.project">{{panel.project}}</label>
         <select id="projects" aria-describedby="project-path"></select>
@@ -34,6 +85,14 @@ HTML = localize_html("""<!doctype html>
           <div data-expert hidden>
             <label for="provider" data-i18n="panel.starting_agent">{{panel.starting_agent}}</label>
             <select id="provider"></select>
+            <div id="ollama-controls">
+              <button id="ollama-discover" type="button" data-i18n="setup.ollama_discover">{{setup.ollama_discover}}</button>
+              <div id="ollama-selection" hidden>
+                <label for="ollama-model" data-i18n="setup.ollama_model">{{setup.ollama_model}}</label>
+                <select id="ollama-model"></select>
+              </div>
+              <p id="ollama-message" role="status"></p>
+            </div>
           </div>
           <fieldset id="scope">
             <legend data-i18n="panel.job_kind">{{panel.job_kind}}</legend>
@@ -92,6 +151,8 @@ textarea { resize: vertical; }
 button { background: var(--accent); color: var(--on-accent); font-weight: 650; cursor: pointer; }
 #lock { background: transparent; color: var(--accent); }
 button:disabled { opacity: .6; cursor: wait; }
+#telegram-acknowledge { display: inline; width: auto; }
+#setup-workspace-form, #setup-verify { margin-top: .5rem; }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 p { margin: .5rem 0; color: var(--muted); }
 #notice, #queue-message, #quota-message { color: var(--attention); }
@@ -190,6 +251,162 @@ async function request(path, job) {
   return value;
 }
 
+let wizardSession = 0;
+let setupState;
+let telegramState;
+const workspaceForm = element('setup-workspace-form');
+const verifySetup = element('setup-verify');
+const telegramForm = element('telegram-setup');
+const telegramToken = element('telegram-token');
+const telegramUsers = element('telegram-users');
+const telegramConfirm = element('telegram-confirm');
+const telegramAcknowledged = element('telegram-acknowledge');
+const telegramCheck = element('telegram-check');
+const telegramSave = element('telegram-save');
+
+function renderWizards() {
+  if (setupState) {
+    element('setup-summary').textContent = t(setupState.ready ? 'setup.ready' : 'setup.pending');
+    element('setup-system').textContent = t(setupState.steps.system ? 'setup.system_ready' : 'setup.system_pending', {
+      platform: setupState.system.platform, version: setupState.system.python_version,
+    });
+    element('setup-providers').replaceChildren(...setupState.providers.map(provider => {
+      const name = provider.id === provider.kind || provider.id === 'ollama'
+        ? t('setup.provider.' + provider.kind)
+        : t('setup.provider.' + provider.kind) + ' (' + provider.id + ')';
+      return node('li', t('setup.provider_status', {name, status: t('setup.status.' + provider.state)}));
+    }));
+    element('setup-workspace').textContent = t(setupState.steps.workspace ? 'setup.workspace_ready' : 'setup.workspace_pending');
+    workspaceForm.hidden = setupState.steps.workspace || !setupState.workspace_available;
+    const types = element('setup-type');
+    const selection = types.value;
+    types.replaceChildren(...setupState.workspace_types.map(kind => new Option(t('setup.workspace.' + kind), kind)));
+    if (selection) types.value = selection;
+  }
+  if (telegramState) {
+    element('telegram-configured').textContent = t(telegramState.configured ? 'setup.telegram_ready' : 'setup.telegram_pending');
+  }
+}
+
+async function loadWizard(path, message, apply) {
+  const current = wizardSession;
+  try {
+    const state = await request(path);
+    if (current === wizardSession) {
+      apply(state);
+      renderWizards();
+    }
+  } catch (error) {
+    if (current === wizardSession) element(message).textContent = error.message;
+  }
+}
+
+verifySetup.addEventListener('click', async () => {
+  const current = wizardSession;
+  const message = element('setup-message');
+  verifySetup.disabled = true;
+  message.textContent = t('setup.checking_providers');
+  try {
+    const status = await request('/api/setup/status');
+    if (current !== wizardSession) return;
+    const providers = status.providers.filter(provider => provider.detected && provider.checkable).map(provider => provider.id);
+    const checked = providers.length ? await request('/api/setup/providers', {providers}) : status;
+    if (current !== wizardSession) return;
+    setupState = checked;
+    renderWizards();
+    message.textContent = setupState.verification_timed_out ? t('setup.provider_timeout') : '';
+  } catch (error) {
+    if (current === wizardSession) message.textContent = error.message;
+  } finally {
+    if (current === wizardSession) verifySetup.disabled = false;
+  }
+});
+
+workspaceForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const current = wizardSession;
+  const button = workspaceForm.querySelector('button');
+  const message = element('setup-message');
+  button.disabled = true;
+  try {
+    const result = await request('/api/setup/workspace', {
+      folder: element('setup-folder').value.trim(), workspace_type: element('setup-type').value,
+    });
+    if (current !== wizardSession) return;
+    const [{projects: updated}, state] = await Promise.all([request('/api/projects'), request('/api/setup/status')]);
+    if (current !== wizardSession) return;
+    setupState = state;
+    renderWizards();
+    setProjects(updated, result.workspace.id);
+    message.textContent = '';
+  } catch (error) {
+    if (current === wizardSession) message.textContent = error.message;
+  } finally {
+    if (current === wizardSession) button.disabled = false;
+  }
+});
+
+function resetTelegramConfirmation() {
+  telegramConfirm.hidden = true;
+  telegramAcknowledged.checked = false;
+  telegramSave.disabled = true;
+}
+
+telegramForm.addEventListener('input', event => {
+  if (event.target === telegramAcknowledged) {
+    telegramSave.disabled = !telegramAcknowledged.checked;
+  } else {
+    resetTelegramConfirmation();
+    element('telegram-message').textContent = '';
+  }
+});
+
+async function submitTelegram(save) {
+  if (telegramCheck.disabled || !telegramForm.reportValidity()
+      || (save && (telegramConfirm.hidden || !telegramAcknowledged.checked))) return;
+  const current = wizardSession;
+  const message = element('telegram-message');
+  const ids = telegramUsers.value.trim().split(/[\\s,]+/);
+  if (!ids.every(id => /^[0-9]+$/.test(id) && Number(id) > 0 && Number(id) < 2 ** 52)) {
+    message.textContent = t('error.setup_telegram_users');
+    return;
+  }
+  const body = {token: telegramToken.value, allowed_user_ids: ids.map(Number)};
+  if (save) body.acknowledged = true;
+  telegramCheck.disabled = telegramSave.disabled = true;
+  telegramToken.readOnly = telegramUsers.readOnly = telegramAcknowledged.disabled = true;
+  message.textContent = t(save ? 'setup.telegram_saving' : 'setup.telegram_checking');
+  try {
+    const state = await request('/api/setup/telegram/' + (save ? 'save' : 'check'), body);
+    if (current !== wizardSession) return;
+    telegramState = state;
+    renderWizards();
+    resetTelegramConfirmation();
+    if (save) telegramForm.reset();
+    else {
+      telegramConfirm.hidden = false;
+      telegramAcknowledged.disabled = false;
+      telegramAcknowledged.focus();
+    }
+    message.textContent = t(save ? 'setup.telegram_saved' : 'setup.telegram_connected');
+  } catch (error) {
+    if (current === wizardSession) {
+      resetTelegramConfirmation();
+      message.textContent = error.message;
+    }
+  } finally {
+    if (current === wizardSession) {
+      telegramToken.readOnly = telegramUsers.readOnly = telegramAcknowledged.disabled = telegramCheck.disabled = false;
+    }
+  }
+}
+
+telegramCheck.addEventListener('click', () => void submitTelegram(false));
+telegramForm.addEventListener('submit', event => {
+  event.preventDefault();
+  void submitTelegram(!telegramConfirm.hidden);
+});
+
 function localDate(value) {
   const time = value ? Date.parse(value) : NaN;
   return Number.isNaN(time) ? '' : panelLocale.date(time);
@@ -249,12 +466,82 @@ function render(state) {
   }
 }
 
+const ollamaDiscovery = element('ollama-discover');
+const ollamaSelection = element('ollama-selection');
+const ollamaModel = element('ollama-model');
+const ollamaMessage = element('ollama-message');
+let ollamaModels = [];
+let ollamaRequest = 0;
+
+function resetOllama() {
+  ollamaRequest++;
+  ollamaModels = [];
+  ollamaDiscovery.disabled = false;
+  ollamaSelection.hidden = true;
+  ollamaModel.replaceChildren();
+  ollamaMessage.textContent = '';
+}
+
+function renderOllama() {
+  const selection = ollamaModel.value;
+  const project = catalog.find(project => project.id === projects.value);
+  const options = [new Option(t('setup.ollama_select'), '')];
+  for (const model of ollamaModels) {
+    const details = [];
+    if (model.estimated_memory_gb != null) {
+      const size = Math.round(model.estimated_memory_gb * 100) / 100;
+      details.push(t('setup.ollama_memory', {size: panelLocale.number(size)}));
+    }
+    if (model.fits_ram == null) details.push(t('setup.ollama_fit_unknown'));
+    const providers = model.providers.filter(name => project?.providers.includes(name));
+    if (model.fits_ram === false || !providers.length) {
+      details.push(t(model.fits_ram === false ? 'setup.ollama_over_budget' : 'setup.ollama_unconfigured'));
+      const option = new Option([model.name, ...details].join(' · '), '');
+      option.disabled = true;
+      options.push(option);
+      continue;
+    }
+    for (const name of providers) {
+      options.push(new Option([model.name, ...details, name].join(' · '), name));
+    }
+  }
+  ollamaModel.replaceChildren(...options);
+  if (selection && options.some(option => option.value === selection)) ollamaModel.value = selection;
+  ollamaSelection.hidden = !ollamaModels.length;
+}
+
+ollamaDiscovery.addEventListener('click', async () => {
+  resetOllama();
+  const current = ollamaRequest;
+  const query = provider.value.startsWith('local-') ? '?provider=' + encodeURIComponent(provider.value) : '';
+  ollamaDiscovery.disabled = true;
+  ollamaMessage.textContent = t('setup.ollama_loading');
+  try {
+    const data = await request('/api/setup/ollama/models' + query);
+    if (current !== ollamaRequest) return;
+    ollamaModels = data.models;
+    renderOllama();
+    ollamaMessage.textContent = ollamaModels.length ? '' : t('setup.ollama_empty');
+  } catch (error) {
+    if (current === ollamaRequest) ollamaMessage.textContent = error.message;
+  } finally {
+    if (current === ollamaRequest) ollamaDiscovery.disabled = false;
+  }
+});
+ollamaModel.addEventListener('change', () => { provider.value = ollamaModel.value; });
+provider.addEventListener('change', resetOllama);
+
 function selectedScope() {
   return scopeInputs.find(input => input.checked)?.value || 'read_only';
 }
 
 function showScope() {
   const writes = selectedScope() === 'workspace_write';
+  element('ollama-controls').hidden = writes;
+  if (writes && ollamaModel.value) {
+    provider.value = '';
+    resetOllama();
+  }
   element('read-help').hidden = writes;
   element('write-help').hidden = !writes;
   prompt.placeholder = t(writes ? 'panel.write_prompt' : 'panel.project_prompt');
@@ -414,11 +701,20 @@ function selectProject() {
   queueMessage.textContent = '';
   const project = catalog.find(project => project.id === projects.value);
   element('project-path').textContent = project?.path || t('panel.empty_projects');
+  resetOllama();
   provider.replaceChildren(new Option(t('workflow.auto'), ''),
     ...(project?.providers || []).map(name => new Option(name, name)));
   queue.hidden = !project;
   projects.disabled = !project;
   refresh(++generation);
+}
+
+function setProjects(items, selection) {
+  catalog = items;
+  projects.replaceChildren(...(catalog.length
+    ? catalog.map(project => new Option(project.name, project.id)) : [new Option(t('panel.no_projects'), '')]));
+  if (selection) projects.value = selection;
+  selectProject();
 }
 
 async function unlockPanel(accessKey) {
@@ -428,15 +724,20 @@ async function unlockPanel(accessKey) {
   try {
     const data = await request('/api/projects');
     panelLocale.apply(await request('/api/ui/preferences'));
-    catalog = data.projects;
     storedKey(token);
-    projects.replaceChildren(...(catalog.length
-      ? catalog.map(project => new Option(project.name, project.id)) : [new Option(t('panel.no_projects'), '')]));
     unlock.hidden = true;
     panel.hidden = false;
     lock.hidden = false;
     notice.textContent = '';
-    selectProject();
+    setProjects(data.projects);
+    verifySetup.disabled = telegramCheck.disabled = true;
+    const current = wizardSession;
+    void loadWizard('/api/setup/status', 'setup-message', state => { setupState = state; }).finally(() => {
+      if (current === wizardSession) verifySetup.disabled = false;
+    });
+    void loadWizard('/api/setup/telegram/status', 'telegram-message', state => { telegramState = state; }).finally(() => {
+      if (current === wizardSession) telegramCheck.disabled = false;
+    });
     void panelUpdates.start(request);
   } catch (error) {
     token = '';
@@ -453,11 +754,10 @@ unlock.addEventListener('submit', event => {
   void unlockPanel(key.value.trim());
 });
 
-const previousKey = storedKey();
-if (/^[a-f0-9]{64}$/.test(previousKey)) void unlockPanel(previousKey);
-
 function redrawPreferences() {
   clearTimeout(timer);
+  renderWizards();
+  renderOllama();
   if (provider.options.length) provider.options[0].textContent = t('workflow.auto');
   if (!catalog.length) {
     projects.options[0].textContent = t('panel.no_projects');
@@ -484,6 +784,8 @@ window.addEventListener('pageshow', event => {
 lock.addEventListener('click', () => {
   clearTimeout(timer);
   generation++;
+  wizardSession++;
+  resetOllama();
   token = '';
   panelUpdates.reset();
   storedKey('');
@@ -496,6 +798,15 @@ lock.addEventListener('click', () => {
                       element('project-expert'), notice, queueMessage, quotaMessage, deliverables,
                       deliverableMessage]) item.replaceChildren();
   prompt.value = '';
+  setupState = telegramState = undefined;
+  workspaceForm.reset();
+  workspaceForm.hidden = true;
+  workspaceForm.querySelector('button').disabled = false;
+  telegramForm.reset();
+  telegramToken.readOnly = telegramUsers.readOnly = telegramAcknowledged.disabled = false;
+  resetTelegramConfirmation();
+  for (const id of ['setup-summary', 'setup-system', 'setup-providers', 'setup-workspace', 'setup-message',
+                    'telegram-configured', 'telegram-message']) element(id).replaceChildren();
   panel.hidden = true;
   lock.hidden = true;
   unlock.hidden = false;
@@ -547,6 +858,8 @@ queue.addEventListener('submit', async event => {
   }
 });
 for (const input of scopeInputs) input.addEventListener('change', showScope);
+const previousKey = storedKey();
+if (/^[a-f0-9]{64}$/.test(previousKey)) void unlockPanel(previousKey);
 """.encode("utf-8")
 
 WORK_ATTRIBUTION_JS = """

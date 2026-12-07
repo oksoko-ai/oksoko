@@ -273,3 +273,135 @@ assert isinstance(get_platform(), WindowsPlatform)
         self.assertEqual(fd, 99)
         self.assertEqual(pinned_calls, [(target.parent, {"ancestor_only": True})])
         self.assertEqual(leaf_acl_calls, [(42, {})])
+
+    def test_windows_update_attempt_pid_uses_managed_job_without_getsid(self) -> None:
+        from oksoko import store as store_module
+        from oksoko.models import Mode, Role, TaskStatus
+        from oksoko.store import StateStore, StoreError
+
+        db_path = self.root / "state.db"
+        project_dir = self.root / "project"
+        project_dir.mkdir()
+        store = StateStore(db_path)
+        project = store.register_project(project_dir, allowed_providers=["codex"])
+        session = store.create_director_session(project.project_id, "codex", Mode.SOLO)
+        task, _ = store.create_task(
+            project_id=project.project_id,
+            session_id=session.session_id,
+            director_provider="codex",
+            assigned_provider="codex",
+            role=Role.DIRECTOR,
+            mode=Mode.SOLO,
+            description="inspect",
+            working_dir=str(project_dir),
+            idempotency_key="win-job-pid",
+        )
+        store.transition_task(
+            task.task_id,
+            TaskStatus.RUNNING,
+            expected_session_id=session.session_id,
+            expected_fencing_token=session.fencing_token,
+        )
+        attempt_id = store.record_attempt_start(task.task_id, session.session_id, "codex", 1, None)
+
+        fake_platform = WindowsPlatform()
+        fake_platform._jobs[4321] = ("windows:filetime:999", object())
+        with patch.object(store_module, "get_platform", return_value=fake_platform), \
+                patch.object(fake_platform, "process_start_id", return_value="windows:filetime:999"), \
+                patch.object(fake_platform, "lstat", side_effect=Path.lstat), \
+                patch.object(fake_platform, "verify_owned_path", return_value=True), \
+                patch.object(os, "getsid", side_effect=AttributeError("no getsid on Windows"), create=True):
+            # Unattached PID must fail closed with StoreError (never AttributeError).
+            with self.assertRaises(StoreError):
+                store.update_attempt_pid(attempt_id, 9999, pgid=9999)
+            # Attached managed Job Object PID succeeds.
+            store.update_attempt_pid(attempt_id, 4321, pgid=4321)
+
+        with patch.object(store_module, "get_platform", return_value=fake_platform), \
+                patch.object(fake_platform, "lstat", side_effect=Path.lstat), \
+                patch.object(fake_platform, "verify_owned_path", return_value=True):
+            conn = store._connect()
+            try:
+                row = conn.execute(
+                    "SELECT pid, pgid, process_start_id FROM attempts WHERE attempt_id = ?",
+                    (attempt_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+        self.assertEqual((row["pid"], row["pgid"], row["process_start_id"]), (4321, 4321, "windows:filetime:999"))
+
+    def test_windows_pinned_path_share_delete_applies_only_to_leaf(self) -> None:
+        from oksoko import _windows
+
+        target = self.root / "state.db-wal"
+        target.write_bytes(b"wal")
+        share_modes: list[tuple[str, int]] = []
+
+        def fake_kernel(name: str, _result, *_arguments):
+            if name == "CreateFileW":
+                def create_file(entry_path, _access, share_mode, *_rest):
+                    share_modes.append((str(entry_path), int(share_mode)))
+                    return 77
+                return create_file
+            if name == "GetFileInformationByHandleEx":
+                def get_info(_handle, _info_class, attributes, _size):
+                    attributes[0] = 0
+                    return 1
+                return get_info
+            if name == "CloseHandle":
+                return lambda _handle: 1
+            raise AssertionError(name)
+
+        with patch.object(_windows, "kernel", side_effect=fake_kernel), \
+                patch.object(_windows, "_private_acl", return_value=b"acl"), \
+                patch("oksoko.platform.get_platform", return_value=self.platform), \
+                patch.object(self.platform, "canonical_state_path", side_effect=lambda p: p), \
+                patch.object(self.platform, "lstat", side_effect=Path.lstat):
+            acl = _windows.verified_acl(target, share_delete=True)
+
+        self.assertEqual(acl, b"acl")
+        self.assertTrue(len(share_modes) >= 2)
+        for entry_path, mode in share_modes[:-1]:
+            self.assertEqual(mode, 3, f"ancestor {entry_path} must not allow FILE_SHARE_DELETE")
+        self.assertEqual(share_modes[-1], (str(target), 7))
+
+    def test_windows_store_connect_handles_transient_wal_sidecar_and_rejects_unsafe_wal(self) -> None:
+        from oksoko import store as store_module
+        from oksoko.store import StateStore, StoreError
+
+        db_path = self.root / "state.db"
+        store = StateStore(db_path)
+        wal_path = db_path.with_name("state.db-wal")
+        wal_path.write_bytes(b"wal")
+
+        calls: list[tuple[str, bool]] = []
+
+        def verify_sidecar_unlinked(path: Path, info: os.stat_result, *, share_delete: bool = False) -> bool:
+            calls.append((path.name, share_delete))
+            if path == wal_path:
+                # Simulate SQLite checkpoint unlinking state.db-wal mid-verification.
+                wal_path.unlink(missing_ok=True)
+                return False
+            return True
+
+        fake_platform = WindowsPlatform()
+        with patch.object(store_module, "get_platform", return_value=fake_platform), \
+                patch.object(fake_platform, "lstat", side_effect=Path.lstat), \
+                patch.object(fake_platform, "verify_owned_path", side_effect=verify_sidecar_unlinked):
+            conn = store._connect()
+            conn.close()
+
+        self.assertIn(("state.db", False), calls)
+        self.assertIn(("state.db-wal", True), calls)
+
+        # A persistent WAL sidecar that fails ACL verification must still fail closed.
+        wal_path.write_bytes(b"unsafe-wal")
+
+        def reject_wal(path: Path, info: os.stat_result, *, share_delete: bool = False) -> bool:
+            return path != wal_path
+
+        with patch.object(store_module, "get_platform", return_value=fake_platform), \
+                patch.object(fake_platform, "lstat", side_effect=Path.lstat), \
+                patch.object(fake_platform, "verify_owned_path", side_effect=reject_wal):
+            with self.assertRaises(StoreError):
+                store._connect()

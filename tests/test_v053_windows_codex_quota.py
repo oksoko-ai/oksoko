@@ -129,7 +129,8 @@ class TestLocalCodexAppServer(unittest.TestCase):
             children = []
 
             def launch(argv, **kwargs):
-                self.assertEqual(argv, [sys.executable, "app-server"])
+                if argv != [sys.executable, "app-server"]:
+                    return real_popen(argv, **kwargs)
                 if os.name == "nt":
                     self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NEW_PROCESS_GROUP)
                 else:
