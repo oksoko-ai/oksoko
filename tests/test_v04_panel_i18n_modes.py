@@ -24,12 +24,14 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
+from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
 from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler
+from oksoko.web_ui import PANEL_ASSETS
 from oksoko.work import WorkService
 
 
@@ -511,13 +513,18 @@ class PanelI18nModesTests(unittest.TestCase):
         self.assertEqual(payload["error"], get_catalog("en")["error.invalid_language"])
 
     def test_both_assets_have_preference_controls_and_expert_elements(self):
-        for path in ("/", "/projects"):
+        for path, legacy in (("/", CHAT_ASSETS), ("/projects", PANEL_ASSETS)):
             with self.subTest(path=path):
-                status, page, _ = self.request("GET", path, auth=False)
+                status, page, _ = self.request("GET", path, auth=False, lang="tr")
                 self.assertEqual(status, 200)
                 markup = AssetMarkup(page).elements
                 self.assertIn({"lang": "tr"}, markup)
-                self.assertIn({"src": "/panel-i18n.js", "defer": None}, markup)
-                self.assertTrue({"panel-language", "panel-mode"} <= {attrs.get("id") for attrs in markup})
-                self.assertTrue(any("data-expert" in attrs and "hidden" in attrs for attrs in markup))
+                self.assertIn({"type": "module", "src": "/app/js/app.js"}, markup)
                 self.assertNotIn(b"{{", page)
+                legacy_markup = AssetMarkup(legacy["/"][0]).elements
+                self.assertIn({"src": "/panel-i18n.js", "defer": None}, legacy_markup)
+                self.assertTrue({"panel-language", "panel-mode"} <= {attrs.get("id") for attrs in legacy_markup})
+                self.assertTrue(any("data-expert" in attrs and "hidden" in attrs for attrs in legacy_markup))
+        status, settings, _ = self.request("GET", "/app/js/views/settings.js", auth=False)
+        self.assertEqual(status, 200)
+        self.assertIn(b"ctx.preferences({lang: lang.value, mode: mode.value})", settings)

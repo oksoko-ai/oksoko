@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from oksoko import __version__
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.context import NativeContext, ProviderContextError
 from oksoko.adapters.fake import FakeAdapter
@@ -213,7 +214,7 @@ class SecurityDocumentationTests(unittest.TestCase):
         security = (root / "docs" / "SECURITY.md").read_text(encoding="utf-8")
         self.assertIn("Windows x86_64", limitations)
         self.assertNotIn("Windows is not targeted", limitations)
-        for expected in ("v0.5.5", "Panel and Telegram Mini App", "127.0.0.1", "outbound HTTPS long polling", "initData"):
+        for expected in (f"v{__version__}", "Panel and Telegram Mini App", "127.0.0.1", "outbound HTTPS long polling", "initData"):
             self.assertIn(expected, security)
         for stale in ("No TCP/HTTP server is started", "Future Telegram Bot", "Future Native Web UI"):
             self.assertNotIn(stale, security)

@@ -61,12 +61,14 @@ class WebConversationsTests(unittest.TestCase):
                 thread.join()
 
     @staticmethod
-    def request(server, method, path, body=None, *, auth=True, origin=None):
+    def request(server, method, path, body=None, *, auth=True, origin=None, lang=None):
         headers = {}
         if auth:
             headers["Authorization"] = f"Bearer {server.token}"
         if method == "POST":
             headers.update({"Content-Type": "application/json", "Origin": origin or server.origin})
+        if lang is not None:
+            headers["Accept-Language"] = lang
         with_client = http.client.HTTPConnection(*server.server_address, timeout=15)
         try:
             with_client.request(method, path, body=json.dumps(body) if body is not None else None, headers=headers)
@@ -122,6 +124,14 @@ class WebConversationsTests(unittest.TestCase):
             self.assertEqual(png[25], 6)
             asset = Path(__file__).parents[1] / "src/oksoko/assets/oksoko-symbol-transparent.png"
             self.assertEqual(hashlib.sha256(png).digest(), hashlib.sha256(asset.read_bytes()).digest())
+            status, ico, headers = self.request(server, "GET", "/favicon.ico", auth=False)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Content-Type"], "image/x-icon")
+            self.assertEqual(ico[:4], b"\x00\x00\x01\x00")
+            status, touch, headers = self.request(server, "GET", "/apple-touch-icon.png", auth=False)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["Content-Type"], "image/png")
+            self.assertEqual(touch[:8], b"\x89PNG\r\n\x1a\n")
             self.assertEqual(self.request(server, "GET", "/projects", auth=False)[0], 200)
 
     def test_chat_context_history_and_retry_without_a_user_project(self) -> None:
@@ -282,10 +292,12 @@ class WebConversationsTests(unittest.TestCase):
         ))
         self.engine.store.save_quota_snapshot(QuotaSnapshot("outside-allowlist", Availability.AVAILABLE))
         with self.serve(self.engine) as server:
-            status, page, _ = self.request(server, "GET", "/projects", auth=False)
+            status, page, _ = self.request(server, "GET", "/projects", auth=False, lang="tr")
             self.assertEqual(status, 200)
             self.assertIn('lang="tr"', page.decode("utf-8"))
-            self.assertIn("Ajan kotaları", page.decode("utf-8"))
+            status, agents, _ = self.request(server, "GET", "/app/js/views/agents.js", auth=False)
+            self.assertEqual(status, 200)
+            self.assertIn(b"quotaRing(remaining,", agents)
             self.assertEqual(self.request(server, "GET", "/api/projects")[1], {"projects": []})
             self.assertEqual(self.request(server, "GET", "/api/quota", auth=False)[0], 401)
             self.assertEqual(self.request(server, "POST", "/api/quota", {}, auth=False)[0], 401)

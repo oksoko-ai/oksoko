@@ -253,10 +253,10 @@ def _read_snapshot(state_dir: Path, name: str) -> object:
 
 def _ttl_seconds() -> int:
     try:
-        ttl = int(os.environ.get("OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS", "300"))
+        ttl = int(os.environ.get("OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS", "1800"))
     except ValueError:
-        return 300
-    return ttl if 60 <= ttl <= 1800 else 300
+        return 1800
+    return ttl if 60 <= ttl <= 1800 else 1800
 
 
 def read_quota(state_dir: Path, profile: AgentProfile, *, now: datetime | None = None) -> QuotaSnapshot:

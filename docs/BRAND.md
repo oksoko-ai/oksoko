@@ -18,9 +18,18 @@ Note: Oksoko's visual identity is strictly the mythical multi-headed eagle, not 
 
 ## Visual Identity
 
-The approved symbol and wordmark use three stylized eagle heads in deep petrol blue (`#063849`) rising from a copper taper (`#A46442`). The full-background versions use cream (`#FBF6ED`), and the [transparent symbol](../src/oksoko/assets/oksoko-symbol-transparent.png) is used in the web panel and browser tab.
+The approved square symbol and lockup (`v3`, clearly separated copper quill base) use three stylized eagle-head feathers in deep petrol blue (`#063849`) rising above a bold copper quill base (`#A46442`). Full-background versions use warm cream (`#FBF6ED`), and dark-background versions invert the feathers to cream (`#FBF6ED`) with warm copper (`#C9825A`).
 
-The conversation and project screens share the palette. The light theme uses cream for the page and petrol blue for primary controls. The dark theme uses petrol-derived shades throughout, including the conversation header, and lightens the transparent symbol for visibility. Copper accents mark focus and actions that need attention.
+Canonical vector files in [`docs/brand/`](brand/):
+- [`oksoko-symbol.svg`](brand/oksoko-symbol.svg) / [`oksoko-symbol-transparent.svg`](brand/oksoko-symbol-transparent.svg) / [`oksoko-symbol-dark-bg.svg`](brand/oksoko-symbol-dark-bg.svg)
+- [`oksoko-lockup.svg`](brand/oksoko-lockup.svg) / [`oksoko-lockup-transparent.svg`](brand/oksoko-lockup-transparent.svg) / [`oksoko-lockup-dark-bg.svg`](brand/oksoko-lockup-dark-bg.svg)
+
+Packaged runtime assets in `src/oksoko/assets/`:
+- [`oksoko-symbol-transparent.png`](../src/oksoko/assets/oksoko-symbol-transparent.png) (web panel and browser tab icon)
+- [`favicon.ico`](../src/oksoko/assets/favicon.ico) (multi-resolution `16×16`, `32×32`, `48×48` browser favicon)
+- [`apple-touch-icon.png`](../src/oksoko/assets/apple-touch-icon.png) (`180×180` iOS / Safari touch icon)
+
+The conversation and project screens share the palette. The light theme uses cream for the page and petrol blue for primary controls. The dark theme uses petrol-derived shades throughout, including the conversation header, and adapts the vector logo for contrast. Copper accents mark focus and actions that need attention.
 
 The earlier circular design used charcoal (`#16191d`), gold (`#e0a83c`), and teal (`#1fb5b0`). Its SVGs are retained in [`docs/brand/`](brand/).
 

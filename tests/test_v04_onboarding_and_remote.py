@@ -29,6 +29,7 @@ from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_
 from oksoko.core import OksokoEngine
 from oksoko.models import WorkspaceType, utc_now_iso
 from oksoko.observability import EVENT_CATALOG
+from oksoko.onboarding import VERIFICATION_TTL
 from oksoko.panel_i18n import check_catalogs, get_catalog
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler, validate_remote_origin
 from oksoko.work import WorkService
@@ -502,7 +503,7 @@ class OnboardingTests(PanelHarness):
             self.verify("fixture")
             plan = self.plan(body)
         approval = {"plan": body, "digest": plan["digest"], "approved": True}
-        with (patch("oksoko.onboarding.time.monotonic", return_value=300),
+        with (patch("oksoko.onboarding.time.monotonic", return_value=VERIFICATION_TTL + 1),
               patch.object(self.adapter, "discover") as discovery):
             self.assertEqual(self.plan(body)["blockers"][0]["reason"], "verification_stale")
             self.assertEqual(self.request("POST", COMPLETE, approval)[0], 409)

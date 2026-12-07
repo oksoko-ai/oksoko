@@ -2,6 +2,17 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.7]
+
+- **Unified Modern Web Panel & Zero-Terminal Experience:**
+  - Replace the split `/` + `/projects` UIs with a single modular, zero-dependency ES-module SPA (`src/oksoko/ui/static/`) featuring the "Oksoko Warm Command" Petrol/Cream/Copper design system, explicit Light/Dark theme switcher (WCAG AA >= 4.5:1 verified), clean sans-serif typography, integrated left-rail Recent Chats, first-class Agent & Quota cards with circular SVG quota rings, 3-step First-Run Setup modal, and mobile bottom navigation.
+  - Enforce the **Zero-Terminal Rule** across both AI-chat onboarding (`AI_INSTALL.md`, `skills/oksoko/SKILL.md`) and the Web Panel (`src/oksoko/auth_flow.py`, `src/oksoko/auth_broker.py`): one-click official CLI OAuth sign-in relay (domain-pinned HTTPS URL + device code), one-click 24h billing acknowledgement (`paid_api` fail-closed), one-click isolated `0700` clean profile creation, 8-char single-use device pairing codes (`oksoko web --pair` & `oksoko web pair`), 7-day hashed persistent panel sessions, and 24-hour persistent agent verification.
+  - Add in-panel **Runtime Settings** (`GET/POST /api/settings/runtime`: `auto_failover`, `auto_resume_default`, cross-account failover, hard quota guard, reserves, timeouts, parallel workers, `agy_model`), per-agent **Pause / Enable** toggles, task **Cancel / Resume** routes, `PanelServer.allow_reuse_address = True`, and 30-minute default Claude `statusLine` freshness (`1800s`).
+- **Zero-Friction Telegram Pairing & Refreshed Mini App:**
+  - Replace the manual numeric-ID Telegram form with a guided `@BotFather` + QR / `t.me/<bot>?start=<code>` pairing wizard (`src/oksoko/telegram_pairing.py`), live test message ping, single-poller lock coordination, and bot service controls; refresh the Telegram Mini App (`src/oksoko/telegram_miniapp.py`) with Oksoko tokens, filter tabs (`Tümü` / `Kotalar` / `İşler`), and color-coded quota bars.
+- **Windows Issue #16 Fix:**
+  - Replace the POSIX-only `st_mode` write-bit check in `auth_profiles.validate_config_root` with Win32 ACL verification on Windows so `oksoko agents profile-add` and panel clean-profile creation work natively on Windows, accept strictly read-only ACEs for the machine-local `CodexSandboxUsers` group (verified via `LookupAccountNameW` + `EqualSid`), and read non-secret provider config files with `private=False` integrity checks (`tests/test_v057_windows_issue16.py` wired into Windows CI) (#16).
+
 ## [0.5.6]
 
 - Fix Antigravity (`agy`) quota routing when `model=default` and epoch-0 (`1970-01-01T00:00:00Z`) placeholder pools appear, so `MAX_QUOTA` uses real `agy` pool telemetry rather than falling back to provider priority, and display the last stale Claude statusLine reading with age in `oksoko quota` while keeping routing fail-closed (#15).

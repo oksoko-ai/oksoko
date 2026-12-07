@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import codecs
+import hashlib
 import hmac
 import html
+import http.client
 import http.server
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
+import stat
 import tempfile
 import threading
+import time
 import uuid
 import webbrowser
 from collections import Counter, deque
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -25,8 +31,10 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from oksoko.adapters.local_openai import (
     DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
 )
+from oksoko.auth_flow import AuthFlowError, AuthFlowService, FLOW_ID, acknowledge_profile_billing, create_clean_profile
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
+from oksoko.config import GlobalConfig, load_global_config, save_global_config
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
 from oksoko.core import (
     BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, SubtaskSpec,
@@ -42,10 +50,13 @@ from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
     normalize_language, normalize_ui_mode, translate, translate_service_text,
 )
-from oksoko.security import redact_data, redact_secrets, sanitize_persisted_text
-from oksoko.setup_wizard import SetupError, SetupWizard, TelegramSetupWizard
+from oksoko.platform import UnsafePathError, get_platform
+from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
+from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
 from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
+from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
+from oksoko.ui.assets import load_asset, render_index_html
 from oksoko.web_ui import PANEL_ASSETS
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, team_work_summary
 from oksoko.work_execution import work_providers
@@ -85,10 +96,45 @@ PROVIDER_REFUSAL_KEYS = {
 CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})(/messages|/work)?")
 WORK_PATH = re.compile(r"/api/work/([0-9a-f]{32})(/(?:cancel|resume|approve|review|share|share/confirm))?")
 TRACE_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/trace")
+TASK_CONTROL_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/(cancel|resume)")
+SIGNIN_PATH = "/api/agents/signin"
+SIGNIN_FLOW_PATH = re.compile(r"/api/agents/signin/([^/]+)(/code)?")
+AGENT_TOGGLE_PATH = re.compile(r"/api/agents/([^/]+)/toggle")
+RUNTIME_SETTINGS_PATH = "/api/settings/runtime"
+ADAPTER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+RUNTIME_SETTINGS_BOOL_KEYS = frozenset({
+    "auto_failover",
+    "auto_resume_default",
+    "cross_account_failover",
+    "route_named_accounts",
+})
+RUNTIME_SETTINGS_KEYS = frozenset({
+    *RUNTIME_SETTINGS_BOOL_KEYS,
+    "hard_quota_threshold_pct",
+    "disabled_adapters",
+    "quota_reserves",
+    "default_timeout_seconds",
+    "max_parallel_workers",
+    "max_parallel_workers_per_pool",
+    "max_retries",
+    "agy_model",
+    "proactive_warn_pct",
+    "proactive_handover_pct",
+    "routing_policy",
+})
+VALID_ROUTING_POLICIES = frozenset(policy.value for policy in RoutingPolicy)
+ACCESS_PATHS = {"/api/access/pair-code", "/api/access/pair", "/api/auth/session", "/api/auth/logout"}
+SESSION_COOKIE = "oksoko_session"
+SESSION_TTL = 7 * 24 * 60 * 60
+PAIR_TTL = 300
+PAIR_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+PAIR_CODE = re.compile(rf"[{PAIR_ALPHABET}]{{4}}-?[{PAIR_ALPHABET}]{{4}}")
 DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?")
 DELIVERABLE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/preview")
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
+FAVICON_PATH = Path(__file__).with_name("assets") / "favicon.ico"
+APPLE_TOUCH_ICON_PATH = Path(__file__).with_name("assets") / "apple-touch-icon.png"
 ONBOARDING_PATHS = {"/api/onboarding/status", "/api/onboarding/verify", "/api/onboarding/plan", "/api/onboarding/complete"}
 OLLAMA_MODELS_PATH = "/api/setup/ollama/models"
 SETUP_PATHS = {
@@ -96,6 +142,9 @@ SETUP_PATHS = {
     "/api/setup/status", "/api/setup/providers", "/api/setup/workspace",
     "/api/setup/telegram/status", "/api/setup/telegram/check", "/api/setup/telegram/save",
 }
+TELEGRAM_API = "/api/telegram/"
+TELEGRAM_PAIRING_PATH = re.compile(TELEGRAM_API + r"pairings/([A-Za-z0-9_-]{24})(/confirm)?")
+TELEGRAM_MEMBER_PATH = re.compile(TELEGRAM_API + r"members/([0-9a-f]{64})")
 # Exact lowercase https://host[:port]; no path, query, userinfo, wildcard or escape.
 REMOTE_ORIGIN = re.compile(r"https://([a-z0-9.-]{1,253}|\[[0-9a-f:.]{2,45}\])(?::([0-9]{1,5}))?")
 # Private DNS suffixes accepted for an opt-in remote gateway origin. Public names
@@ -112,6 +161,151 @@ class RequestError(Exception):
         super().__init__(key)
         self.status = status
         self.values = values
+
+
+class AccessPairingManager:
+    """One live code and a server-wide rolling attempt budget."""
+
+    def __init__(self, *, clock=time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._code: str | None = None
+        self._deadline = 0.0
+        self._attempts: deque[float] = deque()
+
+    def mint(self) -> dict[str, str]:
+        with self._lock:
+            raw = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(8))
+            self._code = f"{raw[:4]}-{raw[4:]}"
+            self._deadline = self._clock() + PAIR_TTL
+            expires = datetime.fromtimestamp(time.time() + PAIR_TTL, timezone.utc).isoformat()
+            return {"code": self._code, "expires_at": expires}
+
+    def exchange(self, code: str) -> bool:
+        with self._lock:
+            now = self._clock()
+            while self._attempts and now - self._attempts[0] >= PAIR_TTL:
+                self._attempts.popleft()
+            if self._code is None or now >= self._deadline:
+                self._code = None
+                return False
+            if len(self._attempts) >= 5:
+                raise RequestError(429, "error.rejected")
+            self._attempts.append(now)
+            candidate = code.upper() if len(code) in (8, 9) and code.isascii() else "---------"
+            if len(candidate) == 8:
+                candidate = f"{candidate[:4]}-{candidate[4:]}"
+            if not hmac.compare_digest(self._code, candidate):
+                return False
+            self._code = None
+            return True
+
+
+class _PanelSessions:
+    def __init__(self, state_path: Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._path = state_path
+        self._sessions: dict[str, tuple[str, str, float]] = {}
+        if self._path is not None:
+            self._load()
+
+    @staticmethod
+    def _digest(key: str) -> str:
+        return hashlib.sha256(key.encode("ascii")).hexdigest()
+
+    def _load(self) -> None:
+        assert self._path is not None
+        platform = get_platform()
+        try:
+            fd = platform.open_nofollow(self._path, os.O_RDONLY)
+        except (FileNotFoundError, OSError, UnsafePathError):
+            return
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return
+            if not platform.verify_private_path(self._path, info, 0, mode_mask=0o077):
+                return
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                raw = json.loads(handle.read(65536))
+            fd = -1
+        except (OSError, ValueError, UnsafePathError):
+            return
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if not isinstance(raw, dict):
+            return
+        now = time.time()
+        loaded: dict[str, tuple[str, str, float]] = {}
+        for digest, entry in raw.items():
+            if not isinstance(digest, str) or len(digest) != 64 or not isinstance(entry, dict):
+                continue
+            origin, csrf, exp = entry.get("origin"), entry.get("csrf"), entry.get("expires_at")
+            if isinstance(origin, str) and isinstance(csrf, str) and isinstance(exp, (int, float)) and exp > now:
+                loaded[digest] = (origin, csrf, float(exp))
+                if len(loaded) >= 64:
+                    break
+        self._sessions = loaded
+
+    def _save(self) -> None:
+        if self._path is None:
+            return
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                digest: {"origin": origin, "csrf": csrf, "expires_at": exp}
+                for digest, (origin, csrf, exp) in self._sessions.items()
+            }
+            fd, tmp_name = tempfile.mkstemp(prefix=".panel-sessions-", dir=str(self._path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp_name, self._path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
+
+    def issue(self, origin: str) -> tuple[str, str]:
+        key, csrf = secrets.token_hex(32), secrets.token_hex(32)
+        digest = self._digest(key)
+        with self._lock:
+            now = time.time()
+            self._sessions = {k: v for k, v in self._sessions.items() if v[2] > now}
+            if len(self._sessions) >= 64:
+                del self._sessions[next(iter(self._sessions))]
+            self._sessions[digest] = (origin, csrf, now + SESSION_TTL)
+            self._save()
+        return key, csrf
+
+    def csrf(self, key: str, origin: str) -> str | None:
+        if not key:
+            return None
+        digest = self._digest(key)
+        with self._lock:
+            session = self._sessions.get(digest)
+            if session is not None and session[0] == origin and time.time() < session[2]:
+                return session[1]
+        return None
+
+    def revoke(self, key: str, origin: str) -> None:
+        if not key:
+            return
+        digest = self._digest(key)
+        with self._lock:
+            session = self._sessions.get(digest)
+            if session is not None and session[0] == origin:
+                del self._sessions[digest]
+                self._save()
 
 
 def validate_remote_origin(value: object) -> tuple[str, str]:
@@ -400,8 +594,11 @@ class PanelJobs:
 
     def quota_state(
         self, project: ProjectRecord | None = None, *, refresh: bool = False, expert: bool = False,
+        provider_names: list[str] | None = None,
     ) -> dict[str, Any]:
-        providers = _project_providers(project) if project else work_providers(self.engine)
+        providers = provider_names if provider_names is not None else (
+            _project_providers(project) if project else work_providers(self.engine)
+        )
         if refresh:
             if not self.quota_refresh.acquire(blocking=False):
                 raise RequestError(409, "error.quota_busy")
@@ -480,6 +677,98 @@ def _json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _runtime_settings_payload(config: GlobalConfig) -> dict[str, Any]:
+    return {
+        "auto_failover": bool(config.auto_failover),
+        "auto_resume_default": bool(config.auto_resume_default),
+        "cross_account_failover": bool(config.cross_account_failover),
+        "route_named_accounts": bool(config.route_named_accounts),
+        "hard_quota_threshold_pct": config.hard_quota_threshold_pct,
+        "disabled_adapters": list(config.disabled_adapters),
+        "quota_reserves": {str(k): float(v) for k, v in config.quota_reserves.items()},
+        "default_timeout_seconds": int(config.default_timeout_seconds),
+        "max_parallel_workers": int(config.max_parallel_workers),
+        "max_parallel_workers_per_pool": int(config.max_parallel_workers_per_pool),
+        "max_retries": int(config.max_retries),
+        "agy_model": str(config.agy_model),
+        "proactive_warn_pct": float(config.proactive_warn_pct),
+        "proactive_handover_pct": float(config.proactive_handover_pct),
+        "routing_policy": str(config.routing_policy),
+    }
+
+
+def _validate_runtime_settings_patch(data: dict[str, Any]) -> dict[str, Any]:
+    if not data or (data.keys() - RUNTIME_SETTINGS_KEYS):
+        raise RequestError(400, "error.json")
+    updates: dict[str, Any] = {}
+    for key, value in data.items():
+        if key in RUNTIME_SETTINGS_BOOL_KEYS:
+            if type(value) is not bool:
+                raise RequestError(400, "error.json")
+            updates[key] = value
+        elif key == "hard_quota_threshold_pct":
+            if value is None:
+                updates[key] = None
+            elif type(value) in (int, float) and math.isfinite(value) and 0 <= value <= 100:
+                updates[key] = float(value)
+            else:
+                raise RequestError(400, "error.json")
+        elif key == "default_timeout_seconds":
+            if type(value) is not int or not (60 <= value <= 3600):
+                raise RequestError(400, "error.json")
+            updates[key] = value
+        elif key == "max_parallel_workers":
+            if type(value) is not int or not (1 <= value <= 8):
+                raise RequestError(400, "error.json")
+            updates[key] = value
+        elif key == "max_parallel_workers_per_pool":
+            if type(value) is not int or not (1 <= value <= 4):
+                raise RequestError(400, "error.json")
+            updates[key] = value
+        elif key == "max_retries":
+            if type(value) is not int or not (0 <= value <= 5):
+                raise RequestError(400, "error.json")
+            updates[key] = value
+        elif key == "agy_model":
+            if type(value) is not str or any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+                raise RequestError(400, "error.json")
+            stripped = value.strip()
+            if not (1 <= len(stripped) <= 128):
+                raise RequestError(400, "error.json")
+            try:
+                validate_option_operand(stripped, "Antigravity model")
+            except SecurityError:
+                raise RequestError(400, "error.json") from None
+            updates[key] = stripped
+        elif key in ("proactive_warn_pct", "proactive_handover_pct"):
+            if type(value) not in (int, float) or not math.isfinite(value) or not (0 <= value <= 100):
+                raise RequestError(400, "error.json")
+            updates[key] = float(value)
+        elif key == "quota_reserves":
+            if type(value) is not dict:
+                raise RequestError(400, "error.json")
+            reserves: dict[str, float] = {}
+            for name, pct in value.items():
+                if type(name) is not str or not ADAPTER_NAME_RE.fullmatch(name):
+                    raise RequestError(400, "error.json")
+                if type(pct) not in (int, float) or not math.isfinite(pct) or not (0 <= pct <= 100):
+                    raise RequestError(400, "error.json")
+                reserves[name] = float(pct)
+            updates[key] = reserves
+        elif key == "disabled_adapters":
+            if type(value) is not list:
+                raise RequestError(400, "error.json")
+            for name in value:
+                if type(name) is not str or not ADAPTER_NAME_RE.fullmatch(name):
+                    raise RequestError(400, "error.json")
+            updates[key] = sorted(set(value))
+        elif key == "routing_policy":
+            if type(value) is not str or value not in VALID_ROUTING_POLICIES:
+                raise RequestError(400, "error.json")
+            updates[key] = value
+    return updates
+
+
 def _ui_preferences(
     conversations: ConversationService, update: tuple[str, str] | None = None,
 ) -> tuple[str, str]:
@@ -503,7 +792,7 @@ def _ui_preferences(
 class PanelServer(http.server.ThreadingHTTPServer):
     """Serve only the exact IPv4 loopback origin and cap concurrent handlers."""
 
-    allow_reuse_address = False
+    allow_reuse_address = True
     daemon_threads = False
     request_queue_size = 16
 
@@ -513,6 +802,9 @@ class PanelServer(http.server.ThreadingHTTPServer):
             raise ValueError("Web port must be between 0 and 65535")
         remote = validate_remote_origin(remote_origin) if remote_origin is not None else None
         self.token = secrets.token_hex(32)
+        self.pairing = AccessPairingManager()
+        session_path = None if engine.store._read_only else (engine.paths.state_dir / "panel_sessions.json")
+        self.sessions = _PanelSessions(state_path=session_path)
         self.slots = threading.BoundedSemaphore(8)
         self.update_refresh = threading.Lock()
         super().__init__((LOOPBACK, port), _PanelHandler)
@@ -530,13 +822,37 @@ class PanelServer(http.server.ThreadingHTTPServer):
                 self.work = None
             self.jobs = PanelJobs(engine)
             self.onboarding = OnboardingService(engine, self.work.folders if self.work is not None else None)
+            self.auth_flows = AuthFlowService(engine, verifier=self.onboarding.verify_signin)
             self.setup_wizard = SetupWizard(self.onboarding)
             self.telegram_wizard = TelegramSetupWizard(engine.paths)
+            self.telegram_pairing = TelegramPairingManager(engine.paths)
+            self.telegram_service = TelegramServiceController()
+            self._telegram_token_lock = threading.Lock()
+            self._telegram_token: tuple[str, str, float] | None = None
+            self._config_lock = threading.Lock()
         except BaseException:
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
             super().server_close()
             raise
+
+    def verify_telegram_token(self, token: str) -> dict:
+        with self._telegram_token_lock:
+            self._telegram_token = None
+            identity = self.telegram_pairing.verify_token(token)
+            if identity["ok"]:
+                self._telegram_token = (token, identity["bot_username"], time.monotonic() + PAIR_TTL)
+            return identity
+
+    def start_telegram_pairing(self) -> dict:
+        with self._telegram_token_lock:
+            staged, self._telegram_token = self._telegram_token, None
+            if staged is not None:
+                token, username, deadline = staged
+                if time.monotonic() < deadline:
+                    return self.telegram_pairing.start_pairing(token, bot_username=username)
+                return {"ok": False, "message": "Verify the Telegram bot token again to start pairing."}
+            return self.telegram_pairing.start_pairing()
 
     def process_request(self, request, client_address) -> None:
         if not self.slots.acquire(blocking=False):
@@ -565,6 +881,13 @@ class PanelServer(http.server.ThreadingHTTPServer):
         try:
             super().server_close()
         finally:
+            self._telegram_token = None
+            if (pairing := getattr(self, "telegram_pairing", None)) is not None:
+                pairing.shutdown()
+            if (service := getattr(self, "telegram_service", None)) is not None:
+                service.shutdown()
+            if (flows := getattr(self, "auth_flows", None)) is not None:
+                flows.shutdown()
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
             if jobs is not None:
@@ -599,12 +922,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if cookie := getattr(self, "_set_cookie", None):
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(content)
 
-    def _json(self, status: int, data: dict[str, Any]) -> None:
-        body = json.dumps(data, allow_nan=False).replace(self.server.token, "[REDACTED]")
+    def _json(self, status: int, data: dict[str, Any], *, pairing_exchange: bool = False) -> None:
+        body = json.dumps(data, allow_nan=False)
+        if not pairing_exchange:
+            body = body.replace(self.server.token, "[REDACTED]")
         self._send(status, body.encode("ascii"), "application/json; charset=utf-8")
 
     def parse_request(self) -> bool:
@@ -624,6 +951,14 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(400)
             return False
         origins = self.headers.get_all("Origin") or []
+        path = self.path.partition("?")[0]
+        self._origin = remote_origin if remote_host and hosts[0] == remote_host else self.server.origin
+        new_control = (path in ACCESS_PATHS or path.startswith("/api/agents/")
+                       or path.startswith(TELEGRAM_API) or path == RUNTIME_SETTINGS_PATH
+                       or TASK_CONTROL_PATH.fullmatch(path))
+        if new_control and (origins or self.command not in {"GET", "HEAD"}) and origins != [self._origin]:
+            self._json(403, {"error": translate(self._requested_language(), "error.origin")})
+            return False
         if self.command == "POST" and (
             len(origins) != 1 or origins[0] not in (self.server.origin, remote_origin or self.server.origin)
         ):
@@ -634,9 +969,43 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
     def _authenticate(self) -> None:
         values = self.headers.get_all("Authorization", [])
         expected = f"Bearer {self.server.token}"
-        if (len(values) != 1 or len(values[0]) != len(expected) or not values[0].isascii()
-                or not hmac.compare_digest(values[0], expected)):
+        if values:
+            if len(values) == 1 and values[0].isascii() and hmac.compare_digest(values[0], expected):
+                return
             raise RequestError(401, "error.access_required")
+        key = self._cookie_key()
+        sessions = getattr(self.server, "sessions", None)
+        csrf = sessions.csrf(key, self._origin) if sessions is not None and key else None
+        if csrf is None:
+            raise RequestError(401, "error.access_required")
+        if self.command not in {"GET", "HEAD"}:
+            supplied = self.headers.get_all("X-Oksoko-CSRF") or []
+            if (self.headers.get_all("Origin") != [self._origin] or len(supplied) != 1
+                    or not supplied[0].isascii() or not hmac.compare_digest(csrf, supplied[0])):
+                raise RequestError(403, "error.rejected")
+
+    def _cookie_key(self) -> str:
+        headers = self.headers.get_all("Cookie") or []
+        if len(headers) != 1:
+            return ""
+        cookie = SimpleCookie()
+        try:
+            cookie.load(headers[0])
+        except CookieError:
+            return ""
+        value = cookie[SESSION_COOKIE].value if SESSION_COOKIE in cookie else ""
+        return value if re.fullmatch(r"[0-9a-f]{64}", value) else ""
+
+    def _session_cookie(self, key: str, age: int) -> None:
+        self._set_cookie = f"{SESSION_COOKIE}={key}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict"
+        if self._origin.startswith("https://"):
+            self._set_cookie += "; Secure"
+
+    def _issue_session(self) -> str:
+        self.server.sessions.revoke(self._cookie_key(), self._origin)
+        key, csrf = self.server.sessions.issue(self._origin)
+        self._session_cookie(key, SESSION_TTL)
+        return csrf
 
     def _project(self, project_id: str) -> ProjectRecord:
         if not PROJECT_ID.fullmatch(project_id):
@@ -725,6 +1094,183 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if not isinstance(data, dict):
             raise RequestError(400, "error.object")
         return data
+
+    def _control_body(self, required: dict[str, type], optional: dict[str, type] | None = None) -> dict[str, Any]:
+        optional = optional or {}
+        if (not required and not optional and not self.headers.get_all("Content-Type")
+                and self.headers.get_all("Content-Length") in (None, ["0"])):
+            return {}
+        data = self._read_json()
+        fields = {**required, **optional}
+        if (not required.keys() <= data.keys() <= fields.keys()
+                or any(type(value) is not fields[key] for key, value in data.items())
+                or self.server.token in json.dumps(data)):
+            raise RequestError(400, "error.json")
+        return data
+
+    def _method(self, method: str) -> None:
+        if self.command != method:
+            raise RequestError(405, "error.method")
+
+    def _access_api(self, path: str) -> None:
+        if self.path != path:
+            raise RequestError(400, "error.rejected")
+        if path == "/api/access/pair":
+            self._method("POST")
+            data = self._control_body({"code": str}, {"session": bool})
+            if not self.server.pairing.exchange(data["code"]):
+                raise RequestError(401, "error.access_required")
+            payload = {"access_key": self.server.token}
+            if data.get("session"):
+                payload["csrf_token"] = self._issue_session()
+            self._json(200, payload, pairing_exchange=True)
+            return
+        if path == "/api/auth/session" and self.command == "GET":
+            csrf = self.server.sessions.csrf(self._cookie_key(), self._origin)
+            if csrf is None:
+                raise RequestError(401, "error.access_required")
+            self._json(200, {"csrf_token": csrf})
+            return
+        self._method("POST")
+        self._control_body({})
+        if path == "/api/access/pair-code":
+            self._json(200, self.server.pairing.mint())
+        elif path == "/api/auth/session":
+            self._json(200, {"csrf_token": self._issue_session()})
+        else:
+            self.server.sessions.revoke(self._cookie_key(), self._origin)
+            self._session_cookie("", 0)
+            self._json(200, {"logged_out": True})
+
+    def _signin_api(self, path: str) -> tuple[int, dict[str, Any]]:
+        flows = self.server.auth_flows
+        if path == SIGNIN_PATH:
+            self._method("POST")
+            data = self._control_body({"provider": str}, {"profile": str})
+            return 202, flows.start(data["provider"], data.get("profile"))
+        match = SIGNIN_FLOW_PATH.fullmatch(path)
+        if match is None or not FLOW_ID.fullmatch(match[1]):
+            raise RequestError(404, "error.page_missing")
+        if match[2]:
+            self._method("POST")
+            return 200, flows.submit_code(match[1], self._control_body({"code": str})["code"])
+        if self.command == "DELETE":
+            self._control_body({})
+            return 200, flows.cancel(match[1])
+        self._method("GET")
+        self._control_body({})
+        return 200, flows.status(match[1])
+
+    def _agents_api(self, path: str, engine: OksokoEngine) -> tuple[int, dict[str, Any]]:
+        if path == SIGNIN_PATH or path.startswith(SIGNIN_PATH + "/"):
+            return self._signin_api(path)
+        if path == "/api/agents/status":
+            self._method("GET")
+            self._control_body({})
+            onboarding = self.server.onboarding.status(include_discovery=True)
+            checks = {item["name"]: item for item in onboarding["providers"]}
+            cards = self.server.setup_wizard.status(onboarding_status=onboarding)["providers"]
+            quotas = self.server.jobs.quota_state(provider_names=[card["id"] for card in cards])
+            quota_rows = quotas["quotas"]
+            quota_by_name = {item["name"]: item for item in quota_rows}
+
+            def _quota_for(agent_name: str) -> dict[str, Any] | None:
+                direct = quota_by_name.get(agent_name)
+                if direct is not None:
+                    return direct
+                prefix = f"{agent_name} · "
+                matches = [item for item in quota_rows if str(item.get("name", "")).startswith(prefix)]
+                if not matches:
+                    return None
+                numeric = [
+                    item for item in matches
+                    if isinstance(item.get("remaining_pct"), (int, float)) and not isinstance(item.get("remaining_pct"), bool)
+                ]
+                if numeric:
+                    return min(numeric, key=lambda item: float(item["remaining_pct"]))
+                return matches[0]
+
+            agents = []
+            for card in cards:
+                name = card["id"]
+                check = checks.get(name, {})
+                binding = self.server.onboarding.verified_billing_binding(name)
+                agents.append({
+                    **card, "id": _text(name), "kind": _text(card["kind"]),
+                    "allowed": check.get("allowed", False), "reason": check.get("reason"),
+                    "admitted": check.get("admitted", False), "quota": _quota_for(name),
+                    "can_acknowledge_billing": binding is not None, "billing_binding": binding,
+                    "enabled": name not in engine.config.disabled_adapters,
+                })
+            return 200, {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"]}
+        if toggle := AGENT_TOGGLE_PATH.fullmatch(path):
+            self._method("POST")
+            profile = unquote(toggle[1])
+            if not ADAPTER_NAME_RE.fullmatch(profile):
+                raise RequestError(400, "error.rejected")
+            data = self._control_body({"enabled": bool})
+            enabled = data["enabled"]
+            known = (
+                {"claude", "codex", "agy", "grok", "opencode", "ollama"}
+                | set(engine.registry.names())
+                | set(engine.config.auth_profiles)
+                | set(engine.config.adapter_configs)
+                | set(engine.config.registered_plugins)
+                | set(engine.config.allowed_providers)
+                | set(engine.config.disabled_adapters)
+            )
+            if profile not in known:
+                raise RequestError(404, "error.page_missing")
+            with self.server._config_lock:
+                current = load_global_config(engine.paths) if engine.paths.config_file.exists() else engine.config
+                disabled = set(current.disabled_adapters)
+                if enabled:
+                    disabled.discard(profile)
+                else:
+                    disabled.add(profile)
+                updated_data = current.to_dict()
+                updated_data["disabled_adapters"] = sorted(disabled)
+                updated = GlobalConfig.from_dict(updated_data)
+                save_global_config(engine.paths, updated)
+                engine.config = updated
+                if getattr(engine, "router", None) is not None:
+                    engine.router.config = updated
+                if engine.registry.get(profile) is not None:
+                    if enabled:
+                        engine.registry.enable(profile)
+                    else:
+                        engine.registry.disable(profile)
+            return 200, {"profile": profile, "enabled": enabled}
+        if path == "/api/agents/billing-ack":
+            self._method("POST")
+            data = self._control_body({"profile": str, "binding": str, "confirmed": bool})
+            return 200, acknowledge_profile_billing(engine, **data)
+        if path == "/api/agents/profiles/create-clean":
+            self._method("POST")
+            data = self._control_body({"provider": str}, {"name": str, "label": str})
+            profile = create_clean_profile(engine, **data)
+            return 201, {key: _text(profile[key]) for key in ("name", "provider", "label")}
+        raise RequestError(404, "error.page_missing")
+
+    def _task_control_api(self, engine: OksokoEngine, match: re.Match[str]) -> dict[str, Any]:
+        self._method("POST")
+        self._control_body({})
+        project = self._project(unquote(match[1]))
+        task_id = unquote(match[2])
+        task = engine.store.get_task(task_id, project_id=project.project_id)
+        if task is None:
+            raise RequestError(404, "error.job_missing")
+        project_path = Path(project.canonical_path)
+        if match[3] == "cancel":
+            task = engine.cancel_task(task_id, project_path=project_path)
+        elif task.role is Role.DIRECTOR and task.status in {
+            TaskStatus.PENDING, TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED, TaskStatus.LEASED, TaskStatus.RUNNING,
+        }:
+            engine.resume_project(project_path, task_id=task_id)
+            task = engine.store.get_task(task_id, project_id=project.project_id)
+            if task is None:
+                raise RequestError(404, "error.job_missing")
+        return {"task_id": task_id, "status": task.status.value}
 
     def _read_submission(self) -> tuple[ProjectRecord, str, str | None, str]:
         data = self._read_json()
@@ -967,6 +1513,87 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return 200, {**payload, "notice": translate(lang, "setup.telegram_notice")}
         raise RequestError(405, "error.method")
 
+    def _telegram_api(self, path: str, lang: str) -> tuple[int, dict[str, Any]]:
+        if self.path != path:
+            raise RequestError(400, "error.rejected")
+        engine = self.server.jobs.engine
+        manager, service = self.server.telegram_pairing, self.server.telegram_service
+        if self.command != "GET":
+            engine.require_control_context()
+            if engine.store._read_only:
+                raise RequestError(403, "error.setup_read_only")
+
+        status = 200
+        if path == TELEGRAM_API + "status":
+            self._method("GET")
+            self._control_body({})
+            members = manager.list_members()
+            payload = {
+                "configured": bool(members), "members": members,
+                "end_to_end_encrypted": False, "notice": translate(lang, "setup.telegram_notice"),
+                "service": service.status(engine.paths),
+            }
+        elif path == TELEGRAM_API + "token":
+            self._method("POST")
+            token = self._control_body({"token": str})["token"]
+            if BOT_TOKEN.fullmatch(token) is None:
+                raise RequestError(400, "error.setup_telegram_token")
+            payload = self.server.verify_telegram_token(token)
+            status = 200 if payload["ok"] else 502
+        elif path == TELEGRAM_API + "pairings":
+            self._method("POST")
+            self._control_body({})
+            payload = self.server.start_telegram_pairing()
+            status = 201 if "id" in payload else 409
+        elif pairing := TELEGRAM_PAIRING_PATH.fullmatch(path):
+            pairing_id, confirm = pairing.groups()
+            if confirm:
+                self._method("POST")
+                data = self._control_body({"approve": bool}, {"acknowledged": bool})
+                payload = manager.confirm_pairing(pairing_id, **data)
+            elif self.command == "DELETE":
+                self._control_body({})
+                payload = manager.cancel_pairing(pairing_id)
+            else:
+                self._method("GET")
+                self._control_body({})
+                payload = manager.get_pairing(pairing_id)
+            if payload["state"] == "not_found":
+                status = 404
+            elif payload.get("ok") is False:
+                status = 409
+        elif member := TELEGRAM_MEMBER_PATH.fullmatch(path):
+            self._method("DELETE")
+            self._control_body({})
+            payload = manager.remove_member(member[1])
+            status = 200 if payload["ok"] else 409
+        elif path == TELEGRAM_API + "test":
+            self._method("POST")
+            self._control_body({})
+            payload = manager.send_test_message()
+            status = 200 if payload["ok"] else 409
+        elif path == TELEGRAM_API + "service":
+            if self.command == "GET":
+                self._control_body({})
+                payload = service.status(engine.paths)
+            else:
+                self._method("POST")
+                data = self._control_body({}, {"action": str, "enabled": bool})
+                if data.keys() == {"enabled"}:
+                    action = "start" if data["enabled"] else "stop"
+                elif data.keys() == {"action"} and data["action"] in {"start", "stop", "restart"}:
+                    action = data["action"]
+                else:
+                    raise RequestError(400, "error.json")
+                payload = {"start": service.start, "stop": service.stop, "restart": service.restart}[action](engine.paths)
+        else:
+            raise RequestError(404, "error.page_missing")
+        if status >= 400 and "message" in payload:
+            payload = {**payload, "error": payload["message"]}
+        elif status == 404:
+            payload = {**payload, "error": translate(lang, "error.page_missing")}
+        return status, redact_data(payload)
+
     def _update_api(self) -> dict[str, Any]:
         if self.command != "GET":
             raise RequestError(405, "error.method")
@@ -997,11 +1624,74 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 for item in job.get(field, []):
                     item["label"] = translate_service_text(lang, item["label"])
 
+    def _runtime_settings_api(self, engine: OksokoEngine) -> tuple[int, dict[str, Any]]:
+        if self.path != RUNTIME_SETTINGS_PATH:
+            raise RequestError(400, "error.rejected")
+        if self.command == "GET":
+            self._control_body({})
+            return 200, _runtime_settings_payload(engine.config)
+        if self.command != "POST":
+            raise RequestError(405, "error.method")
+        engine.require_control_context()
+        if engine.store._read_only:
+            raise RequestError(403, "error.setup_read_only")
+        data = self._read_json()
+        if self.server.token in json.dumps(data):
+            raise RequestError(400, "error.json")
+        updates = _validate_runtime_settings_patch(data)
+        with self.server._config_lock:
+            current = load_global_config(engine.paths) if engine.paths.config_file.exists() else engine.config
+            effective_workers = updates.get("max_parallel_workers", current.max_parallel_workers)
+            effective_per_pool = updates.get("max_parallel_workers_per_pool", current.max_parallel_workers_per_pool)
+            if effective_per_pool > effective_workers:
+                raise RequestError(400, "error.json")
+            merged = current.to_dict()
+            merged.update(updates)
+            updated = GlobalConfig.from_dict(merged)
+            save_global_config(engine.paths, updated)
+            engine.config = updated
+            if getattr(engine, "router", None) is not None:
+                engine.router.config = updated
+            if "disabled_adapters" in updates:
+                disabled = set(updated.disabled_adapters)
+                for name in engine.registry.names():
+                    if name in disabled:
+                        engine.registry.disable(name)
+                    else:
+                        engine.registry.enable(name)
+        return 200, _runtime_settings_payload(updated)
+
     def _api(self) -> None:
         lang = self._requested_language()
         try:
-            self._authenticate()
             path = self.path.partition("?")[0]
+            if path != "/api/access/pair":
+                self._authenticate()
+            if path in ACCESS_PATHS:
+                self._access_api(path)
+                return
+            if path.startswith(TELEGRAM_API):
+                status, payload = self._telegram_api(path, lang)
+                self._json(status, payload)
+                return
+            if path == RUNTIME_SETTINGS_PATH:
+                status, payload = self._runtime_settings_api(self.server.jobs.engine)
+                self._json(status, payload)
+                return
+            task_control = TASK_CONTROL_PATH.fullmatch(path)
+            if task_control or path.startswith("/api/agents/"):
+                if self.path != path:
+                    raise RequestError(400, "error.rejected")
+                engine = self.server.jobs.engine
+                engine.require_control_context()
+                if engine.store._read_only:
+                    raise RequestError(403, "error.setup_read_only")
+                if task_control:
+                    status, payload = 200, self._task_control_api(engine, task_control)
+                else:
+                    status, payload = self._agents_api(path, engine)
+                self._json(status, payload)
+                return
             if path == "/api/update":
                 self._json(200, self._update_api())
                 return
@@ -1089,6 +1779,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             status, payload = exc.status, {"error": translate_service_text(lang, str(exc)), "retryable": exc.retryable}
         except RequestError as exc:
             status, payload = exc.status, {"error": translate(lang, str(exc), **exc.values)}
+        except AuthFlowError as exc:
+            status, payload = exc.status, {"error": translate(lang, "error.rejected")}
+        except PolicyViolationError:
+            status, payload = 403, {"error": translate(lang, "error.rejected")}
+        except ValueError:
+            status, payload = 400, {"error": translate(lang, "error.rejected")}
         except TaskTimelineNotFoundError:
             status, payload = 404, {"error": translate(lang, "error.job_missing")}
         except Exception:
@@ -1096,29 +1792,149 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self._json(status, payload)
 
     def do_GET(self) -> None:
+        if self.path in {"/", "/projects"}:
+            self._send(200, render_index_html(accept_language=self.headers.get("Accept-Language")),
+                       "text/html; charset=utf-8")
+            return
+        if self.path == "/app" or self.path.startswith("/app/") or self.path.startswith("/app?"):
+            asset = load_asset(self.path)
+            if asset is None:
+                self.send_error(404)
+            else:
+                self._send(200, *asset)
+            return
         if self.path == "/oksoko-symbol.png":
             self._send(200, LOGO_PATH.read_bytes(), "image/png")
             return
+        if self.path == "/favicon.ico":
+            self._send(200, FAVICON_PATH.read_bytes(), "image/x-icon")
+            return
+        if self.path == "/apple-touch-icon.png":
+            self._send(200, APPLE_TOUCH_ICON_PATH.read_bytes(), "image/png")
+            return
         asset = BROWSER_I18N if self.path == "/panel-i18n.js" else CHAT_ASSETS.get(self.path)
-        if asset is None and self.path != "/":
-            asset = PANEL_ASSETS.get("/" if self.path == "/projects" else self.path)
         if asset is None:
+            asset = PANEL_ASSETS.get(self.path)
+        if asset is not None:
+            self._send(200, *asset)
+        elif self.path.startswith("/api/"):
             self._api()
         else:
-            self._send(200, *asset)
+            self.send_error(404)
 
     def do_POST(self) -> None:
         self._api()
 
+    def do_DELETE(self) -> None:
+        self._api()
+
+
+def _panel_runtime_parent() -> Path | None:
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    return Path(runtime) / "oksoko-panel" if runtime and Path(runtime).is_absolute() else None
+
+
+def _read_panel_access_key(roots: list[Path]) -> str:
+    platform = get_platform()
+    candidates = []
+    for root in roots:
+        for directory in root.glob("oksoko-web-*"):
+            path = directory / "access-key"
+            try:
+                if not stat.S_ISDIR(platform.lstat(directory).st_mode):
+                    continue
+                info = platform.lstat(path)
+            except (OSError, UnsafePathError):
+                continue
+            if stat.S_ISREG(info.st_mode):
+                candidates.append((info.st_mtime_ns, path, info))
+
+    for _, path, discovered in sorted(candidates, reverse=True):
+        try:
+            fd = platform.open_nofollow(path, os.O_RDONLY, nonblocking=True)
+            with os.fdopen(fd, "rb") as key_file:
+                info = os.fstat(key_file.fileno())
+                if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(discovered, info)
+                        or not platform.verify_private_path(path, info, 0o600)):
+                    continue
+                key = key_file.read(67).removesuffix(b"\n").removesuffix(b"\r")
+        except (OSError, UnsafePathError):
+            continue
+        if re.fullmatch(rb"[0-9a-fA-F]{64}", key):
+            return key.decode("ascii")
+    raise ValueError("No private access-key file was found for the running Oksoko panel")
+
+
+def mint_running_panel_pair_code(port: int = 8765, *, runtime_dir: Path | None = None) -> dict[str, str]:
+    """Mint a single-use code using the newest private panel access-key file."""
+    if not 1 <= port <= 65535:
+        raise ValueError("Running panel port must be between 1 and 65535")
+    roots = [Path(tempfile.gettempdir())]
+    if runtime_dir is not None:
+        roots.extend((runtime_dir, runtime_dir / "oksoko-panel"))
+    elif (runtime_parent := _panel_runtime_parent()) is not None:
+        roots.append(runtime_parent)
+    key = _read_panel_access_key(roots)
+    host = LOOPBACK if port == 80 else f"{LOOPBACK}:{port}"
+    # HTTPConnection talks directly to loopback and never follows redirects.
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+    try:
+        connection.request("POST", "/api/access/pair-code", headers={
+            "Authorization": f"Bearer {key}", "Origin": f"http://{host}",
+        })
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise ValueError(f"Running panel rejected the pairing request on port {port} (HTTP {response.status})")
+            body = response.read(MAX_BODY + 1)
+    except (OSError, http.client.HTTPException):
+        raise ValueError(f"Could not contact the running Oksoko panel on port {port}") from None
+    finally:
+        connection.close()
+
+    try:
+        result = json.loads(body) if len(body) <= MAX_BODY else None
+        code = result["code"]
+        expires_at = result["expires_at"]
+        if (not PAIR_CODE.fullmatch(code) or len(expires_at) > 40
+                or datetime.fromisoformat(expires_at).utcoffset() is None):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError("Running panel returned an invalid pairing response") from None
+    return {"code": code.replace("-", ""), "expires_at": expires_at}
+
+
+def _panel_temp_directory() -> tempfile.TemporaryDirectory:
+    runtime_parent = _panel_runtime_parent()
+    if runtime_parent is not None:
+        platform = get_platform()
+        try:
+            runtime_parent.mkdir(mode=0o700, exist_ok=True)
+            info = platform.lstat(runtime_parent)
+            if stat.S_ISDIR(info.st_mode) and platform.verify_private_path(runtime_parent, info, 0o700):
+                return tempfile.TemporaryDirectory(prefix="oksoko-web-", dir=runtime_parent)
+        except (OSError, UnsafePathError):
+            pass
+    return tempfile.TemporaryDirectory(prefix="oksoko-web-")
+
 
 def serve_panel(
     engine: OksokoEngine, port: int, *, open_browser: bool = False, remote_origin: str | None = None,
+    pair: bool = False,
 ) -> int:
-    with tempfile.TemporaryDirectory(prefix="oksoko-web-") as directory:
+    with _panel_temp_directory() as directory:
         with PanelServer(engine, port=port, remote_origin=remote_origin) as server:
             key_path = Path(directory) / "access-key"
             with open(key_path, "x", encoding="ascii", opener=_private_file) as key_file:
                 key_file.write(server.token + "\n")
+            if pair:
+                print(server.pairing.mint()["code"], flush=True)
+                if open_browser:
+                    webbrowser.open(server.origin)
+                try:
+                    server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                return 0
             print(f"Oksoko panel: {server.origin}", flush=True)
             if server.remote_origin:
                 print(f"Private gateway origin allowed: {server.remote_origin} "

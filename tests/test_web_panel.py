@@ -88,7 +88,7 @@ class TestWebPanel(unittest.TestCase):
         self.assertEqual(self.server.server_address[0], "127.0.0.1")
         status, page, headers = self.request("GET", "/projects", authenticated=False)
         self.assertEqual(status, 200)
-        self.assertIn("Erişim anahtarı", page.decode("utf-8"))
+        self.assertIn(b'<script type="module" src="/app/js/app.js"></script>', page)
         self.assertNotIn(self.server.token.encode(), page)
         self.assertNotIn(b"caf", page)
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])

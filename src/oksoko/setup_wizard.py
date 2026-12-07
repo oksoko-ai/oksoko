@@ -18,7 +18,7 @@ from oksoko.conversation import is_conversation_project
 from oksoko.models import WorkspaceType
 from oksoko.onboarding import OnboardingService
 from oksoko.platform import find_executable_on_path
-from oksoko.telegram_bot import BotConfig, BotError, config_path, load_config, save_config
+from oksoko.telegram_bot import BotConfig, BotError, _telegram_lock, config_path, load_config, save_config
 from oksoko.work_folders import FolderError
 
 WORKSPACE_TYPES = (
@@ -28,7 +28,7 @@ NATIVE_PROVIDERS = ("claude", "codex", "agy")
 BOT_TOKEN = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,64}")
 MASKED_TOKEN = "********"
 TELEGRAM_HOST = "api.telegram.org"
-TELEGRAM_TIMEOUT = 5.0
+TELEGRAM_TIMEOUT = 15.0
 MAX_TELEGRAM_RESPONSE = 8192
 E2EE_NOTICE = "Telegram bot chats are not end-to-end encrypted. Avoid sending sensitive information."
 
@@ -74,9 +74,9 @@ class SetupWizard:
                 groups[name] = profile.agent
         return {name: group or name for name, group in groups.items()}
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, onboarding_status: dict[str, Any] | None = None) -> dict[str, Any]:
         workspaces = self._workspaces()
-        status = self.onboarding.status(include_discovery=True)
+        status = onboarding_status if onboarding_status is not None else self.onboarding.status(include_discovery=True)
         checks = {item["name"]: item for item in status["providers"]}
         optional = status["optional_provider_discovery"]["providers"]
         ollama = bool(find_executable_on_path("ollama"))
@@ -153,9 +153,12 @@ class SetupWizard:
             return {"id": project.project_id, "workspace_type": kind, "created": True}
 
 
-def telegram_get_me(token: str, timeout: float) -> bool:
+def telegram_get_me(token: str, timeout: float, *, include_identity: bool = False) -> bool | dict:
     if BOT_TOKEN.fullmatch(token) is None:
         return False
+    if include_identity:
+        result = telegram_request(token, "getMe", timeout)
+        return result if _is_bot_identity(result) else False
     # A process deadline also covers DNS and peers that send bytes slowly enough
     # to keep each individual read within its socket timeout.
     try:
@@ -166,6 +169,7 @@ def telegram_get_me(token: str, timeout: float) -> bool:
              "sys.exit(0 if _telegram_get_me(sys.stdin.read(), float(sys.argv[2])) else 1)",
              str(Path(__file__).resolve().parents[1]), str(timeout)],
             input=token.encode("ascii"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+            shell=False,
         )
     except subprocess.TimeoutExpired:
         raise TimeoutError("Telegram setup probe deadline expired") from None
@@ -173,23 +177,71 @@ def telegram_get_me(token: str, timeout: float) -> bool:
 
 
 def _telegram_get_me(token: str, timeout: float) -> bool:
+    return _is_bot_identity(_telegram_request(token, "getMe", timeout, {})[1])
+
+
+def _is_bot_identity(result: Any) -> bool:
+    return (isinstance(result, dict) and result.get("is_bot") is True
+            and type(result.get("id")) is int and result["id"] > 0)
+
+
+class TelegramRequestError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        super().__init__("Telegram request failed")
+        self.status = status
+
+
+def telegram_request(token: str, method: str, deadline: float, **params: Any) -> Any:
+    """Use the isolated direct transport with a deadline for the entire request."""
+    if not BOT_TOKEN.fullmatch(token) or method not in {"getMe", "getUpdates", "sendMessage"}:
+        raise TelegramRequestError(0)
+    try:
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", "-c",
+             "import json, sys; sys.path.insert(0, sys.argv[1]); "
+             "from oksoko.setup_wizard import _telegram_request; "
+             "token, params = json.load(sys.stdin); "
+             "json.dump(_telegram_request(token, sys.argv[2], float(sys.argv[3]), params), sys.stdout)",
+             str(Path(__file__).resolve().parents[1]), method, str(deadline)],
+            input=json.dumps([token, params]).encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=deadline, shell=False,
+        )
+        if child.returncode:
+            raise TelegramRequestError(0)
+        status, result = json.loads(child.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        raise TelegramRequestError(0) from None
+    if status != 200:
+        raise TelegramRequestError(status)
+    return result
+
+
+def _telegram_request(token: str, method: str, timeout: float, params: dict) -> tuple[int, Any]:
     # A direct HTTPS request does not honor proxy variables or follow redirects.
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_default_certs()
     connection = http.client.HTTPSConnection(TELEGRAM_HOST, timeout=timeout, context=tls)
     connection.set_debuglevel(0)
     try:
-        connection.request("GET", f"/bot{token}/getMe")
+        if method == "getMe":
+            connection.request("GET", f"/bot{token}/getMe")
+        else:
+            connection.request("POST", f"/bot{token}/{method}", json.dumps(params),
+                               {"Content-Type": "application/json"})
+        limit = 2_000_000 if method == "getUpdates" else MAX_TELEGRAM_RESPONSE
         with connection.getresponse() as response:
             if response.status != 200:
-                return False
-            body = response.read(MAX_TELEGRAM_RESPONSE + 1)
-        if len(body) > MAX_TELEGRAM_RESPONSE:
-            return False
+                return response.status, None
+            body = response.read(limit + 1)
+        if len(body) > limit:
+            return 0, None
         payload = json.loads(body)
-        result = payload.get("result") if isinstance(payload, dict) else None
-        return (isinstance(result, dict) and payload.get("ok") is True and result.get("is_bot") is True
-                and type(result.get("id")) is int and result["id"] > 0)
+        if isinstance(payload, dict):
+            if payload.get("ok") is True:
+                return 200, payload.get("result")
+            if type(payload.get("error_code")) is int:
+                return payload["error_code"], None
+        return 0, None
     finally:
         connection.close()
 
@@ -203,11 +255,9 @@ class TelegramSetupWizard:
 
     def status(self) -> dict[str, Any]:
         try:
-            load_config(self.paths)
+            configured = bool(load_config(self.paths).allowed_user_ids)
         except (OSError, BotError, ValueError):
             configured = False
-        else:
-            configured = True
         return {"configured": configured, "token": MASKED_TOKEN,
                 "end_to_end_encrypted": False, "notice": E2EE_NOTICE}
 
@@ -252,11 +302,11 @@ class TelegramSetupWizard:
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         token, ids = self._validate(data, save=True)
         self._check_connection(token)
-        with self._save:
-            try:
+        try:
+            with self._save, _telegram_lock(self.paths, name="telegram-config.lock"):
                 previous = load_config(self.paths) if config_path(self.paths).exists() else BotConfig(token, ids[0])
                 save_config(self.paths, replace(previous, token=token, allowed_user_id=ids[0],
                                                 additional_user_ids=ids[1:]))
-            except (OSError, BotError, ValueError):
-                raise SetupError(409, "error.setup_telegram_save") from None
+        except (OSError, BotError, ValueError):
+            raise SetupError(409, "error.setup_telegram_save") from None
         return {**self.status(), "connected": True}

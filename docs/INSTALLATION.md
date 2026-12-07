@@ -11,9 +11,9 @@
 | **Linux** (Ubuntu 24.04) | `x86_64` | Offline source, wrapper, and packaging checks. The prior External Director pilot exercised six routes on the owner's server. | XDG (`~/.config`, `~/.local/share`, `~/.local/state`) / `systemd` |
 | **macOS** (Apple Silicon) | `arm64` | Historical native preflight evidence is available. Native verification for the current release is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/opt/homebrew/bin` / `launchd` |
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
-| **Windows** | `x86_64` | Offline CI covers the user-local installer and wrapper, setup, state paths and ownership, managed process supervision, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` |
+| **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v056-verification-scope) tracks open verification for v0.5.6. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v057-verification-scope) tracks open verification for v0.5.7. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -48,10 +48,15 @@ $Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
 
 The wrapper pins the absolute Python executable and the release's `src`
 directory. Keep the source there, and rerun the installer if Python or the
-checkout moves. Use the absolute wrapper path in scripts. The installer
-leaves your PATH and system Python unchanged. If it cannot find Python 3.11
-or newer, install a compatible Python for your Windows user, keep your existing
-Python, and reopen PowerShell before retrying. [Official Python downloads for Windows](https://www.python.org/downloads/windows/)
+checkout moves. Use the absolute wrapper path in scripts. Optional flags:
+`-InstallDir <dir>` installs the wrapper under a custom user directory (supported
+by `install.ps1`, `uninstall.ps1`, and the updater), `-InstallServices` /
+`-RemoveServices` manage user-scoped Windows Task Scheduler background services,
+and `scripts\windows-python.ps1 -InstallPython` can assist with user-scoped
+Python 3.11+ setup when approved. The installer leaves your PATH and system
+Python unchanged. If it cannot find Python 3.11 or newer, install a compatible
+Python for your Windows user, keep your existing Python, and reopen PowerShell
+before retrying. [Official Python downloads for Windows](https://www.python.org/downloads/windows/)
 
 ## Update prompts and local source upgrades
 
@@ -136,12 +141,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.5.6 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.5.6`. The first writable state open migrates
+2. Install v0.5.7 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.5.7`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.5.6 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.5.7 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version

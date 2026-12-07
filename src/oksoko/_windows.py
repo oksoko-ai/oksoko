@@ -243,7 +243,29 @@ def _is_capability_sid(sid_ptr: int) -> bool:
     return re.fullmatch(r"S-1-15-3(?:-[0-9]+){8,}", _sid_string(sid_ptr)) is not None
 
 
-def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -> bytes:
+def _codex_sandbox_sid():
+    computer = ctypes.create_unicode_buffer(16)  # MAX_COMPUTERNAME_LENGTH + 1
+    size = w.DWORD(len(computer))
+    dword_ptr = ctypes.POINTER(w.DWORD)
+    if not kernel("GetComputerNameW", w.BOOL, w.LPWSTR, dword_ptr)(computer, ctypes.byref(size)):
+        return None
+    sid = ctypes.create_string_buffer(68)  # SECURITY_MAX_SID_SIZE
+    domain = ctypes.create_unicode_buffer(len(computer))
+    sid_size, domain_size = w.DWORD(len(sid)), w.DWORD(len(domain))
+    use = ctypes.c_int()
+    lookup = _security_api(
+        "LookupAccountNameW", w.BOOL, w.LPCWSTR, w.LPCWSTR, ctypes.c_void_p,
+        dword_ptr, w.LPWSTR, dword_ptr, ctypes.POINTER(ctypes.c_int),
+    )
+    if (lookup(None, f"{computer.value}\\CodexSandboxUsers", sid, ctypes.byref(sid_size),
+               domain, ctypes.byref(domain_size), ctypes.byref(use))
+            and use.value == 4  # SidTypeAlias
+            and domain.value.casefold() == computer.value.casefold()):
+        return sid
+    return None
+
+
+def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True, directory: bool = False) -> bytes:
     owner, dacl, descriptor = (ctypes.c_void_p() for _ in range(3))
     ptr = ctypes.POINTER(ctypes.c_void_p)
     result = _security_api(
@@ -265,7 +287,8 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
             # siblings and traversal, but forbid modifying, deleting or redirecting
             # the directory or deleting its children. For private data also forbid
             # reading the file's contents or listing the directory.
-            forbidden = 0x500D0150 if ancestor else 0x500D0156
+            leaf_write = 0x500D0156
+            forbidden = 0x500D0150 if ancestor else leaf_write
             if private and not ancestor:
                 forbidden |= 0x80000001  # GENERIC_READ | FILE_READ_DATA/FILE_LIST_DIRECTORY
             get_ace = _security_api("GetAce", w.BOOL, ctypes.c_void_p, w.DWORD, ptr)
@@ -282,10 +305,26 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -
                     continue
                 if kind != 0 or size < 16:
                     raise UnsafePathError("Windows path has an unsupported access control entry")
-                mask = w.DWORD.from_address(ace.value + 4).value
+                mask = ctypes.c_uint32.from_address(ace.value + 4).value
                 sid_ptr = ace.value + 8
-                if not mask & forbidden or any(equal_sid(sid_ptr, sid) for sid in allowed_ace_sids):
+                if any(equal_sid(sid_ptr, sid) for sid in allowed_ace_sids):
                     continue
+                if not mask & forbidden:
+                    # Other principals may create siblings on ancestors. Codex's
+                    # sandbox group must also lack FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY.
+                    sandbox = (
+                        _codex_sandbox_sid()
+                        if ancestor and mask & 0x6 and _sid_string(sid_ptr).startswith("S-1-5-21-")
+                        else None
+                    )
+                    if sandbox is None or not equal_sid(sid_ptr, sandbox):
+                        continue
+                elif directory and private and not ancestor and not mask & leaf_write:
+                    # The exception applies to directory traversal and listing only.
+                    # Private files still require an ACL that protects their contents.
+                    sandbox = _codex_sandbox_sid()
+                    if sandbox is not None and equal_sid(sid_ptr, sandbox):
+                        continue
                 if (ancestor or flags & 0x10) and _is_capability_sid(sid_ptr):  # INHERITED_ACE
                     continue
                 raise UnsafePathError(f"Windows path grants access to an unverified principal: {_sid_string(sid_ptr)}")
@@ -328,7 +367,10 @@ def _pinned_path(
             if attributes[0] & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise UnsafePathError(f"Windows reparse point: {entry}")
             try:
-                acl = _private_acl(handle, ancestor=ancestor_only or entry != path, private=private)
+                acl = _private_acl(
+                    handle, ancestor=ancestor_only or entry != path, private=private,
+                    directory=bool(attributes[0] & stat.FILE_ATTRIBUTE_DIRECTORY),
+                )
             except UnsafePathError as exc:
                 raise UnsafePathError(f"{exc} ({entry})") from exc
         yield acl

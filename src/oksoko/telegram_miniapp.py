@@ -387,37 +387,57 @@ def _render_html(nonce: str) -> bytes:
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style nonce="{nonce}">
 :root {{
-  --bg: var(--tg-theme-bg-color, #ffffff);
-  --text: var(--tg-theme-text-color, #111827);
-  --hint: var(--tg-theme-hint-color, #6b7280);
-  --card: var(--tg-theme-secondary-bg-color, #f3f4f6);
-  --accent: var(--tg-theme-button-color, #2563eb);
-  --accent-text: var(--tg-theme-button-text-color, #ffffff);
-  --border: rgba(128, 128, 128, 0.22);
-  --ok: #16a34a;
-  --warn: #d97706;
-  --bad: #dc2626;
-  --muted: #6b7280;
+  color-scheme: light dark;
+  --bg: var(--tg-theme-bg-color, #fbf7f1);
+  --text: var(--tg-theme-text-color, #082a36);
+  --hint: var(--tg-theme-hint-color, #50666e);
+  --card: var(--tg-theme-secondary-bg-color, #ffffff);
+  --copper: #a4552b;
+  --on-copper: #ffffff;
+  --border: #e7dfd3;
+  --ok: #186545;
+  --ok-bg: #e5f4ec;
+  --warn: #8b4e12;
+  --warn-bg: #fdf1df;
+  --bad: #942e22;
+  --bad-bg: #fbe7e4;
+  --info: #17546d;
+  --info-bg: #e6f1f6;
+  --muted: #50666e;
+  --muted-bg: #f3ece2;
+  --shadow: 0 2px 10px rgba(8, 42, 54, 0.06);
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: var(--tg-theme-bg-color, #0f172a);
-    --text: var(--tg-theme-text-color, #f8fafc);
-    --hint: var(--tg-theme-hint-color, #94a3b8);
-    --card: var(--tg-theme-secondary-bg-color, #1e293b);
-    --accent: var(--tg-theme-button-color, #3b82f6);
-    --accent-text: var(--tg-theme-button-text-color, #ffffff);
-    --border: rgba(148, 163, 184, 0.2);
+    --bg: var(--tg-theme-bg-color, #0b1115);
+    --text: var(--tg-theme-text-color, #f3f6f8);
+    --hint: var(--tg-theme-hint-color, #9fb2be);
+    --card: var(--tg-theme-secondary-bg-color, #121a21);
+    --copper: #e08a56;
+    --on-copper: #0b1115;
+    --border: #24333e;
+    --ok: #6ee0ac;
+    --ok-bg: #133025;
+    --warn: #f4be75;
+    --warn-bg: #362614;
+    --bad: #f29b90;
+    --bad-bg: #3a1c19;
+    --info: #78c7eb;
+    --info-bg: #142d3b;
+    --muted: #9fb2be;
+    --muted-bg: #1c2934;
+    --shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
   }}
 }}
 * {{ box-sizing: border-box; }}
 body {{
   margin: 0;
-  padding: 12px 14px 28px;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  padding: 14px 14px max(28px, env(safe-area-inset-bottom));
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
   color: var(--text);
-  line-height: 1.4;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }}
 header {{
@@ -427,33 +447,59 @@ header {{
   gap: 10px;
   margin-bottom: 14px;
 }}
-h1 {{ font-size: 1.25rem; margin: 0; }}
+h1 {{ font-size: 1.3rem; font-weight: 700; letter-spacing: -0.02em; margin: 0; }}
 .sub {{ font-size: 0.8rem; color: var(--hint); margin-top: 2px; }}
 button.refresh {{
   border: 0;
-  border-radius: 10px;
-  padding: 8px 12px;
+  border-radius: 12px;
+  padding: 8px 14px;
   font-size: 0.85rem;
   font-weight: 600;
-  background: var(--accent);
-  color: var(--accent-text);
+  background: var(--copper);
+  color: var(--on-copper);
   cursor: pointer;
 }}
 button.refresh:disabled {{ opacity: 0.6; }}
-section {{ margin-top: 16px; }}
-h2 {{
-  font-size: 0.9rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--hint);
-  margin: 0 0 8px;
-}}
-.list {{ display: flex; flex-direction: column; gap: 8px; }}
-.card {{
+.tabs {{
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 4px;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 10px 12px;
+  margin-bottom: 14px;
+}}
+.tab-btn {{
+  border: 0;
+  background: transparent;
+  color: var(--hint);
+  padding: 7px 8px;
+  border-radius: 9px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+}}
+.tab-btn[aria-pressed="true"] {{
+  background: var(--copper);
+  color: var(--on-copper);
+}}
+section {{ margin-top: 16px; }}
+h2 {{
+  font-size: 0.82rem;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--hint);
+  margin: 0 0 8px;
+}}
+.list {{ display: flex; flex-direction: column; gap: 10px; }}
+.card {{
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 13px 14px;
+  box-shadow: var(--shadow);
 }}
 .row {{
   display: flex;
@@ -462,7 +508,7 @@ h2 {{
   gap: 8px;
   flex-wrap: wrap;
 }}
-.title {{ font-weight: 600; font-size: 0.95rem; }}
+.title {{ font-weight: 650; font-size: 0.95rem; }}
 .text {{
   margin: 6px 0 4px;
   font-size: 0.9rem;
@@ -472,32 +518,36 @@ h2 {{
 .badge {{
   display: inline-block;
   font-size: 0.74rem;
-  font-weight: 600;
-  padding: 2px 8px;
+  font-weight: 650;
+  padding: 3px 9px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
 }}
-.b-running, .b-available {{ color: var(--ok); border-color: var(--ok); }}
-.b-queued, .b-paused_quota, .b-limited, .b-needs_review {{ color: var(--warn); border-color: var(--warn); }}
-.b-failed, .b-exhausted {{ color: var(--bad); border-color: var(--bad); }}
-.b-succeeded {{ color: var(--ok); }}
-.b-canceled, .b-unknown, .b-stale {{ color: var(--muted); }}
+.b-running {{ background: var(--info-bg); color: var(--info); }}
+.b-available, .b-succeeded {{ background: var(--ok-bg); color: var(--ok); }}
+.b-queued, .b-paused_quota, .b-limited, .b-needs_review {{ background: var(--warn-bg); color: var(--warn); }}
+.b-failed, .b-exhausted {{ background: var(--bad-bg); color: var(--bad); }}
+.b-canceled, .b-unknown, .b-stale {{ background: var(--muted-bg); color: var(--muted); }}
 .bar {{
-  height: 6px;
+  height: 7px;
   border-radius: 999px;
-  background: var(--border);
+  background: var(--muted-bg);
   overflow: hidden;
-  margin-top: 6px;
+  margin-top: 8px;
 }}
-.bar-fill {{ height: 100%; background: var(--accent); }}
+.bar-fill {{ height: 100%; border-radius: 999px; background: var(--ok); }}
+.bar-fill.ok {{ background: var(--ok); }}
+.bar-fill.warn {{ background: var(--warn); }}
+.bar-fill.bad {{ background: var(--bad); }}
 .empty {{ font-size: 0.88rem; color: var(--hint); padding: 6px 2px; }}
 .banner {{
-  background: var(--card);
-  border: 1px solid var(--warn);
-  color: var(--text);
+  background: var(--warn-bg);
+  border: 1px solid transparent;
+  color: var(--warn);
   border-radius: 12px;
   padding: 10px 12px;
   font-size: 0.88rem;
+  font-weight: 500;
   margin-bottom: 12px;
 }}
 .hidden {{ display: none; }}
@@ -514,17 +564,23 @@ h2 {{
 
 <div id="banner" class="banner hidden" role="status"></div>
 
-<section>
+<div id="tabBar" class="tabs" role="group" aria-label="Görünüm filtresi">
+  <button type="button" class="tab-btn" data-tab="all" aria-pressed="true">Tümü</button>
+  <button type="button" class="tab-btn" data-tab="quotas" aria-pressed="false">Kotalar</button>
+  <button type="button" class="tab-btn" data-tab="jobs" aria-pressed="false">İşler</button>
+</div>
+
+<section id="secActive">
   <h2>Aktif işler ve kuyruk</h2>
   <div id="activeList" class="list"></div>
 </section>
 
-<section>
+<section id="secFinished">
   <h2>Son bitenler</h2>
   <div id="finishedList" class="list"></div>
 </section>
 
-<section>
+<section id="secQuotas">
   <h2>Kota durumu</h2>
   <div id="quotaList" class="list"></div>
 </section>
@@ -542,7 +598,7 @@ h2 {{
     canceled: "durduruldu"
   }};
   const AVAIL_LABELS = {{
-    stale: "eski ölçüm",
+    stale: "son okuma",
     available: "uygun",
     limited: "sınırlı",
     exhausted: "tükendi",
@@ -666,26 +722,28 @@ h2 {{
         const card = el("div", "card");
         const top = el("div", "row");
         top.appendChild(el("span", "title", q.name || q.provider || "?"));
-        const av = q.availability || "unknown";
+        const hasPct = typeof q.remaining_pct === "number" && isFinite(q.remaining_pct);
+        const av = (hasPct && q.remaining_pct <= 0) ? "exhausted" : (q.availability || "unknown");
         top.appendChild(el("span", "badge b-" + av, AVAIL_LABELS[av] || av));
         card.appendChild(top);
         const metaParts = [];
-        if (typeof q.remaining_pct === "number" && isFinite(q.remaining_pct)) {{
+        if (hasPct) {{
           metaParts.push("Kalan: %" + Math.round(q.remaining_pct));
         }}
         if (q.reset_at) {{
           metaParts.push("Yenilenme: " + fmtIso(q.reset_at));
         }}
         if (q.fresh === false) {{
-          metaParts.push(q.observed_at ? "ölçüm " + fmtIso(q.observed_at) : "eski ölçüm");
+          metaParts.push(q.observed_at ? "ölçüm " + fmtIso(q.observed_at) : "son okuma");
         }}
         if (metaParts.length > 0) {{
           card.appendChild(el("div", "meta", metaParts.join(" · ")));
         }}
-        if (typeof q.remaining_pct === "number" && isFinite(q.remaining_pct)) {{
+        if (hasPct) {{
           const bar = el("div", "bar");
-          const fill = el("div", "bar-fill");
           const pct = Math.max(0, Math.min(100, q.remaining_pct));
+          const fillClass = "bar-fill " + (pct <= 0 || av === "exhausted" ? "bad" : (pct <= 15 || av === "limited" ? "warn" : "ok"));
+          const fill = el("div", fillClass);
           fill.style.width = pct + "%";
           bar.appendChild(fill);
           card.appendChild(bar);
@@ -731,6 +789,23 @@ h2 {{
     }}
   }}
 
+  const tabBar = document.getElementById("tabBar");
+  const secActive = document.getElementById("secActive");
+  const secFinished = document.getElementById("secFinished");
+  const secQuotas = document.getElementById("secQuotas");
+  if (tabBar) {{
+    tabBar.addEventListener("click", function (ev) {{
+      const btn = ev.target && ev.target.closest ? ev.target.closest(".tab-btn") : null;
+      if (!btn) return;
+      const tab = btn.getAttribute("data-tab") || "all";
+      tabBar.querySelectorAll(".tab-btn").forEach(function (item) {{
+        item.setAttribute("aria-pressed", String(item === btn));
+      }});
+      if (secActive) secActive.classList.toggle("hidden", tab === "quotas");
+      if (secFinished) secFinished.classList.toggle("hidden", tab === "quotas");
+      if (secQuotas) secQuotas.classList.toggle("hidden", tab === "jobs");
+    }});
+  }}
   refreshBtn.addEventListener("click", loadState);
   document.addEventListener("visibilitychange", function () {{
     if (document.visibilityState === "visible") loadState();

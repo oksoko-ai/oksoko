@@ -17,7 +17,9 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import Future, wait
@@ -32,13 +34,13 @@ from oksoko.conversation import is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
 from oksoko.models import AgentProfile, RoutingPolicy, WorkspaceType
-from oksoko.platform import find_executable_on_path
+from oksoko.platform import UnsafePathError, find_executable_on_path, get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.work_folders import FolderError, WorkFolders
 
 PLAN_VERSION = 1
 MAX_PROVIDERS = 16
-VERIFICATION_TTL = 300
+VERIFICATION_TTL = 86400
 VERIFICATION_TIMEOUT = 35.0
 PROVIDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}")
 VERIFY_REQUEST_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
@@ -226,6 +228,113 @@ class OnboardingService:
         self.folders = folders
         self._verified: dict[str, Verification] = {}
         self._verification_lock = threading.Lock()
+        self._cache_path: Path | None = (
+            None if getattr(engine.store, "_read_only", False)
+            else (engine.paths.state_dir / "panel_verified_agents.json")
+        )
+        self._load_verified_cache()
+
+    def _load_verified_cache(self) -> None:
+        if self._cache_path is None:
+            return
+        platform = get_platform()
+        try:
+            fd = platform.open_nofollow(self._cache_path, os.O_RDONLY)
+        except (FileNotFoundError, OSError, UnsafePathError):
+            return
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return
+            if not platform.verify_private_path(self._cache_path, info, 0, mode_mask=0o077):
+                return
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                raw = json.loads(handle.read(65536))
+            fd = -1
+        except (OSError, ValueError, UnsafePathError):
+            return
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if not isinstance(raw, dict):
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        loaded: dict[str, Verification] = {}
+        for name, item in raw.items():
+            if not isinstance(name, str) or not isinstance(item, dict):
+                continue
+            profile = self.engine.registry.get_profile(name)
+            if profile is None:
+                continue
+            checked_epoch = item.get("checked_at_epoch")
+            if not isinstance(checked_epoch, (int, float)):
+                continue
+            age = now_wall - float(checked_epoch)
+            if age < 0 or age >= VERIFICATION_TTL:
+                continue
+            digest = item.get("profile_digest")
+            if digest != self._profile_digest(profile):
+                continue
+            mode = item.get("mode")
+            evidence = BillingEvidence(
+                mode=mode,
+                provenance=str(item.get("provenance") or "cached"),
+                account=None,
+                account_evidence=item.get("account_evidence") if isinstance(item.get("account_evidence"), str) else None,
+            ) if isinstance(mode, str) else None
+            loaded[name] = Verification(
+                checked_at=now_mono - age,
+                profile_digest=digest,
+                reason=item.get("reason") if isinstance(item.get("reason"), str) else None,
+                evidence=evidence,
+                context=None,
+                binding=item.get("binding") if isinstance(item.get("binding"), str) else None,
+                authenticated=item.get("authenticated") if isinstance(item.get("authenticated"), bool) else None,
+                installed=item.get("installed") if isinstance(item.get("installed"), bool) else None,
+            )
+        self._verified = loaded
+
+    def _save_verified_cache(self) -> None:
+        if self._cache_path is None:
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        payload: dict[str, dict[str, Any]] = {}
+        for name, check in self._verified.items():
+            age = max(0.0, now_mono - check.checked_at)
+            if age >= VERIFICATION_TTL:
+                continue
+            payload[name] = {
+                "checked_at_epoch": now_wall - age,
+                "profile_digest": check.profile_digest,
+                "reason": check.reason,
+                "mode": check.evidence.mode if check.evidence is not None else None,
+                "provenance": check.evidence.provenance if check.evidence is not None else None,
+                "account_evidence": check.evidence.account_evidence if check.evidence is not None else None,
+                "binding": check.binding,
+                "authenticated": check.authenticated,
+                "installed": check.installed,
+            }
+        try:
+            self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".panel-verified-", dir=str(self._cache_path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+            except (AttributeError, OSError):
+                pass
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp_name, self._cache_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
 
     def _workspaces(self) -> list[dict[str, Any]]:
         return [
@@ -327,6 +436,26 @@ class OnboardingService:
             result.update(authenticated=current.authenticated if current else None,
                           installed=current.installed if current else None)
         return result
+
+    def verify_signin(self, provider: str, profile: str | None) -> bool:
+        name = profile or provider
+        with self._verification_lock:
+            registered = self.engine.registry.get_profile(name)
+            if registered is None or registered.agent != provider:
+                return False
+            check = self._discover(name, registered)
+            self._verified = {**self._verified, name: check}
+            return check.reason is None and check.authenticated is True
+
+    def verified_billing_binding(self, name: str) -> str | None:
+        profile = self.engine.registry.get_profile(name)
+        check = self._verified.get(name)
+        if (profile is None or profile.agent not in SIGN_IN or check is None or check.reason is not None
+                or check.authenticated is not True or check.evidence is None or check.evidence.mode != "unknown"):
+            return None
+        if self._verification_reason(name, profile, check, {}) in {None, "billing_unverified"}:
+            return check.evidence.binding(profile)
+        return None
 
     def status(self, *, include_discovery: bool = False) -> dict[str, Any]:
         from oksoko.cli import _setup_check
@@ -471,6 +600,7 @@ class OnboardingService:
             if time.monotonic() >= deadline:
                 return timed_out()
             self._verified = verified
+            self._save_verified_cache()
             return respond("verified" if all(item["admitted"] for item in results) else "refused", results)
         finally:
             request_finished.set()

@@ -8,13 +8,13 @@ This roadmap records implemented capabilities and planned milestones. Features a
 
 ## Remaining development work
 
-Version 0.5.0 adds native Windows PowerShell installation/uninstallation and `.cmd` wrapper updates, evidence-based model/effort selection, an optional hard quota admission threshold, live mid-task handover execution, and an automated acceptance-criteria runner. Version 0.4.9 adds the expandable "Who did the work?" attribution view, optional-provider IDE/CLI discovery, multi-candidate Arena runs, a fail-closed Grok Build adapter, local/Ollama RAM and concurrency limits, an extended provider catalog, Adapter/Connector SDK 1.0 verifiers, and a workspace-isolated media validator. Version 0.4.8 adds opt-in release discovery and an updater for owned local source wrappers.
+Version 0.5.6 fixes Antigravity (`agy`) `MAX_QUOTA` routing with `model=default` and epoch-0 placeholder pools plus stale Claude last-reading visibility (#15), hardens Windows capability SID validation, shared-project vs. private-state reads, 8.3 short-path sensitive-file filtering, `telegram_bot` PID checks, and custom `-InstallDir` updates/uninstalls, and completes OpenCode CLI `--agent plan --pure` JSONL stream parsing. Version 0.5.5 completes native Windows runtime portability for Panel, Work, Conversations, Memory, Artifacts, Outcomes, Telegram Bot, and Interactive Update (#10, #13, #14), fixes Windows crash recovery (#11) and WAL sidecar races (#12), applies independent v0.5.4 security audit hardening, and adds the fail-closed OpenCode CLI adapter (`opencode`). Version 0.5.4 (Feature Freeze) fixes Windows managed worker PID registration and WAL sidecars (#9), adds user-scoped Windows Task Scheduler background services, Panel First-Run and Telegram Setup Wizards (EN/TR), loopback Ollama discovery and workspace-isolated media extractors, approval-gated GitHub and SSRF-protected Web Research connectors, bounded `COUNCIL` / `COURT` / `AUTOPILOT` modes, and a fixed-seed Arena Benchmark runner. Version 0.5.0–0.5.3 add native Windows PowerShell installation/uninstallation and `.cmd` wrapper updates, Windows Claude/Codex quota probing (#7, #8), evidence-based model/effort selection, an optional hard quota admission threshold, live mid-task handover execution, and an automated acceptance-criteria runner. Version 0.4.8–0.4.9 add opt-in release discovery/updater, the expandable "Who did the work?" attribution view, optional-provider IDE/CLI discovery, multi-candidate Arena runs, a fail-closed Grok Build adapter, local/Ollama RAM and concurrency limits, an extended provider catalog, Adapter/Connector SDK 1.0 verifiers, and a workspace-isolated media validator.
 
 v0.4.6 lets the project Panel start write jobs and apply their reviewed deliverables. The v1.0 decision follows stabilization and the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
 
 ## Next release — Development and verification backlog
 
-Target the release after v0.4.6. Verify existing implementations against these acceptance checks before extending them.
+Target v0.5.x stabilization and v1.0 release readiness. Verify existing implementations against these acceptance checks before extending them.
 
 ### Guided setup and first job
 
@@ -94,7 +94,7 @@ Owner decision (2026-11-30): v0.2 closes one gap — managing several AI jobs ac
 
 11. Independent technical audit (moved here from v0.1).
 12. Clean Git history or start a fresh public repository (older commits contain the local `devam.md` handover with personal paths). `scripts/export_public_tree.py` exports a reviewed commit as a new single-commit repository, leaves out internal reports and audits of private builds, and stops if a kept file matches a personal-data pattern.
-13. Final logo and brand assets. Release candidate in `docs/brand/`, waiting for owner approval.
+13. Final logo and brand assets. Approved (`v3` clearly separated copper quill base) in `docs/brand/` and packaged in `src/oksoko/assets/`.
 14. Trademark search (WIPO, TÜRKPATENT, EUIPO; classes 9 and 42). Web search done (see `docs/BRAND.md`); the three registries need a manual browser search.
 15. Public repository and release.
 
@@ -162,6 +162,20 @@ Each route needs an actual client run with profile binding and project integrity
 - Polish local and authenticated remote operation and verify native Windows and macOS workflows.
 - Extend guided setup to official sign-in, provider and resource policy selection, and optional Telegram configuration.
 - Broaden connector and media capabilities, provider coverage, and native client integration.
+
+### Planned UX, Visibility & Workflow Enhancements (Post-v0.5.6 Backlog)
+
+#### High-value quick wins
+- [ ] **Quota handoff timeline cards:** Surface existing SQLite routing and failover decisions directly in the job/chat timeline (which provider stopped, why the successor qualified, which checkpoint transferred, and whether reset timing was observed, estimated, or unknown). Preserve missing usage/cost values instead of inventing zeros.
+- [ ] **Panel-first offline demo (`oksoko try`):** Reuse `FakeAdapter` in a dedicated disposable workspace reachable from the Panel or AI-guided setup, scripting one end-to-end job showing live progress, a quota pause/handoff, and a digest-bound patch awaiting approval—strictly isolated from real quota/state and clearly labeled as simulated.
+- [ ] **Attempt-bound mid-turn worker reports (`oksoko report`):** Persist bounded, redacted `checkpoint`, `needs_input`, and `stuck` updates scoped to the active `project + task + attempt` with coalesced director notifications. Keep `done` reports advisory only; completion and checkpoint authority remain with Oksoko's managed lifecycle.
+- [ ] **Proof (claim vs. evidence) view alongside delivery review:** Display a read-only `verified` / `contradicted` / `unverified` summary linking final-message test/build/lint claims to recorded command evidence and `acceptance.py` results. Keep any rerun bound to explicit `argv`, `shell=False`, bounded output, and the reviewed delivery digest.
+- [ ] **Per-seat quota pool separation across Team/Business workspaces (Codex, Claude, Antigravity):** Distinguish independent seats that share a workspace/organization account ID when provider evidence shows distinct user/seat identity and independent quota windows (`reset_at` / remaining limits), so one exhausted seat does not conservatively mark healthy sibling seats in the same workspace as exhausted. Audit the same shared-org/workspace pooling behavior for **Claude Code** and **Antigravity** alongside **Codex**, while keeping fail-closed merging whenever seat independence cannot be proven.
+
+#### Medium-term strategic ideas
+- [ ] **Warm Codex session pilot with continuity receipts:** Pilot stdlib JSON-RPC warm `codex app-server` sessions for narrowly scoped interactive/read-only runs, bound to verified profile, workspace, and scope, with an idle reaper, resume cursor, delta/reconstruction handling, and explicit `prepared → submitting → accepted → outcome_unknown` receipts that block automatic replay until reconciled.
+- [ ] **Reviewed memory retrieval and conflict queue:** Add workspace-scoped lexical search with source references in `sqlite3` (FTS with deterministic fallback) and an owner-reviewed queue for potential memory contradictions or duplicates, keeping ranking strictly advisory.
+- [ ] **Saved roster presets (fleets) and approval-bound patch comparison:** Support reusable `profile@model:effort` presets with pre-dispatch eligibility previews, plus a coding-oriented multi-worktree comparison mode from a shared base commit that surfaces verified diffs and acceptance results through the existing digest-bound delivery approval flow.
 
 ## v1.0 — Stable Universal AI Platform
 - Stable, versioned **Universal Agent Adapter SDK** and **Tool Connector SDK** with compliance test kits

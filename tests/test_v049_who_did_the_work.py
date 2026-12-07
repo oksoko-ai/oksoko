@@ -154,7 +154,10 @@ class WhoDidTheWorkTests(unittest.TestCase):
         for path in ("/", "/projects"):
             code, body, _ = self.request("GET", path, auth=False)
             self.assertEqual(code, 200)
-            self.assertIn(b'<script src="/work-attribution.js" defer></script>', body)
+            self.assertIn(b'<script type="module" src="/app/js/app.js"></script>', body)
+        code, body, _ = self.request("GET", "/app/js/views/projects.js", auth=False)
+        self.assertEqual(code, 200)
+        self.assertIn(b"who_did_the_work", body)
         code, body, _ = self.request("GET", "/work-attribution.js", auth=False)
         self.assertEqual(code, 200)
         for part in (b"node('details')", b"node('summary'", b"reported_input_tokens", b"reported_output_tokens",

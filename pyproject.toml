@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oksoko"
-version = "0.5.6"
+version = "0.5.7"
 description = "Self-hosted, provider-independent, quota-aware multi-agent orchestration platform."
 readme = "README.md"
 license = { text = "Apache-2.0" }
@@ -46,4 +46,13 @@ include = ["oksoko", "oksoko.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-oksoko = ["assets/oksoko-symbol-transparent.png"]
+oksoko = [
+  "assets/oksoko-symbol-transparent.png",
+  "assets/favicon.ico",
+  "assets/apple-touch-icon.png",
+  "ui/static/*.html",
+  "ui/static/css/*.css",
+  "ui/static/js/*.js",
+  "ui/static/js/views/*.js",
+  "ui/static/js/components/*.js",
+]

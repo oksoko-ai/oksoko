@@ -156,7 +156,8 @@ def _unique_settings(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def _read_regular_bytes(path: Path, *, limit: int = _CONFIG_LIMIT) -> bytes:
     if os.name == "nt":
-        fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True)
+        private = path.name.casefold() not in {"config.toml", "settings.json", ".mcp.json"}
+        fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True, private=private)
     else:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, "rb") as stream:

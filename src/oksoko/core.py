@@ -4842,6 +4842,7 @@ class OksokoEngine:
         preferred_provider: str | None = None,
         triggered_by_auto: bool = False,
         force: bool = False,
+        task_id: str | None = None,
     ) -> list[RunOutcome]:
         """Reconcile an abandoned execution, then consider queued work oldest first."""
         self.require_control_context()
@@ -4872,7 +4873,7 @@ class OksokoEngine:
         outcomes: list[RunOutcome] = []
         refreshed = False
         project_root = Path(project.canonical_path)
-        for task in self.store.iter_resume_candidates(project.project_id):
+        for task in self.store.iter_resume_candidates(project.project_id, task_id=task_id):
             if len(outcomes) >= 20:
                 break
             if triggered_by_auto:

@@ -9,7 +9,9 @@ _HTML = """<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Oksoko</title>
+  <link rel="icon" href="/favicon.ico" sizes="any">
   <link rel="icon" href="/oksoko-symbol.png" type="image/png">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/theme.css">
   <link rel="stylesheet" href="/chat.css">
   <script src="/panel-i18n.js" defer></script>
@@ -19,7 +21,7 @@ _HTML = """<!doctype html>
 <body>
   <noscript><p data-i18n="panel.enable_js">{{panel.enable_js}}</p></noscript>
   <main id="locked" class="locked" hidden>
-    <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="36"> Oksoko</div>
+    <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="32"> Oksoko</div>
     <h1 data-i18n="panel.unlock_chat">{{panel.unlock_chat}}</h1>
     <form id="unlock-form">
       <label for="access-key" data-i18n="panel.access_key">{{panel.access_key}}</label>
@@ -37,10 +39,10 @@ _HTML = """<!doctype html>
       <button id="menu" class="outline" type="button" aria-expanded="false"
          aria-controls="sidebar">{{panel.menu}}</button>
       <span id="current-title">{{panel.new_chat}}</span>
-      <img class="top-mark" src="/oksoko-symbol.png" alt="Oksoko" width="24" height="28">
+      <img class="top-mark" src="/oksoko-symbol.png" alt="Oksoko" width="26" height="26">
     </header>
     <aside id="sidebar" class="sidebar" data-i18n-aria-label="panel.sidebar" aria-label="{{panel.sidebar}}">
-      <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="36"> Oksoko</div>
+      <div class="brand"><img src="/oksoko-symbol.png" alt="" width="32" height="32"> Oksoko</div>
       <button id="new-chat" class="primary" type="button">
         <span aria-hidden="true">+</span> <span data-i18n="panel.new_chat">{{panel.new_chat}}</span>
       </button>

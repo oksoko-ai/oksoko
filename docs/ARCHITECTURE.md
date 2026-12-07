@@ -10,12 +10,12 @@ Oksoko Core is a **deterministic, provider-independent, work-type-agnostic runti
 
 ## 2. Layered Architecture
 
-Claude Code and OpenAI Codex are the two managed providers in v0.1. Either may be Director or Worker and may take over from the other under the existing gates. Antigravity discovery sits outside managed dispatch. MCP exposes project-bound read-only tools by default. A provider-independent external MCP Director remains v0.2 research with its own prospective trust model.
+Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) are the built-in managed providers. Any eligible provider may be Director or Worker and may take over from another under the admission and quota gates. Explicitly selected fail-closed adapters (`opencode`, `grok`) and loopback `local-*` / Ollama adapters extend execution without altering the zero-paid-fallback default. MCP exposes project-bound read-only tools by default.
 
 ```text
-  Native CLIs   Oksoko CLI   [v0.2: Native Web UI (Simple/Expert)]   [v0.2: Telegram Bot]   [Optional: Hermes]
+  Native CLIs   Oksoko CLI   Native Web UI (Simple/Expert)   Telegram Bot & Mini App   [Optional: Hermes]
        \            |                         |                              |                    /
-        +-------------- Unified Interface Layer (Local MCP / IPC / Concurrency Guard) -----------+
+        +-------------- Unified Interface Layer (Local MCP / ACP / Concurrency Guard) -----------+
                                           |
   ====================================== OKSOKO CORE =======================================
   - Workspace Registry & Policy (development, general_chat, research, social_media, custom)
@@ -29,24 +29,24 @@ Claude Code and OpenAI Codex are the two managed providers in v0.1. Either may b
   - Authoritative Operational Store (SQLite WAL + append-only Event Journal)
   ==========================================================================================
                          /                                           \
-    Universal AgentAdapter SDK (v1.0)                     [v0.3] Tool Connector SDK
+    Universal AgentAdapter SDK (v1.0)                     Tool Connector SDK (v1.0)
      ("Who performs the task?")                        ("Which external tools can run?")
-   Claude | Codex | SDK extension points              GitHub | Telegram | Web | Social | MCP
+   Claude | Codex | Agy | OpenCode | Local             GitHub | Web Research | Telegram | MCP
 ```
 
 ## 2.1 Architectural Boundaries for Long-Term Extensibility
 
 - **Workspace Generalization:** `WorkspaceType` separates `development` (Git inspection, worktree isolation, `devam.md`) from `general_chat`, `personal_assistant`, `research`, `social_media`, `marketing`, `business`, and `custom` workspaces. Non-development workspaces never require Git or `devam.md`.
-- **Agent Adapter vs. Tool Connector:** Agent Adapters execute reasoning/tasks (and participate in quota routing/failover). Tool Connectors (planned v0.3) expose external capabilities with workspace/action-scoped permissions and explicit approval gates for external side effects.
+- **Agent Adapter vs. Tool Connector:** Agent Adapters execute reasoning/tasks (and participate in quota routing/failover). Tool Connectors (SDK `1.0`, including approval-gated GitHub and SSRF-protected Web Research) expose external capabilities with workspace/action-scoped permissions and explicit approval gates for external side effects.
 - **Multi-Layer Memory Authoritative Sources:**
   - *Operational State* (leases, tasks, quotas, approvals) → SQLite authoritative.
   - *Workspace Memory* → SQLite structured records + optional human-editable `devam.md` for `development` workspaces.
-  - *Conversation Memory* (v0.2) → provider-independent canonical message log in SQLite (native provider session IDs stored as optional references only).
-  - *Personal Memory* (v0.2) → isolated user-editable store, never leaked across workspaces without policy approval.
-- **Unified Interfaces, Simple/Expert UX & Concurrency:** Future interfaces (Native Web UI with Simple Mode default & Expert Mode, Native Telegram Bot via long polling, TUI, Local API) are strictly optional interface adapters speaking to the exact same Core and single-writer fencing lease, preventing cross-interface race conditions. Web UI defaults to `localhost` only (Local Mode), with authenticated Remote Mode opt-in.
-- **Artifact & File Management Boundary:** General non-code artifacts (PDF, Word, Excel, images, audio, video) are managed per workspace with strict upload size limits, safe path validation, and resource bounds. Processing is delegated to authorized agents using optional external tools (e.g., FFmpeg, Whisper, ImageMagick, Python) rather than embedding heavy media engines inside Oksoko Core.
+  - *Conversation Memory* → provider-independent canonical message log in SQLite (native provider session IDs stored as optional references only).
+  - *Personal Memory* → isolated user-editable store, never leaked across workspaces without policy approval.
+- **Unified Interfaces, Simple/Expert UX & Concurrency:** Optional interfaces (Native Web UI with Simple Mode default & Expert Mode in EN/TR, Native Telegram Bot via long polling + Mini App, read-only TUI, Local MCP/ACP) are strictly optional interface adapters speaking to the exact same Core and single-writer fencing lease, preventing cross-interface race conditions. Web UI defaults to `localhost` only (Local Mode), with authenticated Remote Mode opt-in.
+- **Artifact & File Management Boundary:** General non-code artifacts (PDF, Word, Excel, images, audio, video) are managed per workspace with strict upload size limits, safe path validation, and resource bounds. Processing uses workspace-isolated `shell=False` local extractors (`pdftotext`, `ffprobe`, `ffmpeg`, `whisper`, `magick`) rather than embedding heavy media engines inside Oksoko Core.
 - **Six-Way Agent Separation & Fault Isolation:** `Agent`, `Provider`, `Model`, `Auth Profile`, `Quota Pool`, and `Capabilities` are modeled independently (`AgentProfile` in `src/oksoko/models.py`). Profiles sharing a `Quota Pool` never double-count capacity, and adapter crashes are isolated from Core.
-- **Platform Portability (`PlatformAdapter`):** OS-specific filesystem paths (Linux XDG vs. macOS `~/Library`), binary discovery paths (including Apple Silicon `/opt/homebrew/bin` and Intel `/usr/local/bin`), advisory file locking, process-group termination, PID checks, and service manager metadata (`systemd` vs. `launchd`) are isolated in `src/oksoko/platform.py`. Core contains zero Linux-specific imports or syscalls.
+- **Platform Portability (`PlatformAdapter`):** OS-specific filesystem paths (Linux XDG, macOS `~/Library`, Windows `%APPDATA%`/`%LOCALAPPDATA%`), binary discovery paths (including Apple Silicon `/opt/homebrew/bin`, Intel `/usr/local/bin`, and Windows WinGet Links), advisory file locking, Win32 ACL / 8.3 short-path checks, process-group / Job Object termination, PID checks, and service manager metadata (`systemd`, `launchd`, Windows Task Scheduler) are isolated in `src/oksoko/platform.py` and `src/oksoko/_windows.py`. Core contains zero OS-specific syscall bypasses.
 - **Dependency Policy:** Core keeps zero external runtime dependencies (Python 3.11+ stdlib). Optional adapters, Tool Connectors, Telegram/Web interfaces, or Hermes bridges may carry isolated optional dependencies. See [ADAPTER_SDK.md](ADAPTER_SDK.md).
 
 ## 3. Managed Sessions vs. Native CLI Sessions

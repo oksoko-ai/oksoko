@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 from oksoko import windows_services as services
+from oksoko.ui.assets import ASSET_PATHS
 
 ROOT = Path(__file__).resolve().parents[1]
 SID = "S-1-5-21-123-456-789-1001"
@@ -21,6 +22,13 @@ CMD = PureWindowsPath(r"C:\Users\Sample User\Oksoko\bot.cmd")
 CMD_EXE = PureWindowsPath(r"C:\Windows\System32\cmd.exe")
 DEFINITION = PureWindowsPath(r"C:\Users\Sample User\task.xml")
 NS = {"": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+LOGO_ASSET = "assets/oksoko-symbol-transparent.png"
+FAVICON_ASSET = "assets/favicon.ico"
+APPLE_TOUCH_ASSET = "assets/apple-touch-icon.png"
+PUBLIC_ASSETS = {
+    Path(LOGO_ASSET), Path(FAVICON_ASSET), Path(APPLE_TOUCH_ASSET),
+    *(Path("ui/static", relative) for relative, _ in ASSET_PATHS.values()),
+}
 MISSING = 0x80070002
 NOT_RUNNING = 0x8004130B
 
@@ -229,13 +237,21 @@ class DistributionTests(unittest.TestCase):
         packaging = metadata["tool"]["setuptools"]
         self.assertFalse(packaging["include-package-data"])
         self.assertFalse(packaging["packages"]["find"]["namespaces"])
-        asset = "assets/oksoko-symbol-transparent.png"
-        self.assertEqual(packaging["package-data"], {"oksoko": [asset]})
-        self.assertTrue(resources.files("oksoko").joinpath(*asset.split("/")).read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertEqual(packaging["package-data"], {"oksoko": [
+            LOGO_ASSET, FAVICON_ASSET, APPLE_TOUCH_ASSET, "ui/static/*.html", "ui/static/css/*.css",
+            "ui/static/js/*.js", "ui/static/js/views/*.js", "ui/static/js/components/*.js",
+        ]})
+        package = ROOT / "src" / "oksoko"
+        self.assertEqual({
+            path.relative_to(package)
+            for pattern in packaging["package-data"]["oksoko"]
+            for path in package.glob(pattern) if path.is_file()
+        }, PUBLIC_ASSETS)
+        logo = resources.files("oksoko").joinpath(*LOGO_ASSET.split("/")).read_bytes()
+        self.assertTrue(logo.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_package_tree_has_no_private_files(self):
         package = ROOT / "src" / "oksoko"
-        allowed = {Path("assets/oksoko-symbol-transparent.png")}
         for path in package.rglob("*"):
             relative = path.relative_to(package)
             if "__pycache__" in relative.parts:
@@ -243,7 +259,7 @@ class DistributionTests(unittest.TestCase):
             self.assertFalse(path.is_symlink(), relative)
             self.assertFalse(any(part.startswith(".") for part in relative.parts), relative)
             if path.is_file():
-                self.assertTrue(path.suffix == ".py" or relative in allowed, relative)
+                self.assertTrue(path.suffix == ".py" or relative in PUBLIC_ASSETS, relative)
 
 
 class PowerShellTests(unittest.TestCase):

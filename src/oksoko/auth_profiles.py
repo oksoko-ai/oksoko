@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, get_platform
+
 AUTH_PROFILE_PROVIDERS = ("claude", "codex", "agy")
 # Antigravity has no config-directory variable: an `agy` profile root is the HOME the CLI runs
 # with, so its account state lives in `<root>/.gemini` and the default `~/.gemini` stays reserved.
@@ -106,16 +108,25 @@ def validate_config_root(
     other_profiles: Iterable[AuthProfileSpec] = (),
 ) -> Path:
     """Fail closed unless the root is a private, user-owned directory isolated from projects and state."""
+    path = Path(spec.config_root)
+    platform = get_platform() if os.name == "nt" else None
     try:
-        resolved = Path(spec.config_root).resolve(strict=True)
+        original_info = platform.lstat(path) if platform is not None else None
+        resolved = path.resolve(strict=True)
         info = resolved.stat()
     except (OSError, RuntimeError) as exc:
         raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root does not exist") from exc
+    except (UnsafePathError, PlatformUnsupportedError) as exc:
+        raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root is unsafe: {exc}") from exc
     if not stat.S_ISDIR(info.st_mode):
         raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root is not a directory")
-    if hasattr(os, "getuid") and info.st_uid != os.getuid():
+    if platform is not None:
+        if (original_info is None or not os.path.samestat(original_info, info)
+                or not platform.verify_private_path(path, original_info, mode=0)):
+            raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root has an unsafe Windows owner or ACL")
+    elif hasattr(os, "getuid") and info.st_uid != os.getuid():
         raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root is not owned by the current user")
-    if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+    if os.name != "nt" and info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
         raise AuthProfileError(f"Auth profile {spec.profile_id!r} config_root is group- or world-writable")
     home_resolved = home.resolve(strict=False)
     if resolved == home_resolved or home_resolved.is_relative_to(resolved):

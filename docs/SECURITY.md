@@ -2,7 +2,7 @@
 
 ## Threat Model Summary
 
-| Threat | Mitigation in Oksoko v0.5.5 |
+| Threat | Mitigation in Oksoko v0.5.7 |
 |---|---|
 | **Shell / Argv Injection** | All subprocess calls use `subprocess.Popen` / `asyncio` with `shell=False` and explicit `list[str]` arguments. Prompt strings are never interpolated into shell commands, and `--` option terminators are used where supported. |
 | **Path & Symlink Traversal** | All project and file paths are resolved via `Path.resolve()` and verified to stay within the registered project root. Escaping symlinks are rejected. |
@@ -21,7 +21,7 @@
 
 ## Data Storage & Retention
 
-- POSIX application state roots are created with mode `0700`. Existing state roots must be owned by the current user and cannot be group- or world-writable.
+- POSIX application state roots are created with mode `0700`. Existing state roots must be owned by the current user and cannot be group- or world-writable. On Windows, state/config files require private user/SYSTEM/Administrators ACLs (allowing only derived AppContainer capability SIDs `S-1-15-3-*` on verified-owner ancestors/inherited leaves), while shared project reads use read-only shared ACL checks after expanding Windows 8.3 short paths (`GetLongPathNameW`) prior to sensitive-file filtering.
 - Config: `${XDG_CONFIG_HOME:-~/.config}/oksoko/config.json` (mode `0600`)
 - State DB: `${XDG_DATA_HOME:-~/.local/share}/oksoko/state.db` (mode `0600`)
 - Bounded logs and locks live under `${XDG_STATE_HOME:-~/.local/state}/oksoko/` in directories created with mode `0700`. Read-only MCP startup leaves those directories untouched. Managed run logs record structured exit and byte-count diagnostics and omit raw stdout and stderr.

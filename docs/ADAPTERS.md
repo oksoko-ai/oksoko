@@ -2,7 +2,7 @@
 
 Oksoko interacts with every AI agent through the versioned Universal `AgentAdapter` SDK (`contract_version = "1.0"`). For authoring new or third-party adapters, see [ADAPTER_SDK.md](ADAPTER_SDK.md).
 
-## Built-in v0.2 Adapter Scope
+## Built-in Managed Adapter Scope
 
 Claude Code, OpenAI Codex, and Antigravity support managed execution subject to admission policy. FakeAdapter is the offline test adapter.
 
@@ -29,6 +29,10 @@ Claude Code, OpenAI Codex, and Antigravity support managed execution subject to 
 > Antigravity requires an allowlisted profile and an isolated Git worktree. Resume starts a new provider turn from the Oksoko checkpoint. Native MCP client behavior and effective billing still need separate verification. See [provider usage](USAGE.md#antigravity).
 
 Unsupported capabilities never crash Core; they are enforced during routing and reported via `oksoko agents capabilities <name>` and `oksoko adapters validate`.
+
+## OpenCode CLI adapter
+
+`src/oksoko/adapters/opencode.py` provides a fail-closed, explicitly selected `OpenCodeAdapter` (`opencode`, Adapter SDK `1.0`). Automatic routing and API-key environments are blocked by default; execution requires an authenticated session with verified zero overage. Read-only invocations run with `--agent plan --pure`, parse multi-line JSONL streams (with error precedence over partial assistant output), and redact secrets before output truncation.
 
 ## Grok Build pilot
 

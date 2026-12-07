@@ -5,7 +5,7 @@ process, so routing, quota, leases, checkpoints and redaction stay in the engine
 
 Security model (docs/design/TELEGRAM_MULTI_JOB_CONTROL.md section 5):
 - outbound long polling only, standard library ``urllib``;
-- allowlisted Telegram users, private chats only, everyone else ignored;
+- commands require an allowlisted user in a private chat;
 - buttons carry opaque single-use ids that expire;
 - outgoing text is redacted and size-capped; no arbitrary shell.
 """
@@ -29,7 +29,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -248,6 +248,10 @@ def msg(key: str, **values: Any) -> str:
 
 
 class BotError(RuntimeError):
+    pass
+
+
+class _BotConfigurationChanged(RuntimeError):
     pass
 
 
@@ -528,7 +532,7 @@ class TelegramAPI:
 @dataclass
 class BotConfig:
     token: str = field(repr=False)
-    allowed_user_id: int
+    allowed_user_id: int | None
     aliases: dict[str, str] = field(default_factory=dict)
     miniapp_port: int | None = None
     miniapp_url: str | None = None
@@ -536,6 +540,8 @@ class BotConfig:
 
     @property
     def allowed_user_ids(self) -> tuple[int, ...]:
+        if self.allowed_user_id is None:
+            return ()
         return (self.allowed_user_id, *self.additional_user_ids)
 
 
@@ -567,7 +573,8 @@ def load_config(paths: OksokoPaths) -> BotConfig:
             raise BotError(f"{path} is not a valid Telegram bot configuration") from None
     try:
         token = str(data["token"])
-        user_id = int(data["allowed_user_id"])
+        raw_owner = data["allowed_user_id"]
+        user_id = int(raw_owner) if raw_owner is not None else None
         additional = data.get("additional_user_ids", [])
         if not isinstance(additional, list) or not all(
             type(item) is int and 0 < item < 2**52 for item in additional
@@ -576,9 +583,9 @@ def load_config(paths: OksokoPaths) -> BotConfig:
         aliases = {str(k): str(v) for k, v in (data.get("aliases") or {}).items()}
         raw_port = data.get("miniapp_port")
         raw_url = data.get("miniapp_url")
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError, AttributeError):
         raise BotError(f"{path} is not a valid Telegram bot configuration") from None
-    if not _TOKEN_RE.match(token) or user_id <= 0:
+    if not _TOKEN_RE.fullmatch(token) or (user_id is None and additional) or (user_id is not None and user_id <= 0):
         raise BotError(f"{path} is not a valid Telegram bot configuration")
     miniapp_port: int | None = None
     if raw_port is not None:
@@ -1036,9 +1043,13 @@ class Bot:
         max_concurrent: int = MAX_CONCURRENT_JOBS,
         inbox_dir: Path | None = None,
         threads: ThreadRouter | None = None,
+        pairing_hook: Callable[..., dict | None] | None = None,
+        refresh_config: Callable[[], BotConfig] | None = None,
     ) -> None:
         self.api, self.config, self.store, self.work_dir = api, config, store, work_dir
         self.threads = threads
+        self.pairing_hook = pairing_hook
+        self.refresh_config = refresh_config
         self.projects, self.launcher, self.clock, self.log = projects, launcher, clock, log
         self.project_identity = project_identity
         self.sensitive_excludes = sensitive_excludes
@@ -1128,25 +1139,43 @@ class Bot:
 
     # ---- update handling
     def handle_update(self, update: dict[str, Any]) -> None:
+        if self.refresh_config is not None:
+            self.config = self.refresh_config()
         if "callback_query" in update:
             self._on_callback(update["callback_query"])
             return
         message = update.get("message")
         if not isinstance(message, dict):
             return  # edited messages, channel posts and other update types are ignored
-        sender = (message.get("from") or {}).get("id")
-        chat = message.get("chat") or {}
-        if (type(sender) is not int or sender not in self.config.allowed_user_ids
-                or chat.get("type") != "private" or chat.get("id") != sender):
+        user = message.get("from")
+        chat = message.get("chat")
+        if not isinstance(user, dict) or not isinstance(chat, dict):
+            return
+        sender = user.get("id")
+        private = (type(sender) is int and type(chat.get("id")) is int
+                   and chat.get("type") == "private" and chat["id"] == sender)
+        forwarded = any(key in message for key in
+                        ("forward_origin", "forward_from", "forward_from_chat", "forward_date"))
+        text = message.get("text")
+        if private and not forwarded and isinstance(text, str) and self.pairing_hook is not None:
+            from oksoko.telegram_pairing import PAIRING_PROMPT, is_pairing_command
+
+            if is_pairing_command(text):
+                name = " ".join(value for key in ("first_name", "last_name")
+                                if isinstance(value := user.get(key), str))
+                if self.pairing_hook("private", sender, sender, text, name, user.get("username")):
+                    # This single fixed reply may go to an unapproved pairing candidate.
+                    self.api.call("sendMessage", chat_id=sender, text=PAIRING_PROMPT)
+                return
+        if not private or sender not in self.config.allowed_user_ids:
             self.log("ignored message from unauthorized user or non-private chat")
             return
-        if any(key in message for key in ("forward_origin", "forward_from", "forward_from_chat", "forward_date")):
+        if forwarded:
             self.send(int(chat["id"]), msg("forward_ignored"))
             return
         if self._on_thread_reply(int(chat["id"]), message, update.get("update_id")):
             return
         parent = self._replied_job(int(chat["id"]), message)
-        text = message.get("text")
         if isinstance(text, str) and text.strip():
             self._on_text(int(chat["id"]), text.strip(), parent=parent)
         elif any(key in message for key in _UNSUPPORTED_MEDIA_KEYS):
@@ -2263,6 +2292,8 @@ class Bot:
                 self.log(safe_text(f"update failed: {exc}", scrub=(self.config.token,)))
             if "callback_query" in update:
                 self.store.put("offset", offset)
+        if self.refresh_config is not None:
+            self.config = self.refresh_config()
         self.tick()
 
 
@@ -2270,6 +2301,40 @@ class Bot:
 
 def _state_dir(paths: OksokoPaths) -> Path:
     return paths.state_dir / "telegram"
+
+
+@contextmanager
+def _telegram_lock(paths: OksokoPaths, *, name: str = "bot.lock", create: bool = True):
+    state = _state_dir(paths)
+    platform = get_platform()
+    windows = isinstance(platform, WindowsPlatform)
+    if create:
+        if windows:
+            platform.ensure_private_directory(state, parents=True)
+        else:
+            state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with platform.pin_directory(state) if windows else nullcontext():
+        lock_path = state / name
+        fd = platform.open_nofollow(lock_path, os.O_RDWR | (os.O_CREAT if create else 0), nonblocking=True)
+        with os.fdopen(fd, "r+b", buffering=0) as lock:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or not platform.verify_private_path(lock_path, info, 0, mode_mask=0o077)):
+                raise BotError("Unsafe Telegram lock file")
+            if windows:
+                platform.lock_file(lock, blocking=False)
+            else:
+                platform.lock_directory(fd, exclusive=True, blocking=False)
+            try:
+                yield lock
+            finally:
+                if windows:
+                    platform.unlock_file(lock)
+
+
+def _write_lock_owner(lock, manager: str) -> None:
+    lock.seek(1)  # Windows reserves byte zero for the advisory lock.
+    lock.write(f"{os.getpid()} {manager}".ljust(64).encode("ascii"))
 
 
 def _file_logger(path: Path) -> Callable[[str], None]:
@@ -2366,24 +2431,29 @@ def _panel_threads(paths: OksokoPaths, log: Callable[[str], None]) -> Any:
         return None
 
 
-def run(paths: OksokoPaths, *, once: bool = False) -> int:
-    config = load_config(paths)
+def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., dict | None] | None = None) -> int:
+    from oksoko.telegram_pairing import forward_pairing, telegram_process_manager
+
     state = _state_dir(paths)
-    platform = get_platform()
     with ExitStack() as resources:
         try:
-            if isinstance(platform, WindowsPlatform):
-                platform.ensure_private_directory(state, parents=True)
-                resources.enter_context(platform.directory_lock(state, lock_name="bot.lock"))
-            else:
-                state.mkdir(parents=True, exist_ok=True, mode=0o700)
-                lock_fd = platform.open_nofollow(state / "bot.lock", os.O_RDWR | os.O_CREAT, nonblocking=True)
-                resources.callback(os.close, lock_fd)
-                platform.lock_directory(lock_fd, exclusive=True, blocking=False)
+            lock = resources.enter_context(_telegram_lock(paths))
+            _write_lock_owner(lock, "starting")
         except BlockingIOError:
             raise BotError("Another oksoko bot is already running for this Oksoko home") from None
         except (OSError, ValueError):
             raise BotError("Cannot safely acquire the Telegram bot lock") from None
+        config = load_config(paths)
+
+        def refresh_config() -> BotConfig:
+            try:
+                current = load_config(paths)
+            except (BotError, OSError, ValueError):
+                raise _BotConfigurationChanged from None
+            if current.token != config.token:
+                raise _BotConfigurationChanged
+            return current
+
         log = _file_logger(state / "bot.log")
         bot_db = state / "bot.db"
         store = resources.enter_context(closing(BotStore(bot_db)))
@@ -2394,9 +2464,20 @@ def run(paths: OksokoPaths, *, once: bool = False) -> int:
                   projects=lambda: registered_projects(paths),
                   project_identity=lambda project: registered_project_identity(paths, project),
                   sensitive_excludes=lambda: load_global_config(paths).sensitive_excludes, log=log,
-                  threads=threads)
-        if config.miniapp_port is not None:
+                  threads=threads, refresh_config=refresh_config,
+                  pairing_hook=pairing_hook or (lambda *args: forward_pairing(paths, config.token, *args)))
+        if config.miniapp_port is not None and config.allowed_user_id is not None:
             from oksoko.telegram_miniapp import make_state_provider, start_miniapp_server
+
+            provide_state = make_state_provider(
+                paths, bot_db, allowed_user_id=config.allowed_user_id, token=config.token,
+                refresh_quotas=lambda: default_cli(["--json", "quota"]),
+            )
+
+            def current_owner_state():
+                if refresh_config().allowed_user_id != config.allowed_user_id:
+                    raise _BotConfigurationChanged
+                return provide_state()
 
             try:
                 miniapp_server, _ = start_miniapp_server(
@@ -2404,14 +2485,7 @@ def run(paths: OksokoPaths, *, once: bool = False) -> int:
                     bot_token=config.token,
                     allowed_user_id=config.allowed_user_id,
                     miniapp_url=config.miniapp_url,
-                    state_provider=make_state_provider(
-                        paths,
-                        bot_db,
-                        allowed_user_id=config.allowed_user_id,
-                        token=config.token,
-                        # `oksoko quota` probes without model calls and stores fresh snapshots.
-                        refresh_quotas=lambda: default_cli(["--json", "quota"]),
-                    ),
+                    state_provider=current_owner_state,
                     log=log,
                 )
             except OSError as exc:
@@ -2419,6 +2493,7 @@ def run(paths: OksokoPaths, *, once: bool = False) -> int:
             resources.callback(miniapp_server.server_close)
             resources.callback(miniapp_server.shutdown)
             log(f"miniapp listening on 127.0.0.1:{miniapp_server.server_address[1]}")
+        _write_lock_owner(lock, telegram_process_manager())
         log("bot started")
         delay = 5.0
         try:
@@ -2433,7 +2508,7 @@ def run(paths: OksokoPaths, *, once: bool = False) -> int:
                     delay = min(delay * 2, 60.0)
                 if once:
                     return 0
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, _BotConfigurationChanged):
             log("bot stopped")
             return 0
 
@@ -2442,7 +2517,8 @@ def status(paths: OksokoPaths) -> dict[str, Any]:
     info: dict[str, Any] = {"configured": False, "config_file": str(config_path(paths))}
     try:
         config = load_config(paths)
-        info.update(configured=True, allowed_user_id=config.allowed_user_id, aliases=config.aliases)
+        info.update(configured=bool(config.allowed_user_ids), allowed_user_id=config.allowed_user_id,
+                    aliases=config.aliases)
         if config.miniapp_port is not None:
             info["miniapp_port"] = config.miniapp_port
         if config.miniapp_url is not None:

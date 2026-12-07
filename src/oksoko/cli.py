@@ -232,6 +232,21 @@ def build_parser() -> argparse.ArgumentParser:
     setup_verify.add_argument("profiles", nargs="+")
     setup_verify.add_argument("--request-id", help="Correlate the result with this verification request")
 
+    p_auth = sub.add_parser("auth", help="Manage official CLI sign-in flows")
+    p_auth.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    auth = p_auth.add_subparsers(dest="auth_action", required=True)
+    signin = auth.add_parser("signin", help="Start or inspect an official account sign-in")
+    signin.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    actions = signin.add_subparsers(dest="signin_action", required=True)
+    for name in ("start", "status", "cancel"):
+        operation = actions.add_parser(name)
+        operation.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        if name == "start":
+            operation.add_argument("--provider", choices=AUTH_PROFILE_PROVIDERS, required=True)
+            operation.add_argument("--profile")
+        else:
+            operation.add_argument("flow_id")
+
     p_statusline = sub.add_parser("claude-statusline", help="Save Claude Code status-line quota telemetry")
     p_statusline.add_argument("--profile", required=True, help="Claude auth profile ID")
     p_statusline.add_argument("--passthrough", action="store_true", help="Pass the status-line JSON through unchanged")
@@ -248,7 +263,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="list",
         choices=[
             "list", "inspect", "capabilities", "enable", "disable", "doctor", "billing-ack",
-            "profile-list", "profile-add", "profile-remove",
+            "profile-list", "profile-add", "profile-remove", "profile-create-clean",
         ],
         help="Sub-action (default: list)",
     )
@@ -265,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Absolute CLI configuration directory for profile-add (for agy, the HOME the CLI runs with)",
     )
     p_agents.add_argument("--label", metavar="TEXT", help="Optional account label for profile-add")
+    p_agents.add_argument("--name", help="Optional name for profile-create-clean")
 
 
     p_adapters = sub.add_parser(
@@ -489,11 +505,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_web = sub.add_parser("web", help="Open the local Oksoko conversation and project panel")
     p_web.add_argument("--port", type=int, default=8765, help="Local port (default: 8765, 0: choose a free port)")
     p_web.add_argument("--open", action="store_true", help="Open the local panel in the default desktop browser")
+    p_web.add_argument("--pair", action="store_true", help="Print a single-use pairing code for the panel")
     p_web.add_argument(
         "--remote-origin", metavar="https://HOST[:PORT]",
         help="Also allow one exact private HTTPS gateway origin (tailnet or LAN reverse proxy on this host); "
              "the panel stays bound to 127.0.0.1 and still requires the access key",
     )
+    web_commands = p_web.add_subparsers(dest="web_action")
+    p_web_pair = web_commands.add_parser("pair", help="Print a pairing code for the running local panel")
+    p_web_pair.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Panel port (default: 8765)")
+    p_web_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                            help="Emit the pairing code and its expiry as JSON")
 
     p_work = sub.add_parser("work", help="Use the shared Oksoko job service without opening the web panel")
     work = p_work.add_subparsers(dest="action", required=True)
@@ -626,6 +648,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
     try:
         if has_managed_worker_marker():
             raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "web" and args.web_action == "pair":
+            from oksoko.web import mint_running_panel_pair_code
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            result = mint_running_panel_pair_code(args.port)
+            print(json.dumps(result) if args.json else result["code"])
+            return 0
         if args.command == "update":
             from oksoko.updates import apply_update, get_update_status
 
@@ -815,7 +846,16 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         if args.command == "web":
             from oksoko.web import serve_panel
 
-            return serve_panel(eng, args.port, open_browser=args.open, remote_origin=args.remote_origin)
+            return serve_panel(eng, args.port, open_browser=args.open, remote_origin=args.remote_origin, pair=args.pair)
+        if args.command == "auth":
+            from oksoko.auth_broker import run_signin_command
+
+            result = run_signin_command(
+                eng, args.signin_action, provider=getattr(args, "provider", None),
+                profile=getattr(args, "profile", None), flow_id=getattr(args, "flow_id", None),
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
         if args.command == "work":
             return _run_work_command(eng, args)
 
@@ -832,8 +872,17 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             action = args.action
             if args.revoke and action != "billing-ack":
                 raise ValueError("--revoke requires agents billing-ack")
+            if action == "profile-create-clean":
+                from oksoko.auth_flow import create_clean_profile
+
+                if not args.confirm or args.provider is not None or args.config_root is not None:
+                    raise ValueError("agents profile-create-clean requires PROVIDER and --confirm")
+                _print_output(create_clean_profile(eng, args.target, name=args.name, label=args.label), args.json)
+                return 0
+            if args.name is not None:
+                raise ValueError("--name requires agents profile-create-clean")
             if args.confirm and action not in ("billing-ack", "profile-add", "profile-remove"):
-                raise ValueError("--confirm requires agents billing-ack, profile-add, or profile-remove")
+                raise ValueError("--confirm requires agents billing-ack, profile-add, profile-remove, or profile-create-clean")
             if action != "profile-add" and any(
                 value is not None for value in (args.provider, args.config_root, args.label)
             ):

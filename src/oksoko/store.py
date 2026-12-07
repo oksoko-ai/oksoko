@@ -3568,7 +3568,7 @@ class StateStore:
             })
         return result
 
-    def iter_resume_candidates(self, project_id: str) -> Iterator[TaskRecord]:
+    def iter_resume_candidates(self, project_id: str, *, task_id: str | None = None) -> Iterator[TaskRecord]:
         """Scan oldest first with bounded pages and a fixed upper bound for this pass."""
         conn = self._connect()
         try:
@@ -3579,13 +3579,16 @@ class StateStore:
         while after < last:
             conn = self._connect()
             try:
+                task_filter = "AND t.task_id = ?" if task_id is not None else ""
+                params = (project_id, after, last) if task_id is None else (project_id, after, last, task_id)
                 rows = conn.execute(
-                    """SELECT t.rowid AS queue_position, t.* FROM tasks t
+                    f"""SELECT t.rowid AS queue_position, t.* FROM tasks t
                        JOIN sessions s ON s.session_id = t.session_id
                        WHERE t.project_id = ? AND t.role = 'director' AND t.cancel_requested = 0
                          AND t.status IN ('pending', 'paused_quota', 'blocked') AND s.status != 'active'
                          AND t.rowid > ? AND t.rowid <= ?
-                       ORDER BY t.rowid LIMIT 64""", (project_id, after, last),
+                         {task_filter}
+                       ORDER BY t.rowid LIMIT 64""", params,
                 ).fetchall()
             finally:
                 conn.close()
