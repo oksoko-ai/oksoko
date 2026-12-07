@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 from oksoko.adapters.base import (
     AdapterCapabilities,
@@ -19,10 +21,11 @@ from oksoko.adapters.base import (
     RunResult,
     parse_json_terminal,
     prelaunch_denial_metadata,
+    reported_usage_tokens,
 )
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
-from oksoko.runner import ProcessResult, build_sanitized_env
+from oksoko.runner import JsonTerminalOutput, ProcessResult, build_sanitized_env
 from oksoko.security import redact_secrets, validate_option_operand
 
 
@@ -32,6 +35,81 @@ _API_KEY_ENV = re.compile(
 )
 _MANAGED_ENV = frozenset({"OKSOKO_MANAGED_ROLE", "OKSOKO_MANAGED_PROJECT_ID", "OKSOKO_MANAGED_SESSION_ID"})
 _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_SESSION_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+
+
+class OpenCodeStreamObserver(BoundedJsonObserver):
+    """Read OpenCode's JSONL stream or a standalone result within the JSON capture limit."""
+
+    def __init__(self) -> None:
+        super().__init__("opencode")
+
+    def _parse_output(self, raw: bytes) -> tuple[bool, str | None]:
+        try:
+            event = self._decode_object(raw)
+        except (ValueError, RecursionError):
+            try:
+                return self._read_events(self._decode_object(line) for line in io.BytesIO(raw) if line.strip())
+            except (ValueError, RecursionError):
+                return False, None
+        return self._read_events((event,))
+
+    def _read_events(self, events: Iterable[dict[str, Any]]) -> tuple[bool, str | None]:
+        text_parts: list[str] = []
+        final_text = None
+        session_id = None
+        metadata: dict[str, Any] = {}
+        for event in events:
+            kind = event.get("type")
+            part = event.get("part")
+            candidate = event.get("sessionID") or event.get("session_id")
+            if isinstance(candidate, str) and _SESSION_PATTERN.fullmatch(candidate):
+                session_id = candidate if redact_secrets(candidate) == candidate else None
+            subtype = event.get("subtype", "success")
+            if (kind == "error" or event.get("is_error") is True
+                    or (isinstance(subtype, str) and (subtype == "error" or subtype.startswith("error_")))):
+                return False, self._event_error(event)
+
+            if kind == "result" or (kind is None and isinstance(event.get("result"), str)):
+                if subtype not in ("success", "completed", "ok") or event.get("is_error", False) is not False:
+                    return False, None
+                value = event.get("result")
+                if not isinstance(value, str):
+                    value = event.get("text")
+                if isinstance(value, str):
+                    final_text = value
+                if (tokens := reported_usage_tokens(event.get("usage"))) is not None:
+                    metadata["usage_tokens"] = tokens
+            elif kind in ("text", "part"):
+                if isinstance(part, dict) and part.get("type") == "text":
+                    value = part.get("text")
+                else:
+                    value = event.get("text") if kind == "text" and part is None else None
+                if isinstance(value, str) and value:
+                    text_parts.append(value)
+
+        if final_text is None and not text_parts:
+            return False, None
+        text = final_text if final_text is not None else "".join(text_parts)
+        self._output = JsonTerminalOutput(redact_secrets(text), session_id, metadata)
+        return True, None
+
+    @staticmethod
+    def _event_error(event: dict[str, Any]) -> str:
+        error = event.get("error")
+        details = error.get("data") if isinstance(error, dict) else None
+        errors = event.get("errors")
+        values = [event.get("message"), details, error, *(errors[:8] if isinstance(errors, list) else [errors])]
+        messages = []
+        for value in values:
+            if isinstance(value, str):
+                messages.append(value)
+            elif isinstance(value, dict):
+                messages.extend(str(value[key]) for key in ("code", "statusCode", "message", "type")
+                                if type(value.get(key)) in (int, str))
+        fallback = event.get("result") or event.get("text")
+        message = " ".join(messages).strip() or (fallback if isinstance(fallback, str) else "")
+        return redact_secrets(message)[:4096]
 
 
 @dataclass(frozen=True)
@@ -192,6 +270,9 @@ class OpenCodeAdapter(BaseAdapter):
         argv = [
             request.binary_path or self._find_binary() or self.binary_name,
             "run",
+            "--agent",
+            "plan",
+            "--pure",
             "--format",
             "json",
         ]
@@ -203,11 +284,11 @@ class OpenCodeAdapter(BaseAdapter):
         argv.extend(["--", request.prompt])
         return argv
 
-    def stdout_observer(self) -> BoundedJsonObserver:
-        return BoundedJsonObserver(self.name)
+    def stdout_observer(self) -> OpenCodeStreamObserver:
+        return OpenCodeStreamObserver()
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
-        result = parse_json_terminal(proc, self.name)
+        result = parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
         if not result.ok:
             return replace(result, output_text="", provider_session_id=None, raw_metadata={})
         return replace(

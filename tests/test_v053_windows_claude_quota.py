@@ -110,8 +110,9 @@ class SimulatedWindowsClaudeQuotaTests(WindowsClaudeQuotaFixture, unittest.TestC
         finally:
             self.pins.remove(path)
 
-    def open_verified(self, path: Path, flags: int) -> int:
+    def open_verified(self, path: Path, flags: int, *, private: bool = True) -> int:
         self.assertIn(path.parent, self.pins)
+        self.assertTrue(private)
         get_platform().verified_acl(path)
         return os.open(path, flags)
 
@@ -130,7 +131,7 @@ class SimulatedWindowsClaudeQuotaTests(WindowsClaudeQuotaFixture, unittest.TestC
     def test_round_trip_and_replace(self) -> None:
         self.assertEqual(self.write(), b"5h 23%\n")
         self.assert_available(self.read(), 77)
-        self.open_file.assert_called_once_with(self.snapshot, os.O_RDONLY)
+        self.open_file.assert_called_once_with(self.snapshot, os.O_RDONLY, private=True)
         self.assertEqual(self.write(68), b"5h 68%\n")
         self.assert_available(ClaudeAdapter().probe_quota(), 32)
         self.assertEqual(list(self.directory.iterdir()), [self.snapshot])

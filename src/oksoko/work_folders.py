@@ -61,7 +61,16 @@ class WorkFolders:
         with ExitStack() as stack:
             try:
                 if isinstance(platform, WindowsPlatform):
-                    directory = self.root / path
+                    root = platform.resolve_long_path(self.root)
+                    directory = platform.resolve_long_path(self.root / path) if parts else root
+                    if not directory.is_relative_to(root):
+                        raise FolderError("Klasör proje dizinine ait olmalı.")
+                    relative = directory.relative_to(root)
+                    if parts and (not relative.parts or any(
+                        not self._allowed(parent.as_posix())
+                        for parent in (relative, *relative.parents) if parent.parts
+                    )):
+                        raise FolderError("Klasör proje dizinine ait olmalı.")
                     info = stack.enter_context(platform.pin_directory(directory, private=False))
                 else:
                     directory = platform.open_directory(self.root)
@@ -80,11 +89,12 @@ class WorkFolders:
     def _identity(info: os.stat_result) -> str:
         return f"{info.st_dev}:{info.st_ino}"
 
-    def _overlaps_state(self, path: str) -> bool:
+    def _overlaps_state(self, path: str, directory: int | Path) -> bool:
         platform = get_platform()
-        selected = self.root.resolve() / path
+        selected = directory if isinstance(directory, Path) else self.root.resolve() / path
+        roots = (root.resolve() for root in self.state_roots) if isinstance(directory, Path) else self.state_roots
         return any(platform.path_is_within(selected, root) or platform.path_is_within(root, selected)
-                   for root in self.state_roots)
+                   for root in roots)
 
     def list(self, parent: str) -> dict:
         if not parent:
@@ -105,21 +115,24 @@ class WorkFolders:
             folders = []
             for entry in entries:
                 path = f"{parent}/{entry.name}" if parent else entry.name
-                if self._allowed(path) and entry.is_dir(follow_symlinks=False) and not self._overlaps_state(path):
+                if self._allowed(path) and entry.is_dir(follow_symlinks=False):
                     if isinstance(platform, WindowsPlatform):
                         try:
                             if not stat.S_ISDIR(platform.lstat(Path(entry.path)).st_mode):
                                 continue
                         except (OSError, UnsafePathError):
                             continue
+                    selected = Path(entry.path) if isinstance(directory, Path) else directory
+                    if self._overlaps_state(path, selected):
+                        continue
                     folders.append({"path": path, "name": entry.name})
         return {"parent": parent, "folders": sorted(folders, key=lambda item: item["name"].casefold())}
 
     def bind(self, path: str) -> dict[str, str]:
         if not path:
             raise FolderError("Bir proje klasörü seç.")
-        with self._open(path) as (_, info):
-            if self._overlaps_state(path):
+        with self._open(path) as (directory, info):
+            if self._overlaps_state(path, directory):
                 raise FolderError("Oksoko veri klasörü iş bağlamı olarak kullanılamaz.")
             return {"path": path, "identity": self._identity(info)}
 

@@ -52,7 +52,7 @@ def _read_context_file(root: Path, relative: Path) -> bytes:
     """Walk the resolved path using directory handles so a swapped link cannot redirect a read."""
     platform = get_platform()
     if isinstance(platform, WindowsPlatform):
-        fd = platform.open_nofollow(root / relative, os.O_RDONLY)
+        fd = platform.open_nofollow(root / relative, os.O_RDONLY, private=False)
         with os.fdopen(fd, "rb") as file:
             return file.read(_MAX_SOURCE_BYTES + 1)
     parent = platform.open_directory(root)
@@ -70,6 +70,12 @@ def _read_context_file(root: Path, relative: Path) -> bytes:
         os.close(parent)
 
 
+def _excluded_source(relative: Path) -> bool:
+    return any(part.name.lower() in {".git", "token.json"}
+               or is_sensitive_path(part.as_posix(), DEFAULT_SENSITIVE_EXCLUDES)
+               for part in (relative, *relative.parents))
+
+
 def _source_content(root: Path, source: str | Path | ContextSource) -> tuple[str, str, str, bool]:
     if isinstance(source, ContextSource):
         if not source.source_kind or source.source_kind == "file":
@@ -82,20 +88,24 @@ def _source_content(root: Path, source: str | Path | ContextSource) -> tuple[str
     if path.is_absolute() and not path.is_relative_to(root):
         raise SecurityError("Context source is outside the project")
     requested = (path if path.is_absolute() else root / path).relative_to(root)
-    if isinstance(get_platform(), WindowsPlatform):
-        resolved = requested
-    else:
-        try:
+    if not requested.parts:
+        raise SecurityError("Context source must be a regular file")
+    platform = get_platform()
+    try:
+        if isinstance(platform, WindowsPlatform):
+            if _excluded_source(requested):
+                return "file", requested.as_posix(), "", True
+            long_root = platform.resolve_long_path(root)
+            resolved = platform.resolve_long_path(root / requested).relative_to(long_root)
+            root = long_root
+        else:
             resolved = validate_path_within(root, path).relative_to(root)
-        except (OSError, RuntimeError, ValueError) as exc:
-            raise SecurityError("Cannot resolve context source safely") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SecurityError("Cannot resolve context source safely") from exc
     if not resolved.parts:
         raise SecurityError("Context source must be a regular file")
-    for relative in (requested, resolved):
-        if any(part.name.lower() in {".git", "token.json"}
-               or is_sensitive_path(part.as_posix(), DEFAULT_SENSITIVE_EXCLUDES)
-               for part in (relative, *relative.parents)):
-            return "file", requested.as_posix(), "", True
+    if _excluded_source(resolved) or (requested != resolved and _excluded_source(requested)):
+        return "file", requested.as_posix(), "", True
 
     try:
         raw = _read_context_file(root, resolved)

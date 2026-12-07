@@ -290,8 +290,12 @@ class PlatformAdapter(ABC):
     def open_directory(self, path: str | Path, *, dir_fd: int | None = None, nofollow: bool = True) -> int:
         raise PlatformUnsupportedError("Secure directory descriptors are unavailable on this platform")
 
+    def resolve_long_path(self, path: Path) -> Path:
+        """Expand filesystem short names on platforms that support them."""
+        return path
+
     def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
-                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+                      dir_fd: int | None = None, nonblocking: bool = False, private: bool = True) -> int:
         raise PlatformUnsupportedError("Secure file opening is unavailable on this platform")
 
     def seal_executable_fd(self, fd: int) -> None:
@@ -334,7 +338,7 @@ class PosixPlatformAdapter(PlatformAdapter):
         return os.open(path, flags, dir_fd=dir_fd)
 
     def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
-                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+                      dir_fd: int | None = None, nonblocking: bool = False, private: bool = True) -> int:
         flags |= os.O_NOFOLLOW
         if nonblocking:
             flags |= os.O_NONBLOCK
@@ -724,6 +728,15 @@ class WindowsPlatform(PlatformAdapter):
             raise UnsafePathError(f"Ambiguous drive-relative Windows path: {path}")
         return path.absolute()
 
+    def resolve_long_path(self, path: Path) -> Path:
+        if os.name != "nt":
+            return path
+        from oksoko._windows import resolve_long_path
+
+        # Reject reparse points and ambiguous components in the original spelling.
+        self.lstat(path)
+        return resolve_long_path(path)
+
     @staticmethod
     def _check_file_attributes(path: Path) -> None:
         if os.name != "nt":
@@ -875,13 +888,13 @@ class WindowsPlatform(PlatformAdapter):
             time.sleep(min(0.02 * 2 ** attempt, 0.2))
 
     def open_nofollow(self, path: str | Path, flags: int, mode: int = 0o600, *,
-                      dir_fd: int | None = None, nonblocking: bool = False) -> int:
+                      dir_fd: int | None = None, nonblocking: bool = False, private: bool = True) -> int:
         self.require_state_writes()
         if dir_fd is not None or flags & os.O_TRUNC:
             raise PlatformUnsupportedError("Unsafe Windows file-open options")
         from oksoko._windows import open_verified_file
 
-        return open_verified_file(Path(path), flags)
+        return open_verified_file(Path(path), flags, private=private)
 
     def require_managed_process_groups(self) -> None:
         if os.name != "nt":

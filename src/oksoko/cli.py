@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import traceback
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -22,7 +23,7 @@ from oksoko import __version__
 from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
-from oksoko.claude_statusline import write_statusline
+from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, write_statusline
 from oksoko.config import (
     resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
@@ -32,7 +33,7 @@ from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
 from oksoko.memory_layers import EDITABLE_MEMORY_LAYERS, MEMORY_LAYERS, redact_memory_entries
 from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
-from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType
+from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType, parse_iso
 from oksoko.observability import REPLAY_RISKS, format_timeline
 from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
@@ -938,6 +939,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 _print_output(data, args.json)
                 return 0
             data = eng.quota_summary(project_path)
+            _add_stale_quota_readings(data["quotas"], eng.paths.state_dir)
             _print_output(data, args.json, lambda d: _print_quota(d))
             return 0
 
@@ -1472,13 +1474,35 @@ def _print_route_explanation(data: dict[str, Any]) -> None:
               f"{candidate['admission_status']} — {candidate['note']}")
 
 
+def _add_stale_quota_readings(quotas: dict[str, Any], state_dir: Path) -> None:
+    now = datetime.now(timezone.utc)
+    for name, snapshot in quotas.items():
+        if snapshot["source"] != STALE_SOURCE or not snapshot.get("auth_profile"):
+            continue
+        reading = read_last_reading(state_dir, name, snapshot["auth_profile"], snapshot["quota_pool"], now=now)
+        observed = parse_iso(reading.observed_at)
+        if reading.windows and reading.source == STALE_SOURCE and observed is not None:
+            snapshot["last_reading"] = {
+                "stale": True,
+                "observed_at": reading.observed_at,
+                "age_seconds": int((now - observed).total_seconds()),
+                "windows": [window.to_dict() for window in reading.windows],
+            }
+
+
 def _print_quota(data: dict[str, Any]) -> None:
     print(f"Routing Policy: {data['routing_policy']} | Reserves: {data['reserves']}")
     for prov, snap in data["quotas"].items():
-        windows = snap.get("windows") or []
+        last_reading = snap.get("last_reading")
+        windows = last_reading["windows"] if last_reading else snap.get("windows") or []
         win_str = ", ".join(
-            f"{w['name']}={w['remaining_pct']}%" for w in windows if w.get("remaining_pct") is not None
+            f"{w['name']}={w['remaining_pct']:g}%" for w in windows if w.get("remaining_pct") is not None
         ) or "unknown"
+        if last_reading:
+            seconds = last_reading["age_seconds"]
+            age = next((f"{seconds // unit}{suffix}" for unit, suffix in ((86400, "d"), (3600, "h"), (60, "m"))
+                        if seconds >= unit), f"{seconds}s")
+            win_str += f" (stale, {age} ago)"
         print(
             f"  - {prov:10s} pool={snap.get('quota_pool', '-'):18s} "
             f"availability={snap['availability']:13s} confidence={snap['confidence']:8s} "

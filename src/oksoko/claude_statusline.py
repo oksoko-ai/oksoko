@@ -18,6 +18,7 @@ from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnaps
 from oksoko.platform import PlatformAdapter, WindowsPlatform, get_platform
 
 SOURCE = "claude_statusline"
+STALE_SOURCE = f"{SOURCE}:stale"
 MAX_BYTES = 64 * 1024
 _PROFILE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
@@ -342,7 +343,7 @@ def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
         return QuotaSnapshot(
             profile_id, Availability.AVAILABLE if windows else Availability.UNKNOWN, observed_at=written_at,
             ttl_seconds=0, fresh_until=(observed + timedelta(seconds=ttl)).isoformat(),
-            source=f"{SOURCE}:stale", confidence="low", windows=tuple(windows), **scope,
+            source=STALE_SOURCE, confidence="low", windows=tuple(windows), **scope,
         )
     snapshot = QuotaSnapshot(
         profile_id, Availability.UNKNOWN, observed_at=written_at,

@@ -211,17 +211,20 @@ class SidecarVerificationTests(unittest.TestCase):
 
 
 class CapabilityAclTests(unittest.TestCase):
-    CAPABILITY = "S-1-15-3-1024-1234"
+    CAPABILITY = (
+        "S-1-15-3-1024-3557520199-3666692283-3112367039-3524159787-"
+        "2791857073-3163583606-3692855932-1779657839"
+    )
     OWNER = "S-1-5-21-1000"
 
-    def check_path(self, sid, *, ancestor=False, flags=0, owner=OWNER):
+    def check_path(self, sid, *, ancestor=False, flags=0, owner=OWNER, private=True, mask=0x001F01FF):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         leaf = root / "state.db-wal"
         leaf.touch()
         offending = root if ancestor else leaf
         owner_id = ctypes.create_string_buffer(b"OWNER123", 8)
         other_id = ctypes.create_string_buffer(b"OTHERSID", 8)
-        ace = struct.pack("<BBHI8s", 0, flags, 16, 0x001F01FF, b"ACESID12")
+        ace = struct.pack("<BBHI8s", 0, flags, 16, mask, b"ACESID12")
         dacl = ctypes.create_string_buffer(struct.pack("<BBHHH", 2, 0, 24, 1, 0) + ace)
         empty_dacl = ctypes.create_string_buffer(struct.pack("<BBHHH", 2, 0, 8, 0, 0))
         active_handle = 2
@@ -262,7 +265,7 @@ class CapabilityAclTests(unittest.TestCase):
             patch("oksoko.platform.get_platform", return_value=platform)
         ), patch.object(platform, "lstat", side_effect=Path.lstat):
             try:
-                _windows.verified_acl(leaf)
+                _windows.verified_acl(leaf, private=private)
             except UnsafePathError as exc:
                 self.assertIn(str(offending), str(exc))
                 raise
@@ -331,7 +334,7 @@ class WindowsDiscoveryAndInstallerTests(unittest.TestCase):
                 self.assertEqual(windows_install.wrapper_path(custom), custom / "bin" / "oksoko.cmd")
 
     @unittest.skipUnless(os.name == "nt", "requires native Windows PowerShell and ACLs")
-    def test_install_ps1_installs_a_wrapper_at_the_custom_root(self):
+    def test_install_and_uninstall_ps1_use_the_custom_root(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=os.environ["LOCALAPPDATA"]))).resolve()
         custom = root / "Custom install & tools"
         powershell = Path(os.environ["SystemRoot"]) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
@@ -346,6 +349,15 @@ class WindowsDiscoveryAndInstallerTests(unittest.TestCase):
         wrapper = custom / "bin" / "oksoko.cmd"
         _, source = windows_install.wrapper_paths(wrapper.read_bytes())
         self.assertEqual(Path(source), ROOT / "src")
+        result = subprocess.run(
+            [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(ROOT / "scripts" / "uninstall.ps1"), "-InstallDir", str(custom)],
+            check=False, capture_output=True, text=True, errors="replace", timeout=30,
+            env={**os.environ, "OKSOKO_HOME": str(root / "state-root"),
+                 "PATH": str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"]},
+        )
+        self.assertEqual(result.returncode, 0, result)
+        self.assertFalse(wrapper.exists())
 
 
 if __name__ == "__main__":

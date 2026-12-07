@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 
 from oksoko import _windows
-from oksoko.platform import configured_xdg_path, get_platform
+from oksoko.platform import configured_xdg_path, find_executable_on_path, get_platform
 
 WRAPPER = "oksoko.cmd"
 WRAPPER_LIMIT = 16384
@@ -82,6 +82,29 @@ def wrapper_path(install_dir: Path | None = None) -> Path:
     if local is None:
         raise ValueError("LOCALAPPDATA must point to an absolute user-local directory.")
     return local / "oksoko" / "bin" / WRAPPER
+
+
+def _is_wrapper_path(path: Path) -> bool:
+    return path.is_absolute() and path.name.casefold() == WRAPPER and path.parent.name.casefold() == "bin"
+
+
+def invoked_wrapper_path() -> Path | None:
+    """Identify the wrapper path supplied by the running wrapper's launcher."""
+    invoked = Path(sys.argv[0])
+    return invoked if _is_wrapper_path(invoked) else None
+
+
+def installed_wrapper_path() -> Path:
+    """Locate a wrapper for callers that can run outside its launcher."""
+    if invoked := invoked_wrapper_path():
+        return invoked
+    if configured := os.environ.get("OKSOKO_INSTALL_DIR"):
+        return wrapper_path(Path(configured))
+    if executable := find_executable_on_path(WRAPPER):
+        candidate = Path(executable)
+        if _is_wrapper_path(candidate):
+            return candidate
+    return wrapper_path()
 
 
 def ensure_directory(path: Path) -> None:

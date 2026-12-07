@@ -99,7 +99,8 @@ class OpenCodeAdapterTests(unittest.TestCase):
         argv = adapter.build_command(req)
         self.assertEqual(
             argv,
-            [str(self.binary), "run", "--format", "json", "--model", "subq/savant-1.4", "--", "Inspect repository"],
+            [str(self.binary), "run", "--agent", "plan", "--pure", "--format", "json", "--model",
+             "subq/savant-1.4", "--", "Inspect repository"],
         )
 
         # Workspace write, paid fallback, and flag-shaped models are rejected.
@@ -144,7 +145,8 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.assertEqual(len(runner.calls), 1)
         self.assertEqual(
             runner.calls[0]["argv"],
-            [str(self.binary), "run", "--format", "json", "--model", "subq/savant-1.4", "--", "Audit repo"],
+            [str(self.binary), "run", "--agent", "plan", "--pure", "--format", "json", "--model",
+             "subq/savant-1.4", "--", "Audit repo"],
         )
 
     def test_overage_or_probe_change_before_launch_is_denied(self) -> None:

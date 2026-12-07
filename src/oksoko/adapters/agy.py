@@ -46,6 +46,7 @@ class AgyDiscovery(AdapterDiscovery):
 
 
 CATALOG_TTL_SECONDS = 3600
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 class AgyAdapter(BaseAdapter):
@@ -140,7 +141,8 @@ class AgyAdapter(BaseAdapter):
             name, description, buckets = group.get("name"), group.get("description"), group.get("buckets")
             if not isinstance(name, str) or not name or name in parsed or not isinstance(buckets, list):
                 return ()
-            windows = {}
+            windows = []
+            seen_windows = set()
             for bucket in buckets:
                 if not isinstance(bucket, dict):
                     return ()
@@ -150,12 +152,16 @@ class AgyAdapter(BaseAdapter):
                 if disabled or window not in ("5h", "weekly"):
                     continue
                 fraction, reset = bucket.get("remaining_fraction"), bucket.get("reset_time")
-                if window in windows or type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                if window in seen_windows or type(fraction) not in (int, float) or not 0 <= fraction <= 1:
                     return ()
-                reset_at = reset if isinstance(reset, str) and parse_iso(reset) else None
-                windows[window] = QuotaWindow(window, remaining_pct=fraction * 100, reset_at=reset_at)
+                seen_windows.add(window)
+                parsed_reset = parse_iso(reset)
+                if reset == "0" or (type(reset) in (int, float) and reset == 0) or parsed_reset == _UNIX_EPOCH:
+                    continue
+                reset_at = reset if parsed_reset is not None else None
+                windows.append(QuotaWindow(window, remaining_pct=fraction * 100, reset_at=reset_at))
             parsed[name] = UsageGroup(name, description if isinstance(description, str) else "",
-                                      tuple(windows.values()))
+                                      tuple(windows))
         return tuple(parsed.values())
 
     def discover(self) -> AdapterDiscovery:
@@ -285,6 +291,14 @@ class AgyAdapter(BaseAdapter):
                         keys.add(normalize(re.sub(r"\s*\((?:low|medium|high|xhigh|max)\)$", "", display,
                                                   flags=re.IGNORECASE)))
                 matches = [group for group in groups if keys & listed(group)]
+        if not matches and (not model or model == "default"):
+            capacities = []
+            for group in groups:
+                remaining = min((w.remaining_pct for w in group.windows if w.remaining_pct is not None), default=None)
+                if remaining is not None:
+                    capacities.append((remaining, group))
+            if capacities:
+                matches = [min(capacities, key=lambda item: item[0])[1]]
         known = len(matches) == 1
         group = matches[0] if known else next(
             (group for group in groups if group.name.casefold() == "gemini models"),

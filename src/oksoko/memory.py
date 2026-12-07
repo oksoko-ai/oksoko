@@ -53,7 +53,7 @@ def _read_literal_file(root: Path, name: str, byte_limit: int) -> bytes | None:
         except (OSError, ValueError) as exc:
             raise SecurityError("Cannot open the project directory safely") from exc
         try:
-            fd = platform.open_nofollow(path, os.O_RDONLY, dir_fd=root_fd, nonblocking=True)
+            fd = platform.open_nofollow(path, os.O_RDONLY, dir_fd=root_fd, nonblocking=True, private=False)
         except FileNotFoundError:
             return None
         except (OSError, ValueError) as exc:

@@ -40,7 +40,9 @@ from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, OksokoPaths, load_global_config
 from oksoko.git_utils import DELIVERABLE_MANIFEST_CHANGED, _sensitive_entry
 from oksoko.models import QuotaSnapshot
-from oksoko.platform import ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform
+from oksoko.platform import (
+    PlatformUnsupportedError, ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform,
+)
 from oksoko.runner import OUTPUT_TRUNCATION_MARKER
 from oksoko.security import contains_private_key_content, redact_secrets
 
@@ -894,6 +896,14 @@ def _read_regular(root: Path, relative: Path) -> bytes | None:
     if relative.is_absolute() or not relative.parts or ".." in relative.parts:
         return None
     try:
+        platform = get_platform()
+        if isinstance(platform, WindowsPlatform):
+            long_root = platform.resolve_long_path(root)
+            resolved = platform.resolve_long_path(root / relative).relative_to(long_root)
+            if (any(part.lower() == ".git" for part in long_root.parts)
+                    or any(_excluded_project_file(path, DEFAULT_SENSITIVE_EXCLUDES) for path in (relative, resolved))):
+                return None
+            root, relative = long_root, resolved
         with _open_project_file(root, relative) as handle:
             if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
                 return None
@@ -905,6 +915,11 @@ def _read_regular(root: Path, relative: Path) -> bytes | None:
         return None
 
 
+def _excluded_project_file(path: Path, excludes: list[str]) -> bool:
+    return (not path.parts or any(part.lower() == ".git" for part in path.parts)
+            or _sensitive_entry(str(path), excludes))
+
+
 def _check_attachment(
     project: Path, candidate: Path, excludes: list[str], *, directory_identity: str,
 ) -> tuple[Path, Path, bytes]:
@@ -912,8 +927,7 @@ def _check_attachment(
     try:
         platform = get_platform()
         if isinstance(platform, WindowsPlatform):
-            platform.lstat(project)
-            root = platform.canonical_state_path(project)
+            root = platform.resolve_long_path(platform.canonical_state_path(project))
         else:
             root = project.resolve(strict=True)
         if any(part.lower() == ".git" for part in root.parts):
@@ -923,13 +937,12 @@ def _check_attachment(
             relative = candidate.relative_to(project if candidate.is_relative_to(project) else root)
         if ".." in relative.parts or relative.anchor:
             raise BotError("file_not_allowed")
-        resolved = relative
-        if not isinstance(platform, WindowsPlatform):
+        if isinstance(platform, WindowsPlatform):
+            resolved = platform.resolve_long_path(root / relative).relative_to(root)
+        else:
             resolved = (root / relative).resolve(strict=True).relative_to(root)
-        for path in (relative, resolved):
-            if (not path.parts or any(part.lower() == ".git" for part in path.parts)
-                    or _sensitive_entry(str(path), excludes)):
-                raise BotError("file_not_allowed")
+        if any(_excluded_project_file(path, excludes) for path in (relative, resolved)):
+            raise BotError("file_not_allowed")
         with _open_project_file(root, resolved, directory_identity=directory_identity) as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -964,15 +977,10 @@ def _delivery_paths(manifest: dict[str, Any]) -> Iterable[tuple[dict[str, Any], 
 
 
 def _pid_alive(pid: int | None) -> bool:
-    if not pid:
-        return False
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        return get_platform().is_pid_alive(pid)
+    except (OSError, PlatformUnsupportedError):
         return False
-    except PermissionError:
-        return True
-    return True
 
 
 @dataclass

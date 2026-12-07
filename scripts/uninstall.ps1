@@ -3,7 +3,8 @@
 param(
     [switch]$PurgeState,
     [switch]$DryRun,
-    [switch]$RemoveServices
+    [switch]$RemoveServices,
+    [ValidateNotNullOrEmpty()][string]$InstallDir
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,7 +15,7 @@ if ($DryRun -and -not $PurgeState) {
 $source = Join-Path (Split-Path $PSScriptRoot -Parent) 'src'
 $action = if ($DryRun) { 'dry-run' } elseif ($PurgeState) { 'purge' } else { 'uninstall' }
 $services = if ($RemoveServices -and -not $DryRun) { 'remove' } else { 'none' }
-Invoke-OksokoWindowsInstaller -Action $action -Source $source -Services $services
+Invoke-OksokoWindowsInstaller -Action $action -Source $source -Services $services -InstallDir $InstallDir
 if ($RemoveServices -and $DryRun) {
     Write-Host 'Scheduled tasks were left unchanged during dry-run.'
 }

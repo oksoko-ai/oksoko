@@ -272,7 +272,7 @@ assert isinstance(get_platform(), WindowsPlatform)
             fd = _windows.open_verified_file(target, os.O_RDONLY)
         self.assertEqual(fd, 99)
         self.assertEqual(pinned_calls, [(target.parent, {"ancestor_only": True})])
-        self.assertEqual(leaf_acl_calls, [(42, {})])
+        self.assertEqual(leaf_acl_calls, [(42, {"private": True})])
 
     def test_windows_update_attempt_pid_uses_managed_job_without_getsid(self) -> None:
         from oksoko import store as store_module

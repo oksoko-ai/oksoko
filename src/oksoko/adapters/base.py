@@ -161,6 +161,8 @@ class BoundedJsonObserver:
             self._overflow = True
             return
         raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+        if not raw:
+            return
         if self._size + len(raw) > self.MAX_PARSE_BYTES:
             self._overflow = True
             self._chunks.clear()
@@ -172,14 +174,20 @@ class BoundedJsonObserver:
         self._output = None
         if self._overflow or not self._chunks:
             return False, None
-        try:
-            parsed = json.loads(
-                b"".join(self._chunks).decode("utf-8"),
-                parse_constant=self._reject_constant, object_pairs_hook=self._unique_object,
-            )
-        except (ValueError, RecursionError):
-            return False, None
+        return self._parse_output(b"".join(self._chunks))
+
+    @classmethod
+    def _decode_object(cls, raw: bytes) -> dict[str, Any]:
+        parsed = json.loads(raw.decode("utf-8"),
+                            parse_constant=cls._reject_constant, object_pairs_hook=cls._unique_object)
         if not isinstance(parsed, dict):
+            raise ValueError("Expected a JSON object")
+        return parsed
+
+    def _parse_output(self, raw: bytes) -> tuple[bool, str | None]:
+        try:
+            parsed = self._decode_object(raw)
+        except (ValueError, RecursionError):
             return False, None
         if self.mode == "claude":
             session_id = parsed.get("session_id")
@@ -231,21 +239,6 @@ class BoundedJsonObserver:
                 and isinstance(text_val, str) and stop_reason in ("end_turn", "max_tokens")
             )
             if not completed:
-                return False, None
-        elif self.mode == "opencode":
-            if parsed.get("type") == "error":
-                return False, self._error_text(parsed.get("message") or parsed.get("error"))
-            session_id = parsed.get("session_id") or parsed.get("sessionID")
-            text_val = parsed.get("result") if isinstance(parsed.get("result"), str) else parsed.get("text")
-            metadata = {key: parsed[key] for key in ("model", "is_error", "subtype") if key in parsed}
-            failed = parsed.get("is_error") is True or parsed.get("subtype") == "error"
-            completed = (
-                parsed.get("type") == "result"
-                and parsed.get("is_error", False) is False
-                and parsed.get("subtype", "success") in ("success", "completed", "ok")
-                and isinstance(text_val, str)
-            )
-            if not completed and not failed:
                 return False, None
         else:
             return False, None
@@ -482,7 +475,9 @@ class RunResult:
     raw_metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def parse_json_terminal(proc: ProcessResult, provider: str) -> RunResult:
+def parse_json_terminal(
+    proc: ProcessResult, provider: str, *, observer_factory: Callable[[], BoundedJsonObserver] | None = None,
+) -> RunResult:
     """Use the complete document's evidence and its bounded, extracted output."""
     validation = proc.stdout_validation
     summary = proc.stdout_json
@@ -490,7 +485,7 @@ def parse_json_terminal(proc: ProcessResult, provider: str) -> RunResult:
         # Direct callers can provide a complete transcript without going through ProcessRunner.
         validation = (False, None)
         if not proc.stdout_truncated:
-            observer = BoundedJsonObserver(provider)
+            observer = observer_factory() if observer_factory else BoundedJsonObserver(provider)
             observer.feed(proc.stdout)
             validation = observer.result()
             summary = observer.output_summary(DEFAULT_MAX_OUTPUT_BYTES)

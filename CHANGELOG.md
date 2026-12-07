@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.6]
+
+- Fix Antigravity (`agy`) quota routing when `model=default` and epoch-0 (`1970-01-01T00:00:00Z`) placeholder pools appear, so `MAX_QUOTA` uses real `agy` pool telemetry rather than falling back to provider priority, and display the last stale Claude statusLine reading with age in `oksoko quota` while keeping routing fail-closed (#15).
+- Harden Windows runtime security and UX: narrow Windows 11 AppContainer capability SID allowance to derived `S-1-15-3-*` SIDs (rejecting short well-known `S-1-15-3-1..16`), add `private=False` for shared project file reads (`memory.py`, `context_bundle.py`, `work_folders.py`) while keeping state/config strictly private, expand Windows 8.3 short paths (`GetLongPathNameW`) before sensitive-file filtering, replace `os.kill(pid, 0)` in `telegram_bot.py` with `PlatformAdapter.is_pid_alive`, and support custom `-InstallDir` across `uninstall.ps1`, `windows_install.py`, `update_install.py`, and `interactive_update.py`.
+- Finalize the fail-closed OpenCode CLI adapter (`src/oksoko/adapters/opencode.py`) with `--agent plan --pure` read-only flags, real multi-line JSONL stream parsing, and pre-truncation secret redaction.
+
 ## [0.5.5]
 
 - Port Windows runtime paths (`memory_layers.py`, `memory.py`, `conversation.py`, `work.py`, `outcomes.py`, `artifacts.py`, `context_bundle.py`, `telegram_bot.py`, `work_folders.py`, `interactive_update.py`) to `PlatformAdapter` so Panel, Work, Conversations, Memory, Artifacts, Outcomes, Telegram Bot, and Interactive Update work natively on Windows without POSIX-only `os.getuid` / `os.O_DIRECTORY` / `os.O_NOFOLLOW` calls (#10, #13, #14; Audit H-1, L-2), and add operational Windows runtime tests to Windows CI (Audit M-3).

@@ -125,7 +125,7 @@ class AgyManagedTests(unittest.TestCase):
                               "reset_time": "2026-12-08T10:35:26Z"},
                              {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.75}]},
                 {"name": "Claude and GPT models", "description": "Models within this group: Claude Sonnet, GPT 5.4",
-                 "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0,
+                 "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.9,
                               "reset_time": "2026-12-08T10:35:26Z"},
                              {"id": "3p-5h", "window": "5h", "remaining_fraction": 1, "disabled": True}]},
             ]},
@@ -301,12 +301,13 @@ class AgyManagedTests(unittest.TestCase):
         self.assertFalse(self.turns())
 
     def test_quota_reports_two_profile_pools_and_only_denies_matching_model(self):
+        self.config["usage"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0
+        self.configure()
         code, summary = fixtures.RC5StabilizationTests.cli(self, self.eng, "quota")
         self.assertEqual(code, 0)
-        self.assertEqual(summary["quotas"]["agy"]["confidence"], "unknown")
-        self.assertEqual(summary["quotas"]["agy"]["availability"], "unknown")
-        self.assertEqual(summary["quotas"]["agy"]["quota_pool"], "agy:default:Gemini Models")
-        self.assertEqual(summary["quotas"]["agy"]["windows"], [])
+        self.assertEqual(summary["quotas"]["agy"]["confidence"], "high")
+        self.assertEqual(summary["quotas"]["agy"]["availability"], "exhausted")
+        self.assertEqual(summary["quotas"]["agy"]["quota_pool"], "agy:default:Claude and GPT models")
         gemini = summary["quota_pools"]["agy:default:Gemini Models"]
         third_party = summary["quota_pools"]["agy:default:Claude and GPT models"]
         self.assertEqual(gemini["auth_profile"], "default")
@@ -314,6 +315,7 @@ class AgyManagedTests(unittest.TestCase):
         self.assertEqual(gemini["windows"][0]["reset_at"], "2026-12-08T10:35:26Z")
         self.assertEqual(third_party["availability"], Availability.EXHAUSTED.value)
         self.assertEqual([w["name"] for w in third_party["windows"]], ["weekly"])
+        self.assertEqual(summary["quotas"]["agy"]["windows"], third_party["windows"])
         denied = self.run_pin(model="gpt-5.4")
         self.assertEqual(denied.task.status, TaskStatus.PAUSED_QUOTA)
         self.assertEqual(denied.task.error_kind, ErrorKind.QUOTA_EXHAUSTED)
@@ -481,16 +483,17 @@ class AgyManagedTests(unittest.TestCase):
         attempt, = self.eng.store.list_attempts(result.task.task_id)
         self.assertEqual((attempt["model"], attempt["effort"]), ("gemini-4-neon", None))
 
-    def test_default_model_routes_after_known_codex_capacity(self):
+    def test_default_model_routes_ahead_of_lower_codex_capacity(self):
         self.routing_project(model="default")
         result = self.eng.run_managed_task(project_path=self.repo, prompt="route fixture")
-        self.assertEqual(result.director_provider, "codex")
+        self.assertEqual(result.director_provider, "agy")
         candidate = next(c for c in result.routing_decision.candidates if c["provider"] == "agy")
-        self.assertIsNone(candidate["raw_pct"])
-        self.assertEqual(candidate["status"], "stale_or_unknown")
-        self.assertEqual(self.turns(), [])
+        self.assertEqual(candidate["raw_pct"], 80)
+        self.assertEqual(candidate["status"], "known_fresh")
+        self.assertNotIn("--model", self.turns()[0]["argv"])
 
     def test_director_override_routes_using_the_actual_model_group(self):
+        self.config["usage"]["groups"][1]["buckets"][0]["remaining_fraction"] = 0
         self.routing_project()
         result = self.eng.run_managed_task(project_path=self.repo, prompt="fixture", model="gpt-5.4")
         self.assertEqual(result.director_provider, "codex")
@@ -770,7 +773,7 @@ class AgyModelGroupMatchingTests(unittest.TestCase):
             with self.subTest(model=model):
                 snap = adapter._snapshot(groups, model, profile)
                 self.assertEqual((snap.confidence, snap.quota_pool), ("high", "agy:default:Gemini Models"))
-        for model in ("gemini-4-neonx-medium", "default", "gemini-pro-orchestrator-neon"):
+        for model in ("gemini-4-neonx-medium", "gemini-pro-orchestrator-neon"):
             with self.subTest(model=model):
                 self.assertEqual(adapter._snapshot(groups, model, profile).confidence, "unknown")
 

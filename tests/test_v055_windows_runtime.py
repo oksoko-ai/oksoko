@@ -53,7 +53,7 @@ def simulated_windows():
             raise UnsafePathError("Unverified owner")
         yield b""
 
-    def open_file(path, flags):
+    def open_file(path, flags, *, private=True):
         platform.lstat(path.parent)
         try:
             platform.lstat(path)
@@ -240,7 +240,7 @@ class WindowsRuntimeTests(unittest.TestCase):
             args = ["run", 'text with & and "quotes"']
             with patch("oksoko.interactive_update.get_update_status", return_value={
                 "status": "available", "latest_version": "0.5.5", "apply_supported": True,
-            }), patch("oksoko.interactive_update.sys.stdin", isatty=lambda: True), \
+            }), patch.object(sys, "argv", [str(wrapper)]), patch("oksoko.interactive_update.sys.stdin", isatty=lambda: True), \
                     patch("oksoko.interactive_update.sys.stderr", io.StringIO()) as stderr, \
                     patch.object(stderr, "isatty", return_value=True), patch("builtins.input", return_value="y"), \
                     patch("oksoko.interactive_update.subprocess.call", return_value=7) as relaunch, \

@@ -149,8 +149,8 @@ def _installation(*, bootstrap: bool = False) -> _Installation:
 
 def _windows_installation(*, bootstrap: bool = False) -> _Installation:
     try:
-        wrapper = windows_install.wrapper_path()
-        if not bootstrap and Path(sys.argv[0]).absolute() != wrapper:
+        wrapper = windows_install.installed_wrapper_path() if bootstrap else windows_install.invoked_wrapper_path()
+        if wrapper is None:
             raise UpdateError("Run update apply through the installer-generated user-local oksoko.cmd. " + _MANUAL)
         current = windows_install.read_wrapper(wrapper)
         if current is not None:

@@ -52,10 +52,10 @@ def offer_job_update(
         return result
 
     if isinstance(get_platform(), WindowsPlatform):
-        from oksoko.windows_install import relaunch_command, wrapper_path
+        from oksoko.windows_install import installed_wrapper_path, relaunch_command
 
         try:
-            return subprocess.call(relaunch_command(wrapper_path(), argv))
+            return subprocess.call(relaunch_command(installed_wrapper_path(), argv))
         except (OSError, ValueError):
             print("Oksoko was updated. Run the original command again to submit the job.", file=sys.stderr)
             return 1

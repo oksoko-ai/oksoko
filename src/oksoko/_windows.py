@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
+import re
 import stat
 from contextlib import ExitStack, contextmanager
 from ctypes import wintypes as w
@@ -29,6 +31,23 @@ def _api(dll: str, name: str, result, *arguments):
 
 def kernel(name: str, result, *arguments):
     return _api("kernel32", name, result, *arguments)
+
+
+def resolve_long_path(path: Path) -> Path:
+    """Expand Windows short names without using a link-following path resolver."""
+    expand = kernel("GetLongPathNameW", w.DWORD, w.LPCWSTR, w.LPWSTR, w.DWORD)
+    size = 260
+    while True:
+        buffer = ctypes.create_unicode_buffer(size)
+        length = expand(str(path), buffer, size)
+        if not length:
+            error = ctypes.get_last_error()
+            if error in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+                raise FileNotFoundError(errno.ENOENT, "Path does not exist", path)
+            raise ctypes.WinError(error)
+        if length < size:
+            return Path(buffer.value)
+        size = max(size + 1, length)
 
 
 def close_handle(handle: int) -> None:
@@ -221,7 +240,7 @@ def _sid_string(sid_ptr: int) -> str:
 
 
 def _is_capability_sid(sid_ptr: int) -> bool:
-    return _sid_string(sid_ptr).startswith("S-1-15-3-")
+    return re.fullmatch(r"S-1-15-3(?:-[0-9]+){8,}", _sid_string(sid_ptr)) is not None
 
 
 def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True) -> bytes:
@@ -332,7 +351,7 @@ def move(source: Path, target: Path, *, replace: bool = False) -> None:
         raise ctypes.WinError(error)
 
 
-def open_verified_file(path: Path, flags: int) -> int:
+def open_verified_file(path: Path, flags: int, *, private: bool = True) -> int:
     import msvcrt
 
     from oksoko.platform import get_platform
@@ -357,7 +376,7 @@ def open_verified_file(path: Path, flags: int) -> int:
             raise ctypes.WinError(error)
         try:
             try:
-                _private_acl(handle)
+                _private_acl(handle, private=private)
             except UnsafePathError as exc:
                 raise UnsafePathError(f"{exc} ({path})") from exc
             info = platform.lstat(path)
