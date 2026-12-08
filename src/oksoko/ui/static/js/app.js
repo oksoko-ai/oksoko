@@ -4,7 +4,7 @@ import {button, copper, errorBox, field, h, pill, primary, showError} from "./do
 import {applyPreferences, locale, t} from "./i18n.js";
 import {svgIcon} from "./icons.js";
 import {route, routes} from "./router.js";
-import {isActive, startPolling, store} from "./store.js";
+import {chatQuery, isActive, startPolling, store} from "./store.js";
 import {agentPill, mountAgents} from "./views/agents.js";
 import {mountChat} from "./views/chat.js";
 import {mountProjects} from "./views/projects.js";
@@ -166,6 +166,7 @@ function returnToUnlock(problem = null) {
   toasts.replaceChildren();
   store.drafts.clear();
   store.chatId = null;
+  store.chatWorkspace = "";
   store.folder = "";
   store.projectId = "";
   store.telegram = null;
@@ -227,6 +228,7 @@ function openPanel() {
       locale.lang,
       state.route,
       store.chatId,
+      store.chatWorkspace,
       state.chats.map(item => [item.id, item.title]),
     ]);
     if (chatListSignature === nextSignature) return;
@@ -238,6 +240,7 @@ function openPanel() {
         type: "button",
         class: "rail-new-chat",
         title: t("newChat"),
+        hidden: Boolean(store.chatWorkspace),
         "aria-label": t("newChat"),
         onclick: () => openChat(null),
       }, svgIcon("plus", 14)));
@@ -289,18 +292,20 @@ function openPanel() {
   }
 
   async function refreshHealth() {
+    const workspace = store.chatWorkspace;
     const [agents, work, setup, tg, runtime, chatsRes] = await Promise.allSettled([
       get("/api/agents/status"),
       get("/api/work"),
       setupChecked ? null : get("/api/setup/status"),
       telegramChecked ? null : get("/api/telegram/status"),
       get("/api/settings/runtime").catch(() => null),
-      get("/api/chats").catch(() => null),
+      get("/api/chats" + chatQuery(workspace)),
     ]);
     if (session.signal.aborted) return;
     state.autoFailover = Boolean(runtime.value?.auto_failover ?? true);
     if (agents.status === "fulfilled") {
       state.agents = agents.value.agents;
+      state.ollamaInstall = agents.value.ollama_install;
       state.clockSkew = agents.value.clock_skew_suspected;
     }
     if (work.status === "fulfilled") {
@@ -312,8 +317,9 @@ function openPanel() {
       state.telegramConfigured = Boolean(tg.value.configured);
       store.telegram = tg.value;
     }
-    if (chatsRes.status === "fulfilled" && Array.isArray(chatsRes.value?.chats)) {
-      state.chats = chatsRes.value.chats;
+    if (workspace === store.chatWorkspace) {
+      if (chatsRes.status === "fulfilled") state.chats = chatsRes.value.chats;
+      state.chatHistoryError = chatsRes.status === "rejected" ? chatsRes.reason : null;
     }
     renderHealth();
     renderRailChats();

@@ -39,12 +39,13 @@ from oksoko.adapters.registry import AdapterRegistry, default_registry
 from oksoko.artifacts import ArtifactRegistry
 from oksoko.auth_profiles import (
     AUTH_PROFILE_PROVIDERS, PROFILE_NAME_RE, AuthProfileError, AuthProfileSpec, parse_auth_profile, validate_config_root,
+    validate_profile_name,
 )
 from oksoko.billing import BillingEvidence, valid_ack
 from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
 from oksoko.config import (
     GlobalConfig, OksokoPaths, edit_auth_profiles, edit_registered_plugins, global_config_lock, load_global_config,
-    resolve_paths, set_adapter_enabled, set_billing_ack, set_fleet,
+    resolve_paths, set_adapter_enabled, set_billing_ack, set_fleet, update_global_config,
 )
 from oksoko.connectors import ConnectorRegistry, LocalEchoConnector
 from oksoko.context_bundle import FailureMemoryStore
@@ -338,6 +339,7 @@ class OksokoEngine:
             enable_offline_process_adapter=self.config.enable_offline_process_adapter,
             local_adapter_configs=self.config.local_adapter_configs(),
             free_tier_adapter_configs=self.config.free_tier_adapter_configs(),
+            api_adapter_configs=self.config.api_adapter_configs(),
         )
         self.registry.bind_operator_policy(lambda: set(load_global_config(self.paths).disabled_adapters))
         self.registry.bind_state_roots(self._expected_state_roots)
@@ -529,10 +531,18 @@ class OksokoEngine:
         self.require_control_context()
         if not confirm:
             raise PolicyViolationError("Removing an auth profile requires --confirm")
-        with edit_auth_profiles(self.paths) as profiles:
-            if name not in profiles:
+        validate_profile_name(name)
+
+        def remove(config: GlobalConfig) -> GlobalConfig:
+            if name not in config.auth_profiles:
                 raise KeyError(f"Unknown auth profile {name!r}")
-            del profiles[name]
+            del config.auth_profiles[name]
+            config.billing_acks.pop(name, None)
+            return config
+
+        self.config = update_global_config(self.paths, remove)
+        self.router.config = self.config
+        self.registry.unregister(name)
         self.store.append_event("auth_profile.removed", "oksoko.user", {"name": name})
         return {"name": name, "removed": True}
 
@@ -1189,18 +1199,16 @@ class OksokoEngine:
     ) -> ProjectRecord:
         self.require_control_context()
         proj = self.require_project(project_path)
-        merged_reserves = dict(proj.quota_reserves)
-        if quota_reserves is not None:
-            merged_reserves.update(quota_reserves)
         return self.store.update_project_settings(
             proj.project_id,
             allowed_providers=allowed_providers,
             auto_failover=auto_failover,
             auto_resume=auto_resume,
-            quota_reserves=merged_reserves if quota_reserves is not None else None,
+            quota_reserves=quota_reserves,
             max_parallel_workers=max_parallel_workers,
             guardian_enabled=guardian_enabled,
             routing_policy=RoutingPolicy(routing_policy).value if routing_policy is not None else None,
+            merge_quota_reserves=True,
         )
 
     def _memory_project(

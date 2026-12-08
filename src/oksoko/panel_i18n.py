@@ -14,6 +14,8 @@ UI_MODES = ("simple", "expert")
 
 # Dotted keys group related UI strings. Each entry has Turkish and English text.
 _TRANSLATIONS = {
+    'error.memory_conflict': ('Bellek kaydı değişti. Güncel kaydı açıp tekrar dene.',
+                              'The memory entry changed. Reload it before trying again.'),
     'setup.title': ('İlk kurulum', 'First-run setup'),
     'setup.ready': ('Oksoko kullanıma hazır.', 'Oksoko is ready to use.'),
     'setup.pending': ('Kurulumu tamamlamak için aşağıdaki adımları izle.', 'Follow the steps below to finish setup.'),
@@ -196,6 +198,11 @@ _TRANSLATIONS = {
     'update.release': ('Sürüm notları', 'Release notes'),
     'update.back': ('Taslağa dön', 'Back to draft'),
     'error.update_request': ('Geçersiz güncelleme durumu isteği.', 'Invalid update status request.'),
+    'error.update_apply': ('Güncelleme uygulanamadı. Sürüm durumunu yenileyin ve yeniden deneyin.',
+                           'The update could not be applied. Refresh the release status and try again.'),
+    'error.artifact_missing': ('Bu projede dosya kaydı bulunamadı.', 'Artifact registration was not found in this project.'),
+    'error.compare_checkout': ('Yama karşılaştırması için boşta ve temiz bir Git çalışma kopyası gerekir.',
+                               'Patch comparison requires an idle, clean Git checkout.'),
     'panel.last_observations': ('Kayıtlı son ölçümler gösteriliyor.', 'Showing the last saved observations.'),
     'panel.codex_quota_conflict': (
         'Aynı Codex hesabında kota ölçümleri farklı. Ajan seçiminde ortak havuzun düşük değeri esas alınır.',
@@ -353,6 +360,15 @@ _TRANSLATIONS = {
     'error.project_no_eligible_provider': ('Ajan uygunluk denetimi nedeniyle iş başlatılamadı. Ajan ve proje yönlendirme ayarlarını kontrol et.', 'No eligible agent could start the job. Check agent and project routing settings.'),
     'error.quota_busy': ('Kotalar zaten güncelleniyor.', 'Quota refresh is already running.'),
     'error.rejected': ('İstek reddedildi.', 'Request rejected.'),
+    'error.connector_hosts': ('Yalnızca genel HTTPS ana makinelerine izin verilir (en fazla 16).',
+                              'Enter up to 16 public HTTPS hosts.'),
+    'error.connector_request': ('Bağlayıcı isteği başarısız oldu. İzni, parametreleri ve onayı kontrol edin.',
+                                'Connector request failed. Check the grant, parameters, and approval.'),
+    'error.media_extract': ('Bu dosya işlenemedi. Projeye göre yolu, dosya türünü ve boyut sınırını kontrol edin.',
+                            'Could not extract this file. Check the project-relative path, file type, and size limit.'),
+    'error.media_tool': ('Bu işlem için gereken medya aracı bulunamadı.',
+                         'The media tool required for this action is unavailable.'),
+    'error.media_timeout': ('Medya işleme zaman sınırını aştı.', 'Media extraction exceeded its time limit.'),
     'error.origin': ('İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar dene.', 'The request origin did not match the panel.'),
     'error.invalid_project': ('Proje kimliği geçersiz.', 'Invalid project ID.'),
     'error.content_type': ('application/json bekleniyor.', 'Expected application/json.'),

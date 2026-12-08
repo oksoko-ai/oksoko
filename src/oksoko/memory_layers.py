@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from oksoko.memory import MemoryConflictError
 from oksoko.models import utc_now_iso
@@ -60,9 +60,13 @@ _WORD = re.compile(r"[^\W_]+")
 _FTS_OPERATOR = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b")
 
 
+def redact_memory_value(key: str, value: str) -> str:
+    return next(iter(redact_data({key: value}).values()))
+
+
 def redact_memory_entries(entries: list[dict]) -> list[dict]:
     return redact_data([
-        {**entry, "value": next(iter(redact_data({entry["id"]: entry["value"]}).values()))}
+        {**entry, "value": redact_memory_value(entry["id"], entry["value"])}
         if "version" in entry else entry
         for entry in entries
     ])
@@ -280,7 +284,7 @@ class PrivateMemoryStore:
 
     @staticmethod
     def _queue_conflict(db: sqlite3.Connection, project_id: str, first: dict, second: dict,
-                        reason: str | None) -> None:
+                        reason: str | None, conflict_id: str | None = None) -> None:
         if reason is None:
             return
         left, right = sorted((first, second), key=lambda entry: entry["id"])
@@ -288,7 +292,7 @@ class PrivateMemoryStore:
             "INSERT INTO memory_conflicts (conflict_id, project_id, left_id, left_version, right_id, "
             "right_version, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (project_id, left_id, left_version, right_id, right_version) DO NOTHING",
-            (f"mc-{uuid4().hex}", project_id, left["id"], left["version"], right["id"], right["version"],
+            (conflict_id or f"mc-{uuid4().hex}", project_id, left["id"], left["version"], right["id"], right["version"],
              reason, utc_now_iso()),
         )
 
@@ -304,13 +308,22 @@ class PrivateMemoryStore:
             return False
         db.execute(_CONFLICT_SCHEMA)
         db.execute(_SCAN_SCHEMA)
+        for item in self._legacy_conflicts(db, project_id):
+            self._queue_conflict(db, project_id, item["left"], item["right"], item["reason"], item["conflict_id"])
+        db.execute("INSERT INTO memory_conflict_scans VALUES (?)", (project_id,))
+        return True
+
+    def _legacy_conflicts(self, db: sqlite3.Connection, project_id: str) -> Iterator[dict]:
         claims = [(entry, _describe_claim(entry)) for entry in self._workspace_entries(db, project_id)]
         for index, (right, right_claim) in enumerate(claims):
             for previous in range(index):
                 left, left_claim = claims[previous]
-                self._queue_conflict(db, project_id, left, right, _conflict_reason(left_claim, right_claim))
-        db.execute("INSERT INTO memory_conflict_scans VALUES (?)", (project_id,))
-        return True
+                reason = _conflict_reason(left_claim, right_claim)
+                if reason:
+                    # A read-only legacy projection and its first persisted scan must agree on IDs.
+                    identity = json.dumps([project_id, left["id"], left["version"], right["id"], right["version"]])
+                    yield {"left": left, "right": right, "reason": reason,
+                           "conflict_id": f"mc-{uuid5(NAMESPACE_URL, identity).hex}"}
 
     def list_conflicts(self, project_id: str, *, status: str = "pending") -> list[dict]:
         if status not in MEMORY_CONFLICT_STATUSES:
@@ -320,14 +333,14 @@ class PrivateMemoryStore:
                 return []
             if self._conflicts_initialized(db, project_id):
                 return self._read_conflicts(db, project_id, status)
-            if self.read_only or db.execute(
-                "SELECT 1 FROM entries WHERE layer = 'workspace' AND workspace_id = ? LIMIT 1 OFFSET 1",
-                (project_id,),
-            ).fetchone() is None:
+            if status not in ("pending", "all"):
                 return []
-        with self._database(write=True) as db:
-            self._initialize_conflicts(db, project_id)
-            return self._read_conflicts(db, project_id, status)
+            return [{"conflict_id": item["conflict_id"], "project_id": project_id,
+                     "left_id": item["left"]["id"], "left_version": item["left"]["version"],
+                     "right_id": item["right"]["id"], "right_version": item["right"]["version"],
+                     "reason": item["reason"], "status": "pending", "created_at": None, "action": None,
+                     "reviewed_by": None, "reviewed_at": None, "stale": False}
+                    for item in self._legacy_conflicts(db, project_id)]
 
     @staticmethod
     def _read_conflicts(db: sqlite3.Connection, project_id: str, status: str) -> list[dict]:
@@ -348,8 +361,7 @@ class PrivateMemoryStore:
         if action not in MEMORY_REVIEW_ACTIONS:
             raise ValueError("Unknown memory conflict review action")
         with self._database(write=True) as db:
-            if not self._conflicts_initialized(db, project_id):
-                raise KeyError("Memory conflict not found in this workspace")
+            self._initialize_conflicts(db, project_id)
             row = db.execute(
                 "SELECT * FROM memory_conflicts WHERE project_id = ? AND conflict_id = ?",
                 (project_id, conflict_id),

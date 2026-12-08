@@ -1,0 +1,233 @@
+"""Offline coverage for native client integrations and their panel controls."""
+
+import json
+import os
+import re
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from oksoko import integrations as api
+from oksoko.core import PolicyViolationError
+from oksoko.web import PanelServer
+
+if __package__:
+    from . import test_v057_auth_flow_and_api as fixture
+else:
+    import test_v057_auth_flow_and_api as fixture
+
+ROOT = Path(__file__).resolve().parents[1]
+BASE = "/api/integrations/"
+
+
+class FileIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}))
+        self.project = self.home / "project with spaces"
+
+    def test_package_asset_is_canonical(self):
+        self.assertEqual(api.SKILL.read_bytes(), (ROOT / "skills/oksoko/SKILL.md").read_bytes())
+        metadata = tomllib.loads((ROOT / "pyproject.toml").read_text())
+        self.assertIn(api.SKILL.relative_to(ROOT / "src/oksoko").as_posix(),
+                      metadata["tool"]["setuptools"]["package-data"]["oksoko"])
+
+    def test_skill_lifecycle(self):
+        for client, relative in api.ROOTS.items():
+            with self.subTest(client=client):
+                root = self.home / relative
+                plan = api.preview(client, "skill")
+                target = root / "skills/oksoko/SKILL.md"
+                self.assertEqual(plan["target"], str(target))
+                self.assertEqual(plan["action"], "install")
+                self.assertTrue(plan["diff"])
+                self.assertFalse(api.status()["clients"][client]["root_exists"])
+                self.assertFalse(root.exists())
+                with self.assertRaises(ValueError):
+                    api.apply(client, "skill")
+                api.apply(client, "skill", confirmed=True)
+                self.assertEqual(target.read_bytes(), api.SKILL.read_bytes())
+                self.assertTrue(api.status()["clients"][client]["skill"]["current"])
+                self.assertEqual(api.apply(client, "skill", confirmed=True)["action"], "unchanged")
+                target.write_text("---\nname: oksoko\n---\nold")
+                self.assertFalse(api.status()["clients"][client]["skill"]["current"])
+                self.assertEqual(api.apply(client, "skill", confirmed=True)["action"], "update")
+                foreign = root / "skills/foreign/SKILL.md"
+                foreign.parent.mkdir()
+                foreign.write_text("another skill")
+                sibling = target.with_name("notes.md")
+                sibling.write_text("keep")
+                with self.assertRaises(ValueError):
+                    api.remove(client, "skill", confirmed=1)
+                self.assertEqual(api.remove(client, "skill", confirmed=True)["action"], "remove")
+                self.assertFalse(target.exists())
+                self.assertEqual(sibling.read_text(), "keep")
+                sibling.unlink()
+                api.apply(client, "skill", confirmed=True)
+                api.remove(client, "skill", confirmed=True)
+                self.assertFalse(target.parent.exists())
+                self.assertEqual(foreign.read_text(), "another skill")
+
+    def test_refuse_foreign_skill_and_symlinked_targets_and_parents(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        sentinel = outside / "keep"
+        sentinel.write_text("foreign")
+        for client in api.ROOTS:
+            skill = Path(api.preview(client, "skill")["target"])
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\nname: foreign\n---\n")
+            for operation in (api.apply, api.remove):
+                with self.assertRaises(ValueError):
+                    operation(client, "skill", confirmed=True)
+            skill.unlink()
+            for kind, target in (("skill", skill), ("mcp", self.home / api.CONFIGS[client])):
+                target.symlink_to(sentinel)
+                for operation in (api.apply, api.remove):
+                    with self.subTest(client=client, kind=kind), self.assertRaises((ValueError, OSError)):
+                        operation(client, kind, self.project, confirmed=True)
+                target.unlink()
+            skill.parent.rmdir()
+            skill.parent.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises((OSError, ValueError)):
+                api.apply(client, "skill", confirmed=True)
+            skill.parent.unlink()
+        self.assertEqual(list(outside.iterdir()), [sentinel])
+        self.assertEqual(sentinel.read_text(), "foreign")
+
+    def test_mcp_merge_update_remove(self):
+        for client, relative in api.CONFIGS.items():
+            with self.subTest(client=client):
+                path = self.home / relative
+                foreign = ('# keep me\nmodel = "demo"\n[mcp_servers.other]\ncommand = "other"\n'
+                           if client == "codex" else
+                           '{ "ui": {"mcpServers":{}}, "weight": 1.234567890123456789, '
+                           '"mcpServers":{"other": {"command": "other"}}}\n')
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(foreign)
+                parse = tomllib.loads if client == "codex" else json.loads
+                key = "mcp_servers" if client == "codex" else "mcpServers"
+                plan = api.preview(client, "mcp", project_path=self.project)
+                self.assertEqual(plan["action"], "install")
+                self.assertEqual(plan["target"], str(path))
+                self.assertEqual(path.read_text(), foreign)
+                api.apply(client, "mcp", self.project, confirmed=True)
+                installed = parse(path.read_text())[key]["oksoko"]
+                self.assertEqual(installed["args"][-4:], ["--project", str(self.project), "mcp-serve", "--read-only"])
+                self.assertTrue(Path(installed["command"]).is_absolute())
+                self.assertEqual(api.preview(client, "mcp", project_path=self.project)["action"], "unchanged")
+                second = self.home / "second"
+                self.assertFalse(api.status(second)["clients"][client]["mcp"]["current"])
+                self.assertEqual(api.apply(client, "mcp", second, confirmed=True)["action"], "update")
+                self.assertIn(str(second), parse(path.read_text())[key]["oksoko"]["args"])
+                api.remove(client, "mcp", confirmed=True)
+                self.assertEqual(parse(path.read_text()), parse(foreign))
+                self.assertIn('# keep me' if client == "codex" else '1.234567890123456789', path.read_text())
+                self.assertEqual(api.remove(client, "mcp", confirmed=True)["action"], "unchanged")
+
+    def test_changed_preview_and_failed_replace_preserve_original(self):
+        path = self.home / ".claude.json"
+        plan = api.preview("claude", "mcp", project_path=self.project)
+        path.write_text('{"user_setting":true}')
+        with self.assertRaisesRegex(ValueError, "since preview"):
+            api.apply("claude", "mcp", self.project, confirmed=True, revision=plan["revision"])
+        with patch.object(os, "replace", side_effect=PermissionError), self.assertRaises(PermissionError):
+            api.apply("claude", "mcp", self.project, confirmed=True)
+        self.assertEqual(path.read_text(), '{"user_setting":true}')
+        self.assertEqual(list(self.home.iterdir()), [path])
+
+    def test_codex_multiline_values_and_child_tables(self):
+        path = self.home / api.CONFIGS["codex"]
+        path.parent.mkdir()
+        foreign = '[ui]\nnote = """\n[mcp_servers.oksoko]\n"""\n'
+        path.write_text(foreign + '[mcp_servers."oksoko"]\ncommand="old"\n'
+                        '[mcp_servers.oksoko.env]\nSETTING="foo"\n[[plugins]]\nname="keep"\n')
+        api.remove("codex", "mcp", confirmed=True)
+        self.assertEqual(path.read_text(), foreign + '[[plugins]]\nname="keep"\n')
+
+    def test_mcp_refuses_malformed_and_unsafe_config(self):
+        for client, relative in api.CONFIGS.items():
+            path = self.home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            invalid = ['[bad', 'mcp_servers = []'] if client == "codex" else [
+                '', '{', '[]', '{"mcpServers":[]}', '{"x":1,"x":2}', '{"float":NaN}']
+            for content in invalid:
+                path.write_text(content)
+                for operation in (api.apply, api.remove):
+                    with self.assertRaises(ValueError):
+                        operation(client, "mcp", self.project, confirmed=True)
+                self.assertEqual(path.read_text(), content)
+        path = self.home / ".codex"
+        path.rename(self.home / "real")
+        path.symlink_to(self.home / "real", target_is_directory=True)
+        with self.assertRaises((OSError, ValueError)):
+            api.preview("codex", "mcp", project_path=self.project)
+
+
+class PanelIntegrationTests(fixture.LocalStateCase):
+    request = fixture.TestPanelControlAPI.request
+    assert_session_cookie = fixture.TestPanelControlAPI.assert_session_cookie
+
+    def setUp(self):
+        super().setUp()
+        self.server = self.run_server(PanelServer, remote_origin=fixture.REMOTE)
+
+    def test_authority_and_confirmation(self):
+        session, headers = self.request("POST", "/api/auth/session", data={})
+        cookie = {"Cookie": self.assert_session_cookie(headers, secure=False)}
+        authorized = {**cookie, "X-Oksoko-CSRF": session["csrf_token"]}
+        self.request("GET", BASE + "status", 401, bearer=False)
+        self.request("GET", BASE + "status", 403, headers={"Origin": fixture.REMOTE})
+        for operation in ("preview", "apply", "remove"):
+            data = {"client": "claude", "kind": "skill", "action": "remove" if operation == "remove" else "install"}
+            path = BASE + operation
+            self.request("POST", path, 401, data=data, bearer=False)
+            self.request("POST", path, 403, data=data, bearer=False, headers=cookie)
+            self.request("POST", path, 403, data=data, headers={"Origin": fixture.REMOTE})
+            with patch.object(self.engine, "require_control_context", side_effect=PolicyViolationError("Worker")):
+                self.request("POST", path, 403, data=data)
+            if operation != "preview":
+                for extra in ({}, {"confirmed": 1}, {"confirmed": False}):
+                    self.request("POST", path, 400, data={**data, **extra})
+                data["confirmed"] = True
+                with patch.object(self.engine.store, "_read_only", True):
+                    self.request("POST", path, 403, data=data)
+            self.request("POST", path, data=data, bearer=False, headers=authorized)
+        self.assertFalse((self.home / ".claude/skills/oksoko").exists())
+
+    def test_registered_project_selection(self):
+        project_dir = self.root / "project"
+        project_dir.mkdir()
+        project = self.engine.init_project(project_dir, allowed_providers=["fixture"])
+        data = {"kind": "mcp", "client": "agy", "action": "install"}
+        self.request("POST", BASE + "preview", 400, data=data)
+        self.request("POST", BASE + "preview", 400, data={**data, "project_path": str(project_dir)})
+        data["project_id"] = project.project_id
+        status = BASE + "status?project_id=" + project.project_id
+        with patch.object(self.engine.store, "_read_only", True):
+            self.request("GET", status)
+            plan, _ = self.request("POST", BASE + "preview", data=data)
+        self.assertIn(str(project_dir), plan["diff"]["after"]["args"])
+        self.assertFalse(Path(plan["target"]).exists())
+        self.request("POST", BASE + "apply", data={**data, "confirmed": True})
+        result, _ = self.request("GET", status)
+        self.assertTrue(result["clients"]["agy"]["mcp"]["current"])
+        self.request("POST", BASE + "remove", 400, data={**data, "confirmed": True})
+        self.request("POST", BASE + "remove", data={**data, "action": "remove", "confirmed": True})
+
+    def test_settings_and_translation_parity(self):
+        js = ROOT / "src/oksoko/ui/static/js"
+        view = (js / "views/settings.js").read_text()
+        translations = (js / "i18n.js").read_text()
+        self.assertNotIn("innerHTML", view)
+        for token in ("integrations", "showDialog", "plan.target", "plan.diff", "confirmed: true",
+                      "Claude Code", "Codex", "Antigravity", "project_id"):
+            self.assertIn(token, view)
+        keys = set(re.findall(r'"(int_\w+|integration\w+)"', view))
+        keys.update(("integrations", "int_install", "int_remove", "int_unchanged"))
+        for key in keys:
+            self.assertRegex(translations, rf'(?m)^  {key}: \["[^"]+", "[^"]+"\]')
+        self.assertNotRegex(translations, r'\b(?:oksoko --|mcp-serve|curl -|npm install)')
+

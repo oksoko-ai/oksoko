@@ -116,7 +116,7 @@ class OfflineDemoTests(panel_fixture.LocalStateCase):
             self.assertEqual(self.request("GET", headers=bearer)[0], 405)
             self.assertEqual(self.request("POST", headers={**cookie, "X-Oksoko-CSRF": csrf,
                                                            "Content-Type": "application/json"},
-                                          body=b'{"apply": true}')[0], 400)
+                                          body=b'{"apply": "true"}')[0], 400)
             demo.assert_not_called()
 
     def test_panel_json_and_progress_leave_live_database_untouched(self):

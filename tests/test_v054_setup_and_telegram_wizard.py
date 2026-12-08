@@ -204,7 +204,10 @@ class SetupPanelTests(PanelHarness):
     def test_workspace_registration_and_retries_use_existing_folder(self):
         code, response, _ = self.request("GET", SETUP)
         self.assertEqual(code, 200)
-        self.assertEqual(response["workspace_types"], ["development", "research", "social_media", "general_chat"])
+        self.assertEqual(response["workspace_types"], [
+            "development", "research", "social_media", "general_chat",
+            "personal_assistant", "marketing", "business", "custom",
+        ])
         self.assertFalse(response["steps"]["workspace"])
         request = {"folder": "first-site", "workspace_type": "research"}
         for invalid in ("../", str(self.projects / "first-site"), TOKEN):

@@ -23,6 +23,7 @@ from oksoko.work_folders import FolderError
 
 WORKSPACE_TYPES = (
     WorkspaceType.DEVELOPMENT, WorkspaceType.RESEARCH, WorkspaceType.SOCIAL_MEDIA, WorkspaceType.GENERAL_CHAT,
+    WorkspaceType.PERSONAL_ASSISTANT, WorkspaceType.MARKETING, WorkspaceType.BUSINESS, WorkspaceType.CUSTOM,
 )
 NATIVE_PROVIDERS = ("claude", "codex", "agy")
 OPTIONAL_PROVIDERS = (*NATIVE_PROVIDERS, "opencode", "gemini", "qwen", "aider", "openrouter")

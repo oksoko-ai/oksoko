@@ -448,6 +448,12 @@ class OnboardingService:
             self._verified = {**self._verified, name: check}
             return check.reason is None and check.authenticated is True
 
+    def forget_verification(self, name: str) -> None:
+        with self._verification_lock:
+            if name in self._verified:
+                self._verified = {key: check for key, check in self._verified.items() if key != name}
+                self._save_verified_cache()
+
     def verified_billing_binding(self, name: str) -> str | None:
         profile = self.engine.registry.get_profile(name)
         check = self._verified.get(name)

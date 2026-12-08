@@ -11,6 +11,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from html.parser import HTMLParser
 from typing import Any
@@ -35,6 +36,8 @@ _BLOCK_TAGS = frozenset({
     "header", "hr", "li", "main", "p", "pre", "section", "table", "td", "th", "tr",
 })
 _HIDDEN_TAGS = frozenset({"head", "script", "style", "template", "noscript", "svg"})
+# OS DNS calls cannot be cancelled portably. Bound caller latency and outstanding lookups.
+_DNS_SLOTS = threading.BoundedSemaphore(8)
 
 
 class _PageText(HTMLParser):
@@ -140,6 +143,30 @@ def _remaining(deadline: float) -> float:
     if remaining <= 0:
         raise TimeoutError
     return remaining
+
+
+def _addresses(
+    host: str, port: int, resolver: Callable[..., Any], deadline: float,
+) -> tuple[_Address, ...]:
+    _remaining(deadline)
+    if not _DNS_SLOTS.acquire(blocking=False):
+        raise ConnectorError("DNS resolver is busy")
+    result: Future[tuple[_Address, ...]] = Future()
+
+    def lookup() -> None:
+        try:
+            result.set_result(_resolve(host, port, resolver))
+        except Exception as exc:
+            result.set_exception(exc)
+        finally:
+            _DNS_SLOTS.release()
+
+    try:
+        threading.Thread(target=lookup, daemon=True).start()
+    except RuntimeError:
+        _DNS_SLOTS.release()
+        raise
+    return result.result(timeout=_remaining(deadline))
 
 
 def _connect(addresses: tuple[_Address, ...], port: int, deadline: float) -> socket.socket:
@@ -284,13 +311,13 @@ class WebResearchConnector(ToolConnector):
     def execute(self, action: str, parameters: dict[str, Any]) -> dict[str, Any]:
         url, host, port = self._target(action, parameters)
         for hop in range(self._max_redirects + 1):
-            addresses = _resolve(host, port, self._resolver)
             request = Request(url, headers={
                 "Accept": "text/html, application/xhtml+xml, text/plain",
                 "Accept-Encoding": "identity",
                 "User-Agent": "Oksoko-Web-Research/1.0",
             })
             try:
+                addresses = _addresses(host, port, self._resolver, time.monotonic() + self._timeout)
                 with self._opener(request, addresses, timeout=self._timeout) as response:
                     if response.status in _REDIRECT_STATUSES:
                         if hop == self._max_redirects:

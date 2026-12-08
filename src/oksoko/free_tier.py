@@ -14,9 +14,22 @@ _CREDENTIAL_NAMES: set[str] = set()
 _CREDENTIAL_LOCK = Lock()
 
 
+_RESERVED_ENV_NAMES = frozenset({
+    "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+    "PYTHONPATH", "PYTHONHOME", "TMP", "TEMP", "TMPDIR", "SHELL", "USER",
+    "USERNAME", "APPDATA", "LOCALAPPDATA", "LANG", "LC_ALL", "PWD",
+    "OKSOKO_HOME", "OKSOKO_MANAGED_ROLE", "OKSOKO_WEB_PROJECT_ROOT",
+    "OKSOKO_TASK_ID", "OKSOKO_ATTEMPT_ID",
+})
+_RESERVED_ENV_PREFIXES = ("XDG_", "LD_", "DYLD_")
+
+
 def validate_credential_env(name: str) -> None:
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", name):
         raise ValueError("Expected a free-tier credential environment variable name")
+    upper = name.upper()
+    if upper in _RESERVED_ENV_NAMES or upper.startswith(_RESERVED_ENV_PREFIXES):
+        raise ValueError("Reserved system environment variable cannot be used as a credential name")
 
 
 def protect_credential_env(name: str) -> None:

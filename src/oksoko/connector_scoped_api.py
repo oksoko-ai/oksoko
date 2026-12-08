@@ -7,40 +7,13 @@ import json
 import math
 import re
 import socket
-import threading
 import time
-from concurrent.futures import Future
 from urllib.parse import parse_qsl, quote, unquote, urlsplit
 from urllib.request import Request
 
-from oksoko.connector_web_research import _open_pinned, _public_address, _remaining, _resolve, _validate_url
+from oksoko.connector_web_research import _addresses, _open_pinned, _public_address, _remaining, _validate_url
 from oksoko.connectors import ConnectorError, ToolConnector, _consume_verified_approval
 from oksoko.security import _is_secret_field, redact_data, redact_secrets
-
-
-# OS DNS calls cannot be cancelled portably. Bound both caller latency and outstanding lookups.
-_DNS_SLOTS = threading.BoundedSemaphore(8)
-
-
-def _addresses(host, port, resolver, deadline):
-    if not _DNS_SLOTS.acquire(blocking=False):
-        raise ConnectorError("DNS resolver is busy")
-    result = Future()
-
-    def lookup():
-        try:
-            result.set_result(_resolve(host, port, resolver))
-        except Exception as exc:
-            result.set_exception(exc)
-        finally:
-            _DNS_SLOTS.release()
-
-    try:
-        threading.Thread(target=lookup, daemon=True).start()
-    except RuntimeError:
-        _DNS_SLOTS.release()
-        raise
-    return result.result(timeout=_remaining(deadline))
 
 
 class _ScopedAPI(ToolConnector):
@@ -151,12 +124,12 @@ class CustomAPIConnector(_ScopedAPI):
     connector_id = "custom_api"
     allowed_actions = frozenset({"get", "post", "put", "patch", "delete"})
 
-    def __init__(self, allowed_hosts, **options):
+    def __init__(self, allowed_hosts, *, allow_empty=False, **options):
         super().__init__(**options)
         if isinstance(allowed_hosts, str):
             raise ValueError("Supply a collection of host names")
         self._hosts = frozenset(allowed_hosts)
-        if not self._hosts:
+        if not self._hosts and not allow_empty:
             raise ValueError("An explicit HTTPS host allowlist is required")
         for host in self._hosts:
             authority = f"[{host}]" if ":" in host else host
@@ -168,6 +141,24 @@ class CustomAPIConnector(_ScopedAPI):
             except ValueError:
                 continue
             _public_address(host)
+
+    @property
+    def allowed_hosts(self) -> frozenset[str]:
+        return self._hosts
+
+    def validate_public_hosts(self) -> None:
+        """Check the configured destinations now. Dispatch also checks and pins DNS."""
+        deadline = time.monotonic() + self._timeout
+        for host in sorted(self._hosts):
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                if "." not in host or host.endswith((".local", ".localhost")):
+                    raise ConnectorError("Expected a public HTTPS host")
+            try:
+                _addresses(host, 443, self._resolver, deadline)
+            except TimeoutError:
+                raise ConnectorError("HTTPS host validation timed out") from None
 
     def requires_approval(self, action):
         return action != "get"

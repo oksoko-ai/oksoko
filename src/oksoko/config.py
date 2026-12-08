@@ -266,6 +266,13 @@ class GlobalConfig:
         validate_worker_limit(self.max_parallel_workers_per_pool, "max_parallel_workers_per_pool")
         self.local_adapter_configs()
         self.free_tier_adapter_configs()
+        self.api_adapter_configs()
+
+    def api_adapter_configs(self) -> dict[str, dict[str, str]]:
+        from oksoko.adapters.registry import API_ADAPTERS, api_adapter_settings
+
+        return {name: api_adapter_settings(name, self.adapter_configs[name])
+                for name in API_ADAPTERS if name in self.adapter_configs}
 
     def local_adapter_configs(self) -> dict[str, dict[str, Any]]:
         """Return the explicitly enabled configurations for built-in local adapters."""

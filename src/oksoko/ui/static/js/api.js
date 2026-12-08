@@ -67,8 +67,10 @@ async function readDemoStream(response, onProgress) {
 
 export const get = path => request(path);
 export const post = (path, body = {}) => request(path, {method: "POST", body});
-export const remove = path => request(path, {method: "DELETE"});
-export const tryDemo = onProgress => request("/api/demo/try", {method: "POST", body: {}, onProgress});
+export const remove = (path, body) => request(path, {method: "DELETE", body});
+export const tryDemo = (onProgress, apply = false) => request("/api/demo/try", {
+  method: "POST", body: apply ? {apply: true} : {}, onProgress,
+});
 
 export async function restoreSession() {
   csrf = (await request("/api/auth/session", {probe: true})).csrf_token;

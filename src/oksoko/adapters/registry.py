@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from copy import copy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -34,6 +36,7 @@ from oksoko.adapters.process_host import (
 from oksoko.adapters.provider_catalog import ProviderDiscovery, discover_providers
 from oksoko.adapters.qwen import QwenCodeAdapter
 from oksoko.billing import BillingEvidence, valid_ack
+from oksoko.free_tier import protect_credential_env
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
 
@@ -55,6 +58,20 @@ _BUILTIN_ADAPTER_NAMES = frozenset(
         AiderAdapter, KimiCodeAdapter, OpenRouterAdapter, DeepSeekAdapter, GeminiAPIAdapter, OfflineProcessAdapter,
     )
 )
+API_ADAPTERS = {adapter.name: adapter for adapter in (OpenRouterAdapter, GeminiAPIAdapter, DeepSeekAdapter)}
+OPTIONAL_CLI_ADAPTERS = (GrokAdapter, OpenCodeAdapter, GeminiCLIAdapter, QwenCodeAdapter, AiderAdapter, KimiCodeAdapter)
+
+
+def api_adapter_settings(name: str, settings: dict[str, Any]) -> dict[str, str]:
+    adapter = API_ADAPTERS[name]
+    model = settings.get("model", adapter.default_model)
+    env = settings.get("api_key_env", adapter.credential_env)
+    if (settings.keys() - {"model", "api_key_env"} or not isinstance(model, str)
+            or redact_secrets(model) != model or not isinstance(env, str)
+            or not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,127}", env) or redact_secrets(env) != env):
+        raise ValueError("Invalid API adapter settings")
+    adapter(model=model)
+    return {"model": model, "api_key_env": env}
 
 
 class AdapterRegistry:
@@ -199,6 +216,28 @@ class AdapterRegistry:
         self._manifests.pop(name, None)
         self._disabled.discard(name)
         return existed
+
+    def discover_optional_clis(self) -> None:
+        """Register newly installed built-ins without replacing configured adapters."""
+        for kind in OPTIONAL_CLI_ADAPTERS:
+            if self.get(kind.name) is not None:
+                continue
+            adapter = kind()
+            installed = adapter.discover().installed if kind is GrokAdapter else adapter.is_installed()
+            if installed:
+                self.register(adapter)
+
+    def configure_builtin_api(self, name: str, settings: dict[str, str]) -> None:
+        kind = API_ADAPTERS[name]
+        previous = self.get(name)
+        if previous is not None and type(previous) is not kind:
+            raise ValueError("Cannot replace a custom adapter")
+        # Keep the existing request lock, hold, and billing policy across model changes.
+        adapter = copy(previous) if previous is not None else kind()
+        adapter.default_model = settings["model"]
+        adapter.credential_env = settings["api_key_env"]
+        protect_credential_env(adapter.credential_env)
+        self.register(adapter)
 
     def enable(self, name: str) -> None:
         if name not in self._adapters:
@@ -533,19 +572,18 @@ def default_registry(
     disabled_names: set[str] | None = None, *, enable_offline_process_adapter: bool = False,
     local_adapter_configs: dict[str, dict[str, Any]] | None = None,
     free_tier_adapter_configs: dict[str, dict[str, Any]] | None = None,
+    api_adapter_configs: dict[str, dict[str, str]] | None = None,
 ) -> AdapterRegistry:
     registry = AdapterRegistry(
         [ClaudeAdapter(), CodexAdapter(), AgyAdapter()],
         disabled_names=disabled_names,
     )
-    grok = GrokAdapter()
-    if grok.discover().installed:
-        registry.register(grok)
-    for adapter in (
-        OpenCodeAdapter(), GeminiCLIAdapter(), QwenCodeAdapter(), AiderAdapter(), KimiCodeAdapter(),
-        OpenRouterAdapter(), DeepSeekAdapter(), GeminiAPIAdapter(),
-    ):
-        if adapter.is_installed():
+    registry.discover_optional_clis()
+    for name, kind in API_ADAPTERS.items():
+        adapter = kind()
+        if api_adapter_configs and name in api_adapter_configs:
+            registry.configure_builtin_api(name, api_adapter_configs[name])
+        elif adapter.is_installed():
             registry.register(adapter)
     if enable_offline_process_adapter is True:
         registry.register(OfflineProcessAdapter(), opt_in_approved=True)

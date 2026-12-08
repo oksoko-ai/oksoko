@@ -1547,6 +1547,7 @@ class StateStore:
         quota_reserves: dict[str, float] | None = None,
         max_parallel_workers: int | str | None = None,
         guardian_enabled: bool | None = None,
+        merge_quota_reserves: bool = False,
     ) -> ProjectRecord:
         if guardian_enabled is not None and type(guardian_enabled) is not bool:
             raise ValueError("guardian_enabled must be a boolean")
@@ -1568,7 +1569,7 @@ class StateStore:
             except ValueError as exc:
                 raise ValueError(f"Invalid routing_policy: {new_policy!r}") from exc
             if quota_reserves is not None:
-                new_reserves = {}
+                new_reserves = dict(proj.quota_reserves) if merge_quota_reserves else {}
                 for k, v in quota_reserves.items():
                     fv = float(v)
                     if not math.isfinite(fv):

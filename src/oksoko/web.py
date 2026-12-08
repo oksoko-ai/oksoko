@@ -33,10 +33,16 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from oksoko.adapters.local_openai import (
     DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
 )
+from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
+from oksoko.adapters.registry import API_ADAPTERS, api_adapter_settings
 from oksoko.auth_flow import AuthFlowError, AuthFlowService, FLOW_ID, acknowledge_profile_billing, create_clean_profile
+from oksoko.auth_profiles import PROFILE_NAME_RE
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
-from oksoko.config import GlobalConfig, update_global_config
+from oksoko.config import GlobalConfig, load_global_config, set_billing_ack, update_global_config
+from oksoko.connector_github import GitHubConnector
+from oksoko.connector_scoped_api import CustomAPIConnector
+from oksoko.connectors import ConnectorError, ConnectorRegistry, real_connectors
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
 from oksoko.core import (
     BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, SubtaskSpec,
@@ -44,10 +50,14 @@ from oksoko.core import (
 )
 from oksoko.demo import DEMO_STREAM, DemoError, demo_error, run_demo
 from oksoko.git_utils import GitError
+from oksoko.media_pipeline import MediaExtractor, MediaLimits, MediaPipelineError, discover_media_tools
+from oksoko.memory import MemoryConflictError
+from oksoko.memory_layers import MEMORY_LAYERS, redact_memory_entries, redact_memory_value
 from oksoko.models import (
-    Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, utc_now_iso,
+    Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskPriority, TaskRecord, TaskStatus,
+    utc_now_iso,
 )
-from oksoko.observability import TaskTimelineNotFoundError
+from oksoko.observability import TaskTimelineNotFoundError, redacted_journal_event
 from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
 from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
@@ -106,10 +116,27 @@ CHAT_PATH = re.compile(r"/api/chats/([0-9a-f]{32})(/messages|/work)?")
 WORK_PATH = re.compile(r"/api/work/([0-9a-f]{32})(/(?:cancel|resume|approve|review|share|share/confirm))?")
 TRACE_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/trace")
 TASK_CONTROL_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/(cancel|resume)")
+PROJECT_OP_PATH = re.compile(r"/api/projects/([^/]+)/(settings|pause|route-explain|guardian|handover|deliverables/compare)")
+TASK_OP_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/(reports|rerun)")
+ARTIFACT_PATH = re.compile(r"/api/projects/([^/]+)/artifacts(?:/([^/]+))?")
+MEDIA_EXTRACT_PATH = re.compile(r"/api/projects/([^/]+)/media/extract")
+MEDIA_ACTIONS = {
+    "office_text": ("extract_office_text", "text"),
+    "pdf_text": ("extract_pdf_text", "text"),
+    "image_info": ("inspect_image", "metadata"),
+    "media_info": ("probe_media", "metadata"),
+}
+CONNECTOR_REQUEST = {"project_id": str, "connector": str, "action": str}
+FLEET_PATH = re.compile(r"/api/fleets(?:/([^/]+)(/preview)?)?")
+UPDATE_APPLY_PATH = "/api/update/apply"
 SIGNIN_PATH = "/api/agents/signin"
 SIGNIN_FLOW_PATH = re.compile(r"/api/agents/signin/([^/]+)(/code)?")
 AGENT_TOGGLE_PATH = re.compile(r"/api/agents/([^/]+)/toggle")
-AGENT_INSTALL_PATH = re.compile(r"/api/agents/(claude|codex|agy)/install")
+AGENT_INSTALL_PATH = re.compile(r"/api/agents/(" + "|".join(map(re.escape, INSTALL_PAGES)) + r")/install")
+AGENT_PROFILE_PATH = re.compile(r"/api/agents/profiles/([^/]+)")
+ADAPTER_CONFIG_PATH = "/api/agents/adapter-config"
+DOCTOR_PATH = "/api/system/doctor"
+OLLAMA_ADAPTER = "local-ollama"
 RUNTIME_SETTINGS_PATH = "/api/settings/runtime"
 DEMO_PATH = "/api/demo/try"
 ADAPTER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -356,6 +383,9 @@ class Submission:
     prompt: str
     provider: str | None = None
     scope: str = PermissionScope.READ_ONLY.value
+    model: str | None = None
+    effort: str | None = None
+    priority: TaskPriority = TaskPriority.NORMAL
 
     @property
     def writes(self) -> bool:
@@ -364,6 +394,13 @@ class Submission:
 
 def _text(value: str | None, limit: int = 240) -> str:
     return sanitize_persisted_text(value, limit) or ""
+
+
+def _validate_project_prompt(prompt: str) -> None:
+    if (len(prompt) > MAX_PROMPT or not parse_mode_prefix(prompt, explicit_mode=Mode.SOLO)[1]
+            or any((ord(char) < 32 and char not in "\t\r\n") or ord(char) == 127
+                   or 0xD800 <= ord(char) <= 0xDFFF for char in prompt)):
+        raise RequestError(400, "error.prompt_length", limit=MAX_PROMPT)
 
 
 def _project_providers(project: ProjectRecord) -> list[str]:
@@ -379,8 +416,19 @@ def _task_payload(task: TaskRecord) -> dict[str, Any]:
         "error": _text(task.error_message, 1_000),
         "provider": _text(task.assigned_provider),
         "scope": task.permission_scope.value,
+        "role": task.role.value,
         "updated_at": task.updated_at,
         "next_retry_at": task.next_retry_at,
+    }
+
+
+def _project_settings(project: ProjectRecord) -> dict[str, Any]:
+    return {
+        "auto_failover": project.auto_failover,
+        "auto_resume": project.auto_resume,
+        "guardian_enabled": project.guardian_enabled,
+        "max_parallel_workers": project.max_parallel_workers,
+        "quota_reserves": project.quota_reserves,
     }
 
 
@@ -495,8 +543,9 @@ class PanelJobs:
         self.write_worker.start()
 
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
-               scope: str = PermissionScope.READ_ONLY.value) -> str:
-        job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope)
+               scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
+               effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL) -> str:
+        job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority)
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
@@ -526,6 +575,7 @@ class PanelJobs:
                     project_path=Path(project.canonical_path), prompt=WRITE_COORDINATOR_PROMPT,
                     expected_project_id=job.project_id,
                     director_provider=job.provider,
+                    model=job.model, effort=job.effort, priority=job.priority,
                     permission_scope=PermissionScope.WORKSPACE_WRITE,
                     subtasks=[SubtaskSpec(
                         description=job.prompt + WRITE_WORKER_NOTE,
@@ -539,6 +589,7 @@ class PanelJobs:
                 project_path=Path(project.canonical_path), prompt=job.prompt,
                 expected_project_id=job.project_id,
                 director_provider=job.provider,
+                model=job.model, effort=job.effort, priority=job.priority,
                 mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
                 timeout_seconds=ATTEMPT_TIMEOUT, idempotency_key=job.key,
                 allow_paid_api_fallback=False,
@@ -613,7 +664,8 @@ class PanelJobs:
                     if attempts:
                         job["model"] = _text(attempts[-1]["model"])
                         job["effort"] = _text(attempts[-1]["effort"])
-        return {"jobs": jobs, **self.quota_state(project, expert=expert)}
+        return {"jobs": jobs, "settings": _project_settings(project), "writable": not store._read_only,
+                **self.quota_state(project, expert=expert)}
 
     def quota_state(
         self, project: ProjectRecord | None = None, *, refresh: bool = False, expert: bool = False,
@@ -750,7 +802,7 @@ def _validate_runtime_settings_patch(data: dict[str, Any]) -> dict[str, Any]:
                 raise RequestError(400, "error.json")
             updates[key] = value
         elif key == "max_parallel_workers_per_pool":
-            if type(value) is not int or not (1 <= value <= 4):
+            if type(value) is not int or not (1 <= value <= 8):
                 raise RequestError(400, "error.json")
             updates[key] = value
         elif key == "max_retries":
@@ -779,7 +831,7 @@ def _validate_runtime_settings_patch(data: dict[str, Any]) -> dict[str, Any]:
             for name, pct in value.items():
                 if type(name) is not str or not ADAPTER_NAME_RE.fullmatch(name):
                     raise RequestError(400, "error.json")
-                if type(pct) not in (int, float) or not math.isfinite(pct) or not (0 <= pct <= 100):
+                if type(pct) not in (int, float) or not (0 <= pct <= 100):
                     raise RequestError(400, "error.json")
                 reserves[name] = float(pct)
             updates[key] = reserves
@@ -835,6 +887,9 @@ class PanelServer(http.server.ThreadingHTTPServer):
         self.sessions = _PanelSessions(state_path=session_path)
         self.slots = threading.BoundedSemaphore(8)
         self.update_refresh = threading.Lock()
+        self._connector_lock = threading.Lock()
+        self._connector_registry: ConnectorRegistry | None = None
+        self._custom_api_hosts: tuple[str, ...] = ()
         super().__init__((LOOPBACK, port), _PanelHandler)
         self.host = LOOPBACK if self.server_port == 80 else f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -864,6 +919,38 @@ class PanelServer(http.server.ThreadingHTTPServer):
                 work.close()
             super().server_close()
             raise
+
+    def connector_registry(self) -> ConnectorRegistry:
+        with self._connector_lock:
+            if self._connector_registry is None:
+                disabled_api = CustomAPIConnector((), allow_empty=True)
+                self._connector_registry = ConnectorRegistry([*real_connectors(), disabled_api])
+            return self._connector_registry
+
+    def connector_status(self, workspace_id: str, project_id: str) -> dict[str, Any]:
+        registry = self.connector_registry()
+        with self._connector_lock:
+            connectors = registry.list_connectors(workspace_id, project_id)
+            hosts = list(self._custom_api_hosts)
+        for item in connectors:
+            if item["connector_id"] == "github":
+                item.update(GitHubConnector().status())
+            elif item["connector_id"] == "gitlab":
+                item.update(host="gitlab.com", pinned=True)
+        return {"connectors": connectors, "project_id": project_id or None, "custom_api_hosts": hosts,
+                "grant_lifetime": "panel_process", "custom_api_hosts_lifetime": "panel_process",
+                "writable": not self.jobs.engine.store._read_only}
+
+    def configure_custom_api_hosts(self, hosts: list[str]) -> list[str]:
+        connector = CustomAPIConnector(hosts, allow_empty=True)
+        connector.validate_public_hosts()
+        registry = self.connector_registry()
+        normalized = tuple(sorted(connector.allowed_hosts))
+        with self._connector_lock:
+            if normalized != self._custom_api_hosts:
+                registry.register(connector, replace=True)
+                self._custom_api_hosts = normalized
+        return list(normalized)
 
     def verify_telegram_token(self, token: str) -> dict:
         with self._telegram_token_lock:
@@ -952,6 +1039,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if filename := getattr(self, "_download_name", None):
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         if cookie := getattr(self, "_set_cookie", None):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
@@ -979,17 +1068,24 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self.send_error(403)
             return False
         target = self.raw_requestline.split()[1]
-        if (len(self.raw_requestline) > 512 or not target.startswith(b"/") or target.startswith(b"//")
+        request_limit = 8192 if self.path.partition("?")[0].startswith("/api/memory") else 512
+        if (len(self.raw_requestline) > request_limit or not target.startswith(b"/") or target.startswith(b"//")
                 or self.headers.get_all("Transfer-Encoding")):
             self.send_error(400)
             return False
         origins = self.headers.get_all("Origin") or []
         path = self.path.partition("?")[0]
         self._origin = remote_origin if remote_host and hosts[0] == remote_host else self.server.origin
-        new_control = (path in ACCESS_PATHS or path.startswith("/api/agents/")
-                       or path.startswith(TELEGRAM_API) or path in {RUNTIME_SETTINGS_PATH, DEMO_PATH}
-                       or TASK_CONTROL_PATH.fullmatch(path))
-        if new_control and (origins or self.command not in {"GET", "HEAD"}) and origins != [self._origin]:
+        new_control = (path in ACCESS_PATHS
+                       or self._maintenance_path(path)
+                       or path.startswith(("/api/agents/", "/api/integrations/", "/api/connectors/"))
+                       or path.startswith(TELEGRAM_API) or path in {RUNTIME_SETTINGS_PATH, DEMO_PATH, DOCTOR_PATH}
+                       or path in {UPDATE_APPLY_PATH, "/api/jobs", "/api/onboarding/complete", "/api/setup/workspace"}
+                       or any(pattern.fullmatch(path) for pattern in (
+                           TASK_CONTROL_PATH, PROJECT_OP_PATH, TASK_OP_PATH, ARTIFACT_PATH, FLEET_PATH,
+                           DELIVERABLE_APPLY_PATH, MEDIA_EXTRACT_PATH,
+                       )))
+        if new_control and (origins or self.command in {"POST", "DELETE"}) and origins != [self._origin]:
             self._json(403, {"error": translate(self._requested_language(), "error.origin")})
             return False
         if self.command == "POST" and (
@@ -1125,7 +1221,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
     def _control_body(self, required: dict[str, type], optional: dict[str, type] | None = None) -> dict[str, Any]:
         optional = optional or {}
-        if (not required and not optional and not self.headers.get_all("Content-Type")
+        if (not required and not self.headers.get_all("Content-Type")
                 and self.headers.get_all("Content-Length") in (None, ["0"])):
             return {}
         data = self._read_json()
@@ -1139,6 +1235,228 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
     def _method(self, method: str) -> None:
         if self.command != method:
             raise RequestError(405, "error.method")
+
+    def _require_writable_control(self) -> None:
+        engine = self.server.jobs.engine
+        engine.require_control_context()
+        if engine.store._read_only:
+            raise RequestError(403, "error.setup_read_only")
+
+    @staticmethod
+    def _maintenance_path(path: str) -> bool:
+        return (path in {"/api/memory", "/api/logs", "/api/system/paths"}
+                or path.startswith(("/api/memory/", "/api/logs/"))
+                or re.fullmatch(r"/api/chats/[0-9a-f]{32}/clear-memory", path) is not None)
+
+    def _query(self, *allowed: str) -> dict[str, str]:
+        values = parse_qs(self.path.partition("?")[2], strict_parsing=True, keep_blank_values=True,
+                          max_num_fields=len(allowed), errors="strict")
+        if values.keys() - set(allowed) or any(len(items) != 1 for items in values.values()):
+            raise RequestError(400, "error.json")
+        return {key: items[0] for key, items in values.items()}
+
+    def _maintenance_api(self, path: str, engine: OksokoEngine) -> dict | None:
+        if path == "/api/system/paths":
+            self._method("GET")
+            self._query()
+            return {"paths": engine.paths.describe(), "guidance": {
+                "backup": "Stop services and back up config, data and state together, including SQLite sidecars.",
+                "restore": "Preserve current data, restore into the original roots and use the matching version.",
+                "uninstall": "Normal uninstall retains state. Preview any purge of verified unused directories.",
+                "documentation": "docs/INSTALLATION.md",
+            }}
+        if path.startswith("/api/logs"):
+            return self._journal_api(path, engine)
+        if path.startswith("/api/chats/"):
+            self._method("POST")
+            self._query()
+            data = self._control_body({"confirmed": bool}, {"project_id": str})
+            if not data["confirmed"]:
+                raise RequestError(400, "error.rejected")
+            chat = path.split("/")[3]
+            scope = (self._project(data["project_id"]).project_id if "project_id" in data
+                     else self.server.conversations.memory_scope(chat))
+            self.server.conversations.clear_memory(scope, chat)
+            return {"cleared": True}
+        return self._memory_api(path, engine)
+
+    def _memory_api(self, path: str, engine: OksokoEngine) -> dict:
+        if self.command == "DELETE" and (match := re.fullmatch(r"/api/memory/([^/]+)", path)):
+            data = self._query("project_id", "layer", "confirmed")
+            body = self._control_body({}, {"confirmed": bool, "project_id": str, "layer": str})
+            confirmed = data.pop("confirmed", None)
+            if data.keys() & body.keys() or (confirmed is not None and "confirmed" in body):
+                raise RequestError(400, "error.json")
+            data.update(body)
+            layer = data.get("layer", "")
+            engine.delete_memory(layer, unquote(match[1]), **self._memory_scope(data, layer),
+                                 confirm=confirmed == "1" or data.get("confirmed") is True)
+            return {"deleted": True}
+        if path == "/api/memory" and self.command == "POST":
+            self._query()
+            data = self._control_body({"layer": str, "key": str, "value": str},
+                                      {"expected_version": str, "project_id": str})
+            layer = data["layer"]
+            if redact_secrets(data["key"]) != data["key"]:
+                raise RequestError(400, "error.rejected")
+            value = redact_memory_value(data["key"], data["value"])
+            entry = engine.set_memory(layer, data["key"], value, **self._memory_scope(data, layer),
+                                      expected_version=data.get("expected_version"))
+            return {"entry": redact_memory_entries([entry])[0]}
+        if match := re.fullmatch(r"/api/memory/conflicts/([^/]+)/resolve", path):
+            self._method("POST")
+            self._query()
+            data = self._control_body({"project_id": str, "action": str})
+            return {"conflict": engine.resolve_memory_conflict(match[1], data["action"],
+                                                               **self._memory_scope(data, "workspace"))}
+        self._method("GET")
+        if path == "/api/memory/conflicts":
+            data = self._query("project_id", "status")
+            return {"conflicts": engine.list_memory_conflicts(**self._memory_scope(data, "workspace"),
+                                                              status=data.get("status", "pending"))}
+        if path not in {"/api/memory", "/api/memory/export"}:
+            raise RequestError(404, "error.page_missing")
+        export = path.endswith("/export")
+        data = self._query("project_id") if export else self._query("project_id", "layer", "query")
+        layer = data.get("layer")
+        if layer is not None and layer not in MEMORY_LAYERS:
+            raise RequestError(400, "error.json")
+        if "query" in data:
+            hits = engine.search_memory(data["query"], **self._memory_scope(data, "workspace"))
+            return {"results": [hit for hit in hits if layer is None or hit["layer"] == layer]}
+        entries = []
+        layers = MEMORY_LAYERS if "project_id" in data else ("personal", "conversation")
+        for name in ([layer] if layer else layers):
+            entries.extend({**row, "layer": name} for row in engine.export_memory(name, **self._memory_scope(data, name)))
+        if export:
+            self._download_name = "memory.json"
+        return {"entries": entries}
+
+    def _memory_scope(self, data: dict, layer: str) -> dict:
+        project = self._project(data["project_id"]) if "project_id" in data else None
+        if layer == "personal" or (layer == "conversation" and project is None):
+            return {}
+        if project is None:
+            raise RequestError(400, "error.invalid_project")
+        return {"project_path": Path(project.canonical_path), "workspace_id": project.project_id}
+
+    def _journal_api(self, path: str, engine: OksokoEngine) -> dict | None:
+        if path == "/api/logs/prune":
+            self._method("POST")
+            self._query()
+            data = self._control_body({"before": str, "confirm": bool}, {"project_id": str})
+            project = self._project(data["project_id"]) if "project_id" in data else None
+            return engine.prune_logs(project_path=Path(project.canonical_path) if project else None,
+                                     before=data["before"], confirm=data["confirm"])
+        self._method("GET")
+        if path not in {"/api/logs", "/api/logs/export"}:
+            raise RequestError(404, "error.page_missing")
+        export = path.endswith("/export")
+        fields = ("since",) if export else ("type", "after_id", "limit")
+        data = self._query("project_id", "task_id", "all_projects", *fields)
+        if "all_projects" in data:
+            if data["all_projects"] != "1" or "project_id" in data:
+                raise RequestError(400, "error.invalid_project")
+            project_path = None
+        else:
+            project_path = Path(self._project(data.get("project_id", "")).canonical_path)
+        if export:
+            with tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "journal.jsonl"
+                engine.export_logs(project_path=project_path, task_id=data.get("task_id"), since=data.get("since"), out=out)
+                with out.open("rb") as stream:
+                    self._download_name = "journal.jsonl"
+                    self._send_headers(200, "application/x-ndjson")
+                    try:
+                        for line in stream:
+                            self.wfile.write(line.replace(self.server.token.encode(), b"[REDACTED]"))
+                    except OSError:
+                        return None
+            return None
+        limit = int(data.get("limit", 50))
+        if not 1 <= limit <= 500:
+            raise RequestError(400, "error.json")
+        events = engine.list_events(project_path=project_path, event_type=data.get("type"), task_id=data.get("task_id"),
+                                    after_id=int(data.get("after_id", 0)), limit=limit)
+        return {"events": [redacted_journal_event(event) for event in events],
+                "next_after_id": events[-1]["event_id"] if len(events) == limit else None}
+
+    def _connectors_api(self, path: str) -> dict[str, Any]:
+        if path == "/api/connectors/status":
+            self._method("GET")
+            query = self.path.partition("?")[2]
+            scope = ("", "")
+            if query:
+                values = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=1)
+                if values.keys() != {"project_id"}:
+                    raise RequestError(400, "error.json")
+                project = self._project(values["project_id"][0])
+                scope = (project.canonical_path, project.project_id)
+            return self.server.connector_status(*scope)
+
+        self._method("POST")
+        if path != self.path:
+            raise RequestError(400, "error.rejected")
+        self._require_writable_control()
+        if path == "/api/connectors/custom-api/hosts":
+            hosts = self._control_body({"hosts": list})["hosts"]
+            if len(hosts) > 16 or any(type(host) is not str or not 1 <= len(host) <= 253 for host in hosts):
+                raise RequestError(400, "error.connector_hosts")
+            try:
+                hosts = self.server.configure_custom_api_hosts(hosts)
+            except (ValueError, ConnectorError):
+                raise RequestError(400, "error.connector_hosts") from None
+            return {"hosts": hosts, "lifetime": "panel_process"}
+
+        registry = self.server.connector_registry()
+        if path == "/api/connectors/grant":
+            data = self._control_body({**CONNECTOR_REQUEST, "granted": bool})
+        elif path in {"/api/connectors/preview", "/api/connectors/execute"}:
+            optional = {"approval_token": str} if path == "/api/connectors/execute" else {}
+            data = self._control_body({**CONNECTOR_REQUEST, "params": dict}, optional)
+        else:
+            raise RequestError(404, "error.page_missing")
+        project = self._project(data["project_id"])
+        scope = (project.canonical_path, project.project_id, data["connector"], data["action"])
+        try:
+            if path == "/api/connectors/grant":
+                change = registry.allow if data["granted"] else registry.revoke
+                change(*scope)
+                return {"granted": data["granted"]}
+            if path == "/api/connectors/preview":
+                preview, approval = registry.preview(*scope, data["params"])
+                result = {"preview": redact_data(preview), "requires_approval": approval is not None}
+                if approval is not None:
+                    result.update(approval_token=f"{approval.token}.{approval.digest}",
+                                  expires_in_seconds=approval.expires_in_seconds)
+                return result
+            confirmation = {}
+            if "approval_token" in data:
+                token = data["approval_token"]
+                if not re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f]{64}", token):
+                    raise ConnectorError("Malformed connector approval")
+                key, digest = token.split(".")
+                confirmation = {"approval_token": key, "approval_digest": digest}
+            return {"result": redact_data(registry.execute(*scope, data["params"], **confirmation))}
+        except ConnectorError:
+            raise RequestError(400, "error.connector_request") from None
+
+    def _media_extract(self, project_id: str) -> dict[str, Any]:
+        self._method("POST")
+        self._require_writable_control()
+        project = self._project(unquote(project_id))
+        data = self._control_body({"relative_path": str, "action": str})
+        action = data["action"]
+        if action not in MEDIA_ACTIONS:
+            raise RequestError(400, "error.json")
+        method, result_key = MEDIA_ACTIONS[action]
+        try:
+            extractor = MediaExtractor(project.canonical_path)
+            result = getattr(extractor, method)(data["relative_path"])
+        except MediaPipelineError as exc:
+            error = {"missing_tool": "error.media_tool", "timeout": "error.media_timeout"}
+            raise RequestError(400, error.get(exc.code, "error.media_extract")) from None
+        return {"action": action, result_key: redact_data(result)}
 
     def _access_api(self, path: str) -> None:
         if self.path != path:
@@ -1189,15 +1507,139 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self._control_body({})
         return 200, flows.status(match[1])
 
+    def _doctor_api(self, engine: OksokoEngine) -> dict[str, Any]:
+        status = self.server.onboarding.status(include_discovery=True)
+        setup = status["setup_check"]
+        tools = dict(setup["tools"])
+        for name, item in status["optional_provider_discovery"]["providers"].items():
+            tools[name] = {"status": item["client_status"], "path": item["cli_path"]}
+        for name in INSTALL_PAGES.keys() - tools.keys():
+            executable = find_executable_on_path(name)
+            tools[name] = {"status": "found" if executable else "missing", "path": executable}
+        return redact_data({
+            "ok": True,
+            "host": {**get_platform().info(), **setup["platform"]},
+            "tools": tools,
+            "store": {"read_only": engine.store._read_only, "workspaces": len(status["workspaces"])},
+            "providers": [{key: item.get(key) for key in ("name", "installed", "authenticated", "reason")}
+                          for item in status["providers"]],
+        })
+
+    def _adapter_config_api(self, engine: OksokoEngine) -> dict[str, Any]:
+        if self.command == "GET":
+            self._control_body({})
+            config = load_global_config(engine.paths)
+            local = config.adapter_configs.get(OLLAMA_ADAPTER, {})
+            base_url = local.get("base_url", DEFAULT_OLLAMA_URL)
+            try:
+                ollama_origin(base_url)
+            except OllamaDiscoveryError:
+                base_url = DEFAULT_OLLAMA_URL
+            return {"adapters": {
+                "ollama": {
+                    "base_url": base_url,
+                    "model": _text(local.get("model"), 256) if isinstance(local.get("model"), str) else "",
+                    "max_concurrency": local.get("max_concurrent_requests", local.get("max_concurrency", 1)) or 1,
+                    "max_model_memory_gb": local.get("max_model_memory_gb"),
+                },
+                **{name: api_adapter_settings(name, config.adapter_configs.get(name, {})) for name in API_ADAPTERS},
+            }}
+        self._method("POST")
+        data = self._read_json()
+        provider = data.pop("provider", None)
+        if (not isinstance(provider, str) or provider not in {"ollama", *API_ADAPTERS}
+                or self.server.token in json.dumps(data) or type(data.get("model")) is not str
+                or not data["model"] or redact_secrets(data["model"]) != data["model"]):
+            raise RequestError(400, "error.setup_request")
+        is_local = provider == "ollama"
+        name = OLLAMA_ADAPTER if is_local else provider
+        if is_local:
+            if (not {"base_url", "model"} <= data.keys() <= {
+                    "base_url", "model", "max_concurrency", "max_model_memory_gb"}
+                    or ("max_concurrency" in data and type(data["max_concurrency"]) is not int)
+                    or ("max_model_memory_gb" in data and type(data["max_model_memory_gb"]) not in (int, float))):
+                raise RequestError(400, "error.setup_request")
+            settings = {**data, "base_url": ollama_origin(data["base_url"]) + "/v1"}
+        else:
+            if data.keys() != {"model", "api_key_env"}:
+                raise RequestError(400, "error.setup_request")
+            settings = api_adapter_settings(name, data)
+        with self.server._config_lock:
+            previous = engine.registry.get(name)
+            kind = OpenAICompatLocalAdapter if is_local else API_ADAPTERS[name]
+            if previous is not None and type(previous) is not kind:
+                raise RequestError(409, "error.rejected")
+
+            def save(config: GlobalConfig) -> GlobalConfig:
+                nonlocal local_adapter
+                if name in config.registered_plugins:
+                    raise RequestError(409, "error.rejected")
+                if is_local:
+                    old = config.adapter_configs.get(name, {})
+                    local_settings = {key: old[key] for key in (
+                        "max_request_bytes", "max_response_bytes", "model_memory_gb",
+                    ) if key in old}
+                    local_settings.update(settings)
+                    try:
+                        local_adapter = (previous.with_settings(**local_settings) if previous is not None
+                                         else OpenAICompatLocalAdapter(name, **local_settings))
+                    except SecurityError:
+                        raise RequestError(400, "error.setup_request") from None
+                    config.adapter_configs[name] = {"enabled": True, **local_settings}
+                else:
+                    config.adapter_configs[name] = settings
+                return config
+
+            local_adapter = None
+            updated = update_global_config(engine.paths, save)
+            if local_adapter is not None:
+                engine.registry.register(local_adapter)
+            else:
+                engine.registry.configure_builtin_api(name, settings)
+            engine.config = engine.router.config = updated
+            self.server.onboarding.forget_verification(name)
+        return {"provider": provider, **settings}
+
     def _agents_api(self, path: str, engine: OksokoEngine) -> tuple[int, dict[str, Any]]:
-        if path == SIGNIN_PATH or path.startswith(SIGNIN_PATH + "/"):
+        if path == SIGNIN_PATH:
+            with self.server._config_lock:
+                return self._signin_api(path)
+        if path.startswith(SIGNIN_PATH + "/"):
             return self._signin_api(path)
+        if path == ADAPTER_CONFIG_PATH:
+            return 200, self._adapter_config_api(engine)
         if path == "/api/agents/status":
             self._method("GET")
             self._control_body({})
+            with self.server._config_lock:
+                engine.registry.discover_optional_clis()
+                config = load_global_config(engine.paths)
             onboarding = self.server.onboarding.status(include_discovery=True)
             checks = {item["name"]: item for item in onboarding["providers"]}
-            cards = self.server.setup_wizard.status(onboarding_status=onboarding)["providers"]
+            setup = self.server.setup_wizard.status(onboarding_status=onboarding)
+            cards = setup["providers"]
+            optional = {item["id"]: item["installed"] for item in setup["optional_providers"]}
+            native_names = {card["id"] for card in cards}
+            for name in dict.fromkeys((*INSTALL_PAGES, *API_ADAPTERS, *config.auth_profiles)):
+                if name in native_names or name == "ollama":
+                    continue
+                check = checks.get(name, {})
+                kind = config.auth_profiles.get(name, {}).get("provider", name)
+                adapter = engine.registry.get(name)
+                detected = optional.get(kind, False) or check.get("installed") is True
+                if name in API_ADAPTERS and type(adapter) is API_ADAPTERS[name]:
+                    detected = detected or adapter.is_installed()
+                elif name in INSTALL_PAGES and adapter is not None:
+                    detected = True
+                auth = check.get("authenticated")
+                ready = check.get("admitted", False) and check.get("allowed", False)
+                state = ("missing" if not detected else "sign_in" if auth is False else
+                         "ready" if ready else "blocked" if check.get("admitted") else "unchecked")
+                cards.append({"id": name, "kind": kind, "detected": detected, "authenticated": auth,
+                              "ready": ready, "state": state,
+                              "checkable": adapter is not None and check.get("reason") not in {
+                                  "unknown_profile", "disabled", "discovery_only",
+                              }})
             quotas = self.server.jobs.quota_state(provider_names=[card["id"] for card in cards])
             quota_rows = quotas["quotas"]
             quota_by_name = {item["name"]: item for item in quota_rows}
@@ -1228,11 +1670,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     "allowed": check.get("allowed", False), "reason": check.get("reason"),
                     "admitted": check.get("admitted", False), "quota": _quota_for(name),
                     "can_acknowledge_billing": binding is not None, "billing_binding": binding,
-                    "enabled": name not in engine.config.disabled_adapters,
+                    "billing_acknowledged": name in config.billing_acks,
+                    "removable": name in config.auth_profiles,
+                    "label": _text(config.auth_profiles.get(name, {}).get("label")),
+                    "configurable": name in API_ADAPTERS,
+                    "enabled": name not in config.disabled_adapters,
                     "install": (self.server.provider_installer.status(card["kind"])
                                 if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
                 })
-            return 200, {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"]}
+            return 200, {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"],
+                         "ollama_install": self.server.provider_installer.status("ollama")}
         if install := AGENT_INSTALL_PATH.fullmatch(path):
             installer = self.server.provider_installer
             if self.command == "GET":
@@ -1251,7 +1698,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
             def toggle_agent(current: GlobalConfig) -> GlobalConfig:
                 known = (
-                    {"claude", "codex", "agy", "grok", "opencode", "ollama"}
+                    set(INSTALL_PAGES) | set(API_ADAPTERS)
                     | set(engine.registry.names())
                     | set(current.auth_profiles)
                     | set(current.adapter_configs)
@@ -1282,12 +1729,34 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/agents/billing-ack":
             self._method("POST")
             data = self._control_body({"profile": str, "binding": str, "confirmed": bool})
-            return 200, acknowledge_profile_billing(engine, **data)
+            with self.server._config_lock:
+                return 200, acknowledge_profile_billing(engine, **data)
+        if path == "/api/agents/billing-revoke":
+            self._method("POST")
+            profile = self._control_body({"profile": str})["profile"]
+            if not ADAPTER_NAME_RE.fullmatch(profile):
+                raise RequestError(400, "error.rejected")
+            with self.server._config_lock:
+                set_billing_ack(engine.paths, profile, None)
+            return 200, {"profile": profile, "billing_ack": False}
         if path == "/api/agents/profiles/create-clean":
             self._method("POST")
             data = self._control_body({"provider": str}, {"name": str, "label": str})
-            profile = create_clean_profile(engine, **data)
+            with self.server._config_lock:
+                profile = create_clean_profile(engine, **data)
             return 201, {key: _text(profile[key]) for key in ("name", "provider", "label")}
+        if profile_path := AGENT_PROFILE_PATH.fullmatch(path):
+            self._method("DELETE")
+            name = unquote(profile_path[1])
+            if not PROFILE_NAME_RE.fullmatch(name) or not self._control_body({"confirmed": bool})["confirmed"]:
+                raise RequestError(400, "error.rejected")
+            with self.server._config_lock:
+                try:
+                    result = engine.remove_auth_profile(name, confirm=True)
+                except KeyError:
+                    raise RequestError(404, "error.page_missing") from None
+                self.server.onboarding.forget_verification(name)
+            return 200, result
         raise RequestError(404, "error.page_missing")
 
     def _task_control_api(self, engine: OksokoEngine, match: re.Match[str]) -> dict[str, Any]:
@@ -1310,24 +1779,27 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 raise RequestError(404, "error.job_missing")
         return {"task_id": task_id, "status": task.status.value}
 
-    def _read_submission(self) -> tuple[ProjectRecord, str, str | None, str]:
+    def _read_submission(self) -> tuple[ProjectRecord, str, dict[str, Any]]:
         data = self._read_json()
-        if (not {"project_id", "prompt"} <= data.keys() <= {"project_id", "prompt", "provider", "scope"}
+        if (not {"project_id", "prompt"} <= data.keys() <= {
+                "project_id", "prompt", "provider", "scope", "model", "effort", "priority",
+            }
                 or not all(isinstance(value, str) for value in data.values())
                 or data.get("scope", SUBMISSION_SCOPES[0]) not in SUBMISSION_SCOPES):
             raise RequestError(400, "error.submission")
         prompt = data["prompt"]
-        if (len(prompt) > MAX_PROMPT or not parse_mode_prefix(prompt, explicit_mode=Mode.SOLO)[1]
-                or any((ord(char) < 32 and char not in "\t\r\n") or ord(char) == 127
-                       or 0xD800 <= ord(char) <= 0xDFFF for char in prompt)):
-            raise RequestError(400, "error.prompt_length", limit=MAX_PROMPT)
-        if self.server.token in prompt:
+        _validate_project_prompt(prompt)
+        if any(self.server.token in value for value in data.values()):
             raise RequestError(400, "error.key_in_prompt")
         project = self._project(data["project_id"])
         provider = data.get("provider")
         if provider is not None and provider not in project.allowed_providers:
             raise RequestError(400, "error.provider_not_allowed")
-        return project, prompt.strip(), provider, data.get("scope", SUBMISSION_SCOPES[0])
+        options = {key: data[key] for key in ("provider", "scope", "model", "effort") if key in data}
+        options["priority"] = TaskPriority(data.get("priority", TaskPriority.NORMAL.value))
+        for key in ("model", "effort"):
+            validate_option_operand(options.get(key), key)
+        return project, prompt.strip(), options
 
     def _chat_api(self) -> tuple[int, dict[str, Any]]:
         service = self.server.conversations
@@ -1466,6 +1938,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/onboarding/plan" and self.command == "POST":
             return 200, {"plan": service.plan(self._read_json())}
         if path == "/api/onboarding/complete" and self.command == "POST":
+            self._require_writable_control()
             data = self._read_json()
             if self.server.token in json.dumps(data):
                 raise RequestError(400, "error.onboarding_request")
@@ -1489,7 +1962,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         configs = engine.config.local_adapter_configs()
         if provider is not None and (provider not in configs or not engine.registry.is_local_openai(provider)):
             raise RequestError(400, "error.provider_not_allowed")
-        settings = configs.get(provider, {})
+        settings = configs.get(provider or OLLAMA_ADAPTER, {})
         base_url = settings.get("base_url", DEFAULT_OLLAMA_URL)
         try:
             origin = ollama_origin(base_url)
@@ -1541,6 +2014,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/setup/providers":
                 return 200, setup.verify_providers(data)
             if path == "/api/setup/workspace":
+                self._require_writable_control()
                 workspace = setup.create_workspace(data)
                 return (201 if workspace["created"] else 200), {"workspace": workspace}
             if path == "/api/setup/telegram/save":
@@ -1640,15 +2114,152 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
         from oksoko.updates import get_update_status
 
-        paths = self.server.jobs.engine.paths
+        engine = self.server.jobs.engine
+        paths = engine.paths
         # Each browser session initiates one refresh. Concurrent sessions share
         # the updater's cache and at most one Panel handler waits on a refresh.
         if self.path.endswith("?refresh=1") and self.server.update_refresh.acquire(blocking=False):
             try:
-                return get_update_status(paths, refresh=True)
+                result = get_update_status(paths, refresh=True)
             finally:
                 self.server.update_refresh.release()
-        return get_update_status(paths)
+        else:
+            result = get_update_status(paths)
+        return {**result, "apply_supported": result["apply_supported"] and not engine.store._read_only}
+
+    def _update_apply(self) -> dict[str, Any]:
+        from oksoko import updates
+
+        self._method("POST")
+        self._require_writable_control()
+        data = self._control_body({"version": str, "confirm": bool})
+        if not data["confirm"]:
+            raise RequestError(400, "error.update_request")
+        updates.parse_version(data["version"])
+        paths = self.server.jobs.engine.paths
+        if not updates.get_update_status(paths)["apply_supported"]:
+            raise RequestError(409, "error.update_request")
+        try:
+            return updates.apply_update(paths, data["version"], confirm=True)
+        except updates.UpdateError as exc:
+            raise RequestError(409, "error.update_apply") from exc
+
+    def _project_operations(self, match: re.Match[str]) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        project = self._project(unquote(match[1]))
+        root = Path(project.canonical_path)
+        operation = match[2]
+        self._method("GET" if operation == "guardian" else "POST")
+        if operation == "guardian":
+            return engine.guardian_check(root)
+        if operation == "route-explain":
+            data = self._control_body({}, {
+                "mode": str, "scope": str, "routing_policy": str, "model": str, "effort": str, "prompt": str,
+            })
+            data["mode"] = Mode(data.get("mode", Mode.SOLO.value))
+            data["scope"] = PermissionScope(data.get("scope", PermissionScope.READ_ONLY.value))
+            for key in ("model", "effort"):
+                validate_option_operand(data.get(key), key)
+            return engine.explain_route(root, **data)
+        if operation == "handover":
+            data = self._control_body({}, {"target_provider": str, "confirm": bool})
+            target = data.get("target_provider")
+            if not data.get("confirm"):
+                return engine.plan_handover(root, target)
+            self._require_writable_control()
+            if not target:
+                raise RequestError(400, "error.provider_not_allowed")
+            try:
+                return engine.handover(root, target)
+            except LeaseConflictError as exc:
+                raise RequestError(409, "error.project_busy") from exc
+
+        self._require_writable_control()
+        if operation == "pause":
+            self._control_body({})
+            return {"settings": _project_settings(engine.pause_project(root))}
+        if operation == "settings":
+            fields = {"auto_failover": bool, "auto_resume": bool, "guardian_enabled": bool, "quota_reserves": dict}
+            data = self._read_json()
+            if (not data or data.keys() - (fields.keys() | {"max_parallel_workers"})
+                    or any(type(data[key]) is not fields[key] for key in data.keys() & fields.keys())
+                    or self.server.token in json.dumps(data)):
+                raise RequestError(400, "error.json")
+            if "max_parallel_workers" in data:
+                value = data["max_parallel_workers"]
+                if value is None:
+                    data["max_parallel_workers"] = "default"
+                elif value != "default" and type(value) is not int:
+                    raise RequestError(400, "error.json")
+            if "quota_reserves" in data:
+                reserves = _validate_runtime_settings_patch({"quota_reserves": data["quota_reserves"]})
+                data.update(reserves)
+            return {"settings": _project_settings(engine.update_project_config(root, **data))}
+
+        data = self._control_body({"prompt": str}, {"fleet": str, "candidates": list, "timeout_seconds": int})
+        _validate_project_prompt(data["prompt"])
+        try:
+            return engine.compare_worktree_patches(root, **data)
+        except (GitError, LeaseConflictError) as exc:
+            raise RequestError(409, "error.compare_checkout") from exc
+
+    def _task_operations(self, match: re.Match[str]) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        project = self._project(unquote(match[1]))
+        task_id = unquote(match[2])
+        reports = match[3] == "reports"
+        self._method("GET" if reports else "POST")
+        if engine.store.get_task(task_id, project_id=project.project_id) is None:
+            raise RequestError(404, "error.job_missing")
+        if reports:
+            return {"reports": engine.store.list_worker_reports(project.project_id, task_id)}
+        data = self._control_body({}, {"confirm": bool, "from_checkpoint": str, "ack_replay_risk": list})
+        if any(type(risk) is not str for risk in data.get("ack_replay_risk", [])):
+            raise RequestError(400, "error.json")
+        if data.get("confirm"):
+            self._require_writable_control()
+        try:
+            result = engine.rerun_task(task_id, project_path=Path(project.canonical_path), **data)
+        except LeaseConflictError as exc:
+            raise RequestError(409, "error.project_busy") from exc
+        except StoreError as exc:
+            raise RequestError(404, "error.job_missing") from exc
+        return result if isinstance(result, dict) else {"task": _task_payload(result.task)}
+
+    def _artifacts_api(self, match: re.Match[str]) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        project = self._project(unquote(match[1]))
+        root = Path(project.canonical_path)
+        if not match[2] and self.command == "GET":
+            return {"artifacts": engine.list_artifacts(root), "writable": not engine.store._read_only}
+        self._method("DELETE" if match[2] else "POST")
+        self._require_writable_control()
+        if match[2]:
+            self._control_body({})
+            if not engine.remove_artifact(root, unquote(match[2])):
+                raise RequestError(404, "error.artifact_missing")
+            return {"removed": True}
+        data = self._control_body({"path": str})
+        return {"artifact": engine.register_artifact(root, Path(data["path"]))}
+
+    def _fleets_api(self, match: re.Match[str]) -> dict[str, Any]:
+        engine = self.server.jobs.engine
+        if not match[1] and self.command == "GET":
+            return {"fleets": engine.list_fleets(), "writable": not engine.store._read_only}
+        if match[2]:
+            self._method("POST")
+            data = self._control_body({"project_id": str})
+            project = self._project(data["project_id"])
+            return engine.preview_fleet_eligibility(Path(project.canonical_path), unquote(match[1]))
+        self._method("DELETE" if match[1] else "POST")
+        self._require_writable_control()
+        if match[1]:
+            self._control_body({})
+            engine.remove_fleet(unquote(match[1]))
+            return {"removed": True}
+        data = self._control_body({"name": str, "members": list})
+        engine.save_fleet(data["name"], data["members"])
+        return {"fleet": data["name"], "members": data["members"]}
 
     def _present_jobs(self, payload: dict[str, Any], lang: str) -> None:
         jobs = payload.get("jobs", [])
@@ -1699,14 +2310,64 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         engine.registry.enable(name)
         return 200, _runtime_settings_payload(updated)
 
+    def _integrations_api(self, path: str) -> dict:
+        from oksoko import integrations
+
+        engine = self.server.jobs.engine
+        engine.require_control_context()
+        operation = path.removeprefix("/api/integrations/")
+        if operation == "status":
+            self._method("GET")
+            self._control_body({})
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True, strict_parsing=True)
+            if params and (params.keys() != {"project_id"} or len(params["project_id"]) != 1):
+                raise RequestError(400, "error.invalid_project")
+            project = self._project(params["project_id"][0]) if params else None
+            return {**integrations.status(project.canonical_path if project else None),
+                    "writable": not engine.store._read_only}
+        if operation not in {"preview", "apply", "remove"}:
+            raise RequestError(404, "error.page_missing")
+        self._method("POST")
+        if self.path != path:
+            raise RequestError(400, "error.rejected")
+        fields = {"client": str, "kind": str, "action": str}
+        if operation != "preview":
+            if engine.store._read_only:
+                raise RequestError(403, "error.setup_read_only")
+            fields["confirmed"] = bool
+        optional = {"project_id": str}
+        if operation != "preview":
+            optional["revision"] = str
+        data = self._control_body(fields, optional)
+        project = self._project(data["project_id"]) if "project_id" in data else None
+        if project and data["kind"] == "mcp" and data["action"] == "install":
+            try:
+                engine.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
+            except (StoreError, OSError):
+                raise RequestError(409, "error.invalid_project") from None
+        args = {"client": data["client"], "kind": data["kind"],
+                "project_path": project.canonical_path if project else None}
+        try:
+            if operation == "preview":
+                return integrations.preview(**args, action=data["action"])
+            if operation == "remove" and data["action"] == "remove":
+                return integrations.remove(**args, confirmed=data["confirmed"], revision=data.get("revision"))
+            if operation == "apply" and data["action"] == "install":
+                return integrations.apply(**args, confirmed=data["confirmed"], revision=data.get("revision"))
+        except OSError:
+            raise RequestError(409, "error.local_state") from None
+        raise RequestError(400, "error.rejected")
+
     def _demo_api(self) -> None:
         self._method("POST")
         if self.path != DEMO_PATH:
             raise RequestError(400, "error.rejected")
-        self._control_body({})
+        apply = self._control_body({}, {"apply": bool}).get("apply", False)
+        if apply:
+            self._require_writable_control()
         if self.headers.get("Accept") != DEMO_STREAM:
             try:
-                payload = run_demo()
+                payload = run_demo(apply=apply)
             except DemoError:
                 self._json(500, demo_error())
             else:
@@ -1728,7 +2389,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 disconnected = True
 
         try:
-            result = run_demo(on_progress=send)
+            result = run_demo(apply=apply, on_progress=send)
         except DemoError:
             result = demo_error()
         send(result)
@@ -1739,6 +2400,38 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             path = self.path.partition("?")[0]
             if path != "/api/access/pair":
                 self._authenticate()
+            if self._maintenance_path(path):
+                engine = self.server.jobs.engine
+                if self.command == "GET":
+                    engine.require_control_context()
+                else:
+                    self._require_writable_control()
+                try:
+                    payload = self._maintenance_api(path, engine)
+                except MemoryConflictError as exc:
+                    raise RequestError(409, "error.memory_conflict") from exc
+                except KeyError as exc:
+                    raise RequestError(404, "error.page_missing") from exc
+                if payload is not None:
+                    self._json(200, payload)
+                return
+            if path.startswith("/api/connectors/"):
+                self._json(200, self._connectors_api(path))
+                return
+            if self.path == "/api/media/tools":
+                self._method("GET")
+                tools = {name: {"available": tool.available} for name, tool in discover_media_tools().items()}
+                tools["office_xml"] = {"available": True}
+                self._json(200, {"tools": tools, "limits": asdict(MediaLimits())})
+                return
+            if media_extract := MEDIA_EXTRACT_PATH.fullmatch(path):
+                if self.path != path:
+                    raise RequestError(400, "error.rejected")
+                self._json(200, self._media_extract(media_extract[1]))
+                return
+            if path.startswith("/api/integrations/"):
+                self._json(200, self._integrations_api(path))
+                return
             if path == DEMO_PATH:
                 self._demo_api()
                 return
@@ -1754,12 +2447,17 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 self._json(status, payload)
                 return
             task_control = TASK_CONTROL_PATH.fullmatch(path)
-            if task_control or path.startswith("/api/agents/"):
+            if task_control or path.startswith("/api/agents/") or path == DOCTOR_PATH:
                 if self.path != path:
                     raise RequestError(400, "error.rejected")
                 engine = self.server.jobs.engine
                 engine.require_control_context()
-                if engine.store._read_only:
+                if path == DOCTOR_PATH:
+                    self._method("GET")
+                    self._control_body({})
+                    self._json(200, self._doctor_api(engine))
+                    return
+                if engine.store._read_only and not (path == ADAPTER_CONFIG_PATH and self.command == "GET"):
                     raise RequestError(403, "error.setup_read_only")
                 if task_control:
                     status, payload = 200, self._task_control_api(engine, task_control)
@@ -1770,9 +2468,26 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/update":
                 self._json(200, self._update_api())
                 return
+            operation = None
+            if path == UPDATE_APPLY_PATH:
+                operation, args = self._update_apply, ()
+            else:
+                for pattern, handler in (
+                    (PROJECT_OP_PATH, self._project_operations), (TASK_OP_PATH, self._task_operations),
+                    (ARTIFACT_PATH, self._artifacts_api), (FLEET_PATH, self._fleets_api),
+                ):
+                    if match := pattern.fullmatch(path):
+                        operation, args = handler, (match,)
+                        break
+            if operation is not None:
+                if self.path != path:
+                    raise RequestError(400, "error.rejected")
+                self._json(200, redact_data(operation(*args)))
+                return
             if apply := DELIVERABLE_APPLY_PATH.fullmatch(path):
                 if self.command != "POST":
                     raise RequestError(405, "error.method")
+                self._require_writable_control()
                 project = self._project(unquote(apply[1]))
                 self._json(200, self._apply_delivery(project, unquote(apply[2])))
                 return
@@ -1830,14 +2545,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         project = self._project(data["project_id"])
                 status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
             elif self.command == "POST" and self.path == "/api/jobs":
-                project, prompt, provider, scope = self._read_submission()
-                key = self.server.jobs.submit(project, prompt, provider, scope)
+                self._require_writable_control()
+                project, prompt, options = self._read_submission()
+                key = self.server.jobs.submit(project, prompt, **options)
                 status, payload = 202, {"id": key, "status": "queued"}
             elif self.command == "GET" and self.path == "/api/projects":
                 projects = self.server.jobs.engine.store.list_projects()
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
-                     "providers": _project_providers(project)}
+                     "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
+                     "writable": not self.server.jobs.engine.store._read_only}
                     for project in projects if not is_conversation_project(project.canonical_path, self.server.jobs.engine.paths)
                 ]}
             elif self.command == "GET" and self.path.startswith("/api/projects/"):
@@ -1858,7 +2575,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             status, payload = exc.status, {"error": translate(lang, "error.rejected")}
         except PolicyViolationError:
             status, payload = 403, {"error": translate(lang, "error.rejected")}
-        except ValueError:
+        except (ValueError, SecurityError):
             status, payload = 400, {"error": translate(lang, "error.rejected")}
         except TaskTimelineNotFoundError:
             status, payload = 404, {"error": translate(lang, "error.job_missing")}

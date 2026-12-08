@@ -36,7 +36,7 @@ const statusDescriptions = {
 };
 
 export function agentLabel(agent) {
-  return displayNames[agent.id] ?? agent.id;
+  return agent.label || (displayNames[agent.id] ?? agent.id);
 }
 
 export function agentStatus(agent) {
@@ -188,11 +188,10 @@ function agentCard(ctx, agent) {
 
   let action = verify;
   let extra = null;
-  if (status === "missing" && ["winget", "homebrew"].includes(agent.install?.method)) {
-    action = copper(t("installCli"), () => installCli(ctx, agent));
-  } else if (status === "missing" && agent.install?.url) {
-    action = h("a", {class: "button", href: agent.install.url, target: "_blank", rel: "noopener noreferrer"},
-      svgIcon("external", 15), t("installPage"));
+  if (status === "missing" && agent.install) {
+    action = installAction(ctx, agent);
+  } else if (status === "missing" && agent.configurable && !agent.checkable) {
+    action = null;
   } else if (status === "signInRequired" && oauthHosts[agent.kind]) {
     action = copper(t("signInOneClick"), () => signIn(ctx, agent.kind, agent.id === agent.kind ? undefined : agent.id));
   } else if (agent.reason === "settings_override" && oauthHosts[agent.kind]) {
@@ -225,6 +224,13 @@ function agentCard(ctx, agent) {
     : h("span", {class: "agent-card-meta"}, lastReading
       ? t("quotaLastReadingPct", {pct: new Intl.NumberFormat(locale.lang, {style: "percent"}).format(remaining / 100)})
       : t(hasQuota ? "quotaResetReady" : "quotaUnknown"));
+  const configure = agent.configurable && button(t("configureAgent"), () => configureAdapter(ctx, agent));
+  const revoke = agent.billing_acknowledged && button(t("billingRevoke"), () =>
+    confirmAgentAction(ctx, "billingRevoke", "billingRevokeHint", agent,
+      () => post("/api/agents/billing-revoke", {profile: agent.id})));
+  const deleteProfile = agent.removable && button(t("removeProfile"), () =>
+    confirmAgentAction(ctx, "removeProfile", "removeProfileHint", agent,
+      () => remove(`/api/agents/profiles/${encodeURIComponent(agent.id)}`, {confirmed: true})));
 
   return h("article", {class: paused ? "card agent-card paused" : "card agent-card"},
     h("div", {class: "agent-card-top"},
@@ -235,7 +241,28 @@ function agentCard(ctx, agent) {
       hasQuota && quotaRing(remaining, ringTone, t(lastReading ? "quotaLastReading" : "quota"))),
     extra,
     error,
-    h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"}, action, toggle)));
+    h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"},
+      action, configure, toggle, revoke, deleteProfile)));
+}
+
+function confirmAgentAction(ctx, title, prompt, agent, execute) {
+  const error = errorBox();
+  const confirm = copper(t(title), () => void run(confirm, error, async () => {
+    await execute();
+    dialog.close();
+    await ctx.refresh();
+  }));
+  const dialog = showDialog(t(title), h("div", {class: "stack"},
+    h("p", null, t(prompt, {name: agentLabel(agent)})),
+    error, h("div", {class: "row"}, button(t("cancel"), () => dialog.close()), confirm)));
+}
+
+function installAction(ctx, agent) {
+  if (["winget", "homebrew"].includes(agent.install.method)) {
+    return copper(t("installCli"), () => installCli(ctx, agent));
+  }
+  return h("a", {class: "button", href: agent.install.url, target: "_blank", rel: "noopener noreferrer"},
+    svgIcon("external", 15), t("installCli"));
 }
 
 // The official publisher package is installed only after the person confirms the exact command.
@@ -271,7 +298,7 @@ export function installCli(ctx, agent) {
       if (state === "running") {
         timer = setTimeout(poll, 2000);
       } else if (state === "succeeded") {
-        await post("/api/onboarding/verify", {providers: [agent.id]}).catch(() => {});
+        if (agent.kind !== "ollama") await post("/api/onboarding/verify", {providers: [agent.id]}).catch(() => {});
         await ctx.refresh();
       }
     } catch (problem) {
@@ -282,19 +309,103 @@ export function installCli(ctx, agent) {
 }
 
 // Each account gets its own clean profile, then the same verified sign-in flow as the cards.
-function createAccount(ctx, kind) {
+function createAccount(ctx, kind, options = {}) {
   signIn(ctx, kind, undefined, async () =>
-    (await post("/api/agents/profiles/create-clean", {provider: kind})).name);
+    (await post("/api/agents/profiles/create-clean", {provider: kind, ...options})).name);
 }
 
 function addAccountDialog(ctx) {
-  const choices = Object.keys(oauthHosts).map(kind => button(displayNames[kind] ?? kind, () => {
+  const provider = h("select", null,
+    Object.keys(oauthHosts).map(kind => h("option", {value: kind}, displayNames[kind] ?? kind)));
+  const name = h("input", {maxlength: 31, autocomplete: "off", spellcheck: "false"});
+  const label = h("input", {maxlength: 64});
+  const setNamePattern = () => {
+    name.placeholder = provider.value + "-work";
+    name.pattern = provider.value + "-[a-z0-9][a-z0-9\\-]{0,23}";
+  };
+  provider.addEventListener("change", setNamePattern);
+  setNamePattern();
+  const form = h("form", {class: "stack", onsubmit: event => {
+    event.preventDefault();
     dialog.close();
-    createAccount(ctx, kind);
-  }));
-  const dialog = showDialog(t("addAccount"), h("div", {class: "stack"},
-    h("p", {class: "muted"}, t("addAccountHint")),
-    h("div", {class: "row"}, ...choices)));
+    createAccount(ctx, provider.value, {
+      ...(name.value && {name: name.value}),
+      ...(label.value.trim() && {label: label.value.trim()}),
+    });
+  }}, h("p", {class: "muted"}, t("addAccountHint")),
+  field(t("profileProvider"), provider), field(t("profileName"), name), field(t("profileLabel"), label),
+  copper(t("addAccount"), null, {type: "submit"}));
+  const dialog = showDialog(t("addAccount"), form);
+}
+
+function configureAdapter(ctx, agent) {
+  const path = "/api/agents/adapter-config";
+  const local = agent.id === "ollama";
+  const error = errorBox();
+  const loading = h("p", {role: "status"}, t("loading"));
+  const input = (name, props) => [name, h("input", {autocomplete: "off", spellcheck: "false", ...props})];
+  const controls = Object.fromEntries([
+    input("model", {required: true, maxlength: 256}),
+    ...(local ? [
+      input("base_url", {type: "url", required: true}),
+      input("max_concurrency", {type: "number", min: 1, max: 1024, required: true}),
+      input("max_model_memory_gb", {type: "number", min: 0.01, step: "any"}),
+    ] : [input("api_key_env", {required: true, maxlength: 128, pattern: "[A-Z_][A-Z0-9_]*"})]),
+  ]);
+  const save = copper(t("save"), null, {type: "submit"});
+  const form = h("form", {class: "stack", hidden: true, onsubmit: event => {
+    event.preventDefault();
+    void run(save, error, async () => {
+      const settings = {provider: agent.id};
+      for (const [name, control] of Object.entries(controls)) {
+        if (control.type === "number") {
+          if (control.value) settings[name] = control.valueAsNumber;
+        } else {
+          settings[name] = control.value.trim();
+        }
+      }
+      await post(path, settings);
+      dialog.close();
+      await ctx.refresh();
+    });
+  }}, h("p", {class: "muted"}, t(local ? "ollamaConfigHint" : "apiConfigHint")),
+  Object.entries(controls).map(([name, control]) => field(t("adapterField_" + name), control)), save);
+  const dialog = showDialog(t("configureAgentTitle", {name: agentLabel(agent)}),
+    h("div", {class: "stack"}, loading, form, error));
+  void get(path).then(({adapters}) => {
+    if (!dialog.open) return;
+    for (const [name, control] of Object.entries(controls)) control.value = adapters[agent.id][name] ?? "";
+    loading.hidden = true;
+    form.hidden = false;
+  }).catch(problem => {
+    loading.hidden = true;
+    if (dialog.open && problem.name !== "AbortError") showError(error, problem);
+  });
+}
+
+function diagnostics() {
+  const status = h("p", {role: "status"}, t("loading"));
+  const error = errorBox();
+  const content = h("div", {class: "stack"});
+  const dialog = showDialog(t("diagnostics"), h("div", {class: "stack"}, status, content, error));
+  const group = (key, rows) => h("section", {class: "stack tight"}, h("h3", null, t(key)),
+    h("ul", null, rows.map(row => h("li", {class: "wrap"}, row))));
+  void get("/api/system/doctor").then(({host, tools, store, providers}) => {
+    if (!dialog.open) return;
+    status.hidden = true;
+    content.append(
+      group("diagnosticsHost", [`${host.os} · ${host.arch}`, `Python ${host.python_version}`]),
+      group("diagnosticsStore", [t(store.read_only ? "diagnosticsReadOnly" : "diagnosticsWritable"),
+        t("diagnosticsWorkspaces", {count: store.workspaces})]),
+      group("diagnosticsTools", Object.entries(tools).map(([name, item]) =>
+        [displayNames[name] ?? name, " · ", item.path || t(item.status === "ide_only" ? "diagnosticsIdeOnly" : "missing")])),
+      group("diagnosticsAuth", providers.map(item =>
+        [agentLabel({id: item.name}), " · ", t(item.authenticated === true ? "diagnosticsSignedIn"
+          : item.authenticated === false ? "signInRequired" : "diagnosticsUnchecked")])));
+  }).catch(problem => {
+    status.hidden = true;
+    if (dialog.open && problem.name !== "AbortError") showError(error, problem);
+  });
 }
 
 function telegramShortcutCard() {
@@ -311,29 +422,43 @@ function telegramShortcutCard() {
         svgIcon("qr", 16), t("connectWithQr"))));
 }
 
-function ollamaCard() {
+function ollamaCard(ctx, plan) {
   const error = errorBox();
   const list = h("ul", {hidden: true});
-  const discover = button([svgIcon("refresh", 15), t("discover")], () => void run(discover, error, async () => {
-    const {models} = await get("/api/setup/ollama/models");
-    list.replaceChildren(...(models.length ? models.map(model => h("li", null, model.name,
-      model.providers?.length ? " · " + model.providers.join(", ") : "")) : [h("li", null, t("noModels"))]));
-    list.hidden = false;
-  }));
+  const agent = {id: "ollama", kind: "ollama", install: plan};
+  const install = plan && installAction(ctx, agent);
+  if (install) install.hidden = plan.state !== "running";
+  async function findModels(showList) {
+    try {
+      const {models} = await get("/api/setup/ollama/models");
+      if (install) install.hidden = true;
+      if (!showList) return;
+      list.replaceChildren(...(models.length ? models.map(model => h("li", null, model.name,
+        model.providers?.length ? " · " + model.providers.join(", ") : "")) : [h("li", null, t("noModels"))]));
+      list.hidden = false;
+    } catch (problem) {
+      if (install && problem.status === 503) install.hidden = false;
+      if (showList) throw problem;
+    }
+  }
+  void findModels(false);
+  const discover = button([svgIcon("refresh", 15), t("discover")],
+    () => void run(discover, error, () => findModels(true)));
   return h("article", {class: "card agent-card"},
     h("div", {class: "agent-card-top"},
       h("div", {class: "agent-card-info"},
-        h("div", null, pill("Local", "info")),
         h("h2", {class: "agent-card-title"}, t("ollama")))),
     list, error,
     h("div", {class: "agent-card-footer"},
-      h("span", {class: "agent-card-meta"}, "Ollama"),
-      discover));
+      h("div", {class: "row"}, discover,
+        button(t("configureAgent"), () => configureAdapter({...ctx, refresh: async () => {
+          await ctx.refresh();
+          await findModels(false);
+        }}, agent)), install)));
 }
 
 export function mountAgents(ctx) {
   const cards = h("div", {class: "agent-grid"}, empty(t("loading")));
-  const localModels = ollamaCard();
   const clock = h("p", {class: "muted", hidden: true}, t("clockSkew"));
   const quickChat = h("div", {class: "quick-chat-bar"},
     h("div", {class: "quick-chat-copy"}, svgIcon("spark", 18), h("span", null, t("quickChatPrompt"))),
@@ -341,17 +466,20 @@ export function mountAgents(ctx) {
   ctx.stage.append(h("section", {class: "view"},
     h("header", {class: "view-header"},
       h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle"))),
-      primary(t("addAccount"), () => addAccountDialog(ctx))),
+      h("div", {class: "row"}, button(t("diagnostics"), diagnostics),
+        primary(t("addAccount"), () => addAccountDialog(ctx)))),
     clock, cards, quickChat));
   let signature;
   return {
-    update({agents, clockSkew, telegramConfigured}) {
+    update({agents, clockSkew, telegramConfigured, ollamaInstall}) {
       if (!agents) return;
-      const next = JSON.stringify([agents, telegramConfigured]);
+      const next = JSON.stringify([agents, telegramConfigured, ollamaInstall]);
       if (signature !== next) {
         signature = next;
-        const extras = [telegramConfigured === false && telegramShortcutCard(), localModels].filter(Boolean);
-        cards.replaceChildren(...agents.map(agent => agentCard(ctx, agent)), ...extras);
+        const extras = [telegramConfigured === false && telegramShortcutCard(), ollamaCard(ctx, ollamaInstall)]
+          .filter(Boolean);
+        cards.replaceChildren(...agents.filter(agent => agent.id !== "ollama").map(agent => agentCard(ctx, agent)),
+          ...extras);
       }
       clock.hidden = !clockSkew;
       for (const timer of cards.querySelectorAll("[data-reset]")) timer.textContent = countdown(timer.dataset.reset);

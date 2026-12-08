@@ -2,6 +2,17 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.1]
+
+- **Complete Web Panel Parity (Zero-Terminal Coverage of All Core Features):**
+  - **Shared Work 7-Mode UI:** Expose all 7 workflow modes (`analysis`, `auto`, `council`, `court`, `tournament` 2–4 candidates, `shadow`, `autopilot` schedule & digest approval), folder/file/image attachments, full *"Who did the work?"* attribution, Cancel/Resume/Review/Telegram-share actions, and workspace-scoped chats (`tests/test_v061_panel_shared_work_ui.py`).
+  - **Agents, Profile Removal, Diagnostics & Expanded Installs:** Add named profile removal (`DELETE /api/agents/profiles/<name>`), custom `name`/`label` on Add Account, `billing-revoke`, read-only `doctor` diagnostics, Ollama (WinGet/Homebrew) & optional provider install plans, and locked `adapter-config` UI for local Ollama & API providers without storing raw secrets (`tests/test_v061_panel_agents_and_installs.py`).
+  - **One-Click Oksoko Skill & MCP Client Integration:** Package canonical `SKILL.md` (`src/oksoko/assets/skills/oksoko/SKILL.md`), add `src/oksoko/integrations.py` for symlink-safe Skill and MCP preview/diff/apply/remove across Claude Code, Codex, and Antigravity, and wire **Settings → Integrations** (`tests/test_v061_skills_and_mcp_integrations.py`).
+  - **Projects Ops, Fleets, Reports, Guardian, Rerun, Handover, Artifacts & Update Apply:** Expose all 8 workspace types, project-scoped settings/pause, controlled job options, `route-explain`, `guardian`, `reports`, `rerun` preview/confirm, `handover`, `artifacts`, saved `fleets` + multi-worktree patch comparison, disposable demo apply, and guarded `update apply` (`tests/test_v061_panel_projects_ops_and_fleets.py`).
+  - **Real Connectors & Workspace Media in Panel:** Expose `github`, `gitlab`, `web_research`, and `custom_api` connectors with project-scoped process-local grants, HTTPS host allowlist, preview, and single-use approval tokens, plus `MediaExtractor` tool discovery and workspace-confined extraction (`tests/test_v061_panel_connectors_and_media.py`).
+  - **Memory Browser/Conflicts, Searchable Journal & System Maintenance:** Expose 4-layer Memory browser/search/edit/delete/export, owner-reviewed conflict queue (`keep_left`/`keep_right`/`keep_both`/`dismiss`), per-chat memory clear, searchable/exportable/prunable journal logs, and read-only system paths & ownership report (`tests/test_v061_panel_memory_logs_and_maintenance.py`).
+- **Independent Audit (`GO`):** Audited via OpenCode (`subq-savant-1.4-free`, read-only): **GO** (`0 Critical / 0 High / 0 Medium`); fixed both Low items (`L1` streaming journal disconnect guard, `L2` reserved env var rejection in `validate_credential_env`).
+
 ## [0.6.0]
 
 - **3-OS Zero-Terminal Double-Click Installers & Panel CLI Install Parity:**

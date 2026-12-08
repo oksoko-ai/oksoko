@@ -25,8 +25,9 @@ NS = {"": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 LOGO_ASSET = "assets/oksoko-symbol-transparent.png"
 FAVICON_ASSET = "assets/favicon.ico"
 APPLE_TOUCH_ASSET = "assets/apple-touch-icon.png"
+SKILL_ASSET = "assets/skills/oksoko/SKILL.md"
 PUBLIC_ASSETS = {
-    Path(LOGO_ASSET), Path(FAVICON_ASSET), Path(APPLE_TOUCH_ASSET),
+    Path(LOGO_ASSET), Path(FAVICON_ASSET), Path(APPLE_TOUCH_ASSET), Path(SKILL_ASSET),
     *(Path("ui/static", relative) for relative, _ in ASSET_PATHS.values()),
 }
 MISSING = 0x80070002
@@ -238,7 +239,7 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse(packaging["include-package-data"])
         self.assertFalse(packaging["packages"]["find"]["namespaces"])
         self.assertEqual(packaging["package-data"], {"oksoko": [
-            LOGO_ASSET, FAVICON_ASSET, APPLE_TOUCH_ASSET, "ui/static/*.html", "ui/static/css/*.css",
+            LOGO_ASSET, FAVICON_ASSET, APPLE_TOUCH_ASSET, SKILL_ASSET, "ui/static/*.html", "ui/static/css/*.css",
             "ui/static/js/*.js", "ui/static/js/views/*.js", "ui/static/js/components/*.js",
         ]})
         package = ROOT / "src" / "oksoko"

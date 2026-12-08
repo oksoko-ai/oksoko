@@ -21,18 +21,27 @@ export function showDemo() {
   const error = errorBox();
   const content = h("div", {class: "stack"}, h("p", null, t("demoNotice")), progress, error);
   const dialog = showDialog(t("tryDemo"), content);
-  const start = primary(t("runDemo"), () => void run(start, error, async () => {
+  async function simulate(apply) {
     progress.replaceChildren();
     preview.replaceChildren();
     const {deliverable} = await tryDemo(event => {
       if (dialog.open) progress.append(h("li", null, t("demo_" + event.stage)));
-    });
+    }, apply);
     if (dialog.open) {
       preview.replaceChildren(
         h("p", null, t("demoDigest"), " ", h("code", {class: "wrap"}, deliverable.manifest_sha256)),
-        h("details", null, h("summary", null, t("demoPatch")), h("pre", null, deliverable.patch)));
+        h("details", null, h("summary", null, t("demoPatch")), h("pre", null, deliverable.patch)),
+        !apply && button(t("applyDemo"), () => {
+          const confirm = primary(t("applyDemo"), () => {
+            review.close();
+            void run(start, error, () => simulate(true));
+          });
+          const review = showDialog(t("applyDemo"),
+            h("div", {class: "stack"}, h("p", null, t("confirmDemoApply")), confirm));
+        }));
     }
-  }));
+  }
+  const start = primary(t("runDemo"), () => void run(start, error, () => simulate(false)));
   const preview = h("div", {class: "stack"});
   content.append(preview, h("div", {class: "row"}, start));
 }

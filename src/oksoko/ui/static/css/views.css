@@ -352,6 +352,10 @@
 .chat-main.is-empty {
   padding-block: clamp(1.5rem, 6vh, 4rem) var(--space-4);
 }
+.chat-workspace > .field {
+  min-width: 0;
+  width: min(100%, 24rem);
+}
 .chat-hero {
   display: grid;
   justify-items: center;

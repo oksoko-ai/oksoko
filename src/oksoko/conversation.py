@@ -147,7 +147,7 @@ def _summary(row: sqlite3.Row) -> ChatSummary:
     return summary
 
 
-def recent_context(connection: sqlite3.Connection, chat_id: str) -> str:
+def recent_context(connection: sqlite3.Connection, chat_id: str, *, has_work_context: bool = True) -> str:
     recent = connection.execute(
         """SELECT user_text, assistant_text FROM turns WHERE chat_id = ? AND assistant_text IS NOT NULL
            ORDER BY sequence DESC LIMIT ?""", (chat_id, MAX_CONTEXT_TURNS),
@@ -162,7 +162,7 @@ def recent_context(connection: sqlite3.Connection, chat_id: str) -> str:
         history.append(f"{user}\n{assistant}\n")
     latest_work = connection.execute(
         "SELECT request, result FROM work_context WHERE chat_id = ? ORDER BY sequence DESC LIMIT 1", (chat_id,),
-    ).fetchone()
+    ).fetchone() if has_work_context else None
     if latest_work is not None and remaining > 0:
         record = json.dumps({"work_request": latest_work["request"], "work_result": latest_work["result"]},
                             ensure_ascii=False)
@@ -364,10 +364,14 @@ class ConversationService:
 
     def _read_chat(self, connection: sqlite3.Connection, chat_id: str, *, workspace_id: str | None = None) -> Chat:
         row = self._chat_row(connection, chat_id, workspace_id=workspace_id)
+        return self._chat_with_messages(connection, row)
+
+    @staticmethod
+    def _chat_with_messages(connection: sqlite3.Connection, row: sqlite3.Row) -> Chat:
         turns = connection.execute(
             """SELECT user_text, assistant_text FROM turns
                WHERE chat_id = ? AND assistant_text IS NOT NULL ORDER BY sequence""",
-            (chat_id,),
+            (row["id"],),
         )
         return {**_summary(row), "messages": [message for turn in turns for message in _messages(turn)]}
 
@@ -378,21 +382,33 @@ class ConversationService:
             return self._read_chat(connection, chat_id, workspace_id=workspace_id)
 
     def memory_entries(self, workspace_id: str | None, chat_id: str | None = None) -> list[dict]:
-        if not (self._history_dir / "history.db").exists():
-            return []
+        with self._read_database() as connection:
+            if connection is None or not connection.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='chats'"
+            ).fetchone():
+                return []
+            # Pre-workspace history belongs to project-free chats until the next writable migration.
+            has_scope = connection.execute("SELECT 1 FROM pragma_table_info('chats') WHERE name='workspace_id'").fetchone()
+            scope_column = "workspace_id" if has_scope else "NULL"
+            has_work = bool(connection.execute("SELECT 1 FROM sqlite_schema WHERE name='work_context'").fetchone())
+            query = (f"SELECT id, title, updated_at, {scope_column} AS workspace_id FROM chats "
+                     f"WHERE {scope_column} IS ?")
+            params = (workspace_id,) if chat_id is None else (workspace_id, chat_id)
+            if chat_id is not None:
+                query += " AND id = ?"
+            rows = connection.execute(query + " ORDER BY updated_at DESC, id", params)
+            return [{**self._chat_with_messages(connection, row),
+                     "context": recent_context(connection, row["id"], has_work_context=has_work)} for row in rows]
+
+    def memory_scope(self, chat_id: str) -> str | None:
+        """Resolve an operator-selected chat without loading its messages."""
+        if (not _CHAT_ID.fullmatch(chat_id) or not (self._history_dir / "history.db").exists()):
+            raise ConversationError(404, "Conversation not found.")
         with self._database() as connection:
-            connection.execute("BEGIN")
-            rows = connection.execute(
-                "SELECT id FROM chats WHERE workspace_id IS ? ORDER BY updated_at DESC, id",
-                (workspace_id,),
-            ) if chat_id is None else connection.execute(
-                "SELECT id FROM chats WHERE workspace_id IS ? AND id = ?", (workspace_id, chat_id),
-            )
-            return [
-                {**self._read_chat(connection, row["id"], workspace_id=workspace_id),
-                 "context": recent_context(connection, row["id"])}
-                for row in rows
-            ]
+            row = connection.execute("SELECT workspace_id FROM chats WHERE id = ?", (chat_id,)).fetchone()
+            if row is None:
+                raise ConversationError(404, "Conversation not found.")
+            return row["workspace_id"]
 
     def clear_memory(self, workspace_id: str | None, chat_id: str) -> None:
         from oksoko.work import PENDING

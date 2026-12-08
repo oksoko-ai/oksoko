@@ -11,6 +11,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.platform import get_platform
 from oksoko.security import redact_secrets
 from oksoko.setup_wizard import SetupError
@@ -20,16 +21,25 @@ WINGET_PACKAGES = {
     "claude": ("Anthropic.ClaudeCode", "Anthropic PBC"),
     "codex": ("OpenAI.Codex", "OpenAI, Inc."),
     "agy": ("Google.AntigravityCLI", "Google"),
+    "ollama": ("Ollama.Ollama", "Ollama"),
 }
 HOMEBREW_CASKS = {
     "claude": ("claude-code", "Anthropic PBC"),
     "codex": ("codex", "OpenAI, Inc."),
+    "ollama": ("ollama", "Ollama"),
 }
 _HOMEBREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 INSTALL_PAGES = {
     "claude": "https://code.claude.com/docs/en/setup",
     "codex": "https://developers.openai.com/codex/cli/",
     "agy": "https://antigravity.google/download#antigravity-cli",
+    "ollama": "https://ollama.com/download",
+    "opencode": "https://opencode.ai/download",
+    "gemini": "https://github.com/google-gemini/gemini-cli",
+    "qwen": "https://github.com/QwenLM/qwen-code",
+    "aider": "https://aider.chat/docs/install.html",
+    "kimi": "https://www.kimi.com/coding",
+    "grok": "https://x.ai/",
 }
 INSTALL_TIMEOUT_SECONDS = 15 * 60
 _OUTPUT_LIMIT = 2000
@@ -65,7 +75,7 @@ def install_plan(provider: str, *, platform: str | None = None, winget_available
     host = platform or sys.platform
     if winget_available is None:
         winget_available = host == "win32" and shutil.which("winget.exe") is not None
-    if host == "win32" and winget_available:
+    if host == "win32" and winget_available and provider in WINGET_PACKAGES:
         package, publisher = WINGET_PACKAGES[provider]
         return {"provider": provider, "method": "winget", "package": package, "publisher": publisher,
                 "command": subprocess.list2cmdline(winget_argv(provider, "winget")), "url": INSTALL_PAGES[provider]}
@@ -84,7 +94,7 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
     truncated = False
     posix = os.name == "posix"
     proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            shell=False, start_new_session=posix,
+                            shell=False, start_new_session=posix, env=strip_free_tier_credentials(),
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     stream = proc.stdout
     assert stream is not None

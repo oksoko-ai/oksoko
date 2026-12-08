@@ -112,12 +112,12 @@ class ConnectorRegistry:
         self._ttl = approval_ttl_seconds
         self._connectors: dict[str, ToolConnector] = {}
         self._grants: dict[tuple[str, str, str], set[str]] = {}
-        self._pending: dict[str, tuple[str, float]] = {}
+        self._pending: dict[str, tuple[tuple[str, str, str, str], str, float]] = {}
         self._lock = threading.Lock()
         for connector in connectors:
             self.register(connector)
 
-    def register(self, connector: ToolConnector) -> None:
+    def register(self, connector: ToolConnector, *, replace: bool = False) -> None:
         if (not isinstance(connector, ToolConnector)
                 or connector.contract_version != CONNECTOR_CONTRACT_VERSION
                 or not isinstance(connector.connector_id, str) or not connector.connector_id
@@ -125,8 +125,12 @@ class ConnectorRegistry:
                 or not all(isinstance(action, str) and action for action in connector.allowed_actions)):
             raise ConnectorError("Invalid tool connector contract")
         with self._lock:
-            if connector.connector_id in self._connectors:
-                raise ConnectorError("Tool connector ID is already registered")
+            previous = self._connectors.get(connector.connector_id)
+            if previous is not None:
+                if not replace or previous.allowed_actions != connector.allowed_actions:
+                    raise ConnectorError("Tool connector ID is already registered")
+                self._pending = {key: entry for key, entry in self._pending.items()
+                                 if entry[0][2] != connector.connector_id}
             self._connectors[connector.connector_id] = connector
 
     def allow(self, workspace_id: str, project_id: str, connector_id: str, action: str) -> None:
@@ -138,6 +142,21 @@ class ConnectorRegistry:
             if connector is None or action not in connector.allowed_actions:
                 raise ConnectorError("Unknown tool connector or action")
             self._grants.setdefault((workspace_id, project_id, connector_id), set()).add(action)
+
+    def revoke(self, workspace_id: str, project_id: str, connector_id: str, action: str) -> None:
+        """Remove an action grant and invalidate approvals issued under it."""
+        scope = (workspace_id, project_id, connector_id, action)
+        grant = (workspace_id, project_id, connector_id)
+        with self._lock:
+            connector = self._connectors.get(connector_id)
+            if connector is None or action not in connector.allowed_actions:
+                raise ConnectorError("Unknown tool connector or action")
+            actions = self._grants.get(grant)
+            if actions is not None:
+                actions.discard(action)
+                if not actions:
+                    del self._grants[grant]
+            self._pending = {key: entry for key, entry in self._pending.items() if entry[0] != scope}
 
     def list_connectors(self, workspace_id: str, project_id: str) -> list[dict[str, Any]]:
         """Describe registered connectors and the actions granted in this scope."""
@@ -179,21 +198,43 @@ class ConnectorRegistry:
         connector, _, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
         return connector.dry_run(action, snapshot)
 
+    def preview(
+        self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
+    ) -> tuple[Any, ConnectorApproval | None]:
+        """Preview a granted action and issue an approval only when required."""
+        scope = (workspace_id, project_id, connector_id, action)
+        connector, digest, snapshot = self._request(*scope, parameters)
+        preview = connector.dry_run(action, snapshot)
+        approval = None
+        if connector.requires_approval(action) is not False:
+            approval = self._issue_approval(scope, connector, digest, preview)
+        return preview, approval
+
     def _discard_expired(self, now: float) -> None:
-        self._pending = {key: entry for key, entry in self._pending.items() if entry[1] > now}
+        self._pending = {key: entry for key, entry in self._pending.items() if entry[2] > now}
 
     def prepare_approval(
         self, workspace_id: str, project_id: str, connector_id: str, action: str, parameters: dict[str, Any],
     ) -> ConnectorApproval:
         """Preview an action and issue a token for an operator to confirm."""
-        connector, digest, snapshot = self._request(workspace_id, project_id, connector_id, action, parameters)
+        scope = (workspace_id, project_id, connector_id, action)
+        connector, digest, snapshot = self._request(*scope, parameters)
         preview = connector.dry_run(action, snapshot)
+        return self._issue_approval(scope, connector, digest, preview)
+
+    def _issue_approval(
+        self, scope: tuple[str, str, str, str], connector: ToolConnector, digest: str, preview: Any,
+    ) -> ConnectorApproval:
+        workspace_id, project_id, connector_id, action = scope
         token = secrets.token_hex(32)
         key = hashlib.sha256(token.encode("ascii")).hexdigest()
         with self._lock:
+            if (self._connectors.get(connector_id) is not connector
+                    or action not in self._grants.get((workspace_id, project_id, connector_id), ())):
+                raise ConnectorError("Tool connector authorization changed during preview")
             now = time.monotonic()
             self._discard_expired(now)
-            self._pending[key] = (digest, now + self._ttl)
+            self._pending[key] = (scope, digest, now + self._ttl)
         return ConnectorApproval(preview, digest, token, self._ttl)
 
     def execute(
@@ -213,7 +254,7 @@ class ConnectorRegistry:
             with self._lock:
                 self._discard_expired(time.monotonic())
                 pending = self._pending.get(key)
-                if pending is None or not hmac.compare_digest(pending[0], digest):
+                if pending is None or not hmac.compare_digest(pending[1], digest):
                     raise ConnectorError("Connector approval is expired, already used, or does not match the action")
                 # Consume before dispatch, even if the connector later fails.
                 del self._pending[key]

@@ -58,6 +58,7 @@ class OpenRouterAdapter(BaseAdapter):
     quota_model = QuotaModelType.UNKNOWN
     billing_class = "free"
     default_model = "google/gemma-4-31b-it:free"
+    credential_env = _CREDENTIAL_ENV
     max_concurrency = 1
 
     def __init__(
@@ -107,9 +108,8 @@ class OpenRouterAdapter(BaseAdapter):
         if model in _ROUTER_ALIASES:
             raise ValueError("OpenRouter requires a specific model")
 
-    @staticmethod
-    def _credential() -> str | None:
-        key = os.environ.get(_CREDENTIAL_ENV, "")
+    def _credential(self) -> str | None:
+        key = os.environ.get(self.credential_env, "")
         return key if re.fullmatch(r"[!-~]{1,4096}", key) else None
 
     def _discovery(self, model: str, credential: str | None) -> AdapterDiscovery:

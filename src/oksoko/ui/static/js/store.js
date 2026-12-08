@@ -1,10 +1,13 @@
 export const store = {
   drafts: new Map(),
   chatId: null,
+  chatWorkspace: "",
   folder: "",
   projectId: "",
   telegram: null,
 };
+
+export const chatQuery = workspace => workspace ? "?workspace_id=" + encodeURIComponent(workspace) : "";
 
 const terminal = new Set(["succeeded", "failed", "canceled", "cancelled"]);
 const waiting = new Set(["awaiting_approval", "scheduled", "paused_quota", "blocked", "needs_review"]);

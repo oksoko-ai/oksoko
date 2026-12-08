@@ -13,6 +13,7 @@ import ssl
 import threading
 import time
 import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -80,6 +81,12 @@ def _endpoint(base_url: str) -> tuple[ipaddress.IPv4Address | ipaddress.IPv6Addr
     return address, port if port is not None else 80, url.path.rstrip("/") + "/chat/completions"
 
 
+@dataclass
+class _LocalCapacity:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    active: int = 0
+
+
 class OpenAICompatLocalAdapter(BaseAdapter):
     """A configured OpenAI-compatible endpoint with no provider tools or filesystem access."""
 
@@ -114,8 +121,12 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         self.max_concurrent_requests = self._limits.max_concurrent_requests
         self._max_request_bytes = max_request_bytes
         self._max_response_bytes = max_response_bytes
-        self._capacity_lock = threading.Lock()
-        self._active = 0
+        self._capacity = _LocalCapacity()
+
+    def with_settings(self, **settings) -> OpenAICompatLocalAdapter:
+        updated = OpenAICompatLocalAdapter(self.name, **settings)
+        updated._capacity = self._capacity
+        return updated
 
     def _configure_endpoint(self, base_url: str) -> None:
         self._address, self._port, self._path = _endpoint(base_url)
@@ -164,8 +175,8 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         )
 
     def probe_quota(self) -> QuotaSnapshot:
-        with self._capacity_lock:
-            available = self._active < self.max_concurrent_requests
+        with self._capacity.lock:
+            available = self._capacity.active < self.max_concurrent_requests
         if reason := self._limits.memory_denial():
             return self._quota_snapshot(Availability.OFFLINE, error_message=reason)
         return self._quota_snapshot(Availability.AVAILABLE if available else Availability.EXHAUSTED)
@@ -239,10 +250,10 @@ class OpenAICompatLocalAdapter(BaseAdapter):
             return fail(ErrorKind.AUTH_REQUIRED, "Free-tier credential is missing or invalid", admission_denied=True)
         if reason := self._limits.memory_denial():
             return fail(ErrorKind.PROCESS_ERROR, reason, admission_denied=True)
-        with self._capacity_lock:
-            if self._active >= self.max_concurrent_requests:
+        with self._capacity.lock:
+            if self._capacity.active >= self.max_concurrent_requests:
                 return fail(ErrorKind.QUOTA_EXHAUSTED, "Local adapter concurrency limit reached", admission_denied=True)
-            self._active += 1
+            self._capacity.active += 1
         try:
             if request.quota_check:
                 request.quota_check(self._quota_snapshot(Availability.AVAILABLE))
@@ -266,8 +277,8 @@ class OpenAICompatLocalAdapter(BaseAdapter):
                 return interruption(kind)
             return fail(ErrorKind.NETWORK_ERROR, "Local HTTP request failed")
         finally:
-            with self._capacity_lock:
-                self._active -= 1
+            with self._capacity.lock:
+                self._capacity.active -= 1
         stopped = stopped or interrupted()
         if stopped:
             return interruption(stopped)

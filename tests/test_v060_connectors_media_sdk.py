@@ -90,7 +90,7 @@ class ScopedAPITests(unittest.TestCase):
         self.assertEqual(self.opener.call_count, 4)
 
     def test_dns_timeout_prevents_dispatch(self):
-        with patch("oksoko.connector_scoped_api.Future.result", side_effect=TimeoutError):
+        with patch("oksoko.connector_web_research.Future.result", side_effect=TimeoutError):
             with self.assertRaises(ConnectorError):
                 self.api.execute("get", {"url": self.url})
         self.opener.assert_not_called()

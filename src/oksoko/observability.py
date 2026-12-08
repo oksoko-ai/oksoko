@@ -102,6 +102,15 @@ def journal_timestamp(value: str) -> datetime:
     return timestamp
 
 
+def redacted_journal_event(event: dict) -> dict:
+    safe_event = redact_data(event)
+    try:
+        json.dumps(safe_event["payload"], allow_nan=False)
+    except ValueError:
+        safe_event["payload"] = {"_corrupt_payload_quarantined": True}
+    return safe_event
+
+
 def export_journal(
     store: StateStore, out: Path, *, project_id: str | None, task_id: str | None, since: str | None,
 ) -> int:
@@ -114,12 +123,7 @@ def export_journal(
                 timestamp = parse_iso(event["created_at"])
                 if timestamp is None or timestamp < cutoff:
                     continue
-            safe_event = redact_data(event)
-            try:
-                line = json.dumps(safe_event, sort_keys=True, allow_nan=False)
-            except ValueError:
-                safe_event["payload"] = {"_corrupt_payload_quarantined": True}
-                line = json.dumps(safe_event, sort_keys=True, allow_nan=False)
+            line = json.dumps(redacted_journal_event(event), sort_keys=True, allow_nan=False)
             output.write(line + "\n")
             count += 1
     return count

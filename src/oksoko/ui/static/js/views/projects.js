@@ -1,9 +1,10 @@
-import {get, post} from "../api.js";
+import {get, post, remove} from "../api.js";
 import {button, empty, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
 import {dateLabel, locale, t} from "../i18n.js";
 import {jobGroup, store} from "../store.js";
 
-const types = ["development", "research", "social_media", "general_chat"];
+const types = ["development", "research", "social_media", "general_chat",
+  "personal_assistant", "marketing", "business", "custom"];
 const pathFor = id => "/api/projects/" + encodeURIComponent(id);
 const labels = {
   task: ["Task", "Görev"], event: ["Event", "Olay"], attempt: ["Attempt", "Deneme"], checkpoint: ["Checkpoint", "Kontrol noktası"],
@@ -136,13 +137,307 @@ function trace(project, task) {
   });
 }
 
+function projectDialog(ctx, title, content) {
+  const dialog = showDialog(t(title), content);
+  const close = () => dialog.close();
+  ctx.signal.addEventListener("abort", close, {once: true});
+  dialog.addEventListener("close", () => ctx.signal.removeEventListener("abort", close), {once: true});
+  return dialog;
+}
+
+function reportDetails(data) {
+  return h("details", null, h("summary", null, t("details")),
+    h("pre", {class: "wrap"}, JSON.stringify(data, null, 2)));
+}
+
+function inspect(ctx, title, request, render) {
+  const content = h("div", {class: "stack"}, h("p", {role: "status"}, t("loading")));
+  const dialog = projectDialog(ctx, title, content);
+  void request().then(data => {
+    if (dialog.open) content.replaceChildren(render(data));
+  }).catch(problem => {
+    if (dialog.open) content.textContent = problem.message;
+  });
+}
+
+function routingResult(data) {
+  return h("div", {class: "stack tight"},
+    h("p", null, t("selectedProvider"), " · ", data.selected_provider || t("noResults")),
+    data.reason && h("p", {class: "wrap"}, data.reason),
+    reportDetails(data));
+}
+
+const mediaActions = {
+  office_text: "office_xml", pdf_text: "pdftotext", image_info: "magick", media_info: "ffprobe",
+};
+
+function mediaExtract(ctx, project) {
+  inspect(ctx, "mediaExtract", () => get("/api/media/tools"), ({tools, limits}) => {
+    const error = errorBox();
+    const result = h("div", {class: "stack", "aria-live": "polite"});
+    const action = h("select", {disabled: !project.writable}, Object.entries(mediaActions).map(([name, tool]) =>
+      h("option", {value: name, disabled: !tools[tool].available}, tools[tool].available
+        ? t("media_" + name) : t("mediaUnavailable", {name: t("media_" + name)}))));
+    const relativePath = h("input", {required: true, spellcheck: "false", disabled: !project.writable});
+    const extract = primary(t("mediaExtract"), null, {type: "submit", disabled: !project.writable});
+    const form = h("form", {class: "stack", onsubmit: event => {
+      event.preventDefault();
+      void run(extract, error, async () => {
+        result.replaceChildren(h("p", {role: "status"}, t("loading")));
+        try {
+          const data = await post(pathFor(project.id) + "/media/extract", {
+            relative_path: relativePath.value, action: action.value,
+          });
+          result.replaceChildren(h("pre", {class: "wrap", tabindex: "0"}, data.text ??
+            JSON.stringify(data.metadata, null, 2)));
+        } finally {
+          if (result.firstChild?.getAttribute("role") === "status") result.replaceChildren();
+        }
+      });
+    }}, field(t("mediaRelativePath"), relativePath), field(t("mediaAction"), action), extract);
+    return h("div", {class: "stack"}, form, error, result,
+      h("details", null, h("summary", null, t("mediaToolsAndLimits")),
+        h("ul", null, Object.entries(tools).map(([name, tool]) => {
+          const label = name === "office_xml" ? t("mediaOfficeXml") : name;
+          return h("li", null, tool.available ? label : t("mediaUnavailable", {name: label}));
+        })),
+        h("ul", null, Object.entries(limits.max_bytes).map(([kind, size]) =>
+          h("li", null, t("media_" + kind), " · ", size / (1024 * 1024), " MiB")))));
+  });
+}
+
+function projectSettings(ctx, project) {
+  const endpoint = pathFor(project.id);
+  inspect(ctx, "projectSettings", () => get(endpoint), ({settings, writable}) => {
+    const error = errorBox();
+    const toggles = ["auto_failover", "auto_resume", "guardian_enabled"].map(name => [
+      name, h("input", {type: "checkbox", checked: settings[name], disabled: !writable}),
+    ]);
+    const workers = h("input", {
+      type: "number", min: 1, max: 8, value: settings.max_parallel_workers ?? "",
+      placeholder: t("automatic"), disabled: !writable,
+    });
+    const providers = [...new Set([...project.providers, ...Object.keys(settings.quota_reserves)])];
+    const reserves = providers.map(name => [name, h("input", {
+      type: "number", min: 0, max: 95, step: "any", value: settings.quota_reserves[name] ?? "",
+      placeholder: t("automatic"), disabled: !writable,
+    })]);
+    const save = primary(t("save"), null, {type: "submit", disabled: !writable});
+    const resume = toggles.find(([name]) => name === "auto_resume")[1];
+    const pause = button(t("pauseProject"), () => void run(pause, error, async () => {
+      await post(endpoint + "/pause");
+      settings.auto_resume = resume.checked = false;
+      ctx.toast(t("projectPaused"));
+      await ctx.refresh();
+    }), {disabled: !writable});
+    return h("form", {class: "stack", onsubmit: event => {
+      event.preventDefault();
+      void run(save, error, async () => {
+        const patch = Object.fromEntries(toggles.filter(([name, input]) => settings[name] !== input.checked)
+          .map(([name, input]) => [name, input.checked]));
+        const limit = workers.value === "" ? null : workers.valueAsNumber;
+        if (limit !== settings.max_parallel_workers) patch.max_parallel_workers = limit;
+        const changed = reserves.filter(([name, input]) => input.value !== "" &&
+          settings.quota_reserves[name] !== input.valueAsNumber);
+        if (changed.length) patch.quota_reserves = Object.fromEntries(changed.map(([name, input]) => [name, input.valueAsNumber]));
+        if (Object.keys(patch).length) {
+          const result = await post(endpoint + "/settings", patch);
+          Object.assign(settings, result.settings);
+          ctx.toast(t("saved"));
+          await ctx.refresh();
+        }
+      });
+    }}, toggles.map(([name, input]) => h("label", {class: "row"}, input, t(name))),
+    field(t("max_parallel_workers"), workers),
+    reserves.length > 0 && h("fieldset", {class: "stack tight"},
+      h("legend", null, t("runtimeReserves")), reserves.map(([name, input]) => field(name, input))),
+    error, h("div", {class: "row"}, save, pause));
+  });
+}
+
+function handover(ctx, project, writable) {
+  const endpoint = pathFor(project.id) + "/handover";
+  const target = h("select", null, project.providers.map(name => h("option", {value: name}, name)));
+  const result = h("div", {class: "stack tight"});
+  const error = errorBox();
+  const preview = button(t("reviewPlan"), () => void run(preview, error, async () => {
+    result.replaceChildren();
+    const target_provider = target.value;
+    const plan = await post(endpoint, {target_provider, confirm: false});
+    if (!dialog.open || target_provider !== target.value) return;
+    const confirm = primary(t("confirmHandover"), () => void run(confirm, error, async () => {
+      await post(endpoint, {target_provider, confirm: true});
+      dialog.close();
+      ctx.toast(t("saved"));
+      await ctx.refresh();
+    }), {disabled: !writable || !plan.eligible_targets.includes(target_provider)});
+    result.replaceChildren(routingResult(plan), confirm);
+  }), {disabled: !project.providers.length});
+  target.addEventListener("change", () => result.replaceChildren());
+  const dialog = projectDialog(ctx, "manualHandover",
+    h("div", {class: "stack"}, field(t("targetProvider"), target), preview, result, error));
+}
+
+function rerun(ctx, endpoint, writable) {
+  inspect(ctx, "rerunTask", () => get(endpoint + "/trace"), ({task, entries}) => {
+    const checkpoints = entries.filter(entry => entry.kind === "checkpoint" && entry.lane === task.task_id);
+    const checkpoint = h("select", null, h("option", {value: ""}, t("fromStart")),
+      checkpoints.map(entry => h("option", {value: entry.data.checkpoint_id},
+        dateLabel(entry.timestamp) + " · " + entry.data.checkpoint_id)));
+    const result = h("div", {class: "stack tight"});
+    const error = errorBox();
+    const preview = button(t("reviewPlan"), () => void run(preview, error, async () => {
+      result.replaceChildren();
+      const selected = checkpoint.value;
+      const options = selected ? {from_checkpoint: selected} : {};
+      const plan = await post(endpoint + "/rerun", {...options, confirm: false});
+      if (!result.isConnected || selected !== checkpoint.value) return;
+      const acknowledgements = plan.replay_risks.map(risk => [risk, h("input", {type: "checkbox"})]);
+      const confirm = primary(t("confirmRerun"), () => void run(confirm, error, async () => {
+        const dialog = result.closest("dialog");
+        const controls = [checkpoint, preview, ...acknowledgements.map(([, input]) => input)];
+        for (const control of controls) control.disabled = true;
+        try {
+          await post(endpoint + "/rerun", {...options, confirm: true,
+            ack_replay_risk: acknowledgements.filter(([, input]) => input.checked).map(([risk]) => risk)});
+        } finally {
+          for (const control of controls) control.disabled = false;
+        }
+        if (dialog.open) dialog.close();
+        ctx.toast(t("rerunFinished"));
+        await ctx.refresh();
+      }), {disabled: !writable || acknowledgements.length > 0});
+      for (const [, input] of acknowledgements) {
+        input.addEventListener("change", () => {
+          confirm.disabled = !writable || acknowledgements.some(([, check]) => !check.checked);
+        });
+      }
+      result.replaceChildren(routingResult(plan),
+        ...acknowledgements.map(([risk, input]) => h("label", {class: "row"}, input, t("replay_" + risk))), confirm);
+    }));
+    checkpoint.addEventListener("change", () => result.replaceChildren());
+    return h("div", {class: "stack"}, field(t("checkpoint"), checkpoint), preview, result, error);
+  });
+}
+
+function artifacts(ctx, project) {
+  const endpoint = pathFor(project) + "/artifacts";
+  inspect(ctx, "artifacts", () => get(endpoint), data => {
+    const list = h("div", {class: "stack tight"});
+    const error = errorBox();
+    const path = h("input", {required: true, disabled: !data.writable});
+    const add = primary(t("registerArtifact"), null, {type: "submit", disabled: !data.writable});
+    const form = h("form", {class: "stack tight", onsubmit: event => {
+      event.preventDefault();
+      void run(add, error, async () => {
+        await post(endpoint, {path: path.value});
+        path.value = "";
+        render(await get(endpoint));
+      });
+    }}, field(t("artifactPath"), path), add);
+    function render({artifacts, writable}) {
+      list.replaceChildren(...(artifacts.length ? artifacts.map(item => {
+        const discard = button(t("removeRegistration"), () => void run(discard, error, async () => {
+          await remove(endpoint + "/" + encodeURIComponent(item.artifact_id));
+          render(await get(endpoint));
+        }), {disabled: !writable});
+        return h("article", {class: "card stack tight"}, h("strong", {class: "wrap"}, item.relative_path),
+          h("span", {class: "muted"}, item.mime_type, " · ", t("bytes", {count: item.size_bytes})),
+          h("code", {class: "wrap"}, item.sha256), discard);
+      }) : [empty(t("noResults"))]));
+    }
+    render(data);
+    return h("div", {class: "stack"}, list, form, error);
+  });
+}
+
 export function attribution(rows) {
   return h("div", {class: "stack tight"}, rows?.length ? rows.map(item =>
     h("p", {class: "wrap"}, [item.role, item.profile, item.model, item.effort]
       .filter(value => value && value !== "unknown").join(" · ") || t("noResults"))) : t("noResults"));
 }
 
-function jobCard(ctx, project, job) {
+const fleetEndpoint = "/api/fleets";
+const fleetPath = name => fleetEndpoint + "/" + encodeURIComponent(name);
+const roster = value => value.split(/[,\n]/).map(member => member.trim()).filter(Boolean);
+
+function fleets(ctx, project) {
+  inspect(ctx, "fleets", () => get(fleetEndpoint), data => {
+    const list = h("div", {class: "stack tight"});
+    const name = h("input", {required: true, maxlength: 64, disabled: !data.writable});
+    const members = h("textarea", {required: true, disabled: !data.writable});
+    const error = errorBox();
+    const save = primary(t("save"), null, {type: "submit", disabled: !data.writable});
+    const form = h("form", {class: "stack tight", onsubmit: event => {
+      event.preventDefault();
+      void run(save, error, async () => {
+        await post(fleetEndpoint, {name: name.value.trim(), members: roster(members.value)});
+        render(await get(fleetEndpoint));
+      });
+    }}, field(t("fleetName"), name), field(t("fleetMembers"), members), save);
+    function render({fleets, writable}) {
+      const rows = Object.entries(fleets).sort(([left], [right]) => left.localeCompare(right));
+      list.replaceChildren(...(rows.length ? rows.map(([key, specs]) => {
+        const discard = button(t("removeFleet"), () => void run(discard, error, async () => {
+          await remove(fleetPath(key));
+          render(await get(fleetEndpoint));
+        }), {disabled: !writable});
+        return h("article", {class: "card stack tight"}, h("strong", null, key),
+          h("p", {class: "wrap muted"}, specs.join(", ")),
+          h("div", {class: "row"},
+            button(t("fleetEligibility"), () => inspect(ctx, "fleetEligibility",
+              () => post(fleetPath(key) + "/preview", {project_id: project}), result =>
+                h("div", {class: "stack tight"}, result.members.map(item =>
+                  h("p", null, item.spec, " · ", t(item.eligible ? "eligible" : "blocked"))), reportDetails(result))),
+            {disabled: !project}),
+            button(t("edit"), () => {
+              name.value = key;
+              members.value = specs.join("\n");
+              name.focus();
+            }, {disabled: !writable}), discard));
+      }) : [empty(t("noResults"))]));
+    }
+    render(data);
+    return h("div", {class: "stack"}, list, form, error);
+  });
+}
+
+function compare(ctx, project) {
+  inspect(ctx, "comparePatches", () => get(fleetEndpoint), ({fleets, writable}) => {
+    const fleet = h("select", null, h("option", {value: ""}, t("manualCandidates")),
+      Object.keys(fleets).sort().map(value => h("option", {value}, value)));
+    const candidates = h("textarea", {required: true});
+    const prompt = h("textarea", {required: true, maxlength: 2000});
+    const error = errorBox();
+    const result = h("div", {class: "stack tight", "aria-live": "polite"});
+    const submit = primary(t("runComparison"), null, {type: "submit", disabled: !writable});
+    fleet.addEventListener("change", () => { candidates.disabled = Boolean(fleet.value); });
+    return h("form", {class: "stack", onsubmit: event => {
+      event.preventDefault();
+      void run(submit, error, async () => {
+        result.replaceChildren(h("p", null, t("running")));
+        try {
+          const selection = fleet.value ? {fleet: fleet.value} : {candidates: roster(candidates.value)};
+          const report = await post(pathFor(project) + "/deliverables/compare", {prompt: prompt.value, ...selection});
+          result.replaceChildren(...report.candidates.map(item => h("article", {class: "card stack tight"},
+            h("strong", null, item.spec, " · ", t(item.status)),
+            item.error_message && h("p", {class: "wrap"}, item.error_message),
+            item.manifest_sha256 && button(t("preview"), () => {
+              deliveryPreview(ctx, project, {task_id: item.task_id, applied: false});
+            }),
+            reportDetails(item))));
+          await ctx.refresh();
+        } catch (problem) {
+          result.replaceChildren();
+          throw problem;
+        }
+      });
+    }}, field(t("fleets"), fleet), field(t("fleetMembers"), candidates), field(t("assignment"), prompt),
+    h("p", {class: "muted"}, t("compareHint")), submit, result, error);
+  });
+}
+
+function jobCard(ctx, project, job, writable) {
   const endpoint = pathFor(project) + "/tasks/" + encodeURIComponent(job.id);
   const error = errorBox();
   const group = jobGroup(job);
@@ -163,8 +458,14 @@ function jobCard(ctx, project, job) {
     job.error && h("p", {class: "wrap error"}, job.error),
     job.who_did_the_work?.length > 0 && h("details", null, h("summary", null, t("attribution")), attribution(job.who_did_the_work)),
     persisted && h("div", {class: "row"}, button(t("trace"), () => trace(project, job.id)),
-      group !== "done" && action("cancel"),
-      ["pending", "paused_quota", "blocked", "leased", "running"].includes(job.status) && action("resume")), error);
+      button(t("workerReports"), () => inspect(ctx, "workerReports", () => get(endpoint + "/reports"), ({reports}) =>
+        reports.length ? h("ul", {class: "stack tight"}, reports.map(item => h("li", null,
+          h("strong", null, t("reportKind_" + item.kind), " · ", dateLabel(item.updated_at)),
+          h("p", {class: "wrap"}, item.message),
+          item.advisory_only && h("p", {class: "muted"}, t("reportAdvisory"))))) : empty(t("noResults")))),
+      job.role === "director" && button(t("rerunTask"), () => rerun(ctx, endpoint, writable)),
+      writable && group !== "done" && action("cancel"),
+      writable && ["pending", "paused_quota", "blocked", "leased", "running"].includes(job.status) && action("resume")), error);
 }
 
 function proofSummary(proof) {
@@ -227,6 +528,8 @@ export function mountProjects(ctx) {
   let projects = [];
   let revision = "";
   let renderVersion = 0;
+  let selectedProject;
+  let displayedProviders = "";
   const error = errorBox();
   const list = h("div", {class: "stack"});
   const select = h("select", {onchange: () => {
@@ -244,21 +547,40 @@ export function mountProjects(ctx) {
     h("option", {value: "read_only"}, t("readOnly")), h("option", {value: "workspace_write"}, t("write")));
   const warning = h("p", {class: "pill warn", hidden: true}, t("writeHint"));
   const prompt = h("textarea", {required: true, maxlength: "2000"});
+  const provider = h("select", null);
+  const model = h("input", {maxlength: 128});
+  const effort = h("input", {maxlength: 128});
+  const priority = h("select", {value: "normal"}, ["low", "normal", "critical"].map(value =>
+    h("option", {value}, t("priority_" + value))));
+  const options = () => Object.fromEntries(Object.entries({model: model.value.trim(), effort: effort.value.trim()})
+    .filter(([, value]) => value));
   const submit = primary(t("assign"), null, {type: "submit"});
   const form = h("form", {class: "card", hidden: true, onsubmit: event => {
     event.preventDefault();
     const text = prompt.value.trim();
     if (!text || !store.projectId) return;
     void run(submit, error, async () => {
-      await post("/api/jobs", {project_id: store.projectId, prompt: text, scope: scope.value});
+      await post("/api/jobs", {project_id: store.projectId, prompt: text, scope: scope.value,
+        ...(provider.value && {provider: provider.value}), ...(priority.value !== "normal" && {priority: priority.value}),
+        ...options()});
       if (prompt.value.trim() === text) prompt.value = "";
       ctx.toast(t("queued"));
       await refresh();
     });
-  }}, field(t("assignment"), prompt), field(t("scope"), scope), warning, h("div", {class: "row"}, submit));
+  }}, field(t("assignment"), prompt), field(t("scope"), scope), warning,
+  h("details", null, h("summary", null, t("runOptions")), h("div", {class: "stack tight"},
+    field(t("selectedProvider"), provider), field(t("adapterField_model"), model),
+    field(t("runEffort"), effort), field(t("runPriority"), priority))),
+  h("div", {class: "row"}, submit, button(t("routeExplain"), () => inspect(ctx, "routeExplain",
+    () => post(pathFor(store.projectId) + "/route-explain", {
+      mode: scope.value === "workspace_write" ? "team" : "solo", scope: scope.value, prompt: prompt.value, ...options(),
+    }),
+    routingResult))));
   const selection = field(t("project"), select);
+  const tools = h("div", {class: "row"});
+  const fleetManager = button(t("fleets"), () => fleets(ctx, store.projectId));
   ctx.stage.append(h("section", {class: "view"}, h("header", {class: "row between"}, h("h1", null, t("projects")), add),
-    selection, tabs, error, list, form));
+    selection, h("div", {class: "row"}, fleetManager, tools), tabs, error, list, form));
 
   async function refresh() {
     const current = ++renderVersion;
@@ -269,6 +591,13 @@ export function mountProjects(ctx) {
       projects = data.projects;
       store.projectId = projects.some(project => project.id === store.projectId) ? store.projectId : projects[0]?.id || "";
       const project = store.projectId;
+      const currentProject = projects.find(item => item.id === project);
+      const providerState = JSON.stringify([project, currentProject?.providers]);
+      if (displayedProviders !== providerState) {
+        displayedProviders = providerState;
+        provider.replaceChildren(h("option", {value: ""}, t("automatic")),
+          ...(currentProject?.providers ?? []).map(value => h("option", {value}, value)));
+      }
       const options = projects.map(item => [item.id, item.name]);
       if (JSON.stringify(options) !== JSON.stringify([...select.options].map(item => [item.value, item.textContent]))) {
         select.replaceChildren(...options.map(([value, name]) => h("option", {value}, name)));
@@ -276,13 +605,27 @@ export function mountProjects(ctx) {
       select.value = project;
       selection.hidden = tabs.hidden = !project;
       form.hidden = !project || view !== "jobs";
+      submit.disabled = currentProject?.writable === false;
+      if (selectedProject !== JSON.stringify([currentProject, view])) {
+        selectedProject = JSON.stringify([currentProject, view]);
+        tools.replaceChildren(...(currentProject ? [
+          button(t("projectSettings"), () => projectSettings(ctx, currentProject)),
+          button(t("guardian"), () => inspect(ctx, "guardian", () => get(pathFor(project) + "/guardian"), report =>
+            h("div", {class: "stack tight"}, h("p", null, t("guardian_" + report.status)), reportDetails(report)))),
+          button(t("manualHandover"), () => handover(ctx, currentProject, currentProject.writable !== false)),
+          button(t("artifacts"), () => artifacts(ctx, project)),
+          button(t("mediaExtract"), () => mediaExtract(ctx, currentProject)),
+          ...(view === "deliverables" ? [button(t("comparePatches"), () => compare(ctx, project),
+            {disabled: currentProject.writable === false})] : []),
+        ] : []));
+      }
       if (!project) {
         list.replaceChildren(empty(t("noProjects")));
         return;
       }
       const state = await get(pathFor(project) + (view === "deliverables" ? "/deliverables" : ""));
       if (current !== renderVersion || ctx.signal.aborted) return;
-      const next = JSON.stringify([view, project, state.jobs, state.deliverables]);
+      const next = JSON.stringify([view, project, state.writable, state.jobs, state.deliverables]);
       if (revision === next) return;
       revision = next;
       if (view === "deliverables") {
@@ -292,7 +635,8 @@ export function mountProjects(ctx) {
         list.replaceChildren(...["active", "waiting", "done"].map(group => {
           const jobs = state.jobs.filter(job => jobGroup(job) === group);
           return h("section", {class: "stack tight"}, h("h2", null, t(group), " · ", jobs.length),
-            jobs.length ? jobs.map(job => jobCard(ctx, project, job)) : h("p", {class: "muted"}, t("noResults")));
+            jobs.length ? jobs.map(job => jobCard(ctx, project, job, state.writable !== false))
+              : h("p", {class: "muted"}, t("noResults")));
         }));
         return state.jobs.some(job => jobGroup(job) === "active");
       }

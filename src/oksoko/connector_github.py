@@ -14,6 +14,7 @@ from contextlib import ExitStack
 from typing import Any
 
 from oksoko.connectors import ConnectorError, ToolConnector, _consume_verified_approval
+from oksoko.platform import find_executable_on_path
 from oksoko.security import redact_data
 
 _REPO = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0-9_.-]{1,100}")
@@ -119,6 +120,21 @@ class GitHubConnector(ToolConnector):
 
     def requires_approval(self, action: str) -> bool:
         return action not in _READ_COMMANDS
+
+    def status(self) -> dict[str, bool]:
+        """Probe GitHub.com auth without returning account details or CLI output."""
+        executable = find_executable_on_path("gh")
+        if executable is None:
+            return {"available": False, "authenticated": False}
+        authenticated = True
+        try:
+            self._runner([executable, "auth", "status", "--hostname", "github.com"], None,
+                         timeout=min(self._timeout, 5), max_output_bytes=16 * 1024)
+        except ConnectorError:
+            authenticated = False
+        except (OSError, subprocess.SubprocessError):
+            authenticated = False
+        return {"available": True, "authenticated": authenticated}
 
     def _command(self, action: str, parameters: dict[str, Any]) -> tuple[list[str], bytes | None]:
         if action not in self.allowed_actions:
