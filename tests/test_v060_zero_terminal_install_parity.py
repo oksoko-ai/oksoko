@@ -209,6 +209,7 @@ class OptionalSetupProviderTests(unittest.TestCase):
         self.paths = paths
         self.enterContext(patch.object(onboarding, "find_executable_on_path", side_effect=paths.get))
         self.enterContext(patch.object(setup_wizard, "find_executable_on_path", side_effect=paths.get))
+        self.enterContext(patch("oksoko.provider_install.shutil.which", side_effect={"npm": "/fixture/bin/npm"}.get))
         self.service = Mock()
         self.service.engine.registry.names.return_value = ["codex"]
         self.service.engine.registry.get_profile.return_value = SimpleNamespace(agent="codex")
@@ -237,8 +238,9 @@ class OptionalSetupProviderTests(unittest.TestCase):
         self.assertIsNone(providers["opencode"]["authenticated"])
         self.assertFalse(providers["claude"]["installed"])
         self.assertEqual(providers["claude"]["install_plan"]["method"], "manual")
+        self.assertEqual(providers["gemini"]["install_plan"]["method"], "npm")
+        self.assertEqual(providers["qwen"]["install_plan"]["method"], "npm")
         self.assertEqual(providers["aider"]["install_plan"]["method"], "manual")
-        self.assertIsNone(providers["openrouter"]["install_plan"])
         self.assertIsNone(providers["openrouter"]["install_plan"])
         self.assertTrue(status["ready"])
         self.assertEqual(status["pending"], [])

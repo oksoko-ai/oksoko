@@ -1,7 +1,7 @@
 import {get, post, tryDemo} from "../api.js";
 import {button, errorBox, field, h, pill, primary, run, showDialog} from "../dom.js";
 import {t} from "../i18n.js";
-import {agentLabel, installCli} from "../views/agents.js";
+import {agentLabel, installAction} from "../views/agents.js";
 import {chooseFolder} from "../views/projects.js";
 
 const steps = ["setupSystem", "setupProviders", "setupWorkspace", "setupOptionalProviders"];
@@ -107,15 +107,12 @@ export function showSetup(ctx, initial) {
             : provider.authenticated === true ? "setupOptionalSignedIn"
             : provider.authenticated === false ? "setupOptionalSignIn" : "setupOptionalUnchecked";
           let action;
-          if (!provider.installed && ["winget", "homebrew"].includes(plan?.method)) {
-            action = button(t("installCli"), () => installCli({refresh: async () => {
+          if (!provider.installed && plan) {
+            action = installAction({refresh: async () => {
               setup = await get("/api/setup/status");
               if (dialog.open) render();
               await ctx.refresh();
-            }}, {id: provider.id, kind: provider.id, install: plan}));
-          } else if (!provider.installed && plan?.url) {
-            action = h("a", {class: "button", href: plan.url, target: "_blank", rel: "noopener noreferrer"},
-              t("installPage"));
+            }}, {id: provider.id, kind: provider.id, install: plan});
           }
           return h("li", {class: "row between"}, h("span", null,
             h("strong", null, agentLabel(provider)), " · ", t(state)), action);

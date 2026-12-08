@@ -16,6 +16,7 @@ const displayNames = {
   gemini: "Gemini CLI",
   "gemini-api": "Gemini API",
   kimi: "Kimi Code",
+  grok: "Grok",
   deepseek: "DeepSeek",
   qwen: "Qwen Code",
   aider: "Aider",
@@ -23,6 +24,13 @@ const displayNames = {
   ollama: "Ollama",
   opencode: "OpenCode",
 };
+
+const installManagers = new Map([
+  ["winget", "WinGet"],
+  ["homebrew", "Homebrew"],
+  ["npm", "npm"],
+  ["uv", "uv"],
+]);
 
 const statusDescriptions = {
   ready: "agentDescReady",
@@ -32,6 +40,7 @@ const statusDescriptions = {
   notAllowed: "agentDescNotAllowed",
   exhausted: "agentDescExhausted",
   missing: "agentDescMissing",
+  notConfigured: "agentDescNotConfigured",
   needsVerification: "agentDescVerify",
 };
 
@@ -40,6 +49,7 @@ export function agentLabel(agent) {
 }
 
 export function agentStatus(agent) {
+  if (agent.configurable && !agent.install && agent.state === "missing") return ["notConfigured", "neutral"];
   if (agent.reason === "settings_override") return ["conflict", "warn"];
   if (agent.state === "missing") return ["missing", "neutral"];
   if (agent.state === "sign_in" || agent.reason === "sign_in_required" || agent.quota?.status === "auth_required") {
@@ -91,7 +101,7 @@ function signIn(ctx, kind, profile, start = async () => profile) {
   const error = errorBox();
   const status = h("p", {role: "status"}, t("signInWaiting"));
   const connection = h("div", {class: "stack tight"});
-  const code = h("input", {required: true, maxlength: "256", autocomplete: "off", spellcheck: "false"});
+  const code = h("input", {required: true, maxlength: "512", autocomplete: "off", spellcheck: "false"});
   const submit = copper(t("submitCode"), null, {type: "submit"});
   const form = h("form", {class: "stack tight", hidden: true, onsubmit: event => {
     event.preventDefault();
@@ -190,7 +200,7 @@ function agentCard(ctx, agent) {
   let extra = null;
   if (status === "missing" && agent.install) {
     action = installAction(ctx, agent);
-  } else if (status === "missing" && agent.configurable && !agent.checkable) {
+  } else if (status === "notConfigured" && !agent.checkable) {
     action = null;
   } else if (status === "signInRequired" && oauthHosts[agent.kind]) {
     action = copper(t("signInOneClick"), () => signIn(ctx, agent.kind, agent.id === agent.kind ? undefined : agent.id));
@@ -224,6 +234,7 @@ function agentCard(ctx, agent) {
     : h("span", {class: "agent-card-meta"}, lastReading
       ? t("quotaLastReadingPct", {pct: new Intl.NumberFormat(locale.lang, {style: "percent"}).format(remaining / 100)})
       : t(hasQuota ? "quotaResetReady" : "quotaUnknown"));
+  const reverify = status === "signInRequired" && oauthHosts[agent.kind] && agent.checkable ? verify : null;
   const configure = agent.configurable && button(t("configureAgent"), () => configureAdapter(ctx, agent));
   const revoke = agent.billing_acknowledged && button(t("billingRevoke"), () =>
     confirmAgentAction(ctx, "billingRevoke", "billingRevokeHint", agent,
@@ -242,7 +253,7 @@ function agentCard(ctx, agent) {
     extra,
     error,
     h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"},
-      action, configure, toggle, revoke, deleteProfile)));
+      action, reverify, configure, toggle, revoke, deleteProfile)));
 }
 
 function confirmAgentAction(ctx, title, prompt, agent, execute) {
@@ -257,18 +268,18 @@ function confirmAgentAction(ctx, title, prompt, agent, execute) {
     error, h("div", {class: "row"}, button(t("cancel"), () => dialog.close()), confirm)));
 }
 
-function installAction(ctx, agent) {
-  if (["winget", "homebrew"].includes(agent.install.method)) {
+export function installAction(ctx, agent) {
+  if (installManagers.has(agent.install.method)) {
     return copper(t("installCli"), () => installCli(ctx, agent));
   }
   return h("a", {class: "button", href: agent.install.url, target: "_blank", rel: "noopener noreferrer"},
-    svgIcon("external", 15), t("installCli"));
+    svgIcon("external", 15), t("installGuide"));
 }
 
 // The official publisher package is installed only after the person confirms the exact command.
 export function installCli(ctx, agent) {
   const plan = agent.install;
-  const manager = plan.method === "homebrew" ? "Homebrew" : "WinGet";
+  const manager = installManagers.get(plan.method) ?? plan.method;
   const path = `/api/agents/${encodeURIComponent(agent.kind)}/install`;
   const error = errorBox();
   const status = h("p", {role: "status"});
@@ -459,6 +470,9 @@ function ollamaCard(ctx, plan) {
 
 export function mountAgents(ctx) {
   const cards = h("div", {class: "agent-grid"}, empty(t("loading")));
+  const optionalCards = h("div", {class: "agent-grid"});
+  const optional = h("section", {class: "stack", hidden: true, "aria-labelledby": "optional-providers-heading"},
+    h("h2", {id: "optional-providers-heading"}, t("optionalProviders")), optionalCards);
   const clock = h("p", {class: "muted", hidden: true}, t("clockSkew"));
   const quickChat = h("div", {class: "quick-chat-bar"},
     h("div", {class: "quick-chat-copy"}, svgIcon("spark", 18), h("span", null, t("quickChatPrompt"))),
@@ -468,7 +482,7 @@ export function mountAgents(ctx) {
       h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle"))),
       h("div", {class: "row"}, button(t("diagnostics"), diagnostics),
         primary(t("addAccount"), () => addAccountDialog(ctx)))),
-    clock, cards, quickChat));
+    clock, cards, optional, quickChat));
   let signature;
   return {
     update({agents, clockSkew, telegramConfigured, ollamaInstall}) {
@@ -476,13 +490,20 @@ export function mountAgents(ctx) {
       const next = JSON.stringify([agents, telegramConfigured, ollamaInstall]);
       if (signature !== next) {
         signature = next;
-        const extras = [telegramConfigured === false && telegramShortcutCard(), ollamaCard(ctx, ollamaInstall)]
-          .filter(Boolean);
-        cards.replaceChildren(...agents.filter(agent => agent.id !== "ollama").map(agent => agentCard(ctx, agent)),
-          ...extras);
+        const providers = agents.filter(agent => agent.id !== "ollama");
+        const primaryCards = providers.filter(agent => agent.state !== "missing").map(agent => agentCard(ctx, agent));
+        if (telegramConfigured === false) primaryCards.push(telegramShortcutCard());
+        cards.replaceChildren(...primaryCards);
+        cards.hidden = primaryCards.length === 0;
+        optionalCards.replaceChildren(
+          ...providers.filter(agent => agent.state === "missing").map(agent => agentCard(ctx, agent)),
+          ollamaCard(ctx, ollamaInstall));
+        optional.hidden = false;
       }
       clock.hidden = !clockSkew;
-      for (const timer of cards.querySelectorAll("[data-reset]")) timer.textContent = countdown(timer.dataset.reset);
+      for (const grid of [cards, optionalCards]) {
+        for (const timer of grid.querySelectorAll("[data-reset]")) timer.textContent = countdown(timer.dataset.reset);
+      }
     },
   };
 }

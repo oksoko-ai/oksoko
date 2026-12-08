@@ -190,7 +190,7 @@ class TestAuthFlowService(LocalStateCase):
             ("claude", ["claude", "auth", "login"], "https://console.anthropic.com/oauth/authorize",
              "CLAUDE_CONFIG_DIR"),
             ("codex", ["codex", "login", "--device-auth"], CODEX_URL, "CODEX_HOME"),
-            ("agy", ["agy", "auth", "login"], "https://accounts.google.com/o/oauth2/auth", "HOME"),
+            ("agy", ["agy", "--print", "Reply OK."], "https://accounts.google.com/o/oauth2/auth", "HOME"),
         )
         for index, (provider, argv, url, isolation_var) in enumerate(cases):
             with self.subTest(url=url):

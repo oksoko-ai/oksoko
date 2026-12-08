@@ -274,7 +274,10 @@ function openPanel() {
 
   function renderHealth() {
     healthAgents.setAttribute("aria-label", t("agentStatus"));
-    const pills = state.agents?.map(agent => agentPill(agent, true)) ?? [];
+    const agents = state.agents ?? [];
+    const installed = agents.filter(agent => agent.state !== "missing");
+    const visible = installed.length ? installed : agents.filter(agent => ["claude", "codex", "agy"].includes(agent.id));
+    const pills = visible.map(agent => agentPill(agent, true));
     const labels = JSON.stringify(pills.map(item => [item.className, item.textContent]));
     if (labels !== agentLabels) {
       agentLabels = labels;

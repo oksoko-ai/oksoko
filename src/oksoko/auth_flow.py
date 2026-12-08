@@ -36,11 +36,11 @@ if TYPE_CHECKING:
 SIGN_IN = {
     "codex": (("codex", "login", "--device-auth"), r"auth\.openai\.com", "CODEX_HOME"),
     "claude": (("claude", "auth", "login"), r"(?:claude\.ai|console\.anthropic\.com)", "CLAUDE_CONFIG_DIR"),
-    "agy": (("agy", "auth", "login"), r"accounts\.google\.com", "HOME"),
+    "agy": (("agy", "--print", "Reply OK."), r"accounts\.google\.com", "HOME"),
 }
 FLOW_ID = re.compile(r"[0-9a-f]{32}")
 _DEVICE_CODE = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4,5}")
-_INPUT_CODE = re.compile(r"[A-Za-z0-9._-]{4,512}")
+_INPUT_CODE = re.compile(r"[A-Za-z0-9._/+=-]{4,512}")
 _TOKEN_END = re.compile(rb"""[\s"'<>]""")
 _OUTPUT_LIMIT = 65_536
 _HISTORY_LIMIT = 64

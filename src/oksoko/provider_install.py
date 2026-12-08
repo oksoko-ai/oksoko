@@ -22,12 +22,19 @@ WINGET_PACKAGES = {
     "codex": ("OpenAI.Codex", "OpenAI, Inc."),
     "agy": ("Google.AntigravityCLI", "Google"),
     "ollama": ("Ollama.Ollama", "Ollama"),
+    "opencode": ("Anomaly.OpenCode", "Anomaly"),
 }
 HOMEBREW_CASKS = {
     "claude": ("claude-code", "Anthropic PBC"),
     "codex": ("codex", "OpenAI, Inc."),
     "ollama": ("ollama", "Ollama"),
 }
+HOMEBREW_FORMULAS = {"opencode": ("opencode", "Anomaly")}
+NPM_PACKAGES = {
+    "gemini": ("@google/gemini-cli", "Google"),
+    "qwen": ("@qwen-code/qwen-code", "Alibaba / Qwen"),
+}
+UV_TOOLS = {"aider": ("aider-chat", "Aider")}
 _HOMEBREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 INSTALL_PAGES = {
     "claude": "https://code.claude.com/docs/en/setup",
@@ -62,31 +69,66 @@ def _brew_path() -> str | None:
     return shutil.which("brew") or shutil.which("brew", path=os.pathsep.join(_HOMEBREW_BIN_DIRS))
 
 
-def _brew_argv(provider: str, brew: str) -> list[str]:
-    package, _ = HOMEBREW_CASKS[provider]
-    return [brew, "install", "--cask", package]
+@dataclass
+class _InstallCommand:
+    method: str
+    package: str
+    publisher: str
+    argv: list[str]
+
+    def executable(self) -> str | None:
+        if self.method == "homebrew":
+            return _brew_path()
+        name = "winget.exe" if self.method == "winget" else self.argv[0]
+        return shutil.which(name)
+
+
+def _install_command(provider: str, host: str) -> _InstallCommand | None:
+    if provider not in INSTALL_PAGES:
+        raise ProviderInstallError(400, "error.rejected")
+    if host == "win32" and provider in WINGET_PACKAGES:
+        package, publisher = WINGET_PACKAGES[provider]
+        return _InstallCommand("winget", package, publisher, winget_argv(provider, "winget"))
+    if host == "darwin":
+        if provider in HOMEBREW_CASKS:
+            package, publisher = HOMEBREW_CASKS[provider]
+            return _InstallCommand("homebrew", package, publisher, ["brew", "install", "--cask", package])
+        if provider in HOMEBREW_FORMULAS:
+            package, publisher = HOMEBREW_FORMULAS[provider]
+            return _InstallCommand("homebrew", package, publisher, ["brew", "install", package])
+    if provider in NPM_PACKAGES:
+        package, publisher = NPM_PACKAGES[provider]
+        npm = "npm.cmd" if host == "win32" else "npm"
+        return _InstallCommand("npm", package, publisher, [npm, "install", "-g", package])
+    if provider in UV_TOOLS:
+        package, publisher = UV_TOOLS[provider]
+        uv = "uv.exe" if host == "win32" else "uv"
+        return _InstallCommand("uv", package, publisher, [uv, "tool", "install", "--force", package])
+    return None
+
+
+def _describe_plan(provider: str, host: str, command: _InstallCommand | None) -> dict[str, Any]:
+    if command is None:
+        return {"provider": provider, "method": "manual", "url": INSTALL_PAGES[provider]}
+    format_argv = subprocess.list2cmdline if host == "win32" else shlex.join
+    return {"provider": provider, "method": command.method, "package": command.package,
+            "publisher": command.publisher, "command": format_argv(command.argv), "url": INSTALL_PAGES[provider]}
 
 
 def install_plan(provider: str, *, platform: str | None = None, winget_available: bool | None = None,
-                 brew_available: bool | None = None) -> dict[str, Any]:
+                 brew_available: bool | None = None, npm_available: bool | None = None,
+                 uv_available: bool | None = None) -> dict[str, Any]:
     """Describe how the panel can install a provider CLI on this host, before any approval."""
-    if provider not in INSTALL_PAGES:
-        raise ProviderInstallError(400, "error.rejected")
     host = platform or sys.platform
-    if winget_available is None:
-        winget_available = host == "win32" and shutil.which("winget.exe") is not None
-    if host == "win32" and winget_available and provider in WINGET_PACKAGES:
-        package, publisher = WINGET_PACKAGES[provider]
-        return {"provider": provider, "method": "winget", "package": package, "publisher": publisher,
-                "command": subprocess.list2cmdline(winget_argv(provider, "winget")), "url": INSTALL_PAGES[provider]}
-    if host == "darwin" and provider in HOMEBREW_CASKS:
-        if brew_available is None:
-            brew_available = _brew_path() is not None
-        if brew_available:
-            package, publisher = HOMEBREW_CASKS[provider]
-            return {"provider": provider, "method": "homebrew", "package": package, "publisher": publisher,
-                    "command": shlex.join(_brew_argv(provider, "brew")), "url": INSTALL_PAGES[provider]}
-    return {"provider": provider, "method": "manual", "url": INSTALL_PAGES[provider]}
+    command = _install_command(provider, host)
+    if command is not None:
+        available = {"winget": winget_available, "homebrew": brew_available,
+                     "npm": npm_available, "uv": uv_available}[command.method]
+        if available is None:
+            available = command.executable() is not None
+        if not available:
+            command = None
+    return _describe_plan(provider, host, command)
 
 
 def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
@@ -144,27 +186,21 @@ class ProviderInstaller:
     """Runs at most one confirmed package installation at a time and reports its state."""
 
     def __init__(self, *, runner: Runner | None = None, winget: str | None = None, brew: str | None = None,
-                 platform: str | None = None) -> None:
+                 platform: str | None = None, npm: str | None = None, uv: str | None = None) -> None:
         self._runner = runner or _run
-        self._winget = winget
-        self._brew = brew
+        self._executables = {"winget": winget, "homebrew": brew, "npm": npm, "uv": uv}
         self._platform = platform or sys.platform
         self._lock = threading.Lock()
         self._jobs: dict[str, _Job] = {}
 
-    def _manager_path(self) -> str | None:
-        if self._platform == "win32":
-            return self._winget or shutil.which("winget.exe")
-        if self._platform == "darwin":
-            return self._brew or _brew_path()
-        return None
-
-    def _plan(self, provider: str, executable: str | None) -> dict[str, Any]:
-        return install_plan(provider, platform=self._platform, winget_available=executable is not None,
-                            brew_available=executable is not None)
+    def _manager_path(self, command: _InstallCommand) -> str | None:
+        return self._executables[command.method] or command.executable()
 
     def plan(self, provider: str) -> dict[str, Any]:
-        return self._plan(provider, self._manager_path())
+        command = _install_command(provider, self._platform)
+        if command is not None and self._manager_path(command) is None:
+            command = None
+        return _describe_plan(provider, self._platform, command)
 
     def status(self, provider: str) -> dict[str, Any]:
         plan = self.plan(provider)
@@ -175,13 +211,13 @@ class ProviderInstaller:
         return {**plan, **state}
 
     def start(self, provider: str, *, confirmed: bool) -> dict[str, Any]:
-        executable = self._manager_path()
-        method = self._plan(provider, executable)["method"]
-        if method == "manual" or executable is None:
+        command = _install_command(provider, self._platform)
+        executable = self._manager_path(command) if command is not None else None
+        if command is None or executable is None:
             raise ProviderInstallError(409, "error.install_manual")
         if confirmed is not True:
             raise ProviderInstallError(400, "error.install_confirm")
-        argv = winget_argv(provider, executable) if method == "winget" else _brew_argv(provider, executable)
+        argv = [executable, *command.argv[1:]]
         with self._lock:
             if any(job.state == "running" for job in self._jobs.values()):
                 raise ProviderInstallError(409, "error.install_busy")
@@ -201,7 +237,7 @@ class ProviderInstaller:
             output = "\n".join(part for part in (result.stdout, result.stderr) if part)
         except subprocess.TimeoutExpired:
             code, output = None, "Installation timed out."
-        except (OSError, RuntimeError) as exc:
+        except Exception as exc:
             code, output = None, f"Installation could not start: {type(exc).__name__}"
         with self._lock:
             job.exit_code = code

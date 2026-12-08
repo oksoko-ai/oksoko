@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.2]
+
+- **Panel Provider Installs & Agents UI Bug Fixes:**
+  - **Real In-Panel Package Installs:** Added approval-gated package installs in `provider_install.py` for **OpenCode** (WinGet `Anomaly.OpenCode` / Homebrew formula `opencode`), **Gemini CLI** (`npm install -g @google/gemini-cli`), **Qwen Code** (`npm install -g @qwen-code/qwen-code`), and **Aider** (`uv tool install --force aider-chat` with manual fallback when `uv` is unavailable). Manual-only links (`kimi`, `grok`, or missing package manager) now display **"Install Guide" / "İndirme Sayfası"** instead of **"Install" / "Kur"** so users are never misled (`tests/test_v062_provider_installs_and_agents_ui.py`).
+  - **Top Bar Overflow Fix:** Filtered uninstalled optional providers out of the top health bar (`app.js`), falling back to core providers only when none are installed yet.
+  - **Agents & Quota Clarity:** Added `Grok` display name, switched unconfigured API providers (`OpenRouter`, `Gemini API`, `DeepSeek`) from *"Not Installed"* to **"Not Configured" / "Yapılandırılmadı"**, and split the `Agents & Quota` page into **installed/active agents** on top and **Optional Providers & Local Models** below.
+  - **Antigravity (`agy`) Panel Sign-In Fix:** Fixed `SIGN_IN["agy"]` to launch `agy --print "Reply OK."` (instead of the non-existent `agy auth login` subcommand) and updated `_INPUT_CODE` / UI `maxlength` to accept Google OAuth authorization codes containing `/` (e.g. `4/0A...`).
+  - **Issue #18 Fixes (Stale Negative Verification Cache & Source-Install Auth Broker):** Stopped persisting negative (`authenticated != True` / `installed == False`) verifications in `panel_verified_agents.json` for 24h (`onboarding.py`), kept the **Verify now** button alongside **One-click sign-in** on sign-in-required cards (`agents.js`), and propagated `PYTHONPATH` when spawning `oksoko.auth_broker` (`auth_broker.py`) so source-installed wrappers/LaunchAgents can always start the local sign-in broker.
+
 ## [0.6.1]
 
 - **Complete Web Panel Parity (Zero-Terminal Coverage of All Core Features):**

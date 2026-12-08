@@ -2,9 +2,9 @@
 
 This document records current constraints and historical verification limits. Execution contracts are in [ARCHITECTURAL_INVARIANTS.md](ARCHITECTURAL_INVARIANTS.md).
 
-## v0.6.1 verification scope
+## v0.6.2 verification scope
 
-- **Windows support.** Oksoko supports user-local installation and native runtime execution on Windows x86_64. Offline and native Windows CI cover the installer and wrapper, setup, state ownership, managed processes, Panel/Work/Memory/Telegram runtime, crash recovery, WAL sidecars, and Git delivery. Full physical Windows walkthrough deferred to post-v0.6.1 field validation. See [Installation](docs/INSTALLATION.md#user-local-install-on-windows).
+- **Windows support.** Oksoko supports user-local installation and native runtime execution on Windows x86_64. Offline and native Windows CI cover the installer and wrapper, setup, state ownership, managed processes, Panel/Work/Memory/Telegram runtime, crash recovery, WAL sidecars, and Git delivery. Full physical Windows walkthrough deferred to post-v0.6.2 field validation. See [Installation](docs/INSTALLATION.md#user-local-install-on-windows).
 - The automatic apply command supports owned Linux, macOS, and Windows source wrappers. Use the package manager or deployment supervisor for other installation types. The interactive Panel preserves the unsent form while showing update instructions. The operator reconnects after applying an update.
 - Old installations can use the legacy helper from a reviewed release checkout. Current MCP or ACP clients obtain update metadata before submitting a job and ask for approval in the originating session.
 

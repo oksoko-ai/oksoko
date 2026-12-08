@@ -268,6 +268,8 @@ class OnboardingService:
             profile = self.engine.registry.get_profile(name)
             if profile is None:
                 continue
+            if item.get("authenticated") is not True or item.get("installed") is False:
+                continue
             checked_epoch = item.get("checked_at_epoch")
             if not isinstance(checked_epoch, (int, float)):
                 continue
@@ -303,6 +305,8 @@ class OnboardingService:
         now_mono = time.monotonic()
         payload: dict[str, dict[str, Any]] = {}
         for name, check in self._verified.items():
+            if check.authenticated is not True or check.installed is False:
+                continue
             age = max(0.0, now_mono - check.checked_at)
             if age >= VERIFICATION_TTL:
                 continue

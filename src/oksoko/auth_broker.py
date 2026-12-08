@@ -133,12 +133,16 @@ def run_signin_command(
                 paths = engine.paths
                 options = ({"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
                            if os.name == "nt" else {"start_new_session": True})
+                env = dict(os.environ)
+                package_root = str(Path(__file__).resolve().parent.parent)
+                existing_pp = env.get("PYTHONPATH")
+                env["PYTHONPATH"] = package_root if not existing_pp else f"{package_root}{os.pathsep}{existing_pp}"
                 try:
                     child = subprocess.Popen(
                         [sys.executable, "-m", "oksoko.auth_broker", str(paths.config_dir), str(paths.data_dir),
                          str(paths.state_dir)],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        shell=False, **options,
+                        shell=False, env=env, **options,
                     )
                 except OSError:
                     raise AuthFlowError("Could not launch the local sign-in service", 503) from None

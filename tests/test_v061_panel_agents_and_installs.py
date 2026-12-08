@@ -155,20 +155,25 @@ class PanelAgentsTests(panel_fixture.LocalStateCase):
         self.assertEqual(paths.config_file.read_bytes(), prior_config)
         self.assertEqual(paths.db_file.read_bytes(), prior_store)
 
-    def test_installs_expose_pinned_ollama_packages_and_manual_provider_links(self):
+    def test_installs_expose_pinned_ollama_and_opencode_packages_and_manual_provider_links(self):
+        self.enterContext(patch("oksoko.provider_install.shutil.which", return_value=None))
         for host, manager, package in (("win32", "winget", "Ollama.Ollama"), ("darwin", "homebrew", "ollama")):
             with self.subTest(host=host):
                 runner = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
                 self.server.provider_installer = ProviderInstaller(
                     platform=host, winget="winget.exe", brew="/opt/homebrew/bin/brew", runner=runner,
                 )
+                packages = {
+                    "ollama": (package, "Ollama"),
+                    "opencode": ("Anomaly.OpenCode" if host == "win32" else "opencode", "Anomaly"),
+                }
                 for provider, url in PAGES.items():
                     path = f"{AGENTS}/{provider}/install"
                     plan, _ = self.request("GET", path)
                     self.assertEqual(plan["url"], url)
-                    if provider == "ollama":
-                        self.assertEqual((plan["method"], plan["package"], plan["publisher"]),
-                                         (manager, package, "Ollama"))
+                    if provider in packages:
+                        self.assertEqual(plan["method"], manager)
+                        self.assertEqual((plan["package"], plan["publisher"]), packages[provider])
                         self.request("POST", path, 400, data={"confirmed": False})
                     else:
                         self.assertEqual(plan["method"], "manual")
