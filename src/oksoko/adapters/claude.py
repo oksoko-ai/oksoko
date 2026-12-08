@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from oksoko.adapters.base import (
@@ -17,7 +18,7 @@ from oksoko.adapters.base import (
     parse_json_terminal,
     run_probe_cmd,
 )
-from oksoko.adapters.context import NativeContext
+from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import BillingEvidence, claude_billing
 from oksoko.claude_statusline import read_quota
 from oksoko.config import resolve_paths
@@ -130,11 +131,12 @@ class ClaudeAdapter(BaseAdapter):
         auth_method: str | None = None
         notes = ""
         billing = BillingEvidence(provenance="claude auth status")
+        quota_account = None
         if not status_ok:
             notes = err_a[:200] if err_a and self.config_root is None else "Not logged in"
         if out_a and (status_ok or self.config_root is not None):
             try:
-                data = json.loads(out_a)
+                data = json.loads(out_a, object_pairs_hook=unique_provider_json)
                 if not isinstance(data, dict):
                     raise ValueError("Invalid Claude auth status")
                 if (self.config_root is not None and "configDirectory" in data
@@ -144,6 +146,8 @@ class ClaudeAdapter(BaseAdapter):
                 elif status_ok:
                     authenticated = data.get("loggedIn") is True
                     billing = claude_billing(data)
+                    if authenticated and billing.mode == "subscription":
+                        quota_account = _claude_quota_account(data)
                     method = data.get("authMethod") or "unknown"
                     tier = data.get("planTier") or data.get("subscriptionType") or ""
                     auth_method = f"{method} ({tier})" if tier else str(method)
@@ -160,6 +164,7 @@ class ClaudeAdapter(BaseAdapter):
             authenticated=authenticated,
             auth_method=billing.summary if billing.mode == "paid_api" else auth_method,
             billing=billing.for_context(context.account_context),
+            quota_account=quota_account,
             capabilities=self.capabilities(),
             notes=notes,
             healthy=version is not None,
@@ -189,7 +194,11 @@ class ClaudeAdapter(BaseAdapter):
                 account_scope=profile.auth_profile,
             )
         state_dir = expected_state_roots[2] if expected_state_roots is not None else resolve_paths().state_dir
-        return read_quota(state_dir, profile)
+        snapshot = read_quota(state_dir, profile)
+        if discovery.quota_account is not None:
+            account, seat = discovery.quota_account
+            snapshot = replace(snapshot, account_scope=account, seat_scope=seat)
+        return snapshot
 
     def model_catalog(self) -> tuple[ModelOption, ...]:
         efforts = ("low", "medium", "high")
@@ -225,6 +234,22 @@ class ClaudeAdapter(BaseAdapter):
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
         return parse_json_terminal(proc, self.name)
+
+
+def _claude_quota_account(status: dict) -> tuple[str, str | None] | None:
+    org_fields = (status.get("orgId"), status.get("organizationId"), status.get("organizationUuid"))
+    organization = quota_identifier(*org_fields)
+    user = quota_identifier(status.get("email"), status.get("emailAddress"), email=True)
+    if organization:
+        plans = [value for key in ("subscriptionType", "planTier") if (value := status.get(key)) is not None]
+        team = bool(plans) and all(
+            isinstance(plan, str) and plan.lower() in {"team", "team_standard", "team_premium", "enterprise"}
+            for plan in plans
+        )
+        return "claude:org:" + quota_digest(organization), quota_digest(user) if team and user else None
+    if user and all(value is None for value in org_fields):
+        return "claude:user:" + quota_digest(user), None
+    return None
 
 
 def _config_directory_matches(directory: object, root: Path) -> bool:

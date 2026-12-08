@@ -1,4 +1,5 @@
 import {get, post, remove} from "../api.js";
+import {showDemo} from "../components/setup-modal.js";
 import {button, copper, errorBox, field, h, pill, primary, run, showError} from "../dom.js";
 import {dateLabel, locale, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
@@ -16,7 +17,8 @@ function general(ctx) {
   return h("form", {class: "card settings-form", onsubmit: event => {
     event.preventDefault();
     void run(save, error, () => ctx.preferences({lang: lang.value, mode: mode.value}));
-  }}, field(t("language"), lang), field(t("mode"), mode), h("div", {class: "row"}, save, lock), error);
+  }}, field(t("language"), lang), field(t("mode"), mode),
+  h("div", {class: "row"}, save, lock, button(t("tryDemo"), showDemo)), error);
 }
 
 function telegram(ctx) {

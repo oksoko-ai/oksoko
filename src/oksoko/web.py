@@ -21,7 +21,7 @@ import time
 import uuid
 import webbrowser
 from collections import Counter, deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
@@ -40,6 +40,7 @@ from oksoko.core import (
     BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, SubtaskSpec,
     WorkerUnavailable, parse_mode_prefix,
 )
+from oksoko.demo import DEMO_STREAM, DemoError, demo_error, run_demo
 from oksoko.git_utils import GitError
 from oksoko.models import (
     Mode, PermissionScope, ProjectRecord, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, utc_now_iso,
@@ -51,6 +52,7 @@ from oksoko.panel_i18n import (
     normalize_language, normalize_ui_mode, translate, translate_service_text,
 )
 from oksoko.platform import UnsafePathError, get_platform
+from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
 from oksoko.store import LeaseConflictError, StoreError
@@ -101,6 +103,7 @@ SIGNIN_PATH = "/api/agents/signin"
 SIGNIN_FLOW_PATH = re.compile(r"/api/agents/signin/([^/]+)(/code)?")
 AGENT_TOGGLE_PATH = re.compile(r"/api/agents/([^/]+)/toggle")
 RUNTIME_SETTINGS_PATH = "/api/settings/runtime"
+DEMO_PATH = "/api/demo/try"
 ADAPTER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 RUNTIME_SETTINGS_BOOL_KEYS = frozenset({
     "auto_failover",
@@ -438,6 +441,17 @@ def _preview_lines(head: bytes, size: int) -> dict[str, Any]:
     return {"binary": False, "truncated": truncated, "lines": lines}
 
 
+def deliverable_preview_payload(item: dict[str, Any]) -> dict[str, Any]:
+    """Shared bounded patch preview for Panel and CLI review."""
+    return {
+        "project_id": item["project_id"], "task_id": _text(item["task_id"]),
+        "manifest_sha256": item["manifest_sha256"], "patch_sha256": item["patch_sha256"],
+        "size_bytes": item["size_bytes"], "limit_bytes": PREVIEW_BYTES, "limit_lines": PREVIEW_LINES,
+        "proof": item["proof"],
+        **_preview_lines(item["head"], item["size_bytes"]),
+    }
+
+
 def _delivery_applied(engine: OksokoEngine, project: ProjectRecord, item: dict[str, Any]) -> bool:
     """Whether an application receipt covers this manifest, matching the store's replay check."""
     events = engine.store.list_events(project_id=project.project_id, event_type="deliverable.applied",
@@ -606,8 +620,8 @@ class PanelJobs:
                 self.engine.refresh_quotas(providers)
             finally:
                 self.quota_refresh.release()
-        snapshots = self.engine.store.list_quota_snapshots()
-        snapshots = {name: snapshots[name] for name in providers if name in snapshots}
+        observations = self.engine.store.list_quota_snapshots()
+        snapshots = {name: observations[name] for name in providers if name in observations}
         now = datetime.now(timezone.utc)
         for name in providers:
             saved = snapshots.get(name)
@@ -618,6 +632,9 @@ class PanelJobs:
                 reading = read_last_reading(self.engine.paths.state_dir, name, profile.auth_profile,
                                             profile.effective_quota_pool, now=now)
                 if reading.windows:
+                    if saved is not None and saved.account_scope.startswith("claude:"):
+                        seat = saved.seat_scope if saved.observed_at == reading.observed_at else None
+                        reading = replace(reading, account_scope=saved.account_scope, seat_scope=seat)
                     snapshots[name] = reading
         summary, skew = summarize_quota_snapshots(snapshots, now=now)
         quotas = [{"name": _text(item["name"]), "status": item["availability"],
@@ -626,7 +643,7 @@ class PanelJobs:
                       for name in sorted(set(providers) - snapshots.keys()))
         result = {"quotas": quotas, "clock_skew_suspected": skew}
         if expert:
-            result["expert"] = self._expert_state(project, providers, snapshots, now)
+            result["expert"] = self._expert_state(project, providers, {**observations, **snapshots}, now)
         return result
 
     def _expert_state(
@@ -637,6 +654,7 @@ class PanelJobs:
         policy = RoutingPolicy(project.routing_policy if project else engine.config.routing_policy)
         enabled = engine._enabled_adapter_names()
         pools = engine._quota_pools_map()
+        families = engine._agent_families_map()
         decision = engine._route(
             initial_selection=True, snapshots=snapshots, allowed_providers=providers,
             available_adapters=enabled, enabled_adapters=enabled,
@@ -648,15 +666,16 @@ class PanelJobs:
         )
         pool_summaries = engine.router.summarize_quota_pools(
             providers=providers, snapshots=snapshots, quota_pools=pools,
-            agent_families=engine._agent_families_map(), now=now,
+            agent_families=families, now=now,
         )
+        aliases = quota_pool_aliases(snapshots, pools, now, families)
         windows_by_pool: dict[str, list[dict[str, Any]]] = {name: [] for name in pool_summaries}
         for name, snapshot in snapshots.items():
-            if not snapshot.is_fresh(now):
+            if name not in providers or not snapshot.is_fresh(now):
                 continue
             groups = snapshot.model_pools or {pools.get(name) or snapshot.effective_quota_pool: snapshot.windows}
             for pool, windows in groups.items():
-                entries = windows_by_pool.setdefault(pool, [])
+                entries = windows_by_pool.setdefault(aliases.get(pool, pool), [])
                 for window in windows:
                     entry = {"name": _text(window.name), "remaining_pct": window.remaining_pct,
                              "reset_at": window.reset_at}
@@ -911,11 +930,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         language = self.headers.get("Accept-Language") if hasattr(self, "headers") else None
         return normalize_language(language)
 
-    def _send(self, status: int, content: bytes, media: str) -> None:
+    def _send_headers(self, status: int, media: str, length: int | None = None) -> None:
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", media)
-        self.send_header("Content-Length", str(len(content)))
+        if length is not None:
+            self.send_header("Content-Length", str(length))
         self.send_header("Connection", "close")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Security-Policy", CSP)
@@ -925,6 +945,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if cookie := getattr(self, "_set_cookie", None):
             self.send_header("Set-Cookie", cookie)
         self.end_headers()
+
+    def _send(self, status: int, content: bytes, media: str) -> None:
+        self._send_headers(status, media, len(content))
         if self.command != "HEAD":
             self.wfile.write(content)
 
@@ -954,7 +977,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         path = self.path.partition("?")[0]
         self._origin = remote_origin if remote_host and hosts[0] == remote_host else self.server.origin
         new_control = (path in ACCESS_PATHS or path.startswith("/api/agents/")
-                       or path.startswith(TELEGRAM_API) or path == RUNTIME_SETTINGS_PATH
+                       or path.startswith(TELEGRAM_API) or path in {RUNTIME_SETTINGS_PATH, DEMO_PATH}
                        or TASK_CONTROL_PATH.fullmatch(path))
         if new_control and (origins or self.command not in {"GET", "HEAD"}) and origins != [self._origin]:
             self._json(403, {"error": translate(self._requested_language(), "error.origin")})
@@ -1036,7 +1059,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         payload = _deliverable_payload(item)
         if payload["verified"]:
             payload["applied"] = _delivery_applied(engine, project, payload)
-        return {"project_id": project.project_id, **payload}
+        return {"project_id": project.project_id, **payload, "proof": item["proof"]}
 
     def _preview_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
         engine = self.server.jobs.engine
@@ -1048,12 +1071,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(404, "error.deliverable_missing") from exc
         except (GitError, OSError, ValueError) as exc:
             raise RequestError(409, "error.deliverable_unverified") from exc
-        return {
-            "project_id": item["project_id"], "task_id": _text(item["task_id"]),
-            "manifest_sha256": item["manifest_sha256"], "patch_sha256": item["patch_sha256"],
-            "size_bytes": item["size_bytes"], "limit_bytes": PREVIEW_BYTES, "limit_lines": PREVIEW_LINES,
-            **_preview_lines(item["head"], item["size_bytes"]),
-        }
+        return deliverable_preview_payload(item)
 
     def _apply_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
         data = self._read_json()
@@ -1661,12 +1679,49 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         engine.registry.enable(name)
         return 200, _runtime_settings_payload(updated)
 
+    def _demo_api(self) -> None:
+        self._method("POST")
+        if self.path != DEMO_PATH:
+            raise RequestError(400, "error.rejected")
+        self._control_body({})
+        if self.headers.get("Accept") != DEMO_STREAM:
+            try:
+                payload = run_demo()
+            except DemoError:
+                self._json(500, demo_error())
+            else:
+                self._json(200, payload)
+            return
+
+        self._send_headers(200, DEMO_STREAM)
+        disconnected = False
+
+        def send(payload: dict[str, Any]) -> None:
+            nonlocal disconnected
+            if disconnected:
+                return
+            try:
+                line = json.dumps(payload, allow_nan=False).replace(self.server.token, "[REDACTED]")
+                self.wfile.write((line + "\n").encode("ascii"))
+                self.wfile.flush()
+            except OSError:
+                disconnected = True
+
+        try:
+            result = run_demo(on_progress=send)
+        except DemoError:
+            result = demo_error()
+        send(result)
+
     def _api(self) -> None:
         lang = self._requested_language()
         try:
             path = self.path.partition("?")[0]
             if path != "/api/access/pair":
                 self._authenticate()
+            if path == DEMO_PATH:
+                self._demo_api()
+                return
             if path in ACCESS_PATHS:
                 self._access_api(path)
                 return

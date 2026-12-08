@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import selectors
@@ -12,7 +11,7 @@ from collections import deque
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from oksoko import __version__
 from oksoko.free_tier import strip_free_tier_credentials
@@ -29,7 +28,7 @@ from oksoko.adapters.base import (
     reported_usage_tokens,
     run_probe_cmd,
 )
-from oksoko.adapters.context import NativeContext
+from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import codex_billing
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.models import (
@@ -43,12 +42,16 @@ from oksoko.models import (
     utc_now_iso,
 )
 from oksoko.platform import get_platform
+from oksoko.proof import recorded_command
 from oksoko.security import sanitize_persisted_text
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
     JsonTerminalOutput, ProcessResult, build_sanitized_env,
 )
 from oksoko.security import validate_option_operand
+
+if TYPE_CHECKING:
+    from oksoko.warm_codex import WarmCodexPool, WarmTurnResult
 
 
 def _has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
@@ -89,6 +92,7 @@ def parse_codex_rate_limits_response(
     *,
     provider: str = "codex",
     quota_pool: str = "openai:default",
+    quota_account: tuple[str, str | None] | None = None,
 ) -> QuotaSnapshot:
     """Parse an official `codex app-server` `account/rateLimits/read` result into a QuotaSnapshot."""
     rl = result.get("rateLimits")
@@ -137,14 +141,23 @@ def parse_codex_rate_limits_response(
         (item for item in permissions if type(item) is bool), None,
     )
     ordinary = permission if type(permission) is bool else None
-    reached_type = rl.get("rateLimitReachedType") or result.get("rateLimitReachedType")
+    reached_types = [obj["rateLimitReachedType"] for obj in (rl, result) if obj.get("rateLimitReachedType")]
+    reached_type = reached_types[0] if reached_types else None
     spend_reached = any(source.get("spendControlReached") is True for source in (rl, result))
     plan_type = rl.get("planType")
     account_ids = [obj.get("accountId") for obj in (result, rl) if obj.get("accountId") is not None]
-    account_scope = "unknown"
-    if (account_ids and all(isinstance(item, str) and item.strip() and item == account_ids[0]
-                            for item in account_ids)):
-        account_scope = "codex:" + hashlib.sha256(account_ids[0].encode("utf-8", errors="surrogatepass")).hexdigest()
+    account = quota_identifier(*account_ids)
+    local_scope, local_seat = quota_account or ("unknown", None)
+    account_scope = "codex:" + quota_digest(account) if account else local_scope
+    seat_scope = local_seat if (account_scope == local_scope and (account or not account_ids)
+                                and plan_type in (None, "team", "business", "enterprise", "edu")) else None
+    has_exhausted_window = any(w.remaining_pct == 0 for w in windows)
+    seat_scoped_denial = bool(seat_scope and not spend_reached and reached_types and all(
+        reason == reached_type and (
+            reason in ("rate_limit_reached", "workspace_member_usage_limit_reached")
+            or (reason == "workspace_owner_credits_depleted" and has_exhausted_window)
+        ) for reason in reached_types
+    ))
     model_ids = [obj[key] for obj in (result, rl) for key in ("modelId", "model")
                  if obj.get(key) is not None]
     model_scope = "default"
@@ -173,6 +186,8 @@ def parse_codex_rate_limits_response(
         source="codex_app_server:account/rateLimits/read",
         confidence=confidence,
         account_scope=account_scope,
+        seat_scope=seat_scope,
+        seat_scoped_denial=seat_scoped_denial,
         model_scope=model_scope,
         quota_pool=quota_pool,
         subscription_plan=plan_type if isinstance(plan_type, str) and plan_type else None,
@@ -251,8 +266,8 @@ def _query_codex_app_server_rate_limits(
                     if not line:
                         continue
                     try:
-                        msg = json.loads(line)
-                    except json.JSONDecodeError:
+                        msg = json.loads(line, object_pairs_hook=unique_provider_json)
+                    except (ValueError, RecursionError):
                         continue
                     if isinstance(msg, dict) and msg.get("id") == target_id:
                         return msg
@@ -318,6 +333,7 @@ class CodexTurnEvidence:
         self.error: str | None = None
         self.session_id: str | None = None
         self.usage_tokens: int | None = None
+        self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
@@ -354,6 +370,10 @@ class CodexTurnEvidence:
                     while self._message_bytes > MAX_RECORD_BYTES or len(self._messages) > 64:
                         self._message_bytes -= len(self._messages.popleft())
                         self._dropped_messages = True
+            if isinstance(item, dict) and item.get("type") == "command_execution":
+                command = recorded_command(item.get("command"), item.get("exit_code"))
+                if command and item.get("status") in ("completed", "failed"):
+                    self._check_commands.append(command)
         elif kind == "turn.completed":
             self.valid = self.valid and not self.completed and isinstance(event.get("usage"), dict)
             self.usage_tokens = reported_usage_tokens(event.get("usage"))
@@ -387,6 +407,8 @@ class CodexTurnEvidence:
         metadata = {}
         if self.usage_tokens is not None:
             metadata["usage_tokens"] = self.usage_tokens
+        if self._check_commands and self.result()[0]:
+            metadata["check_commands"] = list(self._check_commands)
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
@@ -403,6 +425,27 @@ class CodexAdapter(BaseAdapter):
 
     def __init__(self, *, config_root: Path | None = None) -> None:
         self.config_root = config_root
+
+    def run_warm_turn(
+        self, pool: WarmCodexPool, prompt: str, *, auth_profile: str, project_id: str,
+        workspace_path: Path, permission_scope: PermissionScope, idempotency_key: str,
+        timeout_seconds: float = 60, resume_from: str | None = None,
+        project_root: Path | None = None, expected_state_roots: tuple[Path, Path, Path] | None = None,
+    ) -> WarmTurnResult:
+        """Run an opt-in warm text turn using this adapter's configured auth profile."""
+        from oksoko.warm_codex import WarmCodexBinding, WarmCodexError, validate_warm_scope
+
+        scope = validate_warm_scope(permission_scope)
+        context = self.native_context(
+            workspace_path, project_root=project_root, expected_state_roots=expected_state_roots,
+        )
+        if context is None:
+            raise WarmCodexError("Codex CLI is unavailable for the warm session")
+        binding = WarmCodexBinding(auth_profile, project_id, context.cwd, scope, context.account_context)
+        return pool.run_turn(
+            binding, context, prompt, idempotency_key=idempotency_key,
+            timeout_seconds=timeout_seconds, resume_from=resume_from,
+        )
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -465,10 +508,13 @@ class CodexAdapter(BaseAdapter):
             context=context,
         )
         if payload is not None:
+            if context is not None:
+                context.verify()
             return parse_codex_rate_limits_response(
                 payload,
                 provider=self.name,
                 quota_pool=self.default_profile().effective_quota_pool,
+                quota_account=context.codex_quota_account if context is not None else None,
             )
 
         return QuotaSnapshot(
@@ -615,6 +661,8 @@ class CodexAdapter(BaseAdapter):
         evidence_text = terminal_error or f"{proc.stderr}\n{output_text}"
         retry_after = extract_retry_after_seconds(evidence_text) if err_kind == ErrorKind.QUOTA_EXHAUSTED else None
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
+        if ok and (checks := summary.metadata.get("check_commands")):
+            metadata["check_commands"] = checks
         if isinstance(message := summary.metadata.get("final_message"), str) and message:
             if ok:
                 metadata["final_message"] = message

@@ -7,7 +7,8 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
-from typing import Any
+from itertools import combinations
+from typing import Any, Iterator
 
 from oksoko.adapters.base import AdapterCapabilities
 from oksoko.config import GlobalConfig
@@ -23,7 +24,7 @@ from oksoko.models import (
 )
 
 
-def quota_identity(snapshot: QuotaSnapshot) -> tuple[str, str, str, str, str] | None:
+def quota_identity(snapshot: QuotaSnapshot) -> tuple[str, str, str, str, str, str | None] | None:
     """Return an explicit account and registered profile scope suitable for recovery."""
     account = snapshot.account_scope
     if (
@@ -31,7 +32,8 @@ def quota_identity(snapshot: QuotaSnapshot) -> tuple[str, str, str, str, str] | 
         or (snapshot.source.startswith("codex_app_server:") and not account.startswith("codex:"))
     ):
         return None
-    return (snapshot.provider, snapshot.auth_profile, account, snapshot.model_scope, snapshot.effective_quota_pool)
+    return (snapshot.provider, snapshot.auth_profile, account, snapshot.model_scope,
+            snapshot.effective_quota_pool, snapshot.seat_scope)
 
 
 def _quota_hold(snapshot: QuotaSnapshot) -> bool:
@@ -51,29 +53,78 @@ def observed_account(snapshot: QuotaSnapshot | None) -> str | None:
     return snapshot.account_scope
 
 
-def _account_pool_aliases(
+def _pool_readings(
+    snapshots: dict[str, QuotaSnapshot], pools: dict[str, str], now: datetime,
+) -> Iterator[tuple[str, str, QuotaSnapshot]]:
+    for name, snapshot in snapshots.items():
+        yield name, pools.get(name) or snapshot.effective_quota_pool, snapshot
+        if snapshot.source != "agy /usage" or snapshot.confidence != "high" or not snapshot.is_fresh(now):
+            continue
+        for pool, windows in snapshot.model_pools.items():
+            if pool != snapshot.effective_quota_pool and windows:
+                availability = (Availability.EXHAUSTED if any(w.remaining_pct == 0 for w in windows)
+                                else Availability.AVAILABLE)
+                yield name, pool, replace(snapshot, quota_pool=pool, windows=windows, availability=availability)
+
+
+def _independent_seat_windows(left: QuotaSnapshot, right: QuotaSnapshot, now: datetime) -> bool:
+    if (not left.seat_scope or not right.seat_scope or left.seat_scope == right.seat_scope
+            or (left.has_provider_denial and not left.seat_scoped_denial)
+            or (right.has_provider_denial and not right.seat_scoped_denial)
+            or not left.is_fresh(now) or not right.is_fresh(now)):
+        return False
+
+    def active_resets(snapshot: QuotaSnapshot) -> dict[str, datetime]:
+        counts = Counter(window.name for window in snapshot.windows)
+        return {
+            window.name: reset for window in snapshot.windows
+            if counts[window.name] == 1 and type(window.remaining_pct) in (int, float)
+            and 0 <= window.remaining_pct <= 100
+            and (reset := parse_iso(window.reset_at)) is not None and reset > now
+        }
+
+    a, b = active_resets(left), active_resets(right)
+    independent = {name for name in a.keys() & b.keys() if abs(a[name] - b[name]) > timedelta(minutes=1)}
+    # A denial with no attributable exhausted window is ambiguous. A distinct weekly
+    # reset also cannot isolate an exhaustion in a potentially shared five-hour window.
+    for snapshot in (left, right):
+        exhausted = {window.name for window in snapshot.windows if window.remaining_pct == 0}
+        if snapshot.availability == Availability.EXHAUSTED and not exhausted:
+            return False
+        if exhausted - independent:
+            return False
+    return bool(independent)
+
+
+def quota_pool_aliases(
     snapshots: dict[str, QuotaSnapshot], pools: dict[str, str], now: datetime,
     agent_families: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Coalesce configured pools within one agent family that share an observed account."""
     links: dict[str, str] = {}
-    accounts: dict[tuple[str, str], str] = {}
+    accounts: dict[tuple[str, str, str], list[tuple[str, QuotaSnapshot]]] = {}
 
     def root(pool: str) -> str:
         while pool in links:
             pool = links[pool]
         return pool
 
-    for name, snap in snapshots.items():
+    for name, pool, snap in _pool_readings(snapshots, pools, now):
         account = observed_account(snap)
         if account is None or not _admission_observation(snap, now):
             continue
-        pool = pools.get(name, snap.effective_quota_pool)
         family = (agent_families or {}).get(name) or pool.partition(":")[0]
-        key = (family, account)
-        source, peer = sorted((root(pool), root(accounts.setdefault(key, pool))))
-        if source != peer:
-            links[peer] = source
+        # Antigravity's model groups have independent counters within every account.
+        group = ""
+        if family == "agy" and snap.effective_quota_pool in snap.model_pools:
+            group = snap.effective_quota_pool.split(":", 2)[-1]
+        key = (family, account, group)
+        accounts.setdefault(key, []).append((pool, snap.statusline_at(now)))
+    for members in accounts.values():
+        for (pool, snap), (other_pool, other) in combinations(members, 2):
+            source, peer = sorted((root(pool), root(other_pool)))
+            if source != peer and not _independent_seat_windows(snap, other, now):
+                links[peer] = source
     return {pool: root(pool) for pool in links}
 
 
@@ -142,6 +193,11 @@ def merge_quota_observation(
     if current.source.startswith("claude_statusline"):
         # The latest file read or discovery failure supersedes passive data.
         if probed.source.startswith("claude_statusline") or probed.source in ("discovery", "adapter_fault_isolated"):
+            if (probed.source == "claude_statusline" and current.observed_at == probed.observed_at
+                    and current.account_scope.startswith("claude:")
+                    and (current.account_scope, current.seat_scope) != (probed.account_scope, probed.seat_scope)):
+                # A profile can reauthenticate while its previous session's reading is still on disk.
+                return replace(probed, account_scope=current.account_scope, seat_scope=None)
             return probed
         if probed.source == "runtime_error_signal" and probed.availability == Availability.EXHAUSTED:
             return probed
@@ -161,7 +217,6 @@ def merge_quota_observation(
             and not (current.source == "discovery" and probed.source == "claude_statusline")):
         return current
     if probed.source == "agy /usage" and not current.has_provider_denial:
-        # Antigravity reports group counters but exposes no stable native account ID.
         # Match holds by auth profile and group, or by the requested model when its group is unknown.
         if not _quota_hold(current):
             return probed
@@ -171,6 +226,9 @@ def merge_quota_observation(
                       else current.model_scope == probed.model_scope)
         if current.auth_profile != probed.auth_profile or not same_scope:
             return probed
+        if ((observed_account(current) and observed_account(current) != observed_account(probed))
+                or (current.seat_scope and current.seat_scope != probed.seat_scope)):
+            return current
         if probed.availability == Availability.EXHAUSTED:
             return probed
         resets = [parse_iso(window.reset_at) for window in current.windows if window.remaining_pct == 0]
@@ -182,7 +240,10 @@ def merge_quota_observation(
             return probed
         return current
     if _quota_hold(current):
-        same_identity = quota_identity(current) is not None and quota_identity(current) == quota_identity(probed)
+        identity, new_identity = quota_identity(current), quota_identity(probed)
+        same_identity = identity is not None and new_identity is not None and (
+            identity == new_identity or (identity[-1] is None and identity[:-1] == new_identity[:-1])
+        )
         same_source = current.source == probed.source
         if probed.has_provider_denial:
             if current.has_provider_denial:
@@ -191,8 +252,8 @@ def merge_quota_observation(
                 return probed
             # Preserve the prior hold's scope and the provider prohibition when
             # a single profile has conflicting identities.
-            return replace(current, account_scope="unknown", ordinary_usage_allowed=False,
-                           provider_denied=True)
+            return replace(current, account_scope="unknown", seat_scope=None, seat_scoped_denial=False,
+                           ordinary_usage_allowed=False, provider_denied=True)
         if probed.availability == Availability.EXHAUSTED:
             if (same_identity and not current.has_provider_denial
                     and current.source.startswith("codex_app_server:") and current.bottleneck_remaining_pct() == 0
@@ -245,11 +306,10 @@ class QuotaRouter:
                        active_windows_only: bool = False) -> tuple[set[str], dict[str, float]]:
         exhausted: set[str] = set()
         capacity: dict[str, float] = {}
-        for provider, snap in snapshots.items():
+        for _, base_pool, snap in _pool_readings(snapshots, pool_map, now):
             snap = snap.statusline_at(now)
             if not _admission_observation(snap, now):
                 continue
-            base_pool = pool_map.get(provider) or snap.effective_quota_pool
             pool = aliases.get(base_pool, base_pool)
             if _quota_hold(snap):
                 reported_pool = snap.effective_quota_pool
@@ -308,12 +368,23 @@ class QuotaRouter:
         """Deduplicate shared quota pools so sibling profiles never double-count capacity."""
         ref_now = now or datetime.now(timezone.utc)
         pool_map = quota_pools or {}
-        aliases = _account_pool_aliases(snapshots, pool_map, ref_now, agent_families)
-        exhausted_pools, _ = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
+        aliases = quota_pool_aliases(snapshots, pool_map, ref_now, agent_families)
+        exhausted_pools, capacity = self._pool_capacity(snapshots, pool_map, aliases, ref_now)
         pools: dict[str, dict[str, Any]] = {}
         codex_observations: dict[str, dict[str, QuotaSnapshot]] = {}
         if visible_profiles is None:
             visible_profiles = set(providers)
+
+        def pool_entry(pool_id: str) -> dict[str, Any]:
+            return pools.setdefault(pool_id, {
+                "quota_pool": pool_id,
+                "members": [],
+                "availability": Availability.UNKNOWN.value,
+                "bottleneck_remaining_pct": None,
+                "fresh": False,
+                "independent_capacity_units": 1,
+            })
+
         for prov in providers:
             snap = snapshots.get(prov)
             if snap is not None:
@@ -323,17 +394,7 @@ class QuotaRouter:
                 or (snap.effective_quota_pool if snap else f"{prov}:default")
             )
             pool_id = aliases.get(base_pool, base_pool)
-            entry = pools.setdefault(
-                pool_id,
-                {
-                    "quota_pool": pool_id,
-                    "members": [],
-                    "availability": Availability.UNKNOWN.value,
-                    "bottleneck_remaining_pct": None,
-                    "fresh": False,
-                    "independent_capacity_units": 1,
-                },
-            )
+            entry = pool_entry(pool_id)
             entry["members"].append(prov)
             if snap is None or not _admission_observation(snap, ref_now):
                 continue
@@ -367,10 +428,21 @@ class QuotaRouter:
                 if raw is not None:
                     cur = entry["bottleneck_remaining_pct"]
                     entry["bottleneck_remaining_pct"] = raw if cur is None else min(cur, raw)
+        for prov, base_pool, snap in _pool_readings(snapshots, pool_map, ref_now):
+            if prov not in visible_profiles or base_pool not in snap.model_pools:
+                continue
+            entry = pool_entry(aliases.get(base_pool, base_pool))
+            if prov not in entry["members"]:
+                entry["members"].append(prov)
         for pool_id, entry in pools.items():
             if pool_id in exhausted_pools:
                 entry["availability"] = Availability.EXHAUSTED.value
                 entry["bottleneck_remaining_pct"] = 0.0
+            elif pool_id in capacity:
+                entry["bottleneck_remaining_pct"] = capacity[pool_id]
+                if entry["availability"] == Availability.UNKNOWN.value:
+                    entry["availability"] = Availability.AVAILABLE.value
+                entry["fresh"] = True
             if pool_id in codex_observations:
                 conflicts = _codex_conflict_windows(codex_observations[pool_id], ref_now, visible_profiles)
                 if conflicts:
@@ -403,7 +475,7 @@ class QuotaRouter:
             observations[provider] = snapshot
         own = observations.get(provider)
         pool = pool_map.get(provider) or (own.effective_quota_pool if own else f"{provider}:default")
-        aliases = _account_pool_aliases(observations, pool_map, ref_now, agent_families)
+        aliases = quota_pool_aliases(observations, pool_map, ref_now, agent_families)
         pool = aliases.get(pool, pool)
         reserve = self.effective_reserve_pct(provider, project_reserves)
         exhausted, capacity = self._pool_capacity(
@@ -504,7 +576,7 @@ class QuotaRouter:
         loads = active_loads or {}
         excluded = exclude_providers or set()
         pool_map = quota_pools or {}
-        aliases = _account_pool_aliases(snapshots, pool_map, ref_now, agent_families)
+        aliases = quota_pool_aliases(snapshots, pool_map, ref_now, agent_families)
         excluded_pools = {aliases.get(pool, pool) for pool in (exclude_quota_pools or ())}
         caps_map = capabilities_map or {}
         req_caps = required_capabilities or set()

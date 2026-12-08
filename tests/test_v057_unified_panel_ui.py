@@ -6,7 +6,10 @@ import subprocess
 import unittest
 from pathlib import Path
 
-import test_v057_auth_flow_and_api as panel_fixture
+if __package__:
+    from . import test_v057_auth_flow_and_api as panel_fixture
+else:
+    import test_v057_auth_flow_and_api as panel_fixture
 from oksoko.ui.assets import ASSET_PATHS, detect_default_language, load_asset, render_index_html
 from oksoko.web import PanelServer
 from oksoko.web_theme import THEME_CSS

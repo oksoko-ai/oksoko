@@ -23,7 +23,9 @@ from oksoko.adapters.base import (
     prelaunch_denial_metadata,
     run_probe_cmd,
 )
-from oksoko.adapters.context import NativeContext, ProviderContextError
+from oksoko.adapters.context import (
+    NativeContext, ProviderContextError, quota_digest, quota_identifier, unique_provider_json,
+)
 from oksoko.billing import BillingEvidence
 from oksoko.models import (
     AgentProfile, Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaSnapshot, QuotaWindow,
@@ -47,6 +49,18 @@ class AgyDiscovery(AdapterDiscovery):
 
 CATALOG_TTL_SECONDS = 3600
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _usage_quota_account(data: dict[str, Any]) -> tuple[str, str | None] | None:
+    """Use explicit identity metadata only when included in the native usage response."""
+    workspace_fields = (data.get("workspace_id"), data.get("organization_id"))
+    workspace = quota_identifier(*workspace_fields)
+    user = quota_identifier(data.get("user_id"))
+    if workspace:
+        return "agy:workspace:" + quota_digest(workspace), quota_digest(user) if user else None
+    if all(value is None for value in workspace_fields) and (account := quota_identifier(data.get("account_id"))):
+        return "agy:account:" + quota_digest(account), None
+    return None
 
 
 class AgyAdapter(BaseAdapter):
@@ -102,7 +116,7 @@ class AgyAdapter(BaseAdapter):
         )
         if rc == 0:
             try:
-                result = json.loads(stdout)
+                result = json.loads(stdout, object_pairs_hook=unique_provider_json)
                 if result["status"] == "SUCCESS" and result["command"]["name"] == command:
                     data = result["command"]["data"]
                     if isinstance(data, dict):
@@ -210,6 +224,7 @@ class AgyAdapter(BaseAdapter):
             "Antigravity subscription" if authenticated else None, self.capabilities(),
             notes=billing.summary, healthy=version is not None, billing=billing,
             prelaunch_diagnostic=diagnostic, groups=groups,
+            quota_account=_usage_quota_account(usage) if authenticated else None,
         )
 
     def model_catalog(self) -> tuple[ModelOption, ...]:
@@ -269,6 +284,8 @@ class AgyAdapter(BaseAdapter):
     def _snapshot(
         self, groups: tuple[UsageGroup, ...], model: str | None, profile: AgentProfile,
         catalog: Callable[[], tuple[tuple[str, str], ...]] | None = None,
+        *,
+        quota_account: tuple[str, str | None] | None = None,
     ) -> QuotaSnapshot:
         # The CLI lists names after the description's label. Compare complete names.
         def normalize(value: str) -> str:
@@ -312,6 +329,7 @@ class AgyAdapter(BaseAdapter):
         zeros = [w for w in windows if w.remaining_pct == 0] if known else []
         resets = [reset for w in zeros if (reset := parse_iso(w.reset_at)) is not None and reset > now]
         retry = math.ceil((max(resets) - now).total_seconds()) if len(resets) == len(zeros) and resets else None
+        account_scope, seat_scope = quota_account or ("default", None)
         return QuotaSnapshot(
             self.name, Availability.EXHAUSTED if zeros else Availability.AVAILABLE if known and windows
             else Availability.UNKNOWN,
@@ -319,6 +337,7 @@ class AgyAdapter(BaseAdapter):
             model_scope=model or profile.model,
             quota_pool=pool_id(group) if group else profile.effective_quota_pool,
             auth_profile=profile.auth_profile, quota_model=self.quota_model,
+            account_scope=account_scope, seat_scope=seat_scope,
             windows=windows if known else (), retry_after_seconds=retry,
             model_pools={pool_id(g): g.windows for g in groups},
         )
@@ -334,6 +353,7 @@ class AgyAdapter(BaseAdapter):
             snapshot = self._snapshot(
                 discovery.groups, request.model, self.default_profile(),
                 (lambda: self._catalog(context)) if context is not None else None,
+                quota_account=discovery.quota_account,
             )
         except ProviderContextError as exc:
             # The catalog probe re-verifies the context; a change since discovery denies the launch.
@@ -366,7 +386,8 @@ class AgyAdapter(BaseAdapter):
             return QuotaSnapshot(self.name, Availability.AUTH_REQUIRED, source="agy /usage",
                                  model_scope=profile.model,
                                  error_message="Antigravity usage could not be verified")
-        return self._snapshot(groups, profile.model, profile, lambda: self._catalog(context))
+        return self._snapshot(groups, profile.model, profile, lambda: self._catalog(context),
+                              quota_account=_usage_quota_account(data))
 
     def stdout_observer(self) -> BoundedJsonObserver:
         return BoundedJsonObserver("agy")

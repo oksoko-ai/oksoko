@@ -94,18 +94,38 @@ function addProject(ctx, hasProjects) {
   });
 }
 
+function handoffCard(card, task) {
+  const facts = [
+    [t("handoffStopped"), card.stop_reason],
+    [t("handoffQualified"), card.qualification_reason],
+    [t("handoffCheckpoint"), card.checkpoint_id],
+    [t("handoffReset"), [card.reset_at && dateLabel(card.reset_at), t(card.reset_timing_source)].filter(Boolean).join(" · ")],
+    [t("handoffUsage"), card.usage],
+    [t("handoffCost"), card.cost],
+  ];
+  return h("article", {class: "card stack tight"},
+    h("div", {class: "row between"}, h("strong", {class: "wrap"}, card.stopped_provider, " → ", card.successor_provider),
+      h("span", {class: "muted"}, dateLabel(card.timestamp))),
+    card.task_id !== task && h("span", {class: "muted wrap"}, card.task_id),
+    facts.filter(([, value]) => value != null).map(([label, value]) =>
+      h("p", {class: "wrap"}, h("span", {class: "muted"}, label), " · ", value)));
+}
+
 function trace(project, task) {
   const content = h("div", {class: "stack"}, t("loading"));
   const dialog = showDialog(t("trace"), content);
   void get(pathFor(project) + "/tasks/" + encodeURIComponent(task) + "/trace").then(data => {
     if (!dialog.open) return;
-    content.replaceChildren(h("ol", {class: "stack tight"}, data.entries.map(entry => {
+    const entries = h("ol", {class: "stack tight"}, data.entries.map(entry => {
       const label = labels[entry.kind]?.[locale.lang === "tr" ? 1 : 0] ?? entry.kind;
       const details = entry.data;
       return h("li", null, h("details", null,
         h("summary", null, dateLabel(entry.timestamp), " · ", label, " · ", details.provider || details.status || entry.role),
         h("pre", {class: "wrap"}, JSON.stringify(details, null, 2))));
-    })));
+    }));
+    const cards = data.handoff_cards ?? [];
+    content.replaceChildren(...(cards.length ? [h("section", {class: "stack tight"},
+      h("h3", null, t("handoffCards")), cards.map(card => handoffCard(card, task)))] : []), entries);
   }).catch(problem => {
     if (dialog.open) content.textContent = problem.message;
   });
@@ -142,6 +162,20 @@ function jobCard(ctx, project, job) {
       ["pending", "paused_quota", "blocked", "leased", "running"].includes(job.status) && action("resume")), error);
 }
 
+function proofSummary(proof) {
+  const labels = {test: "proofTests", build: "proofBuild", lint: "proofLint"};
+  const tones = {verified: "ok", contradicted: "danger", unverified: "warn"};
+  return h("section", {class: "card stack tight"}, h("h3", null, t("proof")),
+    proof?.claims.length ? h("ul", {class: "stack tight"}, proof.claims.map(claim =>
+      h("li", null, h("div", {class: "row"}, h("strong", null, t(labels[claim.kind]), " · ", t(claim.claimed)),
+        pill(t(claim.status), tones[claim.status])),
+      claim.evidence.map(ref => h("p", {class: "muted wrap"},
+        t(ref.source === "acceptance" ? "proofAcceptance" : "proofAttempt"),
+        " · ", ref.report_sha256 ? h("span", {title: ref.report_sha256}, ref.report_sha256.slice(0, 12)) : ref.attempt_id,
+        " #", ref.check_index, " · ", t("proofExit", {code: ref.exit_code}))))))
+      : h("p", {class: "muted"}, t("proofNoClaims")));
+}
+
 function deliveryPreview(ctx, project, item) {
   const endpoint = pathFor(project) + "/deliverables/" + encodeURIComponent(item.task_id);
   const content = h("div", {class: "stack"}, t("loading"));
@@ -165,7 +199,7 @@ function deliveryPreview(ctx, project, item) {
     const diff = h("pre", {class: "diff", tabindex: "0", "aria-label": t("preview")}, h("code", null,
       preview.lines.map(line => h("span", {class: kinds.has(line.kind) ? "diff-" + line.kind : ""},
         line.text, line.clipped ? "…" : ""))));
-    content.replaceChildren(preview.binary ? h("p", null, t("binaryDiff")) : diff,
+    content.replaceChildren(proofSummary(preview.proof), preview.binary ? h("p", null, t("binaryDiff")) : diff,
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")), error,
         !item.applied && apply].filter(Boolean));
   }).catch(problem => {

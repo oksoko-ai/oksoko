@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import stat
+import unicodedata
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from uuid import uuid4
 
 from oksoko.memory import MemoryConflictError
+from oksoko.models import utc_now_iso
 from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.security import SecurityError, redact_data
 
 MEMORY_LAYERS = ("personal", "workspace", "conversation", "operational")
 EDITABLE_MEMORY_LAYERS = ("personal", "workspace")
+WORKSPACE_MEMORY_LAYERS = ("workspace", "conversation", "operational")
+MEMORY_REVIEW_ACTIONS = ("keep_left", "keep_right", "keep_both", "dismiss")
+MEMORY_CONFLICT_STATUSES = ("pending", "resolved", "dismissed", "all")
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
     layer TEXT NOT NULL,
@@ -28,6 +36,28 @@ CREATE TABLE IF NOT EXISTS entries (
            (layer = 'workspace' AND workspace_id <> ''))
 )
 """
+_CONFLICT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_conflicts (
+    conflict_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    left_id TEXT NOT NULL,
+    left_version TEXT NOT NULL,
+    right_id TEXT NOT NULL,
+    right_version TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at TEXT NOT NULL,
+    action TEXT,
+    reviewed_by TEXT,
+    reviewed_at TEXT,
+    UNIQUE (project_id, left_id, left_version, right_id, right_version)
+)
+"""
+_SCAN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_conflict_scans (project_id TEXT PRIMARY KEY)
+"""
+_WORD = re.compile(r"[^\W_]+")
+_FTS_OPERATOR = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b")
 
 
 def redact_memory_entries(entries: list[dict]) -> list[dict]:
@@ -36,6 +66,114 @@ def redact_memory_entries(entries: list[dict]) -> list[dict]:
         if "version" in entry else entry
         for entry in entries
     ])
+
+
+def _normalize(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _tokens(text: str) -> list[str]:
+    return _WORD.findall(_normalize(text))
+
+
+def _fts_matches(db: sqlite3.Connection, terms: tuple[str, ...], rows: list[tuple]) -> list[int]:
+    # All terms are normalized and space-delimited before SQLite tokenizes them.
+    db.execute("CREATE VIRTUAL TABLE temp.memory_fts USING fts5(words, tokenize='ascii')")
+    db.executemany("INSERT INTO memory_fts(rowid, words) VALUES (?, ?)", ((r[0], r[1]) for r in rows))
+    expression = " AND ".join(f'"{term}"' for term in terms)
+    return [row[0] for row in db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?", (expression,))]
+
+
+def _literal_matches(db: sqlite3.Connection, terms: tuple[str, ...], literal: str,
+                     rows: list[tuple]) -> list[int]:
+    db.execute("CREATE TEMP TABLE memory_search (id INTEGER PRIMARY KEY, words TEXT, body TEXT)")
+    db.executemany("INSERT INTO memory_search VALUES (?, ?, ?)", rows)
+    if terms:
+        where = " AND ".join("instr(' ' || words || ' ', ?) > 0" for _ in terms)
+        parameters = tuple(f" {term} " for term in terms)
+    else:
+        where, parameters = "instr(body, ?) > 0", (literal,)
+    return [row[0] for row in db.execute(f"SELECT id FROM memory_search WHERE {where}", parameters)]
+
+
+def _snippet(body: str, terms: tuple[str, ...], literal: str, length: int = 240) -> str:
+    if terms:
+        start = next((match.start() for match in _WORD.finditer(body)
+                      if _normalize(match.group()) in terms), 0)
+    else:
+        start = _normalize(body).find(literal)
+    left = min(max(0, start - length // 4), max(0, len(body) - length))
+    right = left + length
+    return ("…" if left else "") + body[left:right] + ("…" if right < len(body) else "")
+
+
+def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], query: str) -> list[dict]:
+    """Search one project's redacted projections in an ephemeral SQLite index."""
+    if not query.strip() or len(query) > 512 or "\x00" in query:
+        raise ValueError("Memory search requires 1–512 characters without NUL bytes")
+    literal = _normalize(query.strip())
+    terms = tuple(dict.fromkeys(_tokens(literal)))
+    documents = []
+    for layer in WORKSPACE_MEMORY_LAYERS:
+        for entry in redact_memory_entries(layers.get(layer, [])):
+            entry_id = entry["id"]
+            if layer == "workspace" and "version" in entry:
+                provenance, source_ref = "owner_entry", f"memory.db:workspace:{entry_id}"
+            elif layer == "workspace" and entry_id == "devam.md":
+                provenance = "project_notes"
+                source_ref = entry_id
+            elif layer == "workspace":
+                provenance, source_ref = "published_checkpoint", entry_id
+            elif layer == "conversation":
+                provenance, source_ref = "workspace_chat", f"conversation:{entry_id}"
+            else:
+                provenance, source_ref = "runtime_state", f"operational:{entry_id}"
+            body = entry["value"] if "value" in entry else json.dumps(
+                {key: value for key, value in entry.items() if key != "id"}, ensure_ascii=False, sort_keys=True,
+            )
+            documents.append((layer, entry_id, provenance, source_ref, body))
+
+    rows = [(index, " ".join(_tokens(f"{entry_id} {body}")), _normalize(f"{entry_id} {body}"))
+            for index, (_, entry_id, _, _, body) in enumerate(documents)]
+    plain_query = not _FTS_OPERATOR.search(query) and all(char.isalnum() or char.isspace() for char in literal)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("PRAGMA temp_store = MEMORY")
+        if terms and plain_query:
+            try:
+                matches = _fts_matches(db, terms, rows)
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "no such module: fts5":
+                    raise
+                matches = _literal_matches(db, terms, literal, rows)
+        else:
+            matches = _literal_matches(db, terms, literal, rows)
+
+    results = []
+    for index in matches:
+        layer, entry_id, provenance, source_ref, body = documents[index]
+        counts = Counter(rows[index][1].split())
+        rank = sum(counts[term] for term in terms) if terms else rows[index][2].count(literal)
+        results.append(dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
+                            provenance=provenance, snippet=_snippet(body, terms, literal), advisory_rank=rank))
+    return sorted(results, key=lambda row: (-row["advisory_rank"], row["layer"], row["entry_id"]))
+
+
+def _describe_claim(entry: dict) -> tuple[str, str, set[str]]:
+    value = " ".join(_normalize(entry["value"]).split())
+    return "".join(_tokens(entry["id"])), value, set(_tokens(value))
+
+
+def _conflict_reason(left: tuple, right: tuple) -> str | None:
+    left_key, left_value, left_words = left
+    right_key, right_value, right_words = right
+    if left_value and left_value == right_value:
+        return "duplicate_value"
+    if left_key and left_key == right_key:
+        return "matching_key"
+    common = len(left_words & right_words)
+    if common >= 3 and common * 3 >= 2 * len(left_words | right_words):
+        return "lexical_overlap"
+    return None
 
 
 class PrivateMemoryStore:
@@ -115,6 +253,13 @@ class PrivateMemoryStore:
                 )
             if result.rowcount != 1:
                 raise MemoryConflictError("Memory version mismatch. Read the entry in this scope before updating it.")
+            if layer == "workspace" and not self._initialize_conflicts(db, workspace_id):
+                entry = {"id": entry_id, "value": value, "version": version}
+                claim = _describe_claim(entry)
+                for other in self._workspace_entries(db, workspace_id):
+                    if other["id"] != entry_id:
+                        self._queue_conflict(db, workspace_id, entry, other,
+                                             _conflict_reason(claim, _describe_claim(other)))
         return {"id": entry_id, "value": value, "version": version}
 
     def delete(self, layer: str, workspace_id: str, entry_id: str) -> bool:
@@ -124,3 +269,118 @@ class PrivateMemoryStore:
                 (layer, workspace_id, entry_id),
             )
             return result.rowcount == 1
+
+    @staticmethod
+    def _workspace_entries(db: sqlite3.Connection, project_id: str) -> list[dict]:
+        rows = db.execute(
+            "SELECT id, value, version FROM entries WHERE layer = 'workspace' AND workspace_id = ? ORDER BY id",
+            (project_id,),
+        )
+        return [dict(row) for row in rows]
+
+    @staticmethod
+    def _queue_conflict(db: sqlite3.Connection, project_id: str, first: dict, second: dict,
+                        reason: str | None) -> None:
+        if reason is None:
+            return
+        left, right = sorted((first, second), key=lambda entry: entry["id"])
+        db.execute(
+            "INSERT INTO memory_conflicts (conflict_id, project_id, left_id, left_version, right_id, "
+            "right_version, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (project_id, left_id, left_version, right_id, right_version) DO NOTHING",
+            (f"mc-{uuid4().hex}", project_id, left["id"], left["version"], right["id"], right["version"],
+             reason, utc_now_iso()),
+        )
+
+    @staticmethod
+    def _conflicts_initialized(db: sqlite3.Connection, project_id: str) -> bool:
+        return bool(db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'memory_conflict_scans'").fetchone()
+                    and db.execute("SELECT 1 FROM memory_conflict_scans WHERE project_id = ?",
+                                   (project_id,)).fetchone())
+
+    def _initialize_conflicts(self, db: sqlite3.Connection, project_id: str) -> bool:
+        """Scan legacy entries once per workspace, while holding the write transaction."""
+        if self._conflicts_initialized(db, project_id):
+            return False
+        db.execute(_CONFLICT_SCHEMA)
+        db.execute(_SCAN_SCHEMA)
+        claims = [(entry, _describe_claim(entry)) for entry in self._workspace_entries(db, project_id)]
+        for index, (right, right_claim) in enumerate(claims):
+            for previous in range(index):
+                left, left_claim = claims[previous]
+                self._queue_conflict(db, project_id, left, right, _conflict_reason(left_claim, right_claim))
+        db.execute("INSERT INTO memory_conflict_scans VALUES (?)", (project_id,))
+        return True
+
+    def list_conflicts(self, project_id: str, *, status: str = "pending") -> list[dict]:
+        if status not in MEMORY_CONFLICT_STATUSES:
+            raise ValueError("Unknown memory conflict status")
+        with self._database() as db:
+            if db is None:
+                return []
+            if self._conflicts_initialized(db, project_id):
+                return self._read_conflicts(db, project_id, status)
+            if self.read_only or db.execute(
+                "SELECT 1 FROM entries WHERE layer = 'workspace' AND workspace_id = ? LIMIT 1 OFFSET 1",
+                (project_id,),
+            ).fetchone() is None:
+                return []
+        with self._database(write=True) as db:
+            self._initialize_conflicts(db, project_id)
+            return self._read_conflicts(db, project_id, status)
+
+    @staticmethod
+    def _read_conflicts(db: sqlite3.Connection, project_id: str, status: str) -> list[dict]:
+        return [{**dict(row), "stale": bool(row["stale"])} for row in db.execute(
+            """
+            SELECT c.*, (c.status = 'pending' AND (l.version IS NULL OR r.version IS NULL)) AS stale
+            FROM memory_conflicts c
+            LEFT JOIN entries l ON l.layer = 'workspace' AND l.workspace_id = c.project_id
+                AND l.id = c.left_id AND l.version = c.left_version
+            LEFT JOIN entries r ON r.layer = 'workspace' AND r.workspace_id = c.project_id
+                AND r.id = c.right_id AND r.version = c.right_version
+            WHERE c.project_id = ? AND (? = 'all' OR c.status = ?)
+            ORDER BY c.rowid
+            """, (project_id, status, status),
+        )]
+
+    def resolve_conflict(self, project_id: str, conflict_id: str, action: str) -> dict:
+        if action not in MEMORY_REVIEW_ACTIONS:
+            raise ValueError("Unknown memory conflict review action")
+        with self._database(write=True) as db:
+            if not self._conflicts_initialized(db, project_id):
+                raise KeyError("Memory conflict not found in this workspace")
+            row = db.execute(
+                "SELECT * FROM memory_conflicts WHERE project_id = ? AND conflict_id = ?",
+                (project_id, conflict_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError("Memory conflict not found in this workspace")
+            if row["status"] != "pending":
+                raise MemoryConflictError("Memory conflict has already been reviewed")
+            if action in ("keep_left", "keep_right"):
+                self._keep_one(db, project_id, row, action)
+            status = "dismissed" if action == "dismiss" else "resolved"
+            reviewed_at = utc_now_iso()
+            db.execute(
+                "UPDATE memory_conflicts SET status = ?, action = ?, reviewed_by = 'owner', reviewed_at = ? "
+                "WHERE project_id = ? AND conflict_id = ?",
+                (status, action, reviewed_at, project_id, conflict_id),
+            )
+            return {**dict(row), "status": status, "action": action, "reviewed_by": "owner",
+                    "reviewed_at": reviewed_at, "stale": False}
+
+    @staticmethod
+    def _keep_one(db: sqlite3.Connection, project_id: str, row: sqlite3.Row, action: str) -> None:
+        keep, remove = ("left", "right") if action == "keep_left" else ("right", "left")
+        result = db.execute(
+            """
+            DELETE FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ? AND version = ?
+            AND EXISTS (SELECT 1 FROM entries WHERE layer = 'workspace' AND workspace_id = ?
+                        AND id = ? AND version = ?)
+            """,
+            (project_id, row[f"{remove}_id"], row[f"{remove}_version"],
+             project_id, row[f"{keep}_id"], row[f"{keep}_version"]),
+        )
+        if result.rowcount != 1:
+            raise MemoryConflictError("Memory entries changed since this conflict was queued")

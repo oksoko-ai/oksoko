@@ -2,6 +2,21 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.8]
+
+- **Per-Seat Quota Pool Separation (Codex, Claude, Antigravity):**
+  - Distinguish independent Team/Business seats sharing an organization/workspace account ID via hashed `seat_scope` and independent active quota window resets (`_independent_seat_windows()`), including seat-scoped handling of `workspace_owner_credits_depleted` when the seat's own window is exhausted (`spendControlReached=False`), while keeping fail-closed merging whenever seat independence cannot be proven (`tests/test_v058_per_seat_quota_pools.py`).
+- **Quota Handoff Timeline Cards & Proof (Claim vs. Evidence) View:**
+  - Surface structured SQLite failover/handover decisions (`src/oksoko/timeline.py`) in the Panel timeline API and UI (stopped provider, qualification reason, checkpoint, `observed`/`estimated`/`unknown` reset timing, never inventing zeros for unobserved usage/cost).
+  - Add read-only claim-vs-evidence verification (`src/oksoko/proof.py`) classifying final-message test/build/lint claims as `verified`, `contradicted`, or `unverified` alongside delivery review, with digest-bound rerun guards (`tests/test_v058_handoff_cards_and_proof.py`).
+- **Panel-First Offline Demo (`oksoko try`) & Mid-Turn Worker Reports (`oksoko report`):**
+  - Add strictly isolated disposable `FakeAdapter` demo (`src/oksoko/demo.py`, `oksoko try`, `POST /api/demo/try`) demonstrating live progress, simulated quota failover, and digest-bound patch approval without touching real state (`tests/test_v058_offline_demo.py`).
+  - Add attempt-bound, secret-redacted, bounded mid-turn worker reports (`oksoko report` for `checkpoint`, `needs_input`, `stuck`, and advisory-only `done`) with coalesced director notifications (`tests/test_v058_worker_reports.py`).
+- **Warm Codex Pilot, Reviewed Memory Retrieval & Saved Roster Presets:**
+  - Add stdlib JSON-RPC warm `codex app-server` pilot (`src/oksoko/warm_codex.py`) strictly limited to `chat_only`/`read_only` scopes with profile/workspace/account binding, idle process-group reaper, cursor/delta reconstruction, and SQLite `prepared -> submitting -> accepted -> outcome_unknown` replay-blocking continuity receipts (`tests/test_v058_warm_codex_pilot.py`).
+  - Add workspace-scoped `sqlite3` FTS5 (with deterministic fallback) memory retrieval with source references and an owner-reviewed conflict queue (`oksoko memory search|conflicts|resolve`, `tests/test_v058_memory_search_and_conflicts.py`).
+  - Add saved roster presets (`src/oksoko/fleets.py`, `oksoko agents fleet-save|fleet-list|fleet-preview|fleet-remove`) and approval-bound multi-worktree patch comparison from a shared base commit (`tests/test_v058_fleets_and_patch_comparison.py`).
+
 ## [0.5.7]
 
 - **Unified Modern Web Panel & Zero-Terminal Experience:**

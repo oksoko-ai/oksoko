@@ -18,8 +18,9 @@ import stat
 import time
 import uuid
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -104,6 +105,41 @@ class InvalidTransitionError(StoreError):
     """Raised on an illegal task state machine transition."""
 
 
+class ContinuityReplayBlockedError(StoreError):
+    """A turn with this idempotency key cannot be submitted again."""
+
+
+class ContinuityState(StrEnum):
+    PREPARED = "prepared"
+    SUBMITTING = "submitting"
+    ACCEPTED = "accepted"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    RECONCILED = "reconciled"
+
+
+@dataclass(frozen=True)
+class ContinuityReceipt:
+    receipt_id: str
+    state: ContinuityState
+    binding_digest: str = field(repr=False)
+    account_digest: str | None = field(repr=False)
+    thread_id: str | None
+    turn_id: str | None
+    sequence: int
+    updated_at: str
+
+
+_CONTINUITY_TRANSITIONS = {
+    ContinuityState.PREPARED: {ContinuityState.SUBMITTING, ContinuityState.FAILED},
+    ContinuityState.SUBMITTING: {ContinuityState.ACCEPTED, ContinuityState.OUTCOME_UNKNOWN},
+    ContinuityState.ACCEPTED: {
+        ContinuityState.COMPLETED, ContinuityState.FAILED, ContinuityState.OUTCOME_UNKNOWN,
+    },
+}
+
+
 def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskStatus:
     current = TaskStatus(row["status"])
     if new_status != current and new_status not in VALID_TASK_TRANSITIONS[current]:
@@ -118,6 +154,27 @@ SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
 EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
 SHARED_READ_DIRECTOR = "shared_read_pool"
+WORKER_REPORT_KINDS = ("checkpoint", "needs_input", "stuck", "done")
+MAX_WORKER_REPORT_CHARS = 2000
+
+_CONTINUITY_RECEIPTS_SQL = """
+CREATE TABLE IF NOT EXISTS continuity_receipts (
+    receipt_id TEXT PRIMARY KEY,
+    key_digest TEXT NOT NULL,
+    binding_digest TEXT NOT NULL,
+    state TEXT NOT NULL,
+    owner_pid INTEGER NOT NULL,
+    owner_start_id TEXT,
+    account_digest TEXT,
+    thread_id TEXT,
+    turn_id TEXT,
+    sequence INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+)
+"""
+_CONTINUITY_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_continuity_receipts_key ON continuity_receipts(key_digest)"
+)
 
 _ATTEMPT_ATTRIBUTION_SQL = """
 CREATE TABLE IF NOT EXISTS attempt_attribution (
@@ -125,6 +182,21 @@ CREATE TABLE IF NOT EXISTS attempt_attribution (
     before_quota TEXT,
     after_quota TEXT,
     report TEXT
+)
+"""
+
+_WORKER_REPORTS_SQL = """
+CREATE TABLE IF NOT EXISTS worker_reports (
+    project_id TEXT NOT NULL REFERENCES projects(project_id),
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('checkpoint', 'needs_input', 'stuck', 'done')),
+    message TEXT NOT NULL,
+    latest_report_id TEXT NOT NULL,
+    coalesced_count INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    PRIMARY KEY (task_id, attempt_id, kind)
 )
 """
 
@@ -618,6 +690,14 @@ class StateStore:
             if version == SCHEMA_VERSION:
                 if not self._read_only and not self._has_attempt_attribution(conn):
                     conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
+                # Backward-compatible addition for databases already on schema 7.
+                if not self._read_only and not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_continuity_receipts_key'"
+                ).fetchone():
+                    conn.execute(_CONTINUITY_RECEIPTS_SQL)
+                    conn.execute(_CONTINUITY_INDEX_SQL)
+                if not self._read_only and not self._has_worker_reports(conn):
+                    conn.execute(_WORKER_REPORTS_SQL)
                 return
             # The preceding schema has all the required read fields except the opt-in, which defaults off.
             if self._immutable and version == 6:
@@ -636,6 +716,9 @@ class StateStore:
                     raise StoreError("State database was created by a newer version of Oksoko")
                 if version == SCHEMA_VERSION:
                     conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
+                    conn.execute(_CONTINUITY_RECEIPTS_SQL)
+                    conn.execute(_CONTINUITY_INDEX_SQL)
+                    conn.execute(_WORKER_REPORTS_SQL)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -687,6 +770,9 @@ class StateStore:
                 self._ensure_column(conn, "external_job_receipts", "result_text", "TEXT")
                 self._ensure_column(conn, "external_job_receipts", "error_text", "TEXT")
                 conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
+                conn.execute(_CONTINUITY_RECEIPTS_SQL)
+                conn.execute(_CONTINUITY_INDEX_SQL)
+                conn.execute(_WORKER_REPORTS_SQL)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -1953,6 +2039,7 @@ class StateStore:
         rebind_error_message: str | None = None,
         rebind_increment_retry: bool = False,
         account_switch: bool = False,
+        handoff_details: dict[str, Any] | None = None,
         pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
     ) -> SessionRecord:
         """Atomically fence out old director, transfer lease, and optionally rebind active task."""
@@ -2067,6 +2154,7 @@ class StateStore:
                 "lease.transferred",
                 "oksoko.core",
                 {
+                    **(handoff_details or {}),
                     "from_session": old_session_id,
                     "from_provider": old_session["provider"],
                     "to_session": new_session_id,
@@ -3001,6 +3089,7 @@ class StateStore:
         completion_checkpoint: CheckpointRecord | None = None,
         deliverable_path: str | None = None,
         deliverable_manifest_sha256: str | None = None,
+        delivery_proof: dict[str, Any] | None = None,
         expected_session_id: str | None = None,
         expected_fencing_token: int | None = None,
     ) -> TaskRecord:
@@ -3113,6 +3202,7 @@ class StateStore:
                     "retry_count": new_retry,
                     **({"manifest_sha256": deliverable_manifest_sha256} if deliverable_manifest_sha256 else {}),
                     **({"checkpoint_id": completion_checkpoint.checkpoint_id} if completion_checkpoint else {}),
+                    **({"proof": delivery_proof} if deliverable_manifest_sha256 and delivery_proof else {}),
                 },
                 project_id=row["project_id"],
                 session_id=session_id or row["session_id"],
@@ -3315,6 +3405,125 @@ class StateStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _continuity_receipt(row: sqlite3.Row) -> ContinuityReceipt:
+        return ContinuityReceipt(
+            row["receipt_id"], ContinuityState(row["state"]), row["binding_digest"],
+            row["account_digest"], row["thread_id"], row["turn_id"], row["sequence"], row["updated_at"],
+        )
+
+    @staticmethod
+    def _continuity_key(idempotency_key: str) -> str:
+        if not isinstance(idempotency_key, str) or not 0 < len(idempotency_key) <= 1024:
+            raise ValueError("A bounded idempotency key is required for warm Codex turns")
+        return hashlib.sha256(idempotency_key.encode()).hexdigest()
+
+    @staticmethod
+    def _latest_continuity_row(conn: sqlite3.Connection, key_digest: str) -> sqlite3.Row | None:
+        return conn.execute(
+            "SELECT * FROM continuity_receipts WHERE key_digest = ? ORDER BY rowid DESC LIMIT 1",
+            (key_digest,),
+        ).fetchone()
+
+    def prepare_continuity_receipt(self, idempotency_key: str, binding_digest: str) -> ContinuityReceipt:
+        """Reserve a turn before sending anything that could submit its prompt."""
+        key_digest = self._continuity_key(idempotency_key)
+        if not re.fullmatch(r"[0-9a-f]{64}", binding_digest):
+            raise ValueError("Invalid warm Codex binding digest")
+        with self.transaction() as tx:
+            latest = self._latest_continuity_row(tx, key_digest)
+            if latest is not None and latest["state"] not in (ContinuityState.FAILED, ContinuityState.RECONCILED):
+                raise ContinuityReplayBlockedError(f"Warm Codex turn replay blocked ({latest['state']})")
+            if latest is not None and latest["binding_digest"] != binding_digest:
+                raise ContinuityReplayBlockedError("The warm Codex idempotency key belongs to a different binding")
+            receipt_id = f"warm-{uuid.uuid4().hex}"
+            now = utc_now_iso()
+            owner_pid = os.getpid()
+            tx.execute(
+                "INSERT INTO continuity_receipts "
+                "(receipt_id, key_digest, binding_digest, state, owner_pid, owner_start_id, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (receipt_id, key_digest, binding_digest, ContinuityState.PREPARED, owner_pid,
+                 get_platform().process_start_id(owner_pid), now),
+            )
+        return ContinuityReceipt(receipt_id, ContinuityState.PREPARED, binding_digest, None, None, None, 0, now)
+
+    def get_continuity_receipt(self, receipt_id: str) -> ContinuityReceipt | None:
+        with closing(self._connect()) as conn:
+            if self._read_only and not self._has_continuity_receipts(conn):
+                return None
+            row = conn.execute("SELECT * FROM continuity_receipts WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            return self._continuity_receipt(row) if row else None
+
+    def latest_continuity_receipt(self, idempotency_key: str) -> ContinuityReceipt | None:
+        key_digest = self._continuity_key(idempotency_key)
+        with closing(self._connect()) as conn:
+            if self._read_only and not self._has_continuity_receipts(conn):
+                return None
+            row = self._latest_continuity_row(conn, key_digest)
+            return self._continuity_receipt(row) if row else None
+
+    @staticmethod
+    def _has_continuity_receipts(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'continuity_receipts'"
+        ).fetchone() is not None
+
+    def transition_continuity_receipt(
+        self, receipt_id: str, state: ContinuityState, *,
+        thread_id: str | None = None, account_digest: str | None = None,
+        turn_id: str | None = None, sequence: int = 0,
+    ) -> ContinuityReceipt:
+        with self.transaction() as tx:
+            row = tx.execute("SELECT * FROM continuity_receipts WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            if row is None or state not in _CONTINUITY_TRANSITIONS.get(ContinuityState(row["state"]), ()):
+                raise InvalidTransitionError("Invalid continuity receipt transition")
+            if state == ContinuityState.SUBMITTING:
+                if not thread_id or not account_digest or not re.fullmatch(r"[0-9a-f]{64}", account_digest):
+                    raise InvalidTransitionError("Submitting requires a provider thread and verified account")
+            elif thread_id is not None or account_digest is not None:
+                raise InvalidTransitionError("Continuity receipt thread and account are already fixed")
+            if (state == ContinuityState.ACCEPTED) != bool(turn_id):
+                raise InvalidTransitionError("A provider turn ID is required on acceptance only")
+            if sequence < row["sequence"] or sequence > MAX_SQLITE_INTEGER:
+                raise InvalidTransitionError("Invalid continuity receipt cursor")
+            now = utc_now_iso()
+            tx.execute(
+                "UPDATE continuity_receipts SET state = ?, thread_id = COALESCE(?, thread_id), "
+                "account_digest = COALESCE(?, account_digest), turn_id = COALESCE(?, turn_id), "
+                "sequence = ?, updated_at = ? WHERE receipt_id = ?",
+                (state, thread_id, account_digest, turn_id, sequence, now, receipt_id),
+            )
+            return replace(
+                self._continuity_receipt(row), state=state, sequence=sequence, updated_at=now,
+                thread_id=thread_id or row["thread_id"], account_digest=account_digest or row["account_digest"],
+                turn_id=turn_id or row["turn_id"],
+            )
+
+    def reconcile_continuity_receipt(self, receipt_id: str) -> ContinuityReceipt:
+        """Release a receipt after confirming that another submission is appropriate."""
+        with self.transaction() as tx:
+            row = tx.execute("SELECT * FROM continuity_receipts WHERE receipt_id = ?", (receipt_id,)).fetchone()
+            if row is None or self._latest_continuity_row(tx, row["key_digest"])["receipt_id"] != receipt_id:
+                raise InvalidTransitionError("Only the latest continuity receipt can be reconciled")
+            state = ContinuityState(row["state"])
+            if state in _CONTINUITY_TRANSITIONS:
+                # A killed supervisor cannot mark its in-flight receipt outcome_unknown.
+                platform = get_platform()
+                pid = row["owner_pid"]
+                if platform.is_pid_alive(pid) and compare_process_identity(
+                    row["owner_start_id"], platform.process_start_id(pid),
+                ) is not ProcessIdentity.REUSED:
+                    raise InvalidTransitionError("Cannot reconcile a continuity receipt owned by a live process")
+            elif state != ContinuityState.OUTCOME_UNKNOWN:
+                raise InvalidTransitionError("Only unresolved continuity receipts can be reconciled")
+            now = utc_now_iso()
+            tx.execute(
+                "UPDATE continuity_receipts SET state = ?, updated_at = ? WHERE receipt_id = ?",
+                (ContinuityState.RECONCILED, now, receipt_id),
+            )
+            return replace(self._continuity_receipt(row), state=ContinuityState.RECONCILED, updated_at=now)
+
     def reserve_external_job(
         self, *, project_id: str, owner_fingerprint: str, request_id: str,
         worker_profile: str, request_sha256: str,
@@ -3504,8 +3713,8 @@ class StateStore:
         finally:
             conn.close()
 
-    def recorded_delivery_digest(self, project_id: str, task_id: str) -> str | None:
-        """Read the digest recorded at capture from the project's task journal."""
+    def recorded_delivery_event(self, project_id: str, task_id: str) -> dict[str, Any] | None:
+        """Read the latest capture from the project's task journal."""
         with closing(self._connect()) as conn:
             row = conn.execute(
                 """SELECT * FROM events WHERE project_id = ? AND task_id = ?
@@ -3513,9 +3722,14 @@ class StateStore:
                    ORDER BY event_id DESC LIMIT 1""",
                 (project_id, task_id),
             ).fetchone()
-        if row is None:
+        return self._event_from_row(row) if row is not None else None
+
+    def recorded_delivery_digest(self, project_id: str, task_id: str) -> str | None:
+        """Read the digest recorded at capture from the project's task journal."""
+        event = self.recorded_delivery_event(project_id, task_id)
+        if event is None:
             return None
-        payload = self._event_from_row(row)["payload"]
+        payload = event["payload"]
         digest = payload.get("manifest_sha256") if isinstance(payload, dict) else None
         if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise StoreError("Invalid recorded deliverable digest")
@@ -3664,6 +3878,84 @@ class StateStore:
                 project_id=task["project_id"], session_id=session_id, task_id=task_id, conn=tx,
             )
         return attempt_id
+
+    @staticmethod
+    def _has_worker_reports(conn: sqlite3.Connection) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'worker_reports'",
+        ).fetchone() is not None
+
+    def record_worker_report(
+        self, project_id: str, task_id: str, attempt_id: str, kind: str, message: str,
+        *, expected_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Keep the latest advisory message and one director event per attempt and kind."""
+        if kind not in WORKER_REPORT_KINDS:
+            raise ValueError("Invalid worker report kind")
+        if not isinstance(message, str) or not message.strip():
+            raise ValueError("A worker report requires a message")
+        clean_message = redact_secrets(message.strip())[:MAX_WORKER_REPORT_CHARS]
+
+        with self.transaction() as tx:
+            task = tx.execute(
+                """SELECT t.* FROM tasks t JOIN attempts a ON a.task_id = t.task_id
+                      AND a.session_id = t.session_id AND a.provider = t.assigned_provider
+                   WHERE t.project_id = ? AND t.task_id = ? AND a.attempt_id = ?
+                     AND t.role = 'worker' AND t.status = 'running' AND a.status = 'running'""",
+                (project_id, task_id, attempt_id),
+            ).fetchone()
+            if not task or (expected_session_id is not None and task["session_id"] != expected_session_id):
+                raise FencingTokenError("Report is not bound to the project's active worker attempt")
+            session = self._verify_execution_session_tx(tx, task["session_id"])
+            if session["project_id"] != project_id or session["role"] != Role.WORKER.value:
+                raise FencingTokenError("Report is not bound to the project's active worker session")
+            self._check_task_not_canceled_tx(tx, task)
+
+            key = (task_id, attempt_id, kind)
+            previous = tx.execute(
+                "SELECT event_id, coalesced_count FROM worker_reports WHERE task_id = ? AND attempt_id = ? AND kind = ?",
+                key,
+            ).fetchone()
+            report = {
+                "project_id": project_id, "task_id": task_id, "attempt_id": attempt_id, "kind": kind,
+                "message": clean_message, "latest_report_id": f"rpt-{uuid.uuid4().hex}",
+                "coalesced_count": previous["coalesced_count"] + 1 if previous else 1,
+                "updated_at": utc_now_iso(), "advisory_only": kind == "done",
+            }
+            if previous:
+                event_id = previous["event_id"]
+                tx.execute("UPDATE events SET payload_json = ? WHERE event_id = ?",
+                           (_safe_json_dumps(report, text_limit=MAX_PERSISTED_TEXT_CHARS), event_id))
+            else:
+                event_id = self.append_event(
+                    "worker.reported", task["assigned_provider"], report,
+                    project_id=project_id, task_id=task_id, session_id=session["parent_session_id"], conn=tx,
+                )
+            tx.execute(
+                """INSERT INTO worker_reports(project_id, task_id, attempt_id, kind, message, latest_report_id,
+                                              coalesced_count, updated_at, event_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (task_id, attempt_id, kind) DO UPDATE SET message = excluded.message,
+                       latest_report_id = excluded.latest_report_id, coalesced_count = excluded.coalesced_count,
+                       updated_at = excluded.updated_at""",
+                (project_id, *key, clean_message, report["latest_report_id"], report["coalesced_count"],
+                 report["updated_at"], event_id),
+            )
+        return report
+
+    def list_worker_reports(self, project_id: str, task_id: str) -> list[dict[str, Any]]:
+        with closing(self._connect()) as conn:
+            if not conn.execute("SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?",
+                                (project_id, task_id)).fetchone():
+                raise StoreError("Task not found in this project")
+            if not self._has_worker_reports(conn):
+                return []
+            rows = conn.execute(
+                """SELECT project_id, task_id, attempt_id, kind, message, latest_report_id, coalesced_count, updated_at
+                   FROM worker_reports WHERE project_id = ? AND task_id = ? ORDER BY updated_at DESC, event_id DESC""",
+                (project_id, task_id),
+            )
+            return [dict(row, advisory_only=row["kind"] == "done") for row in rows]
 
     def update_attempt_pid(self, attempt_id: str, pid: int, pgid: int | None = None) -> None:
         eff_pgid = pgid if pgid is not None else pid
@@ -3902,7 +4194,7 @@ class StateStore:
                 snapshot_json = excluded.snapshot_json,
                 updated_at = excluded.updated_at
             """,
-            (snapshot.provider, _safe_json_dumps(snapshot.to_dict()),
+            (snapshot.provider, _safe_json_dumps(snapshot.to_dict(include_seat_scope=True)),
              datetime.now(timezone.utc).isoformat(timespec="microseconds")),
         )
 

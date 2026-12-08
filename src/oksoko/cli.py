@@ -25,20 +25,23 @@ from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
 from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, write_statusline
 from oksoko.config import (
-    resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
+    OksokoPaths, resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
-from oksoko.memory_layers import EDITABLE_MEMORY_LAYERS, MEMORY_LAYERS, redact_memory_entries
+from oksoko.memory_layers import (
+    EDITABLE_MEMORY_LAYERS, MEMORY_CONFLICT_STATUSES, MEMORY_LAYERS, MEMORY_REVIEW_ACTIONS, redact_memory_entries,
+)
 from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
 from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType, parse_iso
 from oksoko.observability import REPLAY_RISKS, format_timeline
 from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
+from oksoko.state_ownership import runtime_guard
 from oksoko.store import (
-    CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, StateStore, StoreError,
+    WORKER_REPORT_KINDS, CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, StateStore, StoreError,
     has_managed_worker_marker, is_managed_worker_readonly, sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
@@ -128,6 +131,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
 
+    demo = sub.add_parser("try", help="Run a simulated offline job in a disposable Git workspace")
+    demo.add_argument("--json", action="store_true", help="Print the simulated result as JSON")
+    demo.add_argument("--apply", action="store_true", help="Approve applying the patch in the disposable workspace")
+
     update = sub.add_parser("update", help="Check for or apply an official Oksoko release")
     update_commands = update.add_subparsers(dest="update_action", required=True)
     update_check = update_commands.add_parser("check", help="Read the cached release status")
@@ -158,6 +165,16 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--expected-version", help="Current version from view. Omit only to create an entry.")
         if action == "delete":
             command.add_argument("--confirm", action="store_true")
+    search = memory_commands.add_parser("search", help="Search the selected workspace's memory")
+    search.add_argument("query")
+    conflicts = memory_commands.add_parser("conflicts", help="List potential conflicts in editable workspace memory")
+    conflicts.add_argument("--status", choices=MEMORY_CONFLICT_STATUSES, default="pending")
+    resolve = memory_commands.add_parser("resolve", help="Review a queued workspace memory conflict")
+    resolve.add_argument("conflict_id")
+    resolve.add_argument("--action", required=True, choices=MEMORY_REVIEW_ACTIONS,
+                         help="Keep one side and delete the other, keep both, or dismiss the conflict")
+    for command in (search, conflicts, resolve):
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     # init
     p_init = sub.add_parser("init", help="Register the current project safely with Oksoko")
@@ -255,7 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
         "agents",
         help="Manage and inspect registered agents, billing acknowledgements, and named auth profiles",
         epilog="Auth profiles use profile-list, profile-add NAME --provider PROVIDER --config-root DIR "
-               "[--label TEXT] --confirm, and profile-remove NAME --confirm.",
+               "[--label TEXT] --confirm, and profile-remove NAME --confirm. "
+               "Save a fleet with fleet-save NAME --member SPEC [--member SPEC ...].",
     )
     p_agents.add_argument(
         "action",
@@ -264,10 +282,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[
             "list", "inspect", "capabilities", "enable", "disable", "doctor", "billing-ack",
             "profile-list", "profile-add", "profile-remove", "profile-create-clean",
+            "fleet-save", "fleet-list", "fleet-preview", "fleet-remove",
         ],
         help="Sub-action (default: list)",
     )
-    p_agents.add_argument("target", nargs="?", default=None, help="Target agent/profile name")
+    p_agents.add_argument("target", nargs="?", default=None, help="Target agent, profile, or fleet name")
     confirmation = p_agents.add_mutually_exclusive_group()
     confirmation.add_argument(
         "--confirm", action="store_true",
@@ -281,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_agents.add_argument("--label", metavar="TEXT", help="Optional account label for profile-add")
     p_agents.add_argument("--name", help="Optional name for profile-create-clean")
+    p_agents.add_argument("--member", action="append", metavar="SPEC",
+                          help="Fleet member as profile[@model[:effort]], repeat for fleet-save")
+    p_agents.add_argument("--probe", action="store_true",
+                          help="Probe quotas for eligible profiles during fleet-preview without saving observations")
+    p_agents.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
 
     p_adapters = sub.add_parser(
@@ -337,6 +361,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_task_status = sub.add_parser("task-status", help="Look up an exact project task by idempotency key")
     p_task_status.add_argument("idempotency_key")
     p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
+
+    p_report = sub.add_parser("report", help="Submit or list advisory updates from an active worker attempt")
+    p_report.add_argument("--task", help="Task ID (defaults to OKSOKO_TASK_ID)")
+    p_report.add_argument("--attempt", help="Attempt ID (defaults to OKSOKO_ATTEMPT_ID)")
+    p_report.add_argument("--kind", choices=WORKER_REPORT_KINDS)
+    p_report.add_argument("--message")
+    p_report.add_argument("--list", action="store_true", help="List the latest report of each kind per attempt")
+    p_report.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     p_trace = sub.add_parser("trace", help="Show a task's redacted run timeline")
     p_trace.add_argument("task_id", help="Task ID to trace")
@@ -446,18 +478,18 @@ def build_parser() -> argparse.ArgumentParser:
         action.add_argument("--all-projects", action="store_true", default=argparse.SUPPRESS)
         action.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-    # deliverables (list / inspect / user-confirmed apply)
+    # deliverables (list / inspect / compare / user-confirmed apply)
     p_deliv = sub.add_parser(
-        "deliverables", help="List, inspect, or apply verified worker deliverables safely"
+        "deliverables", help="Compare, inspect, or explicitly apply verified worker deliverables"
     )
     p_deliv.add_argument(
         "action",
         nargs="?",
         default="list",
-        choices=["list", "inspect", "apply"],
+        choices=["list", "inspect", "preview", "apply", "compare"],
         help="Sub-action (default: list)",
     )
-    p_deliv.add_argument("task_id", nargs="?", default=None, help="Deliverable task ID (for inspect/apply)")
+    p_deliv.add_argument("task_id", nargs="?", default=None, help="Deliverable task ID (for inspect/preview/apply)")
     p_deliv.add_argument(
         "--confirm",
         action="store_true",
@@ -468,6 +500,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--expect-manifest-sha256", metavar="HEX",
         help="Required for apply. Use the approved manifest SHA-256 (64 lowercase hexadecimal characters)",
     )
+
+    roster = p_deliv.add_mutually_exclusive_group()
+    roster.add_argument("--fleet", help="Saved fleet for compare")
+    roster.add_argument("--candidate", action="append", metavar="SPEC",
+                        help="Candidate as profile[@model[:effort]], repeat for compare")
+    p_deliv.add_argument("--prompt", help="Shared coding task for compare")
+    p_deliv.add_argument("--checks", type=Path, metavar="JSON_FILE",
+                         help="Optional JSON array of acceptance check objects for compare")
+    p_deliv.add_argument("--timeout", type=int, metavar="SECONDS", help="Per-candidate timeout for compare")
+    p_deliv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # mcp-serve & integrate
     p_mcp = sub.add_parser("mcp-serve", help="Run the local JSON-RPC 2.0 MCP server over stdio (read-only by default)")
@@ -634,6 +676,46 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
         service.close()
 
 
+def _worker_report_command(args: argparse.Namespace, paths: OksokoPaths) -> int:
+    managed = has_managed_worker_marker()
+    env_task = os.environ.get("OKSOKO_TASK_ID")
+    env_attempt = os.environ.get("OKSOKO_ATTEMPT_ID")
+    task_id = args.task if args.task is not None else env_task
+    attempt_id = args.attempt if args.attempt is not None else env_attempt
+    project_id = os.environ.get("OKSOKO_MANAGED_PROJECT_ID") if managed else None
+    session_id = os.environ.get("OKSOKO_MANAGED_SESSION_ID") if managed else None
+    if managed and (args.list or not project_id or not session_id or not env_task or not env_attempt
+                    or task_id != env_task or attempt_id != env_attempt):
+        raise PolicyViolationError("Managed workers may only submit reports for their own attempt")
+    if not task_id:
+        raise ValueError("A report requires --task or OKSOKO_TASK_ID")
+    if args.list:
+        if any(value is not None for value in (args.attempt, args.kind, args.message)):
+            raise ValueError("--list cannot be combined with --attempt, --kind, or --message")
+    elif not attempt_id or args.kind is None or args.message is None:
+        raise ValueError("Submitting a report requires an attempt ID, --kind, and --message")
+
+    with runtime_guard(paths, create_base=False):
+        store = StateStore(paths.db_file, create=False, read_only=args.list)
+        project_path = args.project or Path.cwd()
+        if managed and args.project is None:
+            # A worker can be running in an isolated worktree or a project subdirectory.
+            registered = store.get_project(project_id)
+            if registered is None:
+                raise StoreError("Managed worker project is not registered")
+            project_path = Path(registered.canonical_path)
+        project = store.get_project_by_path(project_path)
+        if project is None or (managed and project.project_id != project_id):
+            raise StoreError("Report requires the registered project for this task")
+        if args.list:
+            data = {"reports": store.list_worker_reports(project.project_id, task_id)}
+        else:
+            data = store.record_worker_report(project.project_id, task_id, attempt_id, args.kind, args.message,
+                                              expected_session_id=session_id)
+    _print_output(data, args.json)
+    return 0
+
+
 def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -646,8 +728,32 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         # Avoid a second flush at interpreter shutdown if a downstream pipe closes.
         return write_statusline(args.profile, args.passthrough, sys.stdin.buffer, getattr(stdout, "raw", stdout))
     try:
+        if args.command == "report":
+            return _worker_report_command(args, engine.paths if engine is not None else resolve_paths())
         if has_managed_worker_marker():
             raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "try":
+            from oksoko.demo import DEMO_NOTICE, DemoError, demo_error, run_demo
+
+            def progress(event: dict[str, Any]) -> None:
+                print(f"[Simulated] {event['message']}", flush=True)
+
+            if not args.json:
+                print(DEMO_NOTICE, flush=True)
+            try:
+                result = run_demo(apply=args.apply, on_progress=None if args.json else progress)
+            except DemoError:
+                payload = demo_error()
+                if args.json:
+                    print(json.dumps(payload))
+                else:
+                    print(payload["error"], file=sys.stderr)
+                return 1
+            if args.json:
+                print(json.dumps(result))
+            else:
+                print(f"[Simulated] Manifest SHA-256 {result['deliverable']['manifest_sha256']}")
+            return 0
         if args.command == "web" and args.web_action == "pair":
             from oksoko.web import mint_running_panel_pair_code
 
@@ -800,6 +906,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
         read_only_observability = (
             args.command == "trace"
+            or (args.command == "deliverables" and args.action == "preview")
+            or (args.command == "agents" and args.action == "fleet-preview")
             or (args.command == "handover" and args.plan)
             or (args.command == "rerun" and not args.confirm)
             or (args.command == "logs" and (
@@ -827,6 +935,17 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             _print_output({"connectors": eng.list_connectors(project_path)}, args.json)
             return 0
         if args.command == "memory":
+            if args.memory_action == "search":
+                _print_output({"results": eng.search_memory(args.query, project_path=project_path)}, args.json)
+                return 0
+            if args.memory_action == "conflicts":
+                _print_output({"conflicts": eng.list_memory_conflicts(project_path=project_path, status=args.status)},
+                              args.json)
+                return 0
+            if args.memory_action == "resolve":
+                result = eng.resolve_memory_conflict(args.conflict_id, args.action, project_path=project_path)
+                _print_output(result, args.json)
+                return 0
             scope = project_path if args.layer in ("workspace", "operational") or args.project is not None else None
             if args.memory_action == "set":
                 entry = eng.set_memory(args.layer, args.entry_id, args.value, project_path=scope,
@@ -887,6 +1006,28 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 value is not None for value in (args.provider, args.config_root, args.label)
             ):
                 raise ValueError("--provider, --config-root, and --label require agents profile-add")
+            if args.probe and action != "fleet-preview":
+                raise ValueError("--probe requires agents fleet-preview")
+            if args.member is not None and action != "fleet-save":
+                raise ValueError("--member requires agents fleet-save")
+            if action == "fleet-list":
+                if args.target is not None:
+                    raise ValueError("agents fleet-list takes no fleet name")
+                _print_output({"fleets": eng.list_fleets()}, args.json)
+                return 0
+            if action in ("fleet-save", "fleet-preview", "fleet-remove"):
+                if args.target is None:
+                    raise ValueError(f"agents {action} requires a fleet name")
+                if action == "fleet-save":
+                    eng.save_fleet(args.target, args.member or [])
+                    data = {"fleet": args.target, "members": args.member}
+                elif action == "fleet-preview":
+                    data = eng.preview_fleet_eligibility(project_path, args.target, probe=args.probe)
+                else:
+                    eng.remove_fleet(args.target)
+                    data = {"removed": args.target}
+                _print_output(data, args.json)
+                return 0
             if action == "profile-list":
                 _print_output({"auth_profiles": eng.list_auth_profiles()}, args.json, _print_auth_profiles)
                 return 0
@@ -1275,6 +1416,22 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "deliverables":
+            if args.action == "compare":
+                if args.task_id or args.confirm or args.expect_manifest_sha256 is not None:
+                    raise ValueError("deliverables compare takes no task ID or apply arguments")
+                if args.prompt is None:
+                    raise ValueError("deliverables compare requires --prompt")
+                checks = json.loads(args.checks.read_text(encoding="utf-8")) if args.checks else ()
+                if args.checks and not isinstance(checks, list):
+                    raise ValueError("Expected a JSON array of acceptance checks")
+                comparison = eng.compare_worktree_patches(
+                    project_path, args.prompt, candidates=args.candidate, fleet=args.fleet,
+                    timeout_seconds=args.timeout, acceptance_criteria=checks,
+                )
+                _print_output(comparison, args.json)
+                return int(sum(item["manifest_sha256"] is not None for item in comparison["candidates"]) < 2)
+            if any(value is not None for value in (args.fleet, args.candidate, args.prompt, args.checks, args.timeout)):
+                raise ValueError("--fleet, --candidate, --prompt, --checks, and --timeout require deliverables compare")
             if args.action == "list":
                 items = eng.list_deliverables(project_path)
                 _print_output({"deliverables": items}, args.json)
@@ -1284,6 +1441,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.action == "inspect":
                 data = eng.inspect_deliverable(project_path, args.task_id)
                 _print_output(data, args.json)
+                return 0
+            if args.action == "preview":
+                from oksoko.web import PREVIEW_BYTES, deliverable_preview_payload
+
+                item = eng.read_deliverable_patch(project_path, args.task_id, limit=PREVIEW_BYTES)
+                _print_output(deliverable_preview_payload(item), args.json)
                 return 0
             if args.action == "apply":
                 data = eng.apply_deliverable(

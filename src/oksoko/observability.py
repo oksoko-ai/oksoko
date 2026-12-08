@@ -14,6 +14,7 @@ from oksoko.models import Role, TaskRecord, parse_iso
 from oksoko.runner import open_private_text
 from oksoko.security import redact_data
 from oksoko.store import StateStore, StoreError
+from oksoko.timeline import handoff_cards
 
 
 class TaskTimelineNotFoundError(StoreError):
@@ -72,6 +73,7 @@ EVENT_CATALOG = {
     "task.created": "A task was created.",
     "task.rerun_of": "A new task was created from an earlier task and optional checkpoint.",
     "task.transitioned": "A task changed state, optionally recording a delivery digest or staged checkpoint ID.",
+    "worker.reported": "A worker sent an advisory update, coalesced by attempt and kind.",
     "worktree.created": "An isolated worker worktree was created.",
 }
 
@@ -223,6 +225,7 @@ def build_timeline(store: StateStore, project_id: str, task_id: str) -> dict[str
     kind_order = {"task": 0, "attempt": 1, "checkpoint": 2, "event": 3}
     entries: list[tuple[tuple[datetime, int, int], dict[str, Any]]] = []
     worker_lanes = []
+    cards = []
     for task in tasks:
         if task.parent_task_id == task_id and task.role == Role.WORKER:
             worker_lanes.append({
@@ -243,7 +246,10 @@ def build_timeline(store: StateStore, project_id: str, task_id: str) -> dict[str
         }
         switches = [event for event in events if event["event_type"] == "task.account_switched"]
         add("task", task.created_at, asdict(task), created_id)
-        for attempt in store.list_attempts(task.task_id):
+        attempts = store.list_attempts(task.task_id)
+        checkpoints = store.list_task_checkpoints(project_id, task.task_id)
+        cards.extend(handoff_cards(events, attempts, checkpoints))
+        for attempt in attempts:
             start_event = starts.get(attempt["attempt_id"])
             details = _attempt_details(attempt, start_event, switches, task.execution_spec or {})
             add("attempt", attempt["started_at"], details, start_event["event_id"] if start_event else 0)
@@ -257,7 +263,7 @@ def build_timeline(store: StateStore, project_id: str, task_id: str) -> dict[str
             if event["event_type"] == "task.transitioned"
             and isinstance(_payload(event).get("checkpoint_id"), str)
         }
-        for checkpoint in store.list_task_checkpoints(project_id, task.task_id):
+        for checkpoint in checkpoints:
             checkpoint_id = checkpoint["checkpoint_id"]
             checkpoint_event_id = staged.get(checkpoint_id, publications.get(checkpoint_id))
             checkpoint["deliverables"] = _checkpoint_deliveries(
@@ -274,6 +280,7 @@ def build_timeline(store: StateStore, project_id: str, task_id: str) -> dict[str
     return redact_data({
         "project_id": project_id, "task": asdict(root), "worker_lanes": worker_lanes,
         "entries": [entry for _, entry in entries],
+        "handoff_cards": sorted(cards, key=lambda card: card["event_id"]),
     })
 
 

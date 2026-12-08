@@ -1,9 +1,30 @@
-import {get, post} from "../api.js";
+import {get, post, tryDemo} from "../api.js";
 import {button, errorBox, field, h, pill, primary, run, showDialog} from "../dom.js";
 import {t} from "../i18n.js";
 import {chooseFolder} from "../views/projects.js";
 
 const steps = ["setupSystem", "setupProviders", "setupWorkspace"];
+
+export function showDemo() {
+  const progress = h("ol", {"aria-live": "polite"});
+  const error = errorBox();
+  const content = h("div", {class: "stack"}, h("p", null, t("demoNotice")), progress, error);
+  const dialog = showDialog(t("tryDemo"), content);
+  const start = primary(t("runDemo"), () => void run(start, error, async () => {
+    progress.replaceChildren();
+    preview.replaceChildren();
+    const {deliverable} = await tryDemo(event => {
+      if (dialog.open) progress.append(h("li", null, t("demo_" + event.stage)));
+    });
+    if (dialog.open) {
+      preview.replaceChildren(
+        h("p", null, t("demoDigest"), " ", h("code", {class: "wrap"}, deliverable.manifest_sha256)),
+        h("details", null, h("summary", null, t("demoPatch")), h("pre", null, deliverable.patch)));
+    }
+  }));
+  const preview = h("div", {class: "stack"});
+  content.append(preview, h("div", {class: "row"}, start));
+}
 
 export function showSetup(ctx, initial) {
   if (initial?.ready !== false) return;
@@ -50,7 +71,8 @@ export function showSetup(ctx, initial) {
     }
     content.replaceChildren(h("div", {class: "row", "aria-label": t("setup")}, steps.map((name, index) =>
       button(`${index + 1}. ${t(name)}`, () => { step = index; render(); }, {"aria-pressed": String(index === step)}))),
-    panel, error, h("div", {class: "row between"}, button(t("setupLater"), () => dialog.close()),
+    panel, error, h("div", {class: "row between"},
+      h("div", {class: "row"}, button(t("setupLater"), () => dialog.close()), button(t("tryDemo"), showDemo)),
       h("div", {class: "row"},
         step < steps.length - 1 && button(t("continue"), () => { step++; render(); }),
         setup.ready && primary(t("setupDone"), finish))));

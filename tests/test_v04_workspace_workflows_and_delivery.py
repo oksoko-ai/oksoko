@@ -142,6 +142,8 @@ class DeliveryPreviewTests(unittest.TestCase):
         status, detail, _ = self.request(f"{self.path}/{self.task_id}")
         self.assertEqual(status, 200, detail)
         self.assertEqual(detail.pop("project_id"), self.project.project_id)
+        proof = detail.pop("proof")
+        self.assertIn("claims", proof)
         self.assertEqual(listing, {"project_id": self.project.project_id, "deliverables": [detail]})
         self.assertTrue(detail["verified"])
         self.assertEqual(detail["task_id"], self.task_id)

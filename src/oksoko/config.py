@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from oksoko.auth_profiles import AuthProfileError, parse_auth_profiles
+from oksoko.fleets import parse_fleet_members, parse_fleets, validate_fleet_name
 from oksoko.free_tier import free_tier_endpoint, protect_credential_env
 from oksoko.models import MAX_SQLITE_INTEGER, RoutingPolicy, validate_worker_limit
 from oksoko.platform import PlatformAdapter, configured_xdg_path, get_platform
@@ -253,6 +254,7 @@ class GlobalConfig:
     enable_offline_process_adapter: bool = False
     registered_plugins: dict[str, dict[str, Any]] = field(default_factory=dict)
     hard_quota_threshold_pct: float | None = None
+    fleets: dict[str, list[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         threshold = self.hard_quota_threshold_pct
@@ -461,6 +463,7 @@ class GlobalConfig:
             ),
             enable_offline_process_adapter=cls._strict_bool(data, "enable_offline_process_adapter", False),
             registered_plugins=_parse_registered_plugins(data.get("registered_plugins", {})),
+            fleets=parse_fleets(data.get("fleets", {})),
         )
 
 
@@ -633,3 +636,19 @@ def set_auth_profile(paths: OksokoPaths, name: str, spec: dict[str, str] | None)
             profiles.pop(name, None)
         else:
             profiles[name] = spec
+
+
+def set_fleet(paths: OksokoPaths, name: str, members: list[str] | None) -> None:
+    """Save or remove a roster while preserving concurrent configuration edits."""
+    validate_fleet_name(name)
+    if members is not None:
+        parse_fleet_members(members)
+    with global_config_lock(paths):
+        config = load_global_config(paths)
+        if members is None:
+            if name not in config.fleets:
+                raise ValueError(f"Unknown fleet {name!r}")
+            del config.fleets[name]
+        else:
+            config.fleets[name] = list(members)
+        _write_global_config(paths, config)

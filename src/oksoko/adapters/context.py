@@ -145,11 +145,11 @@ def _is_inert_empty_dir(path: Path) -> bool:
         return False
 
 
-def _unique_settings(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def unique_provider_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
     settings: dict[str, object] = {}
     for name, value in pairs:
         if name in settings:
-            raise ValueError("Duplicate provider settings key")
+            raise ValueError("Duplicate provider JSON key")
         settings[name] = value
     return settings
 
@@ -174,7 +174,7 @@ def _read_settings(path: Path) -> dict[str, Any]:
     data = _read_regular_bytes(path, limit=_CONFIG_LIMIT)
     if path.suffix == ".toml":
         return tomllib.loads(data.decode("utf-8"))
-    value = json.loads(data, object_pairs_hook=_unique_settings)
+    value = json.loads(data, object_pairs_hook=unique_provider_json)
     if not isinstance(value, dict):
         raise ValueError("Provider settings are not an object")
     return value
@@ -635,6 +635,25 @@ def _validate_mcp_servers_map(
         )
 
 
+def quota_identifier(*values: object, email: bool = False) -> str | None:
+    """Return a consistent identifier from provider fields, or no evidence on disagreement."""
+    present = [value for value in values if value is not None]
+    if not present or any(
+        not isinstance(value, str) or not value or len(value) > 320
+        or any(char.isspace() or not char.isprintable() for char in value)
+        or value.casefold() in {"default", "unknown", "none", "null"}
+        or (email and (value.count("@") != 1 or value.startswith("@") or value.endswith("@")))
+        for value in present
+    ):
+        return None
+    normalized = {value.casefold() if email else value for value in present}
+    return normalized.pop() if len(normalized) == 1 else None
+
+
+def quota_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def _extract_jwt_identity(value: object) -> dict[str, Any] | None:
     """Extract non-secret stable identity claims from a JWT without storing raw tokens."""
     if not isinstance(value, str):
@@ -644,7 +663,8 @@ def _extract_jwt_identity(value: object) -> dict[str, Any] | None:
         return None
     padded = parts[1] + "=" * (-len(parts[1]) % 4)
     try:
-        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        payload = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"),
+                             object_pairs_hook=unique_provider_json)
     except Exception:
         return None
     if not isinstance(payload, dict):
@@ -702,14 +722,16 @@ def _strip_volatile_oauth(obj: Any, *, depth: int = 0) -> tuple[Any, bool, list[
     return obj, False, []
 
 
-def _auth_file_projection(path: Path, *, fallback_account_anchor: bool = False) -> tuple[str, ...]:
+def _auth_file_projection(
+    path: Path, *, fallback_account_anchor: bool = False, codex: bool = False,
+) -> tuple[str, ...]:
     """Return a non-secret digest of an auth file tolerating only same-account OAuth rotation."""
     try:
         data = _read_regular_bytes(path, limit=_CONFIG_LIMIT)
     except FileNotFoundError:
         return ("absent",)
     try:
-        parsed = json.loads(data, object_pairs_hook=_unique_settings)
+        parsed = json.loads(data, object_pairs_hook=unique_provider_json)
     except (ValueError, RecursionError):
         return ("raw", hashlib.sha256(data).hexdigest())
     if not isinstance(parsed, dict):
@@ -717,7 +739,22 @@ def _auth_file_projection(path: Path, *, fallback_account_anchor: bool = False) 
     cleaned, has_identity, jwt_claims = _strip_volatile_oauth(parsed)
     if has_identity or fallback_account_anchor:
         encoded = json.dumps({"body": cleaned, "jwt": jwt_claims}, sort_keys=True, separators=(",", ":")).encode()
-        return ("oauth", hashlib.sha256(encoded).hexdigest())
+        projection = ("oauth", hashlib.sha256(encoded).hexdigest())
+        tokens = parsed.get("tokens")
+        if codex and isinstance(tokens, dict) and parsed.get("auth_mode") in (None, "chatgpt"):
+            claims = _extract_jwt_identity(tokens.get("id_token")) or {}
+            identity = claims.get("openai_auth", {})
+            account = quota_identifier(tokens.get("account_id"))
+            workspace = quota_identifier(tokens.get("account_id"), identity.get("chatgpt_account_id"))
+            user = quota_identifier(identity.get("chatgpt_user_id"))
+            plan = identity.get("chatgpt_plan_type")
+            if workspace and identity.get("chatgpt_account_id") and user and plan in {
+                "team", "business", "enterprise", "edu",
+            }:
+                return (*projection, quota_digest(workspace), quota_digest(user))
+            if account or workspace:
+                return (*projection, quota_digest(account or workspace), "")
+        return projection
     return ("raw", hashlib.sha256(data).hexdigest())
 
 
@@ -818,6 +855,13 @@ class NativeContext:
     project_root: Path | None = field(default=None, repr=False)
     expected_state_roots: tuple[Path, Path, Path] | None = field(default=None, repr=False)
     claude_oauth_anchor: bool = field(default=False, repr=False)
+
+    @property
+    def codex_quota_account(self) -> tuple[str, str | None] | None:
+        for kind, projection in self.semantic_files.values():
+            if kind == "codex_auth_file" and len(projection) == 4:
+                return "codex:" + projection[2], projection[3] or None
+        return None
 
     @classmethod
     def capture(
@@ -1090,8 +1134,8 @@ class NativeContext:
                 require_absent(Path("/etc/codex/hooks.json"))
                 auth_path = user_root / "auth.json"
                 watch_dir(auth_path.parent)
-                auth_proj = _auth_file_projection(auth_path)
-                semantic_files[auth_path] = ("auth_file", auth_proj)
+                auth_proj = _auth_file_projection(auth_path, codex=True)
+                semantic_files[auth_path] = ("codex_auth_file", auth_proj)
                 account_files[str(auth_path)] = auth_proj
 
             encoded = json.dumps(
@@ -1148,7 +1192,7 @@ class NativeContext:
                         )
                     else:
                         current_proj = _auth_file_projection(
-                            path, fallback_account_anchor=self.claude_oauth_anchor
+                            path, fallback_account_anchor=self.claude_oauth_anchor, codex=kind == "codex_auth_file",
                         )
                     if current_proj != expected_proj:
                         raise ProviderContextError("Provider configuration or executable changed before launch")

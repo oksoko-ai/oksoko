@@ -169,6 +169,7 @@ class NativeContextTests(unittest.TestCase):
         self.assertNotEqual(Path(execution['cwd']), self.repo)
         self.assertEqual(set(execution['env']) - set(auth['env']), {
             'OKSOKO_MANAGED_ROLE', 'OKSOKO_MANAGED_PROJECT_ID', 'OKSOKO_MANAGED_SESSION_ID',
+            'OKSOKO_TASK_ID', 'OKSOKO_ATTEMPT_ID',
         })
 
     def test_late_context_changes_do_not_release_provider(self):

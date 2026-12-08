@@ -38,6 +38,10 @@ from oksoko.runner import (
 
 ADAPTER_CONTRACT_VERSION = "1.0"
 ADAPTER_CONTRACT_MAJOR = 1
+MANAGED_WORKER_ENV_KEYS = frozenset({
+    "OKSOKO_MANAGED_ROLE", "OKSOKO_MANAGED_PROJECT_ID", "OKSOKO_MANAGED_SESSION_ID",
+    "OKSOKO_TASK_ID", "OKSOKO_ATTEMPT_ID",
+})
 
 _PRELAUNCH_DENIALS = frozenset({
     ("isolation", "isolation_required"),
@@ -396,6 +400,7 @@ class AdapterDiscovery:
     project_context_blocked: bool = False
     settings_override_blocked: bool = False
     prelaunch_diagnostic: tuple[str, str] | None = field(default=None, kw_only=True)
+    quota_account: tuple[str, str | None] | None = field(default=None, kw_only=True, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -793,9 +798,7 @@ class BaseAdapter(ABC):
                              raw_metadata=prelaunch_denial_metadata("provider_context", "provider_context_invalid"))
         context = None
         if self.uses_native_context:
-            if set(request.env_overrides or ()) - {
-                "OKSOKO_MANAGED_ROLE", "OKSOKO_MANAGED_PROJECT_ID", "OKSOKO_MANAGED_SESSION_ID",
-            }:
+            if set(request.env_overrides or ()) - MANAGED_WORKER_ENV_KEYS:
                 return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED,
                                  "Execution environment cannot override the native provider context",
                                  returncode=-1,

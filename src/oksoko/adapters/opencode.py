@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from oksoko.adapters.base import (
+    MANAGED_WORKER_ENV_KEYS,
     AdapterCapabilities,
     AdapterDiscovery,
     AdapterManifest,
@@ -33,7 +34,6 @@ _API_KEY_ENV = re.compile(
     r"^(?:OPENCODE|OPENAI|ANTHROPIC|GEMINI|GOOGLE|OPENROUTER|DEEPSEEK|XAI|GROK|MOONSHOT|KIMI|QWEN)(?:_.*)?_API_?KEY(?:_.*)?$",
     re.IGNORECASE,
 )
-_MANAGED_ENV = frozenset({"OKSOKO_MANAGED_ROLE", "OKSOKO_MANAGED_PROJECT_ID", "OKSOKO_MANAGED_SESSION_ID"})
 _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _SESSION_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
@@ -321,7 +321,7 @@ class OpenCodeAdapter(BaseAdapter):
         overrides = request.env_overrides or {}
         if any(_API_KEY_ENV.fullmatch(key) for key in overrides) or request.allow_paid_api_fallback:
             return deny(ErrorKind.PAID_API, "OpenCode API-key environment and paid fallback are blocked")
-        if overrides.keys() - _MANAGED_ENV or request.binary_path is not None:
+        if overrides.keys() - MANAGED_WORKER_ENV_KEYS or request.binary_path is not None:
             return deny(
                 ErrorKind.AUTH_REQUIRED,
                 "OpenCode executable and auth environment cannot be overridden",

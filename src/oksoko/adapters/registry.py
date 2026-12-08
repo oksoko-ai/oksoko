@@ -415,6 +415,8 @@ class AdapterRegistry:
                                  quota_pool=pool, auth_profile=profile.auth_profile, model_scope=profile.model)
         return replace(snap, provider=name, quota_pool=pool, auth_profile=profile.auth_profile,
                        account_scope="unknown" if conflict else snap.account_scope,
+                       seat_scope=None if conflict else snap.seat_scope,
+                       seat_scoped_denial=not conflict and snap.seat_scoped_denial,
                        model_scope="unknown" if conflict else model)
 
     def safe_probe_quota(self, name: str, *, model: str | None = None) -> QuotaSnapshot:

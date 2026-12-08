@@ -118,6 +118,17 @@ The global setting defaults to `off`. With it disabled, automatic failover, proa
   `--expected-version` when editing, `memory export` for redacted JSON, or
   `memory delete --help` for confirmed deletion. Select a registered workspace
   with the global `--project` flag.
+- Use `oksoko --project PATH memory search QUERY --json` to find all query
+  words in workspace entries, published checkpoints, workspace chats, and
+  operational state. Development workspaces also include their project notes.
+  Each result has a source reference, a redacted snippet, and an advisory rank.
+- Use `oksoko --project PATH memory conflicts` to list potential conflicts
+  between saved workspace entries. Inspect the referenced entries with
+  `memory view workspace ENTRY_ID`, then run `memory resolve CONFLICT_ID --action ACTION`
+  in the same scope. `keep_left` and `keep_right` remove the other entry if both
+  versions still match. `keep_both` resolves the conflict and `dismiss` dismisses
+  it, with both entries preserved. Use `memory conflicts --status all --json`
+  to see pending items and recorded reviews.
 - Use `oksoko artifacts list` to inspect the project's registered files.
   `oksoko artifacts add PATH` validates and registers a local file.
   `oksoko artifacts remove ID` removes its registry entry.
@@ -381,6 +392,30 @@ oksoko deliverables apply <task-id> --confirm --expect-manifest-sha256 <approved
 Apply requires `--confirm` and the approved `manifest_sha256` from `deliverables inspect` (64 lowercase hexadecimal characters). An approved digest can be applied once per project and task, even if the affected files are later restored to their base contents.
 
 Successful write workers report a test outcome to the TEAM director as `passed`, `failed`, `not_run`, or `unknown`. Oksoko keeps this worker-reported status with its execution diagnostics so the director can read it after a restart. Test verification requires running the checks on the delivered changes.
+
+### Saved fleets and patch comparison
+
+```bash
+oksoko agents fleet-save review --member codex@MODEL:EFFORT --member claude
+oksoko agents fleet-list --json
+oksoko agents fleet-preview review --json
+oksoko deliverables compare --fleet review --prompt "Implement the issue" --checks checks.json --json
+oksoko agents fleet-remove review
+```
+
+Members use a registered adapter or auth profile name, with optional model and effort.
+The preview checks each member against project admission rules and cached quota. Use
+`fleet-preview --probe` to query live quota without saving those observations.
+
+Run comparisons from a clean development checkout. Use a fleet or repeat
+`--candidate SPEC` for at least two candidates. Each worker starts from the same
+commit in its own worktree. The response lists the task ID, manifest digest, diff
+statistics, and any acceptance results for each captured patch. The optional
+`--checks` file contains a JSON array of explicit argument-vector checks, for example
+`[{"id":"tests","argv":["python3","-m","unittest","discover"]}]`. Checks run on
+disposable copies of the captured patches. Review a candidate with
+`deliverables inspect`, then use the existing `deliverables apply` command with
+`--confirm` and that candidate's approved manifest digest.
 
 ## 7. MCP Server Permission Modes
 ```bash

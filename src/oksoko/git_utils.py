@@ -97,6 +97,7 @@ class DeliverableBundle:
     diff_summary: str = ""
     verified: bool = False
     manifest_sha256: str | None = None
+    diff_stats: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -293,6 +294,7 @@ def create_isolated_worktree(
     task_id: str,
     *,
     reserve: Callable[[WorktreeHandle], None] | None = None,
+    base_commit: str | None = None,
 ) -> WorktreeHandle:
     """Create a branch Git worktree without touching the user's working tree.
 
@@ -300,11 +302,21 @@ def create_isolated_worktree(
     so the worker executes inside the matching subdirectory of the isolated worktree.
     """
     resolved_proj = project_path.resolve()
-    snap = inspect_git(resolved_proj)
+    snap = inspect_git(resolved_proj, local_only=base_commit is not None)
     if not snap.is_git_repo or not snap.repo_root or not snap.head_sha:
         raise GitError(
             "Parallel write isolation requires a Git repository with at least one commit"
         )
+
+    base_ref = snap.head_sha
+    if base_commit is not None:
+        if snap.is_dirty:
+            raise GitError("Patch comparison requires a clean project checkout")
+        resolved = _run_git(["rev-parse", "--verify", "--end-of-options", f"{base_commit}^{{commit}}"],
+                            cwd=resolved_proj)
+        if resolved.returncode != 0 or resolved.stdout.strip() != base_commit:
+            raise GitError("Worktree base must be a full Git commit ID")
+        base_ref = base_commit
 
     repo_root = Path(snap.repo_root).resolve()
     if not resolved_proj.is_relative_to(repo_root):
@@ -312,7 +324,7 @@ def create_isolated_worktree(
     project_rel = resolved_proj.relative_to(repo_root)
 
     _assert_no_partial_clone(repo_root)
-    _assert_no_external_checkout_filters(repo_root, snap.head_sha)
+    _assert_no_external_checkout_filters(repo_root, base_ref)
 
     worktrees_root.mkdir(parents=True, exist_ok=True)
     safe_task = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in task_id)
@@ -323,13 +335,13 @@ def create_isolated_worktree(
         raise GitError("Managed worktree location already exists; existing files preserved")
     target = validate_path_within(worktrees_root, target)
     branch_name = f"oksoko/{safe_task}"
-    handle = WorktreeHandle(repo_root, target, branch_name, snap.head_sha, snap.is_dirty, project_rel)
+    handle = WorktreeHandle(repo_root, target, branch_name, base_ref, snap.is_dirty, project_rel)
     # The caller must own and durably record the intended location before Git
     # can create a branch or touch a checkout. A failed reservation creates neither.
     if reserve is not None:
         reserve(handle)
     proc = _run_git(
-        ["worktree", "add", "-b", branch_name, str(target), snap.head_sha],
+        ["worktree", "add", "-b", branch_name, str(target), base_ref],
         cwd=repo_root,
         timeout=30,
     )
@@ -667,6 +679,7 @@ def capture_worktree_deliverable(
     sensitive_excludes: list[str] | None = None,
     max_file_bytes: int = _MAX_DELIVERABLE_FILE_BYTES,
     max_diff_summary_bytes: int = 65_536,
+    include_diff_stats: bool = False,
 ) -> DeliverableBundle:
     """Snapshot worktree bytes against the original base using a private Git index."""
     excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])]
@@ -831,6 +844,17 @@ def capture_worktree_deliverable(
                 raise GitError("Patch and deliverable manifest disagree on the changed paths")
             patch = _capture_git(wt, [*diff_args, "--binary", base], env=env)
             summary = _capture_git(wt, [*diff_args, base], env=env)
+            diff_stats = None
+            if include_diff_stats:
+                numstat = _capture_git(wt, [*diff_args, "--numstat", "-z", base], env=env)
+                diff_stats = {"files_changed": len(records), "insertions": 0, "deletions": 0, "binary_files": 0}
+                for row in numstat.rstrip(b"\0").split(b"\0") if numstat else ():
+                    added, deleted, _ = row.split(b"\t", 2)
+                    if added == b"-":
+                        diff_stats["binary_files"] += 1
+                    else:
+                        diff_stats["insertions"] += int(added)
+                        diff_stats["deletions"] += int(deleted)
             _write_durable(staging / "changes.patch", patch)
             manifest = {
                 "format_version": 3, "task_id": task_id, "created_at": utc_now_iso(), "base_ref": base,
@@ -873,7 +897,7 @@ def capture_worktree_deliverable(
         patch_path=final_dir / "changes.patch", base_ref=base, branch_name=handle.branch_name,
         files=tuple(records), skipped_sensitive_files=tuple(sorted(sensitive)),
         ignored_files=tuple(sorted(ignored - sensitive)), diff_summary=diff_summary, verified=True,
-        manifest_sha256=manifest_sha256,
+        manifest_sha256=manifest_sha256, diff_stats=diff_stats,
     )
 
 
