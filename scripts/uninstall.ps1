@@ -19,3 +19,11 @@ Invoke-OksokoWindowsInstaller -Action $action -Source $source -Services $service
 if ($RemoveServices -and $DryRun) {
     Write-Host 'Scheduled tasks were left unchanged during dry-run.'
 }
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Oksoko.lnk'
+if (-not $DryRun -and (Test-Path -LiteralPath $shortcut -PathType Leaf)) {
+    # Remove only the shortcut that install.ps1 -OpenPanel created for this wrapper.
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    if ($link.TargetPath -like '*\bin\oksoko.cmd' -and $link.Arguments -eq 'web open') {
+        Remove-Item -LiteralPath $shortcut
+    }
+}

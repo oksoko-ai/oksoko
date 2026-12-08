@@ -15,17 +15,21 @@ from oksoko.adapters.base import (
     AdapterManifest,
     BaseAdapter,
 )
+from oksoko.adapters.aider import AiderAdapter
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
 from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.gemini_cli import GeminiCLIAdapter
 from oksoko.adapters.grok import GrokAdapter
 from oksoko.adapters.opencode import OpenCodeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
+from oksoko.adapters.openrouter import OpenRouterAdapter
 from oksoko.adapters.process_host import (
     OfflineProcessAdapter, ProcessExecutableError, executable_digest,
 )
 from oksoko.adapters.provider_catalog import ProviderDiscovery, discover_providers
+from oksoko.adapters.qwen import QwenCodeAdapter
 from oksoko.billing import BillingEvidence
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
@@ -35,10 +39,16 @@ class AdapterContractError(Exception):
     """Raised when an adapter violates the versioned Oksoko Adapter SDK contract."""
 
 
-_OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter)
-_SHIPPED_ADAPTER_TYPES = (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES)
+_OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter, OpenRouterAdapter)
+_SHIPPED_ADAPTER_TYPES = (
+    ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, GeminiCLIAdapter, QwenCodeAdapter,
+    AiderAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES,
+)
 _BUILTIN_ADAPTER_NAMES = frozenset(
-    adapter.name for adapter in (ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, OfflineProcessAdapter)
+    adapter.name for adapter in (
+        ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, GeminiCLIAdapter, QwenCodeAdapter,
+        AiderAdapter, OpenRouterAdapter, OfflineProcessAdapter,
+    )
 )
 
 
@@ -506,9 +516,9 @@ def default_registry(
     grok = GrokAdapter()
     if grok.discover().installed:
         registry.register(grok)
-    opencode = OpenCodeAdapter()
-    if opencode.discover().installed:
-        registry.register(opencode)
+    for adapter in (OpenCodeAdapter(), GeminiCLIAdapter(), QwenCodeAdapter(), AiderAdapter(), OpenRouterAdapter()):
+        if adapter.is_installed():
+            registry.register(adapter)
     if enable_offline_process_adapter is True:
         registry.register(OfflineProcessAdapter(), opt_in_approved=True)
     for name, settings in (local_adapter_configs or {}).items():

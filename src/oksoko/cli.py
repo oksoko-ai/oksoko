@@ -23,7 +23,7 @@ from oksoko import __version__
 from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
-from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, write_statusline
+from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, statusline_supported, write_statusline
 from oksoko.config import (
     OksokoPaths, resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
@@ -558,6 +558,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_web_pair.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Panel port (default: 8765)")
     p_web_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                             help="Emit the pairing code and its expiry as JSON")
+    p_web_open = web_commands.add_parser(
+        "open", help="Open the local panel signed in, starting the panel task or a foreground panel if needed")
+    p_web_open.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Panel port (default: 8765)")
 
     p_work = sub.add_parser("work", help="Use the shared Oksoko job service without opening the web panel")
     work = p_work.add_subparsers(dest="action", required=True)
@@ -763,6 +766,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             result = mint_running_panel_pair_code(args.port)
             print(json.dumps(result) if args.json else result["code"])
             return 0
+        if args.command == "web" and args.web_action == "open":
+            from oksoko.web import open_running_panel
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+                raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+            if open_running_panel(args.port, start_panel=_panel_task_starter()):
+                return 0
+            args.open, args.pair, args.web_action = True, False, None  # Serve one here instead.
         if args.command == "update":
             from oksoko.updates import apply_update, get_update_status
 
@@ -1620,6 +1632,20 @@ def _print_setup_verification(data: dict[str, Any]) -> None:
         print(f"  {profile['name']}: {outcome}")
 
 
+def _panel_task_starter():
+    """Return a callable that runs the installed Windows panel task, or None when there is none."""
+    if os.name != "nt":
+        return None
+    from oksoko.windows_services import WindowsServiceError, service_status, start_service
+
+    try:
+        if service_status("panel") in {"missing", "disabled", "unknown"}:
+            return None
+    except (OSError, WindowsServiceError):
+        return None
+    return lambda: start_service("panel")
+
+
 def _print_doctor(data: dict[str, Any]) -> None:
     plat = data.get("platform") or {}
     print("Oksoko Doctor — Many minds. One will.")
@@ -1648,6 +1674,9 @@ def _print_doctor(data: dict[str, Any]) -> None:
     for profile, snippet in data.get("claude_statusline", {}).items():
         print(f"  Claude status line ({profile}, interactive settings)")
         print(f"    {json.dumps(snippet)}")
+    if not statusline_supported() and any(a["provider"] == "claude" for a in data["adapters"]):
+        print("  Claude status line: unsupported on Windows; Claude quota stays unknown."
+              " Do not add a statusLine to Claude settings, managed Claude refuses it.")
 
 
 def _print_agents(adapters: list[dict[str, Any]]) -> None:

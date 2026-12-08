@@ -18,7 +18,11 @@ from oksoko.config import load_global_config, resolve_paths, save_global_config
 from oksoko.core import PolicyViolationError
 from oksoko.models import Availability
 from oksoko.web import PanelServer
-from test_v057_auth_flow_and_api import LocalStateCase
+
+if __package__:
+    from .test_v057_auth_flow_and_api import LocalStateCase
+else:
+    from test_v057_auth_flow_and_api import LocalStateCase
 
 
 RUNTIME_API = "/api/settings/runtime"

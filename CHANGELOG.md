@@ -2,6 +2,17 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.5.9]
+
+- **Live OpenCode & New Fail-Closed Provider Adapters:**
+  - Upgrade `OpenCodeAdapter` (`src/oksoko/adapters/opencode.py`) with safe default free-model discovery (`opencode models` → verified `opencode/*-free` models, `~/.opencode/bin` lookup) and isolated-worktree `workspace_write` support while keeping paid API keys fail-closed (`tests/test_v059_opencode_live_adapter.py`).
+  - Add fail-closed, stdlib-only adapters for **Gemini CLI** (`src/oksoko/adapters/gemini_cli.py`), **Qwen Code** (`src/oksoko/adapters/qwen.py`), **OpenRouter** (`src/oksoko/adapters/openrouter.py` with strict `:free` vs. budget-capped opt-in paid separation and pinned HTTPS TLS), and **Aider** (`src/oksoko/adapters/aider.py` with isolated-worktree write safety and loopback-only local model checks) (`tests/test_v059_gemini_and_qwen_adapters.py`, `tests/test_v059_openrouter_and_aider_adapters.py`).
+- **Windows Panel CLI Install, Accounts & Double-Click Installer (PR #17):**
+  - Add approval-gated missing-CLI installation from the Web Panel (`src/oksoko/provider_install.py`, `GET/POST /api/agents/<provider>/install` with official pinned WinGet packages and `--scope user`), in-panel **Add account** creation, double-click `Install-Oksoko.cmd` (`scripts/install.ps1 -InstallPython -OpenPanel` + Start menu shortcut + `uninstall.ps1` cleanup), and `oksoko web open` private launcher (`tests/test_windows_panel_fixes.py`).
+  - Fix Windows `doctor` Claude `statusLine` guidance, clear `adapter_fault_isolated` quota records when a working probe returns, and surface `missing_root` explanations in the Panel folder picker.
+- **Independent Audit Hardening (`M1`, `L1`, `L2`, `L3`):**
+  - Add locked read-modify-write `update_global_config()` (`src/oksoko/config.py`) for Panel toggle/runtime-settings handlers (`M1`), eliminate fd double-close on corrupt private panel JSON files (`L1`), clean up child processes/fds/locks if `AuthFlowService` thread start fails (`L2`), and wire safe fail-closed default probes for Gemini/Qwen/Aider (`L3`) (`tests/test_v059_audit_remediation.py`).
+
 ## [0.5.8]
 
 - **Per-Seat Quota Pool Separation (Codex, Claude, Antigravity):**

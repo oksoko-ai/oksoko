@@ -546,6 +546,7 @@ def run_probe_cmd(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
+            shell=False,
             start_new_session=True,
         )
     except OSError as exc:

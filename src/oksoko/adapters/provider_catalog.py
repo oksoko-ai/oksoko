@@ -1,4 +1,4 @@
-"""Offline inventory of provider candidates that have no managed execution path."""
+"""Offline inventory of documented provider access paths."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ class ProviderDescriptor:
     display_name: str
     access_paths: tuple[ProviderAccessPath, ...]
     executable: str | None = None
+    managed_adapter: str | None = None
     permission_ceiling: PermissionScope = field(default=PermissionScope.READ_ONLY, init=False)
     requires_zero_overage: bool = field(default=True, init=False)
     allow_paid_api_fallback: bool = field(default=False, init=False)
@@ -73,7 +74,7 @@ _PROVIDERS = {
                            "Active Qwen Plus/Pro or an included QwenCloud or Alibaba Coding Plan quota", _QWEN_DOCS),
         ProviderAccessPath(AccessTier.PAID_API, "API key from the selected provider",
                            "Pay-as-you-go API configuration", _QWEN_DOCS),
-    ), executable="qwen"),
+    ), executable="qwen", managed_adapter="qwen"),
     "gemini-cli": ProviderDescriptor("gemini-cli", "Gemini CLI", (
         ProviderAccessPath(AccessTier.FREE, "Eligible Google account or Gemini API key from Google AI Studio",
                            "Code Assist for individuals or a Gemini API project on the Free tier", _GEMINI_CLI_DOCS),
@@ -81,7 +82,7 @@ _PROVIDERS = {
                            "Included Google AI or Gemini Code Assist subscription quota", _GEMINI_CLI_DOCS),
         ProviderAccessPath(AccessTier.PAID_API, "Paid Gemini API key or Vertex AI credentials",
                            "Metered Gemini API or Vertex AI access", _GEMINI_CLI_DOCS),
-    ), executable="gemini"),
+    ), executable="gemini", managed_adapter="gemini"),
     "aider": ProviderDescriptor("aider", "Aider", (
         ProviderAccessPath(AccessTier.LOCAL, "No Aider account for local inference; endpoint credentials if required",
                            "Local-only model and endpoint, such as local Ollama", "https://aider.chat/docs/llms/ollama.html"),
@@ -89,24 +90,24 @@ _PROVIDERS = {
                            "Explicitly selected free model on a free access path", "https://aider.chat/docs/llms/"),
         ProviderAccessPath(AccessTier.PAID_API, "API key issued by the selected backend",
                            "Backend with usage-based billing", "https://aider.chat/docs/config/api-keys.html"),
-    ), executable="aider"),
+    ), executable="aider", managed_adapter="aider"),
     "opencode": ProviderDescriptor("opencode", "OpenCode", (
         ProviderAccessPath(AccessTier.LOCAL, "No OpenCode account for local inference; endpoint credentials if required",
                            "Local-only model and endpoint, such as local Ollama", _OPENCODE_DOCS),
-        ProviderAccessPath(AccessTier.FREE, "Credentials as required by the selected backend",
-                           "Explicitly selected free model on a free access path", _OPENCODE_DOCS),
+        ProviderAccessPath(AccessTier.FREE, "OpenCode CLI with no blocked API-key environment variables",
+                           "Stock adapter pins an opencode/*-free model listed by opencode models", _OPENCODE_DOCS),
         ProviderAccessPath(AccessTier.SUBSCRIPTION, "OpenCode Go account or an officially supported provider sign-in",
                            "Included subscription quota", _OPENCODE_DOCS),
         ProviderAccessPath(AccessTier.PAID_API, "API key issued by OpenCode Console or the selected backend",
                            "Backend with usage-based billing", _OPENCODE_DOCS),
-    ), executable="opencode"),
+    ), executable="opencode", managed_adapter="opencode"),
     "openrouter": ProviderDescriptor("openrouter", "OpenRouter", (
         ProviderAccessPath(AccessTier.FREE, "OpenRouter account and API key",
                            "Free model variant within its quota, with paid models and fallback excluded",
                            "https://openrouter.ai/collections/free-models/"),
         ProviderAccessPath(AccessTier.PAID_API, "OpenRouter account and API key",
-                           "Metered requests billed against OpenRouter credits", "https://openrouter.ai/pricing"),
-    )),
+                           "Explicit paid opt-in with a capped OpenRouter key", "https://openrouter.ai/pricing"),
+    ), managed_adapter="openrouter"),
     "gemini-api-free-tier": ProviderDescriptor("gemini-api-free-tier", "Gemini API free tier", (
         ProviderAccessPath(AccessTier.FREE, "Gemini API key from Google AI Studio",
                            "A project on the Free tier with billing disabled, using a free-tier model and features",

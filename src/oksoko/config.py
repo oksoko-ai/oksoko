@@ -8,7 +8,7 @@ import os
 import re
 import stat
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import InitVar, asdict, dataclass, field, fields
 from datetime import datetime
@@ -543,6 +543,14 @@ def save_global_config(paths: OksokoPaths, config: GlobalConfig) -> None:
     validated = GlobalConfig.from_dict(config.to_dict())
     with global_config_lock(paths):
         _write_global_config(paths, validated)
+
+
+def update_global_config(paths: OksokoPaths, mutate: Callable[[GlobalConfig], GlobalConfig]) -> GlobalConfig:
+    with global_config_lock(paths):
+        updated = mutate(load_global_config(paths))
+        saved = GlobalConfig.from_dict(updated.to_dict())
+        _write_global_config(paths, saved)
+        return saved
 
 
 def set_route_named_accounts(paths: OksokoPaths, enabled: bool) -> None:

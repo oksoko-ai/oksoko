@@ -54,6 +54,8 @@ Choose **Projeler** in settings to open the project panel. Select a registered p
 
 ### Optional Claude subscription quota
 
+This integration is available on Linux and macOS only. On Windows, `oksoko doctor` prints no snippet and Claude quota stays unknown: managed Claude refuses any `statusLine` in Claude settings there, so adding one takes Claude offline instead of reporting its quota.
+
 Run `oksoko doctor` and copy the `statusLine` snippet for your Claude auth profile (`default` for the built-in profile). Add the entry to your Claude user settings (`~/.claude/settings.json` by default), or save the snippet as a standalone JSON file and start Claude with `claude --settings /path/to/statusline.json`. Use the matching Claude profile and the same Oksoko state environment (including `OKSOKO_HOME`, if set) for Claude and `oksoko quota`.
 
 The snippet uses the resolved absolute path of the installed `oksoko` wrapper when it is on `PATH`. If the snippet starts with bare `oksoko`, replace it with the absolute wrapper path before adding it to your user settings. Managed discovery and runs accept the exact command with an optional trailing `--passthrough` and optional integer `padding` from 0 to 99. The wrapper must be owned by your user, with group and other write permissions disabled. To pipe the original input to another status-line script, add `--passthrough` and configure the pipeline in the standalone settings file used only by the interactive session.

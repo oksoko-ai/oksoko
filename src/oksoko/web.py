@@ -34,7 +34,7 @@ from oksoko.adapters.local_openai import (
 from oksoko.auth_flow import AuthFlowError, AuthFlowService, FLOW_ID, acknowledge_profile_billing, create_clean_profile
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
-from oksoko.config import GlobalConfig, load_global_config, save_global_config
+from oksoko.config import GlobalConfig, update_global_config
 from oksoko.conversation import PROJECT_ID, ConversationError, ConversationService, is_conversation_project
 from oksoko.core import (
     BillingAdmissionDenied, OksokoEngine, PolicyViolationError, ProviderAdmissionDenied, QuotaAdmissionDenied, SubtaskSpec,
@@ -54,6 +54,7 @@ from oksoko.panel_i18n import (
 from oksoko.platform import UnsafePathError, get_platform
 from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
+from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
 from oksoko.store import LeaseConflictError, StoreError
 from oksoko.telegram_miniapp import summarize_quota_snapshots
@@ -102,6 +103,7 @@ TASK_CONTROL_PATH = re.compile(r"/api/projects/([^/]+)/tasks/([^/]+)/(cancel|res
 SIGNIN_PATH = "/api/agents/signin"
 SIGNIN_FLOW_PATH = re.compile(r"/api/agents/signin/([^/]+)(/code)?")
 AGENT_TOGGLE_PATH = re.compile(r"/api/agents/([^/]+)/toggle")
+AGENT_INSTALL_PATH = re.compile(r"/api/agents/(claude|codex|agy)/install")
 RUNTIME_SETTINGS_PATH = "/api/settings/runtime"
 DEMO_PATH = "/api/demo/try"
 ADAPTER_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -229,9 +231,10 @@ class _PanelSessions:
                 return
             if not platform.verify_private_path(self._path, info, 0, mode_mask=0o077):
                 return
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                raw = json.loads(handle.read(65536))
+            handle = os.fdopen(fd, "r", encoding="utf-8")
             fd = -1
+            with handle:
+                raw = json.loads(handle.read(65536))
         except (OSError, ValueError, UnsafePathError):
             return
         finally:
@@ -843,6 +846,7 @@ class PanelServer(http.server.ThreadingHTTPServer):
             self.onboarding = OnboardingService(engine, self.work.folders if self.work is not None else None)
             self.auth_flows = AuthFlowService(engine, verifier=self.onboarding.verify_signin)
             self.setup_wizard = SetupWizard(self.onboarding)
+            self.provider_installer = ProviderInstaller()
             self.telegram_wizard = TelegramSetupWizard(engine.paths)
             self.telegram_pairing = TelegramPairingManager(engine.paths)
             self.telegram_service = TelegramServiceController()
@@ -1219,8 +1223,18 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     "admitted": check.get("admitted", False), "quota": _quota_for(name),
                     "can_acknowledge_billing": binding is not None, "billing_binding": binding,
                     "enabled": name not in engine.config.disabled_adapters,
+                    "install": (self.server.provider_installer.status(card["kind"])
+                                if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
                 })
             return 200, {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"]}
+        if install := AGENT_INSTALL_PATH.fullmatch(path):
+            installer = self.server.provider_installer
+            if self.command == "GET":
+                self._control_body({})
+                return 200, installer.status(install[1])
+            self._method("POST")
+            data = self._control_body({"confirmed": bool})
+            return 202, installer.start(install[1], confirmed=data["confirmed"])
         if toggle := AGENT_TOGGLE_PATH.fullmatch(path):
             self._method("POST")
             profile = unquote(toggle[1])
@@ -1228,28 +1242,28 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 raise RequestError(400, "error.rejected")
             data = self._control_body({"enabled": bool})
             enabled = data["enabled"]
-            known = (
-                {"claude", "codex", "agy", "grok", "opencode", "ollama"}
-                | set(engine.registry.names())
-                | set(engine.config.auth_profiles)
-                | set(engine.config.adapter_configs)
-                | set(engine.config.registered_plugins)
-                | set(engine.config.allowed_providers)
-                | set(engine.config.disabled_adapters)
-            )
-            if profile not in known:
-                raise RequestError(404, "error.page_missing")
-            with self.server._config_lock:
-                current = load_global_config(engine.paths) if engine.paths.config_file.exists() else engine.config
+
+            def toggle_agent(current: GlobalConfig) -> GlobalConfig:
+                known = (
+                    {"claude", "codex", "agy", "grok", "opencode", "ollama"}
+                    | set(engine.registry.names())
+                    | set(current.auth_profiles)
+                    | set(current.adapter_configs)
+                    | set(current.registered_plugins)
+                    | set(current.allowed_providers)
+                    | set(current.disabled_adapters)
+                )
+                if profile not in known:
+                    raise RequestError(404, "error.page_missing")
                 disabled = set(current.disabled_adapters)
                 if enabled:
                     disabled.discard(profile)
                 else:
                     disabled.add(profile)
-                updated_data = current.to_dict()
-                updated_data["disabled_adapters"] = sorted(disabled)
-                updated = GlobalConfig.from_dict(updated_data)
-                save_global_config(engine.paths, updated)
+                return replace(current, disabled_adapters=sorted(disabled))
+
+            with self.server._config_lock:
+                updated = update_global_config(engine.paths, toggle_agent)
                 engine.config = updated
                 if getattr(engine, "router", None) is not None:
                     engine.router.config = updated
@@ -1657,16 +1671,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if self.server.token in json.dumps(data):
             raise RequestError(400, "error.json")
         updates = _validate_runtime_settings_patch(data)
-        with self.server._config_lock:
-            current = load_global_config(engine.paths) if engine.paths.config_file.exists() else engine.config
+
+        def patch_settings(current: GlobalConfig) -> GlobalConfig:
             effective_workers = updates.get("max_parallel_workers", current.max_parallel_workers)
             effective_per_pool = updates.get("max_parallel_workers_per_pool", current.max_parallel_workers_per_pool)
             if effective_per_pool > effective_workers:
                 raise RequestError(400, "error.json")
-            merged = current.to_dict()
-            merged.update(updates)
-            updated = GlobalConfig.from_dict(merged)
-            save_global_config(engine.paths, updated)
+            return replace(current, **updates)
+
+        with self.server._config_lock:
+            updated = update_global_config(engine.paths, patch_settings)
             engine.config = updated
             if getattr(engine, "router", None) is not None:
                 engine.router.config = updated
@@ -1956,6 +1970,63 @@ def mint_running_panel_pair_code(port: int = 8765, *, runtime_dir: Path | None =
     except (KeyError, TypeError, ValueError, RecursionError):
         raise ValueError("Running panel returned an invalid pairing response") from None
     return {"code": code.replace("-", ""), "expires_at": expires_at}
+
+
+def _panel_answers(port: int) -> bool:
+    """Return whether an Oksoko panel serves its page on the loopback port, without credentials."""
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=3)
+    try:
+        connection.request("GET", "/", headers={"Host": f"{LOOPBACK}:{port}"})
+        with connection.getresponse() as response:
+            return response.status == 200 and b"Oksoko" in response.read(MAX_BODY)
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        connection.close()
+
+
+def _panel_key_roots() -> list[Path]:
+    roots = [Path(tempfile.gettempdir())]
+    if (runtime_parent := _panel_runtime_parent()) is not None:
+        roots.append(runtime_parent)
+    return roots
+
+
+def open_running_panel(port: int = 8765, *, start_panel=None, wait_seconds: float = 30.0,
+                       opener=webbrowser.open, launcher_seconds: float = 10.0) -> bool:
+    """Open the running local panel already signed in, starting it first through ``start_panel``.
+
+    Returns False when no panel answers and ``start_panel`` is None, so the caller can serve one.
+    The access key reaches the browser through a private launcher file, never a command line.
+    Without a usable private key the plain address opens, relying on the browser's panel session.
+    """
+    if not _panel_answers(port):
+        if start_panel is None:
+            return False
+        start_panel()
+        deadline = time.monotonic() + wait_seconds
+        while not _panel_answers(port):
+            if time.monotonic() >= deadline:
+                raise ValueError(f"The Oksoko panel did not start on port {port}")
+            time.sleep(0.5)
+    try:
+        mint_running_panel_pair_code(port)  # Proves the newest private key opens this panel.
+        key = _read_panel_access_key(_panel_key_roots())
+    except ValueError:
+        key = None
+    if key is None:
+        if not opener(f"http://{LOOPBACK}:{port}/"):
+            raise ValueError(f"Open http://{LOOPBACK}:{port} in your browser")
+        return True
+    with _panel_temp_directory() as directory:
+        launcher = Path(directory) / "open-oksoko.html"
+        url = html.escape(f"http://{LOOPBACK}:{port}/#access={key}", quote=True)
+        with open(launcher, "x", encoding="utf-8", opener=_private_file) as file:
+            file.write(f'<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url={url}">')
+        if not opener(launcher.as_uri()):
+            raise ValueError(f"Open http://{LOOPBACK}:{port} in your browser")
+        time.sleep(launcher_seconds)  # Let the browser read the launcher before it is removed.
+    return True
 
 
 def _panel_temp_directory() -> tempfile.TemporaryDirectory:

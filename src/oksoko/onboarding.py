@@ -248,9 +248,10 @@ class OnboardingService:
                 return
             if not platform.verify_private_path(self._cache_path, info, 0, mode_mask=0o077):
                 return
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                raw = json.loads(handle.read(65536))
+            handle = os.fdopen(fd, "r", encoding="utf-8")
             fd = -1
+            with handle:
+                raw = json.loads(handle.read(65536))
         except (OSError, ValueError, UnsafePathError):
             return
         finally:

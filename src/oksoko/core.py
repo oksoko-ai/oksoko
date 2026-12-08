@@ -41,7 +41,7 @@ from oksoko.auth_profiles import (
     AUTH_PROFILE_PROVIDERS, PROFILE_NAME_RE, AuthProfileError, AuthProfileSpec, parse_auth_profile, validate_config_root,
 )
 from oksoko.billing import BillingEvidence, valid_ack
-from oksoko.claude_statusline import valid_statusline_profile
+from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
 from oksoko.config import (
     GlobalConfig, OksokoPaths, edit_auth_profiles, edit_registered_plugins, global_config_lock, load_global_config,
     resolve_paths, set_adapter_enabled, set_billing_ack, set_fleet,
@@ -601,7 +601,9 @@ class OksokoEngine:
             },
             "reconciled_stale_leases": reconciled,
             "adapters": adapters_info,
-            "claude_statusline": {
+            # Managed Claude refuses any statusLine on Windows, so recommending one there would
+            # take Claude offline instead of reporting its quota.
+            "claude_statusline": {} if not statusline_supported() else {
                 profile: {"statusLine": {"type": "command",
                                          "command": f"{statusline_command} claude-statusline --profile {profile}"}}
                 for profile in sorted(claude_profiles) if valid_statusline_profile(profile)

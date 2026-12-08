@@ -40,7 +40,9 @@ export function chooseFolder(onChoose, initial = "") {
           button(t("chooseFolder"), () => {
             dialog.close();
             onChoose(item.path);
-          }))) : [h("p", {class: "muted"}, t("noResults"))]));
+          }))) : [h("p", {class: "muted wrap"}, data.missing_root
+          ? t("missingProjectRoot", {path: data.missing_root})
+          : t("noResults"))]));
     } catch (problem) {
       if (problem.name !== "AbortError") showError(error, problem);
     } finally {

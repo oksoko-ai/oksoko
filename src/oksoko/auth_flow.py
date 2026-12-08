@@ -361,7 +361,13 @@ class AuthFlowService:
                 raise AuthFlowError("Could not start the official sign-in CLI", 503) from None
             self._flows[flow.flow_id] = flow
             flow.worker = threading.Thread(target=self._monitor, args=(flow,), daemon=True)
-            flow.worker.start()
+            try:
+                flow.worker.start()
+            except BaseException:
+                self._flows.pop(flow.flow_id)
+                flow.worker = None
+                self._cleanup(flow)
+                raise
             return flow.payload()
 
     def _launch(self, flow: _Flow, env: dict[str, str], cwd: str) -> None:

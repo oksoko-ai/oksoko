@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v058-verification-scope) tracks open verification for v0.5.8. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v059-verification-scope) tracks open verification for v0.5.9. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -36,6 +36,29 @@ oksoko paths
 ```
 
 ## User-local install on Windows
+
+### Without a terminal
+
+Download a reviewed release or checkout as a ZIP, extract it to a folder that will
+stay in place, and double-click `Install-Oksoko.cmd`. It runs
+`scripts\install.ps1 -InstallPython -OpenPanel` for your Windows user only:
+
+- installs Python 3.11+ for your user through WinGet only when none is found;
+- installs the `oksoko.cmd` wrapper;
+- registers only the `OksokoPanel` task, so the panel starts at each logon;
+- adds an **Oksoko** Start menu shortcut that runs `oksoko web open`;
+- opens the panel in your browser, already signed in.
+
+`oksoko web open` opens the running panel signed in. When no panel answers, it
+starts the `OksokoPanel` task, or serves a panel in the foreground when the task
+is not installed. The access key reaches the browser through a private launcher
+file, never a command line. In the panel, **Ajanlar & Kota** installs a missing
+Claude Code, Codex, or Antigravity CLI from its official WinGet package
+(`Anthropic.ClaudeCode`, `OpenAI.Codex`, `Google.AntigravityCLI`) per user after
+you confirm the exact command, and **Hesap ekle** (Add account) connects
+additional accounts. `uninstall.ps1` removes the shortcut it created.
+
+### From PowerShell
 
 From the root of a reviewed checkout or extracted release, run in PowerShell:
 
@@ -141,12 +164,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.5.8 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.5.8`. The first writable state open migrates
+2. Install v0.5.9 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.5.9`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.5.8 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.5.9 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version

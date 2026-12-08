@@ -1,4 +1,4 @@
-"""Fixture-first, explicitly selected OpenCode CLI adapter (`opencode`)."""
+"""Explicitly selected, zero-overage OpenCode CLI adapter (`opencode`)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import re
+import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,9 +24,11 @@ from oksoko.adapters.base import (
     parse_json_terminal,
     prelaunch_denial_metadata,
     reported_usage_tokens,
+    run_probe_cmd,
 )
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
+from oksoko.platform import get_platform
 from oksoko.runner import JsonTerminalOutput, ProcessResult, build_sanitized_env
 from oksoko.security import redact_secrets, validate_option_operand
 
@@ -35,6 +38,7 @@ _API_KEY_ENV = re.compile(
     re.IGNORECASE,
 )
 _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
+_FREE_MODEL = re.compile(r"opencode/[A-Za-z0-9][A-Za-z0-9._-]{0,113}-free")
 _SESSION_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
@@ -124,6 +128,11 @@ class OpenCodeAccess:
     active_model: str | None = None
 
 
+@dataclass(frozen=True)
+class _OpenCodeDiscovery(AdapterDiscovery):
+    free_models: tuple[str, ...] = ()
+
+
 class _LaunchDenied(Exception):
     pass
 
@@ -132,7 +141,7 @@ class OpenCodeAdapter(BaseAdapter):
     name = "opencode"
     binary_name = "opencode"
     provider_name = "opencode"
-    adapter_version = "0.5.5"
+    adapter_version = "0.5.9"
     explicit_dispatch_only = True
     quota_model = QuotaModelType.UNKNOWN
 
@@ -141,19 +150,55 @@ class OpenCodeAdapter(BaseAdapter):
         *,
         access_probe: Callable[[str, Path, Mapping[str, str]], OpenCodeAccess | None] | None = None,
     ) -> None:
-        # Stock adapter fails closed until an explicit trusted session/billing probe verifies
-        # free, local, or included subscription access with overage disabled.
         self._access_probe = access_probe
+
+    def _find_binary(self) -> str | None:
+        found = super()._find_binary()
+        if found:
+            return found
+        name = "opencode.exe" if get_platform().os_family == "windows" else "opencode"
+        candidate = Path.home() / ".opencode" / "bin" / name
+        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+    def is_installed(self) -> bool:
+        return self._find_binary() is not None
+
+    def discover_free_models(self) -> tuple[str, ...]:
+        binary = self._find_binary()
+        return self._free_models(binary) if binary else ()
+
+    @staticmethod
+    def _free_models(binary: str) -> tuple[str, ...]:
+        if any(_API_KEY_ENV.fullmatch(key) for key in os.environ):
+            return ()
+        try:
+            with tempfile.TemporaryDirectory(prefix="oksoko-opencode-") as neutral_dir:
+                code, output, _ = run_probe_cmd([binary, "models"], timeout=5, cwd=Path(neutral_dir))
+        except OSError:
+            return ()
+        if code != 0:
+            return ()
+        lines = output.splitlines()
+        return tuple(sorted({line for line in lines if _FREE_MODEL.fullmatch(line)}))
+
+    def validate_model_selection(self, model: str | None, effort: str | None) -> None:
+        if model in (None, "default") or self._access_probe is not None or effort is not None:
+            return super().validate_model_selection(model, effort)
+        if model not in self.discover_free_models():
+            raise ValueError("OpenCode requires a listed free model")
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
             headless_exec=CapabilitySupport.SUPPORTED,
             structured_json=CapabilitySupport.SUPPORTED,
+            file_editing=CapabilitySupport.SUPPORTED,
+            workspace_isolation=CapabilitySupport.SUPPORTED,
+            worker_capable=CapabilitySupport.SUPPORTED,
             readonly_sandbox=CapabilitySupport.PARTIAL,
         )
 
     def manifest(self) -> AdapterManifest:
-        return replace(super().manifest(), declared_permissions=("subprocess", "workspace_read", "network"))
+        return replace(super().manifest(), declared_permissions=("subprocess", "workspace_read", "workspace_write", "network"))
 
     def discover(self) -> AdapterDiscovery:
         return self.discover_for(Path.home())
@@ -167,9 +212,9 @@ class OpenCodeAdapter(BaseAdapter):
     ) -> AdapterDiscovery:
         return self._discover(cwd, build_sanitized_env())
 
-    def _discover(self, cwd: Path, env: dict[str, str]) -> AdapterDiscovery:
+    def _discover(self, cwd: Path, env: dict[str, str], *, require_free: bool = False) -> _OpenCodeDiscovery:
         binary = self._find_binary()
-        discovery = AdapterDiscovery(
+        discovery = _OpenCodeDiscovery(
             self.name,
             bool(binary),
             binary,
@@ -188,7 +233,16 @@ class OpenCodeAdapter(BaseAdapter):
             )
         if binary is None:
             return discovery
-        status = self._access_probe(binary, cwd, dict(env)) if self._access_probe else None
+        if self._access_probe is None or require_free:
+            models = self._free_models(binary)
+            if not models:
+                return replace(discovery, notes="OpenCode did not list a verified free model")
+            discovery = replace(discovery, free_models=models)
+            if self._access_probe is None:
+                evidence = BillingEvidence("free", "OpenCode lists an explicitly free model", "opencode models")
+                return replace(discovery, healthy=True, authenticated=True, auth_method="free_model",
+                               billing=evidence, notes=evidence.summary)
+        status = self._access_probe(binary, cwd, dict(env))
         if not isinstance(status, OpenCodeAccess):
             return replace(discovery, notes="OpenCode session and disabled overage could not be verified")
         version = (
@@ -256,8 +310,16 @@ class OpenCodeAdapter(BaseAdapter):
         )
 
     def build_command(self, request: RunRequest) -> list[str]:
+        write = request.permission_scope == PermissionScope.WORKSPACE_WRITE
+        if write:
+            if (request.isolated_worktree is None
+                    or not request.working_dir.resolve().is_relative_to(request.isolated_worktree.resolve())
+                    or (request.project_root and request.isolated_worktree.resolve() == request.project_root.resolve())):
+                raise ValueError("OpenCode writes require an isolated worktree")
+            if not isinstance(request.model, str) or not _FREE_MODEL.fullmatch(request.model):
+                raise ValueError("OpenCode writes require an explicitly free model")
         if (
-            request.permission_scope != PermissionScope.READ_ONLY
+            request.permission_scope not in (PermissionScope.READ_ONLY, PermissionScope.CHAT_ONLY, PermissionScope.WORKSPACE_WRITE)
             or request.allow_paid_api_fallback
             or request.resume_session_id is not None
             or request.input_image is not None
@@ -266,12 +328,11 @@ class OpenCodeAdapter(BaseAdapter):
             or not request.prompt.strip()
             or "\x00" in request.prompt
         ):
-            raise ValueError("Unsupported OpenCode read-only request")
+            raise ValueError("Unsupported OpenCode request")
         argv = [
             request.binary_path or self._find_binary() or self.binary_name,
             "run",
-            "--agent",
-            "plan",
+            *([] if write else ["--agent", "plan"]),
             "--pure",
             "--format",
             "json",
@@ -339,12 +400,18 @@ class OpenCodeAdapter(BaseAdapter):
             elif discovery.billing.mode not in ("free", "subscription"):
                 raise _LaunchDenied(discovery.billing.summary)
 
-        discovery = self._discover(request.working_dir, env)
+        write = request.permission_scope == PermissionScope.WORKSPACE_WRITE
+        discovery = self._discover(request.working_dir, env, require_free=write)
         try:
             check_billing(discovery)
         except _LaunchDenied as exc:
             kind = ErrorKind.PAID_API if discovery.billing.mode == "paid_api" else ErrorKind.AUTH_REQUIRED
             return deny(kind, str(exc))
+        if discovery.free_models:
+            model = discovery.free_models[0] if request.model in (None, "default") else request.model
+            if model not in discovery.free_models:
+                return deny(ErrorKind.PAID_API, "OpenCode requires a listed free model")
+            request = replace(request, model=model)
         try:
             argv = self.build_command(replace(request, binary_path=discovery.binary_path))
         except ValueError as exc:
@@ -361,7 +428,7 @@ class OpenCodeAdapter(BaseAdapter):
             request.quota_check(self.probe_quota())
 
         def verify_launch() -> None:
-            current = self._discover(request.working_dir, env)
+            current = self._discover(request.working_dir, env, require_free=write)
             if current != discovery:
                 raise _LaunchDenied("OpenCode executable or billing evidence changed before launch")
             check_billing(current)

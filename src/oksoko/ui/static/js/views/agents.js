@@ -13,8 +13,12 @@ const displayNames = {
   claude: "Claude",
   codex: "Codex",
   agy: "Antigravity",
-  gemini: "Gemini",
+  gemini: "Gemini CLI",
+  qwen: "Qwen Code",
+  aider: "Aider",
+  openrouter: "OpenRouter",
   ollama: "Ollama",
+  opencode: "OpenCode",
 };
 
 const statusDescriptions = {
@@ -179,11 +183,15 @@ function agentCard(ctx, agent) {
 
   let action = verify;
   let extra = null;
-  if (status === "signInRequired" && oauthHosts[agent.kind]) {
+  if (status === "missing" && agent.install?.method === "winget") {
+    action = copper(t("installCli"), () => installCli(ctx, agent));
+  } else if (status === "missing" && agent.install?.url) {
+    action = h("a", {class: "button", href: agent.install.url, target: "_blank", rel: "noopener noreferrer"},
+      svgIcon("external", 15), t("installPage"));
+  } else if (status === "signInRequired" && oauthHosts[agent.kind]) {
     action = copper(t("signInOneClick"), () => signIn(ctx, agent.kind, agent.id === agent.kind ? undefined : agent.id));
   } else if (agent.reason === "settings_override" && oauthHosts[agent.kind]) {
-    action = copper(t("cleanProfile"), () => signIn(ctx, agent.kind, undefined, async () =>
-      (await post("/api/agents/profiles/create-clean", {provider: agent.kind})).name));
+    action = copper(t("cleanProfile"), () => createAccount(ctx, agent.kind));
   } else if (status === "confirmSubscription") {
     const confirmed = h("input", {type: "checkbox", onchange: () => { acknowledge.disabled = !confirmed.checked; }});
     const acknowledge = copper(t("confirmSubscription"), () => {
@@ -220,6 +228,63 @@ function agentCard(ctx, agent) {
     extra,
     error,
     h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"}, action, toggle)));
+}
+
+// The official publisher package is installed only after the person confirms the exact command.
+function installCli(ctx, agent) {
+  const plan = agent.install;
+  const path = `/api/agents/${encodeURIComponent(agent.kind)}/install`;
+  const error = errorBox();
+  const status = h("p", {role: "status"});
+  const confirmed = h("input", {type: "checkbox", onchange: () => { start.disabled = !confirmed.checked; }});
+  const start = copper(t("installNow"), () => void run(start, error, async () => {
+    show(await post(path, {confirmed: confirmed.checked}));
+    void poll();
+  }), {disabled: true});
+  const consent = h("div", {class: "stack tight"},
+    h("p", null, t("installSource", {package: plan.package, publisher: plan.publisher})),
+    h("code", {class: "wrap"}, plan.command),
+    h("label", {class: "row muted"}, confirmed, t("installConfirm")), start);
+  const dialog = showDialog(t("installTitle", {name: agentLabel(agent)}),
+    h("div", {class: "stack"}, consent, status, error));
+  let timer;
+  dialog.addEventListener("close", () => clearTimeout(timer));
+  function show(job) {
+    consent.hidden = job.state === "running" || job.state === "succeeded";
+    status.textContent = job.state === "idle" ? "" : t("install_" + job.state);
+    if (job.state === "failed") showError(error, new Error(job.output || t("install_failed")));
+    return job.state;
+  }
+  async function poll() {
+    if (!dialog.open) return;
+    try {
+      const state = show(await get(path));
+      if (state === "running") {
+        timer = setTimeout(poll, 2000);
+      } else if (state === "succeeded") {
+        await post("/api/onboarding/verify", {providers: [agent.id]}).catch(() => {});
+        await ctx.refresh();
+      }
+    } catch (problem) {
+      if (problem.name !== "AbortError") showError(error, problem);
+    }
+  }
+}
+
+// Each account gets its own clean profile, then the same verified sign-in flow as the cards.
+function createAccount(ctx, kind) {
+  signIn(ctx, kind, undefined, async () =>
+    (await post("/api/agents/profiles/create-clean", {provider: kind})).name);
+}
+
+function addAccountDialog(ctx) {
+  const choices = Object.keys(oauthHosts).map(kind => button(displayNames[kind] ?? kind, () => {
+    dialog.close();
+    createAccount(ctx, kind);
+  }));
+  const dialog = showDialog(t("addAccount"), h("div", {class: "stack"},
+    h("p", {class: "muted"}, t("addAccountHint")),
+    h("div", {class: "row"}, ...choices)));
 }
 
 function telegramShortcutCard() {
@@ -265,7 +330,8 @@ export function mountAgents(ctx) {
     h("a", {class: "button copper", href: "#/chat"}, t("goToChat"), svgIcon("arrowRight", 16)));
   ctx.stage.append(h("section", {class: "view"},
     h("header", {class: "view-header"},
-      h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle")))),
+      h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle"))),
+      primary(t("addAccount"), () => addAccountDialog(ctx))),
     clock, cards, quickChat));
   let signature;
   return {
