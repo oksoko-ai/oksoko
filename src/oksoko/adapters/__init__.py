@@ -17,9 +17,12 @@ from oksoko.adapters.base import (
 )
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
+from oksoko.adapters.deepseek import DeepSeekAccess, DeepSeekAdapter
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.adapters.gemini_api import GeminiAPIAccess, GeminiAPIAdapter
 from oksoko.adapters.gemini_cli import GeminiCLIAdapter
 from oksoko.adapters.grok import GrokAccess, GrokAdapter
+from oksoko.adapters.kimi import KimiCodeAdapter
 from oksoko.adapters.opencode import OpenCodeAccess, OpenCodeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
 from oksoko.adapters.openrouter import OpenRouterAccess, OpenRouterAdapter
@@ -41,11 +44,16 @@ __all__ = [
     "BaseAdapter",
     "ClaudeAdapter",
     "CodexAdapter",
+    "DeepSeekAccess",
+    "DeepSeekAdapter",
     "FakeAdapter",
     "FakeScriptStep",
+    "GeminiAPIAccess",
+    "GeminiAPIAdapter",
     "GeminiCLIAdapter",
     "GrokAccess",
     "GrokAdapter",
+    "KimiCodeAdapter",
     "ModelOption",
     "OpenAICompatLocalAdapter",
     "OpenCodeAccess",

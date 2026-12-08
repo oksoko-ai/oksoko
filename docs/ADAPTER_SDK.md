@@ -147,3 +147,15 @@ python3 -B -m oksoko --project "$pilot_project" run \
 ```
 
 A successful run prints the task ID and `Offline process adapter pilot completed.` To stop an active run from another terminal using the same state and project, use `python3 -B -m oksoko --project "$pilot_project" cancel <task-id>`. The pilot normally returns immediately. Only the test peers introduce delays. To use an existing configuration, add `"enable_offline_process_adapter": true` to the global config and include `offline-process` in the project allowlist. Select the pilot explicitly for a run. Automatic routing, failover selection, and auto-resume skip it.
+
+## SDK 1.0 compliance report
+
+Call `oksoko.sdk_compliance.verify_adapter_compliance(adapter)` on a fresh
+offline fixture. Inspect `report.ok` or serialize `report.to_dict()` for CI.
+The verifier checks the exact contract version, manifest permissions and capability
+declarations, exercises managed billing denial for unknown and paid evidence
+without an acknowledgement, and injects a discovery fault containing a synthetic
+credential to check host isolation and redaction. External in-process fixtures
+also run the adapter contract kit and must supply deterministic offline discovery.
+The checks never dispatch tasks. Exercise provider-specific billing probes and
+transport behavior separately with offline fixtures.

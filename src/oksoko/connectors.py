@@ -225,9 +225,14 @@ class ConnectorRegistry:
             _verified_request.reset(context_token)
 
 
-def real_connectors() -> list[ToolConnector]:
+def real_connectors(*, custom_api_hosts: Iterable[str] | None = None) -> list[ToolConnector]:
     """Create the opt-in real connectors. Registration and grants remain explicit."""
     from oksoko.connector_github import GitHubConnector
     from oksoko.connector_web_research import WebResearchConnector
 
-    return [GitHubConnector(), WebResearchConnector()]
+    from oksoko.connector_scoped_api import CustomAPIConnector, GitLabConnector
+
+    connectors = [GitHubConnector(), WebResearchConnector(), GitLabConnector()]
+    if custom_api_hosts is not None:
+        connectors.append(CustomAPIConnector(custom_api_hosts))
+    return connectors

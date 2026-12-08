@@ -56,8 +56,11 @@ export function chooseFolder(onChoose, initial = "") {
 export function reviewRouting(ctx, plan, onComplete = () => {}) {
   const changes = plan.changes;
   const error = errorBox();
+  const waiting = h("p", {class: "muted wrap", role: "status", hidden: true}, t("planApplying"));
   const submit = primary(t("approve"), () => void run(submit, error, async () => {
-    const {result} = await post("/api/onboarding/complete", {plan: plan.request, digest: plan.digest, approved: true});
+    waiting.hidden = false;
+    const {result} = await post("/api/onboarding/complete", {plan: plan.request, digest: plan.digest, approved: true})
+      .finally(() => { waiting.hidden = true; });
     dialog.close();
     onComplete(result);
     ctx.toast(t("saved"));
@@ -69,7 +72,7 @@ export function reviewRouting(ctx, plan, onComplete = () => {}) {
     h("div", {class: "stack tight"}, h("strong", null, t("providers")),
       h("p", {class: "wrap"}, changes.allowed_providers.before.join(", "), " → ", changes.allowed_providers.after.join(", ")),
       h("strong", null, t("policy")), h("p", null, changes.routing_policy.before, " → ", changes.routing_policy.after)),
-    plan.blockers.length > 0 && h("div", {class: "stack tight"}, h("p", null, t("blockedPlan")), list), error, submit));
+    plan.blockers.length > 0 && h("div", {class: "stack tight"}, h("p", null, t("blockedPlan")), list), waiting, error, submit));
 }
 
 function addProject(ctx, hasProjects) {

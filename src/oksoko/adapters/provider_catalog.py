@@ -61,12 +61,12 @@ _PROVIDERS = {
                            "Kimi Code membership quota with Extra Usage disabled", _KIMI_DOCS),
         ProviderAccessPath(AccessTier.PAID_API, "Moonshot AI Open Platform API key",
                            "Metered Open Platform API access", _KIMI_DOCS),
-    ), executable="kimi"),
+    ), executable="kimi", managed_adapter="kimi"),
     "deepseek": ProviderDescriptor("deepseek", "DeepSeek", (
         ProviderAccessPath(AccessTier.PAID_API, "DeepSeek Platform API key",
                            "Metered access to the official DeepSeek API",
                            "https://api-docs.deepseek.com/api/deepseek-api/"),
-    ), executable="dsh"),
+    ), executable="dsh", managed_adapter="deepseek"),
     "qwen-code": ProviderDescriptor("qwen-code", "Qwen Code", (
         ProviderAccessPath(AccessTier.LOCAL, "Custom provider setup; endpoint credentials if required",
                            "Local-only model and compatible endpoint", _QWEN_DOCS),
@@ -112,7 +112,7 @@ _PROVIDERS = {
         ProviderAccessPath(AccessTier.FREE, "Gemini API key from Google AI Studio",
                            "A project on the Free tier with billing disabled, using a free-tier model and features",
                            "https://ai.google.dev/gemini-api/docs/billing"),
-    )),
+    ), managed_adapter="gemini-api"),
 }
 
 

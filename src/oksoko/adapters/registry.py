@@ -19,9 +19,12 @@ from oksoko.adapters.aider import AiderAdapter
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
+from oksoko.adapters.deepseek import DeepSeekAdapter
 from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.gemini_api import GeminiAPIAdapter
 from oksoko.adapters.gemini_cli import GeminiCLIAdapter
 from oksoko.adapters.grok import GrokAdapter
+from oksoko.adapters.kimi import KimiCodeAdapter
 from oksoko.adapters.opencode import OpenCodeAdapter
 from oksoko.adapters.openai_compat import OpenAICompatFreeTierAdapter, OpenAICompatLocalAdapter
 from oksoko.adapters.openrouter import OpenRouterAdapter
@@ -30,7 +33,7 @@ from oksoko.adapters.process_host import (
 )
 from oksoko.adapters.provider_catalog import ProviderDiscovery, discover_providers
 from oksoko.adapters.qwen import QwenCodeAdapter
-from oksoko.billing import BillingEvidence
+from oksoko.billing import BillingEvidence, valid_ack
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
 
@@ -39,15 +42,17 @@ class AdapterContractError(Exception):
     """Raised when an adapter violates the versioned Oksoko Adapter SDK contract."""
 
 
-_OPENAI_COMPAT_TYPES = (OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter, OpenRouterAdapter)
+_IN_PROCESS_HTTP_TYPES = (
+    OpenAICompatLocalAdapter, OpenAICompatFreeTierAdapter, OpenRouterAdapter, DeepSeekAdapter, GeminiAPIAdapter,
+)
 _SHIPPED_ADAPTER_TYPES = (
     ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, GeminiCLIAdapter, QwenCodeAdapter,
-    AiderAdapter, FakeAdapter, *_OPENAI_COMPAT_TYPES,
+    AiderAdapter, KimiCodeAdapter, FakeAdapter, *_IN_PROCESS_HTTP_TYPES,
 )
 _BUILTIN_ADAPTER_NAMES = frozenset(
     adapter.name for adapter in (
         ClaudeAdapter, CodexAdapter, AgyAdapter, GrokAdapter, OpenCodeAdapter, GeminiCLIAdapter, QwenCodeAdapter,
-        AiderAdapter, OpenRouterAdapter, OfflineProcessAdapter,
+        AiderAdapter, KimiCodeAdapter, OpenRouterAdapter, DeepSeekAdapter, GeminiAPIAdapter, OfflineProcessAdapter,
     )
 )
 
@@ -254,10 +259,11 @@ class AdapterRegistry:
         return type(self._adapters.get(name)) is OpenAICompatLocalAdapter
 
     def is_free_tier(self, name: str | None) -> bool:
-        return type(self._adapters.get(name)) is OpenAICompatFreeTierAdapter
+        adapter = self._adapters.get(name)
+        return type(adapter) is OpenAICompatFreeTierAdapter or bool(getattr(adapter, "supports_free_tier", False))
 
     def is_in_process_openai(self, name: str | None) -> bool:
-        return type(self._adapters.get(name)) in _OPENAI_COMPAT_TYPES
+        return type(self._adapters.get(name)) in _IN_PROCESS_HTTP_TYPES
 
     def requires_explicit_selection(self, name: str | None) -> bool:
         return name is not None and (self.is_offline_process(name) or self.explicit_dispatch_only(name))
@@ -321,12 +327,31 @@ class AdapterRegistry:
             return evidence.for_executable(discovery.binary_path, discovery.version)
         return BillingEvidence(provenance="unverified external adapter")
 
+    def billing_denial(self, provider: str, evidence: BillingEvidence,
+                       acks: dict[str, dict[str, str]]) -> tuple[str, str] | None:
+        """Apply managed billing admission to the observed account and registration."""
+        if evidence.mode in ("paid", "paid_api"):
+            return "paid_session", f"Provider {provider!r} reports paid API or Console billing"
+        if evidence.mode in ("subscription", "free", "local") or (
+            evidence.mode == "offline" and self.is_offline_process(provider)
+        ):
+            return None
+        if self.is_native_agy(provider) or self.explicit_dispatch_only(provider):
+            if not evidence.profile_only or not valid_ack(evidence, self.get_profile(provider), acks.get(provider)):
+                return "billing_unverified", evidence.summary
+            return None
+        if valid_ack(evidence, self.get_profile(provider), acks.get(provider)):
+            return None
+        return "billing_unverified", (
+            f"Provider {provider!r} requires a current, account-scoped subscription and overage acknowledgement"
+        )
+
     def passive_routing_discovery(
         self, name: str, project_root: Path,
     ) -> tuple[bool, BillingEvidence | None, str | None]:
         """Inspect adapter registration without running provider discovery or quota probes."""
         adapter = self.get(name)
-        if type(adapter) in (FakeAdapter, *_OPENAI_COMPAT_TYPES):
+        if type(adapter) in (FakeAdapter, *_IN_PROCESS_HTTP_TYPES):
             discovery = self.safe_discover(name)
             return discovery.installed and discovery.healthy, discovery.billing, None
         if type(adapter) in (ClaudeAdapter, CodexAdapter, AgyAdapter):
@@ -516,7 +541,10 @@ def default_registry(
     grok = GrokAdapter()
     if grok.discover().installed:
         registry.register(grok)
-    for adapter in (OpenCodeAdapter(), GeminiCLIAdapter(), QwenCodeAdapter(), AiderAdapter(), OpenRouterAdapter()):
+    for adapter in (
+        OpenCodeAdapter(), GeminiCLIAdapter(), QwenCodeAdapter(), AiderAdapter(), KimiCodeAdapter(),
+        OpenRouterAdapter(), DeepSeekAdapter(), GeminiAPIAdapter(),
+    ):
         if adapter.is_installed():
             registry.register(adapter)
     if enable_offline_process_adapter is True:

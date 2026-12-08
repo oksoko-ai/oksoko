@@ -2,6 +2,21 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.0]
+
+- **3-OS Zero-Terminal Double-Click Installers & Panel CLI Install Parity:**
+  - Add macOS double-click installer (`Install-Oksoko.command`), user-scoped LaunchAgent (`io.oksoko.panel.plist`), Homebrew in-panel CLI installation (`provider_install.py` for `claude` and `codex`, fail-closed manual fallback for `agy`), and `oksoko web open` macOS LaunchAgent support (`tests/test_v060_macos_panel_install.py`).
+  - Add Linux double-click installer (`Install-Oksoko.sh`), user-scoped `systemd --user` panel service + `.desktop` launcher entry, `oksoko web open` Linux systemd support, missing/outdated Python 3.11+ refusal without touching system packages, and Setup modal optional provider offers with IDE-only vs. CLI distinction (`tests/test_v060_zero_terminal_install_parity.py`).
+  - Refine Panel account status (`Not enabled` + `Open routing` link instead of `Settings conflict`), refresh `/api/quota` from agent cards, and surface plan-approval progress copy (`planApplying`).
+- **Complete Provider Adapter Matrix (Fail-Closed):**
+  - Add **Kimi Code CLI** (`src/oksoko/adapters/kimi.py`), **DeepSeek** (`src/oksoko/adapters/deepseek.py`), and **Gemini API free-tier** (`src/oksoko/adapters/gemini_api.py`) with shared pinned-HTTPS TLS (`_pinned_https.py`) and verified-API billing guards (`_verified_api.py`), plus capability-based free-tier paid-hold persistence (`tests/test_v060_remaining_providers.py`).
+- **Scoped Connectors, Office/Media Limits & SDK 1.0 Compliance Kit:**
+  - Add SSRF-protected, approval-gated **GitLab** and **Custom Scoped HTTP/MCP-API** connectors (`src/oksoko/connector_scoped_api.py`).
+  - Add pure-stdlib Office XML extraction (`.docx`, `.pptx`, `.xlsx` with zip-bomb/XML/deadline caps) and per-category media size/resource limits in `src/oksoko/media_pipeline.py`.
+  - Add third-party **Adapter SDK 1.0** and **Connector SDK 1.0** compliance runner (`src/oksoko/sdk_compliance.py`) (`tests/test_v060_connectors_media_sdk.py`).
+- **Independent Audit (`GO`):**
+  - Audited via OpenCode (`opencode/subq-savant-1.4-free`, `--agent plan --pure`): **GO** (`0 Critical / 0 High / 0 Medium`); fixed Low findings (`_text` pre-decode `max_text_bytes`, Windows `:` filename skip in Kimi probe, capability-based `is_free_tier`).
+
 ## [0.5.9]
 
 - **Live OpenCode & New Fail-Closed Provider Adapters:**

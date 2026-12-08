@@ -101,7 +101,7 @@ class TestShippedAdapterKit(unittest.TestCase):
     def test_runtime_never_imports_the_kit(self) -> None:
         kit_dir = SOURCE / "adapter_kit"
         for path in SOURCE.rglob("*.py"):
-            if kit_dir in path.parents:
+            if kit_dir in path.parents or path == SOURCE / "sdk_compliance.py":
                 continue
             for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
                 names = []

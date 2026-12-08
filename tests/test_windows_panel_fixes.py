@@ -126,7 +126,7 @@ class TestProviderInstaller(unittest.TestCase):
         self.assertIn("--scope user", plan["command"])
         for platform, winget in (("darwin", False), ("linux", False), ("win32", False)):
             with self.subTest(platform=platform):
-                manual = install_plan("codex", platform=platform, winget_available=winget)
+                manual = install_plan("codex", platform=platform, winget_available=winget, brew_available=False)
                 self.assertEqual(manual, {"provider": "codex", "method": "manual", "url": INSTALL_PAGES["codex"]})
         with self.assertRaises(ProviderInstallError):
             install_plan("../../evil", platform="win32", winget_available=True)
@@ -225,8 +225,27 @@ class TestPanelCopy(unittest.TestCase):
         self.assertIn('"/api/agents/profiles/create-clean"', agents)
         copy = (STATIC / "i18n.js").read_text(encoding="utf-8")
         self.assertIn("installCli(ctx, agent)", agents)
-        for key in ("addAccount:", "addAccountHint:", "missingProjectRoot:", "installConfirm:", "install_failed:"):
+        for key in ("addAccount:", "addAccountHint:", "missingProjectRoot:", "installConfirm:", "install_failed:",
+                    "notAllowed:", "agentDescNotAllowed:", "openRouting:"):
             self.assertIn(key, copy)
+
+    def test_verified_profile_outside_routing_is_not_called_a_settings_conflict(self) -> None:
+        agents = (STATIC / "views" / "agents.js").read_text(encoding="utf-8")
+        not_allowed = agents.index('agent.admitted && !agent.reason) return ["notAllowed"')
+        self.assertLess(not_allowed, agents.index('if (agent.state === "blocked") return ["conflict"'))
+        self.assertIn('href: "#/settings?tab=routing"}, t("openRouting")', agents)
+
+    def test_card_refresh_also_reads_quota(self) -> None:
+        agents = (STATIC / "views" / "agents.js").read_text(encoding="utf-8")
+        verify = agents.index('await post("/api/onboarding/verify", {providers: [agent.id]});\n      await post("/api/quota", {})')
+        self.assertGreater(verify, 0)
+        self.assertIn("problem.status !== 409", agents)
+
+    def test_plan_approval_says_it_is_still_working(self) -> None:
+        projects = (STATIC / "views" / "projects.js").read_text(encoding="utf-8")
+        self.assertIn('t("planApplying")', projects)
+        self.assertIn("waiting.hidden = false;", projects)
+        self.assertIn("planApplying:", (STATIC / "i18n.js").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

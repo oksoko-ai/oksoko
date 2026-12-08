@@ -41,3 +41,33 @@ The SDK exposes `CONNECTOR_SDK_VERSION` (`"1.0"`) and `verify_connector_contract
 - **Secret redaction & failure handling:** verifies probe secrets are redacted and failed dispatches consume their approval without retrying.
 
 `reference_connectors()` returns five offline reference descriptors (`github`, `gitlab`, `web_research`, `calendar`, and `social`) whose read actions skip approval while side-effect actions require explicit operator confirmation and make no network calls.
+
+## Scoped HTTPS connectors
+
+`real_connectors()` includes GitLab alongside GitHub and Web Research. To include
+`custom_api`, pass `custom_api_hosts=["api.example.com"]`. Register and grant
+each action for an exact workspace and project before dispatch.
+
+| Connector | Action | Parameters |
+| --- | --- | --- |
+| gitlab | read_issue, read_merge_request | project (numeric ID as a string or namespace/project), iid (positive integer) |
+| custom_api | get | url |
+| custom_api | post, put, patch, delete | url and optional JSON body |
+
+GitLab returns selected issue or merge request metadata from gitlab.com. For private
+projects, construct `GitLabConnector(token=...)` from `oksoko.connector_scoped_api`
+with an operator-supplied credential. The custom connector accepts JSON endpoints,
+including HTTP-hosted MCP API requests. Use the registry's prepare/confirm flow
+for every non-GET request, including read operations carried over POST. Review the
+method, destination and body before confirming. Only grant GET for endpoints whose
+GET semantics are read-only. Configure exact lowercase hosts serving HTTPS on port
+443. All DNS answers must be public, and the socket connects directly to a validated
+address with TLS hostname verification. Redirects are refused. The default request
+deadline is 10 seconds and the default response cap is 1 MiB. Responses are JSON,
+with sensitive fields and recognizable credentials masked.
+
+Call `oksoko.sdk_compliance.verify_connector_compliance(connector)` on a fresh
+offline fixture. Its `.ok` flag and JSON-compatible `.to_dict()` cover SDK version,
+actions, grants, approval declaration types, confirmation, redaction and fault
+handling through the registry. The registry tests stub action handlers. Test
+the semantics, outputs and transport of individual handlers separately.

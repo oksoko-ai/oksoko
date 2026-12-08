@@ -14,6 +14,9 @@ const displayNames = {
   codex: "Codex",
   agy: "Antigravity",
   gemini: "Gemini CLI",
+  "gemini-api": "Gemini API",
+  kimi: "Kimi Code",
+  deepseek: "DeepSeek",
   qwen: "Qwen Code",
   aider: "Aider",
   openrouter: "OpenRouter",
@@ -26,12 +29,13 @@ const statusDescriptions = {
   signInRequired: "agentDescSignIn",
   confirmSubscription: "agentDescBilling",
   conflict: "agentDescConflict",
+  notAllowed: "agentDescNotAllowed",
   exhausted: "agentDescExhausted",
   missing: "agentDescMissing",
   needsVerification: "agentDescVerify",
 };
 
-function agentLabel(agent) {
+export function agentLabel(agent) {
   return displayNames[agent.id] ?? agent.id;
 }
 
@@ -45,6 +49,7 @@ export function agentStatus(agent) {
   if (agent.quota?.status === "exhausted" || (Number.isFinite(agent.quota?.remaining_pct) && agent.quota.remaining_pct <= 0)) {
     return ["exhausted", "danger"];
   }
+  if (agent.state === "blocked" && agent.admitted && !agent.reason) return ["notAllowed", "info"];
   if (agent.state === "blocked") return ["conflict", "warn"];
   return agent.ready ? ["ready", "ok"] : ["needsVerification", "info"];
 }
@@ -183,7 +188,7 @@ function agentCard(ctx, agent) {
 
   let action = verify;
   let extra = null;
-  if (status === "missing" && agent.install?.method === "winget") {
+  if (status === "missing" && ["winget", "homebrew"].includes(agent.install?.method)) {
     action = copper(t("installCli"), () => installCli(ctx, agent));
   } else if (status === "missing" && agent.install?.url) {
     action = h("a", {class: "button", href: agent.install.url, target: "_blank", rel: "noopener noreferrer"},
@@ -192,6 +197,8 @@ function agentCard(ctx, agent) {
     action = copper(t("signInOneClick"), () => signIn(ctx, agent.kind, agent.id === agent.kind ? undefined : agent.id));
   } else if (agent.reason === "settings_override" && oauthHosts[agent.kind]) {
     action = copper(t("cleanProfile"), () => createAccount(ctx, agent.kind));
+  } else if (status === "notAllowed") {
+    action = h("a", {class: "button copper", href: "#/settings?tab=routing"}, t("openRouting"));
   } else if (status === "confirmSubscription") {
     const confirmed = h("input", {type: "checkbox", onchange: () => { acknowledge.disabled = !confirmed.checked; }});
     const acknowledge = copper(t("confirmSubscription"), () => {
@@ -205,6 +212,7 @@ function agentCard(ctx, agent) {
   } else if (status === "ready") {
     const refreshBtn = button([svgIcon("refresh", 15), t("refresh")], () => void run(refreshBtn, error, async () => {
       await post("/api/onboarding/verify", {providers: [agent.id]});
+      await post("/api/quota", {}).catch(problem => { if (problem.status !== 409) throw problem; });
       await ctx.refresh();
     }), {disabled: !agent.checkable});
     action = refreshBtn;
@@ -231,8 +239,9 @@ function agentCard(ctx, agent) {
 }
 
 // The official publisher package is installed only after the person confirms the exact command.
-function installCli(ctx, agent) {
+export function installCli(ctx, agent) {
   const plan = agent.install;
+  const manager = plan.method === "homebrew" ? "Homebrew" : "WinGet";
   const path = `/api/agents/${encodeURIComponent(agent.kind)}/install`;
   const error = errorBox();
   const status = h("p", {role: "status"});
@@ -242,7 +251,7 @@ function installCli(ctx, agent) {
     void poll();
   }), {disabled: true});
   const consent = h("div", {class: "stack tight"},
-    h("p", null, t("installSource", {package: plan.package, publisher: plan.publisher})),
+    h("p", null, t("installSource", {package: plan.package, publisher: plan.publisher, manager})),
     h("code", {class: "wrap"}, plan.command),
     h("label", {class: "row muted"}, confirmed, t("installConfirm")), start);
   const dialog = showDialog(t("installTitle", {name: agentLabel(agent)}),
@@ -269,6 +278,7 @@ function installCli(ctx, agent) {
       if (problem.name !== "AbortError") showError(error, problem);
     }
   }
+  if (!plan.state || show(plan) === "running") void poll();
 }
 
 // Each account gets its own clean profile, then the same verified sign-in flow as the cards.

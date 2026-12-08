@@ -1444,21 +1444,7 @@ class OksokoEngine:
                         evidence: BillingEvidence | None = None) -> tuple[str, str] | None:
         if evidence is None:
             evidence = self._billing_observations.get(provider, BillingEvidence())
-        if evidence.mode in ("paid", "paid_api"):
-            return "paid_session", f"Provider {provider!r} reports paid API or Console billing"
-        if evidence.mode in ("subscription", "free", "local") or (
-            evidence.mode == "offline" and self.registry.is_offline_process(provider)
-        ):
-            return None
-        if self.registry.is_native_agy(provider) or self.registry.explicit_dispatch_only(provider):
-            if not evidence.profile_only or not valid_ack(evidence, self.registry.get_profile(provider), acks.get(provider)):
-                return "billing_unverified", evidence.summary
-            return None
-        if valid_ack(evidence, self.registry.get_profile(provider), acks.get(provider)):
-            return None
-        return "billing_unverified", (
-            f"Provider {provider!r} requires a current, account-scoped subscription and overage acknowledgement"
-        )
+        return self.registry.billing_denial(provider, evidence, acks)
 
     def _record_billing_evidence(self, provider: str, evidence: BillingEvidence) -> None:
         self._billing_observations[provider] = evidence

@@ -5,18 +5,17 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import queue
 import re
 import socket
 import ssl
 import threading
 import time
-from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from urllib.request import Request
 
 from oksoko.adapters._account_cli import _bounded_text
+from oksoko.adapters._pinned_https import finite_decimal, open_pinned_response
 from oksoko.adapters.base import (
     MANAGED_WORKER_ENV_KEYS, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter,
     BoundedJsonObserver, ModelOption, RunRequest, RunResult, prelaunch_denial_metadata, reported_usage_tokens,
@@ -48,88 +47,8 @@ class OpenRouterAccess:
     overage_enabled: bool | None = None
 
 
-def _resolve(deadline: float) -> tuple:
-    # getaddrinfo has no socket timeout. Keep at most one outstanding lookup
-    # even if the system resolver stalls after the request deadline.
-    if not _DNS_SLOT.acquire(timeout=max(0, deadline - time.monotonic())):
-        raise TimeoutError
-    resolved = queue.Queue(maxsize=1)
-
-    def lookup() -> None:
-        try:
-            resolved.put(socket.getaddrinfo(_HOST, 443, type=socket.SOCK_STREAM))
-        except OSError:
-            resolved.put([])
-        finally:
-            _DNS_SLOT.release()
-
-    try:
-        threading.Thread(target=lookup, daemon=True).start()
-    except RuntimeError:
-        _DNS_SLOT.release()
-        raise OSError("OpenRouter DNS lookup could not start") from None
-    try:
-        addresses = resolved.get(timeout=max(0, deadline - time.monotonic()))
-    except queue.Empty:
-        raise TimeoutError from None
-    if not addresses:
-        raise OSError("Could not resolve OpenRouter")
-    # Prefer IPv4 where available, including on dual-stack DNS with no IPv6 route.
-    family, _, _, _, address = min(addresses, key=lambda row: row[0] != socket.AF_INET)
-    return family, address
-
-
-@contextmanager
 def _open_response(request: Request, *, timeout: float, authorize_launch=None):
-    deadline = time.monotonic() + timeout
-    family, address = _resolve(deadline)
-    # Connect directly with system TLS trust and no proxy, redirects, or TLS key logging.
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.load_default_certs()
-    with (socket.socket(family, socket.SOCK_STREAM) as peer, peer.dup() as watchdog,
-          closing(http.client.HTTPConnection(_HOST, 443)) as connection):
-        connection.auto_open = False
-
-        def interrupt() -> None:
-            try:
-                watchdog.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-
-        def send() -> None:
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            connection.request(request.get_method(), request.selector, request.data, dict(request.header_items()))
-
-        # Bound the entire exchange, including TLS, slow headers and chunked bodies.
-        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt)
-        timer.daemon = True
-        timer.start()
-        try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            peer.settimeout(remaining)
-            peer.connect(address)
-            connection.sock = context.wrap_socket(peer, server_hostname=_HOST)
-            if authorize_launch is None:
-                send()
-            else:
-                authorize_launch(send)
-            with connection.getresponse() as response:
-                yield response
-        finally:
-            timer.cancel()
-
-
-def _decimal(value: object) -> Decimal | None:
-    if type(value) not in (int, float, str):
-        return None
-    try:
-        amount = Decimal(str(value))
-    except InvalidOperation:
-        return None
-    return amount if amount.is_finite() else None
+    return open_pinned_response(_HOST, _DNS_SLOT, request, timeout=timeout, authorize_launch=authorize_launch)
 
 
 class OpenRouterAdapter(BaseAdapter):
@@ -146,7 +65,7 @@ class OpenRouterAdapter(BaseAdapter):
         budget_cap_usd: int | float | None = None, transport=None, access_probe=None,
         max_response_bytes: int = _MAX_BYTES,
     ) -> None:
-        cap = _decimal(budget_cap_usd) if type(budget_cap_usd) in (int, float) else None
+        cap = finite_decimal(budget_cap_usd) if type(budget_cap_usd) in (int, float) else None
         if (type(allow_paid_api) is not bool or (budget_cap_usd is not None and (cap is None or cap <= 0))
                 or (allow_paid_api and cap is None)):
             raise ValueError("OpenRouter paid opt-in requires a positive finite budget_cap_usd")
@@ -277,8 +196,8 @@ class OpenRouterAdapter(BaseAdapter):
         details = BoundedJsonObserver._decode_object(body).get("data")
         if not isinstance(details, dict):
             return None
-        limit = _decimal(details.get("limit"))
-        remaining = _decimal(details.get("limit_remaining"))
+        limit = finite_decimal(details.get("limit"))
+        remaining = finite_decimal(details.get("limit_remaining"))
         if (
             limit is not None and remaining is not None and 0 < remaining <= limit <= self._paid_cap
             and "limit_reset" in details and details["limit_reset"] is None
@@ -380,7 +299,7 @@ class OpenRouterAdapter(BaseAdapter):
                 return fail(kind, "OpenRouter rejected the completion request")
             document = BoundedJsonObserver._decode_object(body)
             usage = document.get("usage")
-            cost = _decimal(usage.get("cost")) if isinstance(usage, dict) else None
+            cost = finite_decimal(usage.get("cost")) if isinstance(usage, dict) else None
             served_model = document.get("model")
             if ((isinstance(served_model, str) and served_model != model) or (free and _paid_response(body))
                     or (cost is not None and cost > remaining)):

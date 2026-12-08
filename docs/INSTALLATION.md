@@ -13,9 +13,60 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v059-verification-scope) tracks open verification for v0.5.9. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-owner-server-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v060-verification-scope) tracks open verification for v0.6.0. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
+
+## Double-click install on Linux
+
+Extract a reviewed release or checkout to a folder you plan to keep. In your
+file manager, double-click `Install-Oksoko.sh` and choose **Run** or **Run in
+Terminal** if prompted. If the file opens in an editor, enable execution in
+its file properties and use your file manager's run option.
+
+The installer looks for Python 3.11 or newer on PATH and in
+`~/.local/bin`. If Python is missing or too old, install a compatible
+version through your distribution's software center and try again. On a
+restricted machine, use an approved Python in your own home directory and
+make its executable available in `~/.local/bin` or on PATH. You can also ask
+your administrator for an approved interpreter. The Oksoko installer leaves
+system packages alone.
+
+Oksoko installs for your user and opens the panel in your browser already
+signed in. Use **Oksoko** in the applications menu to reopen it. When
+`systemctl --user` is available, the installer enables the Oksoko panel for
+your login session and restarts it after a failure. The panel listens on
+`127.0.0.1:8765`. When the user service is unavailable, the launcher serves the
+panel locally. Keep the installer window open if it is serving that panel.
+
+During Setup, you can review additional providers, including whether Oksoko
+found the CLI or only the Antigravity desktop app. You can skip the optional
+providers and start with the provider you have already verified.
+
+## Double-click install on macOS
+
+Extract a reviewed release or checkout to a folder you plan to keep. In Finder,
+double-click `Install-Oksoko.command` on either Apple Silicon or Intel. If the
+archive lost its executable bit, run `chmod +x Install-Oksoko.command` from that
+folder and double-click again.
+
+The installer looks for Python 3.11 or newer on PATH, in the standard Homebrew
+locations, and in the Python.org framework. If it needs Python and Homebrew is
+available, it asks before running `brew install python@3.12`. If you still need
+Python, download it and rerun the installer. [Python for macOS](https://www.python.org/downloads/macos/)
+
+The launcher installs `~/.local/bin/oksoko` and registers
+`~/Library/LaunchAgents/io.oksoko.panel.plist` for your login session without
+administrator privileges. The service keeps the panel running on
+`127.0.0.1:8765`, and the installer opens it in your browser already signed in.
+Use `~/.local/bin/oksoko web open` to reopen it. The command starts the LaunchAgent
+if needed and can serve a foreground panel when the service is unavailable.
+
+In **Agents & Quota**, choose **Install** on a missing Claude Code or Codex card
+to review the Homebrew cask, publisher, and command before confirming. The panel
+links to the provider's installation page when Homebrew is unavailable and for
+Antigravity CLI. [Claude Code cask](https://formulae.brew.sh/cask/claude-code) ·
+[Codex cask](https://formulae.brew.sh/cask/codex) · [Antigravity CLI](https://antigravity.google/download#antigravity-cli)
 
 ## User-Local Install (No `sudo` Required — Linux & macOS)
 
@@ -164,12 +215,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.5.9 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.5.9`. The first writable state open migrates
+2. Install v0.6.0 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.6.0`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.5.9 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.6.0 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version
@@ -205,7 +256,7 @@ To roll back, stop v0.2.0 and save its state in a separate backup so that work c
 ./scripts/uninstall.sh
 ```
 
-This removes `~/.local/bin/oksoko`. Your projects, `devam.md` files, and existing AI CLI configurations remain untouched. After stopping sessions, run `oksoko paths` and `./scripts/uninstall.sh --purge-state --dry-run` to review the resolved removal plan. Explicit purge only removes state whose ownership and unused contents can be established. Existing or mixed roots, populated state and retained work survive.
+This removes `~/.local/bin/oksoko`. On Linux it removes the installed applications menu launcher and stops, disables, and removes the installed user panel service. On macOS it unloads and removes the Oksoko panel LaunchAgent if present. Your projects, `devam.md` files, and existing AI CLI configurations remain untouched. After stopping sessions, run `oksoko paths` and `./scripts/uninstall.sh --purge-state --dry-run` to review the resolved removal plan. Explicit purge only removes state whose ownership and unused contents can be established. Existing or mixed roots, populated state and retained work survive.
 
 On Windows, run `.\scripts\uninstall.ps1` from a reviewed checkout to remove the
 user-local wrapper. To review and then remove verified unused state, stop

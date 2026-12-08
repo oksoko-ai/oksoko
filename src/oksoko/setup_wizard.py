@@ -25,6 +25,7 @@ WORKSPACE_TYPES = (
     WorkspaceType.DEVELOPMENT, WorkspaceType.RESEARCH, WorkspaceType.SOCIAL_MEDIA, WorkspaceType.GENERAL_CHAT,
 )
 NATIVE_PROVIDERS = ("claude", "codex", "agy")
+OPTIONAL_PROVIDERS = (*NATIVE_PROVIDERS, "opencode", "gemini", "qwen", "aider", "openrouter")
 BOT_TOKEN = re.compile(r"[0-9]{5,20}:[A-Za-z0-9_-]{30,64}")
 MASKED_TOKEN = "********"
 TELEGRAM_HOST = "api.telegram.org"
@@ -74,6 +75,28 @@ class SetupWizard:
                 groups[name] = profile.agent
         return {name: group or name for name, group in groups.items()}
 
+    @staticmethod
+    def _optional_providers(checks: list[dict[str, Any]], discovery: dict[str, Any]) -> list[dict[str, Any]]:
+        from oksoko.provider_install import INSTALL_PAGES, install_plan
+
+        providers = []
+        for name in OPTIONAL_PROVIDERS:
+            accounts = [check for check in checks if (check.get("agent") or check["name"]) == name]
+            client_status = discovery.get(name, {}).get("client_status")
+            installed = client_status == "cli_found" or any(check.get("installed") is True for check in accounts)
+            # The OpenRouter adapter connects over HTTPS and has no local executable.
+            if not installed and name not in NATIVE_PROVIDERS and name != "openrouter":
+                installed = bool(find_executable_on_path(name))
+            auth = [check.get("authenticated") for check in accounts]
+            providers.append({
+                "id": name,
+                "installed": installed,
+                "ide_only": not installed and client_status == "ide_only",
+                "authenticated": True if True in auth else False if False in auth else None,
+                "install_plan": install_plan(name) if name in INSTALL_PAGES else None,
+            })
+        return providers
+
     def status(self, *, onboarding_status: dict[str, Any] | None = None) -> dict[str, Any]:
         workspaces = self._workspaces()
         status = onboarding_status if onboarding_status is not None else self.onboarding.status(include_discovery=True)
@@ -110,6 +133,7 @@ class SetupWizard:
         return {
             "system": {"platform": platform.system(), "python_version": ".".join(map(str, python))},
             "providers": providers,
+            "optional_providers": self._optional_providers(status["providers"], optional),
             "workspace_types": [kind.value for kind in WORKSPACE_TYPES],
             "workspace_available": self.onboarding.folders is not None,
             **evaluate_setup(python, providers, bool(workspaces)),

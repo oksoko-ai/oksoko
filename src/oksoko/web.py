@@ -15,6 +15,8 @@ import os
 import re
 import secrets
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -51,7 +53,7 @@ from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
     normalize_language, normalize_ui_mode, translate, translate_service_text,
 )
-from oksoko.platform import UnsafePathError, get_platform
+from oksoko.platform import UnsafePathError, find_executable_on_path, get_platform
 from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
 from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
@@ -66,6 +68,10 @@ from oksoko.work_execution import work_providers
 from oksoko.work_folders import FolderError
 
 LOOPBACK = "127.0.0.1"
+MACOS_PANEL_LABEL = "io.oksoko.panel"
+MACOS_PANEL_PORT = 8765
+LINUX_PANEL_UNIT = "oksoko-panel.service"
+LINUX_PANEL_PORT = 8765
 MAX_BODY = 16_384
 MAX_PROMPT = 2_000
 MAX_WAITING = 8
@@ -1898,9 +1904,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self._api()
 
 
+def _macos_panel_runtime_parent() -> Path:
+    return Path.home() / "Library" / "Caches" / MACOS_PANEL_LABEL
+
+
 def _panel_runtime_parent() -> Path | None:
     runtime = os.environ.get("XDG_RUNTIME_DIR")
-    return Path(runtime) / "oksoko-panel" if runtime and Path(runtime).is_absolute() else None
+    if runtime and Path(runtime).is_absolute():
+        return Path(runtime) / "oksoko-panel"
+    # launchd and the Terminal can have different temporary directories.
+    return _macos_panel_runtime_parent() if sys.platform == "darwin" else None
 
 
 def _read_panel_access_key(roots: list[Path]) -> str:
@@ -1938,11 +1951,10 @@ def mint_running_panel_pair_code(port: int = 8765, *, runtime_dir: Path | None =
     """Mint a single-use code using the newest private panel access-key file."""
     if not 1 <= port <= 65535:
         raise ValueError("Running panel port must be between 1 and 65535")
-    roots = [Path(tempfile.gettempdir())]
     if runtime_dir is not None:
-        roots.extend((runtime_dir, runtime_dir / "oksoko-panel"))
-    elif (runtime_parent := _panel_runtime_parent()) is not None:
-        roots.append(runtime_parent)
+        roots = [Path(tempfile.gettempdir()), runtime_dir, runtime_dir / "oksoko-panel"]
+    else:
+        roots = _panel_key_roots()
     key = _read_panel_access_key(roots)
     host = LOOPBACK if port == 80 else f"{LOOPBACK}:{port}"
     # HTTPConnection talks directly to loopback and never follows redirects.
@@ -1989,24 +2001,74 @@ def _panel_key_roots() -> list[Path]:
     roots = [Path(tempfile.gettempdir())]
     if (runtime_parent := _panel_runtime_parent()) is not None:
         roots.append(runtime_parent)
+    if sys.platform == "darwin" and (macos_parent := _macos_panel_runtime_parent()) not in roots:
+        roots.append(macos_parent)
     return roots
 
 
+def macos_panel_starter(port: int):
+    """Return a starter for the user LaunchAgent's fixed loopback port, if installed."""
+    if sys.platform != "darwin" or port != MACOS_PANEL_PORT:
+        return None
+    plist = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_PANEL_LABEL}.plist"
+    if not plist.is_file():
+        return None
+    domain = f"gui/{os.getuid()}"
+
+    def start() -> bool:
+        for args in (("kickstart", f"{domain}/{MACOS_PANEL_LABEL}"),
+                     ("bootstrap", domain, str(plist)), ("load", str(plist))):
+            try:
+                result = subprocess.run(["/bin/launchctl", *args], shell=False, timeout=5,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+            if result.returncode == 0:
+                return True
+        return False
+
+    return start
+
+
+def linux_panel_starter(port: int):
+    """Return a starter for the fixed-port systemd user service on Linux."""
+    if not sys.platform.startswith("linux") or port != LINUX_PANEL_PORT:
+        return None
+
+    def start() -> bool:
+        # The manager checks for the installed unit and reports a missing session or unit.
+        systemctl = find_executable_on_path("systemctl")
+        if systemctl is None:
+            return False
+        try:
+            result = subprocess.run([systemctl, "--user", "start", LINUX_PANEL_UNIT],
+                                    shell=False, timeout=5, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    return start
+
+
 def open_running_panel(port: int = 8765, *, start_panel=None, wait_seconds: float = 30.0,
-                       opener=webbrowser.open, launcher_seconds: float = 10.0) -> bool:
+                       opener=webbrowser.open, launcher_seconds: float = 10.0,
+                       fallback_on_timeout: bool = False) -> bool:
     """Open the running local panel already signed in, starting it first through ``start_panel``.
 
-    Returns False when no panel answers and ``start_panel`` is None, so the caller can serve one.
+    Returns False when the caller should serve a foreground panel.
     The access key reaches the browser through a private launcher file, never a command line.
     Without a usable private key the plain address opens, relying on the browser's panel session.
     """
     if not _panel_answers(port):
-        if start_panel is None:
+        if start_panel is None or start_panel() is False:
             return False
-        start_panel()
         deadline = time.monotonic() + wait_seconds
         while not _panel_answers(port):
             if time.monotonic() >= deadline:
+                if fallback_on_timeout:
+                    return False
                 raise ValueError(f"The Oksoko panel did not start on port {port}")
             time.sleep(0.5)
     try:
@@ -2034,7 +2096,8 @@ def _panel_temp_directory() -> tempfile.TemporaryDirectory:
     if runtime_parent is not None:
         platform = get_platform()
         try:
-            runtime_parent.mkdir(mode=0o700, exist_ok=True)
+            runtime_parent.mkdir(mode=0o700, exist_ok=True,
+                                 parents=sys.platform == "darwin" and runtime_parent == _macos_panel_runtime_parent())
             info = platform.lstat(runtime_parent)
             if stat.S_ISDIR(info.st_mode) and platform.verify_private_path(runtime_parent, info, 0o700):
                 return tempfile.TemporaryDirectory(prefix="oksoko-web-", dir=runtime_parent)

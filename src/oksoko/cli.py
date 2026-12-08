@@ -559,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_web_pair.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                             help="Emit the pairing code and its expiry as JSON")
     p_web_open = web_commands.add_parser(
-        "open", help="Open the local panel signed in, starting the panel task or a foreground panel if needed")
+        "open", help="Open the local panel signed in, starting the panel service or a foreground panel if needed")
     p_web_open.add_argument("--port", type=int, default=argparse.SUPPRESS, help="Panel port (default: 8765)")
 
     p_work = sub.add_parser("work", help="Use the shared Oksoko job service without opening the web panel")
@@ -772,7 +772,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             paths = engine.paths if engine is not None else resolve_paths()
             if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
-            if open_running_panel(args.port, start_panel=_panel_task_starter()):
+            if open_running_panel(args.port, start_panel=_panel_task_starter(args.port),
+                                  fallback_on_timeout=sys.platform == "darwin" or sys.platform.startswith("linux")):
                 return 0
             args.open, args.pair, args.web_action = True, False, None  # Serve one here instead.
         if args.command == "update":
@@ -1632,8 +1633,16 @@ def _print_setup_verification(data: dict[str, Any]) -> None:
         print(f"  {profile['name']}: {outcome}")
 
 
-def _panel_task_starter():
-    """Return a callable that runs the installed Windows panel task, or None when there is none."""
+def _panel_task_starter(port: int):
+    """Return a callable that starts the installed panel service, if available."""
+    if sys.platform.startswith("linux"):
+        from oksoko.web import linux_panel_starter
+
+        return linux_panel_starter(port)
+    if sys.platform == "darwin":
+        from oksoko.web import macos_panel_starter
+
+        return macos_panel_starter(port)
     if os.name != "nt":
         return None
     from oksoko.windows_services import WindowsServiceError, service_status, start_service

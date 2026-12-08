@@ -153,7 +153,7 @@ class PythonCompatibilityTests(unittest.TestCase):
 
     def test_uninstall_version_check_uses_isolated_no_bytecode_and_purge_works(self):
         uninstall_text = (SOURCE / "scripts/uninstall.sh").read_text(encoding="utf-8")
-        self.assertIn("python3 -I -B -c", uninstall_text.splitlines()[4])
+        self.assertIn("python3 -I -B -c", uninstall_text)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"

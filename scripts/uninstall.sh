@@ -2,11 +2,6 @@
 # Safe uninstaller for Oksoko on Linux and macOS. Never modifies user projects, other AI CLI configs, or foreign binaries.
 set -euo pipefail
 
-if ! python3 -I -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-  echo "Oksoko requires Python 3.11+ (found: $(python3 --version 2>&1 || echo 'none'))" >&2
-  exit 1
-fi
-
 REPO_ROOT="$(CDPATH="" cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${HOME}/.local/bin/oksoko"
 MARKER="# OKSOKO-MANAGED-WRAPPER"
@@ -31,6 +26,71 @@ if [ -e "${TARGET}" ] || [ -L "${TARGET}" ]; then
   if [ -L "${TARGET}" ] || [ ! -f "${TARGET}" ] || [ "$(sed -n "2p" "${TARGET}" 2>/dev/null)" != "${MARKER}" ]; then
     echo "Refusing to remove non-Oksoko file at ${TARGET}" >&2
     exit 1
+  fi
+fi
+
+if [ "${PURGE}" -eq 1 ] &&
+    ! python3 -I -B -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+  echo "Oksoko state purge requires Python 3.11+ (found: $(python3 --version 2>&1 || echo 'none'))" >&2
+  exit 1
+fi
+
+HOST="$(uname -s 2>/dev/null || /usr/bin/uname -s)"
+if [ "${DRY_RUN}" -eq 0 ] && [ "${HOST}" = Darwin ]; then
+  LABEL=io.oksoko.panel
+  PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
+  if [ -e "${PLIST}" ] || [ -L "${PLIST}" ]; then
+    JOB="gui/$(id -u)/${LABEL}"
+    if ! launchctl bootout "${JOB}" 2>/dev/null &&
+        ! launchctl unload "${PLIST}" 2>/dev/null &&
+        launchctl print "${JOB}" >/dev/null 2>&1; then
+      echo "Could not unload the Oksoko panel LaunchAgent." >&2
+      exit 1
+    fi
+    rm -f "${PLIST}"
+    echo "Removed ${PLIST}"
+  fi
+fi
+
+if [ "${DRY_RUN}" -eq 0 ] && [ "${HOST}" = Linux ]; then
+  CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+  [[ "${CONFIG_HOME}" = /* ]] || CONFIG_HOME="${HOME}/.config"
+  [[ "${DATA_HOME}" = /* ]] || DATA_HOME="${HOME}/.local/share"
+  UNIT="${CONFIG_HOME}/systemd/user/oksoko-panel.service"
+  DESKTOP="${DATA_HOME}/applications/oksoko.desktop"
+
+  is_panel_entry() {
+    [ ! -L "$1" ] && [ -f "$1" ] &&
+      [ "$(sed -n '1p' "$1")" = '# OKSOKO-MANAGED-PANEL' ]
+  }
+
+  if is_panel_entry "${UNIT}"; then
+    MANAGER=0
+    if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
+      MANAGER=1
+      if ! systemctl --user stop oksoko-panel.service; then
+        echo "Could not stop the Oksoko background panel." >&2
+        exit 1
+      fi
+    fi
+    if command -v systemctl >/dev/null; then
+      systemctl --user --no-reload disable oksoko-panel.service 2>/dev/null || true
+    fi
+    # Also remove our enablement link when the user manager is offline.
+    LINK="${CONFIG_HOME}/systemd/user/default.target.wants/oksoko-panel.service"
+    if [ -L "${LINK}" ] && [ "${LINK}" -ef "${UNIT}" ]; then
+      rm -f "${LINK}"
+    fi
+    rm -f "${UNIT}"
+    if [ "${MANAGER}" -eq 1 ]; then
+      systemctl --user daemon-reload
+    fi
+    echo "Removed ${UNIT}"
+  fi
+  if is_panel_entry "${DESKTOP}"; then
+    rm -f "${DESKTOP}"
+    echo "Removed ${DESKTOP}"
   fi
 fi
 

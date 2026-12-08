@@ -6,13 +6,16 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -62,6 +65,20 @@ class MediaLimits:
     max_zip_ratio: int = 200
     timeout_seconds: float = 10.0
     max_output_bytes: int = 16 * 1024 * 1024
+
+    # Optional display cap for complete UTF-8 text. Binary and JSON results must stay intact.
+    max_text_bytes: int | None = None
+    max_zip_directory_bytes: int = 1024 * 1024
+
+    def __post_init__(self) -> None:
+        caps = (self.default_max_bytes, *self.max_bytes.values(), self.max_zip_entries,
+                self.max_zip_uncompressed_bytes, self.max_zip_ratio, self.max_output_bytes, self.max_zip_directory_bytes)
+        if any(type(cap) is not int or cap <= 0 for cap in caps):
+            raise ValueError("Media byte and archive caps must be positive integers")
+        if self.max_text_bytes is not None and (type(self.max_text_bytes) is not int or self.max_text_bytes <= 0):
+            raise ValueError("Invalid media text limit")
+        if type(self.timeout_seconds) not in (float, int) or not 0 < self.timeout_seconds <= 86400:
+            raise ValueError("Invalid media timeout")
 
     def limit_for(self, kind: str) -> int:
         return self.max_bytes.get(kind, self.default_max_bytes)
@@ -176,29 +193,55 @@ def _confine(workspace_root: Path | str, relative_path: str) -> tuple[Path, Path
     return resolved_root, current
 
 
+class _BoundedArchiveReader:
+    """Cap ZipFile's initial central-directory allocation before it constructs ZipInfo objects."""
+
+    def __init__(self, source, limit):
+        self.source = source
+        self.limit = limit
+        self.seek = source.seek
+        self.tell = source.tell
+        self.seekable = source.seekable
+
+    def read(self, size=-1):
+        if size > self.limit:
+            raise MediaPipelineError("Office archive directory exceeds its byte limit")
+        data = self.source.read(self.limit + 1 if size < 0 else size)
+        if len(data) > self.limit:
+            raise MediaPipelineError("Office archive read exceeds its byte limit")
+        return data
+
+
 def _inspect_zip(source: IO[bytes], limits: MediaLimits, deadline: float, clock: Callable[[], float]) -> None:
     """Check ZIP central-directory metadata only; nothing is extracted or decompressed."""
     try:
-        with zipfile.ZipFile(source) as archive:
-            infos = archive.infolist()
-            if len(infos) > limits.max_zip_entries:
-                raise MediaPipelineError("Office archive has too many entries")
-            total = 0
-            for info in infos:
-                if clock() > deadline:
-                    raise MediaPipelineError("Media validation exceeded its time limit", code="timeout")
-                name = info.filename
-                if name.startswith("/") or ".." in name.split("/") or "\\" in name:
-                    raise MediaPipelineError("Office archive contains an unsafe entry name")
-                if info.flag_bits & 0x1:
-                    raise MediaPipelineError("Encrypted Office archives are not supported")
-                total += info.file_size
-                if total > limits.max_zip_uncompressed_bytes:
-                    raise MediaPipelineError("Office archive expands beyond the size limit")
-                if info.compress_size and info.file_size // info.compress_size > limits.max_zip_ratio:
-                    raise MediaPipelineError("Office archive compression ratio is suspicious")
+        with zipfile.ZipFile(_BoundedArchiveReader(source, limits.max_zip_directory_bytes)) as archive:
+            _check_zip_members(archive, limits, deadline, clock)
     except zipfile.BadZipFile as exc:
         raise MediaPipelineError("Office file is not a valid ZIP container") from exc
+
+
+def _check_zip_members(archive: zipfile.ZipFile, limits: MediaLimits, deadline: float,
+                       clock: Callable[[], float]) -> None:
+    infos = archive.infolist()
+    if len(infos) > limits.max_zip_entries:
+        raise MediaPipelineError("Office archive has too many entries")
+    total = 0
+    for info in infos:
+        if clock() > deadline:
+            raise MediaPipelineError("Media validation exceeded its time limit", code="timeout")
+        name = info.filename
+        if name.startswith("/") or ".." in name.split("/") or "\\" in name:
+            raise MediaPipelineError("Office archive contains an unsafe entry name")
+        if info.flag_bits & 0x1:
+            raise MediaPipelineError("Encrypted Office archives are not supported")
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise MediaPipelineError("Unsupported Office compression method")
+        total += info.file_size
+        if total > limits.max_zip_uncompressed_bytes:
+            raise MediaPipelineError("Office archive expands beyond the size limit")
+        if info.file_size > info.compress_size * limits.max_zip_ratio:
+            raise MediaPipelineError("Office archive compression ratio is suspicious")
 
 
 def _open_media(path: Path) -> int:
@@ -388,8 +431,75 @@ def _trusted_tool_path(path: str | Path, root: Path, *, executable: bool) -> Pat
     return candidate
 
 
+class _OfficeText:
+    """Streaming XMLParser target. Never construct an XML tree or expand a DTD."""
+
+    def __init__(self, limit: int, archive_limit: int):
+        self.limit = limit
+        self.output = bytearray()
+        self.shared_table = False
+        self.strings: list[bytes] = []
+        self.shared = bytearray()
+        self.index = ""
+        self.shared_cell = False
+        self.capture = ""
+        self.depth = 0
+        self.archive_limit = archive_limit
+
+    def doctype(self, *args):
+        raise MediaPipelineError("Office XML must not contain a DTD")
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        if self.depth > 256:
+            raise MediaPipelineError("Office XML nesting exceeds its limit")
+        name = tag.rsplit("}", 1)[-1]
+        if name == "c":
+            self.shared_cell = attrs.get("t") == "s"
+        if name in ("t", "v"):
+            self.capture = name
+            self.index = ""
+
+    def _append(self, data):
+        dest = self.shared if self.shared_table else self.output
+        dest.extend(data[:max(0, self.limit - len(dest))])
+
+    def data(self, text):
+        if self.capture == "v" and self.shared_cell:
+            if len(self.index) + len(text) > 12:
+                raise MediaPipelineError("Invalid shared string index")
+            self.index += text
+        elif self.capture:
+            self._append(text.encode("utf-8"))
+
+    def end(self, tag):
+        self.depth -= 1
+        name = tag.rsplit("}", 1)[-1]
+        if name == "v" and self.shared_cell:
+            if not self.index.isdecimal() or int(self.index) >= len(self.strings):
+                raise MediaPipelineError("Invalid shared string index")
+            self._append(self.strings[int(self.index)])
+        if name in ("v", "t"):
+            self.capture = ""
+        if self.shared_table and name == "si":
+            # Bound table overhead as well as decompressed XML bytes.
+            if len(self.strings) >= min(1_000_000, self.archive_limit // 4):
+                raise MediaPipelineError("Office shared string table exceeds its limit")
+            self.strings.append(bytes(self.shared))
+            self.shared.clear()
+        if not self.shared_table and name in ("p", "c"):
+            self._append(b"\n")
+
+    def close(self):
+        return None
+
+
 class MediaExtractor:
-    """Run optional tools against a validated snapshot and return bounded results.
+    """Extract Office XML locally or run optional tools against a validated snapshot.
+
+    Configure per-category input limits with MediaLimits.max_bytes. For text,
+    max_text_bytes truncates at a UTF-8 boundary. External tool output above
+    max_output_bytes fails closed, including binary and structured results.
 
     Whisper requires an operator-trusted local OpenAI Whisper checkpoint.
     The default runner uses POSIX process groups and hard file-size limits.
@@ -511,6 +621,44 @@ class MediaExtractor:
         except OSError:
             raise MediaPipelineError("Could not use the workspace media directory", code="workspace_io") from None
 
+    def extract_office_text(self, relative_path: str) -> str:
+        """Extract the text of OOXML document, slide or worksheet parts in numeric order."""
+        with self._prepare(relative_path, ("office",), ()) as (_, source, _, deadline):
+            patterns = {".docx": r"word/document\.xml", ".pptx": r"ppt/slides/slide(\d{1,9})\.xml",
+                        ".xlsx": r"xl/worksheets/sheet(\d{1,9})\.xml"}
+            if source.suffix not in patterns:
+                raise MediaPipelineError("Text extraction requires a DOCX, XLSX or PPTX archive")
+            target = _OfficeText(min(self.limits.max_text_bytes or self.limits.max_output_bytes,
+                                     self.limits.max_output_bytes), self.limits.max_zip_uncompressed_bytes)
+            try:
+                with source.open("rb") as stream, zipfile.ZipFile(
+                    _BoundedArchiveReader(stream, self.limits.max_zip_directory_bytes)
+                ) as archive:
+                    _check_zip_members(archive, self.limits, deadline, time.monotonic)
+                    parts = []
+                    for name in archive.namelist():
+                        match = re.fullmatch(patterns[source.suffix], name)
+                        if match:
+                            parts.append((int(match.group(1)) if match.groups() else 0, name))
+                    if not parts or len(archive.namelist()) != len(set(archive.namelist())):
+                        raise MediaPipelineError("Missing or ambiguous Office document parts")
+                    names = [name for _, name in sorted(parts)]
+                    if source.suffix == ".xlsx" and "xl/sharedStrings.xml" in archive.namelist():
+                        names.insert(0, "xl/sharedStrings.xml")
+                    for name in names:
+                        target.shared_table = name == "xl/sharedStrings.xml"
+                        parser = ET.XMLParser(target=target)
+                        with archive.open(name) as member:
+                            while chunk := member.read(16384):
+                                self._remaining(deadline)
+                                parser.feed(chunk)
+                            parser.close()
+                        self._remaining(deadline)
+            except (ET.ParseError, zipfile.BadZipFile, zlib.error, ValueError, LookupError,
+                    RuntimeError, EOFError):
+                raise MediaPipelineError("Invalid Office document data") from None
+            return target.output.decode("utf-8", errors="ignore").rstrip("\n")
+
     def extract_pdf_text(self, relative_path: str) -> str:
         with self._prepare(relative_path, ("pdf",), ("pdftotext",)) as (directory, source, binaries, deadline):
             data = self._run("pdftotext", binaries[0], ["-enc", "UTF-8", str(source), "-"], directory, deadline)
@@ -576,9 +724,10 @@ class MediaExtractor:
             raise MediaPipelineError("Unsupported image output format")
         return self._image(relative_path, formats[output_format])
 
-    @staticmethod
-    def _text(data: bytes, tool: str) -> str:
+    def _text(self, data: bytes, tool: str) -> str:
         try:
+            if self.limits.max_text_bytes and len(data) > self.limits.max_text_bytes:
+                return data[:self.limits.max_text_bytes].decode("utf-8", errors="ignore")
             return data.decode("utf-8")
         except UnicodeError:
             raise MediaPipelineError(f"{tool} produced invalid UTF-8", code="invalid_output", tool=tool) from None

@@ -166,7 +166,7 @@ def _interrupt(sock: socket.socket) -> None:
 
 @contextmanager
 def _open_pinned(request: Request, addresses: tuple[_Address, ...], *, timeout: float):
-    """Open exactly one GET, with direct transport and the original HTTP/TLS hostname."""
+    """Open exactly one request, with direct transport and the original HTTP/TLS hostname."""
     deadline = time.monotonic() + timeout
     target = urlsplit(request.full_url)
     port = target.port or (443 if target.scheme == "https" else 80)
@@ -187,7 +187,7 @@ def _open_pinned(request: Request, addresses: tuple[_Address, ...], *, timeout: 
         timer.daemon = True
         timer.start()
         stack.callback(timer.cancel)
-        connection.request("GET", request.selector, headers={"Host": request.host, **dict(request.header_items())})
+        connection.request(request.get_method(), request.selector, body=request.data, headers={"Host": request.host, **dict(request.header_items())})
         with connection.getresponse() as response:
             yield response
         _remaining(deadline)

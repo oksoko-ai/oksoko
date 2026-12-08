@@ -147,7 +147,7 @@ class GitHubConnectorTests(unittest.TestCase):
 
     def test_connector_kit_contract_and_opt_in_factory(self):
         self.assertTrue(verify_connector_contract(self.connector, approval_action="create_issue").ok)
-        self.assertEqual([connector.connector_id for connector in real_connectors()], ["github", "web_research"])
+        self.assertEqual([connector.connector_id for connector in real_connectors()], ["github", "web_research", "gitlab"])
 
 
 class Response(io.BytesIO):

@@ -272,7 +272,7 @@ class ACPCLIAndReleaseDocsTests(unittest.TestCase):
         def read(name):
             return (ROOT / name).read_text(encoding="utf-8")
 
-        self.assertEqual(__version__, "0.5.9")
+        self.assertEqual(__version__, "0.6.0")
         self.assertEqual(tomllib.loads(read("pyproject.toml"))["project"]["version"], __version__)
         release_headings = [line for line in read("CHANGELOG.md").splitlines() if line.startswith("## [")]
         self.assertEqual(release_headings[0], f"## [{__version__}]")
