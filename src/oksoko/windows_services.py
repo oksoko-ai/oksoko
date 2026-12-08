@@ -327,14 +327,16 @@ def service_status(service: str, *, runner: Runner | None = None, user_sid: str 
     return parse_task_status(service, output)
 
 
-def install_source_services(source: Path) -> None:
-    """Register the source installer's two fixed service entry points."""
+def install_source_services(source: Path, services: tuple[str, ...] = tuple(_TASKS)) -> None:
+    """Register the source installer's fixed service entry points (both by default)."""
+    for service in services:
+        _task_name(service)
     scheduler = _Scheduler(None, None)
     python = Path(sys.executable).resolve()
     pythonw = python.with_name("pythonw.exe")
     command = _windows_path(pythonw if pythonw.is_file() else python, ".exe")
     source_path = _windows_path(source.resolve())
-    for service in _TASKS:
+    for service in services:
         arguments = subprocess.list2cmdline(["-I", "-B", "-c", _SOURCE_ENTRY, str(source_path), service])
         definition = _definition(service, scheduler.sid, command, arguments, on_logon=True)
         scheduler.install(service, definition)

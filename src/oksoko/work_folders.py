@@ -109,7 +109,8 @@ class WorkFolders:
             else:
                 exists = self.root.is_dir()
             if not exists:
-                return {"parent": "", "folders": []}
+                # Name the missing root so the panel can explain the empty picker.
+                return {"parent": "", "folders": [], "missing_root": str(self.root)}
         platform = get_platform()
         with self._open(parent) as (directory, _), os.scandir(directory) as entries:
             folders = []

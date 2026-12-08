@@ -190,6 +190,10 @@ def merge_quota_observation(
     probed = probed.statusline_at(now)
     if current is None:
         return probed
+    if current.source == "adapter_fault_isolated" and probed.source != "adapter_fault_isolated":
+        # A probe fault carries no quota evidence; any working probe ends it, even one whose
+        # passive reading predates the fault (otherwise the provider stays offline forever).
+        return probed
     if current.source.startswith("claude_statusline"):
         # The latest file read or discovery failure supersedes passive data.
         if probed.source.startswith("claude_statusline") or probed.source in ("discovery", "adapter_fault_isolated"):

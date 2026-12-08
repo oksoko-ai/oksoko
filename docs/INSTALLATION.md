@@ -37,6 +37,29 @@ oksoko paths
 
 ## User-local install on Windows
 
+### Without a terminal
+
+Download a reviewed release or checkout as a ZIP, extract it to a folder that will
+stay in place, and double-click `Install-Oksoko.cmd`. It runs
+`scripts\install.ps1 -InstallPython -OpenPanel` for your Windows user only:
+
+- installs Python 3.11+ for your user through WinGet only when none is found;
+- installs the `oksoko.cmd` wrapper;
+- registers only the `OksokoPanel` task, so the panel starts at each logon;
+- adds an **Oksoko** Start menu shortcut that runs `oksoko web open`;
+- opens the panel in your browser, already signed in.
+
+`oksoko web open` opens the running panel signed in. When no panel answers, it
+starts the `OksokoPanel` task, or serves a panel in the foreground when the task
+is not installed. The access key reaches the browser through a private launcher
+file, never a command line. In the panel, **Ajanlar & Kota** installs a missing
+Claude Code, Codex, or Antigravity CLI from its official WinGet package
+(`Anthropic.ClaudeCode`, `OpenAI.Codex`, `Google.AntigravityCLI`) per user after
+you confirm the exact command, and **Hesap ekle** (Add account) connects
+additional accounts. `uninstall.ps1` removes the shortcut it created.
+
+### From PowerShell
+
 From the root of a reviewed checkout or extracted release, run in PowerShell:
 
 ```powershell

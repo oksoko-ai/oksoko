@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from oksoko.claude_statusline import valid_statusline_profile
+from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.security import redact_secrets
 
@@ -181,7 +181,7 @@ def _read_settings(path: Path) -> dict[str, Any]:
 
 
 def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
-    if os.name == "nt":
+    if not statusline_supported():
         return False  # The approved POSIX shell hook has no verified Windows equivalent.
     if not isinstance(value, dict) or value.keys() - {"type", "command", "padding"}:
         return False

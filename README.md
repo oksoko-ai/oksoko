@@ -76,7 +76,7 @@ See [ROADMAP.md](ROADMAP.md) for full details.
 
 ## Quick Start
 
-Prerequisites are Python 3.11+, Git, and `~/.local/bin` on your `PATH` (or another way to invoke the installed wrapper). Run the installer from the Oksoko checkout (on Windows PowerShell, run `.\scripts\install.ps1` and invoke `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` — see [Windows installation](docs/INSTALLATION.md#user-local-install-on-windows)).
+Prerequisites are Python 3.11+, Git, and `~/.local/bin` on your `PATH` (or another way to invoke the installed wrapper). Run the installer from the Oksoko checkout (on Windows PowerShell, run `.\scripts\install.ps1` and invoke `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` — see [Windows installation](docs/INSTALLATION.md#user-local-install-on-windows)). On Windows without a terminal, extract the release and double-click `Install-Oksoko.cmd`: it installs Oksoko for your user, starts the panel at logon, adds an **Oksoko** Start menu shortcut, and opens the panel, where missing provider CLIs and extra accounts can be added.
 
 ```bash
 # Install the user-local CLI wrapper (no sudo required)

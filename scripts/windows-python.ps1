@@ -83,7 +83,7 @@ function Invoke-OksokoWindowsInstaller {
     param(
         [string]$Action,
         [string]$Source,
-        [ValidateSet('none', 'install', 'remove')][string]$Services = 'none',
+        [ValidateSet('none', 'install', 'panel', 'remove')][string]$Services = 'none',
         [switch]$InstallPython,
         [string]$InstallDir
     )
@@ -105,10 +105,10 @@ try:
         run(sys.argv[2], install_dir=Path(sys.argv[4]))
     else:
         run(sys.argv[2])
-    if sys.argv[3] == 'install':
+    if sys.argv[3] in ('install', 'panel'):
         from pathlib import Path
         from oksoko.windows_services import install_source_services
-        install_source_services(Path(sys.argv[1]))
+        install_source_services(Path(sys.argv[1]), ('panel',) if sys.argv[3] == 'panel' else ('panel', 'bot'))
 except (OSError, ValueError, RuntimeError) as exc:
     raise SystemExit(f'Oksoko {sys.argv[2]} refused: {exc}')
 '@

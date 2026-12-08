@@ -25,6 +25,11 @@ _VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
 _WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
 
 
+def statusline_supported() -> bool:
+    """Managed Claude accepts the status-line hook only where its POSIX shell form is verified."""
+    return os.name != "nt"
+
+
 def valid_statusline_profile(profile: str) -> bool:
     return _PROFILE.fullmatch(profile) is not None
 
