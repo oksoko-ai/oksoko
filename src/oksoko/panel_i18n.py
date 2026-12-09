@@ -507,6 +507,8 @@ _TRANSLATIONS = {
     'onboarding.signin_codex': ('Terminalde codex login komutunu çalıştır.', 'Run codex login in a terminal.'),
     'onboarding.signin_gemini': ('Terminalde gemini komutunu çalıştır ve Google ile giriş yap.', 'Run gemini in a terminal and sign in with Google.'),
     'onboarding.signin_agy': ('Antigravity uygulamasını aç ve hesabınla giriş yap.', 'Open the Antigravity app and sign in with your account.'),
+    'onboarding.signin_grok': ('Terminalde grok login --device-auth komutunu çalıştır.', 'Run grok login --device-auth in a terminal.'),
+    'onboarding.signin_kimi': ('Terminalde kimi login --region global komutunu çalıştır.', 'Run kimi login --region global in a terminal.'),
     'onboarding.signin_other': ('Bu ajanın kendi belgelerindeki resmi giriş adımlarını izle.', 'Follow the official sign-in steps in this agent’s own documentation.'),
     'onboarding.verify': ('Seçili profilleri doğrula', 'Verify selected profiles'),
     'onboarding.verifying': ('Seçili ajanların oturum ve ücret bilgileri denetleniyor…', 'Checking sign-in and billing for the selected agents…'),

@@ -7,7 +7,11 @@ const oauthHosts = {
   codex: ["auth.openai.com"],
   claude: ["claude.ai", "console.anthropic.com"],
   agy: ["accounts.google.com"],
+  grok: ["accounts.x.ai"],
+  kimi: ["www.kimi.ai", "kimi.ai", "www.kimi.com", "kimi.com"],
 };
+// Clean multi-account profiles exist only for these; grok and kimi sign in to the default account.
+const accountKinds = ["codex", "claude", "agy"];
 
 const displayNames = {
   claude: "Claude",
@@ -204,7 +208,7 @@ function agentCard(ctx, agent) {
     action = null;
   } else if (status === "signInRequired" && oauthHosts[agent.kind]) {
     action = copper(t("signInOneClick"), () => signIn(ctx, agent.kind, agent.id === agent.kind ? undefined : agent.id));
-  } else if (agent.reason === "settings_override" && oauthHosts[agent.kind]) {
+  } else if (agent.reason === "settings_override" && accountKinds.includes(agent.kind)) {
     action = copper(t("cleanProfile"), () => createAccount(ctx, agent.kind));
   } else if (status === "notAllowed") {
     action = h("a", {class: "button copper", href: "#/settings?tab=routing"}, t("openRouting"));
@@ -327,7 +331,7 @@ function createAccount(ctx, kind, options = {}) {
 
 function addAccountDialog(ctx) {
   const provider = h("select", null,
-    Object.keys(oauthHosts).map(kind => h("option", {value: kind}, displayNames[kind] ?? kind)));
+    accountKinds.map(kind => h("option", {value: kind}, displayNames[kind] ?? kind)));
   const name = h("input", {maxlength: 31, autocomplete: "off", spellcheck: "false"});
   const label = h("input", {maxlength: 64});
   const setNamePattern = () => {
@@ -433,6 +437,10 @@ function telegramShortcutCard() {
         svgIcon("qr", 16), t("connectWithQr"))));
 }
 
+// Remembers whether Ollama answered so re-rendering the card on every agent-status
+// refresh does not re-probe (and log a 503) while Ollama is absent.
+let ollamaReachable = null;
+
 function ollamaCard(ctx, plan) {
   const error = errorBox();
   const list = h("ul", {hidden: true});
@@ -442,17 +450,20 @@ function ollamaCard(ctx, plan) {
   async function findModels(showList) {
     try {
       const {models} = await get("/api/setup/ollama/models");
+      ollamaReachable = true;
       if (install) install.hidden = true;
       if (!showList) return;
       list.replaceChildren(...(models.length ? models.map(model => h("li", null, model.name,
         model.providers?.length ? " · " + model.providers.join(", ") : "")) : [h("li", null, t("noModels"))]));
       list.hidden = false;
     } catch (problem) {
+      if (problem.status === 503) ollamaReachable = false;
       if (install && problem.status === 503) install.hidden = false;
       if (showList) throw problem;
     }
   }
-  void findModels(false);
+  if (ollamaReachable === null) void findModels(false);
+  else if (install) install.hidden = ollamaReachable;
   const discover = button([svgIcon("refresh", 15), t("discover")],
     () => void run(discover, error, () => findModels(true)));
   return h("article", {class: "card agent-card"},

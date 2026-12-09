@@ -37,7 +37,12 @@ SIGN_IN = {
     "codex": (("codex", "login", "--device-auth"), r"auth\.openai\.com", "CODEX_HOME"),
     "claude": (("claude", "auth", "login"), r"(?:claude\.ai|console\.anthropic\.com)", "CLAUDE_CONFIG_DIR"),
     "agy": (("agy", "--print", "Reply OK."), r"accounts\.google\.com", "HOME"),
+    # Device-code sign-in for the account CLIs. They have no isolated config-root variable here,
+    # so they only sign in to the default account (no named or clean profiles).
+    "grok": (("grok", "login", "--device-auth"), r"accounts\.x\.ai", None),
+    "kimi": (("kimi", "login", "--region", "global"), r"(?:www\.)?kimi\.(?:ai|com)", None),
 }
+PROFILE_PROVIDERS = frozenset({"claude", "codex", "agy"})
 FLOW_ID = re.compile(r"[0-9a-f]{32}")
 _DEVICE_CODE = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4,5}")
 _INPUT_CODE = re.compile(r"[A-Za-z0-9._/+=-]{4,512}")
@@ -90,6 +95,8 @@ def create_clean_profile(
     _control(engine)
     if not isinstance(provider, str) or provider not in SIGN_IN:
         raise AuthFlowError("Unsupported sign-in provider")
+    if provider not in PROFILE_PROVIDERS:
+        raise AuthFlowError("Named profiles are not supported for this provider")
     if name is not None:
         validate_profile_name(name, provider)
     home = Path.home()
@@ -272,6 +279,8 @@ class AuthFlowService:
         env = {key: value for key, value in os.environ.items() if key in _ENV_KEYS or key.startswith("LC_")}
         if profile is None:
             return env
+        if provider not in PROFILE_PROVIDERS or SIGN_IN[provider][2] is None:
+            raise AuthFlowError("Named profiles are not supported for this provider")
         validate_profile_name(profile, provider)
         if self.engine is None:
             raise AuthFlowError("Named profiles require Oksoko state")

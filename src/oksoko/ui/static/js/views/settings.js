@@ -420,9 +420,9 @@ function devices(ctx) {
         ctx.signal.addEventListener("abort", close, {once: true});
         dialog.addEventListener("close", () => ctx.signal.removeEventListener("abort", close), {once: true});
       });
-    update.replaceChildren(
+    update.replaceChildren(...[
       h("p", null, t("installed"), " · ", result.current_version),
-      h("p", null, t("available"), " · ", version || t("unknown")), apply || null);
+      h("p", null, t("available"), " · ", version || t("unknown")), apply].filter(Boolean));
   };
   const refresh = button(t("refresh"), () => void run(refresh, statusError, async () =>
     renderUpdate(await get("/api/update?refresh=1"))));
@@ -501,8 +501,8 @@ function connectorDialog(ctx, projectId, connector, action) {
         }
       }), {disabled: review.requires_approval});
       approval.addEventListener("change", () => { execute.disabled = !approval.checked; });
-      result.replaceChildren(render("preview", review.preview),
-        review.requires_approval && field(t("connectorApprove"), approval), execute);
+      result.replaceChildren(...[render("preview", review.preview),
+        review.requires_approval && field(t("connectorApprove"), approval), execute].filter(Boolean));
     });
   }}, parameters.map(({name, input}) => field(t("connectorParam_" + name), input)), preview);
   const dialog = showDialog(t("connectorAction_" + action), h("div", {class: "stack"}, form, result, error));

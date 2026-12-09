@@ -345,9 +345,13 @@ class AccountCLIAdapter(BaseAdapter):
             if not discovery.healthy:
                 kind = ErrorKind.PAID_API if discovery.billing.mode == "paid_api" else ErrorKind.AUTH_REQUIRED
                 raise _LaunchDenied(kind, discovery.notes)
-            if request.billing_check and (reason := request.billing_check(discovery)):
-                raise _LaunchDenied(ErrorKind.AUTH_REQUIRED,
-                                    _bounded_text(reason, 4096, secrets=self._redaction_secrets(env)))
+            if request.billing_check:
+                if reason := request.billing_check(discovery):
+                    raise _LaunchDenied(ErrorKind.AUTH_REQUIRED,
+                                        _bounded_text(reason, 4096, secrets=self._redaction_secrets(env)))
+            elif discovery.billing.profile_only:
+                # Account-scoped but unverified billing class: never admitted without an explicit confirmation.
+                raise _LaunchDenied(ErrorKind.AUTH_REQUIRED, discovery.billing.summary)
 
         discovery = self._discover(request.working_dir, env)
         try:

@@ -203,6 +203,12 @@
   overflow-x: auto;
   white-space: nowrap;
   scrollbar-width: none;
+  flex: 1;
+  min-width: 0;
+  padding-inline-end: 1.5rem;
+  /* Fade the right edge so overflowing pills dissolve instead of being chopped mid-word. */
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
 }
 .health-agents::-webkit-scrollbar { display: none; }
 .health-controls { flex: none; gap: .5rem; }
@@ -532,9 +538,23 @@ fieldset.card { margin: 0; box-shadow: none; }
     font-size: .72rem;
     text-align: center;
   }
-  .health { flex-wrap: wrap-reverse; padding: .6rem .85rem; }
-  .health-agents { flex: 1 1 100%; }
-  .stage { padding: 1.15rem .9rem calc(5.5rem + env(safe-area-inset-bottom)); }
+  /* Plain block flow: the sticky health bar reserves its own (1- or 2-row) height,
+     so the stage heading always starts below it. */
+  .shell { display: flex; flex-direction: column; grid-template: none; }
+  .health {
+    flex: none;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: .6rem .85rem;
+  }
+  .health-controls { order: -1; margin-inline-start: auto; }
+  .health-agents { order: 1; flex: 1 1 100%; }
+  .stage {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 1.15rem .9rem calc(5.5rem + env(safe-area-inset-bottom));
+    scroll-margin-top: 6rem;
+  }
   .chat-mobile-bar { display: flex; }
   .composer { bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
   .quick-chat-bar {

@@ -104,6 +104,8 @@ function showUnlock(problem = null) {
     showUnlock();
   });
   advanced.append(form(key, "accessKey", unlockKey, "primary"));
+  // First-run local users just received an access-key file from `oksoko web`; remote origins stay pairing-first.
+  if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") advanced.open = true;
   const card = h("section", {class: "card"},
     h("div", {class: "row between"},
       h("div", {class: "unlock-brand"}, svgIcon("logo", 32), h("h1", {class: "unlock-title"}, "Oksoko")),

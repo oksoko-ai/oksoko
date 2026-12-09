@@ -2,6 +2,17 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.3]
+
+- **Optional CLI Panel Sign-In, Billing-Ack & Worker-Only Solo Jobs:**
+  - **Grok Build (`1.0.106+`) & Kimi Code (`2.9.1+`) Fail-Closed Probes & Panel Sign-In:** Added fail-closed default access probes for Grok (`~/.grok/auth.json` OIDC key, rejecting API-key mode as `paid_api`) and Kimi Code (`~/.kimi-code/credentials/kimi-code-env-<hex>.json` + `device_id`, read-only `bwrap` bind-mounting, short-lived access + refresh token support), wired one-click device-code sign-in (`grok login --device-auth`, `kimi login --region global`) and account-scoped `billing-ack` into `auth_flow.py`, `onboarding.py`, `panel_i18n.py`, and `agents.js` while keeping named/clean profiles restricted to native adapters (`claude`, `codex`, `agy`).
+  - **Gemini CLI `--skip-trust`:** Injected `--skip-trust` into `GeminiCLIAdapter._launch_command` so untrusted workspaces do not silently downgrade `--approval-mode plan`.
+  - **Worker-Only `SOLO` + `READ_ONLY` Explicit Dispatch:** Allowed explicit single-turn `Mode.SOLO` + `PermissionScope.READ_ONLY` jobs on `explicit_dispatch_only` worker-capable adapters (e.g. `opencode`, `grok`, `kimi`) via `solo_read_worker_only` in `core.py` while keeping `TEAM`, `WORKSPACE_WRITE`, `CHAT_ONLY`, automatic routing, failover, and resume strictly `director_capable` (`tests/test_v063_optional_auth_and_panel_jobs.py`).
+- **Clean-Environment Browser Audit Fixes:**
+  - **Billing-Ack Restart Persistence:** Persisted `account` digest and `profile_only` in `panel_verified_agents.json` (`onboarding.py`) so Grok/Kimi subscription confirmations survive Panel restarts.
+  - **DOM Hygiene & Mobile/Localhost UX:** Filtered falsy values before DOM insertion in `settings.js` and `setup-modal.js` (eliminating literal `"null"`/`"false"`), fixed `< 640px` mobile header overlap and added topbar right-edge fade mask (`views.css`), cached absent Ollama reachability per session to stop repeated `503` probes (`agents.js`), and expanded the access-key `<details>` by default on `127.0.0.1`/`localhost` (`app.js`).
+- **Independent Audit (`GO`):** Audited via OpenCode (`opencode/deepseek-v4.1-flash-free`, `--agent plan --pure`, `0 Critical / 0 High`): remediated Medium Kimi billing-ack scoping (bound Kimi account identity to credential `user_id`/JWT `sub` + `device_id` and fail-closed on multiple credential files) plus Low hardening (`grok.py` `.grok` dir `lstat`/`0o022` check & surrogate-safe hashing, `onboarding.py` 64-hex verification-cache validation).
+
 ## [0.6.2]
 
 - **Panel Provider Installs & Agents UI Bug Fixes:**

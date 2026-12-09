@@ -55,6 +55,8 @@ SIGN_IN = {
     "codex": {"command": "codex login", "key": "onboarding.signin_codex"},
     "gemini": {"command": "gemini", "key": "onboarding.signin_gemini"},
     "agy": {"command": "agy", "key": "onboarding.signin_agy"},
+    "grok": {"command": "grok login --device-auth", "key": "onboarding.signin_grok"},
+    "kimi": {"command": "kimi login --region global", "key": "onboarding.signin_kimi"},
 }
 GENERIC_SIGN_IN = {"command": None, "key": "onboarding.signin_other"}
 
@@ -280,11 +282,16 @@ class OnboardingService:
             if digest != self._profile_digest(profile):
                 continue
             mode = item.get("mode")
+            raw_account = item.get("account")
+            raw_account_ev = item.get("account_evidence")
+            valid_account = raw_account if (isinstance(raw_account, str) and len(raw_account) == 64 and all(c in "0123456789abcdef" for c in raw_account)) else None
+            valid_account_ev = raw_account_ev if (isinstance(raw_account_ev, str) and len(raw_account_ev) == 64 and all(c in "0123456789abcdef" for c in raw_account_ev)) else None
             evidence = BillingEvidence(
                 mode=mode,
                 provenance=str(item.get("provenance") or "cached"),
-                account=None,
-                account_evidence=item.get("account_evidence") if isinstance(item.get("account_evidence"), str) else None,
+                account=valid_account,
+                account_evidence=valid_account_ev,
+                profile_only=bool(item.get("profile_only", False)) and mode == "unknown",
             ) if isinstance(mode, str) else None
             loaded[name] = Verification(
                 checked_at=now_mono - age,
@@ -317,6 +324,8 @@ class OnboardingService:
                 "mode": check.evidence.mode if check.evidence is not None else None,
                 "provenance": check.evidence.provenance if check.evidence is not None else None,
                 "account_evidence": check.evidence.account_evidence if check.evidence is not None else None,
+                "account": check.evidence.account if check.evidence is not None else None,
+                "profile_only": bool(check.evidence.profile_only) if check.evidence is not None else False,
                 "binding": check.binding,
                 "authenticated": check.authenticated,
                 "installed": check.installed,

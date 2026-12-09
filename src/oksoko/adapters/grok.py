@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
+import stat
+import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
+from oksoko.adapters._account_cli import _read_account_json
 from oksoko.adapters.base import (
     MANAGED_WORKER_ENV_KEYS, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, BoundedJsonObserver,
-    RunRequest, RunResult, parse_json_terminal, prelaunch_denial_metadata,
+    RunRequest, RunResult, parse_json_terminal, prelaunch_denial_metadata, run_probe_cmd,
 )
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
@@ -33,6 +39,10 @@ class GrokAccess:
     version: str | None = None
 
 
+_GROK_VERSION = re.compile(r"(?:grok(?: build)? )?v?([0-9][A-Za-z0-9.+-]{0,63})(?: \([0-9a-f]{6,40}\))?",
+                           re.IGNORECASE)
+
+
 class _LaunchDenied(Exception):
     pass
 
@@ -48,8 +58,80 @@ class GrokAdapter(BaseAdapter):
     def __init__(
         self, *, access_probe: Callable[[str, Path, Mapping[str, str]], GrokAccess | None] | None = None,
     ) -> None:
-        # The stock adapter has no verified source of session and overage evidence yet.
-        self._access_probe = access_probe
+        # An explicit probe keeps full control; otherwise use the fail-closed local session probe.
+        self._access_probe = self._default_access_probe if access_probe is None else access_probe
+
+    @staticmethod
+    def _probe_version(binary: str) -> str | None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="oksoko-grok-probe-") as neutral:
+                code, output, _ = run_probe_cmd([binary, "--version"], timeout=5, cwd=Path(neutral),
+                                                max_output_bytes=4096)
+        except OSError:
+            return None
+        match = _GROK_VERSION.fullmatch(output.strip()) if code == 0 else None
+        return match[1] if match else None
+
+    def _default_access_probe(self, binary: str, cwd: Path, env: Mapping[str, str]) -> GrokAccess:
+        """Fail-closed local evidence: sign-in state and a stable account id, never billing or overage proof."""
+        version = self._probe_version(binary)
+        unknown = GrokAccess(version=version)
+        home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
+        if not version or not home.is_absolute():
+            return unknown
+        signed_out = GrokAccess(authenticated=False, version=version)
+        grok_dir = home / ".grok"
+        try:
+            st = grok_dir.lstat()
+        except FileNotFoundError:
+            return signed_out
+        except OSError:
+            return unknown
+        if not stat.S_ISDIR(st.st_mode) or (os.name != "nt" and (st.st_mode & 0o022) != 0):
+            return unknown
+        try:
+            data = _read_account_json(grok_dir / "auth.json", private=True)
+        except FileNotFoundError:
+            return signed_out
+        except (OSError, ValueError, RecursionError):
+            return unknown
+        if not data:
+            return unknown  # Unsafe permissions or an empty file prove nothing about sign-in state.
+        entries = [value for key, value in data.items()
+                   if isinstance(key, str) and key.startswith("https://auth.x.ai") and isinstance(value, dict)]
+        if not entries:
+            return signed_out
+        if len(entries) > 1:
+            return unknown  # Ambiguous multi-account state cannot be bound to one account.
+        entry = entries[0]
+        auth_mode = entry.get("auth_mode")
+        if isinstance(auth_mode, str) and re.search(r"api|key", auth_mode, re.IGNORECASE):
+            return GrokAccess(authenticated=True, billing_mode="paid_api", version=version)
+        refresh, key = entry.get("refresh_token"), entry.get("key")
+        has_refresh = isinstance(refresh, str) and bool(refresh.strip())
+        if not (has_refresh or (isinstance(key, str) and key.strip())):
+            return signed_out
+        try:
+            expires = entry.get("expires_at")
+            if not isinstance(expires, str):
+                raise ValueError
+            moment = datetime.fromisoformat(expires.strip().replace("Z", "+00:00"))
+            if moment.tzinfo is None:
+                moment = moment.replace(tzinfo=timezone.utc)
+            expiry = moment.timestamp()
+            if not math.isfinite(expiry):
+                raise ValueError
+        except (ValueError, OverflowError, OSError):
+            return signed_out
+        # An expired access key is renewable only through a refresh token.
+        if expiry <= time.time() and not has_refresh:
+            return signed_out
+        account = next((entry[name].strip() for name in ("user_id", "principal_id")
+                        if isinstance(entry.get(name), str) and entry[name].strip()), None)
+        if account is None:
+            return unknown
+        return GrokAccess(authenticated=True, billing_mode="unknown", overage_enabled=None,
+                          account_id=f"grok:{account}", version=version)
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -80,7 +162,10 @@ class GrokAdapter(BaseAdapter):
                                                    "environment"))
         if binary is None:
             return discovery
-        status = self._access_probe(binary, cwd, dict(env)) if self._access_probe else None
+        try:
+            status = self._access_probe(binary, cwd, dict(env))
+        except Exception:
+            status = None
         if not isinstance(status, GrokAccess):
             return replace(discovery, notes="Grok Build session and disabled overage could not be verified")
         version = status.version if isinstance(status.version, str) and re.fullmatch(
@@ -100,12 +185,14 @@ class GrokAdapter(BaseAdapter):
         mode = status.billing_mode
         if mode in ("paid", "paid_api", "api_key", "overage", "payg") or status.overage_enabled is True:
             return BillingEvidence("paid_api", "Grok Build API billing or paid overage is blocked", provenance)
-        if status.authenticated is not True or status.overage_enabled is not False:
+        # Only an unknown class may lack overage evidence; it is never admitted without an explicit account-scoped ack.
+        unverified_ok = mode == "unknown" and status.overage_enabled is None
+        if status.authenticated is not True or (status.overage_enabled is not False and not unverified_ok):
             return BillingEvidence(summary="Grok Build requires an authenticated session with verified disabled overage",
                                    provenance=provenance)
         account = None
         if isinstance(status.account_id, str) and status.account_id:
-            account = hashlib.sha256(status.account_id.encode("utf-8")).hexdigest()
+            account = hashlib.sha256(status.account_id.encode("utf-8", errors="surrogatepass")).hexdigest()
         if mode in ("free", "subscription"):
             return BillingEvidence(mode, "Grok Build session reports included access with overage disabled", provenance,
                                    account=account, account_evidence=account)

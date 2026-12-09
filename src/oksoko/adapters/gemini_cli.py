@@ -46,6 +46,12 @@ class GeminiCLIAdapter(AccountCLIAdapter):
             return False
         return True
 
+    def _launch_command(self, request, discovery, env):
+        argv = self.build_command(request)
+        # Untrusted folders otherwise silently downgrade "--approval-mode plan" to "default".
+        argv.insert(1, "--skip-trust")
+        return argv
+
     def default_profile(self) -> AgentProfile:
         return replace(super().default_profile(), quota_pool="gemini:default")
 

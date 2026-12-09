@@ -28,7 +28,7 @@ export function showDemo() {
       if (dialog.open) progress.append(h("li", null, t("demo_" + event.stage)));
     }, apply);
     if (dialog.open) {
-      preview.replaceChildren(
+      preview.replaceChildren(...[
         h("p", null, t("demoDigest"), " ", h("code", {class: "wrap"}, deliverable.manifest_sha256)),
         h("details", null, h("summary", null, t("demoPatch")), h("pre", null, deliverable.patch)),
         !apply && button(t("applyDemo"), () => {
@@ -38,7 +38,7 @@ export function showDemo() {
           });
           const review = showDialog(t("applyDemo"),
             h("div", {class: "stack"}, h("p", null, t("confirmDemoApply")), confirm));
-        }));
+        })].filter(Boolean));
     }
   }
   const start = primary(t("runDemo"), () => void run(start, error, () => simulate(false)));

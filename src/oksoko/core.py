@@ -2179,6 +2179,7 @@ class OksokoEngine:
         *,
         cwd: Path | None = None,
         project_root: Path | None = None,
+        solo_read_worker_only: bool = False,
     ) -> None:
         if not self.registry.is_enabled(provider):
             raise ProviderAdmissionDenied(f"Adapter {provider!r} is disabled", reason="disabled")
@@ -2199,11 +2200,18 @@ class OksokoEngine:
                 )
             raise ProviderAdmissionDenied(message, reason=reason)
         self._require_billing(provider)
-        self._require_adapter_capabilities(provider, role, scope)
+        self._require_adapter_capabilities(provider, role, scope, solo_read_worker_only=solo_read_worker_only)
 
-    def _require_adapter_capabilities(self, provider: str, role: Role, scope: PermissionScope) -> None:
+    def _require_adapter_capabilities(
+        self, provider: str, role: Role, scope: PermissionScope, *, solo_read_worker_only: bool = False,
+    ) -> None:
         caps = self.registry.safe_capabilities(provider)
-        req_caps = self._required_capabilities_for(role, scope)
+        # An explicitly named, explicit-dispatch-only adapter may run a single-turn read-only SOLO
+        # turn with worker capabilities. Never applies to TEAM, writes, subtasks or automatic routing
+        # (callers compute the flag; scope and dispatch-only are re-asserted here).
+        relaxed = (solo_read_worker_only and role == Role.DIRECTOR and scope == PermissionScope.READ_ONLY
+                   and self.registry.explicit_dispatch_only(provider))
+        req_caps = self._required_capabilities_for(Role.WORKER if relaxed else role, scope)
         missing = [c for c in sorted(req_caps) if not caps.supports(c)]
         if missing:
             raise WorkerUnavailable(
@@ -2270,6 +2278,7 @@ class OksokoEngine:
         cancel_event=None,
         is_canceled_fn=None,
         report_attribution: bool = False,
+        solo_read_worker_only: bool = False,
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core."""
         adapter = self.registry.get(provider)
@@ -2349,7 +2358,9 @@ class OksokoEngine:
             current_project = self.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
             current_project_root = Path(current_project.canonical_path)
             self._require_managed_execution(provider)
-            self._require_adapter_capabilities(provider, role, req.permission_scope)
+            self._require_adapter_capabilities(
+                provider, role, req.permission_scope, solo_read_worker_only=solo_read_worker_only,
+            )
             runner = self.runner
             if self.config.os_readonly_sandbox and req.permission_scope != PermissionScope.WORKSPACE_WRITE:
                 if self.registry.is_in_process_openai(provider):
@@ -4175,7 +4186,11 @@ class OksokoEngine:
                 )
             if not self.registry.is_native_agy(director_provider):
                 self._verify_adapter_eligible(
-                    director_provider, Role.DIRECTOR, director_scope, cwd=target_cwd, project_root=project_root
+                    director_provider, Role.DIRECTOR, director_scope, cwd=target_cwd, project_root=project_root,
+                    solo_read_worker_only=(
+                        resolved_mode == Mode.SOLO and permission_scope == PermissionScope.READ_ONLY
+                        and not subtasks and not is_rerun
+                    ),
                 )
             self._enforce_explicit_reserve_admission(
                 director_provider, project, self.store.list_quota_snapshots(), priority, model=model,
@@ -4609,6 +4624,10 @@ class OksokoEngine:
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
                     report_attribution=mode == Mode.TEAM,
+                    solo_read_worker_only=(
+                        resolved_mode == Mode.SOLO and permission_scope == PermissionScope.READ_ONLY
+                        and not subtasks and not is_rerun and current_provider == director_provider
+                    ),
                 )
                 director_delivery = None
                 delivery_review = None

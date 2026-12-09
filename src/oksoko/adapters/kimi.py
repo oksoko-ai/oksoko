@@ -1,17 +1,21 @@
 """Explicit Kimi Code dispatch with native account evidence and bounded output."""
 
+import base64
+import hashlib
+import json
 import math
 import os
 import re
 import stat
 import tempfile
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from oksoko.adapters._account_cli import AccountCLIAccess, AccountCLIAdapter, AccountCLIJsonObserver, _read_account_json
 from oksoko.adapters.base import RunRequest, run_probe_cmd
+from oksoko.billing import BillingEvidence
 from oksoko.models import CapabilitySupport, PermissionScope
 from oksoko.platform import PlatformUnsupportedError, get_platform
 from oksoko.runner import ProcessRunner
@@ -20,6 +24,8 @@ _VERSION = re.compile(r"(?:(?:kimi(?:,? version)?|Kimi Code(?: CLI)?) )?v?([0-9]
                       re.IGNORECASE)
 _OAUTH_FILES = ("oauth_creds.json", "credentials.json", "credentials/kimi-code.json")
 _MODERN_OAUTH_FILES = ("credentials/managed:kimi-code.json", "credentials/kimi-code.json")
+_ENV_CREDENTIAL = re.compile(r"^kimi-code-env-[0-9a-f]{8,64}\.json$")
+_DEVICE_ID = re.compile(r"[A-Za-z0-9._-]{8,128}")
 _IMPLICIT_FILES = (".env", ".kimi", ".kimi-code", ".mcp.json")
 
 
@@ -28,6 +34,39 @@ def _safe_path(path: Path, *, directory: bool = False, private: bool = True) -> 
     info = platform.lstat(path)
     valid_type = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
     return valid_type and platform.verify_private_path(path, info, 0, mode_mask=0o077 if private else 0o022)
+
+
+def _env_credential_files(root: Path) -> tuple[str, ...]:
+    """Deterministic ``credentials/kimi-code-env-<hex>.json`` names written by Kimi Code 2.9+ ``kimi login``."""
+    try:
+        names = os.listdir(root / "credentials")
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    return tuple(f"credentials/{name}" for name in sorted(names) if _ENV_CREDENTIAL.fullmatch(name))
+
+
+def _read_device_id(root: Path) -> str | None:
+    """Read the private, non-secret device identifier; any unsafe or malformed state yields no identity."""
+    platform = get_platform()
+    path = root / "device_id"
+    try:
+        fd = platform.open_nofollow(path, os.O_RDONLY, nonblocking=True, private=True)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.verify_private_path(path, info, 0, mode_mask=0o077)):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(257)
+    finally:
+        os.close(fd)
+    try:
+        value = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    return value if len(data) <= 256 and _DEVICE_ID.fullmatch(value) else None
 
 
 def _git_pointer(path: Path, prefix: str = "") -> Path:
@@ -85,6 +124,32 @@ class _KimiJsonObserver(AccountCLIJsonObserver):
         return self.complete(reply, {}) if reply is not None else (False, None)
 
 
+def _kimi_account_identity(data: Mapping[str, Any]) -> str | None:
+    """Extract a stable non-secret account identifier from Kimi credential JSON or JWT payload (identity only)."""
+    for key in ("user_id", "account_id", "sub"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    token = data.get("access_token")
+    if not isinstance(token, str) or len(token) > 16384:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(claims, dict):
+        return None
+    for key in ("sub", "user_id", "account_id"):
+        val = claims.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 class KimiCodeAdapter(AccountCLIAdapter):
     name = binary_name = provider_name = "kimi"
     display_name = "Kimi Code"
@@ -118,6 +183,7 @@ class KimiCodeAdapter(AccountCLIAdapter):
         home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
         if not version or not home.is_absolute():
             return unknown
+        found: list[tuple[Path, str, dict[str, Any]]] = []
         try:
             for root, files in ((home / ".kimi", _OAUTH_FILES), (home / ".kimi-code", _MODERN_OAUTH_FILES)):
                 try:
@@ -125,6 +191,8 @@ class KimiCodeAdapter(AccountCLIAdapter):
                         return unknown
                 except FileNotFoundError:
                     continue
+                if root.name == ".kimi-code":
+                    files = (*files, *_env_credential_files(root))
                 for name in files:
                     if os.name == "nt" and ":" in name:
                         continue
@@ -138,15 +206,46 @@ class KimiCodeAdapter(AccountCLIAdapter):
                     expires = data.get("expires_at")
                     if expires is None and type(data.get("expiry_date")) is int:
                         expires = data["expiry_date"] / 1000
-                    if (type(expires) not in (int, float) or not math.isfinite(expires) or expires <= time.time()
+                    # Kimi Code issues ~15-minute access tokens next to a long-lived refresh token and refreshes
+                    # them itself at launch, so an elapsed expiry is fine while both tokens are present.
+                    if (type(expires) not in (int, float) or not math.isfinite(expires) or expires <= 0
                             or not all(isinstance(data.get(key), str) and data[key].strip()
                                        for key in ("access_token", "refresh_token"))):
                         return unknown
-                    # Private local OAuth state gives no evidence about server-side Extra Usage.
-                    return AccountCLIAccess(authenticated=True, version=version)
+                    found.append((root, name, data))
         except (OSError, ValueError, OverflowError, RecursionError):
-            pass
-        return unknown
+            return unknown
+        if len(found) > 1:
+            return unknown  # Ambiguous multi-credential state cannot be bound to one account.
+        if len(found) == 1:
+            root, name, data = found[0]
+            # Private local OAuth state gives no evidence about server-side Extra Usage, so the billing
+            # class stays unknown and an account-scoped confirmation is still required before launch.
+            device = _read_device_id(root)
+            identity = _kimi_account_identity(data)
+            if identity:
+                raw_id = f"{identity}\0{device or ''}"
+                account = "kimi:" + hashlib.sha256(raw_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+            elif device:
+                account = "kimi:" + hashlib.sha256(f"{device}\0{name}".encode("utf-8", errors="surrogatepass")).hexdigest()
+            else:
+                account = None
+            return AccountCLIAccess(authenticated=True, account_id=account, version=version)
+        # No credential files in any native location: signed out (fresh install).
+        return AccountCLIAccess(authenticated=False, version=version)
+
+    def _billing(self, status: AccountCLIAccess) -> BillingEvidence:
+        if (status.authenticated is True and status.billing_mode == "unknown" and status.overage_enabled is None
+                and status.account_id and status.version):
+            account = hashlib.sha256(status.account_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+            return BillingEvidence(summary="Kimi Code requires a current account-scoped billing confirmation",
+                                   provenance="Kimi Code account probe", account=account, account_evidence=account,
+                                   profile_only=True)
+        return super()._billing(status)
+
+    def _accepts_billing(self, status: AccountCLIAccess, billing: BillingEvidence) -> bool:
+        return (super()._accepts_billing(status, billing)
+                or (status.authenticated is True and billing.profile_only and billing.account_evidence is not None))
 
     def _approval_mode(self, request: RunRequest) -> str:
         mode = super()._approval_mode(request)
@@ -192,6 +291,8 @@ class KimiCodeAdapter(AccountCLIAdapter):
                     continue
                 if not _safe_path(native, directory=True, private=False):
                     raise ValueError
+                if folder == ".kimi-code":
+                    files = (*files, *_env_credential_files(native), "device_id")
                 for name in ("config.toml", *files):
                     path = native / name
                     if not os.path.lexists(path):
