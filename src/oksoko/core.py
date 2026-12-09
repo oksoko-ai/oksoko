@@ -79,6 +79,7 @@ from oksoko.memory_layers import (
 from oksoko.models import (
     AgentProfile,
     Availability,
+    CapabilitySupport,
     CheckpointRecord,
     ErrorKind,
     Mode,
@@ -2130,6 +2131,17 @@ class OksokoEngine:
             in_process=in_process,
         )
 
+    def _no_percentage_telemetry(self, provider: str) -> bool:
+        adapter = self.registry.get(provider)
+        if adapter is None or not self.registry.explicit_dispatch_only(provider):
+            return False
+        if getattr(adapter, "quota_model", QuotaModelType.SUBSCRIPTION) == QuotaModelType.SUBSCRIPTION:
+            return False
+        try:
+            return adapter.capabilities().quota_telemetry == CapabilitySupport.UNSUPPORTED
+        except Exception:
+            return False
+
     def _enforce_explicit_reserve_admission(
         self,
         provider: str,
@@ -2164,6 +2176,10 @@ class OksokoEngine:
         )
         if decision.selected_provider is None:
             candidate = decision.candidates[0]
+            if candidate["status"] == "hard_quota_unknown" and self._no_percentage_telemetry(provider):
+                # Free/pay-per-use adapters expose no percentage telemetry, so they can never satisfy the
+                # threshold; exhausted/paused/disabled states surface under other statuses and still block.
+                return
             if candidate["status"] == "reserved_for_critical":
                 raise QuotaAdmissionDenied(
                     f"Provider {provider!r} blocked by Quota Reserve (use --priority critical)"
@@ -4460,7 +4476,7 @@ class OksokoEngine:
                     exclusions = artifact.get("skipped_sensitive_files", []) + artifact.get("ignored_files", [])
                     worker_ref = w_res["task_id"] or w_res["provider"]
                     reason_msg = f"Worker subtask requires attention: {worker_ref}={w_res['status']}"
-                    if w_res.get("error_message") and parent_status == TaskStatus.NEEDS_REVIEW:
+                    if w_res.get("error_message") and parent_status in (TaskStatus.NEEDS_REVIEW, TaskStatus.BLOCKED):
                         reason_msg += f" ({w_res['error_message']})"
                     if exclusions:
                         reason_msg += f" (excluded paths: {exclusions!r})"

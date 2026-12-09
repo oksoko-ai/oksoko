@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.5]
+
+- **Grok Build & OpenCode Field Bug Fixes (#19, #20):**
+  - **Grok Version Channel & `~/.grok` UPG Permissions (#19, `src/oksoko/adapters/grok.py`):** Extended `_GROK_VERSION` to accept trailing release-channel tags (e.g. `grok 1.0.106 (f5c6f2a85b5a) [stable]`) and accepted owner-only User Private Group (`0775`, single-member group) `~/.grok` directories while rejecting world-writable/shared-group/symlinked directories and keeping `~/.grok/auth.json` strictly `0600`.
+  - **No-Telemetry Explicit Worker Admission Under `hard_quota_threshold_pct` & Blocked Reason Surfacing (#20, `src/oksoko/core.py`):** Exempted explicitly dispatched non-`SUBSCRIPTION` adapters without percentage quota telemetry (`quota_telemetry == UNSUPPORTED`, e.g. `opencode`, `grok`, `kimi`, `ollama`) from `hard_quota_unknown` denial while still enforcing exhausted/429 holds and keeping `hard_quota_threshold_pct` strictly fail-closed for all `SUBSCRIPTION` adapters; surfaced `w_res["error_message"]` on `BLOCKED` TEAM worker subtasks (`tests/test_v065_grok_and_opencode_issues.py`).
+
 ## [0.6.4]
 
 - **macOS LaunchAgent / Linux `systemd` One-Click Sign-In & Service-Managed Update Guidance:**

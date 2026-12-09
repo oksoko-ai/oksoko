@@ -39,8 +39,26 @@ class GrokAccess:
     version: str | None = None
 
 
-_GROK_VERSION = re.compile(r"(?:grok(?: build)? )?v?([0-9][A-Za-z0-9.+-]{0,63})(?: \([0-9a-f]{6,40}\))?",
+_GROK_VERSION = re.compile(r"(?:grok(?: build)? )?v?([0-9][A-Za-z0-9.+-]{0,63})(?: \([0-9a-f]{6,40}\))?(?: \[[A-Za-z0-9._-]{1,32}\])?",
                            re.IGNORECASE)
+
+
+def _private_dir_ok(st: os.stat_result) -> bool:
+    """Owner-only directory; group-writable is accepted only for a single-member user private group."""
+    if st.st_uid != os.geteuid() or (st.st_mode & 0o002) != 0:
+        return False
+    if (st.st_mode & 0o020) == 0:
+        return True
+    if st.st_gid != os.getegid():
+        return False
+    try:
+        import grp
+        import pwd
+        members = grp.getgrgid(st.st_gid).gr_mem
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError, OSError):
+        return False
+    return all(member == user for member in members)
 
 
 class _LaunchDenied(Exception):
@@ -87,7 +105,7 @@ class GrokAdapter(BaseAdapter):
             return signed_out
         except OSError:
             return unknown
-        if not stat.S_ISDIR(st.st_mode) or (os.name != "nt" and (st.st_mode & 0o022) != 0):
+        if not stat.S_ISDIR(st.st_mode) or (os.name != "nt" and not _private_dir_ok(st)):
             return unknown
         try:
             data = _read_account_json(grok_dir / "auth.json", private=True)

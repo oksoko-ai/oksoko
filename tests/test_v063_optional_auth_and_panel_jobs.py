@@ -756,7 +756,7 @@ class PanelAuditRegressionTests(unittest.TestCase):
             self.assertIsNone(ambiguous.authenticated)
             self.assertIsNone(ambiguous.account_id)
 
-    def test_grok_rejects_symlink_or_group_writable_dir(self):
+    def test_grok_rejects_symlink_or_world_writable_dir(self):
         if os.name == "nt":
             self.skipTest("POSIX mode/symlink check")
         tmp = tempfile.TemporaryDirectory()
@@ -764,7 +764,7 @@ class PanelAuditRegressionTests(unittest.TestCase):
         root = Path(tmp.name)
         grok_dir = root / ".grok"
         grok_dir.mkdir(mode=0o755)
-        grok_dir.chmod(0o775)
+        grok_dir.chmod(0o777)  # world-writable stays rejected; owner UPG 0o775 is covered in test_v065
         auth = grok_dir / "auth.json"
         auth.write_text(json.dumps({
             "https://auth.x.ai::u1": {
