@@ -685,7 +685,7 @@ class PanelAuditRegressionTests(unittest.TestCase):
     def test_settings_update_never_passes_null_or_false_to_replace_children(self):
         settings = (self.UI / "views/settings.js").read_text()
         self.assertNotIn("apply || null", settings)
-        self.assertIn("apply].filter(Boolean)", settings)
+        self.assertIn("apply, manual].filter(Boolean)", settings)
         self.assertIn("execute].filter(Boolean)", settings)
         self.assertIn("})].filter(Boolean));", (self.UI / "components/setup-modal.js").read_text())
 

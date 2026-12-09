@@ -27,7 +27,7 @@ from oksoko.auth_profiles import (
 from oksoko.billing import ACK_TTL
 from oksoko.config import edit_auth_profiles, load_global_config, set_billing_ack
 from oksoko.models import utc_now_iso
-from oksoko.platform import get_platform
+from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import redact_secrets
 
 if TYPE_CHECKING:
@@ -379,8 +379,45 @@ class AuthFlowService:
                 raise
             return flow.payload()
 
+    def _resolve_binary(self, provider: str) -> str | None:
+        """Find the sign-in CLI even when the service PATH (LaunchAgent/systemd) is minimal."""
+        if self.engine is not None:
+            adapter = self.engine.registry.get(provider)
+            finder = getattr(adapter, "_find_binary", None)
+            if callable(finder):
+                found = finder()
+                if isinstance(found, str) and found:
+                    return found
+        name = SIGN_IN[provider][0][0]
+        found = find_executable_on_path(name)
+        if found:
+            return found
+        platform = get_platform()
+        if platform.os_family == "windows":
+            extensions = [e.lower() for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+                          if re.fullmatch(r"\.[A-Za-z0-9]+", e)]
+            names = [name] if Path(name).suffix.lower() in extensions else []
+            names.extend(f"{name}{ext}" for ext in (".exe", *(e for e in extensions if e != ".exe")))
+        else:
+            names = [name]
+        for directory in platform.candidate_bin_dirs(Path.home()):
+            for candidate_name in names:
+                candidate = directory / candidate_name
+                if candidate.is_file() and (platform.os_family == "windows" or os.access(candidate, os.X_OK)):
+                    return str(candidate)
+        return None
+
     def _launch(self, flow: _Flow, env: dict[str, str], cwd: str) -> None:
         argv = list(SIGN_IN[flow.provider][0])
+        resolved = self._resolve_binary(flow.provider)
+        parts: list[str] = []
+        if resolved:
+            parts.append(str(Path(resolved).parent))
+        parts.extend(str(d) for d in get_platform().candidate_bin_dirs(Path.home()) if Path(d).is_dir())
+        parts.extend(p for p in env.get("PATH", "").split(os.pathsep) if p)
+        env["PATH"] = os.pathsep.join(dict.fromkeys(parts))
+        if resolved and self._spawn is subprocess.Popen:
+            argv[0] = resolved
         options = dict(shell=False, env=env, cwd=cwd, bufsize=0, stderr=subprocess.STDOUT)
         if os.name == "posix":
             import pty

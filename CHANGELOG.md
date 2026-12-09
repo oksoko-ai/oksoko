@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.4]
+
+- **macOS LaunchAgent / Linux `systemd` One-Click Sign-In & Service-Managed Update Guidance:**
+  - **Sign-In CLI Resolution & `PATH` Augmentation (`src/oksoko/auth_flow.py`):** Added `AuthFlowService._resolve_binary()` to resolve official sign-in CLIs (`kimi`, `grok`, `claude`, `codex`, `agy`) via adapter `_find_binary()` and `PlatformAdapter.candidate_bin_dirs()` (such as `~/.local/bin` and `/opt/homebrew/bin`), and prepended the resolved binary directory plus existing candidate bin directories to the spawned sign-in subprocess `PATH` so one-click sign-in works under minimal macOS LaunchAgent and Linux `systemd --user` environments (`tests/test_v064_signin_path_and_update_ui.py`).
+  - **Service-Managed Update Guidance (`src/oksoko/ui/static/js/views/settings.js`, `i18n.js`):** When a newer Oksoko release is available on a service-managed installation (`apply_supported: false`), **Settings → Devices & Updates** now displays localized guidance (`updateManualHint`) and a verified GitHub Release download button (`openRelease`) instead of leaving the card blank.
+
 ## [0.6.3]
 
 - **Optional CLI Panel Sign-In, Billing-Ack & Worker-Only Solo Jobs:**

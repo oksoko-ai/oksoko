@@ -420,9 +420,15 @@ function devices(ctx) {
         ctx.signal.addEventListener("abort", close, {once: true});
         dialog.addEventListener("close", () => ctx.signal.removeEventListener("abort", close), {once: true});
       });
+    const releaseUrl = typeof result.release_url === "string" &&
+      result.release_url.startsWith("https://github.com/oksoko-ai/oksoko/releases/tag/v") ? result.release_url : null;
+    const manual = result.status === "available" && version && !result.apply_supported ? h("div", {class: "stack tight"},
+      h("p", {class: "muted"}, t("updateManualHint")),
+      releaseUrl && h("a", {href: releaseUrl, class: "button copper", target: "_blank", rel: "noopener noreferrer"},
+        t("openRelease"))) : null;
     update.replaceChildren(...[
       h("p", null, t("installed"), " · ", result.current_version),
-      h("p", null, t("available"), " · ", version || t("unknown")), apply].filter(Boolean));
+      h("p", null, t("available"), " · ", version || t("unknown")), apply, manual].filter(Boolean));
   };
   const refresh = button(t("refresh"), () => void run(refresh, statusError, async () =>
     renderUpdate(await get("/api/update?refresh=1"))));
