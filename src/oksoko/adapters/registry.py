@@ -422,50 +422,57 @@ class AdapterRegistry:
                 profile=prof,
                 managed_execution_block=self.managed_execution_block(name),
             )
-        try:
-            state_roots = self._expected_state_roots()
-            if adapter.uses_native_context:
-                disc = adapter.discover_for(
-                    cwd if cwd is not None else Path("/"),
-                    project_root=project_root,
-                    expected_state_roots=state_roots,
+        # The first probe of a provider that has never run can initialise its own configuration files,
+        # which makes the next probe's pre-launch verification report a change. Re-snapshot once so a
+        # self-inflicted first-run change does not hide an installed provider. A change that persists
+        # (or any other error) is still reported.
+        for attempt in (1, 2):
+            try:
+                state_roots = self._expected_state_roots()
+                if adapter.uses_native_context:
+                    disc = adapter.discover_for(
+                        cwd if cwd is not None else Path("/"),
+                        project_root=project_root,
+                        expected_state_roots=state_roots,
+                    )
+                else:
+                    disc = adapter.discover_for(cwd) if cwd is not None else adapter.discover()
+                return AdapterDiscovery(
+                    provider=name,
+                    installed=disc.installed,
+                    binary_path=disc.binary_path,
+                    version=disc.version,
+                    authenticated=disc.authenticated,
+                    auth_method=disc.auth_method,
+                    capabilities=disc.capabilities,
+                    billing=self.billing_evidence(name, disc),
+                    notes=disc.notes,
+                    healthy=disc.healthy and self.is_enabled(name),
+                    contract_version=adapter.contract_version,
+                    profile=prof,
+                    managed_execution_block=self.managed_execution_block(name),
+                    project_context_blocked=disc.project_context_blocked,
+                    settings_override_blocked=disc.settings_override_blocked,
                 )
-            else:
-                disc = adapter.discover_for(cwd) if cwd is not None else adapter.discover()
-            return AdapterDiscovery(
-                provider=name,
-                installed=disc.installed,
-                binary_path=disc.binary_path,
-                version=disc.version,
-                authenticated=disc.authenticated,
-                auth_method=disc.auth_method,
-                capabilities=disc.capabilities,
-                billing=self.billing_evidence(name, disc),
-                notes=disc.notes,
-                healthy=disc.healthy and self.is_enabled(name),
-                contract_version=adapter.contract_version,
-                profile=prof,
-                managed_execution_block=self.managed_execution_block(name),
-                project_context_blocked=disc.project_context_blocked,
-                settings_override_blocked=disc.settings_override_blocked,
-            )
-        except Exception as exc:
-            return AdapterDiscovery(
-                provider=name,
-                installed=False,
-                binary_path=None,
-                version=None,
-                authenticated=False,
-                auth_method=None,
-                capabilities=AdapterCapabilities(),
-                notes=f"Adapter discover error (isolated): {redact_secrets(str(exc))}",
-                healthy=False,
-                contract_version=getattr(adapter, "contract_version", ADAPTER_CONTRACT_VERSION),
-                profile=prof,
-                managed_execution_block=self.managed_execution_block(name),
-                project_context_blocked=isinstance(exc, ProviderContextError) and exc.project_scoped,
-                settings_override_blocked=isinstance(exc, ProviderSettingsOverrideError),
-            )
+            except Exception as exc:
+                if attempt == 1 and isinstance(exc, ProviderContextError) and "changed before launch" in str(exc):
+                    continue
+                return AdapterDiscovery(
+                    provider=name,
+                    installed=False,
+                    binary_path=None,
+                    version=None,
+                    authenticated=False,
+                    auth_method=None,
+                    capabilities=AdapterCapabilities(),
+                    notes=f"Adapter discover error (isolated): {redact_secrets(str(exc))}",
+                    healthy=False,
+                    contract_version=getattr(adapter, "contract_version", ADAPTER_CONTRACT_VERSION),
+                    profile=prof,
+                    managed_execution_block=self.managed_execution_block(name),
+                    project_context_blocked=isinstance(exc, ProviderContextError) and exc.project_scoped,
+                    settings_override_blocked=isinstance(exc, ProviderSettingsOverrideError),
+                )
 
     def bind_quota_observation(self, name: str, snap: QuotaSnapshot) -> QuotaSnapshot:
         profile = self._profiles.get(name)

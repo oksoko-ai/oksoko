@@ -22,14 +22,14 @@ import uuid
 from collections import deque
 from collections.abc import Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.models import GitSnapshot, utc_now_iso
 from oksoko.free_tier import strip_free_tier_credentials
-from oksoko.platform import UnsafePathError, get_platform
+from oksoko.platform import UnsafePathError, get_platform, is_reserved_windows_name
 from oksoko.security import (
     contains_private_key_content,
     is_sensitive_path,
@@ -40,6 +40,10 @@ from oksoko.security import (
 
 class GitError(Exception):
     """Raised when a Git worktree, deliverable, or inspection operation fails."""
+
+
+class GitTimeoutError(GitError):
+    """A Git command exceeded its time limit."""
 
 
 class DeliverableScopeError(GitError):
@@ -164,6 +168,9 @@ def _run_git(
         )
     except FileNotFoundError as exc:
         raise GitError("git executable not found in PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        # Report a slow repository or filesystem through the same error contract as other Git failures.
+        raise GitTimeoutError(f"Git timed out after {timeout} seconds: {args[0] if args else 'git'}") from exc
 
 
 def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
@@ -171,6 +178,8 @@ def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
     resolved = project_path.resolve()
     try:
         top = _run_git(["rev-parse", "--show-toplevel"], cwd=resolved)
+    except GitTimeoutError:
+        raise  # A slow checkout is not the same as a missing Git or a non-Git directory.
     except GitError:
         if local_only:
             raise
@@ -435,7 +444,7 @@ def _relative_entry(name: str) -> Path:
 def _windows_delivery_path(name: str) -> PureWindowsPath:
     relative = PureWindowsPath(name)
     if (relative.anchor or not relative.parts or relative.as_posix() != name
-            or any(part in (".", "..") or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+            or any(part in (".", "..") or part.endswith((".", " ")) or is_reserved_windows_name(part)
                    or re.search(r'[<>:"|?*\x00-\x1f]|~[0-9]', part)
                    for part in relative.parts)):
         raise GitError("Unsafe Windows deliverable path")

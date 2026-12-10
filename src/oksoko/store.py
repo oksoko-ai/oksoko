@@ -485,9 +485,9 @@ def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) 
         return False
 
     sql = (
-        f"SELECT 1 FROM attempts a "
-        f"JOIN sessions s ON s.session_id = a.session_id "
-        f"WHERE a.status = 'running' AND s.role = 'worker' "
+        "SELECT 1 FROM attempts a "
+        "JOIN sessions s ON s.session_id = a.session_id "
+        "WHERE a.status = 'running' AND s.role = 'worker' "
     )
     params = ()
     # Until Windows can verify worker ancestry, treat any recorded running worker as a match.

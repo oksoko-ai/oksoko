@@ -36,12 +36,27 @@ class ProcessIdentity(Enum):
     UNKNOWN = "unknown"
 
 
+# Linux memfd sealing ABI (linux/fcntl.h). Stable across architectures.
+_LINUX_F_ADD_SEALS, _LINUX_F_GET_SEALS = 1033, 1034
+_LINUX_F_SEAL_SEAL, _LINUX_F_SEAL_SHRINK, _LINUX_F_SEAL_GROW, _LINUX_F_SEAL_WRITE = 0x1, 0x2, 0x4, 0x8
+
+
 class PlatformUnsupportedError(ValueError):
     """A safety-critical operation is unavailable on this platform."""
 
 
 class UnsafePathError(ValueError):
     """A path cannot be used without following an unsafe filesystem entry."""
+
+
+def is_reserved_windows_name(part: str) -> bool:
+    """Report whether one path component names a reserved Windows device, on any host OS.
+
+    ``PurePath.is_reserved()`` is deprecated since Python 3.13 and removed in 3.15. ``ntpath.isreserved``
+    (Python 3.13+) replaces it; older interpreters keep using the pathlib method.
+    """
+    isreserved = getattr(ntpath, "isreserved", None)
+    return bool(isreserved(part)) if isreserved is not None else PureWindowsPath(part).is_reserved()
 
 
 def compare_process_identity(recorded: str | None, current: str | None) -> ProcessIdentity:
@@ -552,10 +567,21 @@ class LinuxPlatformAdapter(PosixPlatformAdapter):
             import fcntl
         except ImportError as exc:
             raise PlatformUnsupportedError("Executable file sealing requires Linux fcntl support") from exc
-        fcntl.fcntl(
-            fd, fcntl.F_ADD_SEALS,
-            fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL,
+        # Some CPython builds omit the sealing constants although the kernel supports memfd sealing.
+        # Fall back to the stable Linux UAPI values (linux/fcntl.h) and verify the result below.
+        add_seals = getattr(fcntl, "F_ADD_SEALS", _LINUX_F_ADD_SEALS)
+        get_seals = getattr(fcntl, "F_GET_SEALS", _LINUX_F_GET_SEALS)
+        wanted = (
+            getattr(fcntl, "F_SEAL_WRITE", _LINUX_F_SEAL_WRITE) | getattr(fcntl, "F_SEAL_GROW", _LINUX_F_SEAL_GROW)
+            | getattr(fcntl, "F_SEAL_SHRINK", _LINUX_F_SEAL_SHRINK) | getattr(fcntl, "F_SEAL_SEAL", _LINUX_F_SEAL_SEAL)
         )
+        try:
+            fcntl.fcntl(fd, add_seals, wanted)
+            applied = fcntl.fcntl(fd, get_seals)
+        except OSError as exc:
+            raise PlatformUnsupportedError("The kernel could not seal the executable snapshot") from exc
+        if applied & wanted != wanted:
+            raise PlatformUnsupportedError("The executable snapshot was not fully sealed")
 
 
 class MacOSPlatformAdapter(PosixPlatformAdapter):
@@ -761,7 +787,7 @@ class WindowsPlatform(PlatformAdapter):
         windows_path = PureWindowsPath(path)
         if (windows_path.drive.startswith("\\\\?\\") or windows_path.drive.startswith("\\\\.\\")
                 or any(part == ".." or part.endswith((".", " ")) or ":" in part
-                       or PureWindowsPath(part).is_reserved()
+                       or is_reserved_windows_name(part)
                        for part in windows_path.parts[1:])):
             raise UnsafePathError(f"Ambiguous Windows path: {path}")
         for entry in (*reversed(path.parents), path):
