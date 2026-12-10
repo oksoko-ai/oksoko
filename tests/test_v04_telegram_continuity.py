@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -149,7 +150,7 @@ class TelegramContinuityTests(unittest.TestCase):
         self.assertIsNone(link["workspace_id"])
         self.assertRegex(link["shared_digest"], r"^[0-9a-f]{64}$")
         self.assertTrue(link["created_at"])
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection:
             stored = connection.execute("SELECT * FROM telegram_thread_links").fetchall()
         self.assertEqual(len(stored), 1)
         self.assertNotIn(TOKEN, json.dumps(stored))

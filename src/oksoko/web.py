@@ -456,7 +456,9 @@ def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-_PREVIEW_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩﻿]")
+# Control characters plus invisible bidirectional/zero-width marks (U+200E-U+200F, U+202A-U+202E,
+# U+2066-U+2069, U+FEFF), spelled as escapes so the source stays reviewable.
+_PREVIEW_CONTROLS = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _PREVIEW_META = ("+++", "---", "diff ", "index ", "new file", "deleted file", "similarity", "rename ", "old mode", "new mode")
 
 

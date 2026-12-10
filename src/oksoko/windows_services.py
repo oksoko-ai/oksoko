@@ -16,6 +16,8 @@ from pathlib import Path, PureWindowsPath
 from typing import Callable
 from xml.etree import ElementTree as ET
 
+from oksoko.platform import is_reserved_windows_name
+
 _TASKS = {"panel": "OksokoPanel", "bot": "OksokoTelegramBot"}
 _NAMESPACE = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _NS = {"": _NAMESPACE}
@@ -55,7 +57,7 @@ def _windows_path(value: str | os.PathLike[str], *suffixes: str) -> PureWindowsP
         not re.fullmatch(r"[A-Za-z]:", path.drive)
         or not path.is_absolute()
         or any(part.endswith((".", " ")) or ":" in part or part in {".", ".."}
-               or PureWindowsPath(part).is_reserved() for part in re.split(r"[\\/]", raw[3:]) if part)
+               or is_reserved_windows_name(part) for part in re.split(r"[\\/]", raw[3:]) if part)
         or (suffixes and (path.suffix.lower() not in suffixes or raw.endswith(("\\", "/"))))
     ):
         raise ValueError("Expected an absolute local Windows service path with the required extension.")

@@ -21,7 +21,7 @@ from oksoko.adapters.base import (
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, QuotaSnapshot, utc_now_iso
 from oksoko.security import sanitize_persisted_text
-from oksoko.runner import ProcessResult, ProcessRunner
+from oksoko.runner import ProcessResult
 
 
 @dataclass

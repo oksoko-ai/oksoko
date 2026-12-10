@@ -7,7 +7,7 @@ from unittest.mock import patch
 import test_rc5_stabilization as fixtures
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.core import PolicyViolationError, SubtaskSpec
-from oksoko.git_utils import capture_worktree_deliverable
+from oksoko.git_utils import GitTimeoutError, capture_worktree_deliverable
 from oksoko.models import Mode, PermissionScope, TaskStatus
 
 
@@ -43,6 +43,13 @@ class SelfHostingTests(TestCase):
         self.assertIsNone(engine.store.get_lease(project.project_id))
         self.assertFalse(fake.calls)
         self.assertEqual(package.read_text(), "fixture install source")
+
+    def test_git_timeout_does_not_cache_a_partial_protected_list(self):
+        engine = self.engine(FakeAdapter("d"))
+        with patch("oksoko.core.git_checkout_root", side_effect=GitTimeoutError("slow")):
+            with self.assertRaises(GitTimeoutError):
+                engine.project_overlaps_installed_source(self.repo)
+        self.assertIsNone(engine._protected_source_paths)
 
     def test_overlap_detection_covers_parent_child_and_aliases(self):
         package = self.package()

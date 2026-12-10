@@ -132,7 +132,7 @@ Known paid sessions are blocked. `oksoko agents billing-ack <provider> --confirm
 - [Installation & Rollback](docs/INSTALLATION.md)
 - [Usage Guide](docs/USAGE.md)
 - [Brand & Sources](docs/BRAND.md)
-- [v0.1 Release Acceptance](LIVE_SMOKE_TEST_PLAN.md#v01-release-acceptance)
+- [Release smoke test plan](LIVE_SMOKE_TEST_PLAN.md)
 
 ## Feedback and contributions
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import random
 import re
 import shutil
@@ -57,6 +56,7 @@ from oksoko.git_utils import (
     DeliverableScopeError,
     DeliverySnapshot,
     GitError,
+    GitTimeoutError,
     RestoreApplication,
     WorktreeHandle,
     capture_worktree_deliverable,
@@ -1020,6 +1020,8 @@ class OksokoEngine:
                 roots.append(package.parent.parent)
             try:
                 roots.append(git_checkout_root(package))
+            except GitTimeoutError:
+                raise  # Never cache a protected list that may be incomplete.
             except GitError:
                 pass
             self._protected_source_paths = tuple(dict.fromkeys(roots))
