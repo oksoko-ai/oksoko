@@ -74,6 +74,9 @@ EVENT_CATALOG = {
     "task.rerun_of": "A new task was created from an earlier task and optional checkpoint.",
     "task.transitioned": "A task changed state, optionally recording a delivery digest or staged checkpoint ID.",
     "worker.reported": "A worker sent an advisory update, coalesced by attempt and kind.",
+    "worktree.cleanup_completed": "A retained worktree was cleaned up.",
+    "worktree.cleanup_fingerprint": "Recorded a worktree fingerprint for a safe cleanup retry.",
+    "worktree.cleanup_pending": "A completed task has a worktree pending cleanup.",
     "worktree.created": "An isolated worker worktree was created.",
 }
 

@@ -8,7 +8,6 @@ import os
 import re
 import stat
 import tempfile
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,9 +22,11 @@ from oksoko.adapters.base import (
     BoundedJsonObserver,
     RunRequest,
     RunResult,
+    TerminalDiagnostic,
     parse_json_terminal,
     prelaunch_denial_metadata,
     reported_usage_tokens,
+    run_bounded_json,
     run_probe_cmd,
 )
 from oksoko.billing import BillingEvidence
@@ -81,6 +82,7 @@ class AccountCLIAccess:
     account_id: str | None = None
     version: str | None = None
     model: str | None = None
+    transient: bool = False
 
 
 def _read_account_json(path: Path, *, private: bool) -> dict:
@@ -186,13 +188,15 @@ class AccountCLIAdapter(BaseAdapter):
             return replace(discovery, notes=f"{self.display_name} requires a native .exe for managed Windows launches")
         try:
             status = self._access_probe(binary, cwd, dict(env))
+        except TimeoutError:
+            status = AccountCLIAccess(transient=True)
         except Exception:
             status = None
         if not isinstance(status, AccountCLIAccess):
             return replace(discovery, notes=f"{self.display_name} access probe could not verify the launch context")
         version = status.version if isinstance(status.version, str) and _VERSION.fullmatch(status.version) else None
         billing = self._billing(status)
-        healthy = self._accepts_billing(status, billing)
+        healthy = not billing.transient and self._accepts_billing(status, billing)
         authenticated = status.authenticated if type(status.authenticated) is bool else None
         profile = replace(self.default_profile(), model=status.model) if status.model else None
         return replace(discovery, version=version, authenticated=authenticated, profile=profile,
@@ -233,7 +237,8 @@ class AccountCLIAdapter(BaseAdapter):
                 return unknown
             creds = _read_account_json(directory / "oauth_creds.json", private=True)
             expiry = creds.get("expiry_date")
-            if (type(expiry) is not int or expiry <= time.time() * 1000
+            # The native OAuth client can renew expired access using its refresh token.
+            if (type(expiry) is not int or expiry <= 0
                     or not all(isinstance(creds.get(key), str) and creds[key].strip()
                                for key in ("access_token", "refresh_token"))):
                 return unknown
@@ -273,6 +278,9 @@ class AccountCLIAdapter(BaseAdapter):
         mode = status.billing_mode
         if mode in ("paid", "paid_api", "api_key", "overage", "payg") or status.overage_enabled is True:
             return BillingEvidence("paid_api", f"{self.display_name} API billing or paid overage is blocked", provenance)
+        if status.transient:
+            return BillingEvidence(summary=f"{self.display_name} account probe timed out", provenance=provenance,
+                                   transient=True)
         if status.authenticated is True and status.overage_enabled is False and mode in ("free", "subscription"):
             account = None
             if isinstance(status.account_id, str) and status.account_id:
@@ -317,8 +325,10 @@ class AccountCLIAdapter(BaseAdapter):
     def _launch_command(self, request: RunRequest, discovery: AdapterDiscovery, env: Mapping[str, str]) -> list[str]:
         return self.build_command(request)
 
-    def parse_output(self, proc: ProcessResult) -> RunResult:
-        result = parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
+    def parse_output(self, proc: ProcessResult, *, stderr_diagnostic: TerminalDiagnostic | None = None) -> RunResult:
+        result = parse_json_terminal(
+            proc, self.name, observer_factory=self.stdout_observer, stderr_diagnostic=stderr_diagnostic,
+        )
         if not result.ok:
             return replace(result, output_text="", provider_session_id=None, raw_metadata={})
         return replace(result, raw_metadata={key: value for key, value in result.raw_metadata.items()
@@ -342,14 +352,14 @@ class AccountCLIAdapter(BaseAdapter):
         env = self._launch_env(overrides)
 
         def check_billing(discovery: AdapterDiscovery) -> None:
+            reason = request.billing_check(discovery) if request.billing_check else None
             if not discovery.healthy:
                 kind = ErrorKind.PAID_API if discovery.billing.mode == "paid_api" else ErrorKind.AUTH_REQUIRED
                 raise _LaunchDenied(kind, discovery.notes)
-            if request.billing_check:
-                if reason := request.billing_check(discovery):
-                    raise _LaunchDenied(ErrorKind.AUTH_REQUIRED,
-                                        _bounded_text(reason, 4096, secrets=self._redaction_secrets(env)))
-            elif discovery.billing.profile_only:
+            if reason:
+                raise _LaunchDenied(ErrorKind.AUTH_REQUIRED,
+                                    _bounded_text(reason, 4096, secrets=self._redaction_secrets(env)))
+            if request.billing_check is None and discovery.billing.profile_only:
                 # Account-scoped but unverified billing class: never admitted without an explicit confirmation.
                 raise _LaunchDenied(ErrorKind.AUTH_REQUIRED, discovery.billing.summary)
 
@@ -368,12 +378,10 @@ class AccountCLIAdapter(BaseAdapter):
 
         def verify_launch() -> None:
             current = self._discover(request.working_dir, env)
-            if current.billing.mode == "paid_api" and not current.healthy:
-                raise _LaunchDenied(ErrorKind.PAID_API, current.notes)
+            check_billing(current)
             if current != discovery:
                 raise _LaunchDenied(ErrorKind.AUTH_REQUIRED,
                                     f"{self.display_name} executable or billing evidence changed before launch")
-            check_billing(current)
             try:
                 self._approval_mode(request)
             except (OSError, RuntimeError, ValueError):
@@ -381,17 +389,17 @@ class AccountCLIAdapter(BaseAdapter):
                                     f"{self.display_name} worktree isolation changed before launch") from None
 
         try:
-            proc = runner.run(
-                argv, cwd=request.working_dir, timeout_seconds=request.timeout_seconds, prepared_env=env,
+            proc, stderr = run_bounded_json(
+                runner, argv, cwd=request.working_dir, timeout_seconds=request.timeout_seconds, prepared_env=env,
                 on_start=on_start, cancel_event=cancel_event, is_canceled_fn=is_canceled_fn,
-                log_name=request.log_name, stdout_observer=self._launch_observer(env), retain_raw_output=False,
+                log_name=request.log_name, stdout_observer=self._launch_observer(env),
                 launch_check=verify_launch,
             )
         except _LaunchDenied as exc:
             if exc.kind == ErrorKind.PROCESS_ERROR:
                 return deny(exc.kind, str(exc), "isolation", "isolation_required")
             return deny(exc.kind, str(exc), "launch_billing")
-        result = self.parse_output(proc)
+        result = self.parse_output(proc, stderr_diagnostic=stderr)
         if result.ok and result.output_text and on_output_chunk is not None:
             on_output_chunk("stdout", result.output_text)
         return result

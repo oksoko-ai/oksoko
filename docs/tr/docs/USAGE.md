@@ -1,0 +1,427 @@
+# Oksoko kullanım kılavuzu
+
+> Bu sayfa [İngilizce aslının](../../../docs/USAGE.md) çevirisidir. Fark olursa İngilizcesi geçerlidir.
+
+## 1. Tanılama ve keşif
+
+Sağlayıcılara bağlanmadan veya durum kaydı oluşturmadan platformu, Python sürümünü ve makinedeki sağlayıcı programlarını görmek için `oksoko setup check` çalıştırın.
+
+```bash
+oksoko doctor      # Python, Git, XDG deposu, CLI sürümleri ve kimlik doğrulama durumunu denetleyin
+oksoko agents      # Kayıtlı bağdaştırıcıları, yeteneklerini ve kullanılabilirliklerini gösterin
+oksoko quota       # Ortak ölçeğe getirilmiş kota ölçümlerini, rezervleri ve ölçümlerin güncelliğini gösterin
+oksoko setup verify PROFILE --request-id CHECK_ID  # Bir profilin oturum açma ve ücretlendirme kanıtlarını yenileyin
+```
+
+**Ajanlar & Kota** bölümünde her profil için engelleri ve önerilen işlemi inceleyin. Oturumu açık bir profilin çalışabilmesi için ücret onayı, projenin izin listesine eklenmesi veya yerel ayarlarının değiştirilmesi gerekebilir.
+
+Genel `--json` seçeneğini alt komuttan önce veya sonra kullanabilirsiniz. `oksoko --json run` komutunda CLI hataları stdout’a ayrıca `{"status":"failed","error":"…"}` biçiminde yazılır. Hata metni stderr’e yazılmaya devam eder. Diğer alt komutlar bu hata biçimini kullanmaz.
+
+### Yerel konuşma ve projeler
+
+Tarayıcılı bir masaüstünde paneli başlatmak veya yeniden açıp oturum açmak için `oksoko web open` kullanın. Paneli ön planda başlatıp tarayıcıda açmak için `oksoko web --open` kullanın. Grafik arayüzü olmayan makinede `oksoko web` çalıştırın. Yerel tarayıcıdan veya güvenilen bir port yönlendirmesiyle geri döngü adresini açın. Komutun gösterdiği özel dosyadaki erişim anahtarını girin. Başka bir port seçmek için `--port` kullanın.
+
+Türkçe ana ekran yeni bir sohbet açar. Bir soru yazın, devam sorusu sorun veya kenar çubuğundan bir sohbeti yeniden açın. Proje kaydı gerekmez. Oksoko yalnızca sohbet içeren istekleri yerel yapılandırmaya ve mevcut sağlayıcı kabul denetimlerine göre yönlendirir. Oturum açmak için eşleştirilmiş panelde **Ajanlar & Kota** bölümünü açın, hesabı seçin ve **Tek Tıkla Oturum Aç ↗** düğmesine basın. `oksoko auth signin start` komutu `panel_required` döndürür. Cihaz veya dönüş kodu istenirse işlemi panelde tamamlayın. **Ayarlar** bölümünde hangi sağlayıcıların yapılandırıldığını kontrol edin. Kurulum değişirse durumu yenileyin. Model çalıştırılmadan önce oturum ve ücretlendirme denetlenir. Antigravity özel, geçici bir Git çalışma alanında projesiz iş yapabilir. Olağan sohbetlerde Git çalışma dizini gerektirmeyen sağlayıcılar kullanılır.
+
+Kayıtlı bir alandaki sohbet geçmişini görüntülemek veya orada sohbet oluşturmak için **Sohbet çalışma alanı** seçicisini kullanın. Olağan sohbete dönmek, ileti veya iş akışı göndermek için **Projesiz sohbetler** seçeneğini seçin. Çalışma alanı seçimi yalnızca gösterilen geçmişi sınırlar. Proje dosyalarına erişim vermez. Bir işe proje dosyalarını sağlamak için aşağıda açıklanan klasör seçiciyi kullanın.
+
+Kimlik doğrulamalı yerel API, çalışma alanına özel sohbet geçmişini de destekler. `GET /api/projects` yanıtındaki kayıtlı `id` değerini `workspace_id` olarak kullanın. Bu alanda sohbet oluşturmak için `POST /api/chats` uç noktasına `{"workspace_id":"<id>"}` gönderin. `GET /api/chats` ve `GET /api/chats/<chat-id>` için URL kodlamasıyla `?workspace_id=<id>` geçin. Alana özel yanıtlar `workspace_id` içerir. Seçilen alan dışındaki sohbet kimliğinde bilinmeyen kimlikte olduğu gibi `404` döner. Boş oluşturma gövdesi `{}` ve seçici içermeyen okumalar projesiz geçmişi kullanır. Yerinde taşınan eski sohbetler de bu geçmiştedir.
+
+Alana özel sohbetler şimdilik oluşturulabilir, listelenebilir ve okunabilir. Çalışma alanı seçicisini içermeyen istekler dahil, bu sohbetlere ileti veya iş akışı gönderme istekleri reddedilir.
+
+Sohbet geçmişi özel veri dizininde saklanır. Devam sorularına bağlam olarak sınırlı sayıda son tur ve tamamlanan en son rapor verilebilir.
+
+### İsteğe bağlı sunucu klasörüyle çalışma
+
+Sohbetten **İş ver** veya **İşler** bölümünden **Yeni iş** seçeneğini seçin. Beklediğiniz sonucu kendi sözlerinizle anlatın. **Analiz ekibi** kapsamı sınırlı iki alt görev planlar, bunları yönetilen `TEAM` kipinde çalıştırır ve sonuçları bir raporda birleştirir. Aşamaları sohbette veya **İşler** bölümünde izleyin. Bu akışlar yalnızca sohbet kapsamını, mevcut kota ve ücretlendirme denetimlerini ve yalıtılmış iç çalışma alanlarını kullanır. Kullanıcı projelerine yazmaz. Eklenen UTF-8 metin dosyası (en fazla 20 KB) katılan ajanlara sunulur. PNG, JPEG veya WebP görseli eklemek (en fazla 2 MB) için görselleri işleyebilen uygun bir sağlayıcı gerekir. Sağlayıcının görsel hakkındaki gözlemleri kalan aşamalara bağlam sağlar.
+
+Her çalışma kipinde **Proje veya klasör** alanından isteğe bağlı klasör seçebilirsiniz. Panel varsayılan olarak sunucunun `~/projects` dizinine göz atar. Başka bir kök seçmek için `OKSOKO_WEB_PROJECT_ROOT` değişkenine mutlak dizin yolu verin. Oksoko, işe uygun metin ve kaynak dosyalarından tek bir özel kopya hazırlar ve tüm aşamalara aynı bağlamı sunar. Seçilen klasör ve alt dizinleri kayıtlı bir projedeyse sağlayıcı izin listesi ve kota rezervleri o projeden alınır. Gizli yollar, bağlantılar, yaygın bağımlılık ve dışa aktarma dizinleri, sağlayıcı talimat dosyaları ve tespit edilen sırlar kopyalanmaz. Bağlam kopyalama sınırını aşıyorsa daha küçük bir klasör seçin. Gündelik sorular ve analizler için seçiciyi boş bırakabilirsiniz.
+
+Yeni bir işte ajanlardan adını verdiğiniz yerel dosyaları incelemelerini istiyorsanız klasörlerini seçin veya kaynak metnini ekleyin. Klasörle çalışırken, yapılandırılmış görev süresi aşılmadan her denemeye en fazla beş dakika verilir. **Yanıtları karşılaştır** kipinde hiçbir yanıt hem kapsama uymuyor hem de verilen kaynaklara dayanmıyorsa iş, kazanan seçilmeden geri bildirimle bitebilir.
+
+- **Oksoko seçsin** basit özet istekleri için doğrudan özet, diğer istekler için ekip analizi seçer.
+- **Ortak yanıt**, farklı görüşler toplamak için iki ayrı ajan ailesi ve kota havuzu kullanır. **Eleştirel inceleme** için yazar, eleştirmen ve hakem ayrı ajanlardır. **Yanıtları karşılaştır** iki ila dört ayrı aday ve bağımsız bir hakem kullanır. Adaylar aynı ölçütlere göre karşılaştırılır. Eleştirel inceleme için üç uygun ajan, karşılaştırma için her adaya bir uygun ajan ve ayrıca bir hakem gerekir. Aynı ajanın farklı profilleri ayrı ajan sayılmaz.
+- **Arka planda inceleme** çağrıldığında mevcut bağlamı riskler açısından inceler. **Zamanlanmış iş**, açıkça onaylanmış bir zamanda çalışmak üzere en fazla 30 gün sonrasına tek bir salt okunur iş akışı planlar. Onaylı girdiyi yapılandırılmış kota ve ücretlendirme politikasına göre işler. Planlanan saatte panel kapalıysa sonraki açılışta çalışır. Zamanlanmış, kuyruktaki ve tamamlanmış işler yeniden başlatma sonrasında korunur. Yeniden başlatma sırasında kesilen çalışan ajan “kesintiye uğradı” olarak gösterilir. Kota nedeniyle duraklayan bir iş, tamamlanmış aşamaları yeniden çalıştırılmadan sürdürülebilir.
+
+İş ayrıntıları başlatılan ajanları, geçen süreyi, varsa bildirilen token sayısını ve aşama öncesi ile sonrasında gözlemlenen karşılaştırılabilir hesap kotası değişimlerini gösterir. Bu değişimlere aynı hesaptaki eşzamanlı kullanım da yansıyabilir. Seçimde kullanılabilir kota ve izinler uygunluk koşuludur. Son 60 günde yarışan her uygun profil için en az üç karşılaştırılabilir, doğrulanmış iş varsa Oksoko aynı görev kategorisi ve roldeki doğrulanmış sonuçları karşılaştırır. Rapor incelemesinde mümkünse raporun üretiminde rol almayan bir ajan kullanılır. İncelemeye uygun bir raporu yeterli veya eksik olarak da işaretleyebilirsiniz. Yeterli karşılaştırılabilir kanıt yoksa mevcut kota yönlendirmesi kullanılır.
+
+Tamamlanmış bir sonucu Telegram’da paylaşmak için botu aynı Oksoko kurulumunda yapılandırın. Gönderilecek metnin tamamını ve hedefi önizleyip onaylayın. Paylaşım yalnızca yapılandırılmış bot sahibiyle sınırlıdır. İletilip iletilmediği belirsiz bir gönderi inceleme için saklanır ve otomatik olarak yeniden gönderilmez.
+
+Proje panelini açmak için ayarlarda **Projeler** seçeneğini seçin. Etkin ve son görevleri, sonuçları ve son kaydedilen sağlayıcı kotasını görmek için kayıtlı bir proje seçin. Eski ve bilinmeyen ölçümler etiketlenir. Yeni iş için Otomatik’i veya izin verilen bir başlangıç sağlayıcısını seçin. İsteğe bağlı çevrimdışı pilotu denemek için [projede etkinleştirin](ADAPTER_SDK.md#7-çevrimdışı-süreç-pilotu) ve `offline-process` seçeneğini açıkça seçin. Panel bir seferde tek salt okunur SOLO işi gönderir. Her sağlayıcı denemesi iki dakika ile sınırlıdır. Yazma işi için **Değişiklik yapsın** seçeneğini seçin. İş, yalıtılmış bir Git çalışma kopyasında (worktree) tek çalışan ajan ve sonucu özetleyen salt okunur bir koordinatörle TEAM olarak çalışır. Süre sınırı 30 dakikadır. Yazma işleri ayrı kuyrukta bekler, salt okunur işleri geciktirmez. Değişikliği uygulayana kadar proje dosyalarına dokunulmaz. **Bekleyen değişiklikler**, panel, Telegram ve CLI üzerinden başlatılan yazma işlerinin doğrulanmış teslimatlarını dosyalarıyla birlikte listeler. **Projeye uygula** onay ister ve teslimatı bildirim dosyasının özet değeriyle uygular. Çalışma dizininde çakışan yerel değişiklik bulunmamalıdır. Her kuyruk bellekte en fazla sekiz istek tutar. Kabul edilen görevler olağan Oksoko durum kayıtlarında görünür. Ctrl+C bekleyen istekleri bırakır, etkin işlerin bitmesine izin verir.
+
+<a name="isteğe-bağlı-claude-abonelik-kotası"></a>
+
+### İsteğe bağlı Claude abonelik kotası
+
+Bu entegrasyon yalnızca Linux ve macOS’ta kullanılabilir. Windows’ta `oksoko doctor` yapılandırma parçası göstermez ve Claude kotası bilinmiyor olarak kalır. Yönetilen Claude, Windows’ta Claude ayarlarındaki her `statusLine` girdisini reddeder. Böyle bir girdi eklenirse kota gösterilmez ve Claude çevrimdışı kalır.
+
+`oksoko doctor` çalıştırıp Claude kimlik doğrulama profilinizin `statusLine` parçasını kopyalayın (yerleşik profil için `default`). Girdiyi Claude kullanıcı ayarlarınıza ekleyin (varsayılan olarak `~/.claude/settings.json`). İsterseniz parçayı ayrı bir JSON dosyasına kaydedip Claude’u `claude --settings /path/to/statusline.json` ile başlatın. Claude ve `oksoko quota` için aynı Claude profilini ve aynı Oksoko durum ortamını (ayarlanmışsa `OKSOKO_HOME` dahil) kullanın.
+
+Kurulu `oksoko` sarmalayıcısı `PATH` üzerindeyse parçada çözümlenmiş mutlak yolu kullanılır. Parça yalnızca `oksoko` ile başlıyorsa kullanıcı ayarlarına eklemeden önce bunu sarmalayıcının mutlak yoluyla değiştirin. Yönetilen keşif ve çalıştırmalar tam olarak bu komutu kabul eder. Sonuna isteğe bağlı `--passthrough` ekleyebilir ve 0 ile 99 arasında bir tamsayı `padding` belirleyebilirsiniz. Sarmalayıcının sahibi siz olmalısınız. Grubun ve diğer kullanıcıların yazma izinleri kapalı olmalıdır. Özgün girdiyi başka bir durum satırı betiğine aktarmak için `--passthrough` ekleyin. Aktarım hattını yalnızca etkileşimli oturumun kullandığı ayrı ayar dosyasında yapılandırın.
+
+Desteklenen bir Claude aboneliğinde ilk yanıttan sonra `oksoko quota`, etkin 5 saatlik ve 7 günlük pencereleri gösterebilir. Ölçümün varsayılan geçerlilik süresi 30 dakikadır. Değiştirmek için Oksoko’nun çalıştığı ortamda `OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS` değerini 60 ile 1800 arasında bir tamsayıya ayarlayın.
+
+Oksoko ölçümü `<state_dir>/telemetry/claude/<profile>.json` dosyasında saklar. Veri toplamayı durdurmak için etkinleştirdiğiniz yere göre kullanıcı ayarlarındaki girdiyi kaldırın veya Claude’u etkileşimli ayar dosyasını vermeden başlatın. Yerel ölçümü temizlemek için ölçüm dosyasını kaldırın.
+
+Web paneli ve Telegram botu ayrı Oksoko durum dizinleriyle aynı varsayılan Claude oturumunu kullanıyorsa panel hizmetinde `OKSOKO_CLAUDE_DEFAULT_STATUSLINE_STATE_DIR` değişkenine durum satırı ölçümlerini alan Oksoko durum dizininin mutlak yolunu verin. Panel, varsayılan profilin son kullanılabilir ölçümünü buradan okuyabilir. Süresi dolmuş ve pencereleri henüz sıfırlanmamış ölçümleri eski olarak etiketler. Yönlendirmede yalnızca güncel ölçümleri kullanır. Adlandırılmış profiller ve ayarları ayrıca değiştirilmiş Claude profilleri kendi ölçümlerini kullanır.
+
+## 2. Proje kaydı ve yapılandırma
+```bash
+cd /path/to/your/project
+oksoko init --allow claude,codex --auto-resume off
+
+# Git kullanmayan genel sohbet veya araştırma çalışma alanını kaydedin
+oksoko init --workspace-type general_chat --allow claude,codex
+
+# Kota rezervini ayarlayın (örneğin kritik görevler için Claude kotasının %20’sini ayırın)
+oksoko config --reserve claude=20 --reserve codex=10
+
+# Proje için kalıcı otomatik sürdürmeyi etkinleştirin (sonraki `oksoko init` çağrılarında korunur)
+oksoko config --auto-resume on
+```
+
+### Ayrı ajan profilleri
+
+Yerleşik `codex` profili, platformunuzdaki olağan kullanıcı ev dizininin altındaki `.codex` dizinini kullanır. Etkileşimli bir Codex oturumundan devralınan `CODEX_HOME` bu profili etkilemez. Başka kök kullanmak için adlandırılmış bir profil kaydedin. Oksoko kota ölçümlerinde, oturum ve ücretlendirme denetimlerinde ve yönetilen çalıştırmalarda bu kayıtlı kökü kullanır.
+
+Oksoko, kendi ayarlarında komut çalıştıran veya ücretlendirmeyi değiştiren bir seçenek bulunan ajanı başlatmaz. Örnek olarak Codex’in `~/.codex/config.toml` dosyasındaki `notify`, `hooks`, `profiles` veya `shell_environment_policy` ile Claude’un kullanıcı ayarlarındaki `hooks`, `env` veya `apiKeyHelper` verilebilir. Bu ret bilinçlidir ve geçerliliğini korur. Etkileşimli ayarlarınızı saklayın. Oksoko’ya kendi resmî oturumu bulunan ayrı bir yapılandırma kökü verin:
+
+```bash
+# Codex için ayrı bir CODEX_HOME
+mkdir -m 700 ~/.codex-oksoko
+CODEX_HOME=~/.codex-oksoko codex login          # Alternatif komut: codex login --device-auth
+oksoko agents profile-add codex-oksoko --provider codex --config-root ~/.codex-oksoko --label "Oksoko" --confirm
+oksoko config --allow claude,codex-oksoko
+
+# Claude Code için ayrı bir CLAUDE_CONFIG_DIR
+mkdir -m 700 ~/.claude-oksoko
+CLAUDE_CONFIG_DIR=~/.claude-oksoko claude       # /login ile oturum açın, ardından çıkın
+oksoko agents profile-add claude-oksoko --provider claude --config-root ~/.claude-oksoko --confirm
+```
+
+Yeni köke yalnızca Oksoko’nun kullanmasını istediğiniz ayarları kopyalayın. Komut çalıştıran anahtarları dışarıda bırakın. `oksoko agents profile-list` her profilin kök durumunu, `oksoko agents inspect <name>` ise oturum açma ve ücretlendirme kanıtlarını gösterir. CLI ve panelin ret iletileri bu bölüme yönlendirir. Antigravity profilleri kök olarak `HOME` kullanır. Antigravity bölümüne bakın.
+
+Projenin izin verdiği profillerin kotasını yenilemek ve her ölçümü kayıtlı adıyla görmek için `oksoko --project /path/to/your/project quota` çalıştırın. Kayıtlı proje dışında `oksoko quota` etkin tüm profilleri denetler. Örneğin ölçümlerini karşılaştırmak için projede `codex` ve `codex-oksoko` profillerine izin verin. Aynı hesabı bildiren profiller, kökleri veya yüzdeleri farklı olsa da aynı yönlendirme havuzunu paylaşabilir.
+
+Yeni bir göreve ilk yönetici veya önceden seçilmemiş bir çalışan atarken `MAX_QUOTA` politikasının `codex-2` gibi adlandırılmış kimlik doğrulama profillerini değerlendirmesi için `oksoko config --route-named-accounts on` kullanın. Önce profili projenin izin listesine ekleyin. Ayar geneldir ve varsayılan değeri `off`’tur.
+
+Yönetilen başlatma kota nedeniyle reddedildiğinde veya çalışan denemenin kotası tükendiğinde aynı ajanın başka hesabına öncelik vermek için `oksoko config --cross-account-failover on` kullanın. Örneğin `codex` kotası tükenince uygun bir `codex-2`, Claude’dan önce gelir. Proje her iki hesaba da izin vermelidir. Oksoko kota devrine hazırlanırken veya kota nedeniyle duran görevi sürdürecek hesabı seçerken aynı tercih geçerlidir.
+
+Oksoko, tercih edilen hesaplara `MAX_QUOTA` uygularken bilinen en dar 5 saatlik veya 7 günlük pencereyi ve yapılandırılmış rezervleri kullanır. Reddedilen kota havuzunu paylaşan hesap bu ret nedeniyle görevi devralamaz. Aynı ajanın uygun hesabı yoksa diğer ajanlar değerlendirilir. Çalışma sırasında otomatik başka ajana geçiş (failover) için projede `--auto-failover on` gerekir. Yan etkisi olabilecek bir görev başlatıldıysa elle inceleme gerekir. `oksoko status` son hesap değişimini gösterir. Olay günlüğü her geçişi kaynak ve hedef profil kimlikleriyle kaydeder.
+
+Bu genel ayar varsayılan olarak `off`’tur. Kapalıyken otomatik başka ajana geçiş, önleyici devir, yeniden deneme ve sürdürme adlandırılmış profilleri dışarıda bırakır. Görev adlandırılmış bir profilden sağlayıcının varsayılan hesabına geçirilemez. Kuyrukta bekleyen iş için uygun bir yönetici profilini açıkça seçmek üzere `oksoko resume --agent <profile>` kullanın.
+
+### Özel bellek, kayıtlı dosyalar ve uzantılar
+
+- `personal`, `workspace`, `conversation` veya `operational` belleğini incelemek için `oksoko memory list <layer>` ya da `oksoko memory view <layer> [entry-id]` kullanın. Kişisel bellek ve çalışma alanı belleğine açıkça kayıt eklemek için `memory set` kullanın. Düzenlerken `--expected-version` verin. Gizli bilgileri maskelenmiş JSON için `memory export`, onaylı silme bilgileri için `memory delete --help` kullanın. Kayıtlı çalışma alanını genel `--project` seçeneğiyle belirtin.
+- Sorgudaki tüm sözcükleri çalışma alanı kayıtlarında, yayımlanmış kontrol noktalarında, çalışma alanı sohbetlerinde ve işletim durumunda aramak için `oksoko --project PATH memory search QUERY --json` kullanın. Geliştirme alanlarında proje notları da aranır. Her sonuçta kaynak başvurusu, gizli bilgileri maskelenmiş bir alıntı ve yol gösterici bir sıralama bulunur.
+- Kayıtlı çalışma alanı girdileri arasındaki olası çakışmaları listelemek için `oksoko --project PATH memory conflicts` kullanın. Belirtilen kayıtları `memory view workspace ENTRY_ID` ile inceleyin, ardından aynı kapsamda `memory resolve CONFLICT_ID --action ACTION` çalıştırın. İki sürüm de hâlâ eşleşiyorsa `keep_left` ve `keep_right` diğer kaydı kaldırır. `keep_both` çakışmayı çözüldü olarak kaydeder. `dismiss` çakışmayı gündemden kaldırır. Bu iki işlemde de her iki kayıt korunur. Bekleyenleri ve kayıtlı incelemeleri görmek için `memory conflicts --status all --json` kullanın.
+- Projenin kayıtlı dosyalarını incelemek için `oksoko artifacts list` kullanın. `oksoko artifacts add PATH` yerel bir dosyayı doğrular ve kaydeder. `oksoko artifacts remove ID` o dosyanın kaydını kaldırır.
+- Projenin bağlayıcı kayıtlarını ve kullanılabilirliklerini incelemek için `oksoko connectors list` kullanın. Bağlayıcı çağrılarında ilgili onay ve proje kapsamı gerekir.
+- Yerel bir alt süreç bağdaştırıcısını kaydedip çalıştırılabilir dosyasının özet değerini sabitlemek için `oksoko adapters register NAME --executable /absolute/path --confirm` kullanın. Kaydı kaldırmak için `oksoko adapters unregister NAME --confirm` kullanın. Bağdaştırıcı izinleri ve uyumluluk için [bağdaştırıcı SDK’sına](ADAPTER_SDK.md) bakın.
+
+## 3. Yönetilen çalıştırma (`oksoko run`)
+Yönetilen oturumlar süreçleri gözetir, kontrol noktaları kaydeder ve uygun bir eş ajan varsa işi ona geçirebilir. Kip öneki veya `--mode` verilmediğinde varsayılan kip SOLO’dur. `--delegate` verirseniz TEAM’e geçer. CHAT için açıkça `--mode chat` seçin.
+```bash
+# Kip veya görev devri belirtilmediyse SOLO kullanılır
+oksoko run --agent codex "Summarize architecture risks in src/"
+oksoko run --mode chat "Explain the quota pool routing rules"
+oksoko run --agent claude --mode team --delegate 'codex:Review security boundaries' "Review the project"
+
+# Kritik öncelikli görev (ayrılmış kota rezervini kullanabilir)
+oksoko run --agent claude --priority critical "Review the authentication hotfix"
+```
+
+CLI ile görev devredilen çalışan ajanlar çalıştırmanın kapsamını, aynı isteğin yinelenmesine ve dış etkilere ilişkin seçeneklerini devralır. Görevin kapsamı tüm çalışanları sınırlar. Çalışanları bulunan ve `--scope workspace_write` kullanan bir TEAM işinde yönetici, başka ajana geçiş ve sürdürme sırasında da salt okunur çalışır. Çalışanlar yalıtılmış çalışma kopyalarına yazar. Değişiklikleri kayıtlı çalışma dizinine ancak teslimatın uygulanması onaylandığında ulaşır. Yazma yetkili bir çalışanın paketinde dışlanan yollar varsa iş inceleme için duraklar ve özgün çalışma kopyası korunur.
+
+TEAM çalıştırmaları bağımsız çalışan ajanları eşzamanlı çalıştırabilir. Aynı Oksoko durum dizinini paylaşan projelerde genel varsayılan toplam iki çalışandır. Kendi sınırını belirlemeyen proje genel sınırı devralır. İki sınırdan düşük olan uygulanır. Yapılandırılmış her hesap kota havuzunda, başka ajana geçişteki denemeler dahil, varsayılan olarak tek etkin çalışan denemesi olabilir. Üç ayar da 1 ile 8 arasında tamsayı kabul eder.
+
+```bash
+oksoko config --max-parallel-workers 2 --max-parallel-workers-per-pool 1
+oksoko --project /path/to/project config --project-max-parallel-workers 1
+oksoko --project /path/to/project config --project-max-parallel-workers default
+```
+
+Yönetici sonuçları görevleri devrettiği sırayla alır. Paralel kipte bir çalışan başarısız olsa da diğerleri işlerini bitirebilir. Yöneticinin çalışması yine zorunlu çalışanların sonuçlarına bağlıdır. Üst görevi iptal etmek etkin çalışan süreç gruplarını durdurur, bekleyen çalışanları atlar. Her denemede başlatmadan önce kota yeniden denetlenir. Eski sıralı gönderim davranışı için genel çalışan sınırını `1` yapın. Bu kip yöneticinin devam etmesini engelleyen ilk çalışan sonucunda durur.
+
+Claude ve Codex yönetici veya çalışan ajan olabilir. Otomatik başka ajana geçiş etkinse uygun bir Codex çalıştırması Claude’dan, uygun bir Claude çalıştırması da Codex’ten görevi devralabilir. Yan etki, kota ve ücretlendirme denetimleri geçerliliğini korur.
+
+İsteğe bağlı `offline-process` pilotu, paketle gelen bir eş ajanı yönetilen gönderimle çalıştırır ve sağlayıcıya bağlanmadan sabit bir sonuç döndürür. [Çevrimdışı süreç pilotunun kurulumu ve komutları](ADAPTER_SDK.md#7-çevrimdışı-süreç-pilotu) bölümüne bakın.
+
+### Antigravity
+
+Yerel `agy` CLI’ını kurun (arayüzsüz çalışma, 1.5.20 arayüzünü temel alır), Antigravity aboneliğinizle oturum açın ve `agy` değerini projenin sağlayıcı izin listesine ekleyin. En az bir commit içeren bir Git çalışma dizini gerekir. İzin listesine ekleme, projenin otomatik seçime katılmasını sağlar. Antigravity projenin mevcut politikalarına göre başka ajana geçiş, devir ve sürdürme için değerlendirilebilir. Bir çalıştırma için ajanı sabitleyebilir veya bir çalışanı adıyla belirtebilirsiniz.
+
+```bash
+oksoko config --agy-model gemini-4-neon
+oksoko run "Review this project"
+oksoko run --agent agy "Review this project with Antigravity"
+oksoko run --agent claude --delegate 'agy:Review the change' "Review this project together"
+oksoko quota
+```
+
+Oksoko API anahtarı, uç nokta ve Google bulut kimlik bilgisi ortam değişkenlerini çıkarır. Her başlatmadan önce yerel CLI’dan başarılı arayüzsüz `/usage` ve `/credits` yanıtları ister, istem için `useG1Credits` değerini false yapar. API anahtarlı ve doğrulanmamış oturumlar engellenir. Kredi bakiyesi pozitifse hesap sahibi `oksoko agents billing-ack agy --confirm` çalıştırmalıdır. Bu ücret onayı en fazla 24 saat boyunca Oksoko kimlik doğrulama profiline ve çalıştırılabilir dosyanın bağlamına bağlıdır. Antigravity aynı hesabın kullanılmaya devam ettiğini doğrulayacak bir hesap kimliği sunmaz. Aynı profilde yerel hesabı değiştirmeden önce `--revoke` ile onayı geri alın. Oksoko Antigravity kimlik bilgilerini okumaz. Otomatik denetimler yapay sağlayıcı çıktısı kullanır ve istenen CLI ayarlarını doğrular. Gerçekte uygulanan ücretlendirme ve aşım davranışı için canlı doğrulama gerekir.
+
+Antigravity, commit edilmiş dosyalardan oluşturulan yalıtılmış bir çalışma kopyasında çalışır. Salt okunur kapsamda plan kipi kullanılır. Başındaki boşluklar atıldığında eğik çizgiyle başlayan istemler reddedilir. Bu kopyada bir değişiklik olursa görev başarısız olur ve çalışma dizini inceleme için saklanır. Çalışma alanına yazmada düzenlemeleri kabul eden kip kullanılır. Eğik çizgi komutlarının genişletilmesi kapatılır ve açıkça uygulanmak üzere doğrulanmış bir teslimat üretilir. Antigravity, `.agents`, `.gemini`, `.agy` veya `.mcp.json` gibi proje özelleştirme yollarını reddeder. CLI, yol belirtmeden bir proje ayarının engel olduğunu bildirebilir. Projenin üstündeki, sahibinin denetiminde olan boş bir ayar dizinine izin verilir ve dizin başlatmadan önce yeniden denetlenir. `AGENTS.md` ve `GEMINI.md` gibi düz kural dosyalarına izin verilir.
+
+`oksoko config --agy-model NAME`, Oksoko’nun `agy --model` seçeneğine vereceği modeli ayarlar. Bir model tam olarak bir `/usage` grubuyla eşleşiyorsa yönlendirme ve rezervler için o grubun etkin 5 saatlik ve haftalık pencereleri kullanılır. Kotası tükenen grup sıfırlanana kadar uygun sayılmaz. `oksoko config --agy-model default` seçimi CLI’a bırakır. `default` ile Oksoko model seçeneğini geçmez. Bildirilen kullanım gruplarında kalan en düşük kapasiteyi, veri varsa kullanır. Kullanılabilir ölçüm yoksa veya adlandırılmış model tek bir grupla eşleşmiyorsa kapasite bilinmiyor olarak kalır. Çalıştırmaya verilen `--model`, yönetici için genel ayarı geçersiz kılar. `oksoko quota` her Antigravity kimlik doğrulama profilinin her grubunu ayrı kota havuzu olarak bildirir. Örneğin `agy:default:Gemini Models` ve `agy:agy-2:Gemini Models`.
+
+Sürdürülen veya devredilen bir görev, Oksoko kontrol noktasıyla yeni bir Antigravity turuna başlar. Adlandırılmış Antigravity profilleri dahil, MCP üzerinden yönetici kaydı kullanılamaz.
+
+İkinci bir Antigravity hesabı için `agy-2` gibi adlandırılmış bir kimlik doğrulama profili kullanılır. `agy` yapılandırma dizinine özel bir değişken sunmaz. Profilin yapılandırma kökü CLI’ın çalıştığı `HOME` dizinidir. Hesabın durumu `<root>/.gemini` altında saklanır. CLI’ın kendi akışıyla bir kez oturum açın, ardından kökü kaydedin:
+
+```bash
+mkdir -m 700 ~/agy-2
+HOME=~/agy-2 agy            # İkinci hesap için resmî oturum açma
+oksoko agents profile-add agy-2 --provider agy --config-root ~/agy-2 --label "Second Google account" --confirm
+oksoko config --allow claude,codex,agy,agy-2
+oksoko run --agent agy-2 "Review this project with the second account"
+```
+
+Yukarıdaki örnek doğrudan sağlayıcının `agy` CLI’ında oturum açar. Dönüş kodu istenirse kodu aynı CLI oturumuna girin. Oksoko’ya kayıtlı bir profil için eşleştirilmiş panelde hesabı seçip **Tek Tıkla Oturum Aç ↗** düğmesini de kullanabilirsiniz.
+
+Kök özel bir dizin olmalıdır. Ev dizininizi, kayıtlı bir projeyi veya Oksoko durumunu içermemeli, `~/.gemini` ile örtüşmemelidir. Oksoko keşfi, `/usage` ve `/credits` denetimlerini ve yönetilen turları `HOME` bu köke ayarlı olarak çalıştırır. Açıkça tanımlanmış `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` ve `XDG_CACHE_HOME` değişkenlerini çıkarır. Böylece CLI bunları profilin ev dizinine göre belirler. Kendi `~/.gitconfig` dosyanız ve diğer noktayla başlayan dosyalar bu çalıştırmada görünmez. Pozitif kredi bakiyesi için profile özel `oksoko agents billing-ack agy-2 --confirm` gerekir.
+
+## 4. İzleme, devir ve kuyruk yönetimi
+```bash
+oksoko status                    # Etkin proje, yöneticinin kullanım hakkı, görevler ve kuyruk
+oksoko handover --plan           # Sahipliği devretmeden devir hedeflerini inceleyin
+oksoko handover --to codex       # Bu uygun sağlayıcı için yetki belirteciyle korunan bir kontrol noktası kaydedin
+oksoko resume                    # Duraklatılmış veya kuyruktaki görevi en uygun ajanla sürdürün
+oksoko pause                     # Otomatik sürdürmeyi kapatın ve bekleyen işleri duraklatın
+oksoko cancel <task-id>          # Çalışan veya kuyruktaki görevi kontrollü biçimde iptal edin
+oksoko logs --limit 30           # Filtrelenmiş ve gizli bilgileri maskelenmiş olay günlüğü
+oksoko trace <task-id> [--json]  # Bir çalıştırmanın salt okunur uçuş kaydı
+oksoko rerun <task-id>           # Güncel yönlendirmeyle yeniden çalıştırmayı önizleyin
+oksoko logs export --out journal.jsonl
+oksoko logs prune --before 2026-01-01T00:00:00Z
+```
+
+`oksoko logs`, geçerli kayıtlı projenin olaylarını en yeniden eskiye sıralar. Başka bir kayıtlı projeyi seçmek için `--project`, projelerin tümünü okumak için `logs --all-projects` kullanın. `--type`, `--task` ve `--session` değerleriyle tam eşleşme aranır. Bu filtreler birlikte kullanılabilir. `--limit` varsayılan olarak 30’dur ve sayfa başına 1–500 olayla sınırlanır.
+
+Olayları kaldığınız yerden okumak için `--after-id 0` ile başlayın veya kaydettiğiniz olay kimliğinden devam edin. Örneğin şu komut belirli bir göreve ait olayların ilk sayfasını okur:
+
+```bash
+oksoko --json logs --task "$task_id" --after-id 0 --limit 30
+```
+
+`--after-id` kullanıldığında `event_id` değeri imleçten büyük olan olaylar artan kimlik sırasıyla döner. Bir sayfayı işledikten sonra aynı proje kapsamını ve filtreleri koruyarak sonraki istekte son `event_id` değerini kullanın. Sayfa boşsa daha sonra yeniden sorgulamak için imleci saklayın. Sabit kapsam ve filtrelerle sıfırdan başlarsanız biriken olaylar sayfa sınırını aşsa bile eşleşen eski olayların tümünü okuyabilirsiniz.
+
+Görevin zaman çizelgesi için `oksoko trace <task-id>` kullanın. Olay günlüğüne erişmek, dışa aktarmak ve eski kayıtları temizlemek için `oksoko logs` kullanın.
+
+İz kaydı yönetici ve TEAM çalışanlarının ayrı işlem sıralarını, denemeleri, kontrol noktalarını ve günlük girdilerini zaman sırasıyla gösterir. Yapılandırılmış çıktı için `--json` ekleyin. Başka bir kayıtlı proje seçmek için `oksoko --project /path/to/project trace <task-id>` kullanın.
+İz kaydında yalnızca seçilen projenin görevleri görünür. Kaydedilmişse teslimatların özet değerlerini ve denemelerin üst verilerini bildirir. Günlük dosyalarının yollarını başvuru olarak gösterir. Engellenmiş deneme veya başarısız iş için Oksoko kendi denetiminden ya da sınıflandırılmış bir hatadan kısa, gizli bilgileri maskelenmiş bir neden gösterebilir. Ham sağlayıcı tanı çıktısını hata nedenine eklemez.
+
+`oksoko rerun <task-id> [--from-checkpoint ID]` kayıtlı bir yönetici görevinin geçerli kapsamını, güncel sağlayıcı adaylarını ve tekrar çalıştırma risklerini önizler. İsteğe bağlı kontrol noktası yayımlanmış ve özgün göreve ait olmalıdır. Yeni çalıştırma güncel çalışma dizinini kullanır. Kontrol noktası ona bağlam sağlar. Yeni bir yinelenmezlik anahtarı ve `task.rerun_of` günlük kaydıyla yeni görev göndermek için `--confirm` ekleyin. Gösterilen her risk için `--ack-replay-risk` seçeneğini ayrı verin (`has_external_side_effects`, `non_idempotent`, `prompt_blocked` veya `uncertain_launch`). İstemi maskelenmiş bir görev, özgün istemle yeniden gönderilmelidir. Yazma işini yeniden çalıştırırsanız yeni teslimatlar üretilir. Uygulamak için yeni bildirim dosyasının özet değeri gerekir.
+
+`oksoko logs export [--task ID] [--since ISO] --out FILE`, gizli bilgileri maskelenmiş günlük girdilerini olay kimliği sırasıyla `0600` izinli yeni bir JSONL dosyasına yazar. `oksoko logs prune --before ISO` uygun girdileri sayar, `--confirm` bunları siler. Temizleme, başarılı, başarısız veya iptal edilmiş görevlerin belirtilen tarihten eski olaylarına uygulanır. Uygulama makbuzları, kontrol noktası inceleme olayları ve teslimat özeti kayıtları korunur. İki komut da varsayılan olarak seçilen projede çalışır ve `--all-projects` kabul eder.
+
+Terminalde salt okunur anlık görüntü için `oksoko tui --once`, panel için `oksoko tui` çalıştırın. Yapılandırılmış çıktı için `--json` ekleyin. Belirli bir kaydı seçmek için `--job ID` veya `--task ID` kullanın. Panel kayıtlı projeyi ve yerel durumunu okur.
+
+Elle devirden sonraki otomatik gönderim güncel kota politikasını kullanır. İşi belirli bir uygun sağlayıcıya göndermek istiyorsanız `oksoko run --agent <provider>` ile seçin.
+
+### Proje için Guardian
+
+Geçerli kayıtlı projede yerel gözetimi `oksoko config --guardian on` ile açın, `oksoko config --guardian off` ile kapatın. Okunabilir bir rapor için `oksoko guardian check`, yapılandırılmış bulgular için `oksoko guardian check --json` çalıştırın. Başka bir kayıt seçmek için genel `--project /path/to/project` seçeneğini kullanın.
+
+Guardian süresi geçen kullanım haklarını, sahipsiz süreç gruplarını, kota kuyruğunda geçen süreyi, saklanan çalışma kopyalarını, bekleyen inceleme ve teslimatları, sağlayıcıyı engelleyen proje yollarını ve son Git kontrol noktasından beri değişmiş yolları bildirir. Git karşılaştırması yol adlarını ve değişiklik durumunu kapsar. Bildirim dosyaları listelenirken tanınan dosya adları gösterilir. Dosyalar açılmaz ve güvenlik açığı veritabanı sorgulanmaz. Guardian yerel SQLite durumunun kontrol noktasına yazılmış olmasını gerektirir. Veritabanı meşgulse yeniden deneyin. Git denetimleri alt modül çalışma kopyalarındaki değişiklikleri atlar. Yapılandırılmış harici clean veya process filtreleri güvenli incelemeyi engelliyorsa bunu bildirir.
+
+## 5. Yerel MCP sunucusu (yerel CLI oturumları için)
+```bash
+oksoko --project /path/to/project mcp-serve --read-only
+oksoko integrate --dry-run       # Uyumlu bir istemci için projeye bağlı, salt okunur MCP kaydını önizleyin
+```
+
+External Director destekleyen bir sürümde operatör, Claude Code, Codex veya Antigravity oturumundan açıkça seçilen bir çalışana yapılan bağlantıyı önizleyebilir. Oksoko’nun çalıştığı makinede sağlayıcının resmî oturum açma yöntemini kullanın. Adlandırılmış profiller `oksoko agents profile-add` ile kaydedilebilir. Çalıştırmaya izin vermeden önce profili ve projenin izin listesini doğrulayın.
+
+```bash
+oksoko --project /path/to/registered/project integrate --dry-run \
+  --external-worker codex-4 --external-owner-key-file /private/oksoko-owner.key \
+  --external-dispatch
+```
+
+Deneme çalıştırması, yapılandırmayı kurmadan istemci ayarlarını gösterir. Operatöre ait özel anahtar dosyası proje dışında tutulur ve 64 küçük harfli onaltılık karakter içerir. İş akışı araçlarını önizlemek için sahip anahtarıyla `--external-workflows` kullanın. Standart deneme çalıştırması projeye ait salt okunur MCP araçlarını sunar.
+
+Harici çalışan ön denetimi, önbelleğe alınmış sürüm üst verilerini `update` altında verir. Bu erişimin etkinleştirildiği bir çalışan veya ortak iş akışı bağlantısı, `oksoko_update_check` aracını boş argüman nesnesiyle çağırarak verileri açıkça yenileyebilir. Her iki sonuçta da `status`, `current_version`, `latest_version`, `release_url` ve `apply_supported` bulunur. İş için yer ayırmadan veya işi göndermeden önce başlatan ajanın güncelleme yöntemini izleyin. [Oksoko becerisi](../skills/oksoko/SKILL.tr.md#i̇şi-iletmeden-önce-güncellemeleri-kontrol-etme)
+
+Bağlı projeden bir `task_id` ile `oksoko_trace` çağırarak gizli bilgileri maskelenmiş uçuş kaydı zaman çizelgesini okuyun. Yerel panel, aynı çizelgeyi panelin bearer belirteciyle `GET /api/projects/<project_id>/tasks/<task_id>/trace` adresinde sunar. Telegram Mini App’in `GET /api/state` yanıtındaki `jobs_with_task_ids`, gösterilen işler arasında bir Oksoko görevine bağlı olanların sayısıdır. Biten işlerde maskelenmiş yanıt da bulunur.
+
+Antigravity CLI için önizlemedeki `mcpServers.oksoko` kaydını hedef profilin MCP yapılandırmasında kullanın. Yerel `agy mcp add` komutu da kayıt yapabilir. Ortam seçeneklerini sunucu adından önce verin. Önizlemedeki programı ve argüman sırasını koruyun. `agy mcp list` kaydı denetler. ACP sunucusunu çalıştıran uygulama, oturumu oluştururken yerel stdio sunucusunu da sağlayabilir. [Antigravity MCP yapılandırma kılavuzuna](https://antigravity.google/docs/cli/mcp/) ve [Antigravity ACP başvurusuna](https://antigravity.google/docs/cli/acp/) bakın.
+
+### İşi başlatan istemciye Oksoko becerisini ekleme
+
+Panelde **Ayarlar → Entegrasyonlar** bölümünü açın. Oksoko becerisini veya MCP yapılandırmasını önizlemek, uygulamak ya da kaldırmak için desteklenen bir istemci seçin. Salt okunur MCP kaydı için kayıtlı bir proje seçin ve uygulamadan önce önizlemeyi kontrol edin.
+
+Elle kurulum için [Oksoko beceri dizinini](../../../skills/oksoko) işi başlatacak istemcinin kişisel beceri klasörüne kopyalayın. Dizin adını `oksoko` olarak bırakın. Oksoko’nun yönetilen sağlayıcılarıyla da çalıştırdığı projelerde kişisel klasörü kullanın. Bu bağdaştırıcılar projedeki özelleştirme yollarını denetler.
+
+| İstemci | Kişisel hedef dizin |
+|---|---|
+| Claude Code | `~/.claude/skills/oksoko/` · [Claude Code becerileri](https://code.claude.com/docs/en/skills) |
+| Codex | `~/.agents/skills/oksoko/` · [Codex beceri konumları](https://learn.chatgpt.com/docs/build-skills) |
+| Antigravity | `~/.gemini/config/skills/oksoko/` · [Antigravity becerileri](https://antigravity.google/docs/skills) |
+
+Yeni bir oturumda istemciden kurulum veya yönetilen görev devri için Oksoko becerisini kullanmasını isteyin. MCP bağlantısı projenin onaylı kapsamını ve çalışan profilini kullanabilir. Operatör sağlayıcının kendi istemcisinde oturum açmayı tamamlar.
+
+### Terminalden veya MCP üzerinden ortak çalışma kipleri
+
+Analiz, Otomatik, Ortak yanıt, Eleştirel inceleme, Yanıtları karşılaştır, Arka planda inceleme ve Zamanlanmış iş aynı iş hizmetini kullanır. Web hizmeti kapalıyken `oksoko work serve` ile ön planda bir çalıştırıcı başlatın. Çalışan web hizmeti de aynı kalıcı kuyruğu işleyebilir.
+
+```bash
+oksoko work serve
+oksoko --project /path/to/registered/project work submit --mode tournament \
+  --request-id compare-two-plans "Compare the two proposals and show the evidence."
+oksoko work status JOB_ID
+oksoko work cancel JOB_ID
+```
+
+`work submit --folder` ile yapılandırılmış iş akışı köküne göre bir klasör verin veya bu kök içinde kayıtlı bir `--project` kullanın. İkisi de verilmezse iş proje klasörü olmadan başlar. MCP iş akışı istekleri sunucuya bağlı projeyi ve operatörün sahip anahtarını kullanır. `oksoko_work_*` araçları o sahip ve proje için iş gönderme, durum sorgulama, iptal, kota sonrası sürdürme, listeleme ve zamanlama onayını destekler. Kayıtlı TEAM denemelerini ve önbellekteki hesap kotasını görmek için `oksoko work status JOB_ID --attribution` kullanın veya `oksoko_work_status` aracına `include_attribution: true` verin. Özel bir `OKSOKO_WEB_PROJECT_ROOT` kullanıyorsanız hem kuyruk çalıştırıcısında hem de entegrasyon önizleme ortamında projeleri içeren dizinin mutlak yolunu belirtin.
+
+Zamanlanmış iş için `--run-at` ile UTC farkını içeren bir saat verin. Dönen zamanlamayı ve onay özetini operatöre gösterin. Açık onaydan sonra özet değerini `oksoko work approve JOB_ID --digest DIGEST` komutuna veya karşılık gelen MCP aracına verin. Çalıştırıcı etkin olduğunda zamanlamaya uyar.
+
+## 6. Elle kota kurtarma ve teslimatı uygulama
+```bash
+# Canlı ölçümü olmayan, çalışırken kotası tükenmiş sağlayıcıyı açıkça kurtarın (--confirm gerekir)
+oksoko quota recover claude --confirm --reason "Verified plan window reset"
+
+# Yazma yetkili çalışanların doğrulanmış teslimatlarını listeleyin, inceleyin ve uygulayın
+oksoko deliverables list
+oksoko deliverables inspect <task-id>
+oksoko deliverables apply <task-id> --confirm --expect-manifest-sha256 <approved-hex>
+```
+
+Uygulama için `--confirm` ve `deliverables inspect` çıktısındaki onaylanmış `manifest_sha256` gerekir (64 küçük harfli onaltılık karakter). Onaylanmış bir özet değeri her proje ve görev için yalnızca bir kez uygulanabilir. Bu, ilgili dosyalar daha sonra taban içeriklerine geri döndürülse de geçerlidir. Önizleme, Git indeksinde teslimatla ilgisi olmayan değişiklikler varsa uyarır. Bunlar uygulamayı engellemez. Teslimat yollarıyla çakışan değişiklikler uygulamayı engelleyebilir.
+
+Başarılı yazma çalışanları TEAM yöneticisine test sonucunu `passed`, `failed`, `not_run` veya `unknown` olarak bildirir. Oksoko çalışanın bildirdiği durumu çalıştırma tanı bilgileriyle birlikte saklar. Böylece yönetici yeniden başlatmadan sonra okuyabilir. Testleri doğrulamak için kontrolleri teslim edilen değişiklikler üzerinde çalıştırmak gerekir.
+
+### Tamamlanan geri yüklemelerin yedekleri
+
+Teslimat uygulandığında özgün dosyalar özel bir geri yükleme yedeğinde saklanabilir. Kayıtlı proje bir alt dizin olsa da Git çalışma dizininin kökünü kullanın.
+
+```bash
+oksoko restore-backups --root /path/to/checkout --json
+oksoko restore-backups --root /path/to/checkout --remove BACKUP_NAME --confirm
+```
+
+Liste tamamlanmış yedeklerin adlarını ve boyutlarını gösterir. Listeden birden fazla yedeği tek işlemde silmek için `--remove` seçeneğini tekrarlayın. Silme kalıcıdır. Etkin kurtarma günlükleri bu komutun kapsamı dışındadır.
+
+### Kayıtlı filolar ve yama karşılaştırması
+
+```bash
+oksoko agents fleet-save review --member codex@MODEL:EFFORT --member claude
+oksoko agents fleet-list --json
+oksoko agents fleet-preview review --json
+oksoko deliverables compare --fleet review --prompt "Implement the issue" --checks checks.json --json
+oksoko agents fleet-remove review
+```
+
+Üyeler için kayıtlı bir bağdaştırıcı veya kimlik doğrulama profilinin adını kullanın. İsterseniz model ve efor da belirtebilirsiniz. Önizleme her üyeyi proje kabul kuralları ve önbellekteki kotaya göre denetler. Sonuçları kaydetmeden canlı kotayı sorgulamak için `fleet-preview --probe` kullanın.
+
+Karşılaştırmaları değişiklik içermeyen bir geliştirme dizininden çalıştırın. Bir filo kullanın veya en az iki aday için `--candidate SPEC` seçeneğini tekrarlayın. Her çalışan aynı commit’ten kendi çalışma kopyasında başlar. Yanıt, yakalanan her yama için görev kimliğini, bildirim dosyasının özetini, fark istatistiklerini ve varsa kabul sonuçlarını listeler. İsteğe bağlı `--checks` dosyası, argüman dizileriyle açıkça tanımlanmış kontrollerden oluşan bir JSON dizisi içerir. Örneğin `[{"id":"tests","argv":["python3","-m","unittest","discover"]}]`. Kontroller kaydedilen yamaların geçici kopyalarında çalışır. Adayı `deliverables inspect` ile inceleyin. Ardından mevcut `deliverables apply` komutunu `--confirm` ve adayın onaylanmış bildirim dosyası özetiyle kullanın.
+
+## 7. MCP sunucusunun izin kipleri
+```bash
+# Varsayılan salt okunur kip (Codex Remote Control, mobil veya yerel CLI ile inceleme için güvenli)
+oksoko --project /path/to/project mcp-serve
+
+# İsteğe bağlı yazma araçları (oturum kaydı, kontrol noktaları, salt okunur çalışan ajana görev devri)
+oksoko --project /path/to/project mcp-serve --allow-write
+
+# MCP üzerinden isteğe bağlı workspace_write görev devri (sunucuya açıkça yetki verilmelidir)
+oksoko --project /path/to/project mcp-serve --allow-write --allow-workspace-write
+```
+
+## 8. Durum incelemesi, ücretlendirme ve istem kurtarma
+
+Projenin politikasını `oksoko config --routing-policy POLICY` ile belirleyin. `MAX_QUOTA` uygun sağlayıcıları kullanılabilir kotaya göre sıralar. `SUBSCRIPTION_ONLY` abonelik sağlayıcılarını, `FREE_ONLY` ücretsiz ve yerel sağlayıcıları, `LOCAL_ONLY` ise yalnızca yerel sağlayıcıları kabul eder. `AUTO` uygun abonelik sağlayıcılarını, ücretsiz ve yerel sağlayıcıları kotaya göre sıralar. `MAX_QUALITY` varsa aynı iş kategorisi, rol, model ve efor için karşılaştırılabilir, doğrulanmış sonuçları kullanır. Yoksa kotaya göre sıralar. Proje izinleri, ücretlendirme denetimleri ve kota rezervleri bütün politikalarda geçerlidir.
+
+Genel ayarları `oksoko config --show` ile inceleyin. Yapılandırılmış çıktı için `oksoko config --show --json` kullanın. Genel sağlayıcı izin listesi yeni projelerin varsayılan listesini belirler. Mevcut projeler kendi listelerini korur. Çalışan panel, dosyada saklanan çalışma zamanı ayarlarını değiştiklerinde yeniden yükler. Yeni yönlendirme ve kabul denetimleri, yeniden başlatmaya gerek kalmadan güncel değerleri kullanır.
+
+Genel varsayılanları `--default-agents LIST`, `--provider-priority LIST`, `--timeout SECONDS` ve `--retries N` ile belirleyin. İki listede de öğeleri virgülle ayırın. Kota tükenmeden önce kullanılacak eşik yüzdelerini `--proactive-warn PCT`, `--proactive-soft-stop PCT` ve `--proactive-handover PCT` ile ayarlayın. Bu `oksoko config` seçeneklerini proje ayarlarından ayrı bir komutta verin.
+
+Kota rezervleri kritik görevler için kapasite ayırır. Sağlayıcıdaki engeller ve tükenmiş havuzlar tüm önceliklerde iş kabulünü durdurur. Kullanılabilir kapasite %20 ve %10’a düştüğünde verilen uyarılar varsayılan olarak bilgilendirme amaçlıdır. %10 uyarısı mevcut `quota.proactive_soft_stop` olayını kullanır. Varsayılan %5 devir eşiğinde uygun bir eş ajan varsa Oksoko kontrol noktası kaydederek devri dener.
+
+0 ile 100 arasında genel bir kabul eşiği belirlemek için `oksoko config --hard-quota-threshold PCT` komutunu tek başına kullanın. Kalan kota eşikte veya altındaysa hesap engellenir. Denetimin uygulandığı yerlerde oranın eksik veya eski olması da iş kabulünü engeller. OpenCode veya Ollama gibi yüzde ölçümü sunmayan, abonelik dışı bağdaştırıcılarda açıkça istenen çalıştırmalar bu denetimi geçebilir. Sağlayıcı engelleri ve ücretlendirme denetimleri geçerliliğini korur. Eşiği devre dışı bırakmak için `oksoko config --hard-quota-threshold off` kullanın.
+
+`oksoko route explain --json` geçerli proje için ilk yönetici seçimini önizler. Belirli bir isteği incelemek için `--policy`, `--mode`, `--scope`, `--model`, `--effort` veya `--prompt` kullanın. Salt okunur MCP aracı `oksoko_route_explain` bağlı olduğu proje için aynı seçimi önizler. Varsayılan önizleme önbellekteki kanıtları kullanır ve ücretlendirmenin doğrulanmadığını bildirebilir. Sağlayıcı kanıtlarını yenilemek için `oksoko route explain --probe` çalıştırın. Denetim sağlayıcılara bağlanabilir ancak yönetilen bir iş başlatmaz. CLI, SQLite’ı salt okunur açar. Panel çalışırken mevcut WAL’daki değişiklikler dahil kesinleşmiş durumu okuyabilir.
+
+Durum kaydı oluşturmadan çözümlenmiş konumları görmek için `oksoko --json paths` kullanın. Kaldırma planını `scripts/uninstall.sh --purge-state --dry-run` ile inceleyin.
+
+`oksoko agents --json` ücretlendirme kanıtlarını ve ücret onayının durumunu gösterir. `oksoko agents billing-ack <provider> --confirm` komutunu yalnızca doğrulanmış hesabın abonelik kullandığını ve aşım ücretlerinin kapalı olduğunu teyit ettikten sonra kullanın. Onayı `--revoke` ile geri alın. Ücretli olduğu bilinen oturumlar (API anahtarı, Console, Bedrock, Vertex ve Foundry dahil) ve doğrulanmamış oturumlar engelli kalır. Profile bağlı kredi onayı için Antigravity bölümüne bakın.
+
+Ücret onayı 24 saat sonra sona erer. Yetkili kaynaktan durum denetimi başarısız olursa geçici bir hata bile onayı kaldırabilir. Tek projedeki bağlam engeli ise temiz projeler için genel onayları etkilemez. Yeniden onaylamadan önce hesaba erişilebildiğini ve yalnızca aboneliğin kullanıldığını denetleyin. Hesap, profil, çalıştırılabilir dosya veya incelenen ayarlardaki değişiklikler de yeni onay gerektirebilir.
+
+Claude ve Codex’e yönetilen iş gönderimi için sağlayıcı açısından temiz bir proje bağlamı gerekir. `~/.claude.json`, `.mcp.json` veya `~/.codex/config.toml` içindeki doğrulanmış salt okunur Oksoko MCP kayıtları, etkin proje ve durum için `oksoko --project <project> integrate --dry-run` önerisiyle tam eşleşiyorsa kabul edilir. Yabancı, yazılabilir, değiştirilmiş veya başka projeye ait MCP kayıtları ile sağlayıcının ücretlendirmesini, kancalarını, eklentilerini veya komutlarını değiştiren etkin ayarlar “emin değilse engelle” (fail-closed) ilkesiyle engellenir. Yerel entegrasyon ayarlarını operatörün denetiminde tutun. Deneme komutu yalnızca öneriyi gösterir.
+
+Yönetilen Claude, `--setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'` ile başlar. Bu durumda Claude proje ayarlarını, yerel ayar dosyalarını ve MCP sunucularını yüklemez. Dolayısıyla proje kendi Claude yapılandırmasını içerebilir:
+
+- `.claude/settings.json` ve `.claude/settings.local.json` dosyalarına kancalar, izinler ve durum satırı dahil izin verilir. Kimlik bilgilerini veya ücretlendirmeyi seçen anahtarlar engel olmaya devam eder (`env`, `apiKeyHelper`, `apiKey`, `primaryApiKey`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `forceLoginGatewayUrl`, `allowedProviders`, `modelOverrides` veya abonelik dışı bir `forceLoginMethod`). Keşif denetimleri projede bu seçenekler verilmeden çalışır. Okunamayan ayar dosyası da engel oluşturur.
+- `.claude/hooks/`, `.claude/launch.json`, `.claude/CLAUDE.md` ve proje içindeki `.mcp.json` kabul edilir. İçerikleri yüklenmez.
+- `.claude/skills/`, `.claude/commands/` ve `.claude/rules/` talimat metni olarak kabul edilir. Her `SKILL.md`, komut ve kural dosyasının ön bilgisinde yalnızca `name`, `description`, `when_to_use`, `argument-hint`, `disable-model-invocation`, `user-invocable`, `version`, `license`, `metadata`, `paths` ve `compatibility` anahtarları kullanılabilir. Kabuk enjeksiyonu (`` !`command` `` veya ```` ```! ```` bloğu) içermemelidir. `allowed-tools`, `model` veya `hooks` gibi anahtarlar engel oluşturur. Komutlar ve kurallar `.md` dosyaları olmalıdır.
+- `.claude` altındaki diğer her şey engel oluşturur. Örneğin `agents/`, `output-styles/`, bir sembolik bağlantı veya tanınmayan bir dosya.
+
+Claude’un kullanıcı düzeyindeki ayarları, `~/.claude.json` ve yönetilen ayarlar için mevcut denetimler sürer.
+
+Codex, proje ve üst dizinlerdeki `.codex` dizinlerini denetler. Antigravity yukarıda açıklandığı gibi `.agent`, `.agents`, `.gemini`, `.agy`, `.antigravity` ve `.mcp.json` yollarını denetler.
+
+CLI ve MCP durum çıktılarında `idempotency_key` ve `requires_original_prompt` bulunur. Sürdürme komutu, inceleme bekleyen istemleri JSON’daki `requires_original_prompt` dizisinde listeler. İnceleme gerekiyorsa 2 koduyla çıkar. İlgili kayıtlı ölçümler beş dakikadan fazla ileride görünüyorsa durum ve kota komutları `clock_skew_suspected` bildirir. Saklama sırasında istem değiştiyse otomatik sürdürme ve aynı anahtarla yeniden gönderme engelli kalır. Elle kurtarmadan önce denemeleri, etkileri ve tamamlanmış çalışan görevlerini inceleyin.
+
+Kurulu kaynak ile geliştirme çalışma dizinini ayrı tutun. Onaylı teslimatları geliştirme dizininde uygulayın ve yazma yetkili yöneticileri orada çalıştırın.
+
+## 9. Telegram botu (isteğe bağlı)
+
+İsteğe bağlı botla telefonunuzdan salt okunur işleri ve yazma işlerini yönetebilirsiniz.
+
+1. Telegram’da @BotFather ile `/newbot` kullanarak bu iş için ayrı bir bot oluşturun.
+2. Panelde **Ayarlar → Telegram** bölümünü açın. Belirteci özel alana girip doğrulayın. Sohbette paylaşmayın.
+3. QR kodu tarayın veya eşleştirme bağlantısını Telegram’da açın. Ardından panelde gösterilen hesabı onaylayın. Gerekirse hizmet denetimlerinden botu başlatın.
+4. Başka bir üyeye özel sohbette izin vermek için panelin aynı bölümünde yeni bir eşleştirme başlatın ve üyeyi onaylayın. Mini App’e yalnızca bot sahibi erişebilir.
+
+Terminalden etkileşimli bot sahibi kurulumu için `oksoko bot setup`, botu başlatmak için `oksoko bot run` kullanın. Yapılandırmayı ve son işlerin durumunu `oksoko --json bot status` ile kontrol edin. `oksoko bot status` varsa süreç kimliğini (PID) gösterir. Durum çıktısı belirteci içermez. İzin verilen Telegram kullanıcı kimliklerini `oksoko bot member list` ile listeleyin. Birini kaldırmak için `oksoko bot member remove ID` kullanın.
+
+“oksoko'da README'yi incele” gibi gündelik cümleler yazın. Bot projeyi adından, klasöründen veya `telegram.json` içindeki takma adından (`"aliases": {"Project A": "/path/to/project-a"}`) tanır. Salt okunur bir `oksoko run` başlatmak için [Başlat · sadece oku] düğmesini kullanın. Sonuçlarda gizli bilgiler maskelenir, boyut sınırı uygulanır ve yerel yollar kısaltılır. “durum” işleri listeler. “#3 dur” veya [Durdur] bir işi durdurur. Aynı projenin işleri sıraya alınır. Aynı anda en fazla iki iş çalışır.
+
+Bir işi sürdürmek için sonuç iletisini Telegram’ın yanıtlama özelliğiyle yanıtlayın. Bot aynı proje için bir kart gösterir. Yeni işin istemi bu yazışmadaki önceki istekleri ve yanıtları da içerir (en fazla dört, boyutları sınırlı). Böylece herhangi bir ajan devam edebilir. Yanıtlama kullanmadan gönderdiğiniz iletide proje adı yoksa proje seçici son altı saat içinde en son yanıtlanan işi [↩️ #N işinin devamı] olarak da önerir. Uzun yanıtlar en fazla dört iletiye bölünür.
+
+İsteği açıklayan bir altyazıyla fotoğraf veya belge de gönderebilirsiniz. Altyazısız fotoğraf ve belgeler kuyruğa alınmaz. Sesli ileti, ses dosyası, video, animasyon ve çıkartma desteklenmez. Onay kartında `📎 <filename>` görünür. Bot eki ancak başlatma düğmesine dokunduğunuzda indirir. Boyutu belirtilmeyen veya Bot API’nin 20 MB sınırını aşan dosyaları reddeder. Eki proje çalışma dizininin dışında, `<state>/telegram/inbox/<job_id>/` altında özel olarak saklar ve salt okunur yolunu işe verir. Ek ve üst verileri kalıcı olarak kaydedildiğinde iş başlatılabilir. Gelen kutusu dizinleri iş bittikten 24 saat sonra kaldırılır. Başlangıçta eski veya tanınmayan dizinler de temizlenir.
+
+Son yanıt, projenin çalışma dizininden en fazla dört dosya sunabilir. Dosyayı Telegram belgesi olarak göndermek için [📎 filename] düğmesine dokunun. Bot mutlak yolları, yerel `file://` bağlantılarını ve ters tırnak içindeki projeye göreli yolları tanır. Yalnızca boş olmayan, en fazla 50 MB boyutundaki normal dosyalar uygundur. Git üst verileri, hassas yollar, bilinen özel anahtar içerikleri, sabit bağlantılı dosyalar ve proje dışına çıkan bağlantılar hariç tutulur. Düğme projeye göreli yolu gösterir ve oluşturulduğu andaki dosya içeriğini onaylar. Bot yüklemeden önce kayıtlı dizini, yolu ve dosyanın özet değerini yeniden denetler. Dosya değişirse yeni düğme isteyin.
+
+İş kota nedeniyle durakladığında [Başka hesapla yeni iş seçenekleri] aynı sağlayıcıdan güncel, kullanılabilir kotası olan izinli bir profil arar. Antigravity için aday profilin eşleştiği model grubunun kota havuzu kullanılır. Onay ekranı başlangıç profilini ve rolünü, tamamlanmış çalışan görevlerini ve saklanan işi gösterir. Diğer rollere olağan yönlendirme uygulanır. Yapılandırılmış başka ajana geçiş, çalıştırma sırasında başka profil veya sağlayıcı seçebilir. Aynı profilde yerel CLI oturumu değişirse iş farklı bir hesapla çalışabilir. Onaylarsanız yeni iş isteği baştan yürütür, önceki sohbet bağlamını ve saklanan eki devralır. Özgün iş ve çıktıları duraklatılmış olarak kalır. [Reset'i bekle] seçeneği kotanın yenilenmesini beklemeyi sürdürür.
+
+Yalıtılmış bir çalışan ve salt okunur yöneticiyle TEAM yazma işi başlatmak için [Başlat · değişiklik] düğmesini kullanın. Bot önce yöneticinin özetini, ardından altına onay kartını gönderir. İş sürekli çalışacak bir sunucu başlatamaz. Kod değişikliklerini isteyin ve uyguladıktan sonra uygulamayı kendiniz açın. Doğrulanmış teslimat hazır olduğunda önizlemek için [Değişikliği göster], onaylı paketi uygulamak için [Uygula], reddetmek için [Reddet] düğmesini kullanın.
+
+Bir dosya işin taban commit’inden sonra değiştiyse bot çakışan dosyanın adını belirtir ve onay kartını kapatır. Önceki iş değişiklik yapmış olabileceği için yeniden çalıştırma düğmesi ikinci bir onay ister. Ardından özgün isteği aynı proje ve kapsamla, güncel çalışma dizinini kullanarak kuyruğa alır. Sonucu belirsiz işlerde bu düğme yoktur; önce işi inceleyin. Her yeni teslimat ayrı onay gerektirir. Başarısız uygulama komutları gizli bilgiler maskelenerek `<state>/telegram/bot.log` dosyasına tanı bilgileriyle kaydedilir.
+
+Bot yalnızca izin listesindeki üyelere özel sohbetlerde yanıt verir. İletilmiş mesajları yok sayar, gizli bilgiye benzeyen istekleri reddeder ve 24 saat sonra geçerliliğini yitiren tek kullanımlık düğmeler kullanır. Telegram sohbetleri uçtan uca şifrelenmez. Gizli bilgi göndermeyin.
+
+### İsteğe bağlı Telegram Mini App paneli (“İşlerim”)
+
+Telefona uygun salt okunur panelde çalışan ve bekleyen işleri, proje kuyruklarını, yakın zamanda biten işleri ve sağlayıcı/profil kotalarını görmek için:
+
+1. Portu (1–65535) ayarlamak için `oksoko bot miniapp port 8766` çalıştırın. Ayarı temizlemek için `oksoko bot miniapp port off` kullanın. Bu komutlar `miniapp_port` ve `miniapp_url` değerlerini `<config>/telegram.json` dosyasına kaydeder (izin `0600`). Port ayarlandığında `oksoko bot run`, arka plandaki bir hizmet iş parçacığında yalnızca `127.0.0.1:<port>` adresini dinleyen yerel bir HTTP sunucusu başlatır.
+2. Geri döngü portunu yalnızca özel Tailscale ağınızdan erişilebilecek şekilde açın:
+   ```bash
+   tailscale serve --bg --https=443 http://127.0.0.1:<port>
+   ```
+3. Elde ettiğiniz HTTPS URL’siyle `oksoko bot miniapp url https://node.example.ts.net` komutunu çalıştırın ve `oksoko bot run` işlemini yeniden başlatın. Ayarı temizlemek için `oksoko bot miniapp url off` kullanın.
+
+`"miniapp_url"` ayarlandığında bot karşılama (`/start`, `/help`, `yardım`) ve durum (`durum`) yanıtlarına **[İşlerim]** düğmesi ekler. Panel görünürken 10 saniyede bir yenilenir. İşlerle ilgili tüm işlemler sohbette yapılır. Kimliği doğrulanmış bir panel isteği en sık 180 saniyede bir arka planda kota yenilemesi başlatabilir. Bu yenileme sağlayıcıların kendi CLI’larını sorgulayabilir ve yeni ölçümleri saklayabilir. Her `/api/state` isteğinde geçerli Telegram WebApp `initData` gerekir. HMAC-SHA256 imzası bot belirteciyle doğrulanır, `auth_date` son 24 saat içinde olmalı ve `user.id` izin listesindeki bot sahibiyle eşleşmelidir. Çerez kullanılmaz. Beklenmeyen `Host` başlıkları ve `GET` dışındaki yöntemler reddedilir. `initData` ve bot belirteci hiçbir zaman günlüğe yazılmaz.
+
+## 10. Yerel ACP köprüsü
+
+Yerel bir Agent Client Protocol (ACP) istemcisini, kayıtlı ve mevcut tek bir proje için aşağıdaki stdio komutunu başlatacak şekilde yapılandırın.
+
+```bash
+oksoko acp-serve --project /absolute/path/to/project --read-only
+```
+
+Hem varsayılan kip hem de `--read-only`, çalışan ajanın projeye erişimini okumayla sınırlar. İstem gönderme ve iptal işlemleri iş durumunu mevcut Oksoko veritabanına kaydeder. Köprü operatöre ait bir denetim bağlamı gerektirir ve yönetilen çalışanları reddeder. Bağımsız iş gözetmeni şimdilik Linux veya macOS gerektirir. İzin listesinde bir profili sabitlemek için `--worker PROFILE` kullanın. Profil sabitlenmezse istemin gönderilebilmesi için otomatik seçime uygun, etkin ve izin listesinde yer alan tam olarak bir profil olmalıdır. Olağan kota, ücretlendirme, kullanım hakkı ve çalışan kabul denetimleri uygulanır.
+
+Köprü UTF-8 kodlu JSON-RPC 2.0 iletilerini her satıra bir ileti gelecek şekilde gönderip alır.
+
+1. `protocolVersion: 1` ile `initialize` gönderin. Ardından `cwd` değerini bağlı proje dizininin mutlak yoluna ayarlayıp `mcpServers: []` ile `session/new` gönderin. `initialize` yanıtında, önbellekteki sürüm üst verileri `_meta.oksokoUpdate` içinde bulunur. İşi başlatan etkileşimli ajan bu bilgiyi istemi iletmeden önce kullanabilir. Gözetimsiz istemciler etkileşim olmadan devam eder.
+2. Dönen `sessionId` ve `{"type":"text","text":"Summarize the README"}` gibi metin blokları içeren bir `prompt` dizisiyle `session/prompt` gönderin. Her istem bağımsız bir iştir. Son metin istem yanıtından önce bir `session/update` iletisinde gelir. İstem yanıtı `stopReason` ile `_meta.receipt` içinde iş makbuzunu içerir.
+3. İstem çalışırken veya yanıt döndükten sonra son makbuzu okumak için `sessionId` ile Oksoko uzantısı `session/status` kullanın. Size ait belirli bir makbuzu bulmak için `jobId` ekleyin. Makbuz iş durumunu ve varsa yönetilen görevin kimliğini, izin verilen başlatma sayısını ve sonucu içerir.
+4. Geçerli işi iptal etmek için `sessionId` içeren bir `session/cancel` bildirimi gönderin. Size ait belirli bir işi iptal etmek için `jobId` ekleyin. Son durumu `session/status` ile doğrulayın. Oksoko iptali tamamladığında iptal edilen istem `stopReason: "cancelled"` ile döner.
+
+Varsayılan olarak sahiplik tek ACP oturumu boyunca geçerlidir. Bu oturumda aynı JSON-RPC istek kimliğini yeniden kullanın veya istemde sabit bir `_meta.idempotencyKey` verin. Aynı kimliği farklı metinle kullanmak reddedilir. Yeniden bağlanmak için sunucunun iki başlatılışında da `--owner-key-file /absolute/path/outside/the/project` verin. Sahibine ait özel bir dosyada rastgele 32 baytlık bir anahtarı 64 küçük harfli onaltılık karakter olarak saklayın. Yeni bir ACP oturumu oluşturun ve durum sorgulama veya iptal için önceki `jobId` değerini geçin. İstemi oturumlar arasında tekrar göndermek için aynı açık yinelenmezlik anahtarını, profili ve metni kullanın. Yerel gözetmen, onaylanmış bir işi ACP bağlantısı kapandıktan sonra da bitirebilir.

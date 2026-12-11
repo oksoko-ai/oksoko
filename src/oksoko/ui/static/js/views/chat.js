@@ -1,13 +1,16 @@
 import {get, post} from "../api.js";
-import {button, copper, empty, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
-import {dateLabel, locale, t} from "../i18n.js";
+import {button, copper, empty, errorBox, field, h, pill, primary, promptCounter, run, showDialog, showError} from "../dom.js";
+import {dateLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
-import {chatQuery, isActive, requestId, store} from "../store.js";
+import {chatQuery, isActive, requestId, saveChatLocation, savePendingMessages, store} from "../store.js";
+import {agentLabel, supportsAutomaticChat} from "./agents.js";
 import {chooseFolder} from "./projects.js";
 
 const chatPath = id => "/api/chats/" + encodeURIComponent(id);
 const workPath = id => "/api/work/" + encodeURIComponent(id);
-const pendingMessages = new Map();
+const pendingMessages = store.pendingMessages;
+const maxPrompt = 8000;
+const maxPromptBytes = 16000;
 const workModes = ["analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"];
 const cancelable = new Set(["awaiting_approval", "scheduled", "queued", "running", "paused_quota"]);
 const textExtensions = [".txt", ".md", ".csv", ".json", ".log"];
@@ -16,7 +19,7 @@ const modeLabel = mode => t("workMode_" + mode);
 const canApprove = job => job.status === "awaiting_approval" && Boolean(job.approval?.digest)
   && Date.parse(job.run_at) > Date.now();
 
-function scheduleTime(value) {
+function scheduleTimes(value) {
   const parts = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value.trim());
   if (!parts) throw new Error(t("workScheduleInvalid"));
   const [, day, minute, seconds = "00", fraction = "", offset = ""] = parts;
@@ -30,7 +33,15 @@ function scheduleTime(value) {
       || (!offset && date.getTime() - date.getTimezoneOffset() * 60_000 !== utc.getTime())) {
     throw new Error(t("workScheduleInvalid"));
   }
-  return date.toISOString();
+  if (offset) return [date.toISOString()];
+  const dayMs = 24 * 60 * 60_000;
+  const offsets = new Set([date.getTimezoneOffset(),
+    new Date(date.getTime() - dayMs).getTimezoneOffset(),
+    new Date(date.getTime() + dayMs).getTimezoneOffset()]);
+  return [...offsets].map(minutes => new Date(utc.getTime() + minutes * 60_000))
+    .filter(candidate => candidate.getTime() - candidate.getTimezoneOffset() * 60_000 === utc.getTime())
+    .sort((first, second) => first - second)
+    .map(candidate => candidate.toISOString());
 }
 
 async function readAttachment(file) {
@@ -61,49 +72,62 @@ async function readAttachment(file) {
   return {name, media_type: mediaType, data};
 }
 
+function missedSchedule(job) {
+  return job.status === "awaiting_approval" && Date.parse(job.run_at) <= Date.now();
+}
+
 function workSchedule(job) {
   if (!job.run_at) return null;
-  return h("p", {class: "wrap"}, dateLabel(job.run_at), " · ", job.run_at,
-    job.approval && [" · ", t("workScheduleRuns", {count: job.approval.runs}), " · ", t("readOnly")]);
+  return h("p", {class: "wrap"}, dateLabel(job.run_at), locale.mode === "expert" && [" · ", job.run_at],
+    job.approval && [" · ", t("workScheduleRuns", {count: job.approval.runs}), " · ", t("readOnly")],
+    missedSchedule(job) && h("span", {class: "schedule-note muted"}, t("workMissedSchedule")));
 }
 
 function workCard(job, open) {
   return h("article", {class: "card"}, h("div", {class: "row between"}, h("h3", null, job.title),
-    pill(t(job.status), isActive(job) ? "info" : job.status === "succeeded" ? "ok" : "warn")),
+    pill(t(job.status), isActive(job) ? "info" : job.status === "succeeded" ? "ok" : job.status === "failed" ? "danger" : "warn")),
     h("p", {class: "muted"}, modeLabel(job.mode)), workSchedule(job),
     job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", null, step.label))),
-    job.result && h("p", {class: "wrap"}, job.result), job.error && h("p", {class: "wrap error"}, job.error),
-    h("div", {class: "row"}, button(t("workDetails"), open)));
+    job.result && h("p", {class: "wrap"}, job.result), (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
+    h("div", {class: "row"}, button(t("workDetails"), () => open(false)),
+      job.status === "failed" && button(t("workWhyFailed"), () => open(true))));
 }
 
-function agentFields(row) {
+function providerLabel(ctx, id, kind) {
+  return agentLabel(ctx.agents?.()?.find(agent => agent.id === id) ?? {id, kind});
+}
+
+function agentFields(ctx, row) {
   return [
-    row.profile ?? row.provider, row.model, row.effort,
+    (row.profile ?? row.provider) && providerLabel(ctx, row.profile ?? row.provider,
+      row.profile !== row.provider ? row.provider : undefined), row.model, row.effort,
     row.tokens != null && t("workTokens", {count: row.tokens}),
     row.input_tokens != null && row.input_tokens !== "unknown" && t("workInputTokens", {count: row.input_tokens}),
     row.output_tokens != null && row.output_tokens !== "unknown" && t("workOutputTokens", {count: row.output_tokens}),
   ].filter(value => value && value !== "unknown").join(" · ") || t("unknown");
 }
 
-function quotaObservation(quota, label) {
+function quotaObservation(ctx, quota, label) {
   return h("div", {class: "stack tight"},
-    h("p", {class: "wrap"}, [label, quota.profile, dateLabel(quota.observed_at)].filter(Boolean).join(" · ")),
+    h("p", {class: "wrap"}, [label, quota.profile && providerLabel(ctx, quota.profile), dateLabel(quota.observed_at)].filter(Boolean).join(" · ")),
     quota.windows.length ? h("ul", null, quota.windows.map(window => h("li", {class: "wrap"},
       [window.name || t("unknown"),
-        window.remaining_pct == null ? t("quotaUnknown") : t("workQuotaRemaining", {percent: window.remaining_pct}),
+        window.remaining_pct == null ? t("quotaUnknown") : t("workQuotaRemaining", {percent: percentLabel(window.remaining_pct)}),
         window.reset_at && t("workQuotaReset", {time: dateLabel(window.reset_at)}),
         window.stale && t("workQuotaStale")].filter(Boolean).join(" · "))))
       : h("p", {class: "muted"}, t("quotaUnknown")));
 }
 
-function workAttribution(rows, job) {
+function workAttribution(ctx, rows, job, showFailure = false) {
   const summaries = new Map(job.who_did_the_work?.map(row => [row.subtask, row]));
   for (const row of rows) {
     summaries.set(row.subtask, {...summaries.get(row.subtask), full: row});
   }
+  const failed = [...summaries.values()].flatMap(row => (row.full ?? row).attempts ?? [])
+    .filter(attemptFailed).at(-1);
   if (!summaries.size) {
     return job.metrics?.length ? h("ul", null, job.metrics.map(metric => h("li", {class: "wrap"},
-      [metric.role, metric.stage, agentFields(metric)].join(" · ")))) : h("p", {class: "muted"}, t("noResults"));
+      [metric.role, metric.stage, agentFields(ctx, metric)].join(" · ")))) : h("p", {class: "muted"}, t("noResults"));
   }
   return h("div", {class: "stack"}, [...summaries].map(([subtask, row]) => {
     const full = row.full ?? row;
@@ -111,26 +135,36 @@ function workAttribution(rows, job) {
     return h("section", {class: "stack tight"},
       h("strong", null, subtask ? t("workSubtask", {count: subtask}) : t("workCoordinator"),
         row.status && " · " + t(row.status)),
-      h("p", {class: "wrap"}, agentFields({...row, ...full})),
+      h("p", {class: "wrap"}, agentFields(ctx, {...row, ...full})),
       full.attempts.length === 0 && h("p", {class: "muted"}, t("workNoAttempts")),
       full.attempts.map(attempt => {
         const extra = reported.get(attempt.number);
         const heading = [t("workAttempt", {count: attempt.number}), attempt.status && t(attempt.status),
           attempt.retry && t("workRetry"), attempt.provider_switch && t("workProviderSwitch")];
-        return h("details", null, h("summary", null, heading.filter(Boolean).join(" · ")),
-          h("p", {class: "wrap"}, agentFields({...extra, ...attempt,
+        const reason = attempt.error_message || extra?.error_message || attempt.error_kind || extra?.error_kind;
+        return h("details", {open: showFailure && attempt === failed},
+          h("summary", null, heading.filter(Boolean).join(" · ")),
+          reason && reason !== "none" && h("p", {class: "wrap error"}, reasonLabel(reason)),
+          h("p", {class: "wrap"}, agentFields(ctx, {...extra, ...attempt,
             model: extra?.model !== "unknown" && extra?.model || attempt.model,
             effort: extra?.effort !== "unknown" && extra?.effort || attempt.effort})),
-          extra?.account_quota_observations?.map(observation => quotaObservation(observation,
+          extra?.account_quota_observations?.map(observation => quotaObservation(ctx, observation,
             t(observation.phase === "before" ? "workQuotaBefore" : "workQuotaAfter"))));
       }),
-      full.account_quota?.map(quota => quotaObservation(quota, t("workCachedQuota"))));
+      full.account_quota?.map(quota => quotaObservation(ctx, quota, t("workCachedQuota"))));
   }));
 }
 
-function openWorkDetails(ctx, initialJob) {
+function attemptFailed(attempt) {
+  return ["failed", "not_started", "launch_uncertain"].includes(attempt.status)
+    || Boolean(attempt.error_kind && !["none", "canceled"].includes(attempt.error_kind));
+}
+
+function openWorkDetails(ctx, initialJob, showFailure = false) {
   const endpoint = workPath(initialJob.id);
-  const version = job => JSON.stringify([job.status, job.updated_at, job.review?.passed, job.share_state, canApprove(job)]);
+  const version = job => JSON.stringify([
+    job.status, job.updated_at, job.review?.passed, job.share_state, canApprove(job), missedSchedule(job), job.error_detail,
+  ]);
   let latest = version(initialJob);
   let busy = false;
   let loading = false;
@@ -190,11 +224,11 @@ function openWorkDetails(ctx, initialJob) {
         }),
       job.status === "succeeded" && job.result && !job.share_state && action("workShare", "/share", {}, sharePreview),
     ].filter(Boolean));
-    const attribution = rows instanceof Error
-      ? [h("p", {class: "error"}, rows.message), workAttribution([], job)]
-      : workAttribution(rows, job);
+    const attribution = Array.isArray(rows)
+      ? workAttribution(ctx, rows, job, showFailure)
+      : [rows instanceof Error && h("p", {class: "error"}, rows.message), workAttribution(ctx, [], job, showFailure)];
     content.replaceChildren(h("div", {class: "stack"},
-      h("div", {class: "row between"}, h("h3", {class: "wrap"}, job.title), pill(t(job.status))),
+      h("div", {class: "row between"}, h("h3", {class: "wrap"}, job.title), pill(t(job.status), job.status === "failed" ? "danger" : "neutral")),
       h("p", {class: "muted"}, modeLabel(job.mode),
         job.candidate_count && " · " + t("workCandidateCount", {count: job.candidate_count})),
       workSchedule(job),
@@ -204,14 +238,14 @@ function openWorkDetails(ctx, initialJob) {
       job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", {class: "wrap"},
         step.label, " · ", t(step.status)))),
       job.result && h("p", {class: "wrap"}, job.result),
-      job.error && h("p", {class: "wrap error"}, job.error),
+      (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
       job.verification?.length > 0 && h("details", null, h("summary", null, t("workVerification")),
         h("ul", null, job.verification.map(check => h("li", {class: "wrap"}, check.label, " · ",
           t(check.passed == null ? "unverified" : check.passed ? "passed" : "failed"),
           check.detail && " · " + check.detail, check.evidence && " · " + check.evidence)))),
       verdict != null && h("p", null, t("workReview"), " · ", t(verdict ? "passed" : "failed")),
       job.share_state && h("p", null, t("telegram"), " · ", t("workShare_" + job.share_state)),
-      h("details", null, h("summary", null, t("attribution")), attribution),
+      h("details", {open: showFailure}, h("summary", null, t("attribution")), attribution),
       controls, preview));
   }
 
@@ -246,24 +280,54 @@ function openWorkDetails(ctx, initialJob) {
   };
 }
 
+function chatAvailabilityMessage(agents) {
+  if (!agents) return "";
+  const installed = agents.filter(agent => agent.state !== "missing");
+  if (!installed.length) return t("chatNoAgentInstalled");
+  const automatic = installed.filter(supportsAutomaticChat);
+  if (automatic.some(agent => agent.routable && agent.enabled !== false)) return "";
+  const enabled = automatic.filter(agent => agent.enabled !== false);
+  if (enabled.length && enabled.every(agent => agent.authenticated === false || agent.reason === "sign_in_required")) {
+    return t("chatNoAgentSignedIn");
+  }
+  const allowed = enabled.filter(agent => agent.allowed);
+  if (!allowed.length) return t("chatNoAgentAllowed");
+  if (allowed.every(agent => ["quota_exhausted", "quota_below_threshold", "quota_reserved"].includes(agent.reason))) {
+    return t("chatNoAgentQuota");
+  }
+  return allowed.find(agent => agent.blockers?.length)?.blockers[0].text || t("chatNoAgentAvailable");
+}
+
+const chatAvailabilityErrors = {
+  chat_no_service: "chatNoAgentAvailable",
+  chat_login: "chatNoAgentSignedIn",
+  chat_capacity: "chatNoAgentQuota",
+};
+
 export function mountChat(ctx) {
   let chats = [];
   let jobs = [];
   let chat = null;
   let busy = false;
+  let sending = null;
   let creating = false;
   let projectsLoaded = false;
   let composerMode = "chat";
   let selection = 0;
   let threadSignature;
   let updateDetails;
+  let availability = "";
+  let availabilityError;
+  const availabilityText = h("p", {role: "status", class: "wrap"});
+  const availabilityNotice = h("div", {class: "card row between", hidden: true},
+    availabilityText, h("a", {class: "button", href: "#/agents"}, t("openAgents")));
   const error = errorBox();
   const historyError = errorBox();
   const threadError = errorBox();
   const workspaceError = errorBox();
   const thread = h("div", {class: "stack chat-thread"});
+  const sendIcon = svgIcon("send", 18);
   const editor = h("textarea", {
-    maxlength: "8000",
     rows: "2",
     placeholder: t("chatPlaceholder"),
     "aria-label": t("message"),
@@ -272,13 +336,15 @@ export function mountChat(ctx) {
       updateComposer();
     },
     onkeydown: event => {
-      if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      if (event.key === "Enter" && !event.isComposing &&
+          (event.ctrlKey || event.metaKey || (!event.shiftKey && matchMedia("(pointer: fine)").matches))) {
         event.preventDefault();
         submitComposer();
       }
     },
   });
-  const send = copper(svgIcon("send", 18), null, {
+  const {counter, update: countPrompt} = promptCounter(editor, "chat-prompt-count", maxPrompt, maxPromptBytes);
+  const send = copper(sendIcon, null, {
     type: "submit",
     class: "button copper send-circle",
     "aria-label": t("send"),
@@ -302,8 +368,7 @@ export function mountChat(ctx) {
     event.preventDefault();
     submitComposer();
   }},
-  editor,
-  error,
+  editor, counter, error,
   h("div", {class: "composer-bar"},
     h("div", {class: "row"}, folder, noFolder),
     h("div", {class: "row"}, modeSwitch, send)));
@@ -321,7 +386,7 @@ export function mountChat(ctx) {
     h("div", {class: "stack tight"},
       h("div", {class: "row between chat-workspace"}, field(t("workChatWorkspace"), workspace), create),
       scopedNotice, workspaceError, historyError, threadError),
-    thread, form);
+    thread, availabilityNotice, form);
   const mobileHistory = button(t("recentChats"), () => {
     let menu;
     menu = showDialog(t("recentChats"), historyList(() => menu.close()));
@@ -340,6 +405,7 @@ export function mountChat(ctx) {
 
   function submitComposer() {
     if (store.chatWorkspace || busy) return;
+    if (composerMode === "chat" && !editor.reportValidity()) return;
     if (composerMode === "work") {
       assign();
       return;
@@ -359,8 +425,20 @@ export function mountChat(ctx) {
     mobileNew.hidden = form.hidden;
     create.hidden = scopedNotice.hidden = !store.chatWorkspace;
     create.disabled = creating;
+    countPrompt();
     send.disabled = busy || (composerMode === "chat" && !editor.value.trim());
-    send.setAttribute("aria-label", t(busy ? "sending" : composerMode === "work" ? "assign" : "send"));
+    const saved = pendingMessages.get(store.chatId);
+    const newAttempt = saved?.failed && !saved.setupBlocked && saved.text === editor.value.trim();
+    const label = t(composerMode === "work" ? "assignShort" : newAttempt ? "chatNewAttempt" : "send");
+    const textButton = composerMode === "work" || newAttempt;
+    send.classList.toggle("send-circle", !textButton);
+    send.replaceChildren(textButton ? label : sendIcon);
+    send.setAttribute("aria-label", busy ? t("sending") : label);
+    send.title = label;
+    const notice = availabilityError === "chat_no_service" ? availability || t("chatNoAgentAvailable")
+      : availabilityError ? t(chatAvailabilityErrors[availabilityError]) : availability;
+    availabilityNotice.hidden = form.hidden || composerMode !== "chat" || !notice;
+    if (availabilityText.textContent !== notice) availabilityText.textContent = notice;
     const folderLabel = store.folder ? store.folder.split("/").filter(Boolean).pop() || store.folder : t("addFolder");
     folder.replaceChildren(svgIcon(store.folder ? "folder" : "plus", 14), h("span", null, folderLabel));
     folder.title = store.folder || t("context");
@@ -382,18 +460,26 @@ export function mountChat(ctx) {
     ctx.syncChats?.(chats);
     if (updateDetails && !updateDetails(jobs)) updateDetails = null;
     const inlineJobs = jobs.filter(job => job.chat_id === store.chatId);
-    const next = JSON.stringify([store.chatWorkspace, store.chatId, chat?.messages, inlineJobs, threadError.hidden]);
+    const optimistic = sending?.selection === selection ? sending.text : "";
+    const next = JSON.stringify([
+      store.chatWorkspace, store.chatId, chat?.messages, inlineJobs, inlineJobs.some(missedSchedule), threadError.hidden, optimistic,
+    ]);
     if (threadSignature === next) return;
+    const nearBottom = !thread.lastElementChild ||
+      thread.lastElementChild.getBoundingClientRect().bottom <=
+        Math.min(window.innerHeight, store.chatWorkspace ? window.innerHeight : form.getBoundingClientRect().top) + 120;
     threadSignature = next;
     const messages = chat?.messages ?? [];
-    const hasContent = messages.length > 0 || inlineJobs.length > 0;
+    const message = (text, user) => h("article", {class: "message " + (user ? "user" : "assistant")},
+      h("strong", null, user ? t("you") : "Oksoko"), h("p", {class: "wrap"}, text));
+    const hasContent = messages.length > 0 || inlineJobs.length > 0 || optimistic;
     const isLoading = Boolean(store.chatId && !chat && threadError.hidden);
     mainCol.classList.toggle("is-empty", !hasContent && !isLoading);
     if (hasContent) {
       thread.replaceChildren(
-        ...messages.map(message => h("article", {class: "message " + (message.role === "user" ? "user" : "assistant")},
-          h("strong", null, message.role === "user" ? t("you") : "Oksoko"), h("p", {class: "wrap"}, message.text))),
-        ...inlineJobs.map(job => workCard(job, () => { updateDetails = openWorkDetails(ctx, job); })));
+        ...messages.map(item => message(item.text, item.role === "user")),
+        ...inlineJobs.map(job => workCard(job, why => { updateDetails = openWorkDetails(ctx, job, why); })),
+        ...(optimistic ? [message(optimistic, true), h("p", {class: "muted", role: "status"}, t("chatWorking"))] : []));
     } else if (isLoading) {
       thread.replaceChildren(empty(t("loading")));
     } else if (!store.chatWorkspace) {
@@ -402,21 +488,27 @@ export function mountChat(ctx) {
         h("h2", null, t("chatGreeting")),
         h("p", null, t("newChatHint"))));
     } else thread.replaceChildren();
+    if (nearBottom && hasContent) thread.lastElementChild?.scrollIntoView({block: "nearest"});
   }
 
   function changeChat(id) {
     selection++;
+    availabilityError = null;
     store.chatId = id;
+    saveChatLocation();
     chat = null;
     editor.value = store.drafts.get(id) || "";
     showError(error, null);
     showError(threadError, null);
     updateComposer();
     render();
-    void ctx.refresh();
+    workspace.value = store.chatWorkspace;
+    void ctx.refresh(false);
   }
 
   function update(state) {
+    availability = chatAvailabilityMessage(state.agentError || state.agentsScope ? null : state.agents);
+    updateComposer();
     if (Array.isArray(state.chats)) {
       chats = state.chats;
       ctx.syncChats?.(chats);
@@ -443,7 +535,7 @@ export function mountChat(ctx) {
     if (projectResult.value && !projectsLoaded) {
       projectsLoaded = true;
       workspace.append(...projectResult.value.projects.map(project =>
-        h("option", {value: project.id}, project.name, " · ", project.path)));
+        h("option", {value: project.id}, project.name, locale.mode === "expert" && [" · ", project.path])));
       workspace.value = store.chatWorkspace;
       showError(workspaceError, null);
     } else if (projectResult.status === "rejected" && projectResult.reason.name !== "AbortError") {
@@ -486,9 +578,12 @@ export function mountChat(ctx) {
     const text = editor.value.trim();
     if (!text || busy) return;
     busy = true;
+    availabilityError = null;
     updateComposer();
     showError(error, null);
     const owner = selection;
+    sending = {text, selection: owner};
+    render();
     let id = store.chatId;
     try {
       if (!id) {
@@ -499,28 +594,43 @@ export function mountChat(ctx) {
         if (!ctx.signal.aborted && owner === selection) {
           store.drafts.delete(null);
           store.chatId = id;
+          saveChatLocation();
           chat = created;
           render();
         }
       }
       const saved = pendingMessages.get(id);
-      const request = saved?.text === text ? saved : {text, request_id: requestId()};
+      const request = saved?.text === text && !saved.failed ? saved : {text, request_id: requestId()};
       pendingMessages.set(id, request);
+      savePendingMessages();
       const response = await post(chatPath(id) + "/messages", request);
       pendingMessages.delete(id);
+      savePendingMessages();
       if (store.drafts.get(id)?.trim() === text) store.drafts.delete(id);
       if (!ctx.signal.aborted && owner === selection) {
         chat = response.chat;
+        chats = [chat, ...chats.filter(item => item.id !== chat.id)];
         editor.value = store.drafts.get(id) || "";
-        render();
       }
     } catch (problem) {
-      if (problem.retryable) pendingMessages.delete(id);
-      if (problem.name !== "AbortError" && !ctx.signal.aborted && owner === selection) showError(error, problem);
+      const setupBlocked = Object.hasOwn(chatAvailabilityErrors, problem.code);
+      if (!ctx.sessionSignal.aborted && problem.retryable &&
+          (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked) && pendingMessages.has(id)) {
+        pendingMessages.set(id, {...pendingMessages.get(id), failed: true, setupBlocked});
+        savePendingMessages();
+      }
+      if (problem.name !== "AbortError" && !ctx.signal.aborted && owner === selection) {
+        if (setupBlocked) availabilityError = problem.code;
+        else showError(error, problem);
+      }
     } finally {
       busy = false;
-      updateComposer();
-      if (!ctx.signal.aborted) void ctx.refresh();
+      sending = null;
+      if (!ctx.signal.aborted) {
+        updateComposer();
+        render();
+        void ctx.refresh(false);
+      }
     }
   }
 
@@ -528,7 +638,14 @@ export function mountChat(ctx) {
     const owner = selection;
     const sourceChat = store.chatId;
     const sourceDraft = editor.value;
-    const draft = h("textarea", {value: sourceDraft, required: true, maxlength: "8000"});
+    const draft = h("textarea", {value: sourceDraft, required: true, oninput: () => {
+      store.drafts.set(sourceChat, draft.value);
+      if (owner === selection) {
+        editor.value = draft.value;
+        updateComposer();
+      }
+    }});
+    const {counter} = promptCounter(draft, "assign-prompt-count", maxPrompt, maxPromptBytes);
     let selectedFolder = store.folder;
     const context = button(selectedFolder || t("addFolder"), () => chooseFolder(value => {
       selectedFolder = value;
@@ -544,12 +661,42 @@ export function mountChat(ctx) {
       candidatesField.hidden = mode.value !== "tournament";
       scheduleField.hidden = scheduleHint.hidden = mode.value !== "autopilot";
       schedule.required = mode.value === "autopilot";
+      updateOccurrences();
+      modeHint.textContent = t("workModeHint_" + mode.value);
     }}, workModes.map(value => h("option", {value}, modeLabel(value))));
+    const modeHint = h("p", {class: "muted"}, t("workModeHint_" + mode.value));
     const candidates = h("select", null, [2, 3, 4].map(value => h("option", {value}, value)));
     const candidatesField = field(t("workCandidates"), candidates);
     candidatesField.hidden = true;
-    const schedule = h("input", {type: "text", maxlength: "40", placeholder: "YYYY-MM-DD HH:MM",
+    const schedule = h("input", {type: "datetime-local", oninput: updateOccurrences, onchange: updateOccurrences,
       "aria-describedby": "work-schedule-hint"});
+    const occurrence = h("select");
+    const occurrenceField = field(t("workScheduleOccurrence"), occurrence);
+    occurrenceField.hidden = true;
+    let occurrenceTime = "";
+    function updateOccurrences() {
+      let times = [];
+      if (mode.value === "autopilot") {
+        try {
+          times = scheduleTimes(schedule.value);
+        } catch {
+          // Submission reports missing or invalid times.
+        }
+      }
+      occurrenceField.hidden = times.length < 2;
+      occurrence.required = times.length > 1;
+      if (!occurrence.required) {
+        occurrenceTime = "";
+        return;
+      }
+      if (occurrenceTime === schedule.value) return;
+      occurrenceTime = schedule.value;
+      const format = Intl.DateTimeFormat(locale.lang, {hour: "numeric", minute: "numeric", timeZoneName: "shortOffset"});
+      occurrence.replaceChildren(h("option", {value: ""}, t("workScheduleChooseOccurrence")),
+        ...times.map((time, index) => h("option", {value: time},
+          t(index === 0 ? "workScheduleFirst" : "workScheduleSecond", {time: format.format(new Date(time))}))));
+      occurrence.value = "";
+    }
     const scheduleField = field(t("workSchedule"), schedule);
     const scheduleHint = h("p", {class: "muted", id: "work-schedule-hint", hidden: true},
       t("workScheduleHint", {zone: Intl.DateTimeFormat(locale.lang).resolvedOptions().timeZone}));
@@ -573,7 +720,14 @@ export function mountChat(ctx) {
         const body = {text, mode: mode.value};
         if (selectedFolder) body.folder = selectedFolder;
         if (body.mode === "tournament") body.candidate_count = Number(candidates.value);
-        if (body.mode === "autopilot") body.run_at = scheduleTime(schedule.value);
+        if (body.mode === "autopilot") {
+          const times = scheduleTimes(schedule.value);
+          updateOccurrences();
+          if (times.length > 1 && !times.includes(occurrence.value)) {
+            throw new Error(t("workScheduleChooseOccurrence"));
+          }
+          body.run_at = times.length > 1 ? occurrence.value : times[0];
+        }
         const file = attachment.files[0];
         if (file) body.attachment = await readAttachment(file);
         if (!dialog.open || ctx.signal.aborted) return;
@@ -585,7 +739,7 @@ export function mountChat(ctx) {
         const {job} = await post(sourceChat ? chatPath(sourceChat) + "/work" : "/api/work",
           {...body, request_id: id});
         if (ctx.sessionSignal.aborted) return;
-        if (store.drafts.get(sourceChat) === sourceDraft) store.drafts.delete(sourceChat);
+        if (store.drafts.get(sourceChat)?.trim() === text) store.drafts.delete(sourceChat);
         dialog.close();
         ctx.toast(t(job.status));
         jobs = [job, ...jobs.filter(item => item.id !== job.id)];
@@ -596,8 +750,9 @@ export function mountChat(ctx) {
           void ctx.refresh();
         }
       });
-    }}, field(t("assignment"), draft), field(t("workMode"), mode), candidatesField, scheduleField, scheduleHint,
+    }}, field(t("assignment"), draft), counter, field(t("workMode"), mode), modeHint, candidatesField, scheduleField, scheduleHint, occurrenceField,
     h("div", {class: "row"}, context, clearFolder, pill(t("readOnly"))),
+    h("p", {class: "muted"}, t("workReadOnlyHint")),
     field(t("workAttachment"), attachment),
     h("p", {class: "muted", id: "work-attachment-hint"}, t("workAttachmentHint")), clearAttachment, note, submit));
   }
@@ -605,5 +760,5 @@ export function mountChat(ctx) {
   editor.value = store.drafts.get(store.chatId) || "";
   updateComposer();
   render();
-  return {refresh, update, selectChat: changeChat};
+  return {refresh, update, selectChat: changeChat, revision: () => threadSignature};
 }

@@ -205,7 +205,7 @@ class ClaudeAdapter(BaseAdapter):
         return (
             ModelOption("default", efforts),
             ModelOption("sonnet", efforts),
-            ModelOption("opus", efforts),
+            ModelOption("opus", (*efforts, "max")),
             ModelOption("haiku"),
         )
 

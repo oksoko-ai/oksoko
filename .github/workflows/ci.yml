@@ -59,10 +59,8 @@ jobs:
           PYTHONPATH: src;tests
         run: python -B -W default -m unittest -v test_v04_windows_execution test_v04_windows_platform test_setup_check test_v0410_windows_installer test_v053_windows_claude_quota test_v053_windows_codex_quota test_v054_windows_services_and_packaging test_v055_windows_runtime test_v055_windows_recovery_and_wal test_v056_windows_hardening test_v057_windows_issue16
 
-  # macOS minutes count 10x on private repositories: run only on manual dispatch.
   macos:
     name: macos / py${{ matrix.python-version }}
-    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 60
     strategy:

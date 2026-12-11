@@ -13,11 +13,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 from oksoko.adapters._account_cli import _read_account_json
 from oksoko.adapters.base import (
     MANAGED_WORKER_ENV_KEYS, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, BoundedJsonObserver,
-    RunRequest, RunResult, parse_json_terminal, prelaunch_denial_metadata, run_probe_cmd,
+    RunRequest, RunResult, TerminalDiagnostic, parse_json_terminal, prelaunch_denial_metadata, run_bounded_json,
+    run_probe_cmd,
 )
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
@@ -37,6 +39,7 @@ class GrokAccess:
     overage_enabled: bool | None = None
     account_id: str | None = None
     version: str | None = None
+    transient: bool = False
 
 
 _GROK_VERSION = re.compile(r"(?:grok(?: build)? )?v?([0-9][A-Za-z0-9.+-]{0,63})(?: \([0-9a-f]{6,40}\))?(?: \[[A-Za-z0-9._-]{1,32}\])?",
@@ -62,7 +65,9 @@ def _private_dir_ok(st: os.stat_result) -> bool:
 
 
 class _LaunchDenied(Exception):
-    pass
+    def __init__(self, reason: str, kind: ErrorKind = ErrorKind.AUTH_REQUIRED) -> None:
+        super().__init__(reason)
+        self.kind = kind
 
 
 class GrokAdapter(BaseAdapter):
@@ -72,6 +77,10 @@ class GrokAdapter(BaseAdapter):
     adapter_version = "0.4.9"
     explicit_dispatch_only = True
     quota_model = QuotaModelType.UNKNOWN
+    _chat_only_refusal = (
+        "Grok Build can load global rules in chat-only mode. Choose another agent for chat-only work."
+    )
+    _probe_unavailable = "Grok Build account verification is temporarily unavailable. Try again shortly."
 
     def __init__(
         self, *, access_probe: Callable[[str, Path, Mapping[str, str]], GrokAccess | None] | None = None,
@@ -83,8 +92,12 @@ class GrokAdapter(BaseAdapter):
     def _probe_version(binary: str) -> str | None:
         try:
             with tempfile.TemporaryDirectory(prefix="oksoko-grok-probe-") as neutral:
-                code, output, _ = run_probe_cmd([binary, "--version"], timeout=5, cwd=Path(neutral),
-                                                max_output_bytes=4096)
+                code, output, _ = run_probe_cmd(
+                    [binary, "--version"], timeout=5, cwd=Path(neutral), max_output_bytes=4096,
+                    raise_on_timeout=True,
+                )
+        except TimeoutError:
+            raise
         except OSError:
             return None
         match = _GROK_VERSION.fullmatch(output.strip()) if code == 0 else None
@@ -151,6 +164,9 @@ class GrokAdapter(BaseAdapter):
         return GrokAccess(authenticated=True, billing_mode="unknown", overage_enabled=None,
                           account_id=f"grok:{account}", version=version)
 
+    def is_installed(self) -> bool:
+        return self._find_binary() is not None
+
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
             headless_exec=CapabilitySupport.SUPPORTED,
@@ -182,6 +198,8 @@ class GrokAdapter(BaseAdapter):
             return discovery
         try:
             status = self._access_probe(binary, cwd, dict(env))
+        except (TimeoutError, TimeoutExpired):
+            status = GrokAccess(transient=True)
         except Exception:
             status = None
         if not isinstance(status, GrokAccess):
@@ -203,10 +221,12 @@ class GrokAdapter(BaseAdapter):
         mode = status.billing_mode
         if mode in ("paid", "paid_api", "api_key", "overage", "payg") or status.overage_enabled is True:
             return BillingEvidence("paid_api", "Grok Build API billing or paid overage is blocked", provenance)
+        if status.transient is True:
+            return BillingEvidence(summary=GrokAdapter._probe_unavailable, provenance=provenance, transient=True)
         # Only an unknown class may lack overage evidence; it is never admitted without an explicit account-scoped ack.
         unverified_ok = mode == "unknown" and status.overage_enabled is None
         if status.authenticated is not True or (status.overage_enabled is not False and not unverified_ok):
-            return BillingEvidence(summary="Grok Build requires an authenticated session with verified disabled overage",
+            return BillingEvidence(summary="Grok Build could not verify the account and disabled overage. Managed jobs are blocked.",
                                    provenance=provenance)
         account = None
         if isinstance(status.account_id, str) and status.account_id:
@@ -225,7 +245,10 @@ class GrokAdapter(BaseAdapter):
                              quota_model=self.quota_model, quota_pool=self.default_profile().effective_quota_pool)
 
     def build_command(self, request: RunRequest) -> list[str]:
-        if (request.permission_scope != PermissionScope.READ_ONLY or request.allow_paid_api_fallback
+        if request.permission_scope == PermissionScope.CHAT_ONLY:
+            raise ValueError(self._chat_only_refusal)
+        if (request.permission_scope != PermissionScope.READ_ONLY
+                or request.allow_paid_api_fallback
                 or request.resume_session_id is not None or request.input_image is not None or request.effort is not None
                 or request.model not in (None, "default") or not isinstance(request.prompt, str)
                 or not request.prompt.strip() or request.prompt.lstrip().startswith("/") or "\x00" in request.prompt):
@@ -240,8 +263,8 @@ class GrokAdapter(BaseAdapter):
     def stdout_observer(self) -> BoundedJsonObserver:
         return BoundedJsonObserver(self.name)
 
-    def parse_output(self, proc: ProcessResult) -> RunResult:
-        result = parse_json_terminal(proc, self.name)
+    def parse_output(self, proc: ProcessResult, *, stderr_diagnostic: TerminalDiagnostic | None = None) -> RunResult:
+        result = parse_json_terminal(proc, self.name, stderr_diagnostic=stderr_diagnostic)
         if not result.ok:
             return replace(result, output_text="", provider_session_id=None, raw_metadata={})
         return replace(result, output_text=redact_secrets(result.output_text),
@@ -255,8 +278,13 @@ class GrokAdapter(BaseAdapter):
             return RunResult(self.name, False, "", kind, reason, returncode=-1,
                              raw_metadata=prelaunch_denial_metadata(phase, code))
 
+        if request.permission_scope == PermissionScope.CHAT_ONLY:
+            # GROK_HOME shares sign-in with always-loaded global rules and integrations.
+            return deny(ErrorKind.PROCESS_ERROR, self._chat_only_refusal, "isolation", "isolation_required")
+
         overrides = request.env_overrides or {}
-        if any(_API_KEY_ENV.fullmatch(key) for key in overrides) or request.allow_paid_api_fallback:
+        if (request.allow_paid_api_fallback
+                or any(_API_KEY_ENV.fullmatch(key) for key in os.environ.keys() | overrides.keys())):
             return deny(ErrorKind.PAID_API, "Grok Build API-key environment and paid fallback are blocked")
         if overrides.keys() - MANAGED_WORKER_ENV_KEYS or request.binary_path is not None:
             return deny(ErrorKind.AUTH_REQUIRED, "Grok Build executable and auth environment cannot be overridden",
@@ -264,20 +292,22 @@ class GrokAdapter(BaseAdapter):
         env = build_sanitized_env(env_overrides=overrides)
 
         def check_billing(discovery: AdapterDiscovery) -> None:
+            reason = request.billing_check(discovery) if request.billing_check else None
+            if discovery.billing.mode in ("paid", "paid_api"):
+                raise _LaunchDenied(discovery.billing.summary, ErrorKind.PAID_API)
             if not discovery.healthy:
                 raise _LaunchDenied(discovery.notes)
-            if request.billing_check:
-                if reason := request.billing_check(discovery):
-                    raise _LaunchDenied(redact_secrets(reason))
-            elif discovery.billing.mode not in ("free", "subscription"):
+            if reason:
+                raise _LaunchDenied(redact_secrets(reason))
+            if request.billing_check is None and discovery.billing.mode not in ("free", "subscription"):
                 raise _LaunchDenied(discovery.billing.summary)
 
-        discovery = self._discover(request.working_dir, env)
+        cwd = request.working_dir
+        discovery = self._discover(cwd, env)
         try:
             check_billing(discovery)
         except _LaunchDenied as exc:
-            kind = ErrorKind.PAID_API if discovery.billing.mode == "paid_api" else ErrorKind.AUTH_REQUIRED
-            return deny(kind, str(exc))
+            return deny(exc.kind, str(exc))
         try:
             argv = self.build_command(replace(request, binary_path=discovery.binary_path))
         except ValueError as exc:
@@ -287,21 +317,21 @@ class GrokAdapter(BaseAdapter):
             request.quota_check(self.probe_quota())
 
         def verify_launch() -> None:
-            current = self._discover(request.working_dir, env)
+            current = self._discover(cwd, env)
+            check_billing(current)
             if current != discovery:
                 raise _LaunchDenied("Grok Build executable or billing evidence changed before launch")
-            check_billing(current)
 
         try:
-            proc = runner.run(
-                argv, cwd=request.working_dir, timeout_seconds=request.timeout_seconds,
+            proc, stderr = run_bounded_json(
+                runner, argv, cwd=cwd, timeout_seconds=request.timeout_seconds,
                 prepared_env=env, on_start=on_start, cancel_event=cancel_event, is_canceled_fn=is_canceled_fn,
-                log_name=request.log_name, stdout_observer=self.stdout_observer(), retain_raw_output=False,
+                log_name=request.log_name, stdout_observer=self.stdout_observer(),
                 launch_check=verify_launch,
             )
         except _LaunchDenied as exc:
-            return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
-        result = self.parse_output(proc)
+            return deny(exc.kind, str(exc), "launch_billing")
+        result = self.parse_output(proc, stderr_diagnostic=stderr)
         if result.ok and on_output_chunk is not None and result.output_text:
             on_output_chunk("stdout", result.output_text)
         return result

@@ -176,7 +176,7 @@ class TelegramBotTests(unittest.TestCase):
             data = {"tasks": self.status_tasks, "project": {"allowed_providers": self.allowed}}
         elif command == "task-status":
             task = next((item for item in self.status_tasks if item.get("idempotency_key") == args[0]), None)
-            data = {"task": {"role": "director", **task} if task else None, "allowed_providers": self.allowed}
+            data = {"task": {"role": "director", "active": False, **task} if task else None, "allowed_providers": self.allowed}
         elif command == "agents":
             data = {"adapters": self.adapters}
         elif command == "quota":
@@ -201,6 +201,19 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(start["text"], "Başlat · değişiklik" if write else "Başlat · sadece oku")
         self.deliver(press(start["callback_data"], update_id=update_id + 100))
 
+    def finish_job(self, index, outcome):
+        argv = self.launcher.launched[index][0]
+        key = argv[argv.index("--idempotency-key") + 1]
+        task = next((task for task in self.status_tasks if task["idempotency_key"] == key), None)
+        if outcome:
+            task_id = outcome.get("task_id") or (task and task["task_id"]) or f"task-{index}"
+            if task is None:
+                task = {"task_id": task_id, "idempotency_key": key}
+                self.status_tasks.append(task)
+            task.update(status=outcome["status"], reason=outcome.get("reason") or outcome.get("needs_human_action"))
+            outcome = {**outcome, "task_id": task_id}
+        self.launcher.finish(index, outcome)
+
     def test_unknown_sender_and_group_chats_get_no_reply(self):
         self.deliver(message("oksoko'da README'yi incele", sender=STRANGER),
                      message("durum", chat_type="group", update_id=2))
@@ -220,7 +233,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--project") + 1], "/p/oksoko")
         self.assertEqual(argv[argv.index("--scope") + 1], "read_only")
         self.assertEqual(argv[6:], [
-            "--project", "/p/oksoko", "--json", "run", "--scope", "read_only", "--timeout", "1800",
+            "--project", "/p/oksoko", "--json", "run", "--result-envelope", "--scope", "read_only", "--timeout", "1800",
             "--idempotency-key", self.store.job(1)["idempotency_key"], "--", "Oksoko'da README'yi incele" + tb._JOB_NOTE,
         ])
         self.assertIn("#1 başladı (oksoko).", self.api.texts()[-1])
@@ -241,7 +254,7 @@ class TelegramBotTests(unittest.TestCase):
     def test_finished_job_reports_redacted_output(self):
         self.start_job()
         secret = "ghp_" + "x" * 36
-        self.launcher.finish(0, {"status": "succeeded", "task_id": "tsk-1", "output": f"Özet hazır {secret}"})
+        self.finish_job(0, {"status": "succeeded", "task_id": "tsk-1", "output": f"Özet hazır {secret}"})
         self.bot.tick()
         last = self.api.texts()[-1]
         self.assertTrue(last.startswith("#1 bitti ✅ (oksoko)"))
@@ -251,11 +264,11 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_failed_and_review_outcomes(self):
         self.start_job()
-        self.launcher.finish(0, {"status": "needs_review", "needs_human_action": "check worker"})
+        self.finish_job(0, {"status": "needs_review", "needs_human_action": "check worker"})
         self.bot.tick()
         self.assertIn("inceleme gerektiriyor", self.api.texts()[-1])
         self.start_job(update_id=10)
-        self.launcher.finish(1, {})
+        self.finish_job(1, {})
         self.bot.tick()
         self.assertEqual(self.store.job(2)["status"], "needs_review")
         self.assertIn(tb.msg("orphan_review"), self.api.texts()[-1])
@@ -267,7 +280,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def finish_first_job(self, answer="1. Kısalt\n\n2. Sadeleştir\n\nHangilerini yapalım?"):
         self.start_job()
-        self.launcher.finish(0, {"status": "succeeded", "final_message": answer})
+        self.finish_job(0, {"status": "succeeded", "final_message": answer})
         self.bot.tick()
         return self.api.next_message_id  # the result message is the last one sent
 
@@ -296,7 +309,7 @@ class TelegramBotTests(unittest.TestCase):
         first = self.finish_first_job()
         self.deliver(self.reply("1 ve 2", first))
         self.deliver(press(self.api.buttons()[0]["callback_data"], update_id=150))
-        self.launcher.finish(1, {"status": "succeeded", "final_message": "İkisini planladım. Başlayayım mı?"})
+        self.finish_job(1, {"status": "succeeded", "final_message": "İkisini planladım. Başlayayım mı?"})
         self.bot.tick()
         second = self.api.next_message_id
         self.deliver(self.reply("evet", second, update_id=51))
@@ -347,7 +360,7 @@ class TelegramBotTests(unittest.TestCase):
         self.deliver(press(start))
         self.deliver(press(start, update_id=3))
         self.assertEqual(len(self.launcher.launched), 1)
-        self.assertEqual(self.api.answers()[-1]["text"], "Bu düğmenin süresi dolmuş ya da zaten kullanılmış.")
+        self.assertEqual(self.api.answers()[-1]["text"], tb.msg("expired"))
 
         self.deliver(message("kalem kayıt formuna bak", update_id=4))
         late = self.api.buttons()[0]["callback_data"]
@@ -367,7 +380,7 @@ class TelegramBotTests(unittest.TestCase):
         self.projects.append(tb.Project("third", "/p/third"))
         self.start_job("third kontrol", update_id=30)
         self.assertEqual(len(self.launcher.launched), 2)  # global cap 2
-        self.launcher.finish(0, {"status": "succeeded", "output": "ok"})
+        self.finish_job(0, {"status": "succeeded", "output": "ok"})
         self.bot.tick()
         launched_projects = [a[a.index("--project") + 1] for a, _, _ in self.launcher.launched]
         self.assertEqual(launched_projects, ["/p/oksoko", "/p/kalem", "/p/oksoko"])
@@ -380,7 +393,7 @@ class TelegramBotTests(unittest.TestCase):
         self.status_tasks = [{"task_id": "tsk-77", "idempotency_key": self.store.job(1)["idempotency_key"]}]
         self.deliver(message("#1 dur", update_id=21))
         self.assertIn(["--project", "/p/oksoko", "--json", "cancel", "tsk-77"], self.cli_calls)
-        self.launcher.finish(0, {"status": "canceled"})
+        self.finish_job(0, {"status": "canceled"})
         self.bot.tick()
         self.assertEqual(self.api.texts()[-1], "#1 durduruldu (oksoko).")
 
@@ -397,7 +410,7 @@ class TelegramBotTests(unittest.TestCase):
         self.start_job("oksoko CHANGELOG", update_id=10)
         self.deliver(message("2 iptal", update_id=30))
         self.assertEqual(self.store.job(2)["status"], "canceled")
-        self.launcher.finish(0, {"status": "succeeded", "output": "ok"})
+        self.finish_job(0, {"status": "succeeded", "output": "ok"})
         self.bot.tick()
         self.assertEqual(len(self.launcher.launched), 1)
 
@@ -435,7 +448,7 @@ class TelegramBotTests(unittest.TestCase):
         sent_before = len(self.api.sent())
         self.config = tb.BotConfig(TOKEN, 3333)
         repaired = self.make_bot()
-        self.launcher.finish(0, {"status": "succeeded", "output": "secret summary"})
+        self.finish_job(0, {"status": "succeeded", "output": "secret summary"})
         repaired.procs = self.bot.procs
         repaired.tick()
         self.assertEqual(self.store.job(2)["status"], "canceled")
@@ -499,7 +512,7 @@ class TelegramBotTests(unittest.TestCase):
     def test_engine_success_wins_over_a_late_stop_request(self):
         self.start_job()
         self.store.update_job(1, stop_requested=1)
-        self.launcher.finish(0, {"status": "succeeded", "output": "done"})
+        self.finish_job(0, {"status": "succeeded", "output": "done"})
         self.bot.tick()
         self.assertEqual(self.store.job(1)["status"], "succeeded")
 
@@ -511,7 +524,7 @@ class TelegramBotTests(unittest.TestCase):
         self.start_job()
         self.assertEqual(self.store.job(1)["status"], "failed")
         self.bot.tick()
-        self.assertIn("#1 başarısız", self.api.texts()[-1])
+        self.assertIn("#1 başlayamadı", self.api.texts()[-1])
 
     def test_orphan_with_running_engine_task_is_kept(self):
         self.start_job()
@@ -594,7 +607,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_outgoing_text_never_contains_the_bot_token(self):
         self.start_job()
-        self.launcher.finish(0, {"status": "succeeded", "output": f"leaked {TOKEN} here"})
+        self.finish_job(0, {"status": "succeeded", "output": f"leaked {TOKEN} here"})
         self.bot.tick()
         self.assertNotIn(TOKEN, self.api.texts()[-1])
 
@@ -604,7 +617,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_final_message_and_local_paths(self):
         self.start_job()
-        self.launcher.finish(0, {
+        self.finish_job(0, {
             "status": "succeeded",
             "output": "First progress update\n\nLast progress update",
             "final_message": "See [source](/p/oksoko/src/main.py) and file:///tmp/report.txt. "
@@ -618,7 +631,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_last_paragraph_is_the_fallback_for_run_output(self):
         self.start_job()
-        self.launcher.finish(0, {"status": "succeeded", "output": "Working…\n\nFinished.\n\n"})
+        self.finish_job(0, {"status": "succeeded", "output": "Working…\n\nFinished.\n\n"})
         self.bot.tick()
         self.assertTrue(self.api.texts()[-1].endswith("\n\nFinished.\n\n↩️ Devam etmek için bu mesajı yanıtla."))
         self.assertNotIn("Working", self.api.texts()[-1])
@@ -632,7 +645,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def finish_with_attachments(self, final_message):
         self.start_job()
-        self.launcher.finish(0, {"status": "succeeded", "final_message": final_message})
+        self.finish_job(0, {"status": "succeeded", "final_message": final_message})
         self.bot.tick()
         return self.api.buttons()
 
@@ -748,7 +761,7 @@ class TelegramBotTests(unittest.TestCase):
         self.start_job(request, write=True)
         argv = self.launcher.launched[0][0]
         self.assertEqual(argv[6:], [
-            "--project", "/p/oksoko", "--json", "run", "--scope", "workspace_write", "--timeout", "1800",
+            "--project", "/p/oksoko", "--json", "run", "--result-envelope", "--scope", "workspace_write", "--timeout", "1800",
             "--idempotency-key", self.store.job(1)["idempotency_key"], "--delegate", request + tb._WORKER_NOTE,
             "--", tb._COORDINATOR_PROMPT,
         ])
@@ -791,7 +804,7 @@ class TelegramBotTests(unittest.TestCase):
         outcome = {"status": "succeeded", "task_id": "parent"}
         if final_message:
             outcome["final_message"] = final_message
-        self.launcher.finish(0, outcome)
+        self.finish_job(0, outcome)
         self.bot.tick()
         return [button["callback_data"] for button in self.api.buttons()]
 
@@ -809,7 +822,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_write_job_without_changes_says_so_after_the_answer(self):
         self.start_job(write=True)
-        self.launcher.finish(0, {"status": "succeeded", "task_id": "parent", "final_message": "Bu bir uyarı."})
+        self.finish_job(0, {"status": "succeeded", "task_id": "parent", "final_message": "Bu bir uyarı."})
         self.bot.tick()
         self.assertIn("Bu bir uyarı.", self.api.texts()[-2])
         self.assertEqual(self.api.texts()[-1], "#1: dosya değişikliği yok.")
@@ -821,7 +834,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_excluded_files_are_explained_in_turkish(self):
         self.start_job(write=True)
-        self.launcher.finish(0, {"status": "needs_review", "needs_human_action": (
+        self.finish_job(0, {"status": "needs_review", "needs_human_action": (
             "Worker subtask requires attention: tsk-1=needs_review (Deliverable has excluded files; worktree "
             "retained for review.) (excluded paths: ['.env.local', 'node_modules'])")})
         self.bot.tick()
@@ -890,7 +903,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(len(self.logs), 1)
         self.assertIn(tb.DELIVERABLE_MANIFEST_CHANGED, self.logs[0])
 
-    def test_apply_conflict_offers_single_rerun_and_logs_redacted_error(self):
+    def test_apply_conflict_offers_rerun_and_logs_redacted_error(self):
         _, apply, reject = self.finished_write()
         path = f"{TOKEN}/CHANGELOG.md"
         self.apply_stderr = f"oksoko error: Restore conflict at {path!r}\n"
@@ -915,15 +928,17 @@ class TelegramBotTests(unittest.TestCase):
         self.assertNotIn("second line", self.logs[0])
 
     def test_rerun_starts_a_fresh_job_with_the_original_request(self):
-        _, apply, _ = self.finished_write()
-        path = "nested/owner's notes.md"
-        self.apply_stderr = f"warning\noksoko error: Restore conflict at {path!r}\n"
-        self.deliver(press(apply))
-        self.assertEqual(self.api.texts()[-1], tb.msg("delivery_conflict", job=1, path=path))
+        self.start_job(write=True)
+        self.finish_job(0, {"status": "failed", "reason": "process_error"})
+        self.bot.tick()
         rerun = self.api.buttons()[0]["callback_data"]
         self.deliver(press(rerun, sender=STRANGER, update_id=3))
         self.assertIsNone(self.store.job(2))
-        self.deliver(press(rerun, update_id=4), press(rerun, update_id=5))
+        self.deliver(press(rerun, update_id=4))
+        self.assertIn("iki kez", self.api.texts()[-1])
+        confirm = self.api.buttons()[0]["callback_data"]
+        self.deliver(press(confirm, update_id=5))
+        self.deliver(press(rerun, update_id=6))
         self.assertEqual(self.api.answers()[-1]["text"], tb.msg("expired"))
         self.assertEqual(self.api.texts()[-1], tb.msg("started", job=2, project="oksoko"))
         original, rerun_job = self.store.job(1), self.store.job(2)
@@ -933,15 +948,16 @@ class TelegramBotTests(unittest.TestCase):
         expected = self.launcher.launched[0][0].copy()
         expected[expected.index("--idempotency-key") + 1] = rerun_job["idempotency_key"]
         self.assertEqual([argv for argv, _, _ in self.launcher.launched][1:], [expected])
-        self.assertEqual(sum("apply" in call for call in self.cli_calls), 1)
 
     def test_rerun_queues_behind_another_job_for_the_same_project(self):
-        _, apply, _ = self.finished_write()
-        self.apply_stderr = "oksoko error: Restore conflict at 'CHANGELOG.md'\n"
-        self.deliver(press(apply))
+        self.start_job(write=True)
+        self.finish_job(0, {"status": "failed", "reason": "process_error"})
+        self.bot.tick()
         rerun = self.api.buttons()[0]["callback_data"]
         self.start_job(update_id=3)
         self.deliver(press(rerun, update_id=104))
+        confirm = self.api.buttons()[0]["callback_data"]
+        self.deliver(press(confirm, update_id=105))
         self.assertEqual(self.store.job(3)["status"], "queued")
         self.assertEqual(self.api.texts()[-1], tb.msg("queued", job=3, project="oksoko"))
         self.assertEqual(len(self.launcher.launched), 2)
@@ -977,7 +993,7 @@ class TelegramBotTests(unittest.TestCase):
         self.status_tasks = [{"task_id": "paused", "idempotency_key": self.store.job(1)["idempotency_key"],
                               "status": "paused_quota", "assigned": "codex" if worker_pause else assigned,
                               "children": children}]
-        self.launcher.finish(0, {"status": "paused_quota", "task_id": "paused",
+        self.finish_job(0, {"status": "paused_quota", "task_id": "paused",
                                  "director": "codex" if worker_pause else assigned})
         self.bot.tick()
         return [button["callback_data"] for button in self.api.buttons()]
@@ -1147,8 +1163,8 @@ class TelegramBotTests(unittest.TestCase):
         self.deliver(press(self.api.buttons()[0]["callback_data"], update_id=33))
         duplicate = self.api.buttons()[0]["callback_data"]
 
-        # Interrupt after the callback transaction and before Telegram acknowledges it.
-        with patch.object(self.bot, "_quietly", side_effect=RuntimeError("restart")):
+        # Interrupt after the callback transaction and before advancing the polling offset.
+        with patch.object(self.store, "put", side_effect=RuntimeError("restart")):
             with self.assertRaisesRegex(RuntimeError, "restart"):
                 self.deliver(press(confirm, update_id=34))
         fresh = self.store.fresh_job(1)
@@ -1201,11 +1217,13 @@ class TelegramBotTests(unittest.TestCase):
         worker.config_root = self.root / "different-config"
         worker.config_root.mkdir()
         stderr = StringIO()
-        with redirect_stderr(stderr):
+        run_stdout = StringIO()
+        with redirect_stdout(run_stdout), redirect_stderr(stderr):
             code = cli_main([*flags, "run", "--delegate-agent", worker.name, "--account-binding", account,
                              "--delegate", "inspect the files", "coordination"], engine=engine)
         self.assertEqual(code, 1)
         self.assertIn("account binding changed", stderr.getvalue())
+        self.assertIn("account binding changed", run_stdout.getvalue())
         self.assertEqual(director.calls + worker.calls, [])
 
     def test_quota_switch_refuses_unknown_quota_and_other_providers(self):
@@ -1401,32 +1419,13 @@ class TelegramBotTests(unittest.TestCase):
                                    caption="oksoko README'yi güncelle", update_id=1))
         self.deliver(press(self.api.buttons()[1]["callback_data"], update_id=2))
 
-        directory = self.root / "delivery"
-        files = directory / "files"
-        files.mkdir(parents=True)
-        proposed = b"new\n"
-        (files / "README.md").write_bytes(proposed)
-        manifest = {"task_id": "worker", "project_rel_path": ".", "files": [{
-            "path": "README.md", "status": "M", "sha256": hashlib.sha256(proposed).hexdigest(),
-        }]}
-        raw = json.dumps(manifest).encode()
-        (directory / "manifest.json").write_bytes(raw)
-        self.deliveries["worker"] = {
-            "task_id": "worker", "deliverable_dir": str(directory), "verified": True, "manifest": manifest,
-            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
-        }
-        self.status_tasks = [{
-            "task_id": "parent", "status": "succeeded", "idempotency_key": self.store.job(1)["idempotency_key"],
-            "children": [{"task_id": "worker", "role": "worker", "status": "succeeded"}],
-        }]
-        self.launcher.finish(0, {"status": "succeeded", "task_id": "parent"})
+        self.finish_job(0, {"status": "failed", "reason": "process_error"})
         self.bot.tick()
 
-        _, apply_btn, _ = [b["callback_data"] for b in self.api.buttons()]
-        self.apply_stderr = "oksoko error: Restore conflict at 'README.md'\n"
-        self.deliver(press(apply_btn, update_id=3))
         rerun_present = self.api.buttons()[0]["callback_data"]
         self.deliver(press(rerun_present, update_id=4))
+        confirm = self.api.buttons()[0]["callback_data"]
+        self.deliver(press(confirm, update_id=6))
 
         original, rerun_job = self.store.job(1), self.store.job(2)
         self.assertEqual(rerun_job["attachment"], original["attachment"])
@@ -1456,7 +1455,7 @@ class TelegramBotTests(unittest.TestCase):
         self.assertTrue(inbox_one.exists())
 
         # Finish job 1; must stay for 24h - 1s, then be removed at 24h.
-        self.launcher.finish(0, {"status": "succeeded", "output": "ok"})
+        self.finish_job(0, {"status": "succeeded", "output": "ok"})
         self.bot.tick()
         self.now += tb.INBOX_TTL_SECONDS - 1
         self.bot.tick()
@@ -1581,16 +1580,18 @@ class TelegramConfigTests(unittest.TestCase):
         for port in (None, 8765):
             with self.subTest(miniapp_port=port):
                 tb.save_config(self.paths, tb.BotConfig(TOKEN, OWNER, miniapp_port=port))
+                api = FakeApi()
                 with (
-                    patch.object(tb, "TelegramAPI", return_value=FakeApi()),
+                    patch.object(tb, "TelegramAPI", return_value=api),
                     patch.object(tb.BotStore, "close", autospec=True, side_effect=tb.BotStore.close) as close,
-                    patch("oksoko.telegram_miniapp.start_miniapp_server", side_effect=OSError("bind failed")),
+                    patch("oksoko.telegram_miniapp.start_miniapp_server", side_effect=OSError("bind failed")) as start,
                 ):
+                    self.assertEqual(tb.run(self.paths, once=True), 0)
                     if port is None:
-                        self.assertEqual(tb.run(self.paths, once=True), 0)
+                        start.assert_not_called()
                     else:
-                        with self.assertRaisesRegex(tb.BotError, "bind failed"):
-                            tb.run(self.paths, once=True)
+                        start.assert_called_once()
+                        self.assertIn(tb.msg("miniapp_failed", port=port), api.texts())
                     close.assert_called_once()
 
     def test_setup_declined_saves_nothing(self):

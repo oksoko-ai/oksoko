@@ -1,6 +1,9 @@
 # Quota Routing, Quota Reserve & Automatic Failover
 
-In v0.1, automatic managed failover can go in either direction between Claude Code and OpenAI Codex. Eligibility still requires valid project scope, billing evidence, capacity, lease and safe replay. Antigravity is discovery-only and stays out of automatic routing and failover even on older allowlists.
+Claude Code, OpenAI Codex, and allowlisted Antigravity profiles can
+participate in managed failover. Eligibility requires project authorization,
+billing evidence, capacity, a valid lease, and safe replay. Antigravity also
+requires its usage and credit checks and an isolated Git worktree.
 
 ## 1. Honest Quota Normalization
 
@@ -39,7 +42,7 @@ Default policy is `MAX_QUOTA`:
 
 When an active director has fresh, reliable quota telemetry, Oksoko evaluates configurable thresholds (defaults):
 - **Warn (`20%` usable remaining):** Emit warning event.
-- **Soft-stop (`10%` usable remaining):** Avoid dispatching new heavy subtasks on this provider.
+- **Advisory warning (`10%` usable remaining):** Emit `quota.proactive_soft_stop`. A separate [hard quota threshold](USAGE.md#8-state-review-billing-and-prompt-recovery) can block admission.
 - **Handover preparation (`5%` usable remaining):** Write a durable checkpoint and trigger proactive handover to the highest-capacity eligible peer before hard exhaustion.
 
 When telemetry is `unknown`, Oksoko relies on regular checkpoints and reactive error classification.
@@ -53,5 +56,5 @@ When telemetry is `unknown`, Oksoko relies on regular checkpoints and reactive e
 5. **Preserve State & Code:** Snapshot Git `HEAD`, branch, and dirty file list (never mutating user edits) and persist a fenced SQLite checkpoint (`devam.md` is opened read-only and never mutated by Oksoko).
 6. **Idempotent Handover Bundle:** Deliver original goal, completed/pending steps, git snapshot, and checkpoint to the new director. If a prior attempt may have had ambiguous external side effects, mark `needs_review` instead of blind retry.
 7. **Persistent Queue (`paused_quota`):** If all eligible agents are exhausted or blocked by reserve, queue the task durably with `next_retry_at` derived from `reset_at` / `retry_after`. Resume automatically only if `auto_resume` is enabled on the project (or via `oksoko resume`).
-8. **No Paid API Fallback in v0.1:** Paid API fallback is deferred to v0.2 and rejected in Core; provider API keys remain stripped from child environments.
+8. **Paid API Fallback Disabled:** Managed execution requires `allow_paid_api_fallback: false` and strips provider API keys from child CLI environments.
 9. **Explicit Manual Quota Recovery:** Runtime exhaustion records for providers without live quota telemetry are never auto-cleared merely on TTL/reset expiry. Operators explicitly confirm recovery via `oksoko quota recover <provider> --confirm`, which refuses if live telemetry still reports exhaustion and resets recovered state to honest `unknown` while preserving shared quota pools and reserves.

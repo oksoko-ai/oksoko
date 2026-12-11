@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+from contextlib import suppress
 from copy import copy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.base import (
@@ -39,6 +40,9 @@ from oksoko.billing import BillingEvidence, valid_ack
 from oksoko.free_tier import protect_credential_env
 from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, utc_now_iso
 from oksoko.security import SecurityError, redact_secrets
+
+if TYPE_CHECKING:
+    from oksoko.config import GlobalConfig
 
 
 class AdapterContractError(Exception):
@@ -223,8 +227,7 @@ class AdapterRegistry:
             if self.get(kind.name) is not None:
                 continue
             adapter = kind()
-            installed = adapter.discover().installed if kind is GrokAdapter else adapter.is_installed()
-            if installed:
+            if adapter.is_installed():
                 self.register(adapter)
 
     def configure_builtin_api(self, name: str, settings: dict[str, str]) -> None:
@@ -238,6 +241,27 @@ class AdapterRegistry:
         adapter.credential_env = settings["api_key_env"]
         protect_credential_env(adapter.credential_env)
         self.register(adapter)
+
+    def refresh_configured_adapters(self, previous: GlobalConfig, current: GlobalConfig) -> None:
+        """Apply changed endpoint settings while retaining capacity and billing holds."""
+        for kind, old, new in (
+            (OpenAICompatLocalAdapter, previous.local_adapter_configs(), current.local_adapter_configs()),
+            (OpenAICompatFreeTierAdapter, previous.free_tier_adapter_configs(), current.free_tier_adapter_configs()),
+        ):
+            for name in old.keys() | new.keys():
+                if old.get(name) == new.get(name):
+                    continue
+                adapter = self.get(name)
+                if adapter is not None and type(adapter) is not kind:
+                    raise ValueError("Cannot replace a custom adapter")
+                if name in new:
+                    self.register(adapter.with_settings(**new[name]) if adapter else kind(name, **new[name]))
+                elif adapter is not None:
+                    self.unregister(name)
+        old_api, new_api = previous.api_adapter_configs(), current.api_adapter_configs()
+        for name in old_api.keys() | new_api.keys():
+            if old_api.get(name) != new_api.get(name):
+                self.configure_builtin_api(name, new_api.get(name) or api_adapter_settings(name, {}))
 
     def enable(self, name: str) -> None:
         if name not in self._adapters:
@@ -371,6 +395,8 @@ class AdapterRegistry:
         """Apply managed billing admission to the observed account and registration."""
         if evidence.mode in ("paid", "paid_api"):
             return "paid_session", f"Provider {provider!r} reports paid API or Console billing"
+        if evidence.transient:
+            return "billing_unverified", evidence.summary
         if evidence.mode in ("subscription", "free", "local") or (
             evidence.mode == "offline" and self.is_offline_process(provider)
         ):
@@ -457,14 +483,19 @@ class AdapterRegistry:
             except Exception as exc:
                 if attempt == 1 and isinstance(exc, ProviderContextError) and "changed before launch" in str(exc):
                     continue
+                context_refused = isinstance(exc, ProviderContextError) and adapter.uses_native_context
+                binary = None
+                if context_refused:
+                    with suppress(Exception):
+                        binary = adapter._find_binary()
                 return AdapterDiscovery(
                     provider=name,
-                    installed=False,
-                    binary_path=None,
+                    installed=binary is not None,
+                    binary_path=binary,
                     version=None,
-                    authenticated=False,
+                    authenticated=None if binary is not None else False,
                     auth_method=None,
-                    capabilities=AdapterCapabilities(),
+                    capabilities=self.safe_capabilities(name) if binary is not None else AdapterCapabilities(),
                     notes=f"Adapter discover error (isolated): {redact_secrets(str(exc))}",
                     healthy=False,
                     contract_version=getattr(adapter, "contract_version", ADAPTER_CONTRACT_VERSION),

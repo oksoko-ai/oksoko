@@ -112,8 +112,14 @@ class LocalStateCase(unittest.TestCase):
         except AssertionError as exc:
             self.fail(f"{exc}. Last flow response: {last}")
 
-    def assert_flow(self, flow, state, *, url=None, code=None):
-        self.assertEqual(set(flow), FLOW_FIELDS)
+    def assert_flow(self, flow, state, *, url=None, code=None, api=False):
+        self.assertEqual(set(flow), FLOW_FIELDS | ({"result"} if api else set()))
+        if api:
+            result = flow["result"]
+            self.assertEqual(set(result), {"signed_in", "admitted", "code", "message"})
+            self.assertIs(type(result["signed_in"]), bool)
+            self.assertIs(type(result["admitted"]), bool)
+            self.assertTrue(result["message"])
         self.assertRegex(flow["flow_id"], r"^[0-9a-f]{32}$")
         self.assertIsNotNone(datetime.fromisoformat(flow["expires_at"]).utcoffset())
         self.assertEqual((flow["state"], flow["url"], flow["code"]), (state, url, code))
@@ -190,7 +196,7 @@ class TestAuthFlowService(LocalStateCase):
             ("claude", ["claude", "auth", "login"], "https://console.anthropic.com/oauth/authorize",
              "CLAUDE_CONFIG_DIR"),
             ("codex", ["codex", "login", "--device-auth"], CODEX_URL, "CODEX_HOME"),
-            ("agy", ["agy", "--print", "Reply OK."], "https://accounts.google.com/o/oauth2/auth", "HOME"),
+            ("agy", ["agy", "login", "--no-browser"], "https://accounts.google.com/o/oauth2/auth", "HOME"),
         )
         for index, (provider, argv, url, isolation_var) in enumerate(cases):
             with self.subTest(url=url):
@@ -436,7 +442,7 @@ class TestProfilesAndCLI(LocalStateCase):
         self.assertIsNotNone(self.engine.registry.get_profile("agy-cli"))
 
     @unittest.skipUnless(os.name == "posix", "Requires POSIX PTYs and private descriptor permissions")
-    def test_cli_signin_commands_use_the_same_local_broker_flow(self):
+    def test_cli_signin_hands_off_and_broker_controls_hide_device_challenges(self):
         created = create_clean_profile(self.engine, "codex", name="codex-cli")
         profile = created["name"]
         server = self.run_server(_SigninBroker)
@@ -451,11 +457,15 @@ class TestProfilesAndCLI(LocalStateCase):
         descriptor.write_text(json.dumps({"port": server.server_port, "key": server.token}), encoding="ascii")
 
         start = self.cli("auth", "signin", "start", "--provider", "codex", "--profile", profile, "--json")
-        self.assert_flow(start, "pending")
-        flow_id = start["flow_id"]
-        visible = self.wait_for_flow(lambda: self.cli("auth", "signin", "status", flow_id, "--json"),
-                                     lambda flow: flow["code"])
+        self.assertEqual(set(start), {"state", "message"})
+        self.assertEqual(start["state"], "panel_required")
+        self.assertIn("Sign in", start["message"])
+        self.assertEqual(cli.calls, [])
+
+        flow_id = server.auth_flows.start("codex", profile)["flow_id"]
+        visible = self.wait_for_flow(lambda: server.auth_flows.status(flow_id), lambda flow: flow["code"])
         self.assert_flow(visible, "pending", url=CODEX_URL, code=DEVICE_CODE)
+        self.assert_flow(self.cli("auth", "signin", "status", flow_id, "--json"), "pending")
         self.assertEqual(cli.calls[0][1]["env"]["CODEX_HOME"], created["config_root"])
         self.assert_flow(self.cli("auth", "signin", "cancel", flow_id, "--json"), "canceled")
         self.assert_flow(self.cli("auth", "signin", "status", flow_id, "--json"), "canceled")
@@ -594,14 +604,18 @@ class TestPanelControlAPI(LocalStateCase):
 
         with patch.object(self.engine, "discover_onboarding_billing", return_value=self.discovery(evidence)) as probe:
             start, _ = self.request("POST", SIGNIN, 202, data=signin)
-            self.assert_flow(start, "pending")
+            self.assert_flow(start, "pending", api=True)
             path = f"{SIGNIN}/{start['flow_id']}"
             visible = self.wait_for_flow(flow_status, lambda flow: flow["code"])
-            self.assert_flow(visible, "pending", url=CODEX_URL, code=DEVICE_CODE)
+            self.assert_flow(visible, "pending", url=CODEX_URL, code=DEVICE_CODE, api=True)
             self.request("GET", path, 401, bearer=False)
             self.request("POST", path + "/code", 400, data={"code": "bad!"})
             self.request("POST", path + "/code", data={"code": "fixture-code"})
-            self.assert_flow(self.wait_for_flow(flow_status, lambda flow: flow["state"] != "pending"), "completed")
+            completed = self.wait_for_flow(flow_status, lambda flow: flow["state"] != "pending")
+            self.assert_flow(completed, "completed", api=True)
+            self.assertTrue(completed["result"]["signed_in"])
+            self.assertFalse(completed["result"]["admitted"])
+            self.assertEqual(completed["result"]["code"], "billing_unverified")
             self.request("POST", path + "/code", 409, data={"code": "another-code"})
 
             listing, _ = self.request("GET", AGENTS)
@@ -625,9 +639,9 @@ class TestPanelControlAPI(LocalStateCase):
         # cannot affect the cancellation assertions.
         start, _ = self.request("POST", SIGNIN, 202, data={"provider": "codex"})
         path = f"{SIGNIN}/{start['flow_id']}"
-        self.assert_flow(self.request("DELETE", path)[0], "canceled")
-        self.assert_flow(self.request("DELETE", path)[0], "canceled")
-        self.assert_flow(flow_status(), "canceled")
+        self.assert_flow(self.request("DELETE", path)[0], "canceled", api=True)
+        self.assert_flow(self.request("DELETE", path)[0], "canceled", api=True)
+        self.assert_flow(flow_status(), "canceled", api=True)
         self.request("GET", SIGNIN + "/" + "0" * 32, 404)
 
     def test_task_cancel_and_resume_are_idempotent_and_project_scoped(self):

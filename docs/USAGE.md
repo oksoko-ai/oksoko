@@ -12,13 +12,25 @@ oksoko quota       # Show normalized quota snapshots, reserves, and freshness
 oksoko setup verify PROFILE --request-id CHECK_ID  # Refresh one profile's sign-in and billing evidence
 ```
 
+In **Agents**, review the blockers and suggested action for each profile.
+A signed-in profile may still need billing confirmation, project allowlisting,
+or a change to its local settings before it can run.
+
+The global `--json` flag works before or after a subcommand. For `oksoko --json run`, CLI errors also produce `{"status":"failed","error":"…"}` on stdout. The error text stays on stderr. Other subcommands do not share this error format.
+
 ### Local conversation and projects
 
-On a desktop with a browser, run `oksoko web --open`. On a headless machine, run `oksoko web`, use the loopback address with your local browser or a trusted port forward, and enter the access key from the private file shown by the command. Use `--port` to choose another port.
+On a desktop with a browser, use `oksoko web open` to start or reopen the Panel and sign in. Use `oksoko web --open` to start a foreground Panel and open its browser page. On a headless machine, run `oksoko web`, use the loopback address with your local browser or a trusted port forward, and enter the access key from the private file shown by the command. Use `--port` to choose another port.
 
-The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. Configure the provider using its supported native sign-in. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
+The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. To sign in, open **Agents** in the paired Panel, select the account, and choose **Sign in**. `oksoko auth signin start` returns `panel_required`. Complete any device or return-code step in the Panel. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
 
-The authenticated loopback API supports workspace-scoped conversation history.
+Use the **Chat workspace** selector to view a registered workspace's chat
+history or create a chat there. Choose **Project-free chats** to return to
+ordinary chat and submit messages or workflows. The workspace selection scopes
+history only and grants no access to project files. To supply project files to
+a job, use the folder selector described below.
+
+The authenticated loopback API also supports workspace-scoped conversation history.
 Use the registered `id` from `GET /api/projects` as `workspace_id`. To create a
 scoped chat, send `{"workspace_id":"<id>"}` to `POST /api/chats`. For
 `GET /api/chats` and `GET /api/chats/<chat-id>`, pass `?workspace_id=<id>`
@@ -27,7 +39,6 @@ selected scope returns `404`, just like an unknown chat ID. The empty creation
 body `{}` and reads without a selector use project-free history, including
 existing conversations migrated in place.
 
-The workspace ID labels history only and confers no access to project files.
 Scoped chats currently support creation, listing, and retrieval. Message and
 workflow submissions for these chats are rejected, including requests that omit
 the workspace selector.
@@ -40,10 +51,10 @@ Choose **İş ver** from a conversation or **Yeni iş** from **İşler**. Descri
 
 Every work mode can optionally use a folder selected in **Proje veya klasör**. The panel browses the server's `~/projects` directory by default. Set `OKSOKO_WEB_PROJECT_ROOT` to an absolute directory to choose a different browsing root. Oksoko prepares one private copy of eligible text and source files for the job and makes the same context available to its stages. A registered project supplies the provider allowlist and quota reserves for its folder and descendants. The copy excludes hidden paths, links, common dependency and export directories, provider instruction files, and detected secrets. Choose a smaller folder if the context exceeds the copy limits. Leaving the selector empty works for everyday questions and analyses.
 
-For a new job that directly asks agents to inspect named local files, select their folder or attach the source text. Folder work allows up to five minutes per attempt, within the configured task timeout. A Tournament can finish with feedback and no winner when neither answer meets both scope and grounding.
+For a new job that directly asks agents to inspect named local files, select their folder or attach the source text. Folder work allows up to five minutes per attempt, within the configured task timeout. A Tournament can finish with feedback and no winner when no answer meets both scope and grounding.
 
 - **Oksoko seçsin** picks a direct summary for simple summarization requests and a team analysis for other requests.
-- **Council** uses two distinct agent families and quota pools to gather different perspectives. **Court** uses separate author, critic, and judge agents. **Tournament** uses two distinct candidates and a separate judge, and compares the candidates against the same criteria. Court and Tournament require three eligible agents. Multiple profiles of the same agent do not count as separate agents.
+- **Council** uses two distinct agent families and quota pools to gather different perspectives. **Court** uses separate author, critic, and judge agents. **Tournament** uses two to four distinct candidates and a separate judge. It compares candidates against the same criteria. Court requires three eligible agents. Tournament requires one eligible agent per candidate plus the judge. Multiple profiles of the same agent do not count as separate agents.
 - **Shadow Agent** reviews available context for risks when invoked. **Autopilot** schedules one read-only workflow for an explicitly approved time, up to 30 days ahead. It runs the approved input using the configured quota and billing policy. If the panel is closed at the scheduled time, it runs when the panel next opens. Scheduled, queued, and completed jobs are retained across restarts. A worker interrupted by a restart is shown as interrupted. A quota-paused job can be resumed without rerunning its completed stages.
 
 The job details show launched agents, elapsed time, reported tokens when available, and comparable account quota changes observed around a stage. Account quota changes can include concurrent use. Selection uses available quota and permissions as eligibility conditions. With at least three comparable verified jobs for each competing eligible profile in the last 60 days, Oksoko compares the verified outcomes within the same task category and role. Report reviews use an agent outside the producing roles when available. You can also mark an eligible report as suitable or incomplete. With insufficient comparable evidence, Oksoko uses existing quota routing.
@@ -60,7 +71,7 @@ Run `oksoko doctor` and copy the `statusLine` snippet for your Claude auth profi
 
 The snippet uses the resolved absolute path of the installed `oksoko` wrapper when it is on `PATH`. If the snippet starts with bare `oksoko`, replace it with the absolute wrapper path before adding it to your user settings. Managed discovery and runs accept the exact command with an optional trailing `--passthrough` and optional integer `padding` from 0 to 99. The wrapper must be owned by your user, with group and other write permissions disabled. To pipe the original input to another status-line script, add `--passthrough` and configure the pipeline in the standalone settings file used only by the interactive session.
 
-After the first response on a supported Claude subscription, `oksoko quota` can report the active 5-hour and 7-day windows. The snapshot expires after 300 seconds by default. Set `OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS` to an integer from 60 to 1800 in the environment running Oksoko to change the TTL.
+After the first response on a supported Claude subscription, `oksoko quota` can report the active 5-hour and 7-day windows. The snapshot expires after 30 minutes by default. Set `OKSOKO_CLAUDE_STATUSLINE_TTL_SECONDS` to an integer from 60 to 1800 in the environment running Oksoko to change the TTL.
 
 Oksoko stores the snapshot at `<state_dir>/telemetry/claude/<profile>.json`. To stop collection, remove the user settings entry or start Claude without the interactive settings override, depending on where you enabled it. Remove the snapshot file to clear the local telemetry.
 
@@ -142,15 +153,18 @@ The global setting defaults to `off`. With it disabled, automatic failover, proa
   See the [adapter SDK](ADAPTER_SDK.md) for adapter permissions and compatibility.
 
 ## 3. Managed Execution (`oksoko run`)
-Managed sessions guarantee process supervision, checkpointing, and automatic failover:
+Managed sessions supervise processes, record checkpoints, and can fail over
+when an eligible peer is available. Without a mode prefix or `--mode`, runs
+default to SOLO and switch to TEAM when you pass `--delegate`. Select CHAT
+explicitly with `--mode chat`.
 ```bash
-# Default mode (SOLO for simple tasks, TEAM for multi-step/delegation, CHAT for read-only Q&A)
-oksoko run --agent codex --mode solo "Summarize architecture risks in src/"
+# SOLO when no mode or delegation is specified
+oksoko run --agent codex "Summarize architecture risks in src/"
 oksoko run --mode chat "Explain the quota pool routing rules"
 oksoko run --agent claude --mode team --delegate 'codex:Review security boundaries' "Review the project"
 
 # Critical priority task (allowed to consume reserved quota buffer)
-oksoko run --agent claude --priority critical "Hotfix authentication validation"
+oksoko run --agent claude --priority critical "Review the authentication hotfix"
 ```
 
 CLI-delegated workers receive the run's scope, idempotency and external-effect flags. The task's scope bounds all workers. In a TEAM run with workers and `--scope workspace_write`, the director runs read-only, including during failover and resume. Workers write in isolated worktrees, and their changes reach the registered checkout only through confirmed deliverable application. A write-worker package containing excluded paths pauses for review and retains the original worktree.
@@ -183,9 +197,9 @@ oksoko quota
 
 Oksoko strips API-key, endpoint and Google cloud credential environment variables. Before each launch, it requires successful headless `/usage` and `/credits` responses from the native CLI and sets `useG1Credits` to false for the prompt. API-key and unverified sessions are blocked. For a positive credit balance, the owner must run `oksoko agents billing-ack agy --confirm`. This acknowledgement binds to the Oksoko auth profile and executable context for up to 24 hours. Antigravity exposes no account ID for verifying account continuity. Revoke the acknowledgement with `--revoke` before switching the native account within the same profile. Oksoko does not read Antigravity credentials. The automated checks use synthetic provider output and verify the requested CLI settings. Effective native billing and overage behavior still require live verification.
 
-Antigravity runs from an isolated worktree based on committed files. Read-only uses plan mode and rejects prompts beginning with a slash after whitespace. A change in that worktree fails the task and retains the checkout for review. Workspace writes use accept-edits mode with slash expansion disabled and produce a verified deliverable for explicit application. Antigravity refuses project customization paths such as `.agents`, `.gemini`, `.agy`, or `.mcp.json` and names the blocking path. An empty, owner-controlled settings directory above the project is allowed and rechecked before launch. Plain rule files such as `AGENTS.md` and `GEMINI.md` are allowed.
+Antigravity runs from an isolated worktree based on committed files. Read-only uses plan mode and rejects prompts beginning with a slash after whitespace. A change in that worktree fails the task and retains the checkout for review. Workspace writes use accept-edits mode with slash expansion disabled and produce a verified deliverable for explicit application. Antigravity refuses project customization paths such as `.agents`, `.gemini`, `.agy`, or `.mcp.json`. The CLI can report a project settings blocker without a path. An empty, owner-controlled settings directory above the project is allowed and rechecked before launch. Plain rule files such as `AGENTS.md` and `GEMINI.md` are allowed.
 
-`oksoko config --agy-model NAME` sets the model Oksoko passes to `agy --model`. A model that matches exactly one `/usage` group uses that group's active 5-hour and weekly windows for routing and reserves. An exhausted group is ineligible until it resets. `oksoko config --agy-model default` lets the CLI choose. The default and models without a unique match have unknown capacity and rank behind eligible providers with known quota. A run's `--model` overrides the global setting for its director. `oksoko quota` reports each group as a separate pool per Antigravity auth profile, for example `agy:default:Gemini Models` and `agy:agy-2:Gemini Models`.
+`oksoko config --agy-model NAME` sets the model Oksoko passes to `agy --model`. A model that matches exactly one `/usage` group uses that group's active 5-hour and weekly windows for routing and reserves. An exhausted group is ineligible until it resets. `oksoko config --agy-model default` lets the CLI choose. With `default`, Oksoko omits the model flag and uses the lowest remaining capacity across the reported usage groups when available. Capacity stays unknown when there is no usable reading or a named model has no unique group match. A run's `--model` overrides the global setting for its director. `oksoko quota` reports each group as a separate pool per Antigravity auth profile, for example `agy:default:Gemini Models` and `agy:agy-2:Gemini Models`.
 
 A resumed or handed-over task starts a fresh Antigravity turn with the Oksoko checkpoint. MCP director registration remains unavailable, also for named Antigravity profiles.
 
@@ -199,7 +213,7 @@ oksoko config --allow claude,codex,agy,agy-2
 oksoko run --agent agy-2 "Review this project with the second account"
 ```
 
-If the Antigravity login opens a browser page and then asks for a code, finish it in a system terminal when pasting into an app terminal (for example a Panel, IDE or phone terminal) is awkward. Open Terminal, a desktop terminal or an SSH session on the Oksoko host, run the same command (`HOME=~/agy-2 agy`), open the printed URL in any browser, sign in, copy the code and paste it into that terminal. Then exit the CLI and continue with `profile-add` from any terminal. The login state stays under `~/agy-2/.gemini`, so it does not matter which terminal completed it.
+The example above signs in directly with the native `agy` CLI. If it asks for a return code, enter the code in that CLI session. For a profile already registered with Oksoko, you can instead choose **Sign in** on its account in the paired Panel.
 
 The root must be a private directory that does not contain your home directory, a registered project or Oksoko state, and does not overlap `~/.gemini`. Oksoko runs discovery, `/usage` and `/credits` probes and managed turns with `HOME` set to the root and drops explicit `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, so the CLI derives them from the profile home. Your own `~/.gitconfig` and other dotfiles are not visible to that run. A positive credit balance needs its own `oksoko agents billing-ack agy-2 --confirm`.
 
@@ -237,12 +251,18 @@ the cursor when a page is empty so you can poll again later. Starting from
 zero with a fixed scope and filters lets you drain older matching events
 even when the backlog exceeds the page limit.
 
-Use `oksoko trace <task-id>` to view the director and TEAM worker lanes,
+For a task timeline, use `oksoko trace <task-id>`. Use `oksoko logs` for
+the event journal and its export and prune commands.
+
+Trace shows the director and TEAM worker lanes,
 attempts, checkpoints, and journal entries in chronological order. Add
 `--json` for structured output, or use `oksoko --project /path/to/project trace
 <task-id>` to select another registered project. Trace only shows tasks from
 the selected project. It reports captured deliverable digests and attempt
-metadata when recorded, and shows log paths as references.
+metadata when recorded, and shows log paths as references. For a blocked
+attempt or failed job, Oksoko can show a short, redacted reason from its own
+checks or a classified error. It withholds raw provider diagnostics from the
+error reason.
 
 `oksoko rerun <task-id> [--from-checkpoint ID]` previews the effective scope,
 current provider candidates, and replay risks for a stored director task.
@@ -323,6 +343,7 @@ redacted Flight Recorder timeline. The local panel exposes the same timeline
 at `GET /api/projects/<project_id>/tasks/<task_id>/trace` with the panel's
 bearer token. The Telegram Mini App's `GET /api/state` includes
 `jobs_with_task_ids`, the count of displayed jobs linked to an Oksoko task.
+Finished jobs also carry their redacted answer.
 
 For Antigravity CLI, use the preview's `mcpServers.oksoko` entry in the
 intended profile's MCP configuration. The native `agy mcp add` command is
@@ -334,7 +355,12 @@ and [Antigravity ACP reference](https://antigravity.google/docs/cli/acp/).
 
 ### Add the Oksoko skill to an originating client
 
-Copy the [Oksoko skill directory](../skills/oksoko) into the intended
+In the Panel, open **Settings → Integrations**. Choose a supported client
+to preview, apply, or remove its Oksoko Skill or MCP configuration. Select a
+registered project for the read-only MCP entry and check the preview before
+applying it.
+
+For manual installation, copy the [Oksoko skill directory](../skills/oksoko) into the intended
 originating client's personal skills folder. Keep the directory name `oksoko`.
 Use the personal folder for projects that Oksoko also runs through its
 managed providers, because those adapters check project customization paths.
@@ -391,9 +417,23 @@ oksoko deliverables inspect <task-id>
 oksoko deliverables apply <task-id> --confirm --expect-manifest-sha256 <approved-hex>
 ```
 
-Apply requires `--confirm` and the approved `manifest_sha256` from `deliverables inspect` (64 lowercase hexadecimal characters). An approved digest can be applied once per project and task, even if the affected files are later restored to their base contents.
+Apply requires `--confirm` and the approved `manifest_sha256` from `deliverables inspect` (64 lowercase hexadecimal characters). An approved digest can be applied once per project and task, even if the affected files are later restored to their base contents. The preview warns about unrelated staged changes. They do not block apply. Changes that overlap delivery paths can block it.
 
 Successful write workers report a test outcome to the TEAM director as `passed`, `failed`, `not_run`, or `unknown`. Oksoko keeps this worker-reported status with its execution diagnostics so the director can read it after a restart. Test verification requires running the checks on the delivered changes.
+
+### Completed restore backups
+
+Applying a deliverable can retain original files in a private restore backup.
+Use the Git checkout root even if the registered project is a subdirectory.
+
+```bash
+oksoko restore-backups --root /path/to/checkout --json
+oksoko restore-backups --root /path/to/checkout --remove BACKUP_NAME --confirm
+```
+
+The list shows completed backup names and sizes. Repeat `--remove` to delete
+several listed backups in one operation. Removal is permanent. Active recovery
+journals are outside the scope of this command.
 
 ### Saved fleets and patch comparison
 
@@ -435,13 +475,30 @@ oksoko --project /path/to/project mcp-serve --allow-write --allow-workspace-writ
 
 Use `oksoko config --routing-policy POLICY` to set a project's policy. `MAX_QUOTA` ranks eligible providers by usable quota. `SUBSCRIPTION_ONLY` admits subscription providers, `FREE_ONLY` admits free and local providers, and `LOCAL_ONLY` admits local providers. `AUTO` ranks eligible subscription, free, and local providers by quota. `MAX_QUALITY` uses comparable verified outcomes for the same work category, role, model, and effort when available, with quota ranking as the fallback. Project permissions, billing checks, and quota reserves apply to every policy.
 
+Use `oksoko config --show` to inspect global settings, or
+`oksoko config --show --json` for structured output. The global provider
+allowlist supplies defaults for new projects. Each existing project keeps
+its own allowlist. The running Panel reloads file-backed runtime settings
+when they change. New routing and admission checks use the updated values
+without a restart.
+
+Set global defaults with `--default-agents LIST`, `--provider-priority LIST`, `--timeout SECONDS`, and `--retries N`. Both lists are comma-separated. Set the proactive quota percentages with `--proactive-warn PCT`, `--proactive-soft-stop PCT`, and `--proactive-handover PCT`. Use these `oksoko config` options separately from project settings.
+
 Quota reserves protect capacity for critical tasks. Provider holds and exhausted pools
 block admission at every priority. The proactive quota warnings at 20% and 10%
 usable capacity are advisory by default. The 10% warning uses the existing
 `quota.proactive_soft_stop` event. At the default 5% handover threshold, Oksoko
 attempts a checkpointed handover when an eligible peer is available.
 
-`oksoko route explain --json` previews the initial director selection for the current project. Use `--policy`, `--mode`, `--scope`, `--model`, `--effort`, or `--prompt` to inspect a specific request. The read-only MCP tool `oksoko_route_explain` previews the same selection for its bound project. The preview uses cached evidence and can report unverifiable billing for a provider that would require live discovery. The CLI requires checkpointed state to avoid creating SQLite sidecars.
+Use `oksoko config --hard-quota-threshold PCT` on its own to set a global
+admission threshold from 0 to 100. It blocks an account at or below the
+threshold. A missing or stale percentage also blocks admission where the
+check applies. Explicit runs on non-subscription adapters without percentage
+telemetry, such as OpenCode or Ollama, can still pass this check. Provider
+holds and billing checks still apply. Use
+`oksoko config --hard-quota-threshold off` to disable the threshold.
+
+`oksoko route explain --json` previews the initial director selection for the current project. Use `--policy`, `--mode`, `--scope`, `--model`, `--effort`, or `--prompt` to inspect a specific request. The read-only MCP tool `oksoko_route_explain` previews the same selection for its bound project. By default, the preview uses cached evidence and may report unverified billing. Run `oksoko route explain --probe` to refresh provider evidence. Probing can contact the providers but does not start a managed job. The CLI opens SQLite in read-only mode and can read committed state while the Panel is running, including changes in an existing WAL.
 
 Use `oksoko --json paths` to inspect resolved locations without creating state. Review an uninstall plan with `scripts/uninstall.sh --purge-state --dry-run`.
 
@@ -456,11 +513,11 @@ Managed Claude starts with `--setting-sources user --strict-mcp-config --mcp-con
 - `.claude/settings.json` and `.claude/settings.local.json` are allowed, including hooks, permissions and a status line. Keys that pick credentials or billing still block (`env`, `apiKeyHelper`, `apiKey`, `primaryApiKey`, `awsAuthRefresh`, `awsCredentialExport`, `gcpAuthRefresh`, `otelHeadersHelper`, `forceLoginGatewayUrl`, `allowedProviders`, `modelOverrides`, or a non-subscription `forceLoginMethod`). The discovery probes run in the project without these flags. An unreadable settings file also blocks.
 - `.claude/hooks/`, `.claude/launch.json`, `.claude/CLAUDE.md` and a project `.mcp.json` are allowed. Their contents are not loaded.
 - `.claude/skills/`, `.claude/commands/` and `.claude/rules/` are allowed as instruction text. Each `SKILL.md`, command and rule file may only use the frontmatter keys `name`, `description`, `when_to_use`, `argument-hint`, `disable-model-invocation`, `user-invocable`, `version`, `license`, `metadata`, `paths` and `compatibility`. It must not contain shell injection (`` !`command` `` or a ```` ```! ```` block). Keys such as `allowed-tools`, `model` or `hooks` block. Commands and rules must be `.md` files.
-- Anything else under `.claude` blocks, for example `agents/`, `output-styles/`, a symlink, or an unknown file. The refusal names the path.
+- Anything else under `.claude` blocks, for example `agents/`, `output-styles/`, a symlink, or an unknown file.
 
 User-level Claude settings, `~/.claude.json` and managed settings keep their existing checks.
 
-Codex checks project and ancestor `.codex` directories. Antigravity checks `.agent`, `.agents`, `.gemini`, `.agy`, `.antigravity`, and `.mcp.json` as described above. Refusals name the blocking path.
+Codex checks project and ancestor `.codex` directories. Antigravity checks `.agent`, `.agents`, `.gemini`, `.agy`, `.antigravity`, and `.mcp.json` as described above.
 
 CLI and MCP status include `idempotency_key` and `requires_original_prompt`. Resume lists pending prompt reviews in the JSON `requires_original_prompt` array and exits with code 2 when review is required. Status and quota report `clock_skew_suspected` when relevant persisted observations appear more than five minutes ahead. When storage altered the prompt, automatic resume and idempotent resubmission remain blocked. Review attempts, effects and completed workers before taking any manual recovery action.
 
@@ -468,13 +525,18 @@ Keep the installed source and development checkout separate. Apply confirmed del
 
 ## 9. Telegram bot (optional)
 
-Manage read-only and write jobs from your phone. The bot is optional: Oksoko works the same without it.
+The optional bot manages read-only and write jobs from your phone.
 
-1. In Telegram, create a separate bot with @BotFather (`/newbot`). Do not reuse a bot that another tool (for example Hermes) already polls.
-2. On the server, in an interactive terminal: `oksoko bot setup`. Paste the token (it stays hidden), then send any message to your bot. Confirm that this Telegram account is the only one allowed. The token is stored in `<config>/telegram.json` with mode `0600`.
-3. Start the bot: `oksoko bot run` (or as a systemd user service). `oksoko bot status` shows the configuration (never the token) and recent jobs.
+1. Create a dedicated bot with Telegram's @BotFather using `/newbot`.
+2. Open **Settings → Telegram** in the Panel. Enter the token in the private token field and verify it. Keep it out of chat.
+3. Scan the QR code or open the pairing link in Telegram. Then approve the displayed account in the Panel. Use the service controls to start the bot if needed.
+4. To allow another private-chat member, start a new pairing in the same Panel section and approve that member. Mini App access is reserved for the owner.
 
-Write plain sentences such as "oksoko'da README'yi incele". The bot recognises the project by name, folder or an alias from `telegram.json` (`"aliases": {"Kırmızı Kalem": "/home/me/projects/kalem"}`). Use [Başlat · sadece oku] to start a read-only `oksoko run`. Results are redacted and size-capped, and local paths are shortened. "durum" lists jobs, and "#3 dur" or [Durdur] stops a job. Jobs for the same project queue. At most two jobs run at once.
+Terminal operators can use `oksoko bot setup` for interactive owner setup
+and `oksoko bot run` to start the bot. Use `oksoko --json bot status` to
+check configuration and recent job status. `oksoko bot status` shows the PID when available. Status omits the token. List allowed Telegram user IDs with `oksoko bot member list`. Remove one with `oksoko bot member remove ID`.
+
+Write plain sentences such as "oksoko'da README'yi incele". The bot recognises the project by name, folder or an alias from `telegram.json` (`"aliases": {"Project A": "/path/to/project-a"}`). Use [Başlat · sadece oku] to start a read-only `oksoko run`. Results are redacted and size-capped, and local paths are shortened. "durum" lists jobs, and "#3 dur" or [Durdur] stops a job. Jobs for the same project queue. At most two jobs run at once.
 
 To continue a job, reply to its result message with Telegram's reply. The bot shows a card for the same project, and the new job's prompt includes the earlier requests and answers of that thread (up to four, bounded in size), so any agent can pick it up. If you send a message without replying and it names no project, the project picker also offers the most recent answered job from the last six hours as [↩️ #N işinin devamı]. Long answers arrive as up to four messages.
 
@@ -486,20 +548,20 @@ When a job pauses for quota, [Başka hesapla yeni iş seçenekleri] checks for a
 
 Use [Başlat · değişiklik] to start a TEAM write job with an isolated worker and a read-only director. The bot sends the director's summary first and the approval card under it. A job cannot start a server that stays running, so ask for code changes and open the app yourself after applying them. When a verified deliverable is ready, use [Değişikliği göster] to preview it, [Uygula] to apply the approved package, or [Reddet] to reject it.
 
-If a file changed since the job's base commit, the bot names the conflicting file and closes the approval card. The rerun button queues the original request with the same project and scope against the current checkout. Any new deliverable needs its own approval. Failed apply commands are recorded in `<state>/telegram/bot.log` with redacted diagnostics.
+If a file changed since the job's base commit, the bot names the conflicting file and closes the approval card. The rerun button asks for a second confirmation, because the earlier job may already have made changes, then queues the original request with the same project and scope against the current checkout. A job whose outcome is uncertain has no rerun button: review it first. Any new deliverable needs its own approval. Failed apply commands are recorded in `<state>/telegram/bot.log` with redacted diagnostics.
 
-The bot answers only the allowlisted user in a private chat, ignores forwarded messages, refuses requests that look like secrets, and uses single-use buttons that expire after 24 hours. Telegram chats are not end-to-end encrypted: do not send secrets.
+The bot answers only allowlisted members in private chats, ignores forwarded messages, refuses requests that look like secrets, and uses single-use buttons that expire after 24 hours. Telegram chats are not end-to-end encrypted: do not send secrets.
 
 ### Optional Telegram Mini App panel ("İşlerim")
 
 To view running/queued jobs, per-project queues, recent finished jobs, and provider/profile quotas from a phone-first read-only panel:
 
-1. Add `"miniapp_port"` (for example `8765`) to `<config>/telegram.json` (mode `0600`). When set, `oksoko bot run` starts a local HTTP server bound strictly to `127.0.0.1:<port>` in a background daemon thread.
+1. Run `oksoko bot miniapp port 8766` to set the port (1–65535). Use `oksoko bot miniapp port off` to clear it. The setters save `miniapp_port` and `miniapp_url` in `<config>/telegram.json` (mode `0600`). When set, `oksoko bot run` starts a local HTTP server bound strictly to `127.0.0.1:<port>` in a background daemon thread.
 2. Expose the loopback port privately over your Tailscale tailnet:
    ```bash
    tailscale serve --bg --https=443 http://127.0.0.1:<port>
    ```
-3. Store the resulting HTTPS URL as `"miniapp_url"` (for example `"https://<node>.<tailnet>.ts.net"`) in `<config>/telegram.json` and restart `oksoko bot run`.
+3. Run `oksoko bot miniapp url https://node.example.ts.net` with the resulting HTTPS URL and restart `oksoko bot run`. Use `oksoko bot miniapp url off` to clear it.
 
 When `"miniapp_url"` is configured, the bot adds an **[İşlerim]** button to greeting (`/start`, `/help`, `yardım`) and status (`durum`) replies. The panel refreshes every 10 seconds while visible. All job actions remain in chat. An authenticated panel request can start a background quota refresh at most once every 180 seconds. That refresh can probe the native provider CLIs and store new quota observations. Every `/api/state` request requires valid Telegram WebApp `initData` (HMAC-SHA256 verified against the bot token, `auth_date` within 24 hours, and `user.id` matching the allowlisted owner), uses no cookies, rejects unexpected `Host` headers and non-`GET` methods, and never logs `initData` or the bot token.
 

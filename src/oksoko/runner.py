@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from oksoko.free_tier import strip_free_tier_credentials
+from oksoko.models import ErrorKind
 from oksoko.platform import _START_GATE, LinuxPlatformAdapter, PlatformUnsupportedError, WindowsPlatform, get_platform
 from oksoko.security import SecurityError, redact_secrets, validate_argv_text
 
@@ -305,6 +306,9 @@ class ProcessResult:
     stderr_truncated: bool = False
     stdout_json: JsonTerminalOutput | None = None
     output_incomplete: bool = False
+    stderr_error_kind: ErrorKind | None = None
+    stderr_retry_after_seconds: int | None = None
+    stderr_refresh_failed: bool = False
 
 
 def _read_bounded(
@@ -317,11 +321,11 @@ def _read_bounded(
     stats: dict[str, int | bool] | None = None,
     *,
     line_oriented: bool = True,
+    truncate_long_records: bool = False,
 ) -> None:
-    """Read stream up to limit_bytes while draining remainder to prevent deadlock."""
+    """Read stream up to limit_bytes while draining the remainder to prevent deadlock."""
     captured = 0
     total_bytes = 0
-    truncated = False
     skipping_record = False
     observe_records = observe is not None and line_oriented
     while True:
@@ -334,7 +338,7 @@ def _read_bounded(
                 if not observe_records:
                     observe(chunk)
                 elif not skipping_record:
-                    observe(chunk if len(chunk) <= MAX_RECORD_BYTES else None)
+                    observe(chunk if len(chunk) <= MAX_RECORD_BYTES or truncate_long_records else None)
             except Exception:
                 if stats is not None:
                     stats["observer_failed"] = True
@@ -345,10 +349,7 @@ def _read_bounded(
             remaining = limit_bytes - captured
             sink.append(chunk[:remaining])
             captured += min(len(chunk), remaining)
-            if len(chunk) > remaining:
-                truncated = True
-        else:
-            truncated = True
+    truncated = total_bytes > limit_bytes
     if stats is not None:
         stats["bytes"] = total_bytes
         stats["truncated"] = truncated
@@ -417,6 +418,10 @@ class ProcessRunner:
             self.max_output_bytes, capture_limit_bytes,
         )
         raw_capture_limit = capture_limit if retain_raw_output else 0
+        # The adapter contract imports ProcessResult, so import the classifier at runtime.
+        from oksoko.adapters.base import StderrClassifier
+
+        stderr_classifier = StderrClassifier()
         safe_argv = [validate_argv_text(str(a), "argv") for a in argv]
         env = strip_free_tier_credentials(prepared_env) if prepared_env is not None else build_sanitized_env(
             env_overrides=env_overrides,
@@ -520,8 +525,10 @@ class ProcessRunner:
         )
         t_err = threading.Thread(
             target=read_output,
-            args=(proc.stderr, raw_capture_limit, err_chunks, "stderr", on_output_chunk,
-                  None, err_stats),
+            args=(proc.stderr, raw_capture_limit, err_chunks, "stderr",
+                  on_output_chunk if retain_raw_output else None,
+                  None if retain_raw_output else stderr_classifier.feed, err_stats),
+            kwargs={"truncate_long_records": True},
             daemon=True,
         )
         timed_out = False
@@ -722,6 +729,9 @@ class ProcessRunner:
                 except Exception:
                     validation = (False, None)
 
+        # With exit code 0 this is evidence only for an explicit failure on stdout.
+        diagnostic = None if timed_out or canceled or output_incomplete else stderr_classifier.result()
+
         return ProcessResult(
             returncode=proc.returncode if proc.returncode is not None else -1,
             stdout=stdout,
@@ -739,4 +749,7 @@ class ProcessRunner:
             stderr_truncated=bool(err_stats["truncated"]),
             stdout_json=stdout_json,
             output_incomplete=output_incomplete,
+            stderr_error_kind=diagnostic.kind if diagnostic else None,
+            stderr_retry_after_seconds=diagnostic.retry_after_seconds if diagnostic else None,
+            stderr_refresh_failed=bool(diagnostic and diagnostic.refresh_failed),
         )

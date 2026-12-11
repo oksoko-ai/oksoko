@@ -12,12 +12,14 @@ from pathlib import Path
 from oksoko.adapters._account_cli import (
     AccountCLIAccess, AccountCLIAdapter, AccountCLIJsonObserver, _bounded_text, _has_paid_credentials,
 )
-from oksoko.adapters.base import AdapterCapabilities, AdapterDiscovery, RunRequest, RunResult, run_probe_cmd
+from oksoko.adapters.base import (
+    AdapterCapabilities, AdapterDiscovery, RunRequest, RunResult, TerminalDiagnostic, run_probe_cmd,
+)
 from oksoko.adapters.local_openai import discover_ollama_models, ollama_origin
 from oksoko.billing import BillingEvidence
 from oksoko.models import CapabilitySupport, PermissionScope
 from oksoko.platform import PlatformUnsupportedError
-from oksoko.runner import DEFAULT_MAX_OUTPUT_BYTES, JsonTerminalOutput, ProcessRunner
+from oksoko.runner import DEFAULT_MAX_OUTPUT_BYTES, JsonTerminalOutput, ProcessResult, ProcessRunner
 
 _MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}")
 _VERSION = re.compile(r"(?:aider )?v?([0-9][A-Za-z0-9.+-]{0,63})", re.IGNORECASE)
@@ -239,8 +241,8 @@ class AiderAdapter(AccountCLIAdapter):
         return (*[env.get(key, "") for key in sorted(self._credential_env_keys)],
                 os.environ.get("OPENROUTER_API_KEY", ""))
 
-    def parse_output(self, proc) -> RunResult:
-        result = super().parse_output(proc)
+    def parse_output(self, proc: ProcessResult, *, stderr_diagnostic: TerminalDiagnostic | None = None) -> RunResult:
+        result = super().parse_output(proc, stderr_diagnostic=stderr_diagnostic)
         if not result.ok:
             # Native diagnostic text can contain credentials and request payloads.
             return replace(result, error_message=f"Aider failed ({result.error_kind.value})")

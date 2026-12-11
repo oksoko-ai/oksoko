@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import selectors
 import subprocess
 import time
@@ -23,12 +24,14 @@ from oksoko.adapters.base import (
     RunRequest,
     RunResult,
     BoundedJsonObserver,
+    TerminalDiagnostic,
+    classified_error_message,
     classify_terminal_result,
     extract_retry_after_seconds,
     reported_usage_tokens,
     run_probe_cmd,
 )
-from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
+from oksoko.adapters.context import NativeContext, has_git_marker, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import codex_billing
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.models import (
@@ -43,27 +46,14 @@ from oksoko.models import (
 )
 from oksoko.platform import get_platform
 from oksoko.proof import recorded_command
-from oksoko.security import sanitize_persisted_text
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
     JsonTerminalOutput, ProcessResult, build_sanitized_env,
 )
-from oksoko.security import validate_option_operand
+from oksoko.security import redact_secrets, validate_option_operand
 
 if TYPE_CHECKING:
     from oksoko.warm_codex import WarmCodexPool, WarmTurnResult
-
-
-def _has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
-    if not marker.exists():
-        return False
-    if not ignore_empty or marker.is_symlink() or not marker.is_dir():
-        return True
-    try:
-        # Managed runtimes can expose empty mount placeholders in an ancestor.
-        return next(marker.iterdir(), None) is not None
-    except OSError:
-        return True
 
 
 def _format_window_name(duration_mins: int | None, fallback: str) -> str:
@@ -151,6 +141,11 @@ def parse_codex_rate_limits_response(
     account_scope = "codex:" + quota_digest(account) if account else local_scope
     seat_scope = local_seat if (account_scope == local_scope and (account or not account_ids)
                                 and plan_type in (None, "team", "business", "enterprise", "edu")) else None
+    # A plan with contradictory seat evidence cannot establish personal scope.
+    subscription_plan = (
+        plan_type if isinstance(plan_type, str) and plan_type and (local_seat is None or seat_scope is not None)
+        else None
+    )
     has_exhausted_window = any(w.remaining_pct == 0 for w in windows)
     seat_scoped_denial = bool(seat_scope and not spend_reached and reached_types and all(
         reason == reached_type and (
@@ -190,7 +185,7 @@ def parse_codex_rate_limits_response(
         seat_scoped_denial=seat_scoped_denial,
         model_scope=model_scope,
         quota_pool=quota_pool,
-        subscription_plan=plan_type if isinstance(plan_type, str) and plan_type else None,
+        subscription_plan=subscription_plan,
         quota_model=QuotaModelType.SUBSCRIPTION,
         ordinary_usage_allowed=ordinary,
         provider_denied=provider_denied,
@@ -211,21 +206,35 @@ def _query_codex_app_server_rate_limits(
     context: NativeContext | None = None,
 ) -> dict[str, Any] | None:
     """Query `codex app-server` `account/rateLimits/read` over stdio with zero model calls."""
+    return _query_codex_app_server(
+        binary, "account/rateLimits/read", {"excludeResetCreditDetails": True},
+        timeout_seconds=timeout_seconds, strip_env_keys=strip_env_keys, context=context,
+    )
+
+
+def _query_codex_app_server(
+    binary: str, method: str, params: dict[str, Any], *, timeout_seconds: float = 8.0,
+    strip_env_keys: tuple[str, ...] = (), context: NativeContext | None = None,
+) -> dict[str, Any] | None:
+    """Query bounded, read-only app-server metadata."""
     if context is not None:
         context.verify()
     windows = os.name == "nt"
     launch_options = (
         {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if windows else {"start_new_session": True}
     )
-    proc = subprocess.Popen(
-        [binary, "app-server"],
-        cwd=context.cwd if context else Path("/"),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
-        **launch_options,
-    )
+    try:
+        proc = subprocess.Popen(
+            [binary, "app-server"],
+            cwd=context.cwd if context else Path("/"),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=strip_free_tier_credentials(context.env) if context else build_sanitized_env(strip_env_keys=strip_env_keys),
+            **launch_options,
+        )
+    except OSError:
+        return None
     sel: selectors.BaseSelector | None = None
     try:
         assert proc.stdin is not None and proc.stdout is not None
@@ -242,12 +251,25 @@ def _query_codex_app_server_rate_limits(
             proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
             proc.stdin.flush()
 
+        buf = b""
+
         def _read_until_id(target_id: int) -> dict[str, Any] | None:
-            buf = b""
+            nonlocal buf
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
+                while b"\n" in buf:
+                    raw_line, buf = buf.split(b"\n", 1)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line, object_pairs_hook=unique_provider_json)
+                    except (ValueError, RecursionError):
+                        continue
+                    if isinstance(msg, dict) and msg.get("id") == target_id:
+                        return msg
                 if sel is None:
                     if not pipe_readable(fd):
                         time.sleep(min(0.02, remaining))
@@ -260,17 +282,6 @@ def _query_codex_app_server_rate_limits(
                 if len(buf) + len(chunk) > 1_048_576:
                     return None
                 buf += chunk
-                while b"\n" in buf:
-                    raw_line, buf = buf.split(b"\n", 1)
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if not line:
-                        continue
-                    try:
-                        msg = json.loads(line, object_pairs_hook=unique_provider_json)
-                    except (ValueError, RecursionError):
-                        continue
-                    if isinstance(msg, dict) and msg.get("id") == target_id:
-                        return msg
 
         _send(
             {
@@ -285,19 +296,28 @@ def _query_codex_app_server_rate_limits(
             return None
 
         _send({"jsonrpc": "2.0", "method": "initialized"})
-        _send(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "account/rateLimits/read",
-                "params": {"excludeResetCreditDetails": True},
-            }
-        )
-        rl_resp = _read_until_id(2)
-        if not rl_resp or "error" in rl_resp:
-            return None
-        res = rl_resp.get("result")
-        return res if isinstance(res, dict) else None
+        models: list[Any] = []
+        cursors: set[str] = set()
+        for request_id in range(2, 18):
+            _send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+            response = _read_until_id(request_id)
+            result = response.get("result") if response and "error" not in response else None
+            if not isinstance(result, dict):
+                return None
+            if method != "model/list":
+                return result
+            page = result.get("data")
+            if not isinstance(page, list) or len(models) + len(page) > 1024:
+                return None
+            models.extend(page)
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                return {"data": models}
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 1024 or cursor in cursors:
+                return None
+            cursors.add(cursor)
+            params = {**params, "cursor": cursor}
+        return None
     except (OSError, ValueError):
         return None
     finally:
@@ -330,7 +350,7 @@ class CodexTurnEvidence:
     def __init__(self) -> None:
         self.valid = True
         self.completed = False
-        self.error: str | None = None
+        self._errors: dict[ErrorKind, tuple[str, TerminalDiagnostic]] = {}
         self.session_id: str | None = None
         self.usage_tokens: int | None = None
         self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
@@ -384,10 +404,20 @@ class CodexTurnEvidence:
                 BoundedJsonObserver._error_text(detail),
                 BoundedJsonObserver._error_text({key: event.get(key) for key in ("code", "message")}),
             )))
-            self.error = " ".join(filter(None, (self.error, message)))[:4096]
+            message = message[:4096]
+            diagnostic = TerminalDiagnostic.classify(message)
+            previous = self._errors.get(diagnostic.kind)
+            if (previous is None
+                    or (diagnostic.refresh_failed and not previous[1].refresh_failed)
+                    or (diagnostic.retry_after_seconds is not None and previous[1].retry_after_seconds is None)):
+                self._errors[diagnostic.kind] = (message, diagnostic)
 
     def result(self) -> tuple[bool, str | None]:
-        return self.valid and self.completed and self.error is None, self.error
+        for kind in (ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED,
+                     ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
+            if kind in self._errors:
+                return False, self._errors[kind][0]
+        return self.valid and self.completed, None
 
     def output_summary(self, max_bytes: int) -> JsonTerminalOutput:
         output: list[bytes] = []
@@ -421,6 +451,7 @@ class CodexAdapter(BaseAdapter):
     binary_name = "codex"
     provider_name = "openai"
     uses_native_context = True
+    uses_live_model_catalog = True
     _config_root_env_key = "CODEX_HOME"
 
     def __init__(self, *, config_root: Path | None = None) -> None:
@@ -596,16 +627,52 @@ class CodexAdapter(BaseAdapter):
         efforts = ("low", "medium", "high", "xhigh")
         return (
             ModelOption("default", efforts),
+            ModelOption("gpt-6.2-sol", ("medium",)),
             ModelOption("gpt-5.4", efforts),
             ModelOption("gpt-5.3-codex", efforts),
             ModelOption("gpt-5.2-codex", efforts),
         )
 
+    def live_model_catalog(self, context: NativeContext, discovery: AdapterDiscovery) -> tuple[ModelOption, ...] | None:
+        if discovery.authenticated is not True or discovery.billing.mode != "subscription":
+            return None
+        result = _query_codex_app_server(context.binary, "model/list", {"limit": 100}, context=context)
+        context.verify()
+        if result is None:
+            return None
+        options: dict[str, ModelOption] = {}
+        for item in result["data"]:
+            if not isinstance(item, dict) or item.get("hidden") is True:
+                continue
+            model = item.get("model") or item.get("id")
+            if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}", model):
+                continue
+            levels = item.get("supportedReasoningEfforts")
+            efforts = tuple(dict.fromkeys(
+                level["reasoningEffort"] for level in levels if isinstance(level, dict)
+                and isinstance(level.get("reasoningEffort"), str)
+                and re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", level["reasoningEffort"])
+            )) if isinstance(levels, list) else ()
+            option = ModelOption(model, efforts)
+            if model in options and options[model] != option:
+                return None
+            options[model] = option
+            if item.get("isDefault") is True:
+                default = ModelOption("default", efforts)
+                if "default" in options and options["default"] != default:
+                    return None
+                options["default"] = default
+        return tuple(options.values()) or None
+
     def build_command(self, request: RunRequest) -> list[str]:
+        if request.effort is not None:
+            validate_option_operand(request.effort, "effort")
+            self._validate_model_catalog_selection(request.model, request.effort)
+        return self._build_native_command(request)
+
+    def _build_native_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
-        if request.effort is not None:
-            self.validate_model_selection(request.model, request.effort)
         binary = request.binary_path or self._find_binary() or self.binary_name
         argv = [binary, "exec", "-c", "mcp_servers={}", "--json"]
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
@@ -618,7 +685,7 @@ class CodexAdapter(BaseAdapter):
             and request.working_dir.is_relative_to(state_roots[2] / CONVERSATION_WORKSPACE_NAME)
         )
         has_git_root = any(
-            _has_git_marker(parent / ".git", ignore_empty=internal_chat)
+            has_git_marker(parent / ".git", ignore_empty=internal_chat)
             for parent in (request.working_dir, *request.working_dir.parents)
         )
         if not has_git_root:
@@ -644,11 +711,16 @@ class CodexAdapter(BaseAdapter):
         summary = proc.stdout_json
         if summary is None or validation is None:
             evidence = CodexTurnEvidence()
-            for line in proc.stdout.splitlines():
+            stdout = proc.stdout
+            if proc.stdout_truncated:
+                # Without a streaming observer, only complete records are evidence.
+                stdout = stdout.removesuffix(OUTPUT_TRUNCATION_MARKER).rpartition("\n")[0]
+            for line in stdout.splitlines():
                 evidence.feed(line)
             summary = summary or evidence.output_summary(DEFAULT_MAX_OUTPUT_BYTES)
             if validation is None:
-                validation = (False, None) if proc.stdout_truncated else evidence.result()
+                completed, error = evidence.result()
+                validation = (completed and not proc.stdout_truncated, error)
         completed, terminal_error = validation
         err_kind = classify_terminal_result(proc, terminal_error)
         if err_kind == ErrorKind.NONE and not completed:
@@ -675,9 +747,18 @@ class CodexAdapter(BaseAdapter):
                                        word in diagnostic for word in ("idle", "connection", "closed", "ended")
                                    ))):
                     metadata["partial_message"] = message
-        err_msg = None if ok else sanitize_persisted_text(
-            terminal_error or proc.stderr.strip() or output_text or f"exit code {proc.returncode}"
-        )
+        err_msg = None
+        if not ok:
+            diagnostic = TerminalDiagnostic.classify(terminal_error or proc.stderr or proc.stdout)
+            refresh_failed = err_kind == ErrorKind.AUTH_REQUIRED and diagnostic.refresh_failed
+            # Core persists its own classified reason. At the adapter boundary,
+            # retain the redacted terminal reason and the actionable refresh diagnosis.
+            terminal_reason = None
+            if terminal_error and not (proc.canceled or proc.timed_out or proc.output_incomplete or refresh_failed):
+                terminal_reason = " ".join(redact_secrets(terminal_error).split())[:300]
+            err_msg = metadata.get("parse_error") or terminal_reason or classified_error_message(
+                self.name, err_kind, refresh_failed=refresh_failed,
+            )
 
         return RunResult(
             provider=self.name,

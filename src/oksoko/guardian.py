@@ -88,6 +88,8 @@ def inspect_project(
             })
         if task["status"] == TaskStatus.NEEDS_REVIEW.value:
             findings.append({"kind": "needs_review", "task_id": task_id})
+        if task["status"] == TaskStatus.BLOCKED.value:
+            findings.append({"kind": "blocked", "task_id": task_id})
         if (task["worktree_path"] and task["status"] not in (TaskStatus.LEASED.value, TaskStatus.RUNNING.value)
                 and Path(task["worktree_path"]).is_dir()):
             findings.append({

@@ -1,6 +1,7 @@
 # Claude Quota from the Official Status Line (ROADMAP v0.2 item 2)
 
-Status: design only, no code yet. Researched 2026-11-30.
+> Status (2026-12-11). Implemented on Linux and macOS. This note records the 2026-11-30 design. See [current setup and freshness](../USAGE.md#optional-claude-subscription-quota).
+
 Goal: when Oksoko routes, Claude should have real `5h` and `7d` percentages instead of `unknown`. The data comes only from the documented Claude Code status-line input.
 
 ## 1. What the official documentation says
@@ -47,7 +48,7 @@ The helper is a stdlib-only entry point: `python3 -m oksoko claude-statusline --
 The reader overrides the base `probe_quota_for`. Discovery keeps priority: no binary → `OFFLINE`, not logged in → `AUTH_REQUIRED`, and `paid_api` billing → no subscription telemetry. After that:
 1. Read `<state_dir>/telemetry/claude/<auth_profile>.json` with a size cap. Reject symlinks, files not owned by the user, and group- or world-writable files. If the file is missing or unparseable, return `UNKNOWN` with source `claude_statusline:missing`.
 2. Validate the schema: numbers must be finite with `0 <= used <= 100`, `resets_at` must be an integer, and `auth_profile` must equal the profile being probed. Any violation gives `UNKNOWN` (`claude_statusline:invalid`). Values are never clamped into range.
-3. Freshness: `age = now - written_at`. If `age < -60 s`, report clock skew and return `UNKNOWN`. If `age > ttl`, return `UNKNOWN` (`claude_statusline:stale`). The default TTL is 300 s and can be configured from 60 to 1800 s. Stale data is **never** treated as available, because the same pool is also spent from claude.ai, other machines and headless runs that the status line does not see.
+3. Freshness: `age = now - written_at`. If `age < -60 s`, report clock skew and return `UNKNOWN`. If `age > ttl`, return `UNKNOWN` (`claude_statusline:stale`). The original design used 300 s. The current default is 1800 s, with a configurable range of 60 to 1800 s. Stale data is **never** treated as available, because the same pool is also spent from claude.ai, other machines and headless runs that the status line does not see.
 4. Per-window rules: if `resets_at <= now`, drop that window, matching what Claude Code does. Usage after a reset is unknown, not 0. Otherwise create `QuotaWindow(name="5h"|"7d", remaining_pct=100-used, used=used, unit="percent", reset_at=<ISO from epoch>)`.
 5. Build the `QuotaSnapshot` with `observed_at=written_at` (the time it was observed, not the time it was read), `ttl_seconds = ttl - age`, `source="claude_statusline"`, `quota_model=SUBSCRIPTION`, `quota_pool` from the profile, and `auth_profile` and `account_scope` set to the profile.
 6. Confidence:

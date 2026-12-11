@@ -182,7 +182,7 @@ class OpenCodeOutputTests(unittest.TestCase):
             {"type": "tool_use", "part": {"type": "tool", "text": "tool transcript"}},
             {"type": "reasoning", "part": {"type": "reasoning", "text": "private reasoning"}},
             {"type": "part", "part": {"type": "text", "text": token[12:] + "\nDone."}},
-            {"type": "step_finish", "part": {"type": "step-finish"}},
+            {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}},
         )
         observer = self.adapter.stdout_observer()
         raw = events.encode()
@@ -222,7 +222,10 @@ class OpenCodeOutputTests(unittest.TestCase):
     def test_redacts_before_output_truncation_and_rejects_invalid_or_oversized_transcripts(self):
         token = "ghp_" + "A" * 36
         observer = self.adapter.stdout_observer()
-        observer.feed(self.jsonl({"type": "text", "text": "Answer: " + token}))
+        observer.feed(self.jsonl(
+            {"type": "text", "text": "Answer: " + token},
+            {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}},
+        ))
         self.assertEqual(observer.result(), (True, None))
         self.assertEqual(observer.output_summary(12).text, "Answer: [RED" + OUTPUT_TRUNCATION_MARKER)
 

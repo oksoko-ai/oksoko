@@ -378,7 +378,7 @@ class AdapterReleaseInvariants(unittest.TestCase):
 
         paid = replace(adapter.discover(), billing=BillingEvidence("paid_api", "Synthetic paid session"))
         with patch.object(adapter, "discover", return_value=paid):
-            with self.assertRaisesRegex(PolicyViolationError, "paid API or Console"):
+            with self.assertRaisesRegex(PolicyViolationError, "reported paid usage"):
                 delegate(PermissionScope.CHAT_ONLY)
         self.assertFalse(dispatched())
         with self.assertRaisesRegex(PolicyViolationError, "workspace_write"):

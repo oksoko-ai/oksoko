@@ -167,7 +167,7 @@ class ConversationTests(unittest.TestCase):
         service = self.service()
         chat = service.create_chat()
         outcome = SimpleNamespace(
-            task=SimpleNamespace(status=TaskStatus.SUCCEEDED, error_kind=ErrorKind.NONE),
+            task=SimpleNamespace(task_id="fixture-task", status=TaskStatus.SUCCEEDED, error_kind=ErrorKind.NONE),
             director_provider="codex",
             final_message=None,
             final_output='{"type":"turn.completed","usage":{}}',

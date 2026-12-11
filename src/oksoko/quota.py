@@ -69,6 +69,8 @@ def _pool_readings(
 
 def _independent_seat_windows(left: QuotaSnapshot, right: QuotaSnapshot, now: datetime) -> bool:
     if (not left.seat_scope or not right.seat_scope or left.seat_scope == right.seat_scope
+            or left.availability not in (Availability.AVAILABLE, Availability.EXHAUSTED)
+            or right.availability not in (Availability.AVAILABLE, Availability.EXHAUSTED)
             or (left.has_provider_denial and not left.seat_scoped_denial)
             or (right.has_provider_denial and not right.seat_scoped_denial)
             or not left.is_fresh(now) or not right.is_fresh(now)):
@@ -128,6 +130,29 @@ def quota_pool_aliases(
     return {pool: root(pool) for pool in links}
 
 
+def stale_codex_seat_peers(
+    exhausted_pools: set[str], snapshots: dict[str, QuotaSnapshot], pools: dict[str, str],
+    now: datetime, agent_families: dict[str, str],
+) -> list[str]:
+    """Find stale Codex readings that may be masking independent seats."""
+    aliases = quota_pool_aliases(snapshots, pools, now, agent_families)
+    merged_exhausted = exhausted_pools.intersection(aliases.values())
+    accounts: dict[tuple[str, str], list[tuple[str, QuotaSnapshot]]] = {}
+    for name, snap in snapshots.items():
+        if (agent_families.get(name) != "codex" or not snap.seat_scope
+                or not (account := observed_account(snap)) or not _admission_observation(snap, now)):
+            continue
+        pool = pools.get(name) or snap.effective_quota_pool
+        shared = aliases.get(pool, pool)
+        if shared in merged_exhausted:
+            accounts.setdefault((shared, account), []).append((name, snap))
+    return sorted(
+        name for members in accounts.values()
+        if len({snap.seat_scope for _, snap in members}) > 1
+        for name, snap in members if not snap.is_fresh(now)
+    )
+
+
 def _codex_conflict_windows(
     snapshots: dict[str, QuotaSnapshot], now: datetime, visible_profiles: set[str],
 ) -> list[dict[str, Any]]:
@@ -179,6 +204,13 @@ def clock_skew_suspected(snapshots: list[QuotaSnapshot], now: datetime | None = 
                for snap in snapshots if (timestamp := parse_iso(snap.observed_at)) is not None)
 
 
+def _runtime_hold_reset(snapshot: QuotaSnapshot) -> datetime | None:
+    resets = [parse_iso(window.reset_at) for window in snapshot.windows if window.remaining_pct == 0]
+    if resets and all(reset is not None for reset in resets):
+        return max(reset for reset in resets if reset is not None)
+    return None
+
+
 def merge_quota_observation(
     current: QuotaSnapshot | None, probed: QuotaSnapshot, now: datetime,
 ) -> QuotaSnapshot:
@@ -190,6 +222,13 @@ def merge_quota_observation(
     probed = probed.statusline_at(now)
     if current is None:
         return probed
+    if (current.account_scope.startswith("codex:") and current.seat_scope
+            and not observed_account(probed)
+            and probed.availability in (Availability.UNKNOWN, Availability.OFFLINE, Availability.AUTH_REQUIRED)):
+        # A failed probe cannot separate this seat from its previously observed workspace.
+        # Without verified windows it also cannot establish seat independence.
+        probed = replace(probed, account_scope=current.account_scope, seat_scope=current.seat_scope, windows=(),
+                         auth_profile=probed.auth_profile or current.auth_profile)
     if current.source == "adapter_fault_isolated" and probed.source != "adapter_fault_isolated":
         # A probe fault carries no quota evidence; any working probe ends it, even one whose
         # passive reading predates the fault (otherwise the provider stays offline forever).
@@ -209,7 +248,8 @@ def merge_quota_observation(
             and not current.has_provider_denial and passive_probe
             and current.auth_profile == probed.auth_profile
             and current.effective_quota_pool == probed.effective_quota_pool
-            and (reset := current.earliest_reset_at()) is not None and reset <= now):
+            and not probed.has_provider_denial
+            and (reset := _runtime_hold_reset(current)) is not None and reset <= now):
         return probed
     current = current.statusline_at(now)
     current_observed = parse_iso(current.observed_at)
@@ -281,7 +321,13 @@ def merge_quota_observation(
             )
         elif current.source == "runtime_error_signal":
             if probed.source.startswith("codex_app_server:"):
-                affirmative = affirmative and probed.ordinary_usage_allowed is True
+                # Personal Codex plans report no permission flag, so an elapsed hold ends on a fresh reading.
+                reset = _runtime_hold_reset(current)
+                elapsed = identity == new_identity and reset is not None and reset <= observed <= now
+                personal = (probed.subscription_plan in ("free", "go", "plus", "pro")
+                            and probed.seat_scope is None)
+                affirmative = affirmative and (probed.ordinary_usage_allowed is True
+                                               or (elapsed and personal and probed.ordinary_usage_allowed is None))
         else:
             affirmative = affirmative and same_source
         return probed if affirmative else current

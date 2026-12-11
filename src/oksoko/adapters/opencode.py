@@ -21,9 +21,11 @@ from oksoko.adapters.base import (
     BoundedJsonObserver,
     RunRequest,
     RunResult,
+    TerminalDiagnostic,
     parse_json_terminal,
     prelaunch_denial_metadata,
     reported_usage_tokens,
+    run_bounded_json,
     run_probe_cmd,
 )
 from oksoko.billing import BillingEvidence
@@ -61,6 +63,8 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
     def _read_events(self, events: Iterable[dict[str, Any]]) -> tuple[bool, str | None]:
         text_parts: list[str] = []
         final_text = None
+        completed = False
+        step_text_start = 0
         session_id = None
         metadata: dict[str, Any] = {}
         for event in events:
@@ -80,19 +84,30 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 value = event.get("result")
                 if not isinstance(value, str):
                     value = event.get("text")
-                if isinstance(value, str):
-                    final_text = value
+                final_text = value if isinstance(value, str) and value.strip() else None
+                completed = final_text is not None
+                metadata.pop("usage_tokens", None)
                 if (tokens := reported_usage_tokens(event.get("usage"))) is not None:
                     metadata["usage_tokens"] = tokens
+            elif kind == "step_finish":
+                completed = (isinstance(part, dict) and part.get("type") == "step-finish"
+                             and part.get("reason") == "stop" and len(text_parts) > step_text_start)
+            elif kind in ("step_start", "tool_use") or (isinstance(part, dict) and part.get("type") == "tool"):
+                completed = False
+                final_text = None
+                step_text_start = len(text_parts)
+                metadata.pop("usage_tokens", None)
             elif kind in ("text", "part"):
                 if isinstance(part, dict) and part.get("type") == "text":
                     value = part.get("text")
                 else:
                     value = event.get("text") if kind == "text" and part is None else None
-                if isinstance(value, str) and value:
+                if isinstance(value, str) and value.strip():
+                    completed = False
+                    final_text = None
                     text_parts.append(value)
 
-        if final_text is None and not text_parts:
+        if not completed or (final_text is None and not text_parts):
             return False, None
         text = final_text if final_text is not None else "".join(text_parts)
         self._output = JsonTerminalOutput(redact_secrets(text), session_id, metadata)
@@ -181,11 +196,14 @@ class OpenCodeAdapter(BaseAdapter):
         lines = output.splitlines()
         return tuple(sorted({line for line in lines if _FREE_MODEL.fullmatch(line)}))
 
-    def validate_model_selection(self, model: str | None, effort: str | None) -> None:
+    def validate_model_selection(self, model: str | None, effort: str | None, *, probe: bool = True) -> None:
         if model in (None, "default") or self._access_probe is not None or effort is not None:
-            return super().validate_model_selection(model, effort)
-        if model not in self.discover_free_models():
+            return super().validate_model_selection(model, effort, probe=probe)
+        if not probe or model not in self.discover_free_models():
             raise ValueError("OpenCode requires a listed free model")
+
+    def validate_passive_model_selection(self, model: str | None, effort: str | None) -> None:
+        self.validate_model_selection(model, effort, probe=False)
 
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -348,8 +366,10 @@ class OpenCodeAdapter(BaseAdapter):
     def stdout_observer(self) -> OpenCodeStreamObserver:
         return OpenCodeStreamObserver()
 
-    def parse_output(self, proc: ProcessResult) -> RunResult:
-        result = parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
+    def parse_output(self, proc: ProcessResult, *, stderr_diagnostic: TerminalDiagnostic | None = None) -> RunResult:
+        result = parse_json_terminal(
+            proc, self.name, observer_factory=self.stdout_observer, stderr_diagnostic=stderr_diagnostic,
+        )
         if not result.ok:
             return replace(result, output_text="", provider_session_id=None, raw_metadata={})
         return replace(
@@ -434,8 +454,8 @@ class OpenCodeAdapter(BaseAdapter):
             check_billing(current)
 
         try:
-            proc = runner.run(
-                argv,
+            proc, stderr = run_bounded_json(
+                runner, argv,
                 cwd=request.working_dir,
                 timeout_seconds=request.timeout_seconds,
                 prepared_env=env,
@@ -444,12 +464,11 @@ class OpenCodeAdapter(BaseAdapter):
                 is_canceled_fn=is_canceled_fn,
                 log_name=request.log_name,
                 stdout_observer=self.stdout_observer(),
-                retain_raw_output=False,
                 launch_check=verify_launch,
             )
         except _LaunchDenied as exc:
             return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
-        result = self.parse_output(proc)
+        result = self.parse_output(proc, stderr_diagnostic=stderr)
         if result.ok and on_output_chunk is not None and result.output_text:
             on_output_chunk("stdout", result.output_text)
         return result

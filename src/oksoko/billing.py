@@ -44,6 +44,7 @@ class BillingEvidence:
     account: str | None = None
     account_evidence: str | None = None
     profile_only: bool = False
+    transient: bool = False
 
     def for_executable(self, binary_path: str | None, version: str | None) -> BillingEvidence:
         if not self.account_evidence or not binary_path or not version:
@@ -215,7 +216,7 @@ def claude_billing(status: dict[str, Any]) -> BillingEvidence:
 def valid_ack(evidence: BillingEvidence, profile: AgentProfile | None, ack: dict[str, str] | None,
               now: datetime | None = None) -> bool:
     binding = evidence.binding(profile)
-    if evidence.mode != "unknown" or not binding or not ack or ack.get("binding") != binding:
+    if evidence.transient or evidence.mode != "unknown" or not binding or not ack or ack.get("binding") != binding:
         return False
     try:
         issued = parse_iso(ack["confirmed_at"])

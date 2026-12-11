@@ -29,13 +29,14 @@ from typing import Any
 
 from oksoko.adapters.context import NativeContext, ProviderContextError, ProviderSettingsOverrideError
 from oksoko.billing import BillingEvidence
-from oksoko.config import load_global_config, save_global_config
-from oksoko.conversation import is_conversation_project
+from oksoko.config import load_global_config, update_global_config
+from oksoko.conversation import PROJECT_ID, is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
-from oksoko.models import AgentProfile, RoutingPolicy, WorkspaceType
+from oksoko.models import AgentProfile, ProjectRecord, RoutingPolicy, WorkspaceType
 from oksoko.platform import UnsafePathError, find_executable_on_path, get_platform
 from oksoko.security import sanitize_persisted_text
+from oksoko.store import LeaseConflictError, ProjectApprovalChanged, ProjectIdentityError
 from oksoko.work_folders import FolderError, WorkFolders
 
 PLAN_VERSION = 1
@@ -388,9 +389,12 @@ class OnboardingService:
         denial = self.engine._billing_denial(name, acks, evidence=check.evidence)
         return denial[0] if denial else None
 
-    @staticmethod
-    def _profile_digest(profile: AgentProfile) -> str:
-        return hashlib.sha256(_canonical(profile.to_dict())).hexdigest()
+    def _profile_digest(self, profile: AgentProfile) -> str:
+        data = profile.to_dict()
+        adapter = self.engine.registry.get(profile.profile_id)
+        if adapter is not None and adapter.config_root is not None:
+            data["config_root"] = str(adapter.config_root)
+        return hashlib.sha256(_canonical(data)).hexdigest()
 
     def _discover(self, name: str, profile: AgentProfile) -> Verification:
         checked_at = time.monotonic()
@@ -451,15 +455,27 @@ class OnboardingService:
                           installed=current.installed if current else None)
         return result
 
-    def verify_signin(self, provider: str, profile: str | None) -> bool:
+    def verify_signin(self, provider: str, profile: str | None) -> dict[str, Any]:
         name = profile or provider
         with self._verification_lock:
             registered = self.engine.registry.get_profile(name)
             if registered is None or registered.agent != provider:
-                return False
+                return {"signed_in": False, "admitted": False, "code": "unknown_profile"}
             check = self._discover(name, registered)
             self._verified = {**self._verified, name: check}
-            return check.reason is None and check.authenticated is True
+            self._save_verified_cache()
+            config = load_global_config(self.engine.paths)
+            reason = self._verification_reason(name, registered, check, config.billing_acks)
+            if reason is None and check.evidence is not None:
+                policy = RoutingPolicy(config.routing_policy)
+                if not policy.allows_billing_class(
+                        self.engine._provider_billing_class(name, None, evidence=check.evidence)):
+                    reason = "routing_policy"
+                elif name not in config.allowed_providers:
+                    reason = "not_allowed"
+            return {"signed_in": check.authenticated is True,
+                    "admitted": reason is None and check.authenticated is True,
+                    "code": reason or ("verified" if check.authenticated is True else "sign_in_required")}
 
     def forget_verification(self, name: str) -> None:
         with self._verification_lock:
@@ -477,14 +493,24 @@ class OnboardingService:
             return check.evidence.binding(profile)
         return None
 
-    def status(self, *, include_discovery: bool = False) -> dict[str, Any]:
+    def routing_evidence(self, names: list[str], acks: dict[str, dict[str, str]]) -> dict[str, BillingEvidence]:
+        verified = self._verified
+        return {
+            name: check.evidence
+            for name in names
+            if (check := verified.get(name)) is not None and check.evidence is not None
+            and self._verification_reason(name, self.engine.registry.get_profile(name), check, acks) is None
+        }
+
+    def status(self, *, include_discovery: bool = False, project: ProjectRecord | None = None) -> dict[str, Any]:
         from oksoko.cli import _setup_check
 
         config = load_global_config(self.engine.paths)
-        policy = RoutingPolicy(config.routing_policy)
-        names = list(dict.fromkeys([*self.engine.registry.names(), *config.allowed_providers]))
+        allowed = project.allowed_providers if project is not None else config.allowed_providers
+        policy = RoutingPolicy(project.routing_policy if project is not None else config.routing_policy)
+        names = list(dict.fromkeys([*self.engine.registry.names(), *allowed]))
         verified = self._verified
-        providers = [self._provider(name, policy, config.allowed_providers, verified.get(name), config.billing_acks,
+        providers = [self._provider(name, policy, allowed, verified.get(name), config.billing_acks,
                                     include_discovery=include_discovery)
                      for name in names if PROVIDER_NAME.fullmatch(name)]
         workspaces = self._workspaces()
@@ -492,7 +518,7 @@ class OnboardingService:
             "setup_check": _setup_check(),
             "optional_provider_discovery": discover_optional_providers(),
             "providers": providers,
-            "allowed_providers": [_text(name) for name in config.allowed_providers],
+            "allowed_providers": [_text(name) for name in allowed],
             "routing_policy": policy.value,
             "routing_policies": [item.value for item in RoutingPolicy],
             "workspace_types": [item.value for item in WorkspaceType],
@@ -521,7 +547,7 @@ class OnboardingService:
             profiles[name] = profile
         return profiles
 
-    def verify(self, data: Any) -> dict[str, Any]:
+    def verify(self, data: Any, *, project: ProjectRecord | None = None) -> dict[str, Any]:
         started = time.monotonic()
         deadline = started + VERIFICATION_TIMEOUT
         if not isinstance(data, dict) or not {"providers"} <= data.keys() <= {"providers", "request_id"}:
@@ -543,7 +569,8 @@ class OnboardingService:
 
         def timed_out() -> dict[str, Any]:
             return respond("timed_out", [
-                {"name": name, "admitted": False, "reason": "verification_timeout"} for name in names
+                {"name": name, "authenticated": None, "admitted": False, "routing_allowed": False,
+                 "reason": "verification_timeout"} for name in names
             ])
 
         if not self._verification_lock.acquire(timeout=max(0, deadline - time.monotonic())):
@@ -576,13 +603,20 @@ class OnboardingService:
             if time.monotonic() >= deadline:
                 return None
             stage = "admission"
-            acks = load_global_config(self.engine.paths).billing_acks
+            config = load_global_config(self.engine.paths)
+            policy = RoutingPolicy(project.routing_policy if project is not None else config.routing_policy)
+            allowed = project.allowed_providers if project is not None else config.allowed_providers
             results = []
             for name, check in checks.items():
                 if time.monotonic() >= deadline:
                     return None
-                reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
-                results.append({"name": name, "admitted": reason is None, "reason": reason})
+                result = self._provider(name, policy, allowed, check, config.billing_acks,
+                                        include_discovery=True)
+                results.append({"name": name, "agent": result["agent"], "installed": result["installed"],
+                                "authenticated": result["authenticated"],
+                                "admitted": result["admitted"],
+                                "routing_allowed": result["admitted"] and result["allowed"],
+                                "reason": result["reason"]})
             current = time.monotonic()
             if current >= deadline:
                 return None
@@ -650,8 +684,34 @@ class OnboardingService:
         return {"providers": list(providers), "routing_policy": policy,
                 "workspace": workspace, "integration_preview": preview}
 
-    def _build(self, data: Any) -> dict[str, Any]:
-        request = self._request(data)
+    def _build(self, data: Any, *, include_workspace_state: bool = False) -> dict[str, Any]:
+        self.engine.refresh_config()
+        project = None
+        if isinstance(data, dict) and data.keys() == {"project_id", "add_provider"}:
+            project_id = data["project_id"]
+            if not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
+                raise OnboardingError(400, "error.invalid_project")
+            self._provider_names([data["add_provider"]])
+            project = self.engine.store.get_project(project_id)
+            if project is None or is_conversation_project(project.canonical_path, self.engine.paths):
+                raise OnboardingError(404, "error.project_removed")
+            if self.folders is None:
+                raise OnboardingError(503, "error.work_history")
+            try:
+                folder = Path(project.canonical_path).relative_to(self.folders.root)
+            except ValueError:
+                raise OnboardingError(409, "error.invalid_project") from None
+            request = self._request({"providers": [data["add_provider"]], "routing_policy": project.routing_policy,
+                                     "workspace": {"folder": folder.as_posix(),
+                                                   "workspace_type": project.workspace_type.value}})
+        else:
+            request = self._request(data)
+        allowed_after = list(request["providers"])
+        if project is not None:
+            addition = data["add_provider"]
+            allowed_after = list(project.allowed_providers)
+            if addition not in allowed_after:
+                allowed_after.append(addition)
         engine = self.engine
         config = load_global_config(engine.paths)
         policy = RoutingPolicy(request["routing_policy"])
@@ -668,6 +728,8 @@ class OnboardingService:
             binding = self.folders.bind(request["workspace"]["folder"])
             path = (self.folders.root / binding["path"]).resolve()
             existing = engine.store.get_project_by_path(path)
+            if project is not None and existing != project:
+                raise OnboardingError(409, "error.onboarding_stale")
             if existing is not None and is_conversation_project(existing.canonical_path, engine.paths):
                 raise OnboardingError(400, "error.onboarding_request")
             workspace = {
@@ -678,12 +740,7 @@ class OnboardingService:
                 "protected_source": bool(engine.project_overlaps_installed_source(path)),
             }
             if existing is not None:
-                project_state = {
-                    "project_id": existing.project_id,
-                    "allowed_providers": list(existing.allowed_providers),
-                    "routing_policy": existing.routing_policy,
-                    "workspace_type": existing.workspace_type.value,
-                }
+                project_state = engine.store.project_approval_state(existing)
             if workspace["protected_source"]:
                 blockers.append({"provider": None, "reason": "protected_source"})
             folder_identity = binding["identity"]
@@ -694,18 +751,22 @@ class OnboardingService:
             "target": "workspace" if workspace else "global",
             "allowed_providers": {
                 "before": project_state["allowed_providers"] if project_state else list(config.allowed_providers),
-                "after": list(request["providers"]),
+                "after": allowed_after,
             },
             "routing_policy": {
                 "before": project_state["routing_policy"] if project_state else config.routing_policy,
                 "after": policy.value,
+            },
+            "hard_quota_threshold_pct": {
+                "before": config.hard_quota_threshold_pct,
+                "after": config.hard_quota_threshold_pct,
             },
             # Native CLI configuration is never written by onboarding.
             "native_provider_configs": "unchanged",
         }
         plan: dict[str, Any] = {
             "version": PLAN_VERSION,
-            "request": request,
+            "request": dict(data) if project is not None else request,
             "providers": providers,
             "blockers": blockers,
             "workspace": workspace,
@@ -718,6 +779,7 @@ class OnboardingService:
         state = {
             "global_allowed": list(config.allowed_providers),
             "global_policy": config.routing_policy,
+            "global_hard_quota_threshold_pct": config.hard_quota_threshold_pct,
             "acks": {name: config.billing_acks.get(name) for name in request["providers"]},
             "verification": {name: (check.checked_at, check.binding)
                              for name in request["providers"] if (check := verified.get(name)) is not None},
@@ -727,11 +789,13 @@ class OnboardingService:
         material = {"plan": {key: plan[key] for key in ("version", "request", "providers", "blockers",
                                                           "workspace", "changes")}, "state": state}
         plan["digest"] = hashlib.sha256(_canonical(material)).hexdigest()
+        if include_workspace_state and workspace is not None:
+            plan["_approved_workspace"] = (folder_identity, project_state)
         return plan
 
-    def plan(self, data: Any) -> dict[str, Any]:
+    def plan(self, data: Any, *, include_workspace_state: bool = False) -> dict[str, Any]:
         try:
-            return self._build(data)
+            return self._build(data, include_workspace_state=include_workspace_state)
         except FolderError as exc:
             raise OnboardingFolderError(str(exc)) from None
 
@@ -745,7 +809,14 @@ class OnboardingService:
             return self._complete(data)
 
     def _approved_plan(self, data: dict[str, Any]) -> dict[str, Any]:
-        plan = self.plan(data["plan"])
+        try:
+            plan = self.plan(data["plan"], include_workspace_state=True)
+        except (OnboardingFolderError, ProjectIdentityError, LeaseConflictError):
+            raise OnboardingError(409, "error.onboarding_stale") from None
+        except OnboardingError as exc:
+            if str(exc) == "error.project_removed":
+                raise OnboardingError(409, "error.onboarding_stale") from None
+            raise
         if plan["blockers"]:
             raise OnboardingError(409, "error.onboarding_blocked")
         if not hmac.compare_digest(plan["digest"], data["digest"]):
@@ -754,7 +825,9 @@ class OnboardingService:
 
     def _complete(self, data: dict[str, Any]) -> dict[str, Any]:
         plan = self._approved_plan(data)
-        for name, profile in self._profiles(plan["request"]["providers"]).items():
+        request = plan["request"]
+        checked_names = [request["add_provider"]] if "add_provider" in request else request["providers"]
+        for name, profile in self._profiles(checked_names).items():
             check = self._discover(name, profile)
             acks = load_global_config(self.engine.paths).billing_acks
             reason = self._verification_reason(name, self.engine.registry.get_profile(name), check, acks)
@@ -764,37 +837,50 @@ class OnboardingService:
                 raise OnboardingError(409, key)
         # Revalidate settings, cached context and expiry after the native checks.
         plan = self._approved_plan(data)
-        request = plan["request"]
+        providers = plan["changes"]["allowed_providers"]["after"]
+        policy = plan["changes"]["routing_policy"]["after"]
         engine = self.engine
         result: dict[str, Any] = {"digest": plan["digest"], "native_provider_configs": "unchanged"}
         if plan["workspace"] is not None:
             assert self.folders is not None
             path = self.folders.root / plan["workspace"]["folder"]
-            project = engine.init_project(
-                path, allowed_providers=list(request["providers"]),
-                workspace_type=WorkspaceType(plan["workspace"]["workspace_type"]),
-            )
-            if project.routing_policy != request["routing_policy"]:
-                project = engine.update_project_config(path, routing_policy=request["routing_policy"])
+            config = engine.refresh_config()
+            try:
+                project = engine.store.register_project(
+                    path, allowed_providers=list(providers), routing_policy=policy,
+                    workspace_type=WorkspaceType(plan["workspace"]["workspace_type"]),
+                    auto_failover=config.auto_failover, auto_resume=config.auto_resume_default,
+                    quota_reserves=config.quota_reserves, approved_workspace=plan["_approved_workspace"],
+                )
+            except (ProjectApprovalChanged, ProjectIdentityError, LeaseConflictError):
+                raise OnboardingError(409, "error.onboarding_stale") from None
             result["workspace"] = {"project_id": project.project_id, "name": _text(project.name),
                                    "workspace_type": project.workspace_type.value}
             project_id = project.project_id
         else:
-            config = load_global_config(engine.paths)
-            config.allowed_providers = list(request["providers"])
-            config.routing_policy = request["routing_policy"]
-            save_global_config(engine.paths, config)
-            engine.config.allowed_providers = list(request["providers"])
-            engine.config.routing_policy = request["routing_policy"]
+            expected_allowed = plan["changes"]["allowed_providers"]["before"]
+            expected_policy = plan["changes"]["routing_policy"]["before"]
+            expected_threshold = plan["changes"]["hard_quota_threshold_pct"]["before"]
+
+            def apply_approved(config):
+                if (config.allowed_providers != expected_allowed or config.routing_policy != expected_policy
+                        or config.hard_quota_threshold_pct != expected_threshold):
+                    raise OnboardingError(409, "error.onboarding_changed")
+                config.allowed_providers = list(providers)
+                config.routing_policy = policy
+                return config
+
+            config = update_global_config(engine.paths, apply_approved)
+            engine.config = engine.router.config = config
             project_id = None
         engine.store.append_event(
             "onboarding.completed", "oksoko.web",
             {"digest": plan["digest"], "target": plan["changes"]["target"],
-             "allowed_providers": list(request["providers"]), "routing_policy": request["routing_policy"]},
+             "allowed_providers": list(providers), "routing_policy": policy},
             project_id=project_id,
         )
-        result.update({"allowed_providers": list(request["providers"]),
-                       "routing_policy": request["routing_policy"]})
+        result.update({"allowed_providers": list(providers),
+                       "routing_policy": policy})
         return result
 
 

@@ -329,7 +329,7 @@ class ProviderTests(unittest.TestCase):
         chunks.assert_called_once_with("stdout", result.output_text)
 
     @unittest.skipIf(os.name == "nt", "POSIX private-file fixture")
-    def test_kimi_default_oauth_checks_local_file_without_claiming_billing(self):
+    def test_kimi_default_probe_recognizes_local_oauth_without_admitting_it(self):
         # Keep keys for the HTTP tests out of the CLI environment.
         os.environ.pop("DEEPSEEK_API_KEY")
         os.environ.pop("GEMINI_API_KEY")
@@ -345,13 +345,14 @@ class ProviderTests(unittest.TestCase):
             patch("oksoko.adapters.kimi.run_probe_cmd", return_value=(0, "kimi, version 0.23.5", KEY)) as probe,
         ):
             found = adapter.discover()
-            self.assertTrue(found.authenticated)
+            self.assertIs(found.authenticated, True)
             self.assertFalse(found.healthy)
             self.assertEqual(found.billing.mode, "unknown")
+            self.assertIsNone(found.billing.account_evidence)
             self.assertEqual(probe.call_args.args[0], [self.kimi_binary, "--version"])
             self.assertNotIn(KEY, repr(found))
             path.rename(directory / "credentials.json")
-            self.assertTrue(adapter.discover().authenticated)
+            self.assertIs(adapter.discover().authenticated, True)
             (directory / "credentials.json").chmod(0o644)
             self.assertIsNone(adapter.discover().authenticated)
             (directory / "credentials.json").chmod(0o600)
@@ -361,7 +362,9 @@ class ProviderTests(unittest.TestCase):
             nested = directory / "credentials"
             nested.mkdir(mode=0o755)
             (directory / "credentials.json").rename(nested / "kimi-code.json")
-            self.assertTrue(adapter.discover().authenticated)
+            found = adapter.discover()
+            self.assertIs(found.authenticated, True)
+            self.assertFalse(found.healthy)
             runner = Mock()
             for env_key in ("KIMI_API_KEY", "MOONSHOT_API_KEY", "OPENAI_API_KEY"):
                 with patch.dict(os.environ, {env_key: KEY}):
@@ -382,6 +385,7 @@ class ProviderTests(unittest.TestCase):
         def run(argv, **kwargs):
             kwargs["launch_check"]()
             self.assertFalse(kwargs["retain_raw_output"])
+            self.assertIsNotNone(kwargs["on_start"])
             return ProcessResult(
                 0, '{"role":"assistant","content":"result\\naccess_token=private-fixture-secret"}\n'
                    '{"type":"session.resume_hint","session_id":"private-session"}',

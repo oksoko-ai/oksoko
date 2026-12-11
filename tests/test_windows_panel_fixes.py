@@ -137,9 +137,11 @@ class TestProviderInstaller(unittest.TestCase):
             installer.start("claude", confirmed=False)
         self.assertEqual(refused.exception.status, 400)
         self.assertEqual(self.calls, [])
-        self.assertEqual(installer.start("claude", confirmed=True)["state"], "running")
-        self.release.set()
-        status = self.wait_done(installer, "claude")
+        with patch("oksoko.provider_install._verify_provider_cli", return_value=True) as verify:
+            self.assertEqual(installer.start("claude", confirmed=True)["state"], "running")
+            self.release.set()
+            status = self.wait_done(installer, "claude")
+        verify.assert_called_once_with("claude")
         self.assertEqual((status["state"], status["exit_code"]), ("succeeded", 0))
         self.assertEqual(self.calls, [winget_argv("claude", r"C:\WinGet\winget.exe")])
         self.assertEqual(self.calls[0][1:5], ["install", "--id", "Anthropic.ClaudeCode", "--exact"])
@@ -226,20 +228,19 @@ class TestPanelCopy(unittest.TestCase):
         copy = (STATIC / "i18n.js").read_text(encoding="utf-8")
         self.assertIn("installCli(ctx, agent)", agents)
         for key in ("addAccount:", "addAccountHint:", "missingProjectRoot:", "installConfirm:", "install_failed:",
-                    "notAllowed:", "agentDescNotAllowed:", "openRouting:"):
+                    "notAllowed:", "agentDescNotAllowed:", "allowRouting:"):
             self.assertIn(key, copy)
 
     def test_verified_profile_outside_routing_is_not_called_a_settings_conflict(self) -> None:
         agents = (STATIC / "views" / "agents.js").read_text(encoding="utf-8")
-        not_allowed = agents.index('agent.admitted && !agent.reason) return ["notAllowed"')
-        self.assertLess(not_allowed, agents.index('if (agent.state === "blocked") return ["conflict"'))
-        self.assertIn('href: "#/settings?tab=routing"}, t("openRouting")', agents)
+        self.assertIn('if (agent.reason === "settings_override") return ["conflict", "warn"]', agents)
+        self.assertRegex(agents, r'agent\.admitted && !agent\.reason\)\) \{\s+return \["notAllowed", "info"\]')
+        self.assertIn('copper(t("allowRouting", {name: agentLabel(agent)})', agents)
+        self.assertIn('reviewRouting(ctx, plan)', agents)
 
     def test_card_refresh_also_reads_quota(self) -> None:
         agents = (STATIC / "views" / "agents.js").read_text(encoding="utf-8")
-        verify = agents.index('await post("/api/onboarding/verify", {providers: [agent.id]});\n      await post("/api/quota", {})')
-        self.assertGreater(verify, 0)
-        self.assertIn("problem.status !== 409", agents)
+        self.assertIn('await post("/api/onboarding/verify", {providers: [agent.id], refresh_quota: true, ...scope})', agents)
 
     def test_plan_approval_says_it_is_still_working(self) -> None:
         projects = (STATIC / "views" / "projects.js").read_text(encoding="utf-8")

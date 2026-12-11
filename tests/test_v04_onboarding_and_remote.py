@@ -30,13 +30,19 @@ from oksoko.core import OksokoEngine
 from oksoko.models import WorkspaceType, utc_now_iso
 from oksoko.observability import EVENT_CATALOG
 from oksoko.onboarding import VERIFICATION_TTL
-from oksoko.panel_i18n import check_catalogs, get_catalog
+from oksoko.panel_i18n import check_catalogs, get_catalog, translate
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler, validate_remote_origin
 from oksoko.work import WorkService
 
 ROOT = Path(__file__).resolve().parents[1]
 STATUS, VERIFY, PLAN, COMPLETE = (f"/api/onboarding/{action}" for action in ("status", "verify", "plan", "complete"))
 REMOTE = "https://oksoko-box.tail12345.ts.net"
+
+
+def verification_timeout(name):
+    return {"name": name, "authenticated": None, "admitted": False, "routing_allowed": False,
+            "reason": "verification_timeout", "next_action": "verify",
+            "message": translate("en", "signin.verification_timeout")}
 
 
 class PanelHarness(unittest.TestCase):
@@ -284,7 +290,11 @@ class OnboardingTests(PanelHarness):
             self.assertEqual(self.request("GET", STATUS)[0], 200)
             self.assertEqual(self.plan(body)["blockers"], [{"provider": "pending", "reason": "billing_unverified"}])
             discovery.assert_not_called()
-            self.assertEqual(self.verify("pending"), [{"name": "pending", "admitted": True, "reason": None}])
+            self.assertEqual(self.verify("pending"), [{
+                "name": "pending", "agent": "fake-pending", "installed": True, "authenticated": True,
+                "admitted": True, "routing_allowed": False, "reason": None, "next_action": "allow_routing",
+                "message": translate("en", "signin.not_allowed"),
+            }])
             discovery.assert_called_once_with()
             plan = self.plan(body)
             self.assertEqual(plan["blockers"], [])
@@ -333,11 +343,12 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(report["status"], "refused")
         self.assertGreaterEqual(report["elapsed_ms"], 0)
         self.assertEqual(report["providers"], [
-            {"name": "unverified", "admitted": False, "reason": "billing_unverified"},
+            {"name": "unverified", "agent": "fake-unverified", "installed": True, "authenticated": True,
+             "admitted": False, "routing_allowed": False, "reason": "billing_unverified"},
         ])
         self.assertEqual(self.snapshot(), before)
 
-    def test_verification_reports_correlated_outcome_without_changing_legacy_response(self):
+    def test_verification_reports_consistent_admission_with_and_without_request_id(self):
         body = {"providers": ["fixture", "unverified"]}
         before = self.snapshot()
         with (patch.object(self.engine, "discover_onboarding_billing",
@@ -350,8 +361,12 @@ class OnboardingTests(PanelHarness):
             discover.assert_not_called()
 
             results = {"providers": [
-                {"name": "fixture", "admitted": True, "reason": None},
-                {"name": "unverified", "admitted": False, "reason": "billing_unverified"},
+                {"name": "fixture", "agent": "fake-fixture", "installed": True, "authenticated": True,
+                 "admitted": True, "routing_allowed": False, "reason": None, "next_action": "allow_routing",
+                 "message": translate("en", "signin.not_allowed")},
+                {"name": "unverified", "agent": "fake-unverified", "installed": True, "authenticated": True,
+                 "admitted": False, "routing_allowed": False, "reason": "billing_unverified",
+                 "next_action": "confirm_billing", "message": translate("en", "signin.billing_unverified")},
             ]}
             code, payload, _ = self.request("POST", VERIFY, body)
             self.assertEqual((code, payload), (200, results))
@@ -392,7 +407,7 @@ class OnboardingTests(PanelHarness):
             code, payload, _ = self.request("POST", VERIFY, {"providers": names, "request_id": "batch"})
         self.assertEqual((code, payload), (200, {
             "request_id": "batch", "status": "timed_out", "stage": "discovery", "elapsed_ms": 1500,
-            "providers": [{"name": name, "admitted": False, "reason": "verification_timeout"} for name in names],
+            "providers": [verification_timeout(name) for name in names],
         }))
         self.assertEqual([call.args for call in discovery.call_args_list], [(name,) for name in names[:2]])
         self.assertEqual(self.server.onboarding._verified, {})
@@ -413,7 +428,7 @@ class OnboardingTests(PanelHarness):
             return discover(name)
 
         names = ["fixture", "pending"]
-        results = [{"name": name, "admitted": False, "reason": "verification_timeout"} for name in names]
+        results = [verification_timeout(name) for name in names]
         before = self.snapshot()
         with (patch("oksoko.onboarding.VERIFICATION_TIMEOUT", 0.25),
               patch.object(self.engine, "discover_onboarding_billing", side_effect=probe) as discovery):
@@ -465,7 +480,7 @@ class OnboardingTests(PanelHarness):
             code, payload, _ = self.request("POST", VERIFY, body)
         self.assertEqual((code, payload), (200, {
             "request_id": body["request_id"], "status": "timed_out", "stage": "admission", "elapsed_ms": 1000,
-            "providers": [{"name": "fixture", "admitted": False, "reason": "verification_timeout"}],
+            "providers": [verification_timeout("fixture")],
         }))
         self.assertEqual(service._verified, {})
 

@@ -24,21 +24,44 @@ async function request(path, {method = "GET", body, key, probe = false, onProgre
   if (method !== "GET" && csrf) headers["X-Oksoko-CSRF"] = csrf;
   if (onProgress) headers.Accept = "application/x-ndjson";
 
-  const response = await fetch(path, {
-    method, headers, credentials: "same-origin", redirect: "error",
-    body: body === undefined ? undefined : JSON.stringify(body), signal: owner.signal,
-  });
-  if (response.ok && onProgress) return readDemoStream(response, onProgress);
-  const payload = await response.json().catch(() => ({}));
-  owner.signal.throwIfAborted();
-  if (!response.ok) {
-    if (response.status === 401 && !probe) endSession(true);
-    const error = new Error(payload.error || t("error"));
-    error.status = response.status;
-    error.retryable = payload.retryable === true;
-    throw error;
+  const timeout = onProgress ? null : new AbortController();
+  const cancel = () => timeout?.abort(owner.signal.reason);
+  owner.signal.addEventListener("abort", cancel, {once: true});
+  const timer = timeout && setTimeout(() => timeout.abort(), 120000);
+  try {
+    const response = await fetch(path, {
+      method, headers, credentials: "same-origin", redirect: "error",
+      body: body === undefined ? undefined : JSON.stringify(body), signal: timeout?.signal ?? owner.signal,
+    });
+    if (response.ok && onProgress) return readDemoStream(response, onProgress);
+    const payload = await response.json().catch(problem => {
+      if (problem.name === "SyntaxError" && !response.ok) return {};
+      throw problem;
+    }) ?? {};
+    owner.signal.throwIfAborted();
+    if (!response.ok) {
+      if (response.status === 401 && !probe) endSession(true);
+      const gateway = [502, 503, 504].includes(response.status);
+      const error = new Error(payload.error || t(gateway ? "connectionLost" : "error"));
+      error.status = response.status;
+      error.code = payload.code;
+      error.retryable = payload.retryable === true;
+      if (response.status === 503 && payload.code === "busy") {
+        error.retryAfter = Number(response.headers.get("Retry-After")) || 2;
+        error.retryAt = Date.now() + error.retryAfter * 1000;
+      }
+      throw error;
+    }
+    return payload;
+  } catch (problem) {
+    if (timeout?.signal.aborted && !owner.signal.aborted) throw new Error(t("requestTimeout"));
+    if (problem instanceof TypeError) throw new Error(t("connectionLost"));
+    if (problem instanceof SyntaxError) throw new Error(t("error"));
+    throw problem;
+  } finally {
+    clearTimeout(timer);
+    owner.signal.removeEventListener("abort", cancel);
   }
-  return payload;
 }
 
 async function readDemoStream(response, onProgress) {

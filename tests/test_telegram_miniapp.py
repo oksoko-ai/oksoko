@@ -259,7 +259,8 @@ class MiniAppServerTests(unittest.TestCase):
         self.assertEqual(payload["jobs"][0]["status"], "running")
         self.assertEqual(payload["jobs"][0]["agent"], "codex-2")
         self.assertEqual(payload["jobs"][0]["scope"], "workspace_write")
-        self.assertEqual(payload["jobs"][0]["task_id"], "tsk-run")
+        # Internal task IDs stay on the server
+        self.assertNotIn("task_id", payload["jobs"][0])
         # Secret in job text is redacted
         self.assertNotIn("ghp_", payload["jobs"][2]["text"])
         # Per-project queue

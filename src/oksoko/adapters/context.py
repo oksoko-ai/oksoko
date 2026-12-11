@@ -115,6 +115,18 @@ _IDENTITY_HOME_PATHS = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
 _XDG_PATHS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
 
 
+def has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
+    if not marker.exists():
+        return False
+    if not ignore_empty or marker.is_symlink() or not marker.is_dir():
+        return True
+    try:
+        # Managed runtimes can expose empty mount placeholders in an ancestor.
+        return next(marker.iterdir(), None) is not None
+    except OSError:
+        return True
+
+
 def _stamp(path: Path, *, identity_only: bool = False) -> tuple[int, ...] | None:
     try:
         info = path.lstat()
@@ -331,7 +343,7 @@ def inspect_provider_project_paths(
             for name in (".agent", ".agents", ".gemini", ".agy", ".antigravity", ".mcp.json"):
                 candidate = path / name
                 tag = _stamp(candidate)
-                if tag is not None and (at_project or not _is_inert_empty_dir(candidate)):
+                if tag is not None and (at_project or name == ".mcp.json" or not _is_inert_empty_dir(candidate)):
                     raise _blocked_project_path(candidate)
                 record(candidate, tag)
         return

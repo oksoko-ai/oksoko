@@ -6,6 +6,7 @@ import {svgIcon} from "../icons.js";
 import {qr} from "../qr.js";
 import {store} from "../store.js";
 import {reviewRouting} from "./projects.js";
+import {agentLabel} from "./agents.js";
 
 function general(ctx) {
   const error = errorBox();
@@ -15,11 +16,12 @@ function general(ctx) {
     h("option", {value: "simple"}, t("simple")), h("option", {value: "expert"}, t("expert")));
   const save = primary(t("save"), null, {type: "submit"});
   const lock = button(t("lock"), () => void run(lock, error, ctx.lock));
+  const setup = ctx.reopenSetup && button(t("setup"), () => void run(setup, error, ctx.reopenSetup));
   return h("form", {class: "card settings-form", onsubmit: event => {
     event.preventDefault();
     void run(save, error, () => ctx.preferences({lang: lang.value, mode: mode.value}));
   }}, field(t("language"), lang), field(t("mode"), mode),
-  h("div", {class: "row"}, save, lock, button(t("tryDemo"), showDemo)), error);
+  h("div", {class: "row"}, save, lock, ctx.themeToggle?.(), setup, button(t("tryDemo"), showDemo)), error);
 }
 
 function telegram(ctx) {
@@ -56,7 +58,7 @@ function telegram(ctx) {
             await refreshStatus();
             void ctx.refresh();
           }));
-          return h("div", {class: "row between"}, h("span", null, member.label || member.slot), removeBtn);
+          return h("div", {class: "row between"}, h("span", null, member.label || (locale.mode === "expert" ? member.slot : t("telegramMember"))), removeBtn);
         }))
       : h("p", {class: "muted"}, t("telegramNotConnected"));
 
@@ -74,7 +76,7 @@ function telegram(ctx) {
     };
 
     const svcControls = h("div", {class: "row"},
-      pill(`${t("telegramService")}: ${svc.state || t("unknown")}`, svcTone),
+      pill(`${t("telegramService")}: ${t("telegramState_" + svc.state)}`, svcTone),
       !svc.active && svcAction(t("telegramStartBot"), "start"),
       svc.active && svc.state !== "external" && svcAction(t("telegramStopBot"), "stop"),
       svc.active && svc.state !== "external" && svcAction(t("telegramRestartBot"), "restart"));
@@ -85,7 +87,8 @@ function telegram(ctx) {
         pill(t(data.configured ? "telegramConnected" : "telegramNotConnected"), data.configured ? "ok" : "neutral")),
       membersList,
       h("div", {class: "row"}, sendTest),
-      svcControls);
+      svcControls,
+      svc.detail && h("p", {class: "muted"}, svc.detail));
     startPairBtn.disabled = !botReady;
   }
 
@@ -294,15 +297,21 @@ function routing(ctx) {
   void get("/api/onboarding/status").then(data => {
     if (!content.isConnected) return;
     const policy = h("select", {value: data.routing_policy},
-      data.routing_policies.map(value => h("option", {value}, value)));
+      data.routing_policies.map(value => h("option", {value}, t("policy_" + value))));
     const providers = data.providers.map(provider => {
       const input = h("input", {type: "checkbox", value: provider.name, checked: data.allowed_providers.includes(provider.name)});
-      return [input, h("label", {class: "row"}, input, provider.name)];
+      const agent = ctx.agents?.()?.find(item => item.id === provider.name);
+      return [input, h("label", {class: "row"}, input, agentLabel(agent ?? {id: provider.name}))];
     });
+    const verified = h("ul", {class: "stack tight", "aria-live": "polite"});
     const verify = button(t("verify"), () => void run(verify, error, async () => {
+      verified.replaceChildren();
       const selected = providers.filter(([input]) => input.checked).map(([input]) => input.value);
-      const result = await post("/api/onboarding/verify", {providers: selected});
-      ctx.toast(t(result.providers.every(item => item.admitted) ? "verified" : "blockedPlan"));
+      const result = await post("/api/onboarding/verify", {providers: selected, refresh_quota: true});
+      verified.replaceChildren(...result.providers.map(item => h("li", null,
+        agentLabel(ctx.agents?.()?.find(agent => agent.id === item.name) ?? {id: item.name}),
+        " · ", item.message || t(item.admitted ? "verified" : "blockedPlan"))));
+      await ctx.refresh();
     }));
     const review = primary(t("reviewPlan"), () => void run(review, error, async () => {
       const selected = providers.filter(([input]) => input.checked).map(([input]) => input.value);
@@ -316,7 +325,7 @@ function routing(ctx) {
         || h("p", {class: "muted"}, t("noProjects")),
       field(t("policy"), policy),
       h("fieldset", {class: "card"}, h("legend", null, t("providers")), providers.map(([, label]) => label)),
-      h("div", {class: "row"}, verify, review), error);
+      h("div", {class: "row"}, verify, review), verified, error);
   }).catch(problem => {
     if (problem.name !== "AbortError") content.replaceChildren(h("p", {class: "error"}, problem.message));
   });
@@ -794,8 +803,14 @@ export function mountSettings(ctx) {
   let active;
   let tabScope;
   ctx.signal.addEventListener("abort", () => tabScope?.abort(), {once: true});
-  const navigation = h("div", {class: "row tab-actions"}, tabNames.map(name =>
-    button(t(name), () => { location.hash = "#/settings?tab=" + name; }, {"aria-pressed": "false"})));
+  const buttons = new Map(tabNames.map(name => [name,
+    button(t(name), () => { location.hash = "#/settings?tab=" + name; }, {"aria-pressed": "false"})]));
+  const common = ["general", "telegram", "routing", "devices"];
+  const advancedNames = tabNames.filter(name => !common.includes(name));
+  const advanced = h("details", null, h("summary", null, t("advanced")),
+    h("div", {class: "row tab-actions"}, advancedNames.map(name => buttons.get(name))));
+  const navigation = h("div", {class: "row tab-actions"},
+    (locale.mode === "expert" ? tabNames : common).map(name => buttons.get(name)));
   function activateFromLocation() {
     const query = location.hash.split("?")[1] || "";
     const requested = new URLSearchParams(query).get("tab");
@@ -805,10 +820,12 @@ export function mountSettings(ctx) {
     active = name;
     tabScope?.abort();
     tabScope = new AbortController();
-    for (const item of navigation.children) item.setAttribute("aria-pressed", String(item === navigation.children[index]));
+    for (const [tab, item] of buttons) item.setAttribute("aria-pressed", String(tab === name));
+    if (advancedNames.includes(name)) advanced.open = true;
     content.replaceChildren(tabs[name]({...ctx, signal: tabScope.signal}));
   }
-  ctx.stage.append(h("section", {class: "view"}, h("h1", null, t("settings")), navigation, content));
+  ctx.stage.append(h("section", {class: "view"}, h("h1", null, t("settings")), navigation,
+    locale.mode === "simple" && advanced, content));
   window.addEventListener("hashchange", activateFromLocation, {signal: ctx.signal});
   activateFromLocation();
   return {};

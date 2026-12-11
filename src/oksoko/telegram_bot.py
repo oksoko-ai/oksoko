@@ -3,7 +3,7 @@
 The bot is only an interface. Every job is a child ``oksoko --project <p> --json run``
 process, so routing, quota, leases, checkpoints and redaction stay in the engine.
 
-Security model (docs/design/TELEGRAM_MULTI_JOB_CONTROL.md section 5):
+Security model (docs/archive/TELEGRAM_MULTI_JOB_CONTROL.md section 5):
 - outbound long polling only, standard library ``urllib``;
 - commands require an allowlisted user in a private chat;
 - buttons carry opaque single-use ids that expire;
@@ -30,9 +30,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterable, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
@@ -50,15 +50,24 @@ API_ROOT = "https://api.telegram.org"
 POLL_TIMEOUT = 10
 CALLBACK_TTL_SECONDS = 24 * 3600
 JOB_TIMEOUT_SECONDS = 1800
+# A job may legitimately run a director and a worker, each up to the time limit, plus failovers.
+STUCK_AFTER_SECONDS = 2 * JOB_TIMEOUT_SECONDS + 300
+PROGRESS_FIRST_SECONDS = 600
+PROGRESS_EVERY_SECONDS = 1200
+PAUSED_CHECK_SECONDS = 60.0
+MAX_NOTIFY_ATTEMPTS = 5
+MAX_REASON = 300
 MAX_CONCURRENT_JOBS = 2
 MAX_TEXT = 3500
 MAX_REQUEST = 2000
-MAX_ANSWER = 8000
+# Preserve the complete bounded engine output for notification retries and Mini App readers.
+MAX_ANSWER = 262_144
 MAX_MESSAGE_PARTS = 4
 MAX_THREAD_CONTEXT = 16000
 MAX_THREAD_DEPTH = 4
 FOLLOW_UP_WINDOW_SECONDS = 6 * 3600
 MAX_READ = 64 * 1024
+MAX_RESULT_READ = 2 * 1024 * 1024
 MAX_DIFF_FILES = 64
 MAX_DIFF_LINES = 2000
 MAX_LOG = 1024 * 1024
@@ -98,6 +107,10 @@ _EXCLUDED_PATHS = re.compile(r"excluded paths: \[([^\]\n]*)\]")
 _PROVIDER_ALIASES = {"codex": "openai", "claude": "anthropic"}
 _LOCAL_LINK = re.compile(r"""\[[^\]\n]*\]\(<?((?:file://|/)[^)>\n]+)>?\)""")
 _ABSOLUTE_PATH = re.compile(r"""(?<![\w/:])(?:file://[^\s`"'<>()[\]]*|/(?!/)[^\s`"'<>()[\]]+)""")
+_WINDOWS_PATH = re.compile(r"""(?<![\w/\\])(?:[A-Za-z]:[\\/]|\\\\[^\s\\/]+\\)[^\s`"'<>()[\]|?*]+""")
+_QUOTED_WINDOWS_PATH = re.compile("|".join(
+    rf"""(?<={quote})(?:[A-Za-z]:[\\/]|\\\\[^\s\\/]+\\)[^{quote}<>|?*\n]+(?={quote})""" for quote in "\"'`"
+))
 _FILE_MENTION = re.compile(rf"{_LOCAL_LINK.pattern}|`([^`\n]+)`|({_ABSOLUTE_PATH.pattern})")
 _LINE_SUFFIX = re.compile(r":\d+(?::\d+)?$")
 _RESTORE_CONFLICT = re.compile(
@@ -125,14 +138,39 @@ MESSAGES_TR: dict[str, str] = {
     "queued": "#{job} sırada ({project}). Önündeki iş bitince başlayacak.",
     "started": "#{job} başladı ({project}).",
     "succeeded": "#{job} bitti ✅ ({project})\n\n{output}",
-    "needs_review": "#{job} inceleme gerektiriyor ⚠️ ({project})\n\n{output}",
+    "needs_review": "#{job} inceleme gerektiriyor ⚠️ ({project})\n\nNeden: {output}",
+    "review_risk": "\n\nBelirsiz sonuç. Önce sunucuda işi incele. Yeniden çalıştırmak aynı değişikliği iki kez yapabilir.",
     "failed": "#{job} başarısız ❌ ({project})\n\n{output}",
+    "failed_reason": "#{job} başlayamadı ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
+    "failed_after_run": "#{job} çalıştı ancak başarısız oldu ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
+    "failed_next": ("Ne yapmalı: Yeniden dene düğmesine bas. Yine olursa isteği daha basit yaz "
+                    "veya sunucuda `oksoko logs` çalıştır."),
+    "failed_next_start": "Yeniden dene düğmesine bas; yine olursa sunucuda `oksoko logs` çalıştır.",
+    "next_step_start": "Yeniden dene düğmesine bas; yine olursa sunucuda `oksoko logs` çalıştır.",
+    "btn_retry": "Yeniden dene",
+    "rerun_risk": "Bu isteği yeniden çalıştırmak aynı değişiklikleri veya dış etkileri iki kez oluşturabilir. Önce önceki işin durumunu incele.",
+    "rerun_unknown": "Önceki işin durumu şu an okunamadı. Biraz sonra yeniden bas.",
+    "btn_confirm_rerun": "Riski anladım · yeniden çalıştır",
+    "generic_error": "Bu işlemde beklenmeyen bir hata oldu. Tekrar dene.",
+    "not_delivered": "#{job} bitti ama sonucu gönderemedim. 'durum' yaz.",
+    "still_running": "#{job} hâlâ çalışıyor ({minutes} dk) · ajan: {agent}. Durdurmak için: #{job} dur",
+    "stop_which": "Hangisini durdurayım?",
+    "stop_none": "Çalışan iş yok.",
+    "btn_stop_job": "#{job} · {project} durdur",
+    "miniapp_failed": "İşlerim paneli açılamadı (port {port} dolu). Bot çalışmaya devam ediyor.",
+    "pairing_invalid": "Eşleştirme kodu geçersiz veya süresi doldu. Panelden yeni kod al.",
+    "project_changed": "Proje klasörü değişti. Projeyi sunucuda yeniden kaydet (`oksoko init`).",
+    "launch_failed": "İş süreci başlatılamadı.",
+    "resumed_result": "Kota yenilenince sunucuda tamamlandı. Ayrıntı için sunucuda `oksoko trace {task}`.",
+    "answer_truncated": "(Cevabın devamı kısaltıldı. Tamamı için sunucuda `oksoko logs`.)",
     "canceled": "#{job} durduruldu ({project}).",
     "stopping": "#{job} durduruluyor…",
     "no_jobs": "Şu an çalışan veya bekleyen iş yok.",
     "status_header": "İşler:",
     "status_line": "#{job} · {project} · {state}",
-    "expired": "Bu düğmenin süresi dolmuş ya da zaten kullanılmış.",
+    "status_line_timed": "#{job} · {project} · {state} · {minutes} dk · ajan: {agent}",
+    "technical_detail": "Teknik ayrıntı: {output}",
+    "expired": "Bu düğme geçersiz. İsteğini yeniden yaz.",
     "file_gone": "Dosya artık bulunamıyor.",
     "file_too_large": "Dosya 50 MB sınırını aşıyor.",
     "file_empty": "Dosya boş.",
@@ -181,12 +219,14 @@ MESSAGES_TR: dict[str, str] = {
     "diff_empty": "Dosya içeriklerinde gösterilecek metin farkı yok.",
     "diff_skipped": "{path}: dosya büyük, ikili veya güvenli olarak okunamadı.",
     "diff_truncated": "… (değişikliğin devamı gösterilmedi)",
-    "paused_quota": "#{job} kotanın yenilenmesini bekliyor ({project}).",
+    "paused_quota": ("#{job} kota doldu, duraklatıldı ({project}) · sıfırlanma: {reset}. Kendiliğinden devam etmez. "
+                      "Kota yenilenince isteği tekrar gönder ya da 'Başka hesapla' seç."),
     "btn_switch": "Başka hesapla yeni iş seçenekleri",
     "btn_quota_job": "#{job} · kota seçenekleri",
     "btn_fresh": "Onayla · baştan yeni iş",
     "btn_wait": "Reset'i bekle",
-    "quota_waiting": "#{job} kota yenilenene kadar beklemede.",
+    "quota_waiting": ("#{job} beklemede. Kendiliğinden devam etmez: kota yenilenince isteği tekrar gönder. "
+                      "Sunucuda devam ettirilirse sonucu buraya gönderirim."),
     "quota_no_account": "Aynı sağlayıcıda kullanılabilir kotası doğrulanmış başka bir hesap yok. #{job} beklemede.",
     "quota_cancel_failed": "#{job} durdurulamadı. Yeni iş başlatılmadı.",
     "quota_changed": "#{job} için kota duraklaması veya seçilen hesap doğrulanamadı. Durumdan tekrar kontrol et.",
@@ -201,7 +241,7 @@ MESSAGES_TR: dict[str, str] = {
     "quota_fresh_exists": "#{original} için onaylanan yeni iş: #{job}.",
     "quota_worker": "işçi",
     "quota_director": "yönetici",
-    "orphan_review": "Çalışmanın sonucu doğrulanamadı. Yeniden başlatmadan önce motor kaydını incele.",
+    "orphan_review": "Sonuç doğrulanamadı. Sunucuda `oksoko logs` ile işin durumunu incele.",
     "state_staging_attachment": "ek dosya hazırlanıyor",
     "state_queued": "sırada",
     "state_running": "çalışıyor",
@@ -218,6 +258,13 @@ MESSAGES_TR: dict[str, str] = {
     "setup_dismissed": "Kurulum iptal edildi; hiçbir şey kaydedilmedi.",
     "setup_saved": "Kaydedildi: {path} (izin 0600). Botu başlatmak için: oksoko bot run",
     "setup_timeout": "Süre doldu, mesaj gelmedi. Kurulumu tekrar çalıştır.",
+    "setup_skipped": "Bu mesajı atladım, bekliyorum…",
+    "setup_token_rejected": "Token reddedildi. BotFather'dan yeni token al.",
+    "run_no_user": "Onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştır veya panelden eşleştir.",
+    "bot_running": "Bot çalışıyor (pid {pid}), kullanıcı: {users}, Mini App: {miniapp}",
+    "bot_not_running": "Bot çalışmıyor, kullanıcı: {users}, Mini App: {miniapp}",
+    "bot_not_configured": "Bot kurulu değil: onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştır.",
+    "miniapp_off": "kapalı",
     "thread_reply": "↩️ Panel sohbetine eklendi.\n\n{output}",
     "thread_status_header": "Panel sohbetindeki işler:",
     "thread_status_line": "{title} · {state}",
@@ -238,13 +285,70 @@ _PANEL_STATES = {
 
 _STATUS_WORDS = ("durum", "isler", "ne durumda", "/status")
 _HELP_WORDS = ("/start", "/help", "yardim")
-_STOP_RE = re.compile(r"^#?(\d+)\s+(dur|durdur|iptal)$")
+_STOP_RE = re.compile(
+    r"^#?(\d+)\s+(?:dur|durdur|iptal|stop)$|^/?(?:stop|iptal|dur|durdur|cancel)\s+#?(\d+)$",
+)
+_STOP_BARE = ("dur", "durdur", "iptal", "stop", "cancel")
 _THREAD_CANCEL_WORDS = ("dur", "durdur", "iptal", "/cancel", "/stop")
 _ACTIVE = ("staging_attachment", "queued", "running")
 
 
 def msg(key: str, **values: Any) -> str:
     return MESSAGES_TR[key].format(**values)
+
+
+_ENGINE_REASON_TR = {
+    "quota_exhausted": "Ajanın kotası bitti.",
+    "paid_api": "Ajan ücretli faturalandırma kullanacaktı; Oksoko işi durdurdu.",
+    "auth_required": "Ajan için yeniden oturum açmanız gerekiyor.",
+    "network_error": "Ajan hizmetine ulaşılamadı.",
+    "timeout": "Ajan çok uzun sürdü ve durduruldu.",
+    "tool_error": "Ajanın araçlarından biri hata verdi.",
+    "not_started": "Ajan başlatılamadı.",
+    "process_error": "Ajan hatayla durdu.",
+}
+
+
+_ENGINE_NEXT_STEP_TR = {
+    "quota_exhausted": "Kotanın yenilenmesini bekle veya başka bir ajan seç.",
+    "paid_api": "Panelde bu ajanın ücret ayarını kontrol et veya başka bir ajan seç.",
+    "network_error": "İnternet bağlantısını kontrol edip yeniden dene.",
+    "timeout": "İsteği daha küçük parçalara bölüp yeniden dene.",
+}
+
+
+def _telegram_engine_reason(reason: str, provider: str | None = None) -> tuple[str, str]:
+    """Return Turkish guidance for known engine reasons and bounded detail for unknown ones."""
+    value = safe_text(reason, MAX_REASON)
+    key = value.strip().lower().removeprefix("err_")
+    if key in _ENGINE_REASON_TR:
+        detail = _ENGINE_REASON_TR[key]
+    else:
+        detail = "Teknik ayrıntı: " + (value or "Bilinmeyen hata")
+    next_step = _ENGINE_NEXT_STEP_TR.get(key)
+    if key == "auth_required" or next_step is None and "sign in" in value.lower():
+        next_step = {
+            "codex": "Codex oturumunu yenileyip doğrulamayı tekrar çalıştır.",
+            "claude": "Claude oturumunu yenileyip doğrulamayı tekrar çalıştır.",
+            "agy": "Antigravity oturumunu yenileyip doğrulamayı tekrar çalıştır.",
+            "grok": "X hesabını kontrol edip Grok doğrulamasını tekrar çalıştır.",
+            "kimi": "Kimi hesabını kontrol edip doğrulamayı tekrar çalıştır.",
+        }.get((provider or "").partition("-")[0], "Ajanın hesabında yeniden oturum açıp tekrar dene.")
+    next_step = next_step or "Yeniden dene. Yine olursa isteği daha basit yaz veya başka bir ajan seç."
+    return detail, next_step
+
+
+def _update_sender(update: Any) -> int | None:
+    if not isinstance(update, dict):
+        return None
+    for key in ("callback_query", "message"):
+        item = update.get(key)
+        if not isinstance(item, dict):
+            continue
+        sender = item.get("from")
+        if isinstance(sender, dict) and type(sender.get("id")) is int:
+            return sender["id"]
+    return None
 
 
 class BotError(RuntimeError):
@@ -357,22 +461,38 @@ def read_bounded(path: Path, limit: int = MAX_READ, *, tail: bool = False) -> st
         return ""
 
 
-def _shorten_paths(text: str, project_path: str) -> str:
-    root = Path(project_path)
+def _shorten_paths(text: str, project_path: str | None) -> str:
+    root = Path(project_path) if project_path else None
 
     def short(path: str) -> str:
         if path.startswith("file://"):
             path = unquote(path.removeprefix("file://").removeprefix("localhost"))
         path = Path(os.path.normpath(path))
-        return str(path.relative_to(root)) if path.is_relative_to(root) else path.name
+        return str(path.relative_to(root)) if root is not None and path.is_relative_to(root) else path.name
 
     text = _LOCAL_LINK.sub(lambda match: short(match[1]), text)
+
+    def replace_windows(match: re.Match[str]) -> str:
+        path = match[0].rstrip(".,;:!?")
+        windows = PureWindowsPath(path)
+        base = PureWindowsPath(project_path) if project_path else None
+        shown = (str(windows.relative_to(base)) if base is not None and windows.is_relative_to(base)
+                 else windows.name)
+        return shown + match[0][len(path):]
+
+    text = _QUOTED_WINDOWS_PATH.sub(replace_windows, text)
+    text = _WINDOWS_PATH.sub(replace_windows, text)
 
     def replace(match: re.Match[str]) -> str:
         path = match[0].rstrip(".,;:!?")
         return short(path) + match[0][len(path):]
 
     return _ABSOLUTE_PATH.sub(replace, text)
+
+
+def _unreviewed_worker(task: dict[str, Any]) -> bool:
+    """A worker of a failed job may have made changes that nobody has checked."""
+    return any(child.get("status") in ("needs_review", "leased", "running") for child in task.get("children") or [])
 
 
 def _split_message(text: str, limit: int = MAX_TEXT, max_parts: int = MAX_MESSAGE_PARTS) -> list[str]:
@@ -387,6 +507,9 @@ def _split_message(text: str, limit: int = MAX_TEXT, max_parts: int = MAX_MESSAG
             cut = limit
         parts.append(rest[:cut].rstrip())
         rest = rest[cut:].lstrip("\n")
+    if len(rest) > limit:
+        notice = "\n\n" + msg("answer_truncated")
+        rest = rest[:max(0, limit - len(notice))].rstrip() + notice
     parts.append(rest)
     return parts
 
@@ -663,6 +786,7 @@ class BotStore:
     def _init_schema(self) -> None:
         self.conn.executescript(
             """
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -679,6 +803,9 @@ class BotStore:
                 PRIMARY KEY (chat_id, message_id));
             CREATE TABLE IF NOT EXISTS rejected_deliverables (
                 job_id INTEGER NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY (job_id, task_id));
+            CREATE TABLE IF NOT EXISTS notified_deliverables (
+                job_id INTEGER NOT NULL, task_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+                PRIMARY KEY (job_id, task_id, manifest_digest));
             """
         )
         columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(jobs)")}
@@ -701,7 +828,25 @@ class BotStore:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN fresh_from_job INTEGER")
         if "quota_binding" not in columns:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN quota_binding TEXT")
+        # Failure reason shown to the owner (never an "answer" to continue from) and result delivery retries.
+        if "reason" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN reason TEXT")
+        if "notify_pending" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN notify_pending INTEGER NOT NULL DEFAULT 0")
+        if "notify_chunk" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN notify_chunk INTEGER NOT NULL DEFAULT 0")
+        if "notify_attempts" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN notify_attempts INTEGER NOT NULL DEFAULT 0")
+        if "notify_outcome" in columns:
+            self.conn.execute("UPDATE jobs SET notify_outcome=NULL WHERE notify_outcome IS NOT NULL")
+        if "notify_after" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN notify_after REAL NOT NULL DEFAULT 0")
+        if "retry_eligible" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN retry_eligible INTEGER NOT NULL DEFAULT 0")
+        if "assigned_agent" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN assigned_agent TEXT")
         self.conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS jobs_fresh_from ON jobs(fresh_from_job)")
+        self.conn.commit()
 
     def get(self, key: str) -> str | None:
         row = self.conn.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
@@ -741,6 +886,13 @@ class BotStore:
         except BaseException:
             self.conn.execute("ROLLBACK")
             raise
+
+    def peek_callback(self, callback_id: str, chat_id: int, now: float) -> tuple[str, dict[str, Any]] | None:
+        """Read a usable button without claiming it."""
+        row = self.conn.execute("SELECT * FROM callbacks WHERE id=?", (callback_id,)).fetchone()
+        if row is None or row["used"] or row["expires_at"] < now or row["chat_id"] != chat_id:
+            return None
+        return row["action"], json.loads(row["payload"])
 
     def purge(self, now: float) -> None:
         self.conn.execute("DELETE FROM callbacks WHERE expires_at < ?", (now - CALLBACK_TTL_SECONDS,))
@@ -795,6 +947,15 @@ class BotStore:
         return self.conn.execute(
             "SELECT 1 FROM rejected_deliverables WHERE job_id=? AND task_id=?", (job_id, task_id)
         ).fetchone() is not None
+
+    def delivery_notified(self, job_id: int, task_id: str, digest: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM notified_deliverables WHERE job_id=? AND task_id=? AND manifest_digest=?",
+            (job_id, task_id, digest),
+        ).fetchone() is not None
+
+    def mark_delivery_notified(self, job_id: int, task_id: str, digest: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO notified_deliverables VALUES (?, ?, ?)", (job_id, task_id, digest))
 
     def job(self, job_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -852,7 +1013,8 @@ def default_launcher(argv: list[str], out_path: Path, err_path: Path) -> JobProc
     out_fd, err_fd = _private_file(out_path), _private_file(err_path)
     try:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out_fd, stderr=err_fd,
-                                start_new_session=True, close_fds=True, env=strip_free_tier_credentials())
+                                start_new_session=True, close_fds=True,
+                                env={**strip_free_tier_credentials(), "PYTHONIOENCODING": "utf-8:backslashreplace"})
     finally:
         os.close(out_fd)
         os.close(err_fd)
@@ -1058,6 +1220,7 @@ class Bot:
         self.inbox_dir = inbox_dir if inbox_dir is not None else work_dir.parent / "inbox"
         self.procs: dict[int, JobProcess] = {}
         self._last_reconcile: dict[int, float] = {}
+        self._progress_due: dict[int, float] = {}
         self._inbox_sweep_after = ""
         work_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.cleanup_inbox(self.clock(), remove_unknown=True)
@@ -1163,9 +1326,9 @@ class Bot:
             if is_pairing_command(text):
                 name = " ".join(value for key in ("first_name", "last_name")
                                 if isinstance(value := user.get(key), str))
-                if self.pairing_hook("private", sender, sender, text, name, user.get("username")):
-                    # This single fixed reply may go to an unapproved pairing candidate.
-                    self.api.call("sendMessage", chat_id=sender, text=PAIRING_PROMPT)
+                # These fixed replies may go to an unapproved pairing candidate.
+                accepted = self.pairing_hook("private", sender, sender, text, name, user.get("username"))
+                self.api.call("sendMessage", chat_id=sender, text=PAIRING_PROMPT if accepted else msg("pairing_invalid"))
                 return
         if not private or sender not in self.config.allowed_user_ids:
             self.log("ignored message from unauthorized user or non-private chat")
@@ -1294,9 +1457,27 @@ class Bot:
             return
         stop = _STOP_RE.match(norm)
         if stop:
-            self._stop_job(chat_id, int(stop.group(1)))
+            self._stop_job(chat_id, int(stop.group(1) or stop.group(2)))
+            return
+        if norm in _STOP_BARE:
+            self._stop_bare(chat_id)
             return
         self._on_request(chat_id, text, norm=norm, parent=parent)
+
+    def _stop_bare(self, chat_id: int) -> None:
+        """A bare "dur": stop the only active job, or ask which one."""
+        active = [job for job in self.store.jobs(_ACTIVE) if job["chat_id"] == chat_id]
+        if not active:
+            self.send(chat_id, msg("stop_none"))
+        elif len(active) == 1:
+            self._stop_job(chat_id, int(active[0]["id"]))
+        else:
+            card = self._new_card()
+            self.send(chat_id, msg("stop_which"), [
+                [self._button(card, msg("btn_stop_job", job=job["id"], project=job["project_name"]),
+                              "stop", {"job": job["id"]}, chat_id)]
+                for job in active[:8]
+            ])
 
     def _on_media(self, chat_id: int, message: dict[str, Any], *, parent: sqlite3.Row | None = None) -> None:
         attachment = _extract_attachment(message)
@@ -1402,9 +1583,9 @@ class Bot:
                     status="staging_attachment" if attachment is not None else "queued",
                     attachment=json.dumps(attachment) if attachment is not None else None,
                 ))
-            elif action == "rerun":
+            elif action == "rerun_confirm":
                 job = self.store.job(payload["job"])
-                if job is not None and job["chat_id"] == chat_id:
+                if job is not None and job["chat_id"] == chat_id and job["retry_eligible"]:
                     attachment = _parse_attachment(job["attachment"])
                     if job["attachment"] is not None and not self._attachment_file_present(attachment):
                         missing_attachment = True
@@ -1428,7 +1609,14 @@ class Bot:
                         parent_job=job["parent_job"], fresh_from_job=job["id"], quota_binding=json.dumps(payload),
                     ))
 
-        claimed = self.store.consume_callback(str(query.get("data") or ""), chat_id, self.clock(), on_claim)
+        callback_id = str(query.get("data") or "")
+        pending = self.store.peek_callback(callback_id, chat_id, self.clock())
+        if pending is not None and pending[0] in ("rerun", "rerun_confirm") and not self._recheck_rerun(
+                chat_id, pending[1]["job"]):
+            # Leave the button usable: nothing is known to be wrong yet.
+            self._quietly("answerCallbackQuery", callback_query_id=query_id, text=msg("rerun_unknown"))
+            return
+        claimed = self.store.consume_callback(callback_id, chat_id, self.clock(), on_claim)
         if claimed is not None and claimed[0] == "send_file":
             self._on_send_file(chat_id, query_id, claimed[1])
             return
@@ -1445,6 +1633,20 @@ class Bot:
         elif action == "pick":
             self._send_card(chat_id, Project(payload["name"], payload["path"]), payload["text"],
                             attachment=payload.get("attachment"), parent=self._parent_id(payload, chat_id))
+        elif action == "rerun":
+            job = self.store.job(payload["job"])
+            if job is None or job["chat_id"] != chat_id:
+                self.send(chat_id, msg("unknown_job", job=payload["job"]))
+            elif not job["retry_eligible"]:
+                self.send(chat_id, msg("orphan_review"))
+            elif job["attachment"] is not None and not self._attachment_file_present(
+                    _parse_attachment(job["attachment"])):
+                self.send(chat_id, msg("rerun_file_gone"))
+            else:
+                card = self._new_card()
+                confirm = self._button(card, msg("btn_confirm_rerun"), "rerun_confirm",
+                                       {"job": payload["job"]}, chat_id)
+                self.send(chat_id, msg("rerun_risk"), [[confirm]])
         elif action == "quota_fresh":
             fresh = self.store.fresh_job(payload["job"])
             if fresh is not None:
@@ -1459,8 +1661,8 @@ class Bot:
             job = self.store.job(job_id)
             if job is not None and job["status"] == "queued":
                 self.send(chat_id, msg("queued", job=job_id, project=job["project_name"]))
-        elif action == "rerun":
-            self.send(chat_id, msg("rerun_file_gone") if missing_attachment else msg("unknown_job", job=payload["job"]))
+        elif action == "rerun_confirm":
+            self.send(chat_id, msg("rerun_file_gone" if missing_attachment else "orphan_review"))
         elif action == "stop":
             self._stop_job(chat_id, int(payload["job"]))
         elif action in ("diff", "apply", "reject"):
@@ -1666,13 +1868,26 @@ class Bot:
         if not jobs:
             self.send(chat_id, msg("no_jobs"), web_app=self._miniapp_button(chat_id))
             return
-        lines = [msg("status_header")] + [
-            msg("status_line", job=j["id"], project=j["project_name"], state=msg(f"state_{j['status']}"))
-            for j in jobs]
+        lines = [msg("status_header")] + [self._status_line(j) for j in jobs]
         buttons = [[self._button(self._new_card(), msg("btn_quota_job", job=j["id"]), "switch",
                                  {"job": j["id"]}, chat_id)]
                    for j in jobs if j["status"] == "paused_quota"]
         self.send(chat_id, "\n".join(lines), buttons, web_app=self._miniapp_button(chat_id))
+
+    def _status_line(self, job: sqlite3.Row) -> str:
+        state = msg(f"state_{job['status']}")
+        if job["status"] == "running" and job["started_at"] is not None:
+            minutes = max(0, int((self.clock() - job["started_at"]) // 60))
+            return msg("status_line_timed", job=job["id"], project=job["project_name"], state=state,
+                       minutes=minutes, agent=self._job_agent(job))
+        return msg("status_line", job=job["id"], project=job["project_name"], state=state)
+
+    def _job_agent(self, job: sqlite3.Row) -> str:
+        task = self._task_lookup(job).get("task") or {}
+        assigned = task.get("assigned") or task.get("director")
+        if isinstance(assigned, str) and assigned != job["assigned_agent"]:
+            self.store.update_job(job["id"], assigned_agent=assigned)
+        return assigned or job["assigned_agent"] or job["agent"] or "otomatik"
 
     # ---- job lifecycle
     def _stop_job(self, chat_id: int, job_id: int) -> None:
@@ -1707,17 +1922,28 @@ class Bot:
         else:
             self.log(f"cancel of job {job['id']} failed; will retry")
 
-    def _task_lookup(self, job: sqlite3.Row, *, reconcile: bool = False) -> dict[str, Any]:
+    def _task_lookup(
+        self, job: sqlite3.Row, *, reconcile: bool = False, task_id: str | None = None,
+    ) -> dict[str, Any]:
+        expected = job["task_id"] or task_id
         flags = ["--reconcile"] if reconcile else []
+        if expected:
+            flags += ["--task-id", expected]
         result = self._cli_json(job, "task-status", job["idempotency_key"], *flags)
         task = result.get("task")
-        if task is not None and (task.get("role") != "director"
-                                 or (job["task_id"] and task.get("task_id") != job["task_id"])):
+        if task is None:
+            return {} if expected else result
+        if (not isinstance(task, dict) or task.get("role") != "director"
+                or not isinstance(task.get("task_id"), str) or not task["task_id"]
+                or (expected and task["task_id"] != expected)):
             return {}
         return result
 
     def _cli_json(self, job: sqlite3.Row, *args: str) -> dict[str, Any]:
-        result = self.cli(["--project", job["project_path"], "--json", *args])
+        try:
+            result = self.cli(["--project", job["project_path"], "--json", *args])
+        except (OSError, subprocess.SubprocessError):
+            return {}
         if result.returncode != 0:
             return {}
         try:
@@ -1737,21 +1963,24 @@ class Bot:
             return None
         return Path(directory), manifest, digest
 
-    def _send_deliveries(self, job: sqlite3.Row, outcome: dict[str, Any], *, answered: bool = False) -> None:
-        parent = job["task_id"]
+    def _send_deliveries(self, job: sqlite3.Row) -> None:
         chat_id = job["chat_id"]
-        task = self._task_lookup(job).get("task") if parent else None
-        workers = {child["task_id"] for child in (task or {}).get("children", [])
-                   if child.get("role") == "worker" and child.get("status") == "succeeded"}
-        if parent and outcome.get("task_id") == parent:
-            workers.update(worker["task_id"] for worker in outcome.get("worker_results", [])
-                           if worker.get("task_id") and worker.get("status") == "succeeded")
-        sent = False
+        task = self._task_lookup(job).get("task")
+        if task is None:
+            raise BotError("Delivery lookup unavailable")
+        workers = {child["task_id"] for child in task.get("children", [])
+                   if child.get("role") == "worker" and child.get("status") == "succeeded"
+                   and child.get("retained_delivery") is not False
+                   and not self.store.delivery_rejected(job["id"], child["task_id"])}
+        inspection_failed = False
         for task_id in sorted(workers):
             info = self._inspect_delivery(job, task_id)
-            if not info or self.store.delivery_rejected(job["id"], task_id):
+            if info is None:
+                inspection_failed = True
                 continue
             _, manifest, digest = info
+            if self.store.delivery_notified(job["id"], task_id, digest):
+                continue
             files = [str(relative) for _, relative in _delivery_paths(manifest)]
             card = self._new_card()
             payload = {"job": job["id"], "task": task_id, "digest": digest}
@@ -1760,11 +1989,15 @@ class Bot:
                 self._button(card, msg("btn_apply"), "apply", payload, chat_id),
                 self._button(card, msg("btn_reject"), "reject", payload, chat_id),
             ]])
-            if card_id is not None and job["answer"]:
+            if card_id is None:
+                raise BotError("Delivery message ID unavailable")
+            self.store.mark_delivery_notified(job["id"], task_id, digest)
+            if job["answer"]:
                 self.store.link_message(chat_id, card_id, job["id"])
-            sent = True
-        if not sent:
-            self.send(chat_id, msg("delivery_none" if answered else "delivery_missing", job=job["id"]))
+        if inspection_failed:
+            raise BotError("Delivery inspection unavailable")
+        if not workers:
+            self.send(chat_id, msg("delivery_none" if job["answer"] else "delivery_missing", job=job["id"]))
 
     def _on_delivery(self, chat_id: int, action: str, payload: dict[str, Any]) -> None:
         job_id, task_id = payload["job"], payload["task"]
@@ -1799,6 +2032,8 @@ class Bot:
             elif conflict:
                 # Restore errors already name a checkout-relative path using repr().
                 path = safe_text(conflict[2], scrub=(self.config.token,))
+                # The job succeeded and apply changed nothing, so a fresh run is safe to offer.
+                self.store.update_job(job_id, retry_eligible=1)
                 card = self._new_card()
                 self.send(chat_id, msg("delivery_conflict", job=job_id, path=path), [[
                     self._button(card, msg("btn_rerun"), "rerun", {"job": job_id}, chat_id),
@@ -1848,7 +2083,9 @@ class Bot:
         card = self._new_card()
         chat_id = job["chat_id"]
         payload = {"job": job["id"]}
-        self.send(chat_id, msg("paused_quota", job=job["id"], project=job["project_name"]), [[
+        task = self._task_lookup(job).get("task") or {}
+        reset = task.get("next_retry_at") or "unknown"
+        self.send(chat_id, msg("paused_quota", job=job["id"], project=job["project_name"], reset=reset), [[
             self._button(card, msg("btn_switch"), "switch", payload, chat_id),
             self._button(card, msg("btn_wait"), "wait", payload, chat_id),
         ]])
@@ -2015,21 +2252,25 @@ class Bot:
         self.store.cancel_jobs_outside_allowlist(self.config.allowed_user_ids, now)
         for job in self.store.jobs(["staging_attachment"]):
             self._prepare_attachment(job)
+        self._retry_notifications()
         for job in self.store.jobs(["running"]):
             proc = self.procs.get(job["id"])
             if proc is not None:
                 if proc.poll() is None:
-                    if job["stop_requested"] == 1:
-                        self._try_cancel(job)
+                    if not self._stop_stuck(job, proc, now):
+                        if job["stop_requested"] == 1:
+                            self._try_cancel(job)
+                        else:
+                            self._progress_note(job, now)
                     continue
                 self.procs.pop(job["id"], None)
-                outcome = self._read_outcome(job["id"])
-                if outcome.get("status") in ("canceled", "succeeded", "paused_quota", "needs_review", "blocked", "failed"):
-                    self._finish(job, outcome)
-                else:
-                    self._reconcile_orphan(job, now, process_exited=True)
+                self._reconcile_job(job, now, process_exited=True)
             else:
-                self._reconcile_orphan(job, now)
+                if job["stop_requested"] != 1:
+                    self._progress_note(job, now)
+                self._reconcile_job(job, now)
+        for job in self.store.jobs(["paused_quota"]):
+            self._reconcile_job(job, now, process_exited=True)
         running = self.store.jobs(["running"])
         busy = {j["project_path"] for j in running}
         slots = self.max_concurrent - len(running)
@@ -2042,6 +2283,81 @@ class Bot:
                 busy.add(job["project_path"])
                 slots -= 1
         self.cleanup_inbox(now, limit=INBOX_CLEANUP_BATCH)
+
+    def _progress_note(self, job: sqlite3.Row, now: float) -> None:
+        """One note after 10 minutes, then every 20, so a long job is never silent."""
+        started = job["started_at"]
+        if started is None:
+            return
+        due = self._progress_due.setdefault(job["id"], started + PROGRESS_FIRST_SECONDS)
+        if now < due:
+            return
+        self._progress_due[job["id"]] = now + PROGRESS_EVERY_SECONDS
+        self._quietly_send(job["chat_id"], msg("still_running", job=job["id"],
+                                                minutes=int((now - started) // 60), agent=self._job_agent(job)))
+
+    def _quietly_send(self, chat_id: int, text: str) -> None:
+        try:
+            self.send(chat_id, text)
+        except BotError as exc:
+            self.log(safe_text(f"notice failed: {exc}", scrub=(self.config.token,)))
+
+    def _stop_stuck(self, job: sqlite3.Row, proc: JobProcess, now: float) -> bool:
+        """Stop a child that outlived twice the job time limit plus a margin. True when it was stopped."""
+        started = job["started_at"]
+        if started is None or now - started <= STUCK_AFTER_SECONDS:
+            return False
+        self._try_cancel(job)
+        try:
+            stopped = get_platform().terminate_process_group(proc.pid)
+        except (OSError, PlatformUnsupportedError):
+            self.log(f"could not stop the process group of job {job['id']}")
+            stopped = False
+        if not stopped or proc.poll() is None:
+            # Keep the process handle and running slot until termination is verified.
+            return False
+        self.procs.pop(job["id"], None)
+        self._progress_due.pop(job["id"], None)
+        self._reconcile_job(job, now, process_exited=True)
+        return True
+
+    def _retry_notifications(self) -> None:
+        for job in self.store.conn.execute(
+                "SELECT * FROM jobs WHERE notify_pending=1 AND status!='running' AND notify_after<=? "
+                "ORDER BY id LIMIT 10", (self.clock(),)).fetchall():
+            self._notify_result(job)
+
+    def _notify_result(self, job: sqlite3.Row) -> None:
+        if job["chat_id"] not in self.config.allowed_user_ids:
+            self.store.update_job(job["id"], notify_pending=0)
+            return
+        state = job["status"]
+        write_result = state == "succeeded" and job["scope"] == "workspace_write"
+        attempts = job["notify_attempts"] + 1
+        try:
+            if state == "paused_quota":
+                self._send_quota_card(job)
+            else:
+                if not write_result or job["answer"]:
+                    self._send_result(job, state, job["answer"] or job["reason"] or "",
+                                      start_chunk=job["notify_chunk"])
+                if write_result:
+                    self._send_deliveries(job)
+        except BotError as exc:
+            self.log(safe_text(f"result delivery failed: {exc}", scrub=(self.config.token,)))
+            if attempts < MAX_NOTIFY_ATTEMPTS:
+                self.store.update_job(job["id"], notify_attempts=attempts)
+            elif write_result:
+                # Keep the approval card pending, but back off and say so once.
+                if attempts == MAX_NOTIFY_ATTEMPTS:
+                    self._quietly_send(job["chat_id"], msg("not_delivered", job=job["id"]))
+                delay = min(3600.0, PAUSED_CHECK_SECONDS * 2 ** min(attempts - MAX_NOTIFY_ATTEMPTS, 6))
+                self.store.update_job(job["id"], notify_attempts=attempts, notify_after=self.clock() + delay)
+            else:
+                self.store.update_job(job["id"], notify_pending=0)
+                self._quietly_send(job["chat_id"], msg("not_delivered", job=job["id"]))
+        else:
+            self.store.update_job(job["id"], notify_pending=0)
 
     def _active_inbox_dirs(self, cutoff: float) -> set[Path]:
         active: set[Path] = set()
@@ -2105,36 +2421,91 @@ class Bot:
                 removed += 1
         return removed
 
-    def _reconcile_orphan(self, job: sqlite3.Row, now: float, *, process_exited: bool = False) -> None:
-        """Recover the exact task and leave uncertain launch outcomes for review."""
-        if now - self._last_reconcile.get(job["id"], float("-inf")) < RECONCILE_INTERVAL:
+    def _reconcile_job(self, job: sqlite3.Row, now: float, *, process_exited: bool = False) -> None:
+        """Release a running slot only when the ledger rules out an open attempt."""
+        interval = PAUSED_CHECK_SECONDS if job["status"] == "paused_quota" else RECONCILE_INTERVAL
+        if now - self._last_reconcile.get(job["id"], float("-inf")) < interval:
             return
         self._last_reconcile[job["id"]] = now
-        task = self._task_lookup(job, reconcile=True).get("task") or {}
-        engine_status = task.get("status")
-        if task.get("active"):
-            if job["stop_requested"] == 1 and engine_status in ("running", "leased", "pending"):
-                self._try_cancel(job)
-            return
-        terminal = engine_status in ("succeeded", "failed", "canceled", "paused_quota", "blocked", "needs_review")
-        if not terminal and not process_exited:
-            elapsed = now - (job["started_at"] if job["started_at"] is not None else now)
-            pid = job["pid"]
-            if pid and _pid_alive(pid):
-                identity = compare_process_identity(job["pid_start_id"], get_platform().process_start_id(pid))
-                if identity is ProcessIdentity.MATCH and elapsed < JOB_TIMEOUT_SECONDS:
-                    return
-                if identity is ProcessIdentity.UNKNOWN and elapsed < RECONCILE_INTERVAL:
-                    return
-            elif pid is None and elapsed < RECONCILE_INTERVAL:
-                return  # The earlier bot may have spawned its child before saving the PID.
         outcome = self._read_outcome(job["id"])
-        task_id = task.get("task_id")
-        if outcome.get("task_id") != task_id:
-            outcome = {}
-        if not terminal:
-            outcome = {"needs_human_action": msg("orphan_review")}
-        self._finish(job, outcome, engine_status=engine_status if terminal else "needs_review", task_id=task_id)
+        reported_id = outcome.get("task_id")
+        lookup = self._task_lookup(job, reconcile=True, task_id=reported_id if isinstance(reported_id, str) else None)
+        if "task" not in lookup:
+            if outcome.get("code") == "not_admitted" and (process_exited or not self._cli_may_be_running(job, now)):
+                error = outcome.get("error")
+                self._finish(job, "failed", reason=error if isinstance(error, str) and error.strip()
+                             else msg("launch_failed"), retry_eligible=True)
+                return
+            # A failed lookup is compatible with an open native process group. Past every engine
+            # deadline, an unreadable ledger must not hold the slot forever.
+            if (job["status"] == "running" and job["started_at"] is not None
+                    and now - job["started_at"] > 2 * STUCK_AFTER_SECONDS
+                    and (process_exited or not self._cli_may_be_running(job, now))):
+                self._finish(job, "needs_review", reason=msg("orphan_review"))
+            return
+        task = lookup["task"]
+        if task is None:
+            if not process_exited and self._cli_may_be_running(job, now):
+                return
+            error = job["reason"] if job["reason"] == msg("launch_failed") else None
+            if outcome.get("status") == "failed" and outcome.get("code") != "unexpected_error":
+                error = error or outcome.get("error")
+            if (isinstance(error, str) and error.strip() and not reported_id
+                    and outcome.get("code") != "unexpected_error"):
+                self._finish(job, "failed", reason=error, retry_eligible=True)
+            else:
+                self._finish(job, "needs_review", reason=msg("orphan_review"))
+            return
+        task_id = task["task_id"]
+        assigned = task.get("assigned") or task.get("director")
+        self.store.update_job(job["id"], task_id=task_id, assigned_agent=assigned or job["assigned_agent"])
+        if task.get("active") is not False:
+            if task.get("active") is True and job["stop_requested"] == 1:
+                self._try_cancel(self.store.job(job["id"]))
+            return
+        status = task.get("status")
+        if job["status"] == "paused_quota" and status in ("paused_quota", "pending", "leased", "running"):
+            return
+        answer = ""
+        reason = task.get("reason") or ""
+        if status == "succeeded":
+            if reported_id == task_id and outcome.get("status") == status:
+                answer = _final_answer(outcome)
+            answer = answer or task.get("final_message") or ""
+            if not answer and job["status"] == "paused_quota":
+                answer = msg("resumed_result", task=task_id)
+        elif status == "blocked":
+            status = "needs_review"
+        elif status not in ("failed", "canceled", "paused_quota", "needs_review"):
+            if not process_exited and self._cli_may_be_running(job, now):
+                return
+            status, reason = "needs_review", msg("orphan_review")
+        if status == "failed" and _unreviewed_worker(task):
+            status = "needs_review"
+        if status == "needs_review" and not reason:
+            reason = msg("orphan_review")
+        self._finish(job, status, answer=answer, reason=reason, retry_eligible=status == "failed")
+
+    def _recheck_rerun(self, chat_id: int, job_id: int) -> bool:
+        """Revoke a rerun that the ledger no longer supports. False means the ledger gave no answer."""
+        job = self.store.job(job_id)
+        if job is None or job["chat_id"] != chat_id or job["status"] != "failed" or not job["task_id"]:
+            return True
+        task = self._task_lookup(job).get("task")
+        if task is None:
+            return False
+        if task.get("active") is not False or _unreviewed_worker(task):
+            self.store.update_job(job_id, retry_eligible=0)
+        return True
+
+    def _cli_may_be_running(self, job: sqlite3.Row, now: float) -> bool:
+        pid = job["pid"]
+        if pid is None:
+            # The earlier bot may have spawned the CLI before saving its PID.
+            return job["started_at"] is None or now - job["started_at"] < RECONCILE_INTERVAL
+        return _pid_alive(pid) and compare_process_identity(
+            job["pid_start_id"], get_platform().process_start_id(pid),
+        ) is not ProcessIdentity.REUSED
 
     def _paths_for(self, job_id: int) -> tuple[Path, Path]:
         return self.work_dir / f"job-{job_id}.json", self.work_dir / f"job-{job_id}.err"
@@ -2149,7 +2520,7 @@ class Bot:
         if not project_current:
             self.store.update_job(job["id"], status="failed", finished_at=self.clock())
             self.send(job["chat_id"], msg("failed", job=job["id"], project=job["project_name"],
-                                          output="Proje klasörü değişti."))
+                                          output=msg("project_changed")))
             return False
         out_path, err_path = self._paths_for(job["id"])
         request_text = self._thread_context(job) + job["text"]
@@ -2187,7 +2558,7 @@ class Bot:
             prompt = [*worker_agent, *delegate, "--", _COORDINATOR_PROMPT]
         agent = ["--agent", director] if director else []
         argv = oksoko_argv(
-            "--project", job["project_path"], "--json", "run",
+            "--project", job["project_path"], "--json", "run", "--result-envelope",
             "--scope", job["scope"], "--timeout", str(JOB_TIMEOUT_SECONDS),
             "--idempotency-key", job["idempotency_key"], *agent, *account, *prompt,
         )
@@ -2196,9 +2567,10 @@ class Bot:
         try:
             proc = self.launcher(argv, out_path, err_path)
         except OSError as exc:
-            self.store.update_job(job["id"], status="failed", finished_at=self.clock())
-            self.send(job["chat_id"], msg("failed", job=job["id"], project=job["project_name"], output=str(exc)))
-            return False
+            self.store.update_job(job["id"], reason=msg("launch_failed"))
+            self.log(safe_text(f"launch of job {job['id']} failed: {exc}", 300, scrub=(self.config.token,)))
+            self._reconcile_job(self.store.job(job["id"]), self.clock(), process_exited=True)
+            return self.store.job(job["id"])["status"] == "running"
         self.procs[job["id"]] = proc
         self.store.update_job(job["id"], pid=proc.pid, pid_start_id=get_platform().process_start_id(proc.pid))
         card = self._new_card()
@@ -2209,71 +2581,74 @@ class Bot:
     def _read_outcome(self, job_id: int) -> dict[str, Any]:
         out_path, _ = self._paths_for(job_id)
         try:
-            outcome = json.loads(read_bounded(out_path) or "{}")
+            outcome = json.loads(read_bounded(out_path, MAX_RESULT_READ) or "{}")
         except (ValueError, RecursionError):
             outcome = {}
         return outcome if isinstance(outcome, dict) else {}
 
-    def _finish(
-        self, job: sqlite3.Row, outcome: dict[str, Any], *, engine_status: str = "", task_id: str | None = None,
-    ) -> None:
-        out_path, err_path = self._paths_for(job["id"])
-        status = engine_status or outcome.get("status")
-        if status == "canceled":
-            state = "canceled"
-        elif status == "succeeded":
-            state = "succeeded"
-        elif status == "paused_quota":
-            state = "paused_quota"
-        elif status in ("needs_review", "blocked"):
-            state = "needs_review"
-        else:
-            state = "failed"
-        text = _final_answer(outcome) or str(outcome.get("needs_human_action") or outcome.get("error") or "")
-        excluded = _EXCLUDED_PATHS.search(text) if state == "needs_review" else None
-        if excluded:
-            paths = ", ".join(part.strip().strip("'\"") for part in excluded.group(1).split(",") if part.strip())
-            text = msg("excluded_files", paths=paths or "?")
-        if not text and state == "failed":
-            text = _final_answer({"output": read_bounded(err_path, 1500, tail=True)})
+    def _finish(self, job: sqlite3.Row, state: str, *, answer: str = "", reason: str = "",
+                retry_eligible: bool = False) -> None:
+        scrub = (self.config.token,)
         self.store.update_job(job["id"], status=state, finished_at=self.clock(),
-                              task_id=task_id or outcome.get("task_id") or job["task_id"],
-                              answer=redact_secrets(text)[:MAX_ANSWER] if text and state != "canceled" else None)
-        self._last_reconcile.pop(job["id"], None)
-        for path in (out_path, err_path):
+                              answer=safe_text(answer, MAX_ANSWER, scrub=scrub) or None,
+                              reason=safe_text(" ".join(reason.split()), MAX_REASON, scrub=scrub) or None,
+                              retry_eligible=int(retry_eligible), notify_pending=1, notify_attempts=0,
+                              notify_chunk=0, notify_after=0)
+        if state != "paused_quota":
+            self._last_reconcile.pop(job["id"], None)
+        self._progress_due.pop(job["id"], None)
+        for path in self._paths_for(job["id"]):
             try:
                 path.unlink()
             except OSError:
                 pass
-        job = self.store.job(job["id"])
-        if job["chat_id"] not in self.config.allowed_user_ids:
-            return
-        if state == "paused_quota":
-            self._send_quota_card(job)
-        elif state == "succeeded" and job["scope"] == "workspace_write":
-            # The director's summary first, so the owner can read it and reply to it; then the approval card.
-            if text:
-                self._send_result(job, state, text)
-            self._send_deliveries(job, outcome, answered=bool(text))
-        else:
-            self._send_result(job, state, text)
+        self._notify_result(self.store.job(job["id"]))
 
-    def _send_result(self, job: sqlite3.Row, state: str, text: str) -> None:
+    def _send_result(self, job: sqlite3.Row, state: str, text: str, *, start_chunk: int = 0) -> None:
         buttons = self._file_buttons(job, text) if text and state != "canceled" else None
-        body = msg(state, job=job["id"], project=job["project_name"],
-                   output=_shorten_paths(text, job["project_path"]) or msg("no_output"))
+        if state == "failed" and job["retry_eligible"]:
+            retry = self._button(self._new_card(), msg("btn_retry"), "rerun", {"job": job["id"]}, job["chat_id"])
+            buttons = [*(buttons or []), [retry]]
+        if state == "failed":
+            reason, next_step = _telegram_engine_reason(_shorten_paths(text, job["project_path"]),
+                                                        job["assigned_agent"] or job["agent"])
+            template = "failed_reason" if not job["task_id"] else "failed_after_run"
+            body = msg(template, job=job["id"], project=job["project_name"],
+                       reason=reason or msg("launch_failed"), next_step=next_step)
+        else:
+            output = _shorten_paths(text, job["project_path"]) or msg("no_output")
+            if state == "needs_review" and text:
+                excluded = _EXCLUDED_PATHS.search(output)
+                if excluded:
+                    paths = ", ".join(part.strip().strip("'\"") for part in excluded[1].split(",") if part.strip())
+                    output = msg("excluded_files", paths=paths or "?")
+                else:
+                    known = _ENGINE_REASON_TR.get(text.strip().lower().removeprefix("err_"))
+                    output = known or msg("technical_detail", output=output)
+            body = msg(state, job=job["id"], project=job["project_name"], output=output)
         chunks = [body]
-        if text and state != "canceled":
+        if text and state not in ("canceled", "failed", "needs_review"):
             chunks = _split_message(f"{body}\n\n{msg('follow_up_hint')}")
-        replyable = bool(text) and state != "canceled"
-        for chunk in chunks[:-1]:
+        elif state == "needs_review":
+            body += msg("review_risk")
+            chunks = _split_message(body)
+        elif state == "failed":
+            chunks = _split_message(body)
+        replyable = bool(text) and state not in ("canceled", "failed", "needs_review")
+        for index, chunk in enumerate(chunks[:-1]):
+            if index < start_chunk:
+                continue
             part_id = self.send(job["chat_id"], chunk)
             if part_id is not None and replyable:
                 self.store.link_message(job["chat_id"], part_id, job["id"])
+            self.store.update_job(job["id"], notify_chunk=index + 1)
+        if len(chunks) - 1 < start_chunk:
+            return
         message_id = self.send(job["chat_id"], chunks[-1], buttons)
         if message_id is not None and replyable:
             self.store.update_job(job["id"], result_message_id=message_id)
             self.store.link_message(job["chat_id"], message_id, job["id"])
+        self.store.update_job(job["id"], notify_chunk=len(chunks))
 
     # ---- polling loop
     def poll_once(self) -> None:
@@ -2282,7 +2657,12 @@ class Bot:
                                 timeout=POLL_TIMEOUT, allowed_updates=["message", "callback_query"]) or []
         self.store.purge(self.clock())
         for update in updates:
-            offset = str(int(update["update_id"]) + 1)
+            try:
+                if not isinstance(update, dict) or type(update.get("update_id")) is not int:
+                    continue
+                offset = str(update["update_id"] + 1)
+            except (TypeError, ValueError, OverflowError):
+                continue
             # Confirmation callbacks are replay-safe after their durable claim.
             if "callback_query" not in update:
                 self.store.put("offset", offset)
@@ -2290,8 +2670,17 @@ class Bot:
                 self.handle_update(update)
             except BotError as exc:
                 self.log(safe_text(f"update failed: {exc}", scrub=(self.config.token,)))
-            if "callback_query" in update:
-                self.store.put("offset", offset)
+                sender = _update_sender(update)
+                if type(sender) is int and sender in self.config.allowed_user_ids:
+                    self._quietly_send(sender, msg("generic_error"))
+            except Exception as exc:  # noqa: BLE001 - malformed update must not stop the bot
+                self.log(f"update failed: {type(exc).__name__}")
+                sender = _update_sender(update)
+                if type(sender) is int and sender in self.config.allowed_user_ids:
+                    self._quietly_send(sender, msg("generic_error"))
+            finally:
+                if "callback_query" in update:
+                    self.store.put("offset", offset)
         if self.refresh_config is not None:
             self.config = self.refresh_config()
         self.tick()
@@ -2365,9 +2754,12 @@ def setup(
         raise BotError("Run 'oksoko bot setup' in an interactive terminal so the token stays hidden")
     token = ask_token(msg("setup_token")).strip()
     if not _TOKEN_RE.match(token):
-        raise BotError("That does not look like a BotFather token")
+        raise BotError(msg("setup_token_rejected"))
     api = api_factory(token)
-    me = api.call("getMe") or {}
+    try:
+        me = api.call("getMe") or {}
+    except BotError:
+        raise BotError(msg("setup_token_rejected")) from None
     out(safe_text(msg("setup_found", username=me.get("username", "?")), scrub=(token,)))
     out(msg("setup_wait"))
     deadline, offset = clock() + wait_seconds, None
@@ -2383,33 +2775,29 @@ def setup(
             answer = ask(safe_text(msg("setup_confirm", name=name, user_id=sender["id"]),
                                    scrub=(token,))).strip().lower()
             if answer not in ("e", "evet", "y", "yes"):
-                out(msg("setup_dismissed"))
-                return 1
-            existing: BotConfig | None = None
+                out(msg("setup_skipped"))
+                continue
             try:
-                existing = load_config(paths)
-            except BotError:
-                pass
-            path = save_config(
-                paths,
-                BotConfig(
-                    token=token,
-                    allowed_user_id=int(sender["id"]),
-                    aliases=existing.aliases if existing else {},
-                    miniapp_port=existing.miniapp_port if existing else None,
-                    miniapp_url=existing.miniapp_url if existing else None,
-                ),
-            )
-            with closing(BotStore(_state_dir(paths) / "bot.db")) as store:
-                store.put("offset", str(offset))
-                store.cancel_jobs_not_owned_by(int(sender["id"]), clock())
+                with _telegram_lock(paths, name="telegram-config.lock"):
+                    owner = int(sender["id"])
+                    existing = load_config(paths) if os.path.lexists(config_path(paths)) else BotConfig(token, owner)
+                    config = replace(existing, token=token, allowed_user_id=owner,
+                                     additional_user_ids=tuple(uid for uid in existing.additional_user_ids if uid != owner))
+                    path = save_config(paths, config)
+                    with closing(BotStore(_state_dir(paths) / "bot.db")) as store:
+                        store.put("offset", str(offset))
+                        store.cancel_jobs_outside_allowlist(config.allowed_user_ids, clock())
+            except BlockingIOError:
+                from oksoko.panel_i18n import translate
+
+                raise BotError(translate("tr", "error.setup_telegram_busy")) from None
             greeting_params: dict[str, Any] = {
                 "chat_id": int(chat["id"]),
                 "text": safe_text(msg("greeting"), scrub=(token,)),
             }
-            if existing and existing.miniapp_url:
+            if config.miniapp_url:
                 greeting_params["reply_markup"] = {
-                    "inline_keyboard": [[{"text": msg("btn_miniapp"), "web_app": {"url": existing.miniapp_url}}]]
+                    "inline_keyboard": [[{"text": msg("btn_miniapp"), "web_app": {"url": config.miniapp_url}}]]
                 }
             api.call("sendMessage", **greeting_params)
             out(msg("setup_saved", path=path))
@@ -2444,6 +2832,8 @@ def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., d
         except (OSError, ValueError):
             raise BotError("Cannot safely acquire the Telegram bot lock") from None
         config = load_config(paths)
+        if not config.allowed_user_ids:
+            raise BotError("No approved Telegram user. Run 'oksoko bot setup' or pair from the panel.")
 
         def refresh_config() -> BotConfig:
             try:
@@ -2489,10 +2879,16 @@ def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., d
                     log=log,
                 )
             except OSError as exc:
-                raise BotError(f"Could not start Mini App server on 127.0.0.1:{config.miniapp_port}: {exc}") from None
-            resources.callback(miniapp_server.server_close)
-            resources.callback(miniapp_server.shutdown)
-            log(f"miniapp listening on 127.0.0.1:{miniapp_server.server_address[1]}")
+                log(safe_text(f"Mini App server could not start on port {config.miniapp_port}: {exc}",
+                              scrub=(config.token,)))
+                try:
+                    bot.send(config.allowed_user_id, msg("miniapp_failed", port=config.miniapp_port))
+                except BotError:
+                    pass
+            else:
+                resources.callback(miniapp_server.server_close)
+                resources.callback(miniapp_server.shutdown)
+                log(f"miniapp listening on 127.0.0.1:{miniapp_server.server_address[1]}")
         _write_lock_owner(lock, telegram_process_manager())
         log("bot started")
         delay = 5.0
@@ -2514,11 +2910,26 @@ def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., d
 
 
 def status(paths: OksokoPaths) -> dict[str, Any]:
-    info: dict[str, Any] = {"configured": False, "config_file": str(config_path(paths))}
+    info: dict[str, Any] = {"configured": False, "config_file": str(config_path(paths)), "running": False}
+    try:
+        with _telegram_lock(paths, create=False):
+            pass
+    except BlockingIOError:
+        info["running"] = True
+        try:
+            with (_state_dir(paths) / "bot.lock").open("rb") as lock:
+                lock.seek(1)
+                owner = lock.read(64).decode("ascii", errors="ignore").strip().split()
+            if owner and owner[0].isdigit():
+                info["pid"] = int(owner[0])
+        except OSError:
+            pass
+    except (OSError, ValueError, BotError):
+        pass
     try:
         config = load_config(paths)
         info.update(configured=bool(config.allowed_user_ids), allowed_user_id=config.allowed_user_id,
-                    aliases=config.aliases)
+                    additional_user_ids=list(config.additional_user_ids), aliases=config.aliases)
         if config.miniapp_port is not None:
             info["miniapp_port"] = config.miniapp_port
         if config.miniapp_url is not None:
