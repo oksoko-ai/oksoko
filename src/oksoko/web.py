@@ -1312,7 +1312,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if engine.store._read_only or folders is None:
             return False
         try:
-            folder = Path(project.canonical_path).relative_to(folders.root)
+            folder = Path(project.canonical_path).relative_to(folders.root.resolve())
             binding = folders.bind(folder.as_posix())
             path = (folders.root / binding["path"]).resolve()
             existing = engine.store.get_project_by_path(path)

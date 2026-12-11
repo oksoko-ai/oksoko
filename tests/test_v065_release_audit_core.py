@@ -35,7 +35,7 @@ from oksoko.work_folders import WorkFolders
 
 class ReleaseAuditTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         self.enterContext(patch.dict(os.environ, {

@@ -31,7 +31,7 @@ from tests import test_v04_onboarding_and_remote as panel
 
 class CoreAuditTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.home.mkdir(mode=0o700)
         self.repo = self.root / "project"

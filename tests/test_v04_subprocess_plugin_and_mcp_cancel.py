@@ -156,6 +156,15 @@ print(json.dumps({{"version": 1, "output": "é" * 128}}))
                 self.assertFalse(self.marker.exists())
                 self.peer.unlink(missing_ok=True)
 
+    @unittest.skipUnless(HAS_PLUGIN_SNAPSHOTS, "platforms without snapshots are covered above")
+    def test_missing_snapshot_support_is_named_in_the_refusal(self):
+        engine = self.engine("raise SystemExit(1)")
+        with patch.object(os, "memfd_create"):
+            del os.memfd_create
+            outcome = self.run_peer(engine, permission_scope=PermissionScope.CHAT_ONLY)
+        self.assertEqual(outcome.task.status, TaskStatus.BLOCKED, outcome)
+        self.assertIn("Linux executable snapshots", outcome.task.error_message)
+
     @unittest.skipUnless(HAS_PLUGIN_SNAPSHOTS, "requires Linux executable snapshots")
     def test_digest_rechecked_before_startup(self):
         engine = self.engine(f"open({str(self.marker)!r}, 'w').close()")

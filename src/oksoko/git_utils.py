@@ -1548,6 +1548,7 @@ def _restore_state_path(root: Path) -> Path:
             raise GitError("Cannot verify the Git administrative directory")
         return path
 
+    root = root.resolve(strict=True)
     git_dir = git_directory("--absolute-git-dir")
     common_dir = git_directory("--git-common-dir")
     if git_dir != common_dir:

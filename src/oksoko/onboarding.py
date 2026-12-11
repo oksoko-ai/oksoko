@@ -698,7 +698,7 @@ class OnboardingService:
             if self.folders is None:
                 raise OnboardingError(503, "error.work_history")
             try:
-                folder = Path(project.canonical_path).relative_to(self.folders.root)
+                folder = Path(project.canonical_path).relative_to(self.folders.root.resolve())
             except ValueError:
                 raise OnboardingError(409, "error.invalid_project") from None
             request = self._request({"providers": [data["add_provider"]], "routing_policy": project.routing_policy,

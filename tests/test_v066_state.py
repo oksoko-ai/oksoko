@@ -27,7 +27,7 @@ from oksoko.work_execution import WorkExecution, WorkFailed, stage_key, work_wor
 
 class StateRegressionTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         home = self.root / "home"
         home.mkdir()
         self.enterContext(patch.dict(os.environ, {
@@ -121,7 +121,7 @@ class StateRegressionTests(unittest.TestCase):
         run_git = git_utils._run_git
 
         def fail_status(args, *positional, **kwargs):
-            if args[0] == "status":
+            if "status" in args:
                 return subprocess.CompletedProcess(args, 128, b"", b"fixture error")
             return run_git(args, *positional, **kwargs)
 

@@ -298,14 +298,18 @@ for line in sys.stdin:
     print(json.dumps({"id": req["id"], "result": reply}), flush=True)
 """
         spawn = subprocess.Popen
+        started = []
 
         def start(argv, **kwargs):
-            self.assertEqual(argv, [sys.executable, "app-server"])
+            if argv != [sys.executable, "app-server"]:
+                return spawn(argv, **kwargs)  # macOS process cleanup also runs ps.
+            started.append(argv)
             return spawn([sys.executable, "-I", "-c", script], **kwargs)
 
         with patch("oksoko.adapters.codex.subprocess.Popen", side_effect=start):
             payload = _query_codex_app_server(sys.executable, "model/list", {"limit": 100})
         self.assertEqual(payload["data"], [{"model": "page-one"}, {"model": "page-two"}])
+        self.assertEqual(len(started), 1)
 
     def test_agy_native_catalog_accepts_listed_models_and_uses_claude_gpt_pool(self):
         adapter = AgyAdapter()

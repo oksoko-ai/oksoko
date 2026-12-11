@@ -200,6 +200,13 @@ class SetupAndRoutingTests(PanelHarness):
         self.assertEqual(updated.allowed_providers, ["fixture", "third", "second"])
         self.assertEqual(updated.routing_policy, project.routing_policy)
 
+        # A project folder reached through a linked parent keeps the same choices.
+        link = self.projects.parent / "linked-parent"
+        link.symlink_to(self.projects.resolve().parent, target_is_directory=True)
+        with patch.object(self.server.onboarding.folders, "root", link / self.projects.name):
+            code, payload, _ = self.request("POST", "/api/onboarding/plan", request)
+        self.assertEqual(code, 200, payload)
+
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required to execute the panel modules")
 class PanelBrowserTests(unittest.TestCase):
