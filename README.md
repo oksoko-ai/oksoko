@@ -19,7 +19,7 @@ Oksoko is a self-hosted, provider-independent system for running and coordinatin
 - Claude Code, OpenAI Codex, and Antigravity (`agy`) support managed routing when admitted. Antigravity uses fail-closed usage and credit checks. Other adapters have provider-specific setup and dispatch limits. Managed execution disables paid API fallback. [Adapter matrix](docs/ADAPTERS.md)
 - Oksoko supports user-local installation on Linux, macOS, and Windows, with optional background Panel services. [Installation guide](docs/INSTALLATION.md)
 
-The latest release is v0.6.6. See the [changelog](CHANGELOG.md) for release history and the [roadmap](ROADMAP.md#remaining-development-work) for open work.
+The latest release is v0.6.7. See the [changelog](CHANGELOG.md) for release history and the [roadmap](ROADMAP.md#remaining-development-work) for open work.
 
 ## Quick Start
 

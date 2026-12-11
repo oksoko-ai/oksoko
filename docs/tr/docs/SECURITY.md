@@ -4,7 +4,7 @@
 
 ## Tehdit modelinin özeti
 
-| Tehdit | Oksoko v0.6.6’da alınan önlem |
+| Tehdit | Oksoko v0.6.7’de alınan önlem |
 |---|---|
 | **Kabuk veya argüman enjeksiyonu** | Tüm alt süreçler `subprocess.Popen` veya `asyncio` ile, `shell=False` ve açık bir `list[str]` argüman listesi kullanılarak çağrılır. İstem metni kabuk komutlarına eklenmez. Desteklenen yerlerde seçenekleri sonlandırmak için `--` kullanılır. |
 | **Yol veya sembolik bağlantıyla dizin dışına çıkma** | Tüm proje ve dosya yolları `Path.resolve()` ile çözümlenir ve kayıtlı proje kökü içinde kaldıkları doğrulanır. Dışarıya yönlendiren sembolik bağlantılar reddedilir. |

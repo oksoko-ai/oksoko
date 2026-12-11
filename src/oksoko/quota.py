@@ -313,6 +313,19 @@ def merge_quota_observation(
             same_identity and probed.confidence == "high" and probed.availability == Availability.AVAILABLE
             and probed.is_fresh(now) and (probed.bottleneck_remaining_pct() or 0) > 0
         )
+        if (current.source == "runtime_error_signal" and probed.source.startswith("codex_app_server:")
+                and current.auth_profile == probed.auth_profile
+                and current.effective_quota_pool == probed.effective_quota_pool
+                and observed_account(current) in (None, observed_account(probed))
+                and current.seat_scope in (None, probed.seat_scope)
+                and (reset := _runtime_hold_reset(current)) is not None and reset <= observed <= now
+                and probed.confidence == "high" and probed.availability == Availability.AVAILABLE
+                and probed.is_fresh(now) and (probed.bottleneck_remaining_pct() or 0) > 0
+                and probed.ordinary_usage_allowed is True and not probed.has_provider_denial):
+            # A runtime hold loses its account, or keeps a denial flag, when it merges with a
+            # conflicting reading. Once it has reset, the provider's explicit permission for the
+            # same profile and pool ends it.
+            return probed
         if current.has_provider_denial:
             return probed if affirmative and same_source and probed.ordinary_usage_allowed is True else current
         if current.source.startswith("codex_app_server:"):

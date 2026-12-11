@@ -2,6 +2,10 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.7]
+
+- **Stale Codex holds.** A runtime quota hold on a Codex profile ends after its reset time when the Codex app server reports available quota for the same profile and pool and explicitly allows ordinary use. Before, a hold that had lost its account identity in a conflicting merge stayed until manual cleanup, and `quota recover` refused it.
+
 ## [0.6.6]
 
 A council of agents reviewed Oksoko end to end, and an agent that wrote none of the changes audited them.

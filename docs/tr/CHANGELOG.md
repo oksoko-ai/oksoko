@@ -4,6 +4,10 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.6.7]
+
+- **Eski Codex bekletmeleri.** Bir Codex profilindeki çalışma sırasında konan kota bekletmesi, sıfırlanma saatinden sonra Codex uygulama sunucusu aynı profil ve havuz için kullanılabilir kota bildirip olağan kullanıma açıkça izin verdiğinde kalkar. Önceden, çakışan bir okumayla birleşip hesap bilgisini kaybetmiş bir bekletme elle temizlenene kadar kalıyordu ve `quota recover` onu reddediyordu.
+
 ## [0.6.6]
 
 Ajanlardan oluşan bir konsül Oksoko'yu baştan sona inceledi. Değişiklikleri, hiçbirini yazmamış bir ajan denetledi.

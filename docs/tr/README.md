@@ -21,7 +21,7 @@ Oksoko, yapay zekâ ajanlarını çalıştırmak ve birlikte yönetmek için ken
 - Claude Code, OpenAI Codex ve Antigravity (`agy`) kabul koşullarını sağladığında yönetilen yönlendirmeye katılabilir. Antigravity kullanım ve krediyi denetlerken “emin değilse engelle” (fail-closed) ilkesini uygular. Diğer bağdaştırıcıların kurulum ve iş gönderme sınırları sağlayıcıya göre değişir. Yönetilen çalıştırmada ücretli API’ye geçiş kapalıdır. [Bağdaştırıcı tablosu](docs/ADAPTERS.md)
 - Oksoko, Linux, macOS ve Windows’ta kullanıcıya özel kurulumu destekler. İsterseniz paneli arka planda hizmet olarak çalıştırabilirsiniz. [Kurulum kılavuzu](docs/INSTALLATION.md)
 
-En son sürüm v0.6.6’dır. Sürüm geçmişi için [değişiklik günlüğüne](CHANGELOG.md), kalan işler için [yol haritasına](ROADMAP.md#kalan-geliştirme-işleri) bakın.
+En son sürüm v0.6.7’dir. Sürüm geçmişi için [değişiklik günlüğüne](CHANGELOG.md), kalan işler için [yol haritasına](ROADMAP.md#kalan-geliştirme-işleri) bakın.
 
 ## Hızlı başlangıç
 
