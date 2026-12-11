@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import os
 import random
 import re
 import shutil
@@ -28,12 +30,13 @@ from oksoko.acceptance import (
 )
 from oksoko.adapters.base import (
     ADAPTER_CONTRACT_VERSION, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, RunRequest,
-    RunResult, curated_prelaunch_diagnostic,
+    RunResult, classified_error_message, curated_prelaunch_diagnostic,
 )
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import NativeContext
+from oksoko.adapters.grok import GrokAdapter
 from oksoko.adapters.registry import AdapterRegistry, default_registry
 from oksoko.artifacts import ArtifactRegistry
 from oksoko.auth_profiles import (
@@ -66,6 +69,7 @@ from oksoko.git_utils import (
     read_verified_patch_preview,
     inspect_git,
     remove_isolated_worktree,
+    restore_checkout_changes,
     restore_deliverable,
     verify_deliverable_with_digest,
     worktree_contents,
@@ -96,6 +100,7 @@ from oksoko.models import (
     TaskRecord,
     TaskStatus,
     WorkspaceType,
+    parse_iso,
     utc_now_iso,
     team_recipe,
     team_worker_key,
@@ -105,9 +110,11 @@ from oksoko.models import (
 )
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
 from oksoko.outcomes import OutcomeEvidence, outcome_category
-from oksoko.platform import PlatformUnsupportedError, get_platform
+from oksoko.panel_i18n import translate
+from oksoko.platform import PlatformUnsupportedError, WindowsPlatform, get_platform
 from oksoko.quota import (
     QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity, quota_pool_aliases,
+    stale_codex_seat_peers,
 )
 from oksoko.runner import ProcessRunner, capture_terminal_report
 from oksoko.security import (
@@ -128,6 +135,7 @@ from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, EffortBindingError, FencingTokenError, LeaseConflictError,
     StateStore, StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, has_managed_worker_marker,
+    safe_error_detail,
     is_sqlite_contention, sanitize_execution_spec,
 )
 from oksoko.timeline import handoff_measurements, reset_timing
@@ -140,7 +148,11 @@ _LOG = logging.getLogger(__name__)
 _TEST_RESULT_PREFIX = "OKSOKO_TEST_RESULT="
 
 
-def _sanitize_agy_prelaunch_failure(result: RunResult) -> RunResult:
+def _bounded_reason(message: str) -> str:
+    return " ".join(redact_secrets(message).split())[:300]
+
+
+def _sanitize_prelaunch_failure(result: RunResult) -> RunResult:
     phase_reason = curated_prelaunch_diagnostic(
         result.raw_metadata.get("prelaunch_phase"), result.raw_metadata.get("prelaunch_reason"),
     )
@@ -331,7 +343,14 @@ class OksokoEngine:
             lifetime.enter_context(runtime_guard(self.paths, create_base=not require_existing))
             if not require_existing:
                 self.paths.ensure_all()
-            self.config = config or load_global_config(self.paths)
+            self._file_backed_config = config is None
+            self._config_lock = threading.Lock()
+            if config is None:
+                self.config, self._config_stamp = self._load_config_at_stamp()
+            else:
+                self.config = config
+                self._config_stamp = None
+            self._loaded_config = self.config
             self.store = StateStore(self.paths.db_file, verify_delivery=self._verify_checkpoint_delivery,
                                     create=not require_existing, read_only=read_only, immutable=immutable)
             weakref.finalize(self, lifetime.pop_all().close)
@@ -344,8 +363,12 @@ class OksokoEngine:
         )
         self.registry.bind_operator_policy(lambda: set(load_global_config(self.paths).disabled_adapters))
         self.registry.bind_state_roots(self._expected_state_roots)
-        if registry is None and not immutable:
-            profile_config = self.config if config is None else load_global_config(self.paths)
+        self._manage_auth_profiles = registry is None and not immutable
+        self._registered_auth_profiles: dict[str, tuple[dict[str, str], BaseAdapter]] = {}
+        if self._manage_auth_profiles:
+            profile_config = self.config
+            if not self._file_backed_config:
+                profile_config, self._config_stamp = self._load_config_at_stamp()
             self._register_auth_profiles(profile_config.auth_profiles, read_only=read_only)
             for descriptor in self.config.registered_plugins.values():
                 self._register_process_plugin(descriptor, config=config)
@@ -366,6 +389,54 @@ class OksokoEngine:
         )
         self._cancel_events: dict[str, threading.Event] = {}
 
+    def _config_file_stamp(self) -> tuple[int, ...] | None:
+        try:
+            info = self.paths.config_file.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _load_config_at_stamp(self) -> tuple[GlobalConfig, tuple[int, ...] | None]:
+        for _ in range(3):
+            stamp = self._config_file_stamp()
+            try:
+                config = load_global_config(self.paths)
+            except ValueError:
+                if stamp == self._config_file_stamp():
+                    raise
+            else:
+                if stamp == self._config_file_stamp():
+                    return config, stamp
+        raise ValueError("Oksoko configuration changed while it was being read")
+
+    def refresh_config(self) -> GlobalConfig:
+        """Refresh disk-backed settings and named registrations."""
+        if not self._file_backed_config and not self._manage_auth_profiles:
+            return self.config
+        with self._config_lock:
+            if self._config_file_stamp() != self._config_stamp:
+                config, stamp = self._load_config_at_stamp()
+                if self._file_backed_config:
+                    if config.adapter_configs != self._loaded_config.adapter_configs:
+                        self.registry.refresh_configured_adapters(self._loaded_config, config)
+                    self._loaded_config = config
+                    self.runner.max_output_bytes = config.max_output_bytes
+                if self._manage_auth_profiles:
+                    self._reconcile_auth_profiles(config.auth_profiles)
+                self._config_stamp = stamp
+            if self._file_backed_config:
+                self.config = self.router.config = self._loaded_config
+            return self.config
+
+    def _reconcile_auth_profiles(self, profiles: dict[str, dict[str, str]]) -> None:
+        for name, (spec, adapter) in list(self._registered_auth_profiles.items()):
+            if spec != profiles.get(name) or self.registry.get(name) is None:
+                if self.registry.get(name) is adapter:
+                    self.registry.unregister(name)
+                del self._registered_auth_profiles[name]
+                self._billing_observations.pop(name, None)
+        self._register_auth_profiles(profiles, read_only=True)
+
     def _expected_state_roots(self) -> tuple[Path, Path, Path]:
         return (self.paths.config_dir, self.paths.data_dir, self.paths.state_dir)
 
@@ -381,6 +452,8 @@ class OksokoEngine:
         state_roots = self._expected_state_roots()
         for spec in specs:
             name = spec.profile_id
+            if self.registry.get(name) is not None:
+                continue
             try:
                 root = validate_config_root(
                     spec, home=home, project_roots=project_roots, state_roots=state_roots, other_profiles=specs,
@@ -389,11 +462,13 @@ class OksokoEngine:
                 if not read_only:
                     self.store.append_event("auth_profile.invalid", "oksoko.core", {"name": name, "message": str(exc)})
                 continue
+            adapter = (AgyAdapter(config_root=root, auth_profile=name) if spec.provider == "agy"
+                       else adapter_types[spec.provider](config_root=root))
             self.registry.register(
-                AgyAdapter(config_root=root, auth_profile=name) if spec.provider == "agy"
-                else adapter_types[spec.provider](config_root=root),
+                adapter,
                 profile=AgentProfile(profile_id=name, agent=spec.provider, provider=spec.provider, auth_profile=name),
             )
+            self._registered_auth_profiles[name] = (dict(profiles[name]), adapter)
 
     def register_adapter(
         self,
@@ -621,9 +696,12 @@ class OksokoEngine:
             },
         }
 
-    def refresh_quotas(self, providers: list[str] | None = None, *, persist: bool = True) -> dict[str, QuotaSnapshot]:
+    def refresh_quotas(
+        self, providers: list[str] | None = None, *, persist: bool = True, refresh_shared_seats: bool = False,
+    ) -> dict[str, QuotaSnapshot]:
         """Probe enabled adapters fault-isolated without scraping unofficial endpoints."""
         self.require_control_context()
+        self.refresh_config()
         targets = self.registry.names() if providers is None else providers
         result: dict[str, QuotaSnapshot] = {}
         for name in targets:
@@ -646,6 +724,13 @@ class OksokoEngine:
                 return merge_quota_observation(current, probed, datetime.now(timezone.utc))
 
             result[name] = self.store.save_quota_snapshot(probed, merge=merge)
+        if persist and refresh_shared_seats and result:
+            self._route(
+                snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
+                available_adapters=set(result), quota_pools=self._quota_pools_map(),
+                enabled_adapters=self._enabled_adapter_names(),
+                apply_billing=False, explicit_provider=True, policy=RoutingPolicy.MAX_QUOTA,
+            )
         return result
 
     def quota_summary(
@@ -795,7 +880,16 @@ class OksokoEngine:
             self.require_control_context()
         with StateStore.checkpointed_read(self.paths.db_file) as store:
             project = self.require_project(project_path, store=store)
-            return inspect_project(store, project, auth_profiles=self.config.auth_profiles)
+            report = inspect_project(store, project, auth_profiles=self.config.auth_profiles)
+            if project.guardian_enabled:
+                tasks = {task["task_id"]: task for task in store.inspect_project_queue(project.project_id)}
+                for finding in report["findings"]:
+                    if (task := tasks.get(finding.get("task_id"))) is not None:
+                        if reason := safe_error_detail(task["error_kind"], task["error_message"]):
+                            finding["error_detail"] = reason
+                        if finding["kind"] == "retained_worktree" and task["cleanup_pending"]:
+                            finding["cleanup_pending"] = True
+            return report
 
     def list_events(
         self,
@@ -905,6 +999,15 @@ class OksokoEngine:
             raise GitError("Deliverable was captured for a different project path within the checkout")
         return target, manifest, digest
 
+    @staticmethod
+    def _delivery_apply_blocker(manifest: dict[str, Any]) -> dict[str, Any] | None:
+        excluded = sorted(set(manifest.get("skipped_sensitive_files", ())) | set(manifest.get("ignored_files", ())))
+        if not excluded:
+            return None
+        return {"code": "excluded_files", "count": len(excluded), "paths": [
+            _bounded_reason(path) for path in excluded[:20]
+        ]}
+
     def list_deliverables(
         self, project_path: Path, *, expected_project_id: str | None = None, include_manifest: bool = False,
     ) -> list[dict[str, Any]]:
@@ -928,6 +1031,7 @@ class OksokoEngine:
                     "skipped_sensitive_files": manifest.get("skipped_sensitive_files") or [],
                     "ignored_files": manifest.get("ignored_files") or [],
                     "verified": True,
+                    "apply_blocker": self._delivery_apply_blocker(manifest),
                     **({"manifest": manifest, "manifest_sha256": digest} if include_manifest else {}),
                 })
             except Exception as exc:
@@ -981,6 +1085,7 @@ class OksokoEngine:
             "verified": True,
             "manifest": manifest,
             "manifest_sha256": digest,
+            "apply_blocker": self._delivery_apply_blocker(manifest),
             "proof": self._delivery_proof(project.project_id, safe_task, digest),
         }
 
@@ -999,37 +1104,55 @@ class OksokoEngine:
 
     def read_deliverable_patch(
         self, project_path: Path, task_id: str, *, limit: int, expected_project_id: str | None = None,
+        include_checkout_changes: bool = False,
     ) -> dict[str, Any]:
         """Return a bounded prefix of a verified deliverable patch, checked against the manifest's digest."""
         info = self.inspect_deliverable(project_path, task_id, expected_project_id=expected_project_id)
-        head, size = read_verified_patch_preview(
-            Path(info["deliverable_dir"]), info["manifest"].get("patch_sha256"), limit,
-        )
-        return {
+        manifest = info["manifest"]
+        head, size = read_verified_patch_preview(Path(info["deliverable_dir"]), manifest.get("patch_sha256"), limit)
+        result = {
             "project_id": info["project_id"], "task_id": info["task_id"], "manifest_sha256": info["manifest_sha256"],
-            "patch_sha256": info["manifest"]["patch_sha256"], "size_bytes": size, "head": head,
-            "proof": info["proof"],
+            "patch_sha256": manifest["patch_sha256"], "size_bytes": size, "head": head, "proof": info["proof"],
+            "apply_blocker": info["apply_blocker"],
         }
-
-    def project_overlaps_installed_source(self, project_path: Path) -> bool:
-        """Protect the running package, checkout and repository from direct writes."""
-        if self._protected_source_paths is None:
-            package = Path(oksoko.__file__).resolve().parent
-            roots = [package]
-            if package.name == "oksoko" and package.parent.name == "src":
-                roots.append(package.parent.parent)
+        if include_checkout_changes:
+            paths = (item["path"] for item in manifest["files"])
             try:
-                roots.append(git_checkout_root(package))
-            except GitTimeoutError:
-                raise  # Never cache a protected list that may be incomplete.
-            except GitError:
-                pass
-            self._protected_source_paths = tuple(dict.fromkeys(roots))
+                result["unrelated_changed_files"] = restore_checkout_changes(git_checkout_root(project_path), paths)
+            except (GitError, OSError):
+                result["unrelated_changed_files"] = None
+        return result
+
+    def project_overlaps_installed_source(self, project_path: Path, *, probe: bool = True) -> bool:
+        """Protect the running package, checkout and repository from direct writes."""
+        roots = self._protected_source_paths if probe else None
+        if roots is None:
+            package = Path(oksoko.__file__).resolve().parent
+            source_paths = [package]
+            if package.name == "oksoko" and package.parent.name == "src":
+                source_paths.append(package.parent.parent)
+            if probe:
+                try:
+                    source_paths.append(git_checkout_root(package))
+                except GitTimeoutError:
+                    raise  # Never cache a protected list that may be incomplete.
+                except GitError:
+                    pass
+            else:
+                for ancestor in (package, *package.parents):
+                    try:
+                        (ancestor / ".git").lstat()
+                    except FileNotFoundError:
+                        continue
+                    source_paths.append(ancestor)
+            roots = tuple(dict.fromkeys(source_paths))
+            if probe:
+                self._protected_source_paths = roots
 
         resolved, identity = self.store._identify_project(project_path)
         try:
             ancestors = {self.store._directory_identity(path) for path in (resolved, *resolved.parents)}
-            for root in self._protected_source_paths:
+            for root in roots:
                 if resolved.is_relative_to(root) or root.is_relative_to(resolved):
                     return True
                 root_identity = self.store._directory_identity(root)
@@ -1043,8 +1166,8 @@ class OksokoEngine:
             raise PolicyViolationError("Cannot verify separation from the running Oksoko source") from exc
         return False
 
-    def _require_separate_checkout(self, project_path: Path) -> None:
-        if self.project_overlaps_installed_source(project_path):
+    def _require_separate_checkout(self, project_path: Path, *, probe: bool = True) -> None:
+        if self.project_overlaps_installed_source(project_path, probe=probe):
             raise WorkerUnavailable("The running Oksoko source is protected. Use a separate development checkout.")
 
     def apply_deliverable(
@@ -1093,7 +1216,7 @@ class OksokoEngine:
             )
             if not report.checks["manifest_digest"] or not report.checks.get("recorded_manifest_digest", True):
                 raise DeliverableManifestChanged()
-            if manifest.get("skipped_sensitive_files") or manifest.get("ignored_files"):
+            if info["apply_blocker"]:
                 raise PolicyViolationError(
                     f"Deliverable {task_id!r} has excluded sensitive/ignored files; inspect manually before applying"
                 )
@@ -1118,6 +1241,8 @@ class OksokoEngine:
             self._release_after_failure(session.session_id, status=session_status)
             raise
         self._release_session(session.session_id, status=session_status)
+        if task := self.store.get_task(task_id, project_id=project.project_id):
+            self._retry_worktree_cleanup(task)
         return {
             "project_id": project.project_id,
             "task_id": task_id,
@@ -1159,6 +1284,7 @@ class OksokoEngine:
         workspace_type: WorkspaceType | None = None,
     ) -> ProjectRecord:
         self.require_control_context()
+        self.refresh_config()
         existing = self.store.get_project_by_path(project_path)
         defaults = existing or self.config
         allowed = allowed_providers if allowed_providers is not None else list(defaults.allowed_providers)
@@ -1324,6 +1450,10 @@ class OksokoEngine:
         proj = self.require_project(project_path)
         lease = self.store.get_lease(proj.project_id)
         tasks = self.store.list_tasks(project_id=proj.project_id, limit=20)
+        cleanup_tasks = {
+            item["task_id"] for item in self.store.inspect_project_queue(proj.project_id)
+            if item.get("cleanup_pending")
+        }
         latest_cp = self.store.get_latest_checkpoint(proj.project_id)
         git_snap = (
             inspect_git(Path(proj.canonical_path))
@@ -1367,6 +1497,7 @@ class OksokoEngine:
                     "account_switch": t.account_switch,
                     "priority": t.priority.value,
                     "error_kind": t.error_kind.value,
+                    "cleanup_pending": t.task_id in cleanup_tasks,
                     "next_retry_at": t.next_retry_at,
                     "description": t.description[:120],
                     **({"mode": t.mode.value, "result": t.result_summary} if include_task_details else {}),
@@ -1386,12 +1517,16 @@ class OksokoEngine:
         }
 
     def get_task_status(
-        self, project_path: Path, idempotency_key: str, *, reconcile: bool = False,
+        self, project_path: Path, idempotency_key: str, *, reconcile: bool = False, task_id: str | None = None,
     ) -> dict[str, Any]:
         """Look up one registered request without probing providers or dispatching work."""
         project = self.require_project(project_path)
         if Path(project.canonical_path) != project_path.resolve():
             raise StoreError("Task lookup requires the canonical registered project path")
+        if task_id is not None:
+            known = self.store.get_task(task_id, project_id=project.project_id)
+            if known is None or known.idempotency_key != idempotency_key:
+                raise StoreError("Task ID does not match the registered request")
         if reconcile:
             self.store.reconcile_stale_leases(project_id=project.project_id)
         task, active = self.store.task_status_by_key(project.project_id, idempotency_key)
@@ -1400,8 +1535,9 @@ class OksokoEngine:
             if settled is not None:
                 task, active = self.store.task_status_by_key(project.project_id, idempotency_key)
 
-        def summary(record: TaskRecord) -> dict[str, Any]:
-            return {
+        def summary(record: TaskRecord, attempts: list[dict[str, Any]]) -> dict[str, Any]:
+            error_kind = record.error_kind.value
+            result = {
                 "task_id": record.task_id,
                 "status": record.status.value,
                 "role": record.role.value,
@@ -1409,13 +1545,30 @@ class OksokoEngine:
                 "director": record.director_provider,
                 "retained_worktree": bool(record.worktree_path),
                 "retained_delivery": bool(record.deliverable_path),
+                "final_message": None,
+                "error_kind": error_kind,
+                "reason": safe_error_detail(error_kind, record.error_message) or (None if error_kind == "none" else error_kind),
+                "next_retry_at": retry.isoformat().replace("+00:00", "Z") if (retry := parse_iso(record.next_retry_at)) else None,
             }
+            if (record.status == TaskStatus.SUCCEEDED and attempts and attempts[-1]["status"] == "succeeded"
+                    and attempts[-1]["completion_verified"]):
+                result["final_message"] = sanitize_persisted_text(attempts[-1]["output_summary"], 8000)
+            return result
 
+        if task_id is not None and (task is None or task.task_id != task_id):
+            raise StoreError("The registered task is unavailable")
         if task is None:
             return {"task": None, "allowed_providers": project.allowed_providers}
-        detail = summary(task)
+        attempts = self.store.list_attempts(task.task_id)
+        detail = summary(task, attempts)
+        active = active or any(attempt["status"] == "running" for attempt in attempts)
+        children = []
+        for child in self.store.list_child_tasks(task.task_id):
+            attempts = self.store.list_attempts(child.task_id)
+            active = active or any(attempt["status"] == "running" for attempt in attempts)
+            children.append(summary(child, attempts))
         detail["active"] = active
-        detail["children"] = [summary(child) for child in self.store.list_child_tasks(task.task_id)]
+        detail["children"] = children
         return {"task": detail, "allowed_providers": project.allowed_providers}
 
     # --- Internal Helpers ---
@@ -1455,10 +1608,14 @@ class OksokoEngine:
                         evidence: BillingEvidence | None = None) -> tuple[str, str] | None:
         if evidence is None:
             evidence = self._billing_observations.get(provider, BillingEvidence())
+        if getattr(evidence, "transient", False) and evidence.mode not in ("paid", "paid_api"):
+            return "billing_unverified", translate("en", "onboarding.reason.verification_failed")
         return self.registry.billing_denial(provider, evidence, acks)
 
     def _record_billing_evidence(self, provider: str, evidence: BillingEvidence) -> None:
         self._billing_observations[provider] = evidence
+        if getattr(evidence, "transient", False) and evidence.mode not in ("paid", "paid_api"):
+            return
         ack = load_global_config(self.paths).billing_acks.get(provider)
         if ack and not valid_ack(evidence, self.registry.get_profile(provider), ack):
             set_billing_ack(self.paths, provider, None, expected=ack)
@@ -1489,6 +1646,7 @@ class OksokoEngine:
     def billing_acknowledged(self, provider: str, discovery: AdapterDiscovery) -> bool:
         acks = load_global_config(self.paths).billing_acks
         return (self.registry.managed_execution_block(provider) is None
+                and not getattr(discovery.billing, "transient", False)
                 and valid_ack(discovery.billing, self.registry.get_profile(provider), acks.get(provider)))
 
     def acknowledge_billing(self, provider: str, *, confirm: bool, revoke: bool) -> dict[str, Any]:
@@ -1507,14 +1665,17 @@ class OksokoEngine:
         if evidence.mode != "unknown":
             raise PolicyViolationError("Billing acknowledgement applies only to an unknown session")
         binding = evidence.binding(self.registry.get_profile(provider))
-        if not discovery.healthy or not discovery.installed or discovery.authenticated is not True or binding is None:
+        if (not discovery.healthy or not discovery.installed or discovery.authenticated is not True or binding is None
+                or getattr(evidence, "transient", False)):
             raise PolicyViolationError("Cannot bind billing acknowledgement to a verified provider session and profile")
         set_billing_ack(self.paths, provider, {"binding": binding, "confirmed_at": utc_now_iso()})
         return {"provider": provider, "billing_mode": evidence.mode, "billing_ack": True}
 
-    def _require_billing(self, provider: str, acks: dict[str, dict[str, str]] | None = None) -> None:
+    def _require_billing(
+        self, provider: str, acks: dict[str, dict[str, str]] | None = None, *, evidence: BillingEvidence | None = None,
+    ) -> None:
         records = load_global_config(self.paths).billing_acks if acks is None else acks
-        result = self._billing_denial(provider, records)
+        result = self._billing_denial(provider, records, evidence=evidence)
         if result:
             raise BillingAdmissionDenied(*result)
 
@@ -1583,6 +1744,7 @@ class OksokoEngine:
         self, project: ProjectRecord, provider: str, mode: Mode, requested_scope: PermissionScope,
     ) -> SessionRecord:
         """Admit a director session for a client that manages its own director process."""
+        self.refresh_config()
         root = Path(project.canonical_path)
         project = self.require_project(root, expected_project_id=project.project_id)
         scope = self._session_scope(mode, requested_scope)
@@ -1811,13 +1973,14 @@ class OksokoEngine:
         routing_policy: RoutingPolicy | str | None, model: str | None, effort: str | None, prompt: str,
         handover: bool = False, target_provider: str | None = None, probe: bool = False,
     ) -> dict[str, Any]:
+        self.refresh_config()
         root = Path(project.canonical_path)
         mode, prompt = parse_mode_prefix(prompt, explicit_mode=Mode(mode))
         scope = self._session_scope(mode, PermissionScope(scope))
         if self.paths.is_conversation_workspace(root) and mode != Mode.CHAT:
             raise PolicyViolationError("Internal conversation workspaces only allow CHAT mode or scoped panel work")
         if scope == PermissionScope.WORKSPACE_WRITE:
-            self._require_separate_checkout(root)
+            self._require_separate_checkout(root, probe=probe)
         director_scope = self._director_scope(mode, scope)
         enabled = self._enabled_adapter_names()
         installed = set()
@@ -1873,6 +2036,7 @@ class OksokoEngine:
                 ))
         decision = self._route(
             project=project, policy=policy, snapshots=snapshots, initial_selection=not handover, model=model, effort=effort,
+            refresh_shared_seats=False, probe_models=probe,
             prompt=prompt, billing_evidence=billing, allowed_providers=allowed, include_excluded_candidates=True,
             available_adapters=installed, enabled_adapters=enabled, quota_pools=self._quota_pools_map(),
             active_loads=self.store.count_active_tasks_by_provider(), capabilities_map=self._capabilities_map(),
@@ -1991,15 +2155,19 @@ class OksokoEngine:
         quota_failover_from: str | None = None, billing_evidence: dict[str, BillingEvidence] | None = None,
         project: ProjectRecord | None = None, policy: RoutingPolicy | str | None = None,
         role: Role = Role.DIRECTOR, prompt: str = "", include_excluded_candidates: bool = False,
+        refresh_shared_seats: bool = True, probe_models: bool = True,
+        model_denials: dict[str, str] | None = None,
         **options,
     ) -> RoutingDecision:
+        self.refresh_config()
         policy = RoutingPolicy(policy if policy is not None else (
             project.routing_policy if project is not None else self.config.routing_policy
         ))
         if project is not None:
             options.setdefault("project_reserves", project.quota_reserves)
         providers = options["allowed_providers"]
-        incompatible = self._model_selection_denials(providers, model, effort)
+        incompatible = (self._model_selection_denials(providers, model, effort, probe=probe_models)
+                        if model_denials is None else model_denials)
         options["model_denials"] = incompatible
         selection_denials = options.setdefault("selection_denials", {})
         observations = (
@@ -2073,9 +2241,32 @@ class OksokoEngine:
             }
         if policy == RoutingPolicy.MAX_QUALITY and options.get("performance") is None and len(providers) > 1:
             options["performance"] = self._quality_performance(providers, role, prompt, model, effort)
-        return self.router.select_provider(
-            snapshots=observations, policy=policy, agent_families=self._agent_families_map(), **options,
-        )
+        families = self._agent_families_map()
+        select = partial(self.router.select_provider, policy=policy, agent_families=families, **options)
+        decision = select(snapshots=observations)
+        exhausted = {item["quota_pool"] for item in decision.candidates if item["status"] == "shared_pool_exhausted"}
+        if not refresh_shared_seats or not exhausted:
+            return decision
+        now = options.get("now") or datetime.now(timezone.utc)
+        peers = stale_codex_seat_peers(exhausted, observations, options.get("quota_pools") or {}, now, families)
+        if not peers:
+            return decision
+        updated = dict(observations)
+        for name in peers:
+            previous = observations[name]
+            probed = self.registry.safe_probe_quota(name)
+            now = datetime.now(timezone.utc)
+            if ((identity := quota_identity(previous)) is None
+                    or probed.availability not in (Availability.AVAILABLE, Availability.EXHAUSTED)
+                    or not probed.windows or not probed.is_fresh(now)
+                    or quota_identity(probed) != identity):
+                continue
+            updated[name] = self.store.save_quota_snapshot(
+                probed, merge=lambda current: (
+                    merge_quota_observation(current, probed, now) if current == previous else current or previous
+                ),
+            )
+        return select(snapshots=updated) if updated != observations else decision
 
     def _account_peers(self, provider: str) -> set[str]:
         if not self.config.cross_account_failover:
@@ -2094,13 +2285,16 @@ class OksokoEngine:
 
     def _admit_launch(
         self, provider: str, project: ProjectRecord, priority: TaskPriority,
-        snapshots: dict[str, QuotaSnapshot], *, model: str | None = None,
+        snapshots: dict[str, QuotaSnapshot], *, model: str | None = None, authoritative_view: bool = True,
+        model_validated: bool = False,
     ) -> None:
+        self.refresh_config()
         if provider not in project.allowed_providers or not self.registry.is_enabled(provider):
-            raise WorkerUnavailable("Provider is no longer authorized for dispatch")
+            raise WorkerUnavailable(translate("en", "error.admission_unauthorized"))
         self._require_managed_execution(provider)
         self._enforce_explicit_reserve_admission(
-            provider, project, snapshots, priority, authoritative_view=True, model=model,
+            provider, project, snapshots, priority, authoritative_view=authoritative_view, model=model,
+            model_validated=model_validated,
         )
 
     def _authorize_launch(
@@ -2110,14 +2304,39 @@ class OksokoEngine:
         provider,
         priority,
         *,
+        adapter: BaseAdapter,
         write_project: Path | None = None,
         pre_commit_check: Callable[[], None] | None = None,
         in_process: bool = False,
         model: str | None = None,
+        effort: str | None = None,
+        unsandboxed_read: bool = False,
     ) -> None:
+        if model is not None or effort is not None:
+            if adapter.uses_native_context and adapter.uses_live_model_catalog:
+                # The adapter validated the model in its launch context. The
+                # same context must still pass the identity check at commit.
+                if pre_commit_check is None:
+                    raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
+            else:
+                try:
+                    adapter.validate_model_selection(model, effort)
+                except ValueError as exc:
+                    raise WorkerUnavailable(str(exc)) from exc
+
         @contextmanager
         def admission_policy():
             with global_config_lock(self.paths):
+                config = self.refresh_config()
+                registration = self._registered_auth_profiles.get(provider)
+                if (self.registry.get(provider) is not adapter
+                        or (registration is not None and (
+                            registration[1] is not adapter
+                            or load_global_config(self.paths).auth_profiles.get(provider) != registration[0]
+                        ))):
+                    raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
+                if unsandboxed_read and config.os_readonly_sandbox:
+                    raise WorkerUnavailable(translate("en", "error.admission_sandbox_changed"))
                 self._require_billing(provider)
                 if write_project is not None:
                     self._require_separate_checkout(write_project)
@@ -2126,7 +2345,7 @@ class OksokoEngine:
         self.store.authorize_attempt_launch(
             attempt_id, launch,
             admit=lambda snapshots, current_project: self._admit_launch(
-                provider, current_project, priority, snapshots, model=model,
+                provider, current_project, priority, snapshots, model=model, model_validated=True,
             ),
             admission_lock=admission_policy(),
             pre_commit_check=pre_commit_check,
@@ -2151,7 +2370,7 @@ class OksokoEngine:
         snapshots: dict[str, QuotaSnapshot],
         priority: TaskPriority,
         *, authoritative_view: bool = False, live_snapshot: QuotaSnapshot | None = None,
-        model: str | None = None,
+        model: str | None = None, model_validated: bool = False,
     ) -> None:
         """Apply the same shared pool and reserve admission as automatic routing."""
         self._require_routing_policy(project, provider, model)
@@ -2172,6 +2391,8 @@ class OksokoEngine:
         decision = self._route(
             project=project, model=model,
             allowed_providers=[provider], available_adapters={provider}, apply_billing=False, explicit_provider=True,
+            refresh_shared_seats=not authoritative_view,
+            model_denials={} if model_validated else None,
             snapshots=observations,
             priority=priority, project_reserves=project.quota_reserves,
             quota_pools=pools,
@@ -2184,7 +2405,7 @@ class OksokoEngine:
                 return
             if candidate["status"] == "reserved_for_critical":
                 raise QuotaAdmissionDenied(
-                    f"Provider {provider!r} blocked by Quota Reserve (use --priority critical)"
+                    translate("en", "admission.quota_reserve", provider=repr(provider))
                 )
             denial = QuotaAdmissionDenied if self._no_candidate_status(decision) == TaskStatus.PAUSED_QUOTA else WorkerUnavailable
             raise denial(f"Provider {provider!r} unavailable: {candidate['note']}")
@@ -2209,7 +2430,11 @@ class OksokoEngine:
                 reason = "settings_override"
             elif disc.project_context_blocked:
                 reason = "project_context"
-            message = f"Adapter {provider!r} is unavailable or unhealthy: {disc.notes or 'not installed'}"
+            message = f"Adapter {provider!r} is unavailable or unhealthy"
+            if disc.project_context_blocked:
+                message = _bounded_reason(disc.notes or "") or message + " because of project settings"
+            elif getattr(disc.billing, "transient", False):
+                message += ". " + translate("en", "onboarding.reason.verification_failed")
             if reason == "settings_override":
                 message += (
                     ". Keep those settings and register a separate configuration root for Oksoko with "
@@ -2217,7 +2442,7 @@ class OksokoEngine:
                     "(docs/USAGE.md, \"Separate agent profiles\")"
                 )
             raise ProviderAdmissionDenied(message, reason=reason)
-        self._require_billing(provider)
+        self._require_billing(provider, evidence=disc.billing)
         self._require_adapter_capabilities(provider, role, scope, solo_read_worker_only=solo_read_worker_only)
 
     def _require_adapter_capabilities(
@@ -2264,7 +2489,7 @@ class OksokoEngine:
         return model
 
     def _model_selection_denials(
-        self, providers: Collection[str], model: str | None, effort: str | None,
+        self, providers: Collection[str], model: str | None, effort: str | None, *, probe: bool = True,
     ) -> dict[str, str]:
         if model is None and effort is None:
             return {}
@@ -2276,7 +2501,8 @@ class OksokoEngine:
                 continue
             try:
                 selected_model = self._resolve_attempt_model(name, model) if effort is not None else model
-                adapter.validate_model_selection(selected_model, effort)
+                validate = adapter.validate_model_selection if probe else adapter.validate_passive_model_selection
+                validate(selected_model, effort)
             except ValueError as exc:
                 denials[name] = str(exc)
         return denials
@@ -2290,8 +2516,9 @@ class OksokoEngine:
         session_id: str,
         project: ProjectRecord,
         priority: TaskPriority,
-        on_start,
+        attempt_id: str,
         requested_provider: str | None,
+        write_project: Path | None = None,
         worktree: WorktreeHandle | None = None,
         cancel_event=None,
         is_canceled_fn=None,
@@ -2306,12 +2533,12 @@ class OksokoEngine:
                 ok=False,
                 output_text="",
                 error_kind=ErrorKind.PROCESS_ERROR,
-                error_message=f"Adapter missing: {provider}",
+                error_message=translate("en", "error.project_provider_unavailable"),
                 returncode=-1,
             )
         if self.registry.is_registered_process_plugin(provider) and requested_provider != provider:
             return RunResult(
-                provider, False, "", ErrorKind.PROCESS_ERROR, "Registered process plugins require explicit selection",
+                provider, False, "", ErrorKind.PROCESS_ERROR, translate("en", "error.admission_plugin"),
                 returncode=-1, raw_metadata={"admission_denied": True},
             )
         done = threading.Event()
@@ -2367,7 +2594,7 @@ class OksokoEngine:
             if canceled():
                 raise TaskCanceledError("Task canceled before adapter execution")
             if not renew(before_launch=True):
-                return RunResult(provider, False, "", ErrorKind.TIMEOUT, "Timed out renewing the launch lease",
+                return RunResult(provider, False, "", ErrorKind.TIMEOUT, translate("en", "error.admission_lease"),
                                  returncode=-1, raw_metadata={"admission_denied": True})
             heartbeat_thread = threading.Thread(target=heartbeat, daemon=True, name="oksoko-lease-heartbeat")
             heartbeat_thread.start()
@@ -2375,16 +2602,42 @@ class OksokoEngine:
                 raise TaskCanceledError("Task canceled before adapter execution")
             current_project = self.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
             current_project_root = Path(current_project.canonical_path)
+            config = self.refresh_config()
+            if self.registry.get(provider) is not adapter:
+                raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
             self._require_managed_execution(provider)
             self._require_adapter_capabilities(
                 provider, role, req.permission_scope, solo_read_worker_only=solo_read_worker_only,
             )
             runner = self.runner
-            if self.config.os_readonly_sandbox and req.permission_scope != PermissionScope.WORKSPACE_WRITE:
+            read_only = req.permission_scope != PermissionScope.WORKSPACE_WRITE
+            if config.os_readonly_sandbox and read_only:
                 if self.registry.is_in_process_openai(provider):
-                    raise PlatformUnsupportedError("OS read-only sandbox requires an out-of-process adapter")
-                runner.verify_readonly_sandbox()
+                    return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR,
+                                     translate("en", "error.admission_sandbox"),
+                                     returncode=-1, raw_metadata={"admission_denied": True})
+                try:
+                    runner.verify_readonly_sandbox()
+                except PlatformUnsupportedError as exc:
+                    return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, _bounded_reason(str(exc)) or
+                                     ErrorKind.PROCESS_ERROR.value,
+                                     returncode=-1, raw_metadata={"admission_denied": True})
                 runner = ProcessRunner(runner.logs_dir, runner.max_output_bytes, create=False, os_readonly_sandbox=True)
+            in_process = role == Role.WORKER and self.registry.is_in_process_openai(provider)
+            authorize = partial(
+                self._authorize_launch, attempt_id, provider=provider, priority=priority, model=req.model,
+                effort=req.effort,
+                write_project=write_project, in_process=in_process,
+                unsandboxed_read=read_only and not config.os_readonly_sandbox,
+                adapter=adapter,
+            )
+
+            def record_pid(pid: int):
+                self.store.update_attempt_pid(attempt_id, pid, pgid=pid)
+                return lambda launch, pre_commit_check=None: authorize(launch, pre_commit_check=pre_commit_check)
+
+            if in_process:
+                req = replace(req, authorize_in_process_launch=authorize)
             explicit_only = self.registry.explicit_dispatch_only(provider)
             agy_snapshot = None
             native_agy = self.registry.is_native_agy(provider)
@@ -2392,9 +2645,10 @@ class OksokoEngine:
             if not native_admission:
                 disc = self._discover_billing(provider, cwd=req.working_dir, project_root=current_project_root)
                 if disc.project_context_blocked:
-                    raise WorkerUnavailable(disc.notes or "Provider blocked by project context")
-                self._require_billing(provider)
-            self._admit_launch(provider, current_project, priority, self.store.list_quota_snapshots(), model=req.model)
+                    raise WorkerUnavailable(translate("en", "error.project_provider_context"))
+                self._require_billing(provider, evidence=disc.billing)
+            self._admit_launch(provider, current_project, priority, self.store.list_quota_snapshots(),
+                               model=req.model, authoritative_view=False)
 
             def check_current_billing(discovery: AdapterDiscovery) -> str | None:
                 evidence = self.registry.billing_evidence(provider, discovery)
@@ -2432,24 +2686,38 @@ class OksokoEngine:
                         expected_state_roots=self._expected_state_roots(),
                     ),
                     runner,
-                    on_start=on_start,
+                    on_start=None if in_process else record_pid,
                     cancel_event=cancel_event,
                     is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
                 )
+            # Adapter messages can contain arbitrary CLI output, even on admission denial.
+            if not result.ok and result.raw_metadata.get("admission_denied") is True:
+                result = _sanitize_prelaunch_failure(result)
+            else:
+                reason = None if result.ok else {
+                    ErrorKind.QUOTA_EXHAUSTED: translate("en", "status.paused_quota"),
+                    ErrorKind.AUTH_REQUIRED: translate("en", "setup.status.sign_in"),
+                }.get(result.error_kind, result.error_kind.value)
+                refresh_failure = classified_error_message(provider, ErrorKind.AUTH_REQUIRED, refresh_failed=True)
+                if not result.ok and result.error_kind == ErrorKind.AUTH_REQUIRED and result.error_message == refresh_failure:
+                    reason = refresh_failure
+                result = replace(result, error_message=reason)
             if report:
                 result = replace(result, raw_metadata={**result.raw_metadata, **report})
-            changed = False
             if before is not None:
+                worktree_error = None
                 try:
-                    changed = before != worktree_contents(worktree)
+                    if before != worktree_contents(worktree):
+                        worktree_error = "The read-only worktree changed. The checkout was retained for review."
+                except GitTimeoutError:
+                    worktree_error = "Git timed out checking the read-only worktree. The checkout was retained for review."
                 except (GitError, OSError):
-                    changed = True
-            if changed:
-                result = replace(
-                    result, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
-                    error_message="Antigravity changed its read-only worktree. The checkout was retained for review.",
-                    raw_metadata={"worktree_changed": True}, provider_session_id=None,
-                )
+                    worktree_error = "Oksoko could not verify the read-only worktree. The checkout was retained for review."
+                if worktree_error:
+                    result = replace(
+                        result, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
+                        error_message=worktree_error, raw_metadata={"retain_worktree": True}, provider_session_id=None,
+                    )
             if result.ok and (result.returncode != 0 or result.error_kind != ErrorKind.NONE):
                 result = replace(result, ok=False, error_kind=ErrorKind.PROCESS_ERROR,
                                  error_message="Adapter reported inconsistent completion evidence")
@@ -2461,28 +2729,31 @@ class OksokoEngine:
                         project_id=project.project_id, session_id=session_id,
                     )
                 elif result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not result.raw_metadata.get("admission_denied"):
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_kind.value)
+                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
             if result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not explicit_only:
                 if not native_agy:
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_kind.value)
+                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
                 elif (agy_snapshot is not None and req.model == self.config.agy_model
                       and not result.raw_metadata.get("admission_denied")):
                     scope = (agy_snapshot if agy_snapshot.confidence != "unknown" else
                              replace(agy_snapshot, quota_pool=f"agy:{agy_snapshot.auth_profile}"))
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_kind.value, scope=scope)
-            if result.error_message is not None:
-                result = replace(result, error_message=sanitize_persisted_text(result.error_message))
+                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message, scope=scope)
             return result
         except PlatformUnsupportedError as exc:
-            return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, str(exc), returncode=-1,
-                             raw_metadata={"admission_denied": True})
-        except QuotaAdmissionDenied:
+            return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR,
+                             _bounded_reason(str(exc)) or ErrorKind.PROCESS_ERROR.value,
+                             returncode=-1, raw_metadata={"admission_denied": True})
+        except QuotaAdmissionDenied as exc:
             return RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.QUOTA_EXHAUSTED,
-                             error_message="Quota admission denied before execution", returncode=-1,
+                             error_message=_bounded_reason(str(exc)) or ErrorKind.QUOTA_EXHAUSTED.value, returncode=-1,
                              raw_metadata={"admission_denied": True})
-        except WorkerUnavailable:
+        except BillingAdmissionDenied as exc:
+            key = "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
+            return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, translate("en", key), returncode=-1,
+                             raw_metadata={"admission_denied": True})
+        except WorkerUnavailable as exc:
             return RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
-                             error_message="Provider unavailable before execution", returncode=-1,
+                             error_message=_bounded_reason(str(exc)) or ErrorKind.PROCESS_ERROR.value, returncode=-1,
                              raw_metadata={"admission_denied": True})
         except (TaskCanceledError, FencingTokenError):
             raise
@@ -2492,7 +2763,7 @@ class OksokoEngine:
                                     {"provider": provider, "error": msg})
             return RunResult(
                 provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
-                error_message=msg, returncode=-1,
+                error_message=ErrorKind.PROCESS_ERROR.value, returncode=-1,
             )
         finally:
             done.set()
@@ -2761,16 +3032,77 @@ class OksokoEngine:
             raise CheckpointEvidenceError(str(exc)) from exc
         return require_unchanged
 
+    @staticmethod
+    def _worktree_fingerprint(handle: WorktreeHandle) -> dict[str, str]:
+        contents = worktree_contents(handle)
+        tip = contents[Path("HEAD")]
+        if (contents[Path("branch")] != f"refs/heads/{handle.branch_name}".encode()
+                or not isinstance(tip, bytes) or not re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", tip)):
+            raise GitError("Cannot verify the isolated worktree branch")
+        entries = sorted(contents.items())
+        return {
+            "sha256": hashlib.sha256(repr(entries).encode("utf-8", errors="surrogatepass")).hexdigest(),
+            "branch_tip": tip.decode("ascii"),
+        }
+
+    def _cleanup_completed_worktree(self, task: TaskRecord, handle: WorktreeHandle) -> None:
+        try:
+            fingerprint = self._worktree_fingerprint(handle)
+        except (GitError, OSError):
+            fingerprint = None
+        try:
+            recorded = self.store.record_worktree_cleanup(task.task_id, succeeded=False, fingerprint=fingerprint)
+            if recorded and fingerprint is not None and remove_isolated_worktree(
+                handle, expected_tip=fingerprint["branch_tip"],
+            ):
+                self.store.record_worktree_cleanup(task.task_id, succeeded=True)
+        except (StoreError, sqlite3.Error):
+            _LOG.warning("Could not record worktree cleanup state for task %s", task.task_id)
+
+    def _retry_worktree_cleanup(self, task: TaskRecord) -> None:
+        if task.status != TaskStatus.SUCCEEDED or not task.worktree_path:
+            return
+        scope = {"project_id": task.project_id, "task_id": task.task_id, "limit": 1}
+        pending = self.store.list_events(event_type="worktree.cleanup_pending", **scope)
+        if not pending:
+            return
+        completed = self.store.list_events(event_type="worktree.cleanup_completed", **scope)
+        if completed and completed[0]["event_id"] > pending[0]["event_id"]:
+            return
+        path = self.paths.worktrees_dir / task.project_id / task.task_id
+        if Path(task.worktree_path) != path:
+            return
+        project = self.store.get_project(task.project_id)
+        if project is None:
+            return
+        try:
+            root = Path(project.canonical_path)
+            self.require_project(root, expected_project_id=task.project_id)
+            repo = git_checkout_root(root)
+            handle = WorktreeHandle(repo, path, f"oksoko/{task.task_id}", "", False, root.relative_to(repo))
+            fingerprints = self.store.list_events(event_type="worktree.cleanup_fingerprint", **scope)
+            fingerprint = fingerprints[0]["payload"] if fingerprints else {}
+            tip = fingerprint.get("branch_tip")
+            if (not isinstance(tip, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tip)
+                    or (os.path.lexists(path) and self._worktree_fingerprint(handle) != fingerprint)):
+                return
+            succeeded = remove_isolated_worktree(handle, expected_tip=tip)
+            self.store.record_worktree_cleanup(task.task_id, succeeded=succeeded)
+        except (GitError, OSError, StoreError, SecurityError, ValueError, sqlite3.Error):
+            return
+
     def _verify_completed_worker_deliveries(self, task_id: str) -> None:
         for child in self.store.list_child_tasks(task_id):
             if child.status == TaskStatus.SUCCEEDED:
                 self._verify_cached_delivery(child)
+                self._retry_worktree_cleanup(child)
 
     def _cached_director_outcome(self, task: TaskRecord) -> RunOutcome:
         checkpoint_id = None
         if task.status == TaskStatus.SUCCEEDED:
             if task.deliverable_path:
                 self._verify_cached_delivery(task)
+                self._retry_worktree_cleanup(task)
             try:
                 checkpoint_id = self.store.repair_completion_checkpoint(task.project_id, task.task_id)
             except CheckpointEvidenceError as exc:
@@ -2780,8 +3112,15 @@ class OksokoEngine:
         session = self.store.get_session(task.session_id)
         if session is None:
             raise StoreError(f"Missing session for cached task {task.task_id}")
+        final = None
+        if task.status == TaskStatus.SUCCEEDED and (
+            task.mode == Mode.TEAM or (task.mode == Mode.SOLO and task.permission_scope == PermissionScope.WORKSPACE_WRITE)
+        ):
+            attempts = self.store.list_attempts(task.task_id)
+            if attempts and attempts[-1]["status"] == "succeeded" and attempts[-1]["completion_verified"]:
+                final = attempts[-1]["output_summary"]
         return RunOutcome(task=task, session=session, director_provider=task.director_provider,
-                          final_output=task.result_summary or "", checkpoint_id=checkpoint_id,
+                          final_output=final or task.result_summary or "", final_message=final, checkpoint_id=checkpoint_id,
                           needs_human_action=task.error_message if task.status == TaskStatus.NEEDS_REVIEW else None)
 
     def _wait_for_worker_capacity(self, reserve: Callable[[], Any]) -> Any:
@@ -2809,6 +3148,7 @@ class OksokoEngine:
         status = TaskStatus.NEEDS_REVIEW
         output = message = None
         try:
+            self.refresh_config()
             project = self.require_project(project_path)
             session = self.store.acquire_shared_read_session(
                 project.project_id, EXTERNAL_DIRECTOR_PROVIDER, Mode.TEAM,
@@ -2865,6 +3205,7 @@ class OksokoEngine:
     ) -> dict[str, Any]:
         """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR."""
         self.require_control_context()
+        self.refresh_config()
         validate_task_timeout(spec.timeout_seconds)
         project = self.require_project(project_path)
         project_root = Path(project.canonical_path)
@@ -2945,6 +3286,7 @@ class OksokoEngine:
                     if not self.store.completion_verified(existing_w.task_id):
                         raise CachedDeliveryError(existing_w.task_id, "completion")
                     self._verify_cached_delivery(existing_w)
+                    self._retry_worktree_cleanup(existing_w)
                 return {
                     "task_id": existing_w.task_id,
                     "provider": existing_w.assigned_provider,
@@ -2984,8 +3326,19 @@ class OksokoEngine:
                 self._verify_adapter_eligible(
                     chosen_provider, Role.WORKER, spec.permission_scope, cwd=working_dir, project_root=project_root
                 )
+            except BillingAdmissionDenied as exc:
+                key = "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
+                raise WorkerUnavailable(translate("en", key)) from exc
+            except ProviderAdmissionDenied as exc:
+                key = {
+                    "disabled": "error.project_provider_disabled",
+                    "unavailable": "error.project_provider_unavailable",
+                    "project_context": "error.project_provider_context",
+                    "settings_override": "error.admission_settings_override",
+                }[exc.reason]
+                raise WorkerUnavailable(_bounded_reason(translate("en", key))) from exc
             except PolicyViolationError as exc:
-                raise WorkerUnavailable(str(exc)) from exc
+                raise WorkerUnavailable(_bounded_reason(str(exc))) from exc
             self._enforce_explicit_reserve_admission(
                 chosen_provider, project, self.store.list_quota_snapshots(), priority, model=model,
             )
@@ -3122,6 +3475,7 @@ class OksokoEngine:
             return request_cancel_event is not None and request_cancel_event.is_set()
 
         original_working_dir = working_dir
+        capacity = ExitStack()
         try:
             if request_canceled():
                 raise TaskCanceledError("Request canceled before worker execution")
@@ -3140,7 +3494,9 @@ class OksokoEngine:
 
                 if worktree_handle is None and (
                     spec.permission_scope == PermissionScope.WORKSPACE_WRITE
-                    or native_agy or (self.registry.explicit_dispatch_only(current_provider) and not in_process_openai)
+                    or native_agy or (self.registry.explicit_dispatch_only(current_provider) and not in_process_openai
+                                      and not (isinstance(adapter, GrokAdapter)
+                                               and spec.permission_scope == PermissionScope.CHAT_ONLY))
                 ):
                     def reserve_worktree(handle: WorktreeHandle) -> None:
                         self.store.transition_task(
@@ -3226,33 +3582,19 @@ class OksokoEngine:
                 })
                 cancel_evt = self._cancel_events.setdefault(task_rec.task_id, threading.Event())
 
-                def _record_worker_pid(pid: int, _att=att_id):
-                    self.store.update_attempt_pid(_att, pid, pgid=pid)
-                    return lambda launch, pre_commit_check=None: self._authorize_launch(
-                        _att, launch, current_provider, priority, pre_commit_check=pre_commit_check, model=req.model,
-                    )
-
-                if in_process_openai:
-                    req = replace(req, authorize_in_process_launch=lambda launch: self._authorize_launch(
-                        att_id, launch, current_provider, priority, in_process=True, model=req.model,
-                    ))
-
                 res = self._safe_execute_adapter(
                     current_provider,
                     req,
                     role=Role.WORKER,
                     session_id=worker_session.session_id,
-                    project=project, priority=priority, on_start=None if in_process_openai else _record_worker_pid,
+                    project=project, priority=priority, attempt_id=att_id,
                     requested_provider=spec.provider, worktree=worktree_handle, cancel_event=cancel_evt,
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
                     report_attribution=task_rec.parent_task_id is not None,
                 )
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
-                agy_prelaunch = native_agy and denied_before_launch and not res.ok
                 claims = []
-                if agy_prelaunch:
-                    res = _sanitize_agy_prelaunch_failure(res)
-                elif spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
+                if spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
                     if res.ok:
                         final_text = res.raw_metadata.get("final_message")
                         claims = extract_claims(final_text if isinstance(final_text, str) and final_text else res.output_text)
@@ -3266,15 +3608,7 @@ class OksokoEngine:
                     )
                     if res.ok:
                         diag += f"\nWorker-reported tests (unverified): {_worker_test_report(res)}"
-                    res = replace(
-                        res,
-                        output_text=diag if res.ok else "",
-                        error_message=(
-                            f"{res.error_kind.value} (returncode={res.returncode}"
-                            + (f", {parse_err}" if parse_err else "")
-                            + ")"
-                        ) if (not res.ok or res.error_message) else None,
-                    )
+                    res = replace(res, output_text=diag if res.ok else "")
                 final = res.raw_metadata.get("final_message")
                 panel_output = (_conversation_attempt_output(res)
                                 if self.paths.is_conversation_workspace(project_root) else None)
@@ -3283,7 +3617,7 @@ class OksokoEngine:
                     status=("not_started" if denied_before_launch else "succeeded" if res.ok else
                             "canceled" if res.error_kind == ErrorKind.CANCELED else "failed"),
                     error_kind=res.error_kind,
-                    error_message=(res.error_message if agy_prelaunch else res.error_kind.value) if not res.ok else None,
+                    error_message=res.error_message,
                     log_path=res.log_path,
                     output_summary=panel_output,
                     completion_verified=res.ok,
@@ -3320,7 +3654,7 @@ class OksokoEngine:
                                 **fence,
                                 assigned_provider=current_provider,
                                 error_kind=ErrorKind.PROCESS_ERROR,
-                                error_message=f"Deliverable capture/verification failed; worktree preserved: {exc}",
+                                error_message="Deliverable capture or verification failed. The checkout was retained for review.",
                             )
                             self._release_session(worker_session.session_id, status="failed")
                             return {
@@ -3330,7 +3664,7 @@ class OksokoEngine:
                                 "status": disposition.value, "mandatory": spec.mandatory,
                                 "output": redact_secrets(res.output_text),
                                 "error_kind": ErrorKind.PROCESS_ERROR.value,
-                                "error_message": redact_secrets(str(exc)),
+                                "error_message": "Deliverable capture or verification failed. The checkout was retained for review.",
                                 "worktree_preserved": str(worktree_handle.worktree_path),
                                 "failovers": failovers,
                             }
@@ -3457,7 +3791,7 @@ class OksokoEngine:
                         }
                     read_only_agy = native_agy and spec.permission_scope != PermissionScope.WORKSPACE_WRITE
                     if (read_only_agy
-                            and worktree_handle is not None and not res.raw_metadata.get("worktree_changed")
+                            and worktree_handle is not None and not res.raw_metadata.get("retain_worktree")
                             and discard_unstarted_worktree(worktree_handle)):
                         self.store.transition_task(task_rec.task_id, TaskStatus.RUNNING, **fence, clear_worktree=True)
                         worktree_handle = None
@@ -3603,7 +3937,7 @@ class OksokoEngine:
 
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
                         and not native_agy and not self.registry.explicit_dispatch_only(current_provider)):
-                    self._mark_provider_auth_required(current_provider, res.error_kind.value)
+                    self._mark_provider_auth_required(current_provider, res.error_message)
 
                 final_status = (
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
@@ -3649,9 +3983,12 @@ class OksokoEngine:
             }
         finally:
             self._cancel_events.pop(task_rec.task_id, None)
-            self._release_after_failure(worker_session.session_id, status="failed")
-            if worktree_handle is not None and safe_to_remove_worktree:
-                remove_isolated_worktree(worktree_handle, delete_branch=True)
+            try:
+                self._release_after_failure(worker_session.session_id, status="failed")
+                if worktree_handle is not None and safe_to_remove_worktree:
+                    self._cleanup_completed_worktree(task_rec, worktree_handle)
+            finally:
+                capacity.close()
 
     def _run_team_workers(
         self,
@@ -3697,7 +4034,7 @@ class OksokoEngine:
                     "status": (TaskStatus.PAUSED_QUOTA if quota_denied else TaskStatus.BLOCKED).value,
                     "mandatory": sub.mandatory,
                     "error_kind": (ErrorKind.QUOTA_EXHAUSTED if quota_denied else ErrorKind.PROCESS_ERROR).value,
-                    "error_message": redact_secrets(str(exc)), "output": "", "failovers": [],
+                    "error_message": _bounded_reason(str(exc)), "output": "", "failovers": [],
                 }
             except TaskCanceledError:
                 if not self.store.is_task_cancel_requested(task.task_id):
@@ -3892,6 +4229,7 @@ class OksokoEngine:
             }
             return self._route(
                 project=project, role=role, prompt=prompt,
+                refresh_shared_seats=False,
                 snapshots=snapshots, initial_selection=True, explicit_provider=provider is not None,
                 model=model if role == Role.DIRECTOR else None, effort=effort if role == Role.DIRECTOR else None,
                 allowed_providers=allowed, available_adapters=installed, enabled_adapters=enabled,
@@ -3948,6 +4286,7 @@ class OksokoEngine:
     ) -> RunOutcome:
         """Execute a managed task with dynamic DIRECTOR leadership, checkpoints, and safe failover."""
         self.require_control_context()
+        self.refresh_config()
         validate_task_timeout(timeout_seconds)
         for subtask in subtasks or ():
             validate_task_timeout(subtask.timeout_seconds)
@@ -4271,7 +4610,9 @@ class OksokoEngine:
                         queue_status,
                         session_id=session.session_id,
                         error_kind=err_kind,
-                        error_message=routing_decision.reason,
+                        error_message=_bounded_reason(translate("en", "error.admission_no_agent") + " " + ", ".join(
+                            f"{c['provider']}: {c['status']}" for c in routing_decision.candidates
+                        )),
                         next_retry_at=next_retry,
                         expected_session_id=session.session_id,
                         expected_fencing_token=session.fencing_token,
@@ -4337,6 +4678,7 @@ class OksokoEngine:
         handover_reason: str | None = None
         director_worktree: WorktreeHandle | None = None
         remove_director_worktree = False
+        capacity = ExitStack()
 
         try:
             if (
@@ -4477,11 +4819,12 @@ class OksokoEngine:
                     artifact = w_res.get("deliverable_manifest") or {}
                     exclusions = artifact.get("skipped_sensitive_files", []) + artifact.get("ignored_files", [])
                     worker_ref = w_res["task_id"] or w_res["provider"]
-                    reason_msg = f"Worker subtask requires attention: {worker_ref}={w_res['status']}"
-                    if w_res.get("error_message") and parent_status in (TaskStatus.NEEDS_REVIEW, TaskStatus.BLOCKED):
-                        reason_msg += f" ({w_res['error_message']})"
+                    reason_msg = f"{translate('en', 'error.admission_worker')}: {worker_ref}={w_res['status']}"
+                    if detail := safe_error_detail(w_res.get("error_kind"), w_res.get("error_message")):
+                        reason_msg += f" ({detail})"
                     if exclusions:
-                        reason_msg += f" (excluded paths: {exclusions!r})"
+                        reason_msg += f" ({len(exclusions)} excluded paths)"
+                    reason_msg = _bounded_reason(reason_msg)
                     task_rec = self.store.transition_task(
                         task_rec.task_id,
                         parent_status,
@@ -4564,7 +4907,9 @@ class OksokoEngine:
                 )
 
                 director_cwd = target_cwd
-                if (native_agy or self.registry.explicit_dispatch_only(current_provider)
+                if (native_agy or (self.registry.explicit_dispatch_only(current_provider)
+                                   and not (isinstance(self.registry.get(current_provider), GrokAdapter)
+                                            and director_scope == PermissionScope.CHAT_ONLY))
                         or (is_rerun and director_scope == PermissionScope.WORKSPACE_WRITE)):
                     def reserve_director_worktree(handle: WorktreeHandle) -> None:
                         self.store.transition_task(
@@ -4624,21 +4969,13 @@ class OksokoEngine:
                 )
                 cancel_evt = self._cancel_events.setdefault(task_rec.task_id, threading.Event())
 
-                def _record_pid(pid: int, _att=att_id):
-                    self.store.update_attempt_pid(_att, pid, pgid=pid)
-                    return lambda launch, pre_commit_check=None: self._authorize_launch(
-                        _att, launch, current_provider, priority,
-                        write_project=target_cwd if director_scope == PermissionScope.WORKSPACE_WRITE else None,
-                        pre_commit_check=pre_commit_check,
-                        model=req.model,
-                    )
-
                 res = self._safe_execute_adapter(
                     current_provider,
                     req,
                     role=Role.DIRECTOR,
                     session_id=current_session.session_id,
-                    project=project, priority=priority, on_start=_record_pid,
+                    project=project, priority=priority, attempt_id=att_id,
+                    write_project=target_cwd if director_scope == PermissionScope.WORKSPACE_WRITE else None,
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
                     report_attribution=mode == Mode.TEAM,
@@ -4664,10 +5001,7 @@ class OksokoEngine:
                         res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
                                       error_message=delivery_review)
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
-                agy_prelaunch = native_agy and denied_before_launch and not res.ok
-                if agy_prelaunch:
-                    res = _sanitize_agy_prelaunch_failure(res)
-                elif permission_scope == PermissionScope.WORKSPACE_WRITE:
+                if permission_scope == PermissionScope.WORKSPACE_WRITE:
                     parse_err = res.raw_metadata.get("parse_error") if isinstance(res.raw_metadata, dict) else None
                     diag = (
                         f"[workspace_write] provider={current_provider} ok={res.ok} "
@@ -4675,29 +5009,35 @@ class OksokoEngine:
                         f"workers={len(worker_results)}"
                         + (f" parse_error={parse_err}" if parse_err else "")
                     )
-                    res = replace(
-                        res,
-                        output_text=diag if res.ok else "",
-                        error_message=(
-                            f"{res.error_kind.value} (returncode={res.returncode}"
-                            + (f", {parse_err}" if parse_err else "")
-                            + ")"
-                        ) if (not res.ok or res.error_message) else None,
-                    )
-                # The attempt can only close once its process group is stopped.
+                    res = replace(res, output_text=diag if res.ok else "")
                 final = res.raw_metadata.get("final_message")
+                answer = (final if res.ok and resolved_mode == Mode.SOLO
+                          and permission_scope == PermissionScope.WORKSPACE_WRITE and isinstance(final, str) and final
+                          else res.output_text)
+                attempt_output = None
+                if conversation_work and (res.ok or (internal and permission_scope == PermissionScope.CHAT_ONLY)):
+                    attempt_output = _conversation_attempt_output(res)
+                elif res.ok and resolved_mode == Mode.SOLO and not private_memory_context:
+                    if permission_scope == PermissionScope.READ_ONLY:
+                        attempt_output = _conversation_attempt_output(res) or res.output_text
+                    elif permission_scope == PermissionScope.WORKSPACE_WRITE:
+                        attempt_output = _conversation_attempt_output(res)
+                if res.ok and resolved_mode == Mode.TEAM:
+                    # The outcome keeps the whole answer; the store bounds its own copy.
+                    final = _conversation_attempt_output(res)
+                    if not private_memory_context:
+                        attempt_output = final
+                        if not final and permission_scope == PermissionScope.READ_ONLY:
+                            attempt_output = res.output_text
+                # The attempt can only close once its process group is stopped.
                 launched = self.store.record_attempt_finish(
                     att_id,
                     status=("not_started" if denied_before_launch else "succeeded" if res.ok else
                             "canceled" if res.error_kind == ErrorKind.CANCELED else "failed"),
                     error_kind=res.error_kind,
-                    error_message=(res.error_message if agy_prelaunch else res.error_kind.value) if not res.ok else None,
+                    error_message=res.error_message,
                     log_path=res.log_path,
-                    output_summary=(
-                        _conversation_attempt_output(res)
-                        if conversation_work and (res.ok or (internal and permission_scope == PermissionScope.CHAT_ONLY))
-                        else None
-                    ),
+                    output_summary=attempt_output,
                     completion_verified=res.ok,
                     report=res.raw_metadata,
                 )
@@ -4787,7 +5127,7 @@ class OksokoEngine:
                         task=task_rec,
                         session=current_session,
                         director_provider=current_provider,
-                        final_output=redact_secrets(res.output_text),
+                        final_output=redact_secrets(answer),
                         worker_results=worker_results,
                         failovers=failovers,
                         checkpoint_id=cp.checkpoint_id,
@@ -4798,7 +5138,7 @@ class OksokoEngine:
                     )
 
                 # A retained checkout must be reviewed before replaying the task elsewhere.
-                if (director_worktree is not None and not res.raw_metadata.get("worktree_changed")
+                if (director_worktree is not None and not res.raw_metadata.get("retain_worktree")
                         and delivery_review is None and discard_unstarted_worktree(director_worktree)):
                     director_worktree = None
                     if native_agy:
@@ -4989,7 +5329,7 @@ class OksokoEngine:
 
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
                         and not native_agy and not self.registry.explicit_dispatch_only(current_provider)):
-                    self._mark_provider_auth_required(current_provider, res.error_kind.value)
+                    self._mark_provider_auth_required(current_provider, res.error_message)
 
                 final_status = (
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
@@ -5060,9 +5400,12 @@ class OksokoEngine:
             raise
         finally:
             self._cancel_events.pop(task_rec.task_id, None)
-            self._release_after_failure(current_session.session_id)
-            if remove_director_worktree and director_worktree is not None:
-                remove_isolated_worktree(director_worktree)
+            try:
+                self._release_after_failure(current_session.session_id)
+                if remove_director_worktree and director_worktree is not None:
+                    self._cleanup_completed_worktree(task_rec, director_worktree)
+            finally:
+                capacity.close()
 
     # --- Manual Handover, Resume, Pause, Cancel ---
 

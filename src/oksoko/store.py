@@ -85,6 +85,10 @@ class ProjectIdentityError(StoreError):
     """The requested project cannot be safely identified."""
 
 
+class ProjectApprovalChanged(StoreError):
+    """The approved project state no longer matches the registration."""
+
+
 class CheckpointEvidenceError(StoreError):
     """A staged or cached completion needs review."""
 
@@ -567,6 +571,12 @@ def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) 
     return found
 
 
+def safe_error_detail(kind: str | None, message: str | None) -> str | None:
+    """Format an Oksoko-authored or classified reason for display."""
+    detail = " ".join(redact_secrets(message).split())[:300] if message else None
+    return detail if detail and detail != kind else None
+
+
 class StateStore:
     """Thread/process-safe transactional SQLite store."""
 
@@ -816,6 +826,11 @@ class StateStore:
         identity = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if os.path.lexists(wal_path) or any(getattr(before, attr) != getattr(after, attr) for attr in identity):
             raise CheckpointedReadBusyError(busy)
+
+    @classmethod
+    def live_read(cls, db_path: Path) -> StateStore:
+        """Read committed state through SQLite, including an existing WAL."""
+        return cls(db_path, read_only=True)
 
     @contextmanager
     def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
@@ -1109,6 +1124,12 @@ class StateStore:
             if not known:
                 raise LeaseConflictError("Cannot verify ownership of legacy lease child")
 
+        orphaned = tx.execute(
+            f"SELECT t.*, s.child_pid FROM tasks t JOIN sessions s USING (session_id) "
+            f"WHERE t.session_id IN ({placeholders}) AND t.status IN ('running', 'leased')",
+            tuple(session_ids),
+        ).fetchall()
+
         tx.execute(
             f"UPDATE sessions SET status = 'failed', child_pid = NULL, updated_at = ? "
             f"WHERE session_id IN ({placeholders}) AND status = 'active'",
@@ -1124,36 +1145,53 @@ class StateStore:
             (f"Reconciled after stale lease ({reason})", now, *session_ids),
         )
 
-        # Transition orphaned running/leased tasks safely
-        orphaned = tx.execute(
-            f"SELECT task_id, has_external_side_effects, permission_scope, idempotent, worktree_path, cancel_requested "
-            f"FROM tasks WHERE session_id IN ({placeholders}) AND status IN ('running', 'leased')",
-            tuple(session_ids),
-        ).fetchall()
         orphaned_ids: list[str] = []
         for task in orphaned:
-            is_risky = (
-                self._uncertain_launch_tx(tx, task["task_id"])
-                or self._verified_attempt_tx(tx, task["task_id"])
-                or task["worktree_path"] is not None or int(task["has_external_side_effects"]) == 1
-                or (
-                    task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
-                    and int(task["idempotent"]) == 0
-                )
-            )
+            unstarted = self._unstarted_solo_write_tx(tx, task) and not (lease and lease["child_pid"])
+            is_risky = self._orphan_requires_review_tx(tx, task, unstarted)
             new_status = (TaskStatus.CANCELED.value if task["cancel_requested"] else
                           TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
             tx.execute(
                 "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
                 (
                     new_status,
-                    f"Recovered after unexpected process termination ({reason})",
+                    "No agent started. This job is ready to resume." if unstarted and not task["cancel_requested"]
+                    else f"Recovered after unexpected process termination ({reason})",
                     now,
                     task["task_id"],
                 ),
             )
             orphaned_ids.append(task["task_id"])
         return orphaned_ids
+
+    def _unstarted_solo_write_tx(self, tx: sqlite3.Connection, task: sqlite3.Row) -> bool:
+        if (task["mode"] != Mode.SOLO.value or task["role"] != Role.DIRECTOR.value
+                or task["permission_scope"] != PermissionScope.WORKSPACE_WRITE.value
+                or task["worktree_path"] is not None or task["deliverable_path"] is not None
+                or task["has_external_side_effects"] != 0 or task["child_pid"] is not None):
+            return False
+        spec = self._decode_execution_spec(task["execution_spec_json"])
+        return bool(
+            spec and type(spec.get("version")) is int and spec["version"] == 1
+            and spec.get("has_external_side_effects") is False and spec.get("subtasks") == []
+            and spec.get("working_dir") == task["working_dir"]
+            and not tx.execute("SELECT 1 FROM attempts WHERE task_id = ? LIMIT 1", (task["task_id"],)).fetchone()
+            and not tx.execute("SELECT 1 FROM tasks WHERE parent_task_id = ? LIMIT 1", (task["task_id"],)).fetchone()
+        )
+
+    def _orphan_requires_review_tx(self, tx: sqlite3.Connection, task: sqlite3.Row, unstarted: bool) -> bool:
+        if unstarted:
+            return False
+        return bool(
+            self._uncertain_launch_tx(tx, task["task_id"])
+            or self._verified_attempt_tx(tx, task["task_id"])
+            or tx.execute(
+                "SELECT 1 FROM attempts WHERE task_id = ? AND launch_authorized = 1 AND status = 'running'",
+                (task["task_id"],),
+            ).fetchone()
+            or task["worktree_path"] is not None or task["has_external_side_effects"]
+            or (task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value and not task["idempotent"])
+        )
 
     # --- Events ---
 
@@ -1256,8 +1294,17 @@ class StateStore:
         where = f"""WHERE EXISTS (
             SELECT 1 FROM tasks t WHERE t.task_id = events.task_id AND t.project_id = events.project_id
                 AND t.status IN ({placeholders})
-        ) AND event_type NOT IN ('deliverable.applied', 'checkpoint.review_required')
+        ) AND event_type NOT IN (
+            'deliverable.applied', 'checkpoint.review_required', 'worktree.cleanup_pending', 'worktree.cleanup_completed'
+        )
           AND NOT (event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0)
+          AND NOT (event_type = 'worktree.cleanup_fingerprint' AND COALESCE((
+              SELECT cleanup.event_type FROM events cleanup
+              WHERE cleanup.project_id = events.project_id AND cleanup.task_id = events.task_id
+                  AND cleanup.event_id > events.event_id
+                  AND cleanup.event_type IN ('worktree.cleanup_pending', 'worktree.cleanup_completed')
+              ORDER BY cleanup.event_id DESC LIMIT 1
+          ), '') != 'worktree.cleanup_completed')
           AND journal_expired(created_at)"""
         params = statuses
         if project_id is not None:
@@ -1401,6 +1448,12 @@ class StateStore:
             )
         return rows[0] if rows else None
 
+    @staticmethod
+    def project_approval_state(project: ProjectRecord) -> dict[str, Any]:
+        state = asdict(project)
+        state["workspace_type"] = project.workspace_type.value
+        return state
+
     def register_project(
         self,
         canonical_path: Path,
@@ -1409,11 +1462,10 @@ class StateStore:
         auto_failover: bool = True,
         auto_resume: bool = False,
         routing_policy: str = "MAX_QUOTA",
-        quota_reserves: dict[str, float] | None = None,
+        quota_reserves: dict[str, float | None] | None = None,
         workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT,
+        approved_workspace: tuple[str, dict[str, Any] | None] | None = None,
     ) -> ProjectRecord:
-        resolved, identity = self._identify_project(canonical_path)
-        project_id = make_project_id(resolved)
         now = utc_now_iso()
         try:
             RoutingPolicy(routing_policy)
@@ -1426,7 +1478,25 @@ class StateStore:
                 raise ValueError(f"Quota reserve for {k!r} must be a finite number")
             reserves[str(k)] = max(0.0, min(95.0, fv))
         with self.transaction() as tx:
+            resolved, identity = self._identify_project(canonical_path)
+            project_id = make_project_id(resolved)
             existing = self._single_project_alias(self._project_aliases(tx, resolved, identity, for_dispatch=True))
+            if approved_workspace is not None:
+                expected_identity, expected_state = approved_workspace
+                actual_state = self.project_approval_state(self._row_to_project(existing)) if existing else None
+                if identity != expected_identity or actual_state != expected_state:
+                    raise ProjectApprovalChanged("Workspace changed since approval")
+                if existing is not None:
+                    if existing["directory_identity"] not in (None, identity):
+                        raise ProjectApprovalChanged("Workspace directory changed since approval")
+                    tx.execute(
+                        """UPDATE projects SET workspace_type = ?, allowed_providers_json = ?,
+                           routing_policy = ?, updated_at = ?, directory_identity = ? WHERE project_id = ?""",
+                        (workspace_type.value, json.dumps(allowed_providers), routing_policy, now, identity,
+                         existing["project_id"]),
+                    )
+                    row = tx.execute("SELECT * FROM projects WHERE project_id = ?", (existing["project_id"],)).fetchone()
+                    return self._row_to_project(row)
             if existing:
                 if existing["directory_identity"] not in (None, identity):
                     raise ProjectIdentityError("Registered project directory identity has changed")
@@ -1571,6 +1641,9 @@ class StateStore:
             if quota_reserves is not None:
                 new_reserves = dict(proj.quota_reserves) if merge_quota_reserves else {}
                 for k, v in quota_reserves.items():
+                    if v is None:
+                        new_reserves.pop(str(k), None)
+                        continue
                     fv = float(v)
                     if not math.isfinite(fv):
                         raise ValueError(f"Quota reserve for {k!r} must be a finite number")
@@ -2054,7 +2127,9 @@ class StateStore:
         owner_start_id = get_platform().process_start_id(owner_pid)
 
         reason = sanitize_persisted_text(reason)
-        rebind_error_message = sanitize_persisted_text(rebind_error_message)
+        rebind_error_message = safe_error_detail(None, rebind_error_message) or (
+            rebind_error_kind.value if rebind_error_kind not in (None, ErrorKind.NONE) else None
+        )
 
         with self.transaction() as tx:
             old_session = tx.execute(
@@ -2226,7 +2301,8 @@ class StateStore:
                     )
                 tx.execute(
                     "UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
-                    "finished_at = ? WHERE session_id = ? AND status = 'running'",
+                    "error_kind = 'process_error', error_message = 'process_error', finished_at = ? "
+                    "WHERE session_id = ? AND status = 'running'",
                     (now, active_id),
                 )
             placeholders = ",".join("?" for _ in session_ids)
@@ -2517,8 +2593,7 @@ class StateStore:
                 with self.transaction() as tx:
                     row = tx.execute(
                         """
-                        SELECT t.task_id, t.project_id, t.session_id, t.has_external_side_effects,
-                               t.permission_scope, t.idempotent, t.worktree_path, t.cancel_requested
+                        SELECT t.*, s.child_pid
                         FROM tasks t
                         JOIN sessions s ON s.session_id = t.session_id
                         WHERE t.task_id = ? AND t.session_id = ? AND t.status IN ('running', 'leased') AND s.status != 'active'
@@ -2528,28 +2603,23 @@ class StateStore:
                     if not row:
                         continue
                     self._stop_session_attempts_tx(tx, [row["session_id"]], verify_only=True)
-                    is_risky = (
-                        self._uncertain_launch_tx(tx, row["task_id"])
-                        or self._verified_attempt_tx(tx, row["task_id"])
-                        or tx.execute(
-                            "SELECT 1 FROM attempts WHERE task_id = ? AND status = 'running' AND launch_authorized = 1",
-                            (row["task_id"],),
-                        ).fetchone()
-                        or row["worktree_path"] is not None or int(row["has_external_side_effects"]) == 1
-                        or (
-                            row["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
-                            and int(row["idempotent"]) == 0
-                        )
-                    )
+                    unstarted = self._unstarted_solo_write_tx(tx, row) and not tx.execute(
+                        "SELECT 1 FROM leases WHERE session_id = ? AND child_pid IS NOT NULL",
+                        (row["session_id"],),
+                    ).fetchone()
+                    is_risky = self._orphan_requires_review_tx(tx, row, unstarted)
                     new_status = (TaskStatus.CANCELED.value if row["cancel_requested"] else
                                   TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
                     tx.execute(
                         "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
-                        (new_status, "Recovered orphaned task from closed session", now, row["task_id"]),
+                        (new_status,
+                         "No agent started. This job is ready to resume." if unstarted and not row["cancel_requested"]
+                         else "Recovered orphaned task from closed session", now, row["task_id"]),
                     )
                     tx.execute(
                         "UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
-                        "error_kind = 'process_error', finished_at = ? WHERE task_id = ? AND status = 'running'",
+                        "error_kind = 'process_error', error_message = 'process_error', finished_at = ? "
+                        "WHERE task_id = ? AND status = 'running'",
                         (now, row["task_id"]),
                     )
                     recovered.append(
@@ -2710,7 +2780,7 @@ class StateStore:
 
     def block_prompt_replay(self, project_id: str, task_id: str, *, reason: str) -> None:
         """Record prompt review on an idle director before any new dispatch."""
-        clean_reason = sanitize_persisted_text(reason)
+        clean_reason = safe_error_detail(None, reason) or ErrorKind.PROCESS_ERROR.value
         with self.transaction() as tx:
             row = tx.execute(
                 """SELECT t.* FROM tasks t JOIN sessions s ON s.session_id = t.session_id
@@ -2739,7 +2809,7 @@ class StateStore:
         reason: str = "TEAM recipe or worker completion requires manual review",
     ) -> TaskRecord | None:
         """Record review for an idle director without changing active or terminal work."""
-        reason = sanitize_persisted_text(reason)
+        reason = safe_error_detail(None, reason) or ErrorKind.PROCESS_ERROR.value
         with self.transaction() as tx:
             updated = tx.execute(
                 """UPDATE tasks SET status = 'needs_review', error_kind = 'process_error',
@@ -3096,7 +3166,7 @@ class StateStore:
     ) -> TaskRecord:
         now = utc_now_iso()
         clean_result = sanitize_persisted_text(result_summary)
-        clean_error = sanitize_persisted_text(error_message)
+        clean_error = safe_error_detail(None, error_message)
         checkpoint_values = self._checkpoint_values(completion_checkpoint) if completion_checkpoint else None
         with self.transaction() as tx:
             row = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
@@ -3182,7 +3252,10 @@ class StateStore:
                     clean_result,
                     error_kind.value if error_kind is not None else None,
                     None if new_status == TaskStatus.SUCCEEDED else (
-                        clean_error if clean_error is not None else row["error_message"]
+                        clean_error if clean_error is not None else (
+                            (error_kind.value if error_kind != ErrorKind.NONE else None)
+                            if error_kind is not None else row["error_message"]
+                        )
                     ),
                     next_retry_at,
                     new_retry,
@@ -3296,7 +3369,7 @@ class StateStore:
                     raise LeaseConflictError(f"Cannot verify ownership of legacy process group {pid}")
             for attempt in attempts:
                 tx.execute(
-                    """UPDATE attempts SET status = 'canceled', error_kind = 'canceled',
+                    """UPDATE attempts SET status = 'canceled', error_kind = 'canceled', error_message = 'canceled',
                        completion_verified = 0, finished_at = ? WHERE attempt_id = ?""",
                     (now, attempt["attempt_id"]),
                 )
@@ -3736,14 +3809,45 @@ class StateStore:
             raise StoreError("Invalid recorded deliverable digest")
         return digest
 
+    def record_worktree_cleanup(
+        self, task_id: str, *, succeeded: bool, fingerprint: dict[str, str] | None = None,
+    ) -> bool:
+        """Record cleanup intent once and return whether a state change was committed."""
+        with self.transaction() as tx:
+            task = tx.execute(
+                "SELECT project_id, session_id, worktree_path FROM tasks WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            if task is None or task["worktree_path"] is None:
+                return False
+            previous = tx.execute(
+                """SELECT event_type FROM events WHERE project_id = ? AND task_id = ?
+                   AND event_type IN ('worktree.cleanup_pending', 'worktree.cleanup_completed')
+                   ORDER BY event_id DESC LIMIT 1""", (task["project_id"], task_id),
+            ).fetchone()
+            was_pending = previous is not None and previous["event_type"] == "worktree.cleanup_pending"
+            if (succeeded and not was_pending) or (not succeeded and previous is not None):
+                return False
+            if not succeeded and fingerprint is not None:
+                self.append_event(
+                    "worktree.cleanup_fingerprint", "oksoko.core", fingerprint, project_id=task["project_id"],
+                    session_id=task["session_id"], task_id=task_id, conn=tx,
+                )
+            self.append_event(
+                "worktree.cleanup_completed" if succeeded else "worktree.cleanup_pending",
+                "oksoko.core", {} if succeeded else {"branch": f"oksoko/{task_id}"}, project_id=task["project_id"],
+                session_id=task["session_id"], task_id=task_id, conn=tx,
+            )
+            return True
+
     def inspect_project_queue(self, project_id: str) -> list[dict[str, Any]]:
         """Read queue entries and identify unapplied deliveries by their recorded digests."""
         conn = self._connect()
         try:
             tasks = conn.execute(
-                """SELECT task_id, status, updated_at, next_retry_at, worktree_path, deliverable_path
+                """SELECT task_id, status, updated_at, next_retry_at, worktree_path, deliverable_path,
+                          error_kind, error_message
                    FROM tasks WHERE project_id = ? AND (
-                       status IN ('paused_quota', 'needs_review') OR deliverable_path IS NOT NULL
+                       status IN ('paused_quota', 'needs_review', 'blocked') OR deliverable_path IS NOT NULL
                        OR (worktree_path IS NOT NULL AND status NOT IN ('leased', 'running'))
                    ) ORDER BY task_id""",
                 (project_id,),
@@ -3756,6 +3860,14 @@ class StateStore:
                    ORDER BY e.event_id""",
                 (project_id,),
             ).fetchall()
+            cleanup = {
+                row["task_id"]: row["event_type"] == "worktree.cleanup_pending"
+                for row in conn.execute(
+                    """SELECT task_id, event_type FROM events WHERE project_id = ?
+                       AND event_type IN ('worktree.cleanup_pending', 'worktree.cleanup_completed')
+                       ORDER BY event_id""", (project_id,),
+                )
+            }
         finally:
             conn.close()
 
@@ -3777,6 +3889,8 @@ class StateStore:
             applied = receipts.get(task_id, set())
             result.append({
                 **dict(task),
+                "error_message": safe_error_detail(task["error_kind"], task["error_message"]) or task["error_kind"],
+                "cleanup_pending": cleanup.get(task_id, False),
                 "delivery_applied": None in applied or (
                     captures[task_id] in applied if task_id in captures else bool(applied)
                 ),
@@ -4051,7 +4165,7 @@ class StateStore:
         report: dict[str, Any] | None = None,
     ) -> bool:
         now = utc_now_iso()
-        clean_error = sanitize_persisted_text(error_message)
+        clean_error = safe_error_detail(None, error_message)
         clean_output = sanitize_persisted_text(output_summary)
         with self.transaction() as tx:
             attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
@@ -4080,7 +4194,7 @@ class StateStore:
                 (
                     status,
                     error_kind.value,
-                    clean_error or None,
+                    clean_error or (error_kind.value if error_kind != ErrorKind.NONE else None),
                     clean_output or None,
                     log_path,
                     now,

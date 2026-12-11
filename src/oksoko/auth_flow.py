@@ -36,7 +36,8 @@ if TYPE_CHECKING:
 SIGN_IN = {
     "codex": (("codex", "login", "--device-auth"), r"auth\.openai\.com", "CODEX_HOME"),
     "claude": (("claude", "auth", "login"), r"(?:claude\.ai|console\.anthropic\.com)", "CLAUDE_CONFIG_DIR"),
-    "agy": (("agy", "--print", "Reply OK."), r"accounts\.google\.com", "HOME"),
+    # Native device sign-in; never send a model prompt just to test authentication.
+    "agy": (("agy", "login", "--no-browser"), r"accounts\.google\.com", "HOME"),
     # Device-code sign-in for the account CLIs. They have no isolated config-root variable here,
     # so they only sign in to the default account (no named or clean profiles).
     "grok": (("grok", "login", "--device-auth"), r"accounts\.x\.ai", None),
@@ -202,6 +203,7 @@ class _Flow:
     worker: threading.Thread | None = None
     stop: threading.Event = field(default_factory=threading.Event)
     busy: bool = True
+    verdict: dict[str, Any] | None = None
 
     def payload(self) -> dict[str, Any]:
         return {"flow_id": self.flow_id, "state": self.state, "url": self.url,
@@ -544,7 +546,7 @@ class AuthFlowService:
 
         def verify() -> None:
             try:
-                result.append(self._verify(flow.provider, flow.profile) is True)
+                result.append(self._verify(flow.provider, flow.profile))
             except Exception:
                 result.append(False)
 
@@ -571,7 +573,12 @@ class AuthFlowService:
                         if not verifier.is_alive():
                             with self._lock:
                                 if not flow.stop.is_set() and time.monotonic() < flow.expires:
-                                    self._finish(flow, "completed" if result == [True] else "failed")
+                                    verdict = result[0] if result else False
+                                    signed_in = (verdict.get("signed_in") is True if isinstance(verdict, dict)
+                                                 else verdict is True)
+                                    if isinstance(verdict, dict):
+                                        flow.verdict = verdict
+                                    self._finish(flow, "completed" if signed_in else "failed")
                             break
                     flow.stop.wait(0.025)
         except Exception:
@@ -604,6 +611,18 @@ class AuthFlowService:
     def status(self, flow_id: str) -> dict[str, Any]:
         with self._lock:
             return self._get(flow_id).payload()
+
+    def result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Add the bounded verification outcome for the panel without changing CLI flow payloads."""
+        with self._lock:
+            flow = self._get(payload.get("flow_id"))
+            if flow.state == "pending":
+                return {**payload, "signed_in": False, "admitted": False, "code": "pending"}
+            verdict = flow.verdict or {}
+            return {**payload, "signed_in": verdict.get("signed_in") is True,
+                    "admitted": verdict.get("admitted") is True,
+                    "code": verdict.get("code") or ("flow_expired" if flow.state == "expired"
+                                                      else "signin_failed")}
 
     def submit_code(self, flow_id: str, code: str) -> dict[str, Any]:
         if not isinstance(code, str) or not _INPUT_CODE.fullmatch(code):

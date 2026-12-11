@@ -1,3 +1,5 @@
+import {percentLabel} from "./i18n.js";
+
 const NS = "http://www.w3.org/2000/svg";
 
 function el(tag, attrs = {}, ...children) {
@@ -106,7 +108,7 @@ export function svgIcon(name, size = 18) {
 
 export function quotaRing(pct, statusClass = "ok", label = "") {
   const clamped = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
-  const rounded = Math.round(clamped);
+  const reading = percentLabel(clamped);
   const radius = 27;
   const circumference = 2 * Math.PI * radius;
   const offset = circumference * (1 - clamped / 100);
@@ -139,11 +141,11 @@ export function quotaRing(pct, statusClass = "ok", label = "") {
   }));
   const value = document.createElement("span");
   value.className = "quota-ring-value";
-  value.textContent = "%" + rounded;
+  value.textContent = reading;
   const wrap = document.createElement("div");
   wrap.className = "quota-ring " + statusClass;
   wrap.setAttribute("role", "img");
-  wrap.setAttribute("aria-label", label ? `${label}: ${rounded}%` : `${rounded}%`);
+  wrap.setAttribute("aria-label", label ? `${label} · ${reading}` : reading);
   wrap.append(svg, value);
   return wrap;
 }

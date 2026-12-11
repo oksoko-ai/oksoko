@@ -27,16 +27,17 @@ from oksoko.conversation import (
 )
 from oksoko.models import Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key
 from oksoko.outcomes import OutcomeEvidence
+from oksoko.panel_i18n import translate
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
-from oksoko.store import StateStore
+from oksoko.store import ProjectIdentityError, StateStore, safe_error_detail
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
-    stage_key, work_providers, work_workspace,
+    blocked_stage_message, stage_key, work_providers, work_workspace,
 )
 from oksoko.work_folders import FolderError, WorkFolders
 
@@ -51,7 +52,8 @@ IMAGE_MEDIA = {
 }
 PENDING = ("awaiting_approval", "scheduled", "queued", "running", "canceling")
 ACTIVE = ("running", "canceling")
-_RECOVERY_REVIEW = "Bu adımın sonucu insan incelemesi gerektiriyor."
+_APPROVAL_EXPIRED = translate("tr", "error.schedule_expired")
+_RECOVERY_REVIEW = translate("tr", "error.human_review")
 _RECOVERY_RUNNING = "Core bu adımı hâlâ çalıştırıyor. Sonuç yeniden kontrol edilecek."
 _RECOVERY_CANCELING = "Core bu adımı hâlâ çalıştırıyor. İptal doğrulanmalı."
 _FILE_REFERENCE = re.compile(r"\b[\w./-]+\.(?:md|txt|csv|json|ya?ml|py|tsx?|jsx?)\b", re.IGNORECASE)
@@ -333,6 +335,14 @@ class WorkService:
         return row
 
     @staticmethod
+    def _expire_approvals(connection: sqlite3.Connection, now: str) -> None:
+        connection.execute(
+            """UPDATE panel_work SET status = 'canceled', error = ?, updated_at = ?
+               WHERE status = 'awaiting_approval' AND julianday(run_at) <= julianday(?)""",
+            (_APPROVAL_EXPIRED, now, now),
+        )
+
+    @staticmethod
     def _approval(row: sqlite3.Row) -> dict[str, Any]:
         return {
             "digest": _digest(["schedule", row["id"], row["request_digest"], "chat_only", False, 1]),
@@ -354,6 +364,19 @@ class WorkService:
         data["attachment"] = {"name": row["attachment_name"]} if row["attachment_name"] else None
         data["folder"] = json.loads(row["folder"])["path"] if row["folder"] else None
         data["approval"] = self._approval(row) if row["status"] == "awaiting_approval" else None
+        data["error_detail"] = None
+        if (row["error"] and row["phase"] and (
+            not self.conversations.read_only or
+            {"work_id", "stage", "project_id", "idempotency_key"} <= self._columns(connection, "panel_work_dispatches")
+        )):
+            dispatch = connection.execute(
+                "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = ?",
+                (row["id"], row["phase"]),
+            ).fetchone()
+            if dispatch is not None:
+                task = self.engine.store.find_task_by_idempotency_key(dispatch["project_id"], dispatch["idempotency_key"])
+                if task is not None:
+                    data["error_detail"] = safe_error_detail(task.error_kind.value, task.error_message)
         data["metrics"] = []
         if metric_columns:
             data["metrics"] = [dict(item) for item in connection.execute(
@@ -369,7 +392,10 @@ class WorkService:
         phase = row["phase"]
         if row["status"] not in ACTIVE or phase is None:
             return steps
-        project = self.engine.store.get_project_by_path(work_workspace(self.engine, row["id"], phase))
+        try:
+            project = self.engine.store.get_project_by_path(work_workspace(self.engine, row["id"], phase))
+        except ProjectIdentityError:
+            return steps
         if project is None:
             return steps
         task = self.engine.store.find_task_by_idempotency_key(project.project_id, stage_key(row["id"], phase))
@@ -699,6 +725,7 @@ class WorkService:
                 now = datetime.now(timezone.utc)
                 if not now < selected <= now + timedelta(days=30):
                     raise ConversationError(400, "Önümüzdeki 30 gün içinde bir zaman seç.")
+            self._expire_approvals(connection, _timestamp())
             placeholders = ",".join("?" for _ in PENDING)
             if connection.execute(
                 f"SELECT COUNT(*) FROM panel_work WHERE status IN ({placeholders})", PENDING,
@@ -734,13 +761,21 @@ class WorkService:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id, owner_scope)
-            if row["status"] != "awaiting_approval" or not _valid_digest(digest, self._approval(row)["digest"]):
+            if not _valid_digest(digest, self._approval(row)["digest"]):
                 raise ConversationError(409, "Bu zamanlama onayı geçersiz veya daha önce kullanıldı.")
-            if parse_iso(row["run_at"]) <= datetime.now(timezone.utc):
-                raise ConversationError(409, "Seçilen zaman geçti. Yeni bir iş planla.")
-            connection.execute(
-                "UPDATE panel_work SET status = 'scheduled', updated_at = ? WHERE id = ?", (_timestamp(), job_id),
-            )
+            now = _timestamp()
+            if row["status"] == "awaiting_approval":
+                self._expire_approvals(connection, now)
+                row = self._row(connection, job_id, owner_scope)
+            expired = row["status"] == "canceled" and row["error"] == _APPROVAL_EXPIRED
+            if not expired:
+                if row["status"] != "awaiting_approval":
+                    raise ConversationError(409, "Bu zamanlama onayı geçersiz veya daha önce kullanıldı.")
+                connection.execute(
+                    "UPDATE panel_work SET status = 'scheduled', updated_at = ? WHERE id = ?", (now, job_id),
+                )
+        if expired:
+            raise ConversationError(409, _APPROVAL_EXPIRED)
         self._wake.set()
         return self.get(job_id, owner_scope=owner_scope)
 
@@ -761,6 +796,7 @@ class WorkService:
             row = self._row(connection, job_id, owner_scope)
             if row["status"] != "paused_quota":
                 raise ConversationError(409, "Yalnızca kota bekleyen iş sürdürülebilir.")
+            self._expire_approvals(connection, _timestamp())
             pending = connection.execute(
                 """SELECT COUNT(*) FROM panel_work
                    WHERE status IN ('awaiting_approval','scheduled','queued','running','canceling')""",
@@ -1010,6 +1046,7 @@ class WorkService:
             connection.execute("BEGIN IMMEDIATE")
             # Run only the exact inputs of an approved scheduled job.
             now = _timestamp()
+            self._expire_approvals(connection, now)
             row = connection.execute(
                 """SELECT * FROM panel_work WHERE status = 'queued' OR
                    (status = 'scheduled' AND julianday(run_at) <= julianday(?))
@@ -1036,7 +1073,10 @@ class WorkService:
             connection.execute("UPDATE panel_work SET share_state = 'unknown' WHERE share_state = 'sending'")
         waiting = False
         for job in jobs:
-            status, error, result = self._recover_stage(job)
+            try:
+                status, error, result = self._recover_stage(job)
+            except ProjectIdentityError:
+                status, error, result = "needs_review", _RECOVERY_REVIEW, None
             waiting |= error in (_RECOVERY_RUNNING, _RECOVERY_CANCELING)
             if status == job["status"] and error == job["error"] and result is None:
                 continue
@@ -1101,7 +1141,9 @@ class WorkService:
             return "needs_review", _RECOVERY_REVIEW, None
         if canceling or task.status == TaskStatus.CANCELED:
             return "canceled", None, None
-        if task.status in (TaskStatus.FAILED, TaskStatus.BLOCKED):
+        if task.status == TaskStatus.BLOCKED:
+            return "blocked", blocked_stage_message(task.error_kind), None
+        if task.status == TaskStatus.FAILED:
             return "failed", "Ajan bu adımı tamamlayamadı.", None
         if task.status == TaskStatus.PAUSED_QUOTA:
             return "paused_quota", "Uygun ajan kotası dolu.", None
@@ -1170,7 +1212,7 @@ class WorkService:
                     "INSERT INTO work_context(chat_id,work_id,request,result) VALUES (?,?,?,?)",
                     (job["chat_id"], job_id, job["text"][:1500], result[:3500]),
                 )
-        if job.get("folder") and status not in {"paused_quota", "interrupted", "needs_review"}:
+        if job.get("folder") and status not in {"blocked", "paused_quota", "interrupted", "needs_review"}:
             shutil.rmtree(work_workspace(self.engine, job_id, "snapshot").parent, ignore_errors=True)
 
     def stopping(self, job_id: str) -> bool:

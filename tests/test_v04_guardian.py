@@ -93,8 +93,9 @@ class GuardianTests(unittest.TestCase):
     def test_managed_worker_refused_by_cli_and_core(self):
         self.enable()
         with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}):
-            _, error = self.cli("guardian", "check", "--json", expected=1)
+            output, error = self.cli("guardian", "check", "--json", expected=1)
             self.assertIn("Managed workers cannot invoke", error)
+            self.assertEqual(output, "")
             with self.assertRaisesRegex(PolicyViolationError, "Managed workers cannot invoke"):
                 self.engine.guardian_check(self.project)
         with patch.object(StateStore, "is_pid_in_active_worker_tree", return_value=True):
@@ -269,6 +270,7 @@ class GuardianTests(unittest.TestCase):
     def test_local_filter_configuration_prevents_git_status(self):
         self.enable()
         self.git_fixture()
+        (self.project / ".gitattributes").write_text("tracked.txt filter=fixture\n", encoding="utf-8")
         self.git("config", "--local", "filter.fixture.clean", "false")
         with self.assertRaisesRegex(GitError, "filters"):
             inspect_git(self.project, local_only=True)

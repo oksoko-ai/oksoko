@@ -1,8 +1,6 @@
 # Hermes Agent MCP Bridge Evaluation
 
-Status: evaluation only. No code in `src/oksoko/` depends on, imports, or
-ships Hermes Agent. This document records the conditions under which an
-optional bridge could exist.
+> Status (2026-12-11). Evaluation only. The proposed Hermes bridge remains deferred.
 
 ## Purpose
 
@@ -85,7 +83,7 @@ the same approval and audit path as other Oksoko connectors.
   routing.
 - If an operator wants Oksoko to *call* Hermes as a worker, that goes through
   the existing third-party path: a process-isolated adapter that passes
-  `verify_adapter_contract()` (Adapter SDK 1.0) and is registered with
+  `verify_adapter_compliance()` (Adapter SDK 1.0) and is registered with
   explicit opt-in. That path needs no change to the core.
 - Any future write action exposed to Hermes would be modelled as a Tool
   Connector (Connector SDK 1.0) with action ceilings and approval, not as an

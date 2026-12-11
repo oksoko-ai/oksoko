@@ -12,8 +12,8 @@ import os
 import platform
 import sys
 import threading
-import time
 import traceback
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,8 @@ from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
 from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, statusline_supported, write_statusline
 from oksoko.config import (
-    OksokoPaths, resolve_paths, set_agy_model, set_cross_account_failover, set_route_named_accounts, set_worker_limits,
+    OksokoPaths, load_global_config, resolve_paths, save_global_config, update_global_config, set_agy_model,
+    set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
@@ -42,7 +43,7 @@ from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.state_ownership import runtime_guard
 from oksoko.store import (
     WORKER_REPORT_KINDS, CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, StateStore, StoreError,
-    has_managed_worker_marker, is_managed_worker_readonly, sqlite_error_message,
+    has_managed_worker_marker, is_managed_worker_readonly, safe_error_detail, sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
@@ -68,10 +69,13 @@ def _parse_reserves(items: list[str] | None) -> dict[str, float]:
         if "=" not in item:
             raise ValueError(f"Reserve must be in provider=percent format (got {item!r})")
         prov, val = item.split("=", 1)
-        num = float(val.strip())
-        if not math.isfinite(num):
-            raise ValueError(f"Reserve for {prov.strip()!r} must be a finite number")
-        reserves[prov.strip()] = max(0.0, min(95.0, num))
+        try:
+            num = float(val.strip())
+        except ValueError:
+            raise ValueError(f"Reserve for {prov.strip()!r} must be a number from 0 to 95 (got {val.strip()!r}).") from None
+        if not math.isfinite(num) or not 0 <= num <= 95:
+            raise ValueError(f"Reserve for {prov.strip()!r} must be a number from 0 to 95 (got {val.strip()!r}).")
+        reserves[prov.strip()] = num
     return reserves
 
 
@@ -111,11 +115,18 @@ def _print_output(data: Any, as_json: bool, human_fn=None) -> None:
 
 
 class _RedactingArgumentParser(argparse.ArgumentParser):
+    json_failure = False
+
     def error(self, message: str) -> None:
-        super().error(redact_secrets(message))
+        if self.prog == "oksoko logs" and "invalid choice" in message:
+            message = "Use 'oksoko trace <task>' to inspect a task timeline."
+        message = redact_secrets(message)
+        if self.json_failure:
+            print(json.dumps({"status": "failed", "error": safe_error_detail(None, message) or ""}))
+        super().error(message)
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     parser = _RedactingArgumentParser(
         prog="oksoko",
         description="Oksoko — Self-hosted, provider-independent, quota-aware multi-agent orchestration.",
@@ -132,7 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     demo = sub.add_parser("try", help="Run a simulated offline job in a disposable Git workspace")
-    demo.add_argument("--json", action="store_true", help="Print the simulated result as JSON")
+    demo.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                      help="Print the simulated result as JSON")
     demo.add_argument("--apply", action="store_true", help="Approve applying the patch in the disposable workspace")
 
     update = sub.add_parser("update", help="Check for or apply an official Oksoko release")
@@ -195,7 +207,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # config
     p_cfg = sub.add_parser("config", help="Update project or global settings")
-    p_cfg.add_argument("--allow", help="Comma-separated provider allowlist")
+    p_cfg.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_cfg.add_argument("--show", action="store_true", help="Show global settings")
+    p_cfg.add_argument("--hard-quota-threshold", metavar="PCT|off",
+                       help="Stop using an account when remaining quota falls to PCT%% (0–100); off disables the check")
+    p_cfg.add_argument("--default-agents", metavar="LIST", help="Default provider list for new projects")
+    p_cfg.add_argument("--provider-priority", metavar="LIST", help="Global provider routing priority")
+    p_cfg.add_argument("--timeout", type=int, metavar="SECONDS", help="Global default task timeout")
+    p_cfg.add_argument("--retries", type=int, metavar="N", help="Global retry count")
+    p_cfg.add_argument("--proactive-warn", type=float, metavar="PCT")
+    p_cfg.add_argument("--proactive-soft-stop", type=float, metavar="PCT")
+    p_cfg.add_argument("--proactive-handover", type=float, metavar="PCT")
+    p_cfg.add_argument("--allow", help="Comma-separated project provider allowlist")
     p_cfg.add_argument("--auto-failover", choices=["on", "off"])
     p_cfg.add_argument("--auto-resume", choices=["on", "off"])
     p_cfg.add_argument("--guardian", choices=["on", "off"], help="Enable or disable local Guardian checks")
@@ -241,7 +264,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # doctor / agents / adapters / quota / status
     sub.add_parser("paths", help="Describe Oksoko state directories without creating them")
-    sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
+    p_restore_backups = sub.add_parser("restore-backups", help="List or remove completed restore backups")
+    p_restore_backups.add_argument("--root", type=Path, required=True, help="Git checkout root")
+    p_restore_backups.add_argument("--remove", action="append", default=[], metavar="NAME",
+                                   help="Remove a completed backup (repeatable; requires --confirm)")
+    p_restore_backups.add_argument("--confirm", action="store_true", help="Confirm removal of selected backups")
+    p_restore_backups.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_doctor = sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
+    p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_setup = sub.add_parser("setup", help="Inspect local setup")
     setup = p_setup.add_subparsers(dest="setup_action", required=True)
     setup.add_parser("check", help="Check the host and discover local provider clients offline")
@@ -273,7 +303,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Manage and inspect registered agents, billing acknowledgements, and named auth profiles",
         epilog="Auth profiles use profile-list, profile-add NAME --provider PROVIDER --config-root DIR "
                "[--label TEXT] --confirm, and profile-remove NAME --confirm. "
-               "Save a fleet with fleet-save NAME --member SPEC [--member SPEC ...].",
+               "Save a fleet with fleet-save NAME --member SPEC [--member SPEC ...]. "
+               "To turn an agent off for everyone: oksoko agents disable NAME.",
     )
     p_agents.add_argument(
         "action",
@@ -284,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
             "profile-list", "profile-add", "profile-remove", "profile-create-clean",
             "fleet-save", "fleet-list", "fleet-preview", "fleet-remove",
         ],
-        help="Sub-action (default: list)",
+        help="Sub-action (default: list). Use enable NAME / disable NAME to change global agent availability.",
     )
     p_agents.add_argument("target", nargs="?", default=None, help="Target agent, profile, or fleet name")
     confirmation = p_agents.add_mutually_exclusive_group()
@@ -350,8 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
         default="manual_user_confirmation",
         help="Audit reason recorded for manual quota recovery",
     )
+    p_quota.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
-    sub.add_parser("status", help="Show registered project, active director lease, tasks, and checkpoint")
+    p_status = sub.add_parser("status", help="Show registered project, active director lease, tasks, and checkpoint")
+    p_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_tui = sub.add_parser("tui", help="View a read-only terminal dashboard")
     p_tui.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     p_tui.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Print one JSON snapshot")
@@ -360,6 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     selection.add_argument("--task", metavar="ID", help="Show detail for a task in this project")
     p_task_status = sub.add_parser("task-status", help="Look up an exact project task by idempotency key")
     p_task_status.add_argument("idempotency_key")
+    p_task_status.add_argument("--task-id", help="Require the request to match this task ID")
     p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
 
     p_report = sub.add_parser("report", help="Submit or list advisory updates from an active worker attempt")
@@ -393,6 +427,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
+    p_run.json_failure = json_run_errors
+    p_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                       help="Emit machine-readable JSON output")
+    p_run.add_argument("--result-envelope", action="store_true", help=argparse.SUPPRESS)
     p_run.add_argument("prompt", help="Task prompt (may start with SOLO: or TEAM:)")
     p_run.add_argument("--agent", help="Explicit starting director provider (e.g. claude, codex, agy)")
     p_run.add_argument("--mode", choices=["chat", "solo", "team"], help="Execution mode")
@@ -403,7 +441,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--scope",
         choices=["chat_only", "read_only", "workspace_write"],
         default="read_only",
-        help="Permission scope for the run (default: read_only)",
+        help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit in an isolated copy (default: read_only)",
     )
     p_run.add_argument(
         "--delegate",
@@ -542,7 +580,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_bot = sub.add_parser(
         "bot", help="Optional Telegram bot for managing jobs from a phone (setup, run, status)"
     )
-    p_bot.add_argument("action", choices=["setup", "run", "status"], help="Bot action")
+    bot_commands = p_bot.add_subparsers(dest="action", required=True)
+    bot_commands.add_parser("setup", help="Configure the Telegram bot")
+    bot_commands.add_parser("run", help="Run the Telegram bot")
+    p_bot_status = bot_commands.add_parser("status", help="Show Telegram bot status")
+    p_bot_status.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
+                              help="Emit JSON output")
+    bot_members = bot_commands.add_parser("member", help="Manage Telegram members")
+    member_commands = bot_members.add_subparsers(dest="member_action", required=True)
+    member_commands.add_parser("list", help="List Telegram members")
+    member_remove = member_commands.add_parser("remove", help="Remove a Telegram member")
+    member_remove.add_argument("slot_id", help="Opaque member slot ID")
+    bot_miniapp = bot_commands.add_parser("miniapp", help="Configure the Telegram Mini App")
+    bot_miniapp.add_argument("field", choices=["port", "url"])
+    bot_miniapp.add_argument("value", help="Port number or HTTPS URL; use 'off' to clear")
 
     p_web = sub.add_parser("web", help="Open the local Oksoko conversation and project panel")
     p_web.add_argument("--port", type=int, default=8765, help="Local port (default: 8765, 0: choose a free port)")
@@ -720,8 +771,20 @@ def _worker_report_command(args: argparse.Namespace, paths: OksokoPaths) -> int:
 
 
 def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    # argparse accepts root options only before the command. Normalize the
+    # global JSON switch so it works at any depth without duplicating it.
+    argv = list(sys.argv[1:] if argv is None else argv)
+    option_end = argv.index("--") if "--" in argv else len(argv)
+    json_positions = [i for i, value in enumerate(argv[:option_end]) if value == "--json"]
+    if json_positions:
+        argv.pop(json_positions[-1])
+        argv.insert(0, "--json")
+    parser = build_parser(json_run_errors=bool(json_positions))
+    args, extras = parser.parse_known_args(argv)
+    json_run = args.command == "run" and args.json
+    if extras:
+        parser.json_failure = json_run
+        parser.error("unrecognized arguments: " + " ".join(extras))
     if args.command == "handover" and not (args.plan or args.to):
         parser.error("handover requires --to or --plan")
     if args.command == "acp-serve" and args.project is None:
@@ -846,6 +909,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             report = eng.guardian_check(project_path)
             _print_output(report, args.json, _print_guardian)
             return int(report["status"] == "disabled")
+        if args.command == "restore-backups":
+            if args.remove and not args.confirm:
+                raise ValueError("Removing restore backups requires --confirm")
+            from oksoko.git_utils import restore_backups
+
+            backups = restore_backups(args.root, remove=args.remove)
+            _print_output({"backups": [{"name": name, "size_bytes": size}
+                                        for name, size in backups.items()]}, args.json)
+            return 0
         if args.command == "route":
             def explain(reader: OksokoEngine) -> dict[str, Any]:
                 return reader.explain_route(
@@ -857,21 +929,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 report = explain(engine)
             else:
                 paths = resolve_paths()
-                deadline = time.monotonic() + 2.5
-                while True:
-                    remaining = max(0.0, deadline - time.monotonic())
-                    try:
-                        with StateStore.checkpointed_read(
-                            paths.db_file, client="Route explanation", wait_seconds=remaining,
-                        ):
-                            reader = OksokoEngine(paths=paths, immutable=True)
-                            reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
-                            report = explain(reader)
-                        break
-                    except CheckpointedReadBusyError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.05)
+                try:
+                    with StateStore.checkpointed_read(paths.db_file, client="Route explanation"):
+                        reader = OksokoEngine(paths=paths, immutable=True)
+                        reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
+                        report = explain(reader)
+                except CheckpointedReadBusyError:
+                    report = explain(OksokoEngine(paths=paths, read_only=True))
             _print_output(report, args.json, _print_route_explanation)
             return 0
         external_owner_fingerprint = None
@@ -893,11 +957,52 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             from oksoko import telegram_bot
 
             try:
+                if args.action == "member":
+                    if args.member_action == "list":
+                        config = telegram_bot.load_config(bot_paths)
+                        report = [{"user_id": user_id} for user_id in config.allowed_user_ids]
+                        _print_output({"members": report}, args.json, lambda data: [
+                            print(member["user_id"]) for member in data["members"]
+                        ])
+                        return 0
+                    target = int(args.slot_id)
+                    with telegram_bot._telegram_lock(bot_paths, name="telegram-config.lock"):
+                        config = telegram_bot.load_config(bot_paths)
+                        remaining = tuple(uid for uid in config.allowed_user_ids if uid != target)
+                        if len(remaining) == len(config.allowed_user_ids):
+                            raise ValueError("Telegram member was not found")
+                        telegram_bot.save_config(bot_paths, replace(config, allowed_user_id=remaining[0] if remaining else None,
+                                                                      additional_user_ids=remaining[1:]))
+                    _print_output({"ok": True}, args.json)
+                    return 0
+                if args.action == "miniapp":
+                    with telegram_bot._telegram_lock(bot_paths, name="telegram-config.lock"):
+                        config = telegram_bot.load_config(bot_paths)
+                        value = args.value
+                        if args.field == "port":
+                            port = None if value.lower() == "off" else int(value)
+                            if port is not None and not 1 <= port <= 65535:
+                                raise ValueError("Mini App port must be from 1 to 65535 or 'off'")
+                            config = replace(config, miniapp_port=port)
+                        else:
+                            config = replace(config, miniapp_url=None if value.lower() == "off" else value)
+                            if config.miniapp_url is not None:
+                                from oksoko.telegram_miniapp import validate_miniapp_url
+                                validate_miniapp_url(config.miniapp_url)
+                        telegram_bot.save_config(bot_paths, config)
+                    _print_output({"field": args.field, "value": getattr(config, "miniapp_" + args.field)}, args.json)
+                    return 0
                 if args.action == "setup":
                     return telegram_bot.setup(bot_paths)
                 if args.action == "run":
                     return telegram_bot.run(bot_paths)
-                _print_output(telegram_bot.status(bot_paths), args.json)
+                report = telegram_bot.status(bot_paths)
+                _print_output(report, args.json, lambda d: print(
+                    f"{'Bot çalışıyor' if d['running'] else 'Bot çalışmıyor'}, "
+                    f"kullanıcı: {int(d.get('configured', False)) + len(d.get('additional_user_ids', []))}, "
+                    f"Mini App: {'açık' if d.get('miniapp_port') else 'kapalı'}"
+                    + (f", PID: {d['pid']}" if d.get("pid") else "")
+                ))
                 return 0
             except telegram_bot.BotError as exc:
                 print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
@@ -981,11 +1086,18 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return serve_panel(eng, args.port, open_browser=args.open, remote_origin=args.remote_origin, pair=args.pair)
         if args.command == "auth":
             from oksoko.auth_broker import run_signin_command
+            from oksoko.panel_i18n import translate
 
+            if args.signin_action == "start":
+                print(json.dumps({"state": "panel_required", "message":
+                                  " ".join(translate(lang, "signin.panel_required") for lang in ("tr", "en"))}))
+                return 0
             result = run_signin_command(
                 eng, args.signin_action, provider=getattr(args, "provider", None),
                 profile=getattr(args, "profile", None), flow_id=getattr(args, "flow_id", None),
             )
+            # Device challenges belong in the paired panel.
+            result = {**result, "url": None, "code": None}
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         if args.command == "work":
@@ -1181,6 +1293,62 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "config":
+            if args.show:
+                values = load_global_config(eng.paths).to_dict()
+                values["allowed_providers_note"] = "Default for new projects only; existing projects keep their own allowlist."
+                _print_output(values, args.json, lambda d: _print_global_config(d))
+                return 0
+            if args.hard_quota_threshold is not None:
+                if any((args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
+                        args.guardian, args.routing_policy, args.agy_model, args.route_named_accounts,
+                        args.cross_account_failover, args.max_parallel_workers,
+                        args.max_parallel_workers_per_pool, args.default_agents, args.provider_priority,
+                        args.timeout, args.retries, args.proactive_warn, args.proactive_soft_stop,
+                        args.proactive_handover)):
+                    raise ValueError("Use --hard-quota-threshold separately from other settings")
+                raw = args.hard_quota_threshold.strip().lower()
+                if raw == "off":
+                    threshold = None
+                else:
+                    try:
+                        threshold = float(raw)
+                    except ValueError:
+                        raise ValueError("--hard-quota-threshold must be PCT from 0 to 100, or 'off'.") from None
+                    if not math.isfinite(threshold) or not 0 <= threshold <= 100:
+                        raise ValueError("--hard-quota-threshold must be PCT from 0 to 100, or 'off'.")
+                update_global_config(
+                    eng.paths,
+                    lambda current: current.__class__.from_dict(
+                        {**current.to_dict(), "hard_quota_threshold_pct": threshold}
+                    ),
+                )
+                _print_output({"hard_quota_threshold_pct": threshold}, args.json)
+                return 0
+            global_values = {
+                "allowed_providers": args.default_agents,
+                "provider_priority": args.provider_priority,
+                "default_timeout_seconds": args.timeout,
+                "max_retries": args.retries,
+                "proactive_warn_pct": args.proactive_warn,
+                "proactive_soft_stop_pct": args.proactive_soft_stop,
+                "proactive_handover_pct": args.proactive_handover,
+            }
+            selected_global = {key: value for key, value in global_values.items() if value is not None}
+            if selected_global:
+                if any((args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
+                        args.guardian, args.routing_policy, args.agy_model, args.route_named_accounts,
+                        args.cross_account_failover, args.max_parallel_workers,
+                        args.max_parallel_workers_per_pool, args.hard_quota_threshold)):
+                    raise ValueError("Set global policy fields separately from project settings")
+                updated_values = dict(selected_global)
+                for field_name in ("allowed_providers", "provider_priority"):
+                    if field_name in updated_values:
+                        updated_values[field_name] = [part.strip() for part in updated_values[field_name].split(",")
+                                                      if part.strip()]
+                saved = update_global_config(eng.paths, lambda current: current.__class__.from_dict(
+                    {**current.to_dict(), **updated_values}))
+                _print_output({key: getattr(saved, key) for key in selected_global}, args.json)
+                return 0
             worker_limits = {
                 name: value for name in ("max_parallel_workers", "max_parallel_workers_per_pool")
                 if (value := getattr(args, name)) is not None
@@ -1253,10 +1421,20 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "task-status":
-            _print_output(eng.get_task_status(project_path, args.idempotency_key, reconcile=args.reconcile), args.json)
+            _print_output(eng.get_task_status(project_path, args.idempotency_key, reconcile=args.reconcile,
+                                              task_id=args.task_id), args.json)
             return 0
 
         if args.command == "run":
+            if args.result_envelope and args.idempotency_key:
+                # The bot recovers jobs through this lookup, so a job it cannot look up must not start.
+                try:
+                    eng.get_task_status(project_path, args.idempotency_key)
+                except StoreError as exc:
+                    print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
+                    print(json.dumps({"status": "failed", "code": "not_admitted",
+                                      "error": safe_error_detail(None, redact_secrets(str(exc))) or ""}))
+                    return 1
             subtasks: list[SubtaskSpec] = []
             if args.delegate_agent and len(args.delegate or []) != 1:
                 raise ValueError("--delegate-agent requires exactly one --delegate subtask")
@@ -1293,6 +1471,23 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 idempotent=args.idempotent,
                 include_personal_memory=args.include_personal_memory,
             )
+            if args.result_envelope:
+                from oksoko.telegram_bot import MAX_ANSWER, _final_answer
+
+                answer = None
+                if outcome.task.status == TaskStatus.SUCCEEDED:
+                    answer = redact_secrets(_final_answer({
+                        "final_message": outcome.final_message, "output": outcome.final_output,
+                    }))[:MAX_ANSWER].encode("utf-8", "replace").decode("utf-8") or None
+                error_kind = outcome.task.error_kind.value
+                print(json.dumps({
+                    "task_id": outcome.task.task_id,
+                    "status": outcome.task.status.value,
+                    "final_message": answer,
+                    "reason": safe_error_detail(error_kind, outcome.task.error_message)
+                    or (None if error_kind == "none" else error_kind),
+                }, ensure_ascii=False, separators=(",", ":")))
+                return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
             data = {
                 "task_id": outcome.task.task_id,
                 "status": outcome.task.status.value,
@@ -1318,7 +1513,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
                     f"Selection: {redact_secrets(routing_reason)}\n"
-                    f"{d['output'] or d['needs_human_action'] or ''}"
+                    f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
                 ),
             )
@@ -1458,7 +1653,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.action == "preview":
                 from oksoko.web import PREVIEW_BYTES, deliverable_preview_payload
 
-                item = eng.read_deliverable_patch(project_path, args.task_id, limit=PREVIEW_BYTES)
+                item = eng.read_deliverable_patch(
+                    project_path, args.task_id, limit=PREVIEW_BYTES, include_checkout_changes=True,
+                )
                 _print_output(deliverable_preview_payload(item), args.json)
                 return 0
             if args.action == "apply":
@@ -1487,7 +1684,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
         return 1
     except sqlite3.DatabaseError as exc:
-        print(f"oksoko error: {sqlite_error_message(exc)}", file=sys.stderr)
+        message = sqlite_error_message(exc)
+        print(f"oksoko error: {message}", file=sys.stderr)
+        if json_run:
+            print(json.dumps({"status": "failed", "error": safe_error_detail(None, message) or ""}))
         return 1
     except (
         StoreError,
@@ -1502,10 +1702,18 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         KeyError,
         ValueError,
     ) as exc:
-        print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
+        message = redact_secrets(str(exc))
+        print(f"oksoko error: {message}", file=sys.stderr)
+        if json_run:
+            print(json.dumps({"status": "failed", "error": safe_error_detail(None, message) or ""}))
         return 1
     except Exception:
-        print(redact_secrets(traceback.format_exc().rstrip()), file=sys.stderr)
+        print("oksoko error: Unexpected error; details: oksoko logs", file=sys.stderr)
+        if os.environ.get("OKSOKO_DEBUG"):
+            print(redact_secrets(traceback.format_exc().rstrip()), file=sys.stderr)
+        if json_run:
+            print(json.dumps({"status": "failed", "code": "unexpected_error",
+                              "error": "Unexpected error. See oksoko logs for details."}))
         return 1
 
 
@@ -1519,6 +1727,11 @@ def _print_update_status(data: dict[str, Any]) -> None:
         print("The latest release is unknown. Use 'oksoko update check --refresh' to check GitHub.")
     if not data["apply_supported"]:
         print("Use your package manager or original deployment method to apply updates for this installation.")
+
+
+def _print_global_config(data: dict[str, Any]) -> None:
+    for key, value in data.items():
+        print(f"{key}: {value}")
 
 
 def _print_update_applied(data: dict[str, Any]) -> None:
@@ -1792,5 +2005,7 @@ def _print_status(data: dict[str, Any]) -> None:
     print(f"  Tasks:   {len(data['tasks'])} recent")
     for t in data["tasks"][:5]:
         print(f"    - {t['task_id']} [{t['status']}] dir={t['director']} assigned={t['assigned']} {t['description']}")
+        if t.get("cleanup_pending"):
+            print("      Worktree cleanup pending")
         if switch := t.get("account_switch"):
             print(f"      Account switch {switch['from']} -> {switch['to']}")

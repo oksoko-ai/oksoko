@@ -167,7 +167,10 @@ class AgyManagedTests(unittest.TestCase):
         self.assertTrue(Path(call["cwd"]).is_relative_to(self.eng.paths.worktrees_dir))
         self.assertFalse(Path(call["cwd"]).exists())
         self.assertIsNone(result.task.deliverable_path)
-        self.assertEqual([row["argv"][-1] for row in self.calls()[-3:-1]], ["-p=/usage", "-p=/credits"])
+        launch_probes = [row["argv"][-1] for row in self.calls() if row["cwd"] == call["cwd"]][:-1]
+        self.assertEqual(launch_probes[:3], ["--version", "-p=/usage", "-p=/credits"])
+        self.assertTrue(launch_probes[3:])
+        self.assertTrue(all(probe == "models" for probe in launch_probes[3:]))
         for invocation in self.calls():
             self.assertTrue(invocation["isolated_session"])
             self.assertFalse(invocation["has_tty"])
@@ -371,10 +374,11 @@ class AgyManagedTests(unittest.TestCase):
                 ctx = candidate.native_context(subdir, project_root=project)
                 ctx.verify()
                 project_settings = project / ".agents"
-                project_settings.mkdir()
+                project_settings.mkdir(mode=0o700)
                 with self.assertRaises(ProviderContextError):
                     candidate.native_context(subdir, project_root=project)
                 project_settings.rmdir()
+                ctx = candidate.native_context(subdir, project_root=project)
                 rule = ancestor_settings / "rules.txt"
                 rule.write_text("fixture rule", encoding="utf-8")
                 with self.assertRaises(ProviderContextError):

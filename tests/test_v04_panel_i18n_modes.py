@@ -148,6 +148,7 @@ class PanelI18nModesTests(unittest.TestCase):
                 "id": job_id, "title": "Inspect the project", "status": "failed", "scope": "read_only",
                 "requested_provider": self.adapter.name, "updated_at": "2026-05-08T12:00:00Z",
                 "error": get_catalog(lang)["error.project_provider_disabled"],
+                "error_detail": None,
             }])
         self.assertEqual(self.adapter.calls, [])
 

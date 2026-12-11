@@ -28,7 +28,7 @@ from oksoko.telegram_bot import (
     config_path, load_config, oksoko_argv, safe_text, save_config,
 )
 
-PAIRING_PROMPT = "Waiting for approval in Oksoko."
+PAIRING_PROMPT = "Oksoko'da onay bekleniyor. Bilgisayardaki panelden onayla."
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _COMMAND = re.compile(r"/start\s+([a-z0-9]{4})-?([a-z0-9]{4})", re.IGNORECASE | re.ASCII)
 _USERNAME = re.compile(r"[A-Za-z0-9_]{1,32}")
@@ -425,7 +425,7 @@ class TelegramPairingManager:
             self._next_test = now + 5
         try:
             result = self._request(token, "sendMessage", TELEGRAM_TIMEOUT,
-                                   chat_id=user_id, text="✅ Oksoko is connected!")
+                                   chat_id=user_id, text="✅ Oksoko bağlandı!")
         except Exception:
             return _error("Could not send the Telegram test message.")
         return {"ok": True} if isinstance(result, dict) else _error("Could not send the Telegram test message.")

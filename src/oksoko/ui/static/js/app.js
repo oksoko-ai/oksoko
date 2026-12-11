@@ -1,11 +1,11 @@
 import {consumeUnlockFragment, get, logout, onRelock, post, restoreSession, unlockKey, unlockPair} from "./api.js";
-import {showSetup} from "./components/setup-modal.js";
-import {button, copper, errorBox, field, h, pill, primary, showError} from "./dom.js";
+import {setupStateKey, showSetup} from "./components/setup-modal.js";
+import {button, connectionBanner, copper, errorBox, field, h, pill, primary, showError} from "./dom.js";
 import {applyPreferences, locale, t} from "./i18n.js";
 import {svgIcon} from "./icons.js";
-import {route, routes} from "./router.js";
-import {chatQuery, isActive, startPolling, store} from "./store.js";
-import {agentPill, mountAgents} from "./views/agents.js";
+import {agentLink, route, routeParam, routes} from "./router.js";
+import {chatQuery, isActive, saveChatLocation, savePendingMessages, startPolling, store} from "./store.js";
+import {agentPill, mountAgents, starterAgents} from "./views/agents.js";
 import {mountChat} from "./views/chat.js";
 import {mountProjects} from "./views/projects.js";
 import {mountSettings} from "./views/settings.js";
@@ -23,9 +23,15 @@ let authQueue = Promise.resolve();
 let authPending = 0;
 
 function toast(message, error = false) {
-  const notice = h("p", {class: error ? "toast error" : "toast card"}, message);
-  toasts.replaceChildren(notice);
-  setTimeout(() => notice.remove(), 5000);
+  const notice = h("div", {class: error ? "toast error row between" : "toast card"},
+    h("span", {role: error ? "alert" : "status"}, message),
+    error && button(t("close"), () => notice.remove(), {class: "button compact"}));
+  if (error) toasts.append(notice);
+  else {
+    toasts.querySelector(".toast.card")?.remove();
+    toasts.append(notice);
+    setTimeout(() => notice.remove(), 5000);
+  }
 }
 
 function languageToggle(action) {
@@ -77,25 +83,27 @@ function closeDialogs() {
 
 function showUnlock(problem = null) {
   const error = errorBox();
+  const keyError = errorBox();
+  error.setAttribute("id", "pair-error");
+  keyError.setAttribute("id", "key-error");
   const pair = h("input", {
     type: "text", class: "pair-input", required: true, maxlength: 9, placeholder: "ABCD-1234",
     autocapitalize: "characters", autocomplete: "one-time-code", spellcheck: "false",
-    "aria-describedby": "pair-hint",
+    "aria-describedby": "pair-hint pair-error",
   });
-  const key = h("input", {type: "password", required: true, autocomplete: "off"});
+  const key = h("input", {type: "password", required: true, autocomplete: "off", "aria-describedby": "key-error"});
   const advanced = h("details", null, h("summary", null, t("advancedKey")));
 
   function form(input, label, unlock, accent = "copper") {
     const submit = accent === "copper"
       ? copper([svgIcon("lock", 16), t("unlock")], null, {type: "submit", class: "button copper unlock-submit"})
-      : primary(t("unlock"), null, {type: "submit", class: "button primary unlock-submit"});
+      : primary(t("unlockWithKey"), null, {type: "submit", class: "button primary unlock-submit"});
     return h("form", {class: "stack tight", onsubmit: event => {
       event.preventDefault();
       if (authPending) return;
       const value = input.value.trim();
-      input.value = "";
-      void authenticate(() => unlock(value));
-    }}, field(t(label), input), submit);
+      void authenticate(() => unlock(value), false, input === key);
+    }}, field(t(label), input), input === key ? keyError : error, submit);
   }
 
   const toggle = languageToggle(lang => {
@@ -103,18 +111,16 @@ function showUnlock(problem = null) {
     applyPreferences({lang});
     showUnlock();
   });
-  advanced.append(form(key, "accessKey", unlockKey, "primary"));
-  // First-run local users just received an access-key file from `oksoko web`; remote origins stay pairing-first.
-  if (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") advanced.open = true;
+  advanced.append(h("p", {class: "muted"}, t("accessKeyHelp")), form(key, "accessKey", unlockKey, "primary"));
   const card = h("section", {class: "card"},
     h("div", {class: "row between"},
       h("div", {class: "unlock-brand"}, svgIcon("logo", 32), h("h1", {class: "unlock-title"}, "Oksoko")),
       h("div", {class: "row"}, themeToggle(), toggle)),
-    h("p", {class: "muted", id: "pair-hint"}, t("pairHint")),
+    h("p", {class: "muted", id: "pair-hint"}, t("pairHint"), " ", t("pairHelp")),
     form(pair, "pairCode", unlockPair, "copper"),
-    advanced, error);
+    advanced);
   app.replaceChildren(h("main", {class: "unlock"}, card));
-  unlockScreen = {error, forms: card.querySelectorAll("form")};
+  unlockScreen = {error, keyError, forms: card.querySelectorAll("form")};
   showError(error, problem);
   setAuthBusy();
   if (!authPending) pair.focus();
@@ -126,7 +132,11 @@ function setAuthBusy() {
   }
 }
 
-function authenticate(action, restoring = false) {
+function authenticate(action, restoring = false, accessKeyForm = false) {
+  if (unlockScreen) {
+    showError(unlockScreen.error, null);
+    showError(unlockScreen.keyError, null);
+  }
   authPending++;
   setAuthBusy();
   authQueue = authQueue.then(async () => {
@@ -147,7 +157,7 @@ function authenticate(action, restoring = false) {
     } catch (problem) {
       if (problem.name !== "AbortError" && !(restoring && problem.status === 401)) {
         if (panel) toast(problem.message, true);
-        else showError(unlockScreen.error, problem);
+        else showError(accessKeyForm ? unlockScreen.keyError : unlockScreen.error, problem);
       }
     } finally {
       authPending--;
@@ -166,11 +176,6 @@ function returnToUnlock(problem = null) {
   }
   closeDialogs();
   toasts.replaceChildren();
-  store.drafts.clear();
-  store.chatId = null;
-  store.chatWorkspace = "";
-  store.folder = "";
-  store.projectId = "";
   store.telegram = null;
   showUnlock(problem);
 }
@@ -178,7 +183,10 @@ function returnToUnlock(problem = null) {
 function openPanel() {
   const session = new AbortController();
   const stage = h("main", {class: "stage", tabindex: "-1"});
-  const state = {session, jobs: [], chats: [], agents: null, clockSkew: false, telegramConfigured: null, autoFailover: true};
+  const state = {
+    session, jobs: [], chats: [], agents: null, clockSkew: false, telegramConfigured: null,
+    autoFailover: null, workError: null, agentError: null, connectionError: null,
+  };
   const nav = h("nav", {class: "nav"});
   const railChats = h("section", {class: "rail-chats", "aria-label": t("recentChats")});
   const failoverDot = h("span", {class: "rail-dot", "aria-hidden": "true"});
@@ -191,7 +199,8 @@ function openPanel() {
   const activeJobs = pill(t("loading"), "neutral");
   activeJobs.setAttribute("aria-live", "polite");
   const controls = h("div", {class: "row health-controls"}, activeJobs);
-  const health = h("header", {class: "health"}, healthAgents, controls);
+  const connection = connectionBanner(() => refresh(true));
+  const health = h("header", {class: "health"}, healthAgents, controls, connection.element);
   const rail = h("aside", {class: "rail"},
     h("div", {class: "brand"}, svgIcon("logo", 28), h("span", null, "Oksoko")),
     nav,
@@ -202,10 +211,20 @@ function openPanel() {
   panel = state;
 
   let healthTask;
+  let slowTask;
+  let nextSlowRefresh = 0;
+  let agentsProject;
+  let chatTask;
+  let chatWorkspace;
+  let nextChatRefresh = 0;
   let preferencesTask;
   let lockTask;
-  let setupChecked = false;
+  let lastSetupKey;
+  let setupDialog;
+  let setupReady = false;
   let telegramChecked = false;
+  let displayedAgents;
+  let displayedLanguage;
   let agentLabels;
   let jobLabel;
   let chatListSignature;
@@ -217,10 +236,8 @@ function openPanel() {
 
   function openChat(id) {
     store.chatId = id;
-    if (state.route !== "chat") {
-      location.hash = "#/chat";
-      return;
-    }
+    saveChatLocation();
+    if (state.route !== "chat") return;
     state.view?.selectChat?.(id);
     renderRailChats();
   }
@@ -261,6 +278,13 @@ function openPanel() {
 
   function syncChats(nextChats) {
     if (Array.isArray(nextChats)) state.chats = nextChats;
+    const link = nav.querySelector("a");
+    if (link) {
+      const query = new URLSearchParams();
+      if (store.chatId) query.set("id", store.chatId);
+      if (store.chatWorkspace) query.set("workspace", store.chatWorkspace);
+      link.href = "#/chat" + (query.size ? "?" + query : "");
+    }
     renderRailChats();
   }
 
@@ -268,88 +292,169 @@ function openPanel() {
     const tgKnown = state.telegramConfigured !== null;
     const tgOn = Boolean(state.telegramConfigured);
     failoverDot.classList.toggle("idle", !state.autoFailover);
-    failoverLabel.textContent = t(state.autoFailover ? "autoHandoffOn" : "autoHandoffOff");
+    failoverLabel.textContent = t(state.autoFailover === null ? "autoHandoffUnknown"
+      : state.autoFailover ? "autoHandoffOn" : "autoHandoffOff");
     telegramStatus.replaceChildren(
       h("span", null, tgKnown ? t(tgOn ? "telegramConnected" : "telegramNotConnected") : "Telegram"),
       h("span", {class: tgOn ? "rail-dot" : "rail-dot idle", "aria-hidden": "true"}));
   }
 
   function renderHealth() {
-    healthAgents.setAttribute("aria-label", t("agentStatus"));
-    const agents = state.agents ?? [];
-    const installed = agents.filter(agent => agent.state !== "missing");
-    const visible = installed.length ? installed : agents.filter(agent => ["claude", "codex", "agy"].includes(agent.id));
-    const pills = visible.map(agent => agentPill(agent, true));
-    const labels = JSON.stringify(pills.map(item => [item.className, item.textContent]));
-    if (labels !== agentLabels) {
-      agentLabels = labels;
-      healthAgents.replaceChildren(...pills);
+    state.connectionError = state.agentError || state.workError;
+    connection.update(state.connectionError);
+    if (state.agents !== displayedAgents || locale.lang !== displayedLanguage) {
+      displayedAgents = state.agents;
+      displayedLanguage = locale.lang;
+      healthAgents.setAttribute("aria-label", t("agentStatus"));
+      const agents = state.agents ?? [];
+      const installed = agents.filter(agent => agent.state !== "missing");
+      const visible = installed.length ? installed : agents.filter(agent => starterAgents.includes(agent.id));
+      const pills = visible.map(agent => agentPill(agent, true));
+      const labels = JSON.stringify(pills.map((badge, index) => [visible[index].id, badge.className, badge.textContent]));
+      if (labels !== agentLabels) {
+        agentLabels = labels;
+        healthAgents.replaceChildren(...pills.map((badge, index) =>
+          h("a", {class: "health-agent-link", href: agentLink(visible[index].id)}, badge)));
+      }
     }
     const count = activeCount();
-    const label = t(workLoaded ? "activeJobs" : "loading", {count});
+    const label = t(state.workError ? "connectionProblem" : workLoaded ? "activeJobs" : "loading", {count});
     if (label !== jobLabel) {
       jobLabel = label;
       const badge = pill(label, count ? "info" : "neutral");
       activeJobs.className = badge.className;
       activeJobs.replaceChildren(...badge.childNodes);
     }
-    renderRailStatus();
   }
 
-  async function refreshHealth() {
-    const workspace = store.chatWorkspace;
-    const [agents, work, setup, tg, runtime, chatsRes] = await Promise.allSettled([
-      get("/api/agents/status"),
-      get("/api/work"),
-      setupChecked ? null : get("/api/setup/status"),
-      telegramChecked ? null : get("/api/telegram/status"),
-      get("/api/settings/runtime").catch(() => null),
-      get("/api/chats" + chatQuery(workspace)),
-    ]);
-    if (session.signal.aborted) return;
-    state.autoFailover = Boolean(runtime.value?.auto_failover ?? true);
-    if (agents.status === "fulfilled") {
-      state.agents = agents.value.agents;
-      state.ollamaInstall = agents.value.ollama_install;
-      state.clockSkew = agents.value.clock_skew_suspected;
-    }
-    if (work.status === "fulfilled") {
-      state.jobs = work.value.jobs;
+  async function refreshWork() {
+    try {
+      state.jobs = (await get("/api/work")).jobs;
       workLoaded = true;
+      state.workError = null;
+    } catch (problem) {
+      if (problem.name !== "AbortError") state.workError = problem;
     }
-    if (!telegramChecked && tg.status === "fulfilled" && tg.value) {
-      telegramChecked = true;
-      state.telegramConfigured = Boolean(tg.value.configured);
-      store.telegram = tg.value;
-    }
-    if (workspace === store.chatWorkspace) {
-      if (chatsRes.status === "fulfilled") state.chats = chatsRes.value.chats;
-      state.chatHistoryError = chatsRes.status === "rejected" ? chatsRes.reason : null;
-    }
+    if (session.signal.aborted) return;
     renderHealth();
-    renderRailChats();
-    state.view?.update?.(state);
-    if (!setupChecked && setup.status === "fulfilled" && setup.value) {
-      setupChecked = true;
-      showSetup(state, setup.value);
+    if (state.route === "chat") state.view?.update?.(state);
+  }
+
+  function refreshHealth() {
+    const project = agentsProject;
+    return Promise.allSettled([
+      get(project
+        ? "/api/agents/status?" + new URLSearchParams({project_id: project})
+        : "/api/agents/status").then(result => {
+        if (session.signal.aborted) return;
+        state.agentError = null;
+        state.agents = result.agents;
+        state.agentsScope = project;
+        state.ollamaInstall = result.ollama_install;
+        state.ollamaInstalled = result.ollama_installed;
+        state.clockSkew = result.clock_skew_suspected;
+      }, problem => {
+        if (!session.signal.aborted) state.agentError = problem;
+      }).then(() => {
+        if (session.signal.aborted) return;
+        renderHealth();
+        state.view?.update?.(state);
+      }),
+      get("/api/settings/runtime").catch(() => null).then(runtime => {
+        if (session.signal.aborted) return;
+        state.autoFailover = runtime?.auto_failover ?? null;
+        renderRailStatus();
+      }),
+      !setupReady && route() !== "agents" && get("/api/setup/status").then(setup => {
+        if (session.signal.aborted || route() === "agents" || setupDialog?.open) return;
+        setupReady = setup.ready;
+        const key = setupStateKey(setup);
+        if (key === lastSetupKey) return;
+        lastSetupKey = key;
+        setupDialog = showSetup({refresh, toast}, setup);
+      }),
+      !telegramChecked && get("/api/telegram/status").then(tg => {
+        if (session.signal.aborted) return;
+        telegramChecked = true;
+        state.telegramConfigured = Boolean(tg.configured);
+        store.telegram = tg;
+        renderRailStatus();
+        state.view?.update?.(state);
+      }),
+    ]);
+  }
+
+  async function reopenSetup() {
+    const signal = state.viewScope.signal;
+    const setup = await get("/api/setup/status");
+    if (!signal.aborted && !setupDialog?.open) {
+      lastSetupKey = setupStateKey(setup);
+      setupDialog = showSetup({refresh, toast}, setup, true);
     }
   }
 
-  function refresh() {
-    if (session.signal.aborted) return Promise.resolve(false);
-    healthTask ??= refreshHealth().finally(() => { healthTask = null; });
+  function refreshChats(force) {
+    const workspace = store.chatWorkspace;
+    const changed = chatWorkspace !== workspace;
+    if (!changed && (chatTask || (!force && Date.now() < nextChatRefresh))) return chatTask;
+    if (changed) {
+      state.chats = [];
+      state.chatHistoryError = null;
+      chatWorkspace = workspace;
+    }
+    nextChatRefresh = Date.now() + 30000;
+    const task = get("/api/chats" + chatQuery(workspace)).then(result => {
+      if (chatTask !== task || session.signal.aborted) return;
+      state.chats = result.chats;
+      state.chatHistoryError = null;
+    }, problem => {
+      if (chatTask === task && !session.signal.aborted) state.chatHistoryError = problem;
+    }).finally(() => {
+      if (chatTask !== task) return;
+      chatTask = null;
+      if (session.signal.aborted) return;
+      renderRailChats();
+      if (state.route === "chat") state.view?.update?.(state);
+    });
+    chatTask = task;
+    return task;
+  }
+
+  async function refresh(full = true) {
+    if (session.signal.aborted) return {active: false};
+    const project = state.route === "agents" ? store.projectId : "";
+    if (full || project !== agentsProject || Date.now() >= nextSlowRefresh) {
+      if (!slowTask) {
+        agentsProject = project;
+        nextSlowRefresh = Date.now() + 30000;
+        slowTask = refreshHealth().finally(() => { slowTask = null; });
+      }
+    }
+    const chats = refreshChats(full);
+    healthTask ??= refreshWork().finally(() => { healthTask = null; });
     const view = state.view;
     const signal = state.viewScope.signal;
-    return healthTask.then(async () => {
-      if (signal.aborted) return false;
-      const active = await view.refresh?.(state);
-      return Boolean(active || activeCount());
-    });
+    const [active] = await Promise.all([
+      view.refresh?.(state), healthTask, ...(full ? [slowTask, chats] : []),
+    ]);
+    if (signal.aborted) return {active: false};
+    return {
+      active: Boolean(active || activeCount()),
+      revision: JSON.stringify([state.jobs.map(job => [job.id, job.status, job.updated_at]), view.revision?.()]),
+    };
   }
 
   function lock() {
     if (lockTask) return lockTask;
     lockTask = authQueue.then(logout).then(() => {
+      store.drafts.clear();
+      store.pendingMessages.clear();
+      savePendingMessages();
+      store.chatId = null;
+      store.chatWorkspace = "";
+      store.folder = "";
+      store.projectId = "";
+      if (route() === "chat") saveChatLocation();
       if (!session.signal.aborted) returnToUnlock();
     }).finally(() => { lockTask = null; });
     authQueue = lockTask.catch(() => {});
@@ -362,6 +467,7 @@ function openPanel() {
       if (session.signal.aborted) return;
       applyPreferences(result);
       renderControls();
+      connection.element.querySelector("button").textContent = t("retry");
       mountRoute(true);
       void refresh();
     }).finally(() => { preferencesTask = null; });
@@ -377,44 +483,68 @@ function openPanel() {
         for (const btn of toggle.querySelectorAll("button")) btn.disabled = false;
       });
     });
-    const lockButton = button([svgIcon("lock", 15), t("lock")], () => {
+    controls.replaceChildren(activeJobs, h("div", {class: "row desktop-controls"}, themeToggle(), toggle,
+      lockControl()));
+    renderHealth();
+    renderRailStatus();
+    renderRailChats();
+  }
+
+  function lockControl(mobile = false) {
+    const lockButton = button([svgIcon("lock", mobile ? 18 : 15), !mobile && t("lock")], () => {
       lockButton.disabled = true;
       void lock().catch(problem => {
         if (!session.signal.aborted) toast(problem.message, true);
       }).finally(() => { lockButton.disabled = false; });
-    }, {class: "button ghost compact"});
-    controls.replaceChildren(activeJobs, themeToggle(), toggle, lockButton);
-    renderHealth();
-    renderRailChats();
+    }, {class: mobile ? "button ghost mobile-lock" : "button ghost compact",
+      "aria-label": mobile ? t("lock") : null});
+    return lockButton;
   }
 
   function mountRoute(force = false) {
     const name = route();
-    if (!force && name === state.route) return;
+    if (name === "chat") {
+      const id = routeParam("id");
+      const workspace = routeParam("workspace") || "";
+      if (!force && name === state.route) {
+        if (store.chatId !== id || store.chatWorkspace !== workspace) {
+          store.chatWorkspace = workspace;
+          state.view.selectChat(id);
+        }
+        return;
+      }
+      store.chatId = id;
+      store.chatWorkspace = workspace;
+    } else if (!force && name === state.route) {
+      state.view.locationChanged?.();
+      return;
+    }
     state.route = name;
     state.viewScope?.abort();
     closeDialogs();
     state.viewScope = new AbortController();
     nav.setAttribute("aria-label", t("navigation"));
     nav.replaceChildren(...routes.map(item => h("a", {
-      href: "#/" + item, "aria-current": item === name ? "page" : null,
-    }, svgIcon(navIcons[item], 18), h("span", null, t(navLabels[item])))));
+      href: item === "chat" && store.chatId ? "#/chat?" + new URLSearchParams({
+        id: store.chatId, ...(store.chatWorkspace && {workspace: store.chatWorkspace}),
+      }) : "#/" + item, "aria-current": item === name ? "page" : null,
+    }, svgIcon(navIcons[item], 18), h("span", null, t(navLabels[item])))), lockControl(true));
     renderRailChats();
     stage.replaceChildren();
     state.view = views[name]({
-      stage, preferences, lock, syncChats,
-      refresh: () => healthTask ? healthTask.then(refresh) : refresh(),
+      stage, preferences, lock, syncChats, themeToggle, reopenSetup, agents: () => state.agents,
+      refresh,
       signal: state.viewScope.signal, sessionSignal: session.signal,
       toast: message => { if (!session.signal.aborted) toast(message); },
     });
     state.view.update?.(state);
-    stage.focus();
+    if (!state.view.locationChanged?.()) stage.focus();
   }
 
   Object.assign(state, {refresh, mountRoute, toast});
   renderControls();
   mountRoute();
-  state.stopPolling = startPolling(refresh);
+  state.stopPolling = startPolling(() => refresh(false));
 }
 
 function handleLocation(restore = false) {
@@ -428,7 +558,7 @@ function handleLocation(restore = false) {
   else if (restore) void authenticate(restoreSession, true);
   if (panel) {
     panel.mountRoute();
-    void panel.refresh();
+    void panel.refresh(false);
   }
 }
 

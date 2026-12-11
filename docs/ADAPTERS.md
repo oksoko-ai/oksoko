@@ -6,6 +6,8 @@ Oksoko interacts with every AI agent through the versioned Universal `AgentAdapt
 
 Claude Code, OpenAI Codex, and Antigravity support managed execution subject to admission policy. FakeAdapter is the offline test adapter.
 
+`oksoko auth signin start` points to the paired Panel. For supported accounts, open **Agents**, select the account, and choose **Sign in**.
+
 | Capability | Claude Code (`claude`) | OpenAI Codex (`codex`) | Antigravity (`agy`) | Fake (`fake`) |
 |---|---|---|---|---|
 | `headless_exec` | `supported` (`-p`) | `supported` (`exec`) | `supported` (`-p=`) | `supported` |
@@ -15,7 +17,7 @@ Claude Code, OpenAI Codex, and Antigravity support managed execution subject to 
 | `session_resume` | `supported` (`--resume`) | `supported` (`exec resume`) | `unsupported` | `supported` |
 | `readonly_sandbox` | `partial` (`--permission-mode plan`) | `supported` (`-s read-only`) | `supported` (plan mode in an isolated worktree) | `supported` |
 | `workspace_isolation` | `partial` | `supported` | `supported` | `supported` |
-| `mcp_client` | `supported` | `supported` | `partial` (read-only MCP preview; native client NOT VERIFIED) | `unsupported` |
+| `mcp_client` | `supported` | `supported` | `partial` (read-only MCP preview) | `unsupported` |
 | `acp_support` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
 | `lifecycle_hooks` | `supported` | `unsupported` | `unsupported` | `unsupported` |
 | `quota_telemetry` | `partial` (opt-in status line) | `partial` (`codex app-server`) | `supported` (`/usage`) | `supported` (sim) |
@@ -26,7 +28,14 @@ Claude Code, OpenAI Codex, and Antigravity support managed execution subject to 
 | `worker_capable` | `supported` | `supported` | `supported` | `supported` |
 | Billing admission | `claude auth status` (first-party subscription or account-scoped ack; Console/Bedrock/Vertex/Foundry blocked) | `codex login status` (ChatGPT subscription; API key/Console blocked) | Fail-closed headless usage and credit checks plus profile-scoped acknowledgement when required | offline test fixture |
 
-> Antigravity requires an allowlisted profile and an isolated Git worktree. Resume starts a new provider turn from the Oksoko checkpoint. Native MCP client behavior and effective billing still need separate verification. See [provider usage](USAGE.md#antigravity).
+The matrix describes managed adapter flags. In the Linux External Director
+pilot, the native Antigravity client used ACP to submit and cancel read-only
+jobs through Oksoko's MCP server. Discovery from Antigravity's interactive
+workspace MCP configuration remains unverified. [Pilot evidence](design/EXTERNAL_DIRECTOR.md#antigravity-client-check)
+
+Managed Antigravity requires an allowlisted profile, an isolated Git worktree,
+and fail-closed usage and credit checks. Resume starts a new provider turn
+from the Oksoko checkpoint. [Provider usage](USAGE.md#antigravity)
 
 Unsupported capabilities never crash Core; they are enforced during routing and reported via `oksoko agents capabilities <name>` and `oksoko adapters validate`.
 
@@ -38,11 +47,22 @@ Chat-only and read-only runs use `--agent plan --pure`. Workspace writes use `--
 
 ## Grok Build pilot
 
-Oksoko lists `grok` when it finds the Grok Build binary. The stock adapter reports unverified billing and quota and denies execution. A trusted embedding can supply a `GrokAdapter(access_probe=...)` that observes the actual CLI session. Explicit read-only runs require an authenticated account, verified disabled overage, and either free or subscription evidence or an account-scoped billing confirmation. API-key environments and automatic routing are blocked. The adapter requests Grok's read-only sandbox and limits the tool list. OS-level enforcement depends on the CLI and host. [Grok Build sandbox guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
+Oksoko registers `grok` when it finds the executable. The stock probe checks
+the version and local sign-in evidence for a single account. If it can bind the
+account, confirm subscription use and disabled overage in **Agents** or with
+`oksoko agents billing-ack grok --confirm`. The local probe cannot establish
+billing by itself. Oksoko refuses managed runs when it cannot bind the account,
+finds paid access, or sees API-key settings. Select Grok explicitly.
+
+Read-only runs request Grok's read-only sandbox and limit tools to reading,
+searching, and listing files. Oksoko refuses `chat_only` runs for Grok: the
+CLI loads the operator's global rules into every session, and Oksoko has no
+verified way to turn that off while keeping the sign-in. Choose another agent
+for chat. [Grok Build sandbox guide](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/18-sandbox.md)
 
 ## Gemini CLI and Qwen Code
 
-Oksoko registers `gemini` and `qwen` when it finds their binaries on PATH or in platform installation directories. Select either adapter explicitly. Stock discovery runs only a bounded `--version` probe in an empty temporary directory and leaves account access and billing unverified. A trusted embedding can pass an `access_probe(binary, working_dir, env)` to either adapter. The probe must verify the effective native account, including any workspace configuration that affects authentication, and return `AccountCLIAccess` with `authenticated=True`, `billing_mode="free"` or `"subscription"`, and `overage_enabled=False`. A probe should run native diagnostics from a neutral directory and apply a timeout. Oksoko rechecks evidence before launch. API-key environments, paid fallback, and unverified access block execution. Quota remains unknown.
+Oksoko registers `gemini` and `qwen` when it finds their binaries on PATH or in platform installation directories. Select either adapter explicitly. Stock discovery checks the supported native OAuth sign-in mode, renewable session metadata, and billing safeguards. An expired access token with a refresh token can be renewed by the native CLI. Workspace auth overrides and API-key or cloud credential environments block managed execution. A trusted embedding can pass an `access_probe(binary, working_dir, env)` to either adapter. The probe must verify the effective native account, including any workspace configuration that affects authentication, and return `AccountCLIAccess` with `authenticated=True`, `billing_mode="free"` or `"subscription"`, and `overage_enabled=False`. A probe should run native diagnostics from a neutral directory and apply a timeout. Oksoko rechecks evidence before launch. API-key environments, paid fallback, and unverified access block execution. Quota remains unknown.
 
 Chat-only and read-only requests use each CLI's plan mode. Workspace writes require an Oksoko-managed isolated worktree and use Gemini's `auto_edit` or Qwen's `auto-edit` approval mode. These are CLI-level tool controls. Both adapters parse bounded JSON output and redact secrets before display. [Gemini CLI headless mode](https://geminicli.com/docs/cli/headless/) · [Gemini CLI approval modes](https://geminicli.com/docs/cli/cli-reference/) · [Qwen Code headless mode](https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/) · [Qwen Code approval modes](https://qwenlm.github.io/qwen-code-docs/en/users/features/approval-mode/)
 
@@ -60,9 +80,21 @@ Read-only and chat-only requests use `--dry-run --chat-mode ask`. Write requests
 
 ## Kimi Code CLI
 
-Oksoko registers `kimi` when it finds the official CLI. The stock probe checks local OAuth state in `~/.kimi/oauth_creds.json`, `~/.kimi/credentials.json`, or the CLI's native credential directory. It requires a private regular file and unexpired OAuth state. Credentials stay with the CLI, and discovery leaves billing unverified. To dispatch explicitly, a trusted embedding supplies `access_probe(binary, working_dir, env)` returning `AccountCLIAccess` for the native OAuth account with included access and Extra Usage disabled. Discovery and launch check this evidence separately. API-key environments, including `KIMI_API_KEY`, `MOONSHOT_API_KEY`, and `OPENAI_API_KEY`, block execution. [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html) · [Extra Usage](https://www.kimi.com/code/docs/en/kimi-code/membership.html)
+Oksoko registers `kimi` when it finds the executable. The stock probe checks
+the version and supported local sign-in files for a unique account identity.
+If it can bind the account, confirm subscription use and disabled overage in
+**Agents** or with `oksoko agents billing-ack kimi --confirm`. Discovery and
+launch check the account separately. An unbound account or an API-key
+environment blocks execution. [Kimi Code CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/reference/kimi-command.html) · [Extra Usage](https://www.kimi.com/code/docs/en/kimi-code/membership.html)
 
-All three scopes use Linux Bubblewrap because headless Kimi automatically approves tool calls. Chat-only starts in an empty temporary directory. Read-only keeps the workspace mounted read-only. Workspace writes require a separate Git worktree and make it the only writable project directory. Kimi's session files stay in temporary memory, while native account files are mounted read-only for sign-in. Run the CLI's sign-in flow separately when credentials need refreshing. Oksoko keeps the bounded final assistant text from the CLI's JSON stream. [Kimi Code data locations](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html)
+To run a single read-only turn on an admitted explicit worker such as Grok
+or Kimi, replace `PROFILE` with its allowed profile:
+
+```bash
+oksoko run --agent PROFILE --mode solo --scope read_only "Summarize the README"
+```
+
+All three scopes use Linux Bubblewrap because headless Kimi automatically approves tool calls. Chat-only starts in an empty temporary directory. Read-only keeps the workspace mounted read-only. Workspace writes require a separate Git worktree and make it the only writable project directory. Kimi's session files stay in temporary memory, while native account files are mounted read-only for sign-in. Refresh credentials in the paired Panel. Oksoko keeps the bounded final assistant text from the CLI's JSON stream. [Kimi Code data locations](https://www.kimi.com/code/docs/en/kimi-code-cli/configuration/data-locations.html)
 
 ## DeepSeek and Gemini API
 

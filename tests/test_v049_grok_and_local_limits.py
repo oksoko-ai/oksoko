@@ -75,15 +75,21 @@ class GrokAdapterTests(unittest.TestCase):
         self.assertIn("--no-auto-update", argv)
         self.assertNotIn("--always-approve", argv)
 
-    def test_write_chat_slash_and_resume_requests_are_refused(self):
+    def test_grok_enforces_scope_and_refuses_slash_and_resume_requests(self):
         for overrides in ({"permission_scope": PermissionScope.WORKSPACE_WRITE},
-                          {"permission_scope": PermissionScope.CHAT_ONLY}, {"prompt": "  /settings"},
+                          {"prompt": "  /settings"},
                           {"resume_session_id": "old-session"}):
             with self.subTest(overrides=overrides):
                 request = replace(self.request, **overrides)
                 with self.assertRaises(ValueError):
                     self.adapter.build_command(request)
                 self.assertFalse(self.adapter.execute(request, self.runner).ok)
+        self.runner.run.assert_not_called()
+
+        chat = replace(self.request, permission_scope=PermissionScope.CHAT_ONLY)
+        with self.assertRaisesRegex(ValueError, "global rules"):
+            self.adapter.build_command(chat)
+        self.assertFalse(self.adapter.execute(chat, self.runner).ok)
         self.runner.run.assert_not_called()
 
     def test_api_key_environment_and_paid_fallback_cannot_be_confirmed(self):

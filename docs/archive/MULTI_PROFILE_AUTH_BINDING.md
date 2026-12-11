@@ -1,17 +1,16 @@
 # Design note — v0.2 Work Package 2a: Multi-Profile Auth Binding
 
-**Status:** D1–D4 decided by the owner (2026-11-30). Implementation of step 1 (config + profile validation) started in the main repository.
-**Scope:** `P2-09` (external multi-profile auth binding). It is the foundation for intra-provider failover and `SMART_ROUTING` (`STRATEGY.md` §4.2, `ROADMAP.md` v0.2).
+> Status (2026-12-11). Named profiles are available. This note records the design decisions. Use the [profile guide](../USAGE.md#separate-agent-profiles) for setup.
 
 ## 1. Problem (live evidence, 2026-11-29 ~22:00Z)
 
-- `CODEX_HOME=~/.codex` (Account 1, `codex:e5f94273…`) left an authoritative `codex_app_server` hold (`provider_denied=true`) in the main `state.db`.
-- `CODEX_HOME=~/.codex-2` (Account 2, `codex:713d0881…`, 5h=100%) could not be used through the same `state.db`. The fresh probe has a different `account_scope`, so `merge_quota_observation` keeps the hold (`same_identity` is false). `quota recover` also refuses it, because it only accepts `runtime_error_signal` holds.
-- Account 2 worked only in a separate `OKSOKO_HOME` (`tsk-ddac07e915d1`).
+- A default Codex account left an authoritative `codex_app_server` hold in the shared database.
+- A second account had available quota. Its probe had a different `account_scope`, so `merge_quota_observation` kept the existing hold. Manual recovery only accepted `runtime_error_signal` holds.
+- The second account worked with a separate state root.
 
-This is correct fail-closed v0.1 behavior. The design gap is that one `state.db` cannot represent two authorized accounts of the same provider.
+The v0.1 database needed a way to represent two authorized accounts from the same provider.
 
-## 2. Current state (source facts)
+## 2. State at design time
 
 | Fact | Where |
 | --- | --- |
@@ -43,11 +42,11 @@ This is correct fail-closed v0.1 behavior. The design gap is that one `state.db`
 ### 4.1 Config: `auth_profiles`
 New `GlobalConfig.auth_profiles: dict[str, dict]` with strict validation:
 ```json
-{"codex-2": {"provider": "codex", "config_root": "/home/me/.codex-2", "label": "Account 2"}}
+{"codex-review": {"provider": "codex", "config_root": "/home/example/.codex-review", "label": "Review profile"}}
 ```
 - `config_root` must be absolute, exist, be a directory owned by the current user, not be group/world-writable, and resolve (`realpath`) outside every registered project and the Oksoko state roots. It must also be unique across profiles and different from the provider's default root, unless the profile *is* the default.
 - The built-in `codex` profile uses `.codex` under the platform's normal user home, regardless of inherited `CODEX_HOME`.
-- CLI: `oksoko agents profile add <id> --provider codex --config-root <dir> --confirm`, plus `profile list` and `profile remove <id> --confirm`. Adding or removing a profile appends an audit event.
+- CLI: `oksoko agents profile-add <id> --provider codex --config-root <dir> --confirm`, plus `profile-list` and `profile-remove <id> --confirm`. Adding or removing a profile appends an audit event.
 
 ### 4.2 Registration
 `core` registers one `AgentProfile` per configured profile: `profile_id=<id>`, `agent=provider`, `auth_profile=<id>`, and a shipped adapter instance that carries `config_root`. `--agent codex-2` and `allow=[...]` then work through the existing registry name paths.
@@ -74,7 +73,7 @@ New `GlobalConfig.auth_profiles: dict[str, dict]` with strict validation:
 
 ### 4.7 Antigravity (`agy-<suffix>`, added 2026-12-02)
 - `agy` has no configuration-directory variable. The only supported way to point it at another account is to run it with another `HOME`, so an `agy` profile's `config_root` is that `HOME` and the account state lives in `<config_root>/.gemini`. `AgyAdapter._config_root_env_key = "HOME"`.
-- The reserved default root is `~/.gemini`. `validate_config_root` applies the usual rules, so a root such as `/home/me/agy-2` is valid, while `~`, `~/.gemini`, a project or Oksoko state are rejected.
+- The reserved default root is `~/.gemini`. `validate_config_root` applies the usual rules, so a root such as `/home/example/agy-review` is valid, while `~`, `~/.gemini`, a project or Oksoko state are rejected.
 - Registration: `AgyAdapter(config_root=root, auth_profile=<id>)` with `AgentProfile(<id>, agent="agy", provider="agy", auth_profile=<id>)`, as for Codex (`provider` is the agent name, while the default `agy` profile records the vendor `google`). The adapter's own `default_profile()` returns the same shape, so the launch-time `/usage` snapshot carries `auth_profile=<id>` and pools `agy:<id>:<group>`; core also binds that snapshot to the registered name before recording it, so it never lands on the default `agy` row.
 - Environment: discovery, `/usage` and `/credits` probes, the model catalog and managed turns all run from the same `NativeContext` with `HOME=<config_root>`. The adapter also strips explicit `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` (not `XDG_RUNTIME_DIR`) so the CLI cannot fall back to the default account's XDG state. `PATH` and binary discovery still use the real home (`~/.local/bin`). `build_sanitized_env` is otherwise unchanged. The child does not see `~/.gitconfig` or other dotfiles of the real home.
 - Context checks: the project/ancestor scan for `.agent`, `.agents`, `.gemini`, `.agy`, `.antigravity` and `.mcp.json` exempts both the profile `HOME` and the real home when they are only ancestors, so the default account's `~/.gemini` does not block the second account. Either home is still checked when it is the working directory or project root. A working directory or project inside the profile root fails closed ("Antigravity profile root overlaps project settings").
@@ -90,14 +89,14 @@ New `GlobalConfig.auth_profiles: dict[str, dict]` with strict validation:
 7. `cross_account_failover=false` → an exhausted `codex` never routes to `codex-2` automatically; `true` → it does, and only after pool deduplication shows a distinct account.
 8. Claude: a `configDirectory` mismatch fails closed; the email never appears in `state.db`, events or CLI/MCP output; the same `account_scope` under two profiles deduplicates.
 9. Profile name validation (D2) rejects `codex`, `codex@x`, `Codex-2`, `../x`.
-10. Live smoke (manual, owner-approved): `--agent codex-2` SOLO READ_ONLY on the main `state.db` while Account 1 holds, plus `--agent claude-2` if a second Claude login exists.
+10. Live smoke (manual, owner-approved): `--agent codex-2` SOLO READ_ONLY against shared state while the default account is on hold, plus `--agent claude-2` if a second Claude login exists.
 
 ## 6. Owner decisions (2026-11-30) and open questions
 
 - **D1 — Cross-account failover is a first-setup configuration choice.** `AGENTS.md` forbids bypassing provider usage limits, so automatic failover from an exhausted account to another account of the *same provider* is never silently enabled.
   - Setting: `GlobalConfig.cross_account_failover: bool = false`.
-  - First setup asks the question once, explaining that each account must be independently authorized for this use. This covers `oksoko init` on a fresh state, the first `agents profile add` that creates a second profile for a provider, and `AI_INSTALL.md`. The answer and an audit event are recorded.
-  - Non-interactive setup without an answer keeps `false`. Changing it later needs `oksoko config --cross-account-failover on|off --confirm`.
+  - First setup asks the question once, explaining that each account must be independently authorized for this use. This covers `oksoko init` on a fresh state, the first `agents profile-add` that creates a second profile for a provider, and `AI_INSTALL.md`. The answer and an audit event are recorded.
+  - Non-interactive setup without an answer keeps `false`. Changing it later needs `oksoko config --cross-account-failover on|off`.
   - With `false`, a second account is used only through explicit `--agent <profile>` or the project `allow` list. Same-account model failover (WP2b) is unaffected.
 - **D2 — Profile naming: `<provider>-<suffix>`, e.g. `codex-2`, `claude-2`** (chosen by Claude at the owner's request).
   - Why: shell-safe with no quoting, valid in file names, matches the existing `~/.codex-2` convention, and stays readable in task records.
@@ -105,7 +104,7 @@ New `GlobalConfig.auth_profiles: dict[str, dict]` with strict validation:
   - Validation: `^(claude|codex|agy)-[a-z0-9][a-z0-9-]{0,23}$` (`agy` added with §4.7). The bare provider name stays reserved for the implicit default profile.
   - The human-readable account name goes in `label` and is shown in `doctor`/`quota`.
 - **D3 — Claude is in scope for 2a** (§4.5).
-- **D4 — Implement directly in the main repository** `~/projects/oksoko` (`main`, no extra worktree), because Claude, Codex and Antigravity all share that folder. The installed runtime `~/.local/opt/oksoko` stays a separate checkout and is updated only from a reviewed commit (`AGENTS.md`). No commit/push without the owner's explicit instruction.
+- **D4 — Use separate checkouts.** Apply and verify changes in a development checkout. Update the installed runtime from a reviewed commit. [Project instructions](../../AGENTS.md)
 
 ## 7. Phasing
 - **2a** (this note): config + registration + launch binding + per-profile quota identity + visibility.

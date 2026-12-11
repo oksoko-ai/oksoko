@@ -64,12 +64,14 @@ class StoreBoundaries(TestCase):
             patch.object(fake, "build_command", return_value=command),
             patch.object(engine.store, "transaction", side_effect=measured),
             patch("oksoko.security.redact_secrets", side_effect=measured_redact),
+            patch("oksoko.store.redact_secrets", side_effect=measured_redact),
         ):
             outcome = self.run_task(engine, idempotency_key="long-failure")
         self.assertEqual(outcome.task.status, TaskStatus.FAILED)
         stored = engine.store.get_task(outcome.task.task_id).error_message
-        self.assertLessEqual(len(stored), 4160)
-        self.assertIn("[truncated by Oksoko", stored)
+        self.assertEqual(stored, "process_error")
+        attempt, = engine.store.list_attempts(outcome.task.task_id)
+        self.assertEqual(attempt["error_message"], stored)
         self.assertLessEqual(max(observed_sizes, default=0), 8192)
         self.assertLessEqual(max(writer_times), 0.25)
         for path in Path(engine.paths.state_dir).parent.rglob("*"):

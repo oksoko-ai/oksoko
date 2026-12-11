@@ -16,13 +16,13 @@ from typing import TYPE_CHECKING, Any
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.conversation import MAX_REPLY_CHARS, _private_directory
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec
-from oksoko.git_utils import GitError, _run_git
+from oksoko.git_utils import GitError, GitExecutableMissing, _run_git
 from oksoko.outcomes import outcome_category
 from oksoko.models import (
     ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, TaskRecord, TaskStatus, WorkspaceType,
     parse_iso, team_recipe, team_worker_key,
 )
-from oksoko.panel_i18n import get_catalog
+from oksoko.panel_i18n import get_catalog, translate
 from oksoko.security import sanitize_persisted_text
 
 if TYPE_CHECKING:
@@ -59,6 +59,15 @@ class WorkFailed(Exception):
     def __init__(self, message: str, *, status: str = "failed") -> None:
         super().__init__(message)
         self.status = status
+
+
+def blocked_stage_message(kind: ErrorKind) -> str:
+    key = {
+        ErrorKind.AUTH_REQUIRED: "error.project_provider_unavailable",
+        ErrorKind.PAID_API: "error.project_paid_session",
+        ErrorKind.QUOTA_EXHAUSTED: "error.project_quota_denied",
+    }.get(kind, "error.project_no_eligible_provider")
+    return translate("tr", key)
 
 
 class WorkCanceled(Exception):
@@ -257,9 +266,11 @@ class WorkExecution:
                         "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "Prepare private work",
                     ])
                 if any(_run_git(command, workspace).returncode != 0 for command in commands):
-                    raise WorkFailed("Antigravity için geçici çalışma alanı oluşturulamadı.")
+                    raise WorkFailed(translate("tr", "error.agy_workspace"))
+            except GitExecutableMissing:
+                raise WorkFailed(translate("tr", "error.agy_git")) from None
             except GitError:
-                raise WorkFailed("Antigravity için bu makinede Git gerekli.") from None
+                raise WorkFailed(translate("tr", "error.agy_workspace")) from None
         return workspace
 
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
@@ -375,11 +386,12 @@ class WorkExecution:
                 "Bu adımın sonucu insan incelemesi gerektiriyor.",
                 status=TaskStatus.NEEDS_REVIEW.value,
             )
+        if outcome.task.status == TaskStatus.BLOCKED:
+            raise WorkFailed(blocked_stage_message(outcome.task.error_kind), status=TaskStatus.BLOCKED.value)
         if outcome.task.error_kind == ErrorKind.TIMEOUT:
             raise WorkFailed(f"Ajan bu adımı {self.timeout} saniye içinde tamamlayamadı.")
         if outcome.task.status != TaskStatus.SUCCEEDED:
-            raise WorkFailed("Bu adımı çalıştırmak için uygun ve oturumu açık bir ajan gerekiyor."
-                             if outcome.task.status == TaskStatus.BLOCKED else "Ajan bu adımı tamamlayamadı.")
+            raise WorkFailed(translate("tr", "error.step_failed"))
         output = _outcome_text(self.engine, outcome)
         if not output:
             raise WorkFailed("Ajan geçerli bir sonuç döndürmedi.")

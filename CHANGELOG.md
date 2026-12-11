@@ -2,6 +2,18 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.6]
+
+A council of agents reviewed Oksoko end to end, and an agent that wrote none of the changes audited them.
+
+- **Clear reasons and next steps.** Failed and blocked jobs show why they stopped and what to do next, in the Panel, CLI, Telegram, and Mini App. Agent cards use the same checks as dispatch, so "Ready" means the agent can take work. `status`, `doctor`, `quota`, `config`, `try`, and `bot status` accept a trailing `--json`.
+- **Grok chat (#21).** Oksoko refuses Grok `chat_only` runs before launch and explains why: Grok loads the operator's global rules into every session, and Oksoko has no verified way to turn that off.
+- **Telegram.** Jobs are called failed only when the task ledger confirms it. Uncertain results go to review, and every rerun needs a second confirmation. Results and approval cards survive network failures. A removed member cannot return during setup. The Mini App shows full answers with host paths shortened.
+- **Quota and routing.** Stale readings from one Codex seat no longer block its siblings. Personal Codex holds end after their reset time. Status pages never probe providers. Codex model lists come from the live catalog.
+- **Deliveries.** Unrelated local changes and unused Git filters no longer block apply. Excluded files are reported before Apply. Linked worktrees use a recovery journal that older versions refuse to overwrite. See [Known Limitations](KNOWN_LIMITATIONS.md#current-limits) before downgrading.
+- **Panel.** Simpler first run, phone layout, agent selection, sign-in, and quota pages, with consistent Turkish wording. An agent can be allowed for a project in one step.
+- **Docs and CI.** All user documentation is available in Turkish under [`docs/tr`](docs/tr/README.md). Completed design notes and older verification records moved to the [archive](docs/archive/README.md), and the smoke test plan is now part of the [release checklist](docs/RELEASE_V1_CHECKLIST.md). The macOS test suite runs on every push and pull request.
+
 ## [0.6.5]
 
 - **Grok Build & OpenCode Field Bug Fixes (#19, #20):**

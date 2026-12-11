@@ -248,3 +248,17 @@ summary { cursor: pointer; font-weight: 500; }
   }
   .toasts { bottom: calc(4.75rem + env(safe-area-inset-bottom)); }
 }
+
+.delivery-actions {
+  position: sticky;
+  bottom: 0;
+  padding-block: var(--space-3);
+  background: var(--raised);
+  border-block-start: 1px solid var(--rule);
+}
+
+@media (max-width: 639px) {
+  input, select, textarea { font-size: 1rem; }
+  .segmented button, .button.compact, .lang-toggle button { min-height: 2.75rem; }
+  .toasts:has(.toast.error) { top: var(--space-4); bottom: auto; }
+}

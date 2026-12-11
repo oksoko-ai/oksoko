@@ -1,11 +1,10 @@
 # Design note — v0.2 Work Package 3: Telegram multi-job control
 
-**Status:** Phase 3a is implemented. Phase 3b adds quota decisions, result cleanup, and digest-bound deliverable review for TEAM write jobs. The engine uses a read-only coordinator for these jobs, including on resume. Free-text intent uses deterministic project matching. The model reader (D1) is deferred.
-**Owner decisions so far:** Oksoko itself runs the jobs (option A, not T3). No commands to memorize: plain sentences plus buttons, with a Telegram Mini App panel later.
+> Status (2026-12-11). Multi-job control and the Mini App are available. The model-based intent reader remains deferred. See [current Telegram setup](../USAGE.md#9-telegram-bot-optional).
 
 ## 1. Problem
 
-The owner wants to manage several AI jobs at once from the phone. Jobs span projects (Kırmızı Kalem, Oksoko), agents (Claude, Codex) and accounts (Codex Account 1/2). Today:
+The original design addressed phone access to jobs across multiple projects, providers, and accounts. At the time:
 
 - Oksoko runs one blocking `oksoko run` per terminal. There is no service, notification channel or phone approval.
 - Hermes (Telegram + Kanban) and T3 (threads, phone approvals) cover parts of this, but neither enforces Oksoko's guarantees:
@@ -16,12 +15,12 @@ The owner wants to manage several AI jobs at once from the phone. Jobs span proj
 
   The point of this package is to bring those guarantees to the phone.
 
-Example day (owner's words, Turkish UI):
+Example with fictional projects (Turkish UI):
 
-> **Owner:** "Kırmızı Kalem'de kayıt hatasını düzelt, bir de Oksoko'nun macOS testine bak."
-> **Oksoko:** "2 iş başladı: #12 Kırmızı Kalem · Codex Hesap 2 · çalışıyor, #13 Oksoko · Claude · sırada." [Ayrıntı] [Durdur]
+> **Owner:** "Proje A'de kayıt hatasını düzelt, bir de Proje B’nin macOS testine bak."
+> **Oksoko:** "2 iş başladı: #12 Proje A · Codex Profili B · çalışıyor, #13 Oksoko · Claude · sırada." [Ayrıntı] [Durdur]
 > **Oksoko:** "#12 bitti: 3 dosya değişti, testler geçti." [Değişikliği göster] [Uygula] [Reddet]
-> **Oksoko:** "#13'te Claude'un kotası bitti. Codex Hesap 2 ile devam edeyim mi?" [Evet] [Bekle]
+> **Oksoko:** "#13'te Claude'un kotası bitti. Codex Profili B ile devam edeyim mi?" [Evet] [Bekle]
 
 ## 2. Principles
 
@@ -39,7 +38,7 @@ Example day (owner's words, Turkish UI):
 |---|---|
 | `oksoko bot` service (new) | Long-running process (systemd user unit, optional). Polls Telegram, keeps the job table, launches and watches jobs, sends messages. One instance per Oksoko home, guarded by a lock. |
 | Job launcher | Starts each job as a child `oksoko --project <p> --json run …` process (argv list, never `shell=True`). Reuses all CLI guarantees and isolates crashes. Records pid/start-id like today's attempts. |
-| Scheduler | Global cap (`max_concurrent_tasks`, already in config, default 2 on this 8 GB server). **Per project, one job runs at a time** (single-director lease), so the others queue with a visible "sırada" state. Different projects run in parallel. |
+| Scheduler | Global cap (`max_concurrent_tasks`, default 2). **Per project, one job runs at a time** (single-director lease), so the others queue with a visible "sırada" state. Different projects run in parallel. |
 | Watcher | Polls the store (`tasks`, `events`, `deliverables`, quota pools) and turns state changes into messages: started, finished, `needs_review`, `paused_quota`, failed, deliverable ready. |
 | Intent reader | Turns a sentence into a job request: project, task text, optional agent/account, read vs write. See §4. |
 | Approvals | Button callbacks map to existing engine calls: `apply_deliverable`, `cancel_task`, `resume_project`, handover/fallback choices. |
@@ -48,13 +47,13 @@ Example day (owner's words, Turkish UI):
 ## 4. Understanding plain sentences
 
 - **Deterministic first.** Button presses and replies to a job message ("#12 dur", or replying "dur" to it) need no model.
-- **Project resolution.** Match names and aliases from registered projects ("Kırmızı Kalem" → `~/projects/kalem`). If ambiguous, ask with project buttons.
-- **Model fallback for free text.** One cheap `chat_only` run returns a small JSON object `{project, task, agent?, write: bool}`. The bot then shows a confirmation card: "Kırmızı Kalem · Codex Hesap 2 · değişiklik yapabilir" [Başlat] [Düzenle] [İptal]. Nothing starts without [Başlat].
+- **Project resolution.** Match names and aliases from registered projects ("Proje A" → `/path/to/project-a`). If ambiguous, ask with project buttons.
+- **Model fallback for free text.** One cheap `chat_only` run returns a small JSON object `{project, task, agent?, write: bool}`. The bot then shows a confirmation card: "Proje A · Codex Profili B · değişiklik yapabilir" [Başlat] [Düzenle] [İptal]. Nothing starts without [Başlat].
   - Cost: one short model turn per new request.
   - Model and account: decided in §8 (D1).
 - Status questions ("işler ne durumda?") are answered from the store without a model.
 
-## 5. Security
+## 5. Original security design
 
 - **Bot token:** The owner enters it in a terminal (`oksoko bot setup`). It is stored in a `0600` file under the Oksoko config root, never in chat, logs or the repo. It is redacted like other secrets.
 - **Who may talk:** Allowlist of the owner's Telegram user id. Private chats only, groups ignored. Unknown senders get no reply and an audit event.
@@ -67,7 +66,7 @@ Example day (owner's words, Turkish UI):
   - No arbitrary shell, no new providers or profiles, no account log-in from Telegram.
   - A [Durdur] maps to `cancel_task`: process-group termination, as today.
   - Restarting the service reconciles stale attempts with the existing reboot logic.
-- **Separate bot:** Hermes already polls its own bot token. Telegram allows one poller per token, so Oksoko needs its **own bot** (a second BotFather bot).
+- **Separate bot:** Use a dedicated bot token when another service already polls a bot.
 
 ## 6. Accounts and quota in messages
 
@@ -84,7 +83,7 @@ Example day (owner's words, Turkish UI):
 | **3b** | Parallel jobs across projects with queueing, deliverable cards with [Uygula]/[Reddet] bound to the SHA-256, quota and account prompts. | Two projects in parallel, a same-project job queues, apply only matching digest, `paused_quota` prompt. |
 | **3c** (implemented) | Mini App "İşlerim" panel over tailnet. | Panel lists jobs/quotas. Actions still require a chat confirmation. Offline tests pass; live tailnet check pending. |
 
-Each phase: full test suite after every change (`AGENTS.md`), local commits only with the owner's approval, no push without "pushla".
+Each phase: full test suite after every change (`AGENTS.md`), local commits only with the owner's approval, push only with explicit approval.
 
 Offline tests cover Phase 3b write launch arguments and deliverable review using a fake launcher. Live write acceptance is pending.
 

@@ -92,10 +92,14 @@ class ProviderInstallerTests(unittest.TestCase):
                     workers.append(worker)
                     return worker
 
-                with patch("oksoko.provider_install.threading.Thread", side_effect=create_thread):
+                with (
+                    patch("oksoko.provider_install.threading.Thread", side_effect=create_thread),
+                    patch("oksoko.provider_install._verify_provider_cli", return_value=True) as verify,
+                ):
                     installer.start(provider, confirmed=True)
-                self.assertEqual(len(workers), 1)
-                workers[0].join(timeout=5)
+                    self.assertEqual(len(workers), 1)
+                    workers[0].join(timeout=5)
+                verify.assert_called_once_with(provider)
                 runner.assert_called_once_with([executable, *arguments], INSTALL_TIMEOUT_SECONDS)
                 status = installer.status(provider)
                 self.assertEqual((status["state"], status["exit_code"]), ("succeeded", 0))
@@ -126,10 +130,10 @@ class AgentsPanelAssetsTests(unittest.TestCase):
         action = self.agents.split("function installAction", 1)[1].split("function installCli", 1)[0]
         self.assertIn("installManagers.has(agent.install.method)", action)
         self.assertIn('copper(t("installCli")', action)
-        self.assertIn('return h("a", {class: "button", href: agent.install.url', action)
-        self.assertIn('svgIcon("external", 15), t("installGuide")', action)
+        self.assertIn('return h("a", {class: "button copper", href: agent.install.url', action)
+        self.assertIn('svgIcon("external", 15), t("openInstallPage")', action)
         self.assertIn("installManagers.get(plan.method)", self.agents)
-        self.assertIn('installGuide: ["Install Guide", "İndirme Sayfası"]', self.catalog)
+        self.assertIn('installOnHost: ["Set up {name} on the computer running Oksoko.",', self.catalog)
         setup = (ASSETS / "components/setup-modal.js").read_text(encoding="utf-8")
         self.assertIn("action = installAction(", setup)
 
@@ -150,30 +154,29 @@ class AgentsPanelAssetsTests(unittest.TestCase):
         app = (ASSETS / "app.js").read_text(encoding="utf-8")
         health = app.split("function renderHealth()", 1)[1].split("async function refreshHealth()", 1)[0]
         self.assertIn('agents.filter(agent => agent.state !== "missing")', health)
-        self.assertIn('installed.length ? installed : agents.filter(agent => ["claude", "codex", "agy"]', health)
+        self.assertIn("installed.length ? installed : agents.filter(agent => starterAgents.includes(agent.id))", health)
+        self.assertIn('starterAgents = ["claude", "codex", "agy"]', self.agents)
         self.assertIn("visible.map(agent => agentPill(agent, true))", health)
 
     def test_agents_view_separates_installed_and_optional_provider_cards(self):
         view = self.agents.split("function mountAgents", 1)[1]
         self.assertIn('t("optionalProviders")), optionalCards', view)
-        self.assertIn("clock, cards, optional, quickChat", view)
-        self.assertIn('primaryCards = providers.filter(agent => agent.state !== "missing")', view)
+        self.assertIn("clock, startHeading, cards, optional, quickChat", view)
+        self.assertIn('const installed = providers.filter(agent => agent.state !== "missing");', view)
+        self.assertIn("const primaryCards = primaryAgents.map(", view)
         self.assertIn("if (telegramConfigured === false) primaryCards.push(telegramShortcutCard())", view)
         self.assertIn("cards.replaceChildren(...primaryCards)", view)
+        self.assertIn("...providers.filter(agent => !primaryAgents.includes(agent)).map(", view)
+        self.assertIn("ollamaCard(ctx, ollamaInstall, ollamaInstalled)", view)
         self.assertIn(
-            'optionalCards.replaceChildren(\n          ...providers.filter(agent => agent.state === "missing")'
-            '.map(agent => agentCard(ctx, agent)),\n          ollamaCard(ctx, ollamaInstall))',
-            view,
-        )
-        self.assertIn(
-            'optionalProviders: ["Optional Providers & Local Models", "Diğer Sağlayıcılar ve Yerel Modeller"]',
+            'optionalProviders: ["Optional agents and local models", "Diğer ajanlar ve yerel modeller"]',
             self.catalog,
         )
 
     def test_agy_signin_accepts_google_oauth_slash_codes(self):
         from oksoko.auth_flow import SIGN_IN, _INPUT_CODE
 
-        self.assertEqual(SIGN_IN["agy"][0], ("agy", "--print", "Reply OK."))
+        self.assertEqual(SIGN_IN["agy"][0], ("agy", "login", "--no-browser"))
         self.assertIsNotNone(_INPUT_CODE.fullmatch("4/0AanRRrv-sample_code+123="))
         self.assertIsNone(_INPUT_CODE.fullmatch("4/0A bad code"))
         self.assertIsNone(_INPUT_CODE.fullmatch("4/0A\ninject"))
@@ -181,7 +184,8 @@ class AgentsPanelAssetsTests(unittest.TestCase):
 
     def test_issue18_signin_reverify_and_broker_pythonpath(self):
         self.assertIn('const reverify = status === "signInRequired" && oauthHosts[agent.kind] && agent.checkable ? verify : null;', self.agents)
-        self.assertIn("action, reverify, configure, toggle, revoke, deleteProfile", self.agents)
+        self.assertIn("action, reverify, configure, paused && toggle", self.agents)
+        self.assertIn('h("div", {class: "row"}, !paused && toggle, revoke, deleteProfile)', self.agents)
         broker_src = (Path(__file__).resolve().parents[1] / "src" / "oksoko" / "auth_broker.py").read_text(encoding="utf-8")
         self.assertIn('package_root = str(Path(__file__).resolve().parent.parent)', broker_src)
         self.assertIn('env["PYTHONPATH"]', broker_src)

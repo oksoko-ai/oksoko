@@ -92,6 +92,7 @@ class FifthRemediationTests(unittest.TestCase):
         self.assertEqual((project / "devam.md").read_bytes(), b"User notes\n")
         self.assertEqual((project / "untracked.txt").read_text(), "untracked user file\n")
         self.assertEqual((repo / "services/web/app.py").read_text(), "web\n")
+        self.assertEqual((repo / "README.md").read_text(), "staged user edit\n")
         self.assertEqual(self.git(repo, "diff", "--cached", "--binary"), index)
         self.assertFalse((project / "services").exists())
         self.assertFalse((project / ".oksoko-restore").exists())

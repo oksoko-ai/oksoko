@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -47,8 +46,9 @@ class AgyDiscovery(AdapterDiscovery):
     groups: tuple[UsageGroup, ...] = ()
 
 
-CATALOG_TTL_SECONDS = 3600
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_CLAUDE_GPT_POOL = "Claude and GPT models"
+_CLAUDE_GPT_MODEL = re.compile(r"^(?:claude|gpt)(?:[\W_]|\d|$)", re.IGNORECASE)
 
 
 def _usage_quota_account(data: dict[str, Any]) -> tuple[str, str | None] | None:
@@ -68,9 +68,9 @@ class AgyAdapter(BaseAdapter):
     binary_name = "agy"
     provider_name = "google"
     uses_native_context = True
+    uses_live_model_catalog = True
     # agy has no config-directory variable; a named profile runs the CLI with HOME at its root.
     _config_root_env_key = "HOME"
-    _catalog_cache: tuple[str, float, tuple[tuple[str, str], ...]] | None = None
 
     def __init__(self, *, config_root: Path | None = None, auth_profile: str = "default") -> None:
         if (config_root is None) != (auth_profile == "default"):
@@ -127,21 +127,16 @@ class AgyAdapter(BaseAdapter):
 
     def _catalog(self, context: NativeContext) -> tuple[tuple[str, str], ...]:
         """Return (model ID, display name) pairs from `agy models`; it lists the catalog without a model turn."""
-        now = time.monotonic()
-        cache = self._catalog_cache
-        if cache is not None and cache[0] == context.binary and 0 <= now - cache[1] < CATALOG_TTL_SECONDS:
-            return cache[2]
+        context.verify()
         rc, stdout, _ = run_probe_cmd([context.binary, "models"], timeout=30, context=context)
         context.verify()  # The listing must come from the context that was verified before it ran.
         pairs = []
         for line in stdout.splitlines() if rc == 0 else ():
             model_id, sep, display = line.partition("\t")
-            if sep and model_id.strip() and display.strip():
-                pairs.append((model_id.strip(), display.strip()))
-        catalog = tuple(pairs)
-        if catalog:
-            self._catalog_cache = (context.binary, now, catalog)
-        return catalog
+            model_id = model_id.strip()
+            if sep and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", model_id) and display.strip():
+                pairs.append((model_id, display.strip()))
+        return tuple(pairs)
 
     @staticmethod
     def _groups(data: dict[str, Any]) -> tuple[UsageGroup, ...]:
@@ -235,15 +230,44 @@ class AgyAdapter(BaseAdapter):
             ModelOption("gemini-4-carbon", ("xhigh",), quota_scope="Gemini Models"),
             ModelOption("gemini-4-carbon-xhigh", quota_scope="Gemini Models"),
             ModelOption("gemini-pro-orchestrator-neon", quota_scope="Gemini Models"),
-            ModelOption("gpt-5.4", quota_scope="Claude and GPT models"),
+            ModelOption("gpt-5.4", quota_scope=_CLAUDE_GPT_POOL),
         )
 
+    def live_model_catalog(self, context: NativeContext, discovery: AdapterDiscovery) -> tuple[ModelOption, ...] | None:
+        if discovery.authenticated is not True or discovery.billing.mode == "paid_api":
+            return None
+        return tuple(
+            ModelOption(model, quota_scope=_CLAUDE_GPT_POOL)
+            if _CLAUDE_GPT_MODEL.match(model) or _CLAUDE_GPT_MODEL.match(display) else ModelOption(model)
+            for model, display in self._catalog(context)
+        ) or None
+
+    def _validate_model_catalog_selection(
+        self, model: str | None, effort: str | None, catalog: tuple[ModelOption, ...] | None = None,
+    ) -> None:
+        if catalog is not None and effort is not None:
+            if not model or not any(option.id == f"{model}-{effort}" for option in catalog):
+                raise ValueError("Adapter 'agy' does not support the requested effort for this model")
+            return
+        if catalog is not None:
+            # Preserve the established base aliases when the CLI lists their effort-specific variants.
+            listed = {option.id for option in catalog}
+            if any(option.id == model and any(
+                f"{model}-{level}" in listed for level in option.efforts
+            ) for option in self.model_catalog()):
+                return
+        super()._validate_model_catalog_selection(model, effort, catalog)
+
     def build_command(self, request: RunRequest) -> list[str]:
+        if request.effort is not None:
+            self._validate_model_catalog_selection(request.model, request.effort)
+        return self._build_native_command(request)
+
+    def _build_native_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
         model = request.model
         if request.effort is not None:
-            self.validate_model_selection(model, request.effort)
             model = f"{model}-{request.effort}"
         binary = request.binary_path or self._find_binary()
         if not binary or not Path(binary).is_absolute():
@@ -292,6 +316,7 @@ class AgyAdapter(BaseAdapter):
             return re.sub(r"[\W_]+", " ", value.casefold()).strip()
 
         matches = []
+        claude_gpt = False
         if model and model != "default" and (key := normalize(model)):
             # `agy models` IDs carry an effort suffix (gemini-4-neon-medium); groups list base names.
             keys = {key, re.sub(r" (?:low|medium|high|xhigh|max)$", "", key)}
@@ -308,6 +333,9 @@ class AgyAdapter(BaseAdapter):
                         keys.add(normalize(re.sub(r"\s*\((?:low|medium|high|xhigh|max)\)$", "", display,
                                                   flags=re.IGNORECASE)))
                 matches = [group for group in groups if keys & listed(group)]
+            claude_gpt = any(_CLAUDE_GPT_MODEL.match(name) for name in keys)
+            if not matches and claude_gpt:
+                matches = [group for group in groups if group.name.casefold() == _CLAUDE_GPT_POOL.casefold()]
         if not matches and (not model or model == "default"):
             capacities = []
             for group in groups:
@@ -317,13 +345,19 @@ class AgyAdapter(BaseAdapter):
             if capacities:
                 matches = [min(capacities, key=lambda item: item[0])[1]]
         known = len(matches) == 1
-        group = matches[0] if known else next(
-            (group for group in groups if group.name.casefold() == "gemini models"),
-            groups[0] if groups else None,
-        )
+        group = matches[0] if known else None
+        if group is None and not claude_gpt:
+            group = next(
+                (group for group in groups if group.name.casefold() == "gemini models"),
+                groups[0] if groups else None,
+            )
+
         def pool_id(usage_group: UsageGroup) -> str:
             return f"agy:{profile.auth_profile}:{sanitize_persisted_text(usage_group.name, 200)}"
 
+        pool = pool_id(group) if group else profile.effective_quota_pool
+        if group is None and claude_gpt:
+            pool = f"agy:{profile.auth_profile}:{_CLAUDE_GPT_POOL}"
         windows = group.windows if group else ()
         now = datetime.now(timezone.utc)
         zeros = [w for w in windows if w.remaining_pct == 0] if known else []
@@ -335,7 +369,7 @@ class AgyAdapter(BaseAdapter):
             else Availability.UNKNOWN,
             source="agy /usage", confidence="high" if known and windows else "unknown",
             model_scope=model or profile.model,
-            quota_pool=pool_id(group) if group else profile.effective_quota_pool,
+            quota_pool=pool,
             auth_profile=profile.auth_profile, quota_model=self.quota_model,
             account_scope=account_scope, seat_scope=seat_scope,
             windows=windows if known else (), retry_after_seconds=retry,
@@ -350,11 +384,16 @@ class AgyAdapter(BaseAdapter):
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, discovery.billing.summary,
                              returncode=-1, raw_metadata=prelaunch_denial_metadata(*diagnostic))
         try:
+            profile = self.default_profile()
             snapshot = self._snapshot(
-                discovery.groups, request.model, self.default_profile(),
+                discovery.groups,
+                f"{request.model}-{request.effort}" if request.effort else request.model,
+                profile,
                 (lambda: self._catalog(context)) if context is not None else None,
                 quota_account=discovery.quota_account,
             )
+            if request.effort:
+                snapshot = replace(snapshot, model_scope=request.model or profile.model)
         except ProviderContextError as exc:
             # The catalog probe re-verifies the context; a change since discovery denies the launch.
             return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc), returncode=-1,
@@ -404,7 +443,7 @@ class AgyAdapter(BaseAdapter):
             error = ErrorKind.CANCELED
         elif not result.ok and re.search(
             r"billing[ _-]+(?:denied|required|disabled)|credits?[ _-]+(?:required|disabled)|insufficient[ _-]+credits",
-            f"{result.error_message or ''}\n{proc.stderr}", re.IGNORECASE,
+            f"{proc.stdout_validation[1] if proc.stdout_validation else proc.stdout}\n{proc.stderr}", re.IGNORECASE,
         ):
             return replace(result, ok=False, error_kind=ErrorKind.AUTH_REQUIRED,
                            raw_metadata={**result.raw_metadata, "billing_denied": True})

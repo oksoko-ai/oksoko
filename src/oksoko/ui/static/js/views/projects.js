@@ -1,10 +1,14 @@
 import {get, post, remove} from "../api.js";
-import {button, empty, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
-import {dateLabel, locale, t} from "../i18n.js";
+import {button, empty, errorBox, field, h, pill, primary, promptCounter, run, showDialog, showError} from "../dom.js";
+import {dateLabel, locale, reasonLabel, t} from "../i18n.js";
 import {jobGroup, store} from "../store.js";
+import {agentLink} from "../router.js";
+import {agentLabel, agentReason} from "./agents.js";
 
 const types = ["development", "research", "social_media", "general_chat",
   "personal_assistant", "marketing", "business", "custom"];
+const providerLabel = (ctx, id) => agentLabel(ctx.agents?.()?.find(agent => agent.id === id) ?? {id});
+const policyLabel = id => id == null ? t("automatic") : t("policy_" + id);
 const pathFor = id => "/api/projects/" + encodeURIComponent(id);
 const labels = {
   task: ["Task", "Görev"], event: ["Event", "Olay"], attempt: ["Attempt", "Deneme"], checkpoint: ["Checkpoint", "Kontrol noktası"],
@@ -67,13 +71,22 @@ export function reviewRouting(ctx, plan, onComplete = () => {}) {
     ctx.toast(t("saved"));
     await ctx.refresh();
   }), {disabled: Boolean(plan.blockers.length)});
-  const list = h("ul", null, plan.blockers.map(item => h("li", null, item.provider)));
+  const list = h("ul", null, plan.blockers.map(item => h("li", null,
+    item.provider && h("a", {href: agentLink(item.provider), onclick: () => dialog.close()}, providerLabel(ctx, item.provider)),
+    item.provider && " · ", agentReason(item.reason, t("blocked")))));
+  const providers = ids => ids.map(id => providerLabel(ctx, id)).join(", ");
   const dialog = showDialog(t("reviewPlan"), h("div", {class: "stack"},
     plan.workspace && h("p", {class: "wrap"}, plan.workspace.folder),
     h("div", {class: "stack tight"}, h("strong", null, t("providers")),
-      h("p", {class: "wrap"}, changes.allowed_providers.before.join(", "), " → ", changes.allowed_providers.after.join(", ")),
-      h("strong", null, t("policy")), h("p", null, changes.routing_policy.before, " → ", changes.routing_policy.after)),
-    plan.blockers.length > 0 && h("div", {class: "stack tight"}, h("p", null, t("blockedPlan")), list), waiting, error, submit));
+      h("p", {class: "wrap"}, providers(changes.allowed_providers.before), " → ", providers(changes.allowed_providers.after)),
+      h("strong", null, t("policy")), h("p", null, policyLabel(changes.routing_policy.before),
+        " → ", policyLabel(changes.routing_policy.after))),
+    plan.blockers.length > 0 && h("div", {class: "stack tight"}, h("p", null, t("blockedPlan")), list,
+      h("a", {class: "button", href: "#/agents", onclick: () => dialog.close()}, t("openAgents")),
+      plan.blockers.some(item => item.reason === "routing_policy") && h("a", {
+        class: "button", href: "#/settings?tab=routing", onclick: () => dialog.close(),
+      }, t("routing"))),
+    waiting, error, submit));
 }
 
 function addProject(ctx, hasProjects) {
@@ -100,40 +113,54 @@ function addProject(ctx, hasProjects) {
   });
 }
 
-function handoffCard(card, task) {
+function handoffCard(ctx, card, task) {
   const facts = [
     [t("handoffStopped"), card.stop_reason],
     [t("handoffQualified"), card.qualification_reason],
-    [t("handoffCheckpoint"), card.checkpoint_id],
-    [t("handoffReset"), [card.reset_at && dateLabel(card.reset_at), t(card.reset_timing_source)].filter(Boolean).join(" · ")],
+    [t("handoffCheckpoint"), locale.mode === "expert" ? card.checkpoint_id : null],
+    [t("handoffReset"), [card.reset_at && dateLabel(card.reset_at), t(card.reset_timing_source ?? "unknown")].filter(Boolean).join(" · ")],
     [t("handoffUsage"), card.usage],
     [t("handoffCost"), card.cost],
   ];
   return h("article", {class: "card stack tight"},
-    h("div", {class: "row between"}, h("strong", {class: "wrap"}, card.stopped_provider, " → ", card.successor_provider),
+    h("div", {class: "row between"}, h("strong", {class: "wrap"}, providerLabel(ctx, card.stopped_provider), " → ",
+      providerLabel(ctx, card.successor_provider)),
       h("span", {class: "muted"}, dateLabel(card.timestamp))),
-    card.task_id !== task && h("span", {class: "muted wrap"}, card.task_id),
+    locale.mode === "expert" && card.task_id !== task && h("span", {class: "muted wrap"}, card.task_id),
     facts.filter(([, value]) => value != null).map(([label, value]) =>
       h("p", {class: "wrap"}, h("span", {class: "muted"}, label), " · ", value)));
 }
 
-function trace(project, task) {
+function trace(ctx, project, task, reason = null) {
   const content = h("div", {class: "stack"}, t("loading"));
-  const dialog = showDialog(t("trace"), content);
+  const dialog = showDialog(t(reason === null ? "trace" : "workWhyFailed"), content);
   void get(pathFor(project) + "/tasks/" + encodeURIComponent(task) + "/trace").then(data => {
     if (!dialog.open) return;
+    const failed = data.entries.filter(({kind, data}) => kind === "attempt" &&
+      (["failed", "not_started", "launch_uncertain"].includes(data.status) ||
+        (data.error_kind && !["none", "canceled"].includes(data.error_kind)))).at(-1);
     const entries = h("ol", {class: "stack tight"}, data.entries.map(entry => {
-      const label = labels[entry.kind]?.[locale.lang === "tr" ? 1 : 0] ?? entry.kind;
+      const label = labels[entry.kind]?.[locale.lang === "tr" ? 1 : 0] ?? t(entry.kind);
       const details = entry.data;
-      return h("li", null, h("details", null,
-        h("summary", null, dateLabel(entry.timestamp), " · ", label, " · ", details.provider || details.status || entry.role),
-        h("pre", {class: "wrap"}, JSON.stringify(details, null, 2))));
+      const attemptReason = entry.kind === "attempt" && (details.error_message || details.error_kind);
+      const focused = reason !== null && entry === failed;
+      return h("li", null, h("details", {open: focused},
+        h("summary", null, focused ? t("workFailedAttempt") + " · " : "", dateLabel(entry.timestamp),
+          " · ", label, " · ", details.provider ? providerLabel(ctx, details.provider) : t(details.status || entry.role)),
+        attemptReason && attemptReason !== "none" && h("p", {class: "error wrap"}, reasonLabel(attemptReason)),
+        locale.mode === "expert" && h("pre", {class: "wrap"}, JSON.stringify(details, null, 2))));
     }));
     const cards = data.handoff_cards ?? [];
-    content.replaceChildren(...(cards.length ? [h("section", {class: "stack tight"},
-      h("h3", null, t("handoffCards")), cards.map(card => handoffCard(card, task)))] : []), entries);
+    content.replaceChildren(...[
+      reason && h("p", {class: "wrap error"}, reasonLabel(reason)),
+      cards.length > 0 && h("section", {class: "stack tight"},
+        h("h3", null, t("handoffCards")), cards.map(card => handoffCard(ctx, card, task))),
+      entries,
+    ].filter(Boolean));
   }).catch(problem => {
-    if (dialog.open) content.textContent = problem.message;
+    if (dialog.open && problem.name !== "AbortError") content.replaceChildren(
+      reason && h("p", {class: "error wrap"}, reasonLabel(reason)),
+      h("p", {class: "error wrap"}, problem.message));
   });
 }
 
@@ -160,9 +187,10 @@ function inspect(ctx, title, request, render) {
   });
 }
 
-function routingResult(data) {
+function routingResult(ctx, data) {
   return h("div", {class: "stack tight"},
-    h("p", null, t("selectedProvider"), " · ", data.selected_provider || t("noResults")),
+    h("p", null, t("selectedProvider"), " · ",
+      data.selected_provider ? providerLabel(ctx, data.selected_provider) : t("noResults")),
     data.reason && h("p", {class: "wrap"}, data.reason),
     reportDetails(data));
 }
@@ -237,9 +265,9 @@ function projectSettings(ctx, project) {
           .map(([name, input]) => [name, input.checked]));
         const limit = workers.value === "" ? null : workers.valueAsNumber;
         if (limit !== settings.max_parallel_workers) patch.max_parallel_workers = limit;
-        const changed = reserves.filter(([name, input]) => input.value !== "" &&
-          settings.quota_reserves[name] !== input.valueAsNumber);
-        if (changed.length) patch.quota_reserves = Object.fromEntries(changed.map(([name, input]) => [name, input.valueAsNumber]));
+        const changed = reserves.map(([name, input]) => [name, input.value === "" ? null : input.valueAsNumber])
+          .filter(([name, value]) => (settings.quota_reserves[name] ?? null) !== value);
+        if (changed.length) patch.quota_reserves = Object.fromEntries(changed);
         if (Object.keys(patch).length) {
           const result = await post(endpoint + "/settings", patch);
           Object.assign(settings, result.settings);
@@ -248,9 +276,10 @@ function projectSettings(ctx, project) {
         }
       });
     }}, toggles.map(([name, input]) => h("label", {class: "row"}, input, t(name))),
-    field(t("max_parallel_workers"), workers),
-    reserves.length > 0 && h("fieldset", {class: "stack tight"},
-      h("legend", null, t("runtimeReserves")), reserves.map(([name, input]) => field(name, input))),
+    h("details", {open: locale.mode === "expert"}, h("summary", null, t("advanced")),
+      field(t("max_parallel_workers"), workers),
+      reserves.length > 0 && h("fieldset", {class: "stack tight"},
+        h("legend", null, t("runtimeReserves")), reserves.map(([name, input]) => field(providerLabel(ctx, name), input)))),
     error, h("div", {class: "row"}, save, pause));
   });
 }
@@ -271,7 +300,7 @@ function handover(ctx, project, writable) {
       ctx.toast(t("saved"));
       await ctx.refresh();
     }), {disabled: !writable || !plan.eligible_targets.includes(target_provider)});
-    result.replaceChildren(routingResult(plan), confirm);
+    result.replaceChildren(routingResult(ctx, plan), confirm);
   }), {disabled: !project.providers.length});
   target.addEventListener("change", () => result.replaceChildren());
   const dialog = projectDialog(ctx, "manualHandover",
@@ -312,7 +341,7 @@ function rerun(ctx, endpoint, writable) {
           confirm.disabled = !writable || acknowledgements.some(([, check]) => !check.checked);
         });
       }
-      result.replaceChildren(routingResult(plan),
+      result.replaceChildren(routingResult(ctx, plan),
         ...acknowledgements.map(([risk, input]) => h("label", {class: "row"}, input, t("replay_" + risk))), confirm);
     }));
     checkpoint.addEventListener("change", () => result.replaceChildren());
@@ -418,7 +447,7 @@ function compare(ctx, project) {
         result.replaceChildren(h("p", null, t("running")));
         try {
           const selection = fleet.value ? {fleet: fleet.value} : {candidates: roster(candidates.value)};
-          const report = await post(pathFor(project) + "/deliverables/compare", {prompt: prompt.value, ...selection});
+          const report = await post(pathFor(project.id) + "/deliverables/compare", {prompt: prompt.value, ...selection});
           result.replaceChildren(...report.candidates.map(item => h("article", {class: "card stack tight"},
             h("strong", null, item.spec, " · ", t(item.status)),
             item.error_message && h("p", {class: "wrap"}, item.error_message),
@@ -437,8 +466,8 @@ function compare(ctx, project) {
   });
 }
 
-function jobCard(ctx, project, job, writable) {
-  const endpoint = pathFor(project) + "/tasks/" + encodeURIComponent(job.id);
+function jobCard(ctx, project, job, writable, delivery) {
+  const endpoint = pathFor(project.id) + "/tasks/" + encodeURIComponent(job.id);
   const error = errorBox();
   const group = jobGroup(job);
   const action = name => {
@@ -449,22 +478,27 @@ function jobCard(ctx, project, job, writable) {
     return control;
   };
   const persisted = !["starting", "queued"].includes(job.status);
+  const reason = job.error_detail || job.error;
+  const tone = {active: "info", waiting: "warn", failed: "danger"}[group] || (job.status === "succeeded" ? "ok" : "neutral");
   return h("article", {class: "card"},
     h("div", {class: "row between"}, h("h3", null, job.title),
-      pill(t(job.status), group === "active" ? "info" : group === "waiting" ? "warn" : job.status === "succeeded" ? "ok" : "neutral")),
-    h("p", {class: "muted"}, [job.provider, job.scope && t(job.scope === "workspace_write" ? "write" : "readOnly"), dateLabel(job.updated_at)]
+      pill(t(job.status), tone)),
+    h("p", {class: "muted"}, [job.provider && providerLabel(ctx, job.provider), job.scope && t(job.scope === "workspace_write" ? "write" : "readOnly"), dateLabel(job.updated_at)]
       .filter(Boolean).join(" · ")),
     job.result && h("details", null, h("summary", null, t("result")), h("p", {class: "wrap"}, job.result)),
-    job.error && h("p", {class: "wrap error"}, job.error),
+    reason && h("p", {class: "wrap error"}, reasonLabel(reason)),
     job.who_did_the_work?.length > 0 && h("details", null, h("summary", null, t("attribution")), attribution(job.who_did_the_work)),
-    persisted && h("div", {class: "row"}, button(t("trace"), () => trace(project, job.id)),
-      button(t("workerReports"), () => inspect(ctx, "workerReports", () => get(endpoint + "/reports"), ({reports}) =>
+    persisted && h("div", {class: "row"},
+      job.status === "failed" && button(t("workWhyFailed"), () => trace(ctx, project.id, job.id, reason || "")),
+      delivery?.verified && button(t("preview"), () => deliveryPreview(ctx, project, delivery)),
+      button(t("trace"), () => trace(ctx, project.id, job.id)),
+      locale.mode === "expert" && button(t("workerReports"), () => inspect(ctx, "workerReports", () => get(endpoint + "/reports"), ({reports}) =>
         reports.length ? h("ul", {class: "stack tight"}, reports.map(item => h("li", null,
           h("strong", null, t("reportKind_" + item.kind), " · ", dateLabel(item.updated_at)),
           h("p", {class: "wrap"}, item.message),
           item.advisory_only && h("p", {class: "muted"}, t("reportAdvisory"))))) : empty(t("noResults")))),
       job.role === "director" && button(t("rerunTask"), () => rerun(ctx, endpoint, writable)),
-      writable && group !== "done" && action("cancel"),
+      writable && ["active", "waiting"].includes(group) && action("cancel"),
       writable && ["pending", "paused_quota", "blocked", "leased", "running"].includes(job.status) && action("resume")), error);
 }
 
@@ -483,12 +517,14 @@ function proofSummary(proof) {
 }
 
 function deliveryPreview(ctx, project, item) {
-  const endpoint = pathFor(project) + "/deliverables/" + encodeURIComponent(item.task_id);
+  const endpoint = pathFor(project.id) + "/deliverables/" + encodeURIComponent(item.task_id);
   const content = h("div", {class: "stack"}, t("loading"));
   const dialog = showDialog(t("preview"), content);
-  void get(endpoint + "/preview").then(preview => {
+  void get(endpoint + "/preview").then(async preview => {
     if (!dialog.open) return;
-    const error = errorBox();
+    const delivery = item.manifest_sha256 === preview.manifest_sha256 && Number.isInteger(item.file_count)
+      ? item : await get(endpoint);
+    if (!dialog.open) return;
     const apply = primary(t("apply"), () => {
       const confirmError = errorBox();
       const confirm = primary(t("apply"), () => void run(confirm, confirmError, async () => {
@@ -499,27 +535,43 @@ function deliveryPreview(ctx, project, item) {
         await ctx.refresh();
       }));
       const confirmation = showDialog(t("apply"), h("div", {class: "stack"},
-        h("p", null, t("applyPrompt")), confirmError, confirm));
+        h("p", null, t("applyPromptCount", {count: delivery.file_count, project: project.name})), confirmError, confirm));
     });
     const kinds = new Set(["add", "del", "meta", "hunk"]);
     const diff = h("pre", {class: "diff", tabindex: "0", "aria-label": t("preview")}, h("code", null,
       preview.lines.map(line => h("span", {class: kinds.has(line.kind) ? "diff-" + line.kind : ""},
         line.text, line.clipped ? "…" : ""))));
-    content.replaceChildren(proofSummary(preview.proof), preview.binary ? h("p", null, t("binaryDiff")) : diff,
-      ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")), error,
-        !item.applied && apply].filter(Boolean));
+    const sameManifest = delivery.verified && delivery.manifest_sha256 === preview.manifest_sha256;
+    const sensitive = sameManifest ? delivery.skipped_sensitive_files ?? [] : [];
+    const ignored = sameManifest ? delivery.ignored_files ?? [] : [];
+    const excluded = sensitive.length || ignored.length;
+    const exclusions = excluded ? h("section", {class: "stack tight"},
+      h("p", {class: "error"}, t("deliveryExclusionsRefusal")),
+      ...[[sensitive, "deliverySensitivePaths"], [ignored, "deliveryIgnoredPaths"]].map(([paths, label]) =>
+        paths.length ? h("details", {open: true}, h("summary", null, t(label)),
+          h("ul", null, paths.map(path => h("li", {class: "wrap"}, path)))) : null)) : null;
+    const canApply = sameManifest && Number.isInteger(delivery.file_count) && !delivery.applied
+      && !excluded && preview.unrelated_changed_files !== null && project.writable !== false;
+    const unreadable = preview.unrelated_changed_files === null
+      ? h("p", {class: "error"}, t("deliveryCheckoutUnreadable")) : null;
+    const unrelated = preview.unrelated_changed_files?.length
+      ? h("section", {class: "stack tight"}, h("h3", null, t("unrelatedLocalChanges")),
+        h("ul", null, preview.unrelated_changed_files.map(path => h("li", {class: "wrap"}, path)))) : null;
+    content.replaceChildren(proofSummary(preview.proof), ...[exclusions, unreadable, unrelated].filter(Boolean),
+      preview.binary ? h("p", null, t("binaryDiff")) : diff,
+      ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
+        canApply && h("footer", {class: "delivery-actions"}, apply)].filter(Boolean));
   }).catch(problem => {
     if (dialog.open) content.textContent = problem.message;
   });
 }
 
 function deliverable(ctx, project, item) {
-  return h("article", {class: "card"}, h("h3", null, item.branch_name || item.task_id),
+  return h("article", {class: "card"}, h("h3", null, item.title || (locale.mode === "expert" ? item.branch_name || item.task_id : t("deliverable"))),
     item.verified ? h("div", {class: "row"}, pill(t(item.applied ? "applied" : "verified"), "ok"),
-      h("span", {class: "muted"}, t("files", {count: item.file_count}), " · +", item.diff_summary.added,
-        " / ~", item.diff_summary.modified, " / −", item.diff_summary.deleted)) : pill(t("unverified"), "danger"),
+      h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
     item.verified && h("details", null, h("summary", null, t("files", {count: item.file_count})),
-      h("ul", null, item.files.map(file => h("li", null, file.status, " · ", file.path)))),
+      h("ul", null, item.files.map(file => h("li", null, t("fileChange_" + file.status), " · ", file.path)))),
     item.verified && h("div", {class: "row"}, button(t("preview"), () => deliveryPreview(ctx, project, item))));
 }
 
@@ -530,15 +582,23 @@ export function mountProjects(ctx) {
   let renderVersion = 0;
   let selectedProject;
   let displayedProviders = "";
+  let draftProject = store.projectId;
+  let deliveryRevision;
+  let deliveries = [];
+  let active = false;
   const error = errorBox();
+  const refreshError = errorBox();
   const list = h("div", {class: "stack"});
   const select = h("select", {onchange: () => {
     store.projectId = select.value;
+    active = false;
+    restoreDraft(store.projectId);
     void refresh();
   }});
   const add = primary(t("addProject"), () => addProject(ctx, projects.length > 0));
+  const deliveryCount = h("span", {class: "pill neutral", hidden: true});
   const tabs = h("div", {class: "row tab-actions"}, ["jobs", "deliverables"].map(name =>
-    button(t(name), event => {
+    button([t(name), name === "deliverables" && deliveryCount], event => {
       tab = name;
       for (const item of tabs.children) item.setAttribute("aria-pressed", String(item === event.currentTarget));
       void refresh();
@@ -546,7 +606,17 @@ export function mountProjects(ctx) {
   const scope = h("select", {onchange: () => { warning.hidden = scope.value === "read_only"; }},
     h("option", {value: "read_only"}, t("readOnly")), h("option", {value: "workspace_write"}, t("write")));
   const warning = h("p", {class: "pill warn", hidden: true}, t("writeHint"));
-  const prompt = h("textarea", {required: true, maxlength: "2000"});
+  const draftKey = project => "project:" + project;
+  const prompt = h("textarea", {required: true, oninput: () => {
+    store.drafts.set(draftKey(draftProject), prompt.value);
+  }});
+  const {counter, update: countPrompt} = promptCounter(prompt, "project-prompt-count", 2000);
+  function restoreDraft(project) {
+    draftProject = project;
+    prompt.value = store.drafts.get(draftKey(project)) || "";
+    countPrompt();
+  }
+  restoreDraft(draftProject);
   const provider = h("select", null);
   const model = h("input", {maxlength: 128});
   const effort = h("input", {maxlength: 128});
@@ -558,31 +628,37 @@ export function mountProjects(ctx) {
   const form = h("form", {class: "card", hidden: true, onsubmit: event => {
     event.preventDefault();
     const text = prompt.value.trim();
-    if (!text || !store.projectId) return;
+    const project = store.projectId;
+    if (!text || !project || !prompt.checkValidity()) return;
     void run(submit, error, async () => {
-      await post("/api/jobs", {project_id: store.projectId, prompt: text, scope: scope.value,
+      await post("/api/jobs", {project_id: project, prompt: text, scope: scope.value,
         ...(provider.value && {provider: provider.value}), ...(priority.value !== "normal" && {priority: priority.value}),
         ...options()});
-      if (prompt.value.trim() === text) prompt.value = "";
+      if (store.drafts.get(draftKey(project))?.trim() === text) {
+        store.drafts.delete(draftKey(project));
+        if (draftProject === project) restoreDraft(project);
+      }
       ctx.toast(t("queued"));
       await refresh();
     });
-  }}, field(t("assignment"), prompt), field(t("scope"), scope), warning,
+  }}, field(t("assignment"), prompt), counter, field(t("scope"), scope), warning,
   h("details", null, h("summary", null, t("runOptions")), h("div", {class: "stack tight"},
     field(t("selectedProvider"), provider), field(t("adapterField_model"), model),
     field(t("runEffort"), effort), field(t("runPriority"), priority))),
-  h("div", {class: "row"}, submit, button(t("routeExplain"), () => inspect(ctx, "routeExplain",
+  h("div", {class: "row"}, submit, locale.mode === "expert" && button(t("routeExplain"), () => inspect(ctx, "routeExplain",
     () => post(pathFor(store.projectId) + "/route-explain", {
       mode: scope.value === "workspace_write" ? "team" : "solo", scope: scope.value, prompt: prompt.value, ...options(),
     }),
-    routingResult))));
+    data => routingResult(ctx, data)))));
   const selection = field(t("project"), select);
   const tools = h("div", {class: "row"});
-  const fleetManager = button(t("fleets"), () => fleets(ctx, store.projectId));
+  const advanced = h("details", null, h("summary", null, t("advanced")), tools);
+  const projectTools = h("div", {class: "row"});
+  projectTools.append(locale.mode === "expert" ? tools : advanced);
   ctx.stage.append(h("section", {class: "view"}, h("header", {class: "row between"}, h("h1", null, t("projects")), add),
-    selection, h("div", {class: "row"}, fleetManager, tools), tabs, error, list, form));
+    selection, projectTools, tabs, refreshError, error, list, form));
 
-  async function refresh() {
+  async function refresh(panelState) {
     const current = ++renderVersion;
     const view = tab;
     try {
@@ -591,12 +667,14 @@ export function mountProjects(ctx) {
       projects = data.projects;
       store.projectId = projects.some(project => project.id === store.projectId) ? store.projectId : projects[0]?.id || "";
       const project = store.projectId;
+      if (draftProject !== project) restoreDraft(project);
+      advanced.hidden = !project;
       const currentProject = projects.find(item => item.id === project);
-      const providerState = JSON.stringify([project, currentProject?.providers]);
+      const providerState = JSON.stringify([project, currentProject?.providers.map(id => providerLabel(ctx, id))]);
       if (displayedProviders !== providerState) {
         displayedProviders = providerState;
         provider.replaceChildren(h("option", {value: ""}, t("automatic")),
-          ...(currentProject?.providers ?? []).map(value => h("option", {value}, value)));
+          ...(currentProject?.providers ?? []).map(value => h("option", {value}, providerLabel(ctx, value))));
       }
       const options = projects.map(item => [item.id, item.name]);
       if (JSON.stringify(options) !== JSON.stringify([...select.options].map(item => [item.value, item.textContent]))) {
@@ -609,40 +687,76 @@ export function mountProjects(ctx) {
       if (selectedProject !== JSON.stringify([currentProject, view])) {
         selectedProject = JSON.stringify([currentProject, view]);
         tools.replaceChildren(...(currentProject ? [
+          button(t("fleets"), () => fleets(ctx, project)),
           button(t("projectSettings"), () => projectSettings(ctx, currentProject)),
           button(t("guardian"), () => inspect(ctx, "guardian", () => get(pathFor(project) + "/guardian"), report =>
             h("div", {class: "stack tight"}, h("p", null, t("guardian_" + report.status)), reportDetails(report)))),
           button(t("manualHandover"), () => handover(ctx, currentProject, currentProject.writable !== false)),
           button(t("artifacts"), () => artifacts(ctx, project)),
           button(t("mediaExtract"), () => mediaExtract(ctx, currentProject)),
-          ...(view === "deliverables" ? [button(t("comparePatches"), () => compare(ctx, project),
+          ...(view === "deliverables" ? [button(t("comparePatches"), () => compare(ctx, currentProject),
             {disabled: currentProject.writable === false})] : []),
         ] : []));
       }
       if (!project) {
+        showError(refreshError, null);
+        deliveryRevision = null;
+        deliveryCount.hidden = true;
+        deliveries = [];
+        active = false;
         list.replaceChildren(empty(t("noProjects")));
-        return;
+        return false;
       }
       const state = await get(pathFor(project) + (view === "deliverables" ? "/deliverables" : ""));
-      if (current !== renderVersion || ctx.signal.aborted) return;
-      const next = JSON.stringify([view, project, state.writable, state.jobs, state.deliverables]);
-      if (revision === next) return;
+      if (current !== renderVersion || ctx.signal.aborted) return active;
+      let deliveryError = null;
+      if (view === "deliverables") {
+        deliveries = state.deliverables;
+        deliveryRevision = null;
+        if (active) {
+          const jobs = await get(pathFor(project));
+          if (current !== renderVersion || ctx.signal.aborted) return active;
+          active = jobs.jobs.some(job => jobGroup(job) === "active");
+        }
+      } else {
+        const nextDelivery = JSON.stringify([project, state.jobs.map(job => [job.id, job.status, job.updated_at])]);
+        if (!panelState || nextDelivery !== deliveryRevision) {
+          const response = await get(pathFor(project) + "/deliverables").catch(problem => ({problem}));
+          if (current !== renderVersion || ctx.signal.aborted) return active;
+          if (!response.problem) {
+            deliveries = response.deliverables;
+            deliveryRevision = nextDelivery;
+          } else {
+            if (response.problem.name !== "AbortError") deliveryError = response.problem;
+            if (deliveryRevision !== nextDelivery) deliveries = [];
+          }
+        }
+        active = state.jobs.some(job => jobGroup(job) === "active");
+      }
+      showError(refreshError, deliveryError);
+      deliveryCount.hidden = !deliveries.length;
+      deliveryCount.textContent = deliveries.length;
+      const next = JSON.stringify([view, project, currentProject?.name, state.writable, state.jobs, deliveries]);
+      if (revision === next) return active;
       revision = next;
       if (view === "deliverables") {
-        list.replaceChildren(...(state.deliverables.length ? state.deliverables.map(item => deliverable(ctx, project, item))
+        list.replaceChildren(...(deliveries.length ? deliveries.map(item => deliverable(ctx, currentProject, item))
           : [empty(t("noResults"))]));
       } else {
-        list.replaceChildren(...["active", "waiting", "done"].map(group => {
+        const byTask = new Map(deliveries.map(item => [item.task_id, item]));
+        list.replaceChildren(...["active", "waiting", "failed", "done"].map(group => {
           const jobs = state.jobs.filter(job => jobGroup(job) === group);
           return h("section", {class: "stack tight"}, h("h2", null, t(group), " · ", jobs.length),
-            jobs.length ? jobs.map(job => jobCard(ctx, project, job, state.writable !== false))
+            jobs.length ? jobs.map(job => jobCard(ctx, currentProject, job, state.writable !== false,
+              job.status === "succeeded" && job.scope === "workspace_write" && byTask.get(job.id)))
               : h("p", {class: "muted"}, t("noResults")));
         }));
-        return state.jobs.some(job => jobGroup(job) === "active");
       }
+      return active;
     } catch (problem) {
-      if (!ctx.signal.aborted && current === renderVersion && problem.name !== "AbortError") showError(error, problem);
+      if (!ctx.signal.aborted && current === renderVersion && problem.name !== "AbortError") showError(refreshError, problem);
+      return active;
     }
   }
-  return {refresh};
+  return {refresh, revision: () => revision};
 }

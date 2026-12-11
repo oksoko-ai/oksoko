@@ -270,7 +270,7 @@ class TelegramPairingTests(unittest.TestCase):
         self.clock.return_value += 5
         self.api.side_effect = None
         self.assertTrue(self.manager.send_test_message()["ok"])
-        self.api.assert_called_with(TOKEN, "sendMessage", TELEGRAM_TIMEOUT, chat_id=OWNER, text="✅ Oksoko is connected!")
+        self.api.assert_called_with(TOKEN, "sendMessage", TELEGRAM_TIMEOUT, chat_id=OWNER, text="✅ Oksoko bağlandı!")
 
     def test_bot_hook_intercepts_only_the_pairing_command_and_preserves_allowlist(self):
         data = self.start()
@@ -288,11 +288,13 @@ class TelegramPairingTests(unittest.TestCase):
         instance.handle_update(update(code))
         api.call.assert_called_once_with("sendMessage", chat_id=CANDIDATE, text=PAIRING_PROMPT)
         instance.handle_update(update(code))
+        api.call.assert_called_with("sendMessage", chat_id=CANDIDATE, text=bot.msg("pairing_invalid"))
+        self.assertEqual(api.call.call_count, 2)
         instance.handle_update(update("/status"))
-        self.assertEqual(api.call.call_count, 1)
+        self.assertEqual(api.call.call_count, 2)
         self.assertEqual(instance.config.allowed_user_ids, (OWNER,))
         instance.handle_update(update("/help", sender=OWNER, chat_id=OWNER))
-        self.assertEqual(api.call.call_count, 2)
+        self.assertEqual(api.call.call_count, 3)
 
 
 class TelegramTransportTests(unittest.TestCase):

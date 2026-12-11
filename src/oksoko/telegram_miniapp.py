@@ -28,8 +28,10 @@ from urllib.parse import parse_qsl, quote, urlsplit
 
 from oksoko.config import OksokoPaths
 from oksoko.models import Availability, QuotaSnapshot, parse_iso
+from oksoko.panel_i18n import translate
 from oksoko.quota import clock_skew_suspected
 from oksoko.security import redact_secrets
+from oksoko.telegram_bot import _shorten_paths
 
 BIND_HOST = "127.0.0.1"
 INIT_DATA_MAX_AGE_SECONDS = 24 * 3600
@@ -39,12 +41,13 @@ MAX_HEADER_BYTES = 16 * 1024
 MAX_HEADER_COUNT = 40
 SOCKET_TIMEOUT_SECONDS = 10.0
 MAX_JOB_TEXT = 160
+MAX_JOB_ANSWER = 262_144
 MAX_FINISHED_JOBS = 30
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 QUOTA_REFRESH_SECONDS = 180
-_ACTIVE_STATUSES = ("running", "queued", "paused_quota")
-_STATUS_ORDER = {"running": 0, "queued": 1, "paused_quota": 2}
+_ACTIVE_STATUSES = ("staging_attachment", "running", "queued", "paused_quota")
+_STATUS_ORDER = {"staging_attachment": 0, "running": 1, "queued": 2, "paused_quota": 3}
 _FRAME_ANCESTORS = "https://web.telegram.org https://webk.telegram.org https://webz.telegram.org"
 
 
@@ -155,13 +158,14 @@ def verify_init_data(
     return {"user_id": user["id"], "auth_date": auth_date}
 
 
-def _scrub_text(text: str, limit: int = MAX_JOB_TEXT, *, token: str = "") -> str:
-    cleaned = text or ""
+def _display_text(text: str, limit: int, *, token: str, project_path: str | None = None,
+                  multiline: bool = False) -> str:
     if token:
-        cleaned = cleaned.replace(token, "<token>")
-    cleaned = redact_secrets(cleaned)
-    cleaned = " ".join(cleaned.split())
-    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1] + "…"
+        text = text.replace(token, "<token>")
+    cleaned = _shorten_paths(redact_secrets(text), project_path)
+    if not multiline:
+        cleaned = " ".join(cleaned.split())
+    return cleaned if len(cleaned) <= limit else cleaned[:limit - 1] + "…"
 
 
 def read_bot_jobs(
@@ -179,12 +183,12 @@ def read_bot_jobs(
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
         active = conn.execute(
-            "SELECT * FROM jobs WHERE chat_id=? AND status IN ('running', 'queued', 'paused_quota') "
+            "SELECT * FROM jobs WHERE chat_id=? AND status IN ('staging_attachment', 'running', 'queued', 'paused_quota') "
             "ORDER BY id ASC",
             (allowed_user_id,),
         ).fetchall()
         finished = conn.execute(
-            "SELECT * FROM jobs WHERE chat_id=? AND status NOT IN ('running', 'queued', 'paused_quota') "
+            "SELECT * FROM jobs WHERE chat_id=? AND status NOT IN ('staging_attachment', 'running', 'queued', 'paused_quota') "
             "ORDER BY COALESCE(finished_at, created_at) DESC, id DESC LIMIT ?",
             (allowed_user_id, limit_finished),
         ).fetchall()
@@ -313,22 +317,31 @@ def build_state_payload(
     ref = time.time() if now is None else float(now)
     active_jobs: list[dict[str, Any]] = []
     finished_jobs: list[dict[str, Any]] = []
+    task_id_count = 0
     for row in jobs_rows:
         if row.get("chat_id") != allowed_user_id:
             continue
         status = str(row.get("status") or "unknown")
+        task_id_count += int(bool(row.get("task_id")))
+        project_path = row.get("project_path")
+        agent = row.get("assigned_agent") or row.get("agent")
         entry = {
             "id": int(row["id"]),
-            "project": _scrub_text(str(row.get("project_name") or ""), 80, token=token),
-            "text": _scrub_text(str(row.get("text") or ""), MAX_JOB_TEXT, token=token),
-            "scope": str(row.get("scope") or "read_only"),
-            "agent": row.get("agent"),
-            "status": status,
+            "project": _display_text(str(row.get("project_name") or ""), 80, token=token, project_path=project_path),
+            "text": _display_text(str(row.get("text") or ""), MAX_JOB_TEXT, token=token, project_path=project_path),
+            "scope": _display_text(str(row.get("scope") or "read_only"), 80, token=token),
+            "agent": _display_text(agent, 80, token=token) if isinstance(agent, str) else None,
+            "status": _display_text(status, 80, token=token),
             "created_at": row.get("created_at"),
             "started_at": row.get("started_at"),
             "finished_at": row.get("finished_at"),
-            "task_id": row.get("task_id"),
         }
+        if status in ("failed", "needs_review"):
+            entry["reason"] = _display_text(str(row.get("reason") or row.get("answer") or ""), 120,
+                                            token=token, project_path=project_path)
+        elif status == "succeeded" and isinstance(row.get("answer"), str):
+            entry["answer"] = _display_text(row["answer"], MAX_JOB_ANSWER, token=token,
+                                            project_path=project_path, multiline=True)
         if status in _ACTIVE_STATUSES:
             active_jobs.append(entry)
         else:
@@ -369,9 +382,10 @@ def build_state_payload(
     return {
         "generated_at": datetime.fromtimestamp(ref, tz=timezone.utc).isoformat(timespec="seconds"),
         "jobs": jobs,
-        "jobs_with_task_ids": sum(bool(job["task_id"]) for job in jobs),
+        "jobs_with_task_ids": task_id_count,
         "queues": queues,
-        "quotas": quota_items,
+        "quotas": [{key: _display_text(value, MAX_JOB_TEXT, token=token) if isinstance(value, str) else value
+                    for key, value in item.items()} for item in quota_items],
         "clock_skew_suspected": bool(clock_skew),
     }
 
@@ -589,6 +603,7 @@ h2 {{
 (function () {{
   "use strict";
   const STATUS_LABELS = {{
+    staging_attachment: "dosya hazırlanıyor",
     running: "çalışıyor",
     queued: "sırada",
     paused_quota: "kota bekliyor",
@@ -647,7 +662,7 @@ h2 {{
 
   function fmtEpoch(ts) {{
     if (typeof ts !== "number" || !isFinite(ts)) return "";
-    return new Date(ts * 1000).toLocaleTimeString("tr-TR", {{ hour: "2-digit", minute: "2-digit" }});
+    return new Date(ts * 1000).toLocaleString("tr-TR", {{ day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }});
   }}
 
   function fmtIso(iso) {{
@@ -667,7 +682,6 @@ h2 {{
     card.appendChild(el("div", "text", job.text || ""));
     const parts = [SCOPE_LABELS[job.scope] || job.scope || "sadece oku"];
     if (job.agent) parts.push(job.agent);
-    if (job.task_id) parts.push(job.task_id);
     if (job.finished_at) {{
       parts.push("bitti " + fmtEpoch(job.finished_at));
     }} else if (job.started_at) {{
@@ -676,6 +690,8 @@ h2 {{
       parts.push("eklendi " + fmtEpoch(job.created_at));
     }}
     card.appendChild(el("div", "meta", parts.join(" · ")));
+    if (job.reason) card.appendChild(el("div", "meta", job.reason));
+    if (job.answer) card.appendChild(el("div", "text", job.answer));
     return card;
   }}
 
@@ -686,10 +702,10 @@ h2 {{
 
     const jobs = Array.isArray(data.jobs) ? data.jobs : [];
     const active = jobs.filter(function (j) {{
-      return j.status === "running" || j.status === "queued" || j.status === "paused_quota";
+      return j.status === "staging_attachment" || j.status === "running" || j.status === "queued" || j.status === "paused_quota";
     }});
     const finished = jobs.filter(function (j) {{
-      return j.status !== "running" && j.status !== "queued" && j.status !== "paused_quota";
+      return j.status !== "staging_attachment" && j.status !== "running" && j.status !== "queued" && j.status !== "paused_quota";
     }});
 
     if (active.length === 0) {{
@@ -776,7 +792,7 @@ h2 {{
       if (!resp.ok) {{
         showBanner(resp.status === 401 || resp.status === 403
           ? "Kimlik doğrulaması başarısız. Paneli Telegram sohbetinden tekrar aç."
-          : "Durum alınamadı (HTTP " + resp.status + ").");
+          : "Durum alınamadı. Birkaç saniye sonra Yenile'ye bas.");
         return;
       }}
       const data = await resp.json();
@@ -890,8 +906,9 @@ class _MiniAppHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
-    def _send_json_error(self, status: int, message: str, *, extra_headers: dict[str, str] | None = None) -> None:
-        body = json.dumps({"error": message}).encode("utf-8")
+    def _send_json_error(self, status: int, message: str, *, code: str | None = None,
+                         extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps({"error": message, **({"code": code} if code else {})}).encode("utf-8")
         self._send_bytes(status, body, content_type="application/json; charset=utf-8", extra_headers=extra_headers)
 
     def parse_request(self) -> bool:
@@ -1011,11 +1028,12 @@ class _MiniAppHandler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 payload = self.server.state_provider()
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             except Exception:
                 self.server.log("miniapp state provider failed")
-                self._send_json_error(500, "state unavailable")
+                language = self.headers.get("Accept-Language", "tr")
+                self._send_json_error(500, translate(language, "error.telegram_action"), code="unexpected_error")
                 return
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self._send_bytes(200, body, content_type="application/json; charset=utf-8")
             return
         self._send_json_error(404, "not found")

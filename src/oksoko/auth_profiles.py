@@ -2,7 +2,7 @@
 
 Oksoko never reads, copies or synthesizes credentials. A profile only points the
 official CLI at a configuration root that the user logged into with that CLI's
-own login flow. See docs/design/MULTI_PROFILE_AUTH_BINDING.md.
+own login flow. See docs/archive/MULTI_PROFILE_AUTH_BINDING.md.
 """
 
 from __future__ import annotations

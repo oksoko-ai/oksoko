@@ -2,7 +2,7 @@
 
 ## Threat Model Summary
 
-| Threat | Mitigation in Oksoko v0.6.5 |
+| Threat | Mitigation in Oksoko v0.6.6 |
 |---|---|
 | **Shell / Argv Injection** | All subprocess calls use `subprocess.Popen` / `asyncio` with `shell=False` and explicit `list[str]` arguments. Prompt strings are never interpolated into shell commands, and `--` option terminators are used where supported. |
 | **Path & Symlink Traversal** | All project and file paths are resolved via `Path.resolve()` and verified to stay within the registered project root. Escaping symlinks are rejected. |

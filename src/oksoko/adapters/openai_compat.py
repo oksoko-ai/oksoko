@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Self
 from urllib.parse import urlsplit
 
 from oksoko.adapters.base import (
@@ -123,8 +123,8 @@ class OpenAICompatLocalAdapter(BaseAdapter):
         self._max_response_bytes = max_response_bytes
         self._capacity = _LocalCapacity()
 
-    def with_settings(self, **settings) -> OpenAICompatLocalAdapter:
-        updated = OpenAICompatLocalAdapter(self.name, **settings)
+    def with_settings(self, **settings) -> Self:
+        updated = type(self)(self.name, **settings)
         updated._capacity = self._capacity
         return updated
 
@@ -429,6 +429,11 @@ class OpenAICompatFreeTierAdapter(OpenAICompatLocalAdapter):
         protect_credential_env(credential_env)
         self._credential_env = credential_env
         self._paid_hold = threading.Event()
+
+    def with_settings(self, **settings) -> Self:
+        updated = super().with_settings(**settings)
+        updated._paid_hold = self._paid_hold
+        return updated
 
     def _configure_endpoint(self, base_url: str) -> None:
         self._host, self._port, self._path = free_tier_endpoint(base_url)

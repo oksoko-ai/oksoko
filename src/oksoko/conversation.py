@@ -19,6 +19,7 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import OksokoPaths
 from oksoko.core import OksokoEngine, PolicyViolationError, QuotaAdmissionDenied, RunOutcome
 from oksoko.models import ErrorKind, Mode, PermissionScope, Role, TaskStatus, WorkspaceType
+from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import LeaseConflictError, is_sqlite_contention
@@ -32,6 +33,7 @@ _CHAT_ID = re.compile(r"[0-9a-f]{32}")
 PROJECT_ID = re.compile(r"[\w-]{1,64}")
 _NO_SERVICE = "Chat needs an eligible provider. Ask the operator to check provider setup, login, and billing."
 _BUSY = "Chat is busy. Try again in a moment."
+_DISPATCH_UNCERTAIN = translate("en", "error.project_failed")
 _STORAGE_ERROR = "Could not access local conversation history."
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS chats (
@@ -45,6 +47,7 @@ CREATE TABLE IF NOT EXISTS turns (
     request_key TEXT NOT NULL,
     user_text TEXT,
     assistant_text TEXT,
+    state TEXT NOT NULL DEFAULT 'uncertain',
     UNIQUE (chat_id, request_key),
     CHECK ((user_text IS NULL) = (assistant_text IS NULL))
 );
@@ -60,10 +63,13 @@ CREATE TABLE IF NOT EXISTS work_context (
 
 
 class ConversationError(Exception):
-    def __init__(self, status: int, message: str, *, retryable: bool = False) -> None:
+    def __init__(
+        self, status: int, message: str, *, retryable: bool = False, code: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.retryable = retryable
+        self.code = code
 
 
 class ChatSummary(TypedDict):
@@ -231,6 +237,7 @@ class ConversationService:
                 connection.execute("PRAGMA foreign_keys = ON")
                 connection.executescript(_SCHEMA)
                 self._migrate_workspace_history(connection)
+                self._migrate_turn_state(connection)
                 with connection:
                     yield connection
             finally:
@@ -274,6 +281,17 @@ class ConversationService:
                 if connection.execute(columns).fetchone() is None:
                     connection.execute("ALTER TABLE chats ADD COLUMN workspace_id TEXT")
                     connection.execute("CREATE INDEX chats_by_workspace ON chats(workspace_id, updated_at DESC, id)")
+
+    @staticmethod
+    def _migrate_turn_state(connection: sqlite3.Connection) -> None:
+        column = "SELECT 1 FROM pragma_table_info('turns') WHERE name = 'state'"
+        if connection.execute(column).fetchone() is None:
+            with connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute(column).fetchone() is None:
+                    # Legacy NULL turns may be erased, abandoned, or still in flight.
+                    connection.execute("ALTER TABLE turns ADD COLUMN state TEXT NOT NULL DEFAULT 'uncertain'")
+                    connection.execute("UPDATE turns SET state = 'completed' WHERE user_text IS NOT NULL")
 
     @contextmanager
     def _inference_slot(self) -> Iterator[None]:
@@ -428,17 +446,22 @@ class ConversationService:
                 ).fetchone():
                     raise ConversationError(409, "Conversation has pending or active work.")
             # Retain request keys so a delayed retry cannot restore erased turns.
-            connection.execute("UPDATE turns SET user_text = NULL, assistant_text = NULL WHERE chat_id = ?", (chat_id,))
+            connection.execute(
+                "UPDATE turns SET user_text = NULL, assistant_text = NULL, state = 'erased' WHERE chat_id = ?",
+                (chat_id,),
+            )
             connection.execute("DELETE FROM work_context WHERE chat_id = ?", (chat_id,))
             connection.execute("UPDATE chats SET title = 'New chat', updated_at = ? WHERE id = ?", (_timestamp(), chat_id))
 
     def _run(self, chat_id: str, prompt: str, request_key: str) -> str:
         # Isolate operational records by conversation. The prompt uses current history.
         workspace = self._workspace_root / chat_id
+        project = None
+        task_key = f"conversation-{request_key}"
         try:
             _private_directory(self._workspace_root)
             _private_directory(workspace)
-            self.engine.init_project(
+            project = self.engine.init_project(
                 workspace, allowed_providers=self._project_free_providers(),
                 auto_failover=self.engine.config.auto_failover, auto_resume=False,
                 quota_reserves=self.engine.config.quota_reserves, workspace_type=WorkspaceType.GENERAL_CHAT,
@@ -446,20 +469,48 @@ class ConversationService:
             outcome = self.engine.run_managed_task(
                 project_path=workspace, prompt=prompt, mode=Mode.CHAT,
                 permission_scope=PermissionScope.CHAT_ONLY, allow_paid_api_fallback=False,
-                idempotency_key=f"conversation-{request_key}", timeout_seconds=CHAT_TIMEOUT_SECONDS,
+                idempotency_key=task_key, timeout_seconds=CHAT_TIMEOUT_SECONDS,
             )
-        except QuotaAdmissionDenied:
-            raise ConversationError(503, "The chat provider is out of capacity. Try again later.", retryable=True) from None
-        except LeaseConflictError:
-            raise ConversationError(409, _BUSY) from None
-        except PolicyViolationError:
-            raise ConversationError(503, _NO_SERVICE) from None
         except Exception as exc:
-            if is_sqlite_contention(exc):
-                raise ConversationError(409, _BUSY) from None
-            raise ConversationError(502, "Could not run the chat request. Try again.") from None
+            if isinstance(exc, QuotaAdmissionDenied):
+                status, message = 503, "The chat provider is out of capacity. Try again later."
+            elif isinstance(exc, LeaseConflictError) or is_sqlite_contention(exc):
+                status, message = 409, _BUSY
+            elif isinstance(exc, PolicyViolationError):
+                status, message = 503, _NO_SERVICE
+            else:
+                raise ConversationError(502, _DISPATCH_UNCERTAIN, code="chat_dispatch_uncertain") from None
+            try:
+                task = (self.engine.store.find_task_by_idempotency_key(project.project_id, task_key)
+                        if project is not None else None)
+                proven_prelaunch = False
+                if task is not None and task.status in (TaskStatus.FAILED, TaskStatus.BLOCKED):
+                    current, active = self.engine.store.task_status_by_key(task.project_id, task_key)
+                    proven_prelaunch = not active and current == task and all(
+                        not row["launch_authorized"] and row["status"] not in {"running", "launch_uncertain"}
+                        for row in self.engine.store.list_attempts(task.task_id)
+                    )
+            except Exception:
+                raise ConversationError(status, _DISPATCH_UNCERTAIN, code="chat_dispatch_uncertain") from None
+            if task is None:
+                raise ConversationError(status, message, retryable=True, code="chat_prelaunch_failed") from None
+            if proven_prelaunch:
+                raise ConversationError(status, message, retryable=True, code="chat_attempt_failed") from None
+            raise ConversationError(status, _DISPATCH_UNCERTAIN, code="chat_dispatch_uncertain") from None
         adapter = self.engine.registry.get(outcome.director_provider)
-        return _reply(outcome, requires_final_message=isinstance(adapter, CodexAdapter))
+        try:
+            return _reply(outcome, requires_final_message=isinstance(adapter, CodexAdapter))
+        except ConversationError as exc:
+            if outcome.task.status in {TaskStatus.FAILED, TaskStatus.BLOCKED, TaskStatus.PAUSED_QUOTA,
+                                       TaskStatus.SUCCEEDED}:
+                attempts = self.engine.store.list_attempts(outcome.task.task_id)
+                if all(attempt["status"] not in {"running", "launch_uncertain"}
+                       and (not attempt["launch_authorized"] or attempt["launch_acknowledged"])
+                       for attempt in attempts):
+                    raise ConversationError(
+                        exc.status, str(exc), retryable=True, code="chat_attempt_failed",
+                    ) from None
+            raise ConversationError(exc.status, _DISPATCH_UNCERTAIN, code="chat_dispatch_uncertain") from None
 
     def send(self, chat_id: str, text: str, request_id: str, *, workspace_id: str | None = None) -> Chat:
         self._validate_workspace(workspace_id)
@@ -472,24 +523,45 @@ class ConversationService:
             with self._database() as connection:
                 self._chat_row(connection, chat_id, workspace_id=workspace_id)
                 prior = connection.execute(
-                    "SELECT user_text FROM turns WHERE chat_id = ? AND request_key = ?",
+                    "SELECT user_text, state FROM turns WHERE chat_id = ? AND request_key = ?",
                     (chat_id, request_key),
                 ).fetchone()
                 if prior is not None:
                     if prior["user_text"] == text:
                         return self._read_chat(connection, chat_id, workspace_id=workspace_id)
-                    raise ConversationError(409, "This chat request was already submitted.")
+                    if prior["state"] == "failed":
+                        raise ConversationError(
+                            409, "The chat provider could not complete the request. Try again.",
+                            retryable=True, code="chat_attempt_failed",
+                        )
+                    code = {"uncertain": "chat_dispatch_uncertain", "erased": "chat_history_erased"}.get(prior["state"])
+                    raise ConversationError(409, "This chat request was already submitted.", code=code)
                 if self.status()["status"] == "setup_required":
                     raise ConversationError(503, _NO_SERVICE)
                 # Reserve the ID durably before dispatch to prevent replay after a crash.
                 connection.execute("INSERT INTO turns (chat_id, request_key) VALUES (?, ?)", (chat_id, request_key))
                 prompt = _prompt(connection, chat_id, text)
 
-            reply = self._run(chat_id, prompt, request_key)
+            try:
+                reply = self._run(chat_id, prompt, request_key)
+            except ConversationError as exc:
+                if exc.code == "chat_prelaunch_failed":
+                    with self._database() as connection:
+                        connection.execute(
+                            "DELETE FROM turns WHERE chat_id = ? AND request_key = ? AND state = 'uncertain'",
+                            (chat_id, request_key),
+                        )
+                elif exc.code == "chat_attempt_failed":
+                    with self._database() as connection:
+                        connection.execute(
+                            "UPDATE turns SET state = 'failed' WHERE chat_id = ? AND request_key = ?",
+                            (chat_id, request_key),
+                        )
+                raise
 
             with self._database() as connection:
                 connection.execute(
-                    """UPDATE turns SET user_text = ?, assistant_text = ?
+                    """UPDATE turns SET user_text = ?, assistant_text = ?, state = 'completed'
                        WHERE chat_id = ? AND request_key = ?""",
                     (text, reply, chat_id, request_key),
                 )

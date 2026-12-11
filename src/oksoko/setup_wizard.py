@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import platform
 import re
 import ssl
@@ -148,7 +149,7 @@ class SetupWizard:
         result = self.onboarding.verify(data)
         return {**self.status(), "verification_timed_out": any(
             item["reason"] == "verification_timeout" for item in result["providers"]
-        )}
+        ), "verification": result["providers"]}
 
     def create_workspace(self, data: dict[str, Any]) -> dict[str, Any]:
         folder, kind = data.get("folder"), data.get("workspace_type")
@@ -326,10 +327,22 @@ class TelegramSetupWizard:
 
     def save(self, data: dict[str, Any]) -> dict[str, Any]:
         token, ids = self._validate(data, save=True)
+        path = config_path(self.paths)
+        try:
+            baseline = load_config(self.paths) if os.path.lexists(path) else None
+        except (OSError, BotError, ValueError):
+            raise SetupError(409, "error.setup_telegram_save") from None
         self._check_connection(token)
         try:
             with self._save, _telegram_lock(self.paths, name="telegram-config.lock"):
-                previous = load_config(self.paths) if config_path(self.paths).exists() else BotConfig(token, ids[0])
+                previous = load_config(self.paths) if os.path.lexists(path) else None
+                # The form explicitly replaces membership. Reject a concurrent membership or token edit.
+                if (previous is None) != (baseline is None) or (
+                    previous is not None and baseline is not None
+                    and (previous.token, previous.allowed_user_ids) != (baseline.token, baseline.allowed_user_ids)
+                ):
+                    raise SetupError(409, "error.setup_telegram_save")
+                previous = previous or BotConfig(token, ids[0])
                 save_config(self.paths, replace(previous, token=token, allowed_user_id=ids[0],
                                                 additional_user_ids=ids[1:]))
         except (OSError, BotError, ValueError):

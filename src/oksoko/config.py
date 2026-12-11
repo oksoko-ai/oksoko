@@ -237,14 +237,14 @@ class GlobalConfig:
     default_timeout_seconds: int = 600
     max_retries: int = 2
     max_delegation_depth: int = 1
-    max_concurrent_tasks: int = 2
+    max_concurrent_tasks: int = 2  # Accepted for compatibility; currently unused.
     max_output_bytes: int = 262_144  # 256 KiB per stream
     os_readonly_sandbox: bool = False
     sensitive_excludes: list[str] = field(default_factory=lambda: list(DEFAULT_SENSITIVE_EXCLUDES))
     disabled_adapters: list[str] = field(default_factory=list)
     adapter_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     billing_acks: dict[str, dict[str, str]] = field(default_factory=dict)
-    # v0.2 multi-profile auth binding (docs/design/MULTI_PROFILE_AUTH_BINDING.md).
+    # v0.2 multi-profile auth binding (docs/archive/MULTI_PROFILE_AUTH_BINDING.md).
     auth_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
     cross_account_failover: bool = False
     route_named_accounts: bool = False
@@ -384,7 +384,12 @@ class GlobalConfig:
     def from_dict(cls, data: dict[str, Any]) -> GlobalConfig:
         unknown = data.keys() - {item.name for item in fields(cls)}
         if unknown:
-            raise ValueError(f"Unknown global configuration fields: {', '.join(sorted(unknown))}")
+            names = redact_secrets(", ".join(sorted(unknown)))
+            raise ValueError(
+                f"Unknown global configuration fields: {names}. "
+                "A newer Oksoko may have written this configuration. "
+                "Restart this process with the newer Oksoko version."
+            )
         defaults = cls()
         agy_model = _validate_agy_model(data.get("agy_model", defaults.agy_model))
         reserves_raw = data.get("quota_reserves", {})

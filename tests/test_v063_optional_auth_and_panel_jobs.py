@@ -145,6 +145,12 @@ class GrokDefaultProbeTests(HomeCase):
                 self.assertEqual(discovery.billing.mode, "paid_api")
                 self.assertFalse(discovery.healthy)
 
+    def test_api_key_environment_is_paid_api_and_never_healthy(self):
+        with patch.dict(os.environ, {"XAI_API_KEY": GROK_SECRET}):
+            discovery = self.adapter.discover()
+        self.assertEqual(discovery.billing.mode, "paid_api")
+        self.assertFalse(discovery.healthy)
+
     def test_unprivate_corrupt_and_symlinked_files_are_rejected(self):
         self.write_auth()
         self.auth.chmod(0o644)
@@ -220,36 +226,29 @@ class KimiDefaultProbeTests(HomeCase):
         (self.native / "credentials").mkdir(mode=0o700)
         self.assertIs(self.adapter.discover().authenticated, False)
 
-    def test_env_credential_and_device_id_give_account_scoped_binding(self):
-        self.write_credentials()
-        discovery = self.adapter.discover()
-        self.assertIs(discovery.authenticated, True)
-        self.assertTrue(discovery.healthy)
-        self.assertEqual(discovery.version, "2.9.1")
-        self.assertEqual(discovery.billing.mode, "unknown")
-        self.assertTrue(discovery.billing.profile_only)
-        binding = self.binding(discovery)
-        self.assertRegex(binding, HEX64)
-        self.assertEqual(binding, self.binding(self.adapter.discover()))
-        text = repr(discovery)
-        for secret in (KIMI_ACCESS, KIMI_REFRESH, "device-0123456789"):
-            self.assertNotIn(secret, text)
-        self.write_credentials(device="device-9876543210")
-        self.assertNotEqual(binding, self.binding(self.adapter.discover()))
-
-    def test_without_device_id_the_account_cannot_be_bound(self):
-        self.write_credentials(device=None)
-        discovery = self.adapter.discover()
-        self.assertIs(discovery.authenticated, True)
-        self.assertFalse(discovery.healthy)
-        self.assertIsNone(self.binding(discovery))
-
-    def test_short_lived_access_token_with_refresh_token_stays_authenticated(self):
-        # Kimi Code issues 15-minute access tokens and refreshes them itself at launch.
-        self.write_credentials(expires_at=1_700_000_000)
-        discovery = self.adapter.discover()
-        self.assertIs(discovery.authenticated, True)
-        self.assertTrue(discovery.healthy)
+    def test_identity_not_device_or_filename_binds_the_account(self):
+        for identity in ("account-one", "account-two", None):
+            with self.subTest(identity=identity):
+                self.write_credentials(user_id=identity, expires_at=1_700_000_000)
+                discovery = self.adapter.discover()
+                self.assertIs(discovery.authenticated, True)
+                self.assertEqual(discovery.version, "2.9.1")
+                self.assertEqual(discovery.healthy, identity is not None)
+                self.assertEqual(discovery.billing.mode, "unknown")
+                self.assertEqual(discovery.billing.profile_only, identity is not None)
+                for secret in (KIMI_ACCESS, KIMI_REFRESH, "device-0123456789"):
+                    self.assertNotIn(secret, repr(discovery))
+                binding = self.binding(discovery)
+                if identity == "account-one":
+                    self.assertRegex(binding, HEX64)
+                    original_binding = binding
+                    self.write_credentials(user_id=identity, device="different-fixture-device")
+                    self.assertEqual(self.binding(self.adapter.discover()), binding)
+                elif identity == "account-two":
+                    self.assertRegex(binding, HEX64)
+                    self.assertNotEqual(original_binding, binding)
+                else:
+                    self.assertIsNone(binding)
 
     def test_malformed_expiry_or_tokens_are_rejected(self):
         cases = (
@@ -443,11 +442,11 @@ class OptionalPanelAPITests(OptionalSignInCase):
                 self.server.auth_flows = AuthFlowService(self.engine, spawner=cli)
                 self.addCleanup(self.server.auth_flows.shutdown)
                 start, _ = self.request("POST", base.SIGNIN, 202, data={"provider": provider})
-                self.assert_flow(start, "pending")
+                self.assert_flow(start, "pending", api=True)
                 path = f"{base.SIGNIN}/{start['flow_id']}"
                 visible = self.wait_for_flow(lambda: self.request("GET", path)[0], lambda flow: flow["code"])
-                self.assert_flow(visible, "pending", url=url, code=code)
-                self.assert_flow(self.request("DELETE", path)[0], "canceled")
+                self.assert_flow(visible, "pending", url=url, code=code, api=True)
+                self.assert_flow(self.request("DELETE", path)[0], "canceled", api=True)
                 self.request("POST", base.SIGNIN, 400, data={"provider": provider, "profile": f"{provider}-work"})
                 self.request("POST", base.CREATE_PROFILE, 400, data={"provider": provider})
                 self.request("POST", base.CREATE_PROFILE, 400, data={"provider": provider, "name": f"{provider}-work"})
@@ -689,17 +688,16 @@ class PanelAuditRegressionTests(unittest.TestCase):
         self.assertIn("execute].filter(Boolean)", settings)
         self.assertIn("})].filter(Boolean));", (self.UI / "components/setup-modal.js").read_text())
 
-    def test_unlock_opens_access_key_details_only_on_loopback_hosts(self):
+    def test_unlock_keeps_access_key_details_closed(self):
         source = (self.UI / "app.js").read_text()
-        match = re.search(r'if \(window\.location\.hostname === "127\.0\.0\.1" \|\| '
-                          r'window\.location\.hostname === "localhost"\) advanced\.open = true;', source)
-        self.assertIsNotNone(match)
-        self.assertGreater(match.start(), source.index('advanced.append(form(key'))
+        self.assertIn('const advanced = h("details", null, h("summary", null, t("advancedKey")));', source)
+        self.assertNotIn("advanced.open = true", source)
 
-    def test_ollama_probe_is_not_repeated_while_absent(self):
-        source = AGENTS_JS.read_text()
-        self.assertIn("if (ollamaReachable === null) void findModels(false);", source)
-        self.assertIn("ollamaReachable = false", source)
+    def test_ollama_is_probed_only_on_request(self):
+        card = AGENTS_JS.read_text().split("function ollamaCard(", 1)[1].split("\nfunction ", 1)[0]
+        probe, before = card.index('get("/api/setup/ollama/models")'), card.index("async ")
+        self.assertLess(before, probe)
+        self.assertNotIn("void findModels(false)", card)
 
     def test_kimi_jwt_sub_scopes_binding_and_multiple_credentials_fail_closed(self):
         import base64
@@ -764,7 +762,7 @@ class PanelAuditRegressionTests(unittest.TestCase):
         root = Path(tmp.name)
         grok_dir = root / ".grok"
         grok_dir.mkdir(mode=0o755)
-        grok_dir.chmod(0o777)  # world-writable stays rejected; owner UPG 0o775 is covered in test_v065
+        grok_dir.chmod(0o777)
         auth = grok_dir / "auth.json"
         auth.write_text(json.dumps({
             "https://auth.x.ai::u1": {

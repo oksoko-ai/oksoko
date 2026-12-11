@@ -35,7 +35,7 @@ class _SigninHandler(_PanelHandler):
             _control(self.server.engine)
             if self.path != SIGNIN_PATH and not self.path.startswith(SIGNIN_PATH + "/"):
                 raise RequestError(404, "error.page_missing")
-            status, payload = self._signin_api(self.path)
+            status, payload = self._signin_api(self.path, include_outcome=False)
         except AuthFlowError as exc:
             status, payload = exc.status, {"error": str(exc)}
         except RequestError as exc:

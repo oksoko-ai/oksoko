@@ -48,11 +48,11 @@ class GrokDirectoryTests(unittest.TestCase):
         with patch.object(GrokAdapter, "_probe_version", return_value="1.0.106"):
             return GrokAdapter()._default_access_probe("/usr/bin/grok", self.root, {"HOME": str(self.root)})
 
-    def test_owner_private_dir_is_accepted(self):
+    def test_owner_private_dir_permits_native_authentication(self):
         self.grok_dir.chmod(0o700)
         self.assertTrue(self.access().authenticated)
 
-    def test_user_private_group_775_is_accepted(self):
+    def test_user_private_group_dir_permits_native_authentication(self):
         self.grok_dir.chmod(0o775)
         st = self.grok_dir.lstat()
         if st.st_gid != os.getegid():

@@ -252,8 +252,8 @@ class GeminiAndQwenAdapterTests(unittest.TestCase):
                     result = adapter.execute(replace(self.request, billing_check=check_billing, log_name=name),
                                              runner, on_output_chunk=on_output)
                 self.assertTrue(result.ok, result.error_message)
-                self.assertEqual(access.call_count, 2)
-                self.assertEqual(check_billing.call_count, 2)
+                self.assertEqual(access.call_count, 4)
+                self.assertEqual(check_billing.call_count, 4)
                 on_output.assert_called_once_with("stdout", result.output_text)
                 self.assertIn("[REDACTED", result.output_text)
                 self.assertNotIn(credential, Path(result.log_path).read_text())

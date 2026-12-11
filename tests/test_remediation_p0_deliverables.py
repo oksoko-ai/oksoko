@@ -193,7 +193,7 @@ class TestP0DeliverablesAndGitSafety(unittest.TestCase):
                 self.assertIn("Worker-reported tests (unverified): passed", req.prompt)
                 self.assertNotIn("private fixture content without credential syntax", req.prompt)
         self.assertEqual([call.kwargs["write_project"] for call in authorize.call_args_list
-                          if call.args[2] in ("first", "second")], [None] * 3)
+                          if call.kwargs["provider"] in ("first", "second")], [None] * 3)
         self.assertFalse((self.repo / "artifact.txt").exists())
 
     def test_write_worker_test_report_accepts_only_one_exact_status(self) -> None:

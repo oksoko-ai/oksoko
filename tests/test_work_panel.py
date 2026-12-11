@@ -463,7 +463,7 @@ class WorkPanelTests(unittest.TestCase):
                 self.assertEqual(request(server, "POST", "/api/work", self.data(), origin="https://example.invalid")[0], 403)
                 status, payload, _ = request(server, "POST", "/api/work", self.data(), origin="null")
                 self.assertEqual(status, 403)
-                self.assertEqual(payload["error"], "İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar dene.")
+                self.assertEqual(payload["error"], "İstek panelin adresiyle eşleşmedi. Sayfayı yenileyip tekrar deneyin.")
                 self.assertEqual(request(server, "GET", "/api/work")[1], {"jobs": []})
                 status, payload, _ = request(server, "POST", "/api/work", self.data())
                 self.assertEqual(status, 202, payload)

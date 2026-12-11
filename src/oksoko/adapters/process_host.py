@@ -269,7 +269,5 @@ class OfflineProcessAdapter(BaseAdapter):
                     **run_options,
                 ))
         except ProcessExecutableError as exc:
-            return RunResult(
-                self.name, False, "", ErrorKind.PROCESS_ERROR, str(exc),
-                returncode=-1, raw_metadata={"admission_denied": True},
-            )
+            # These reasons are Oksoko's own text. Core hides messages returned in a RunResult.
+            raise PlatformUnsupportedError(str(exc)) from exc

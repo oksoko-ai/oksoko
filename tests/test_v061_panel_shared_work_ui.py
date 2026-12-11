@@ -46,6 +46,8 @@ class SharedWorkRoutesTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(self.folders)}))
         self.clock = self.enterContext(patch("oksoko.work.datetime", wraps=datetime))
         self.clock.now.return_value = NOW
+        self.approval_clock = self.enterContext(patch("oksoko.conversation.datetime", wraps=datetime))
+        self.approval_clock.now.return_value = NOW
 
         def answer(request, _):
             steps = {"steps": ["Compare scope", "Compare assumptions"]}
@@ -116,7 +118,7 @@ class SharedWorkRoutesTests(unittest.TestCase):
         self.assertEqual((resumed["status"], resumed["error"]), ("queued", None))
 
         expired = self.submit("autopilot", run_at="2040-01-02T11:00:00Z")
-        self.clock.now.return_value = NOW + timedelta(hours=2)
+        self.approval_clock.now.return_value = NOW + timedelta(hours=2)
         self.request("POST", f"{WORK}/{expired['id']}/approve", 409, {"digest": expired["approval"]["digest"]})
 
     def test_detail_attribution_review_and_telegram_confirmation(self):
@@ -194,8 +196,8 @@ class SharedWorkAssetsTests(unittest.TestCase):
         self.assertNotRegex(view, r"\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|document\s*\.\s*write\s*\(")
         authored = dict(re.findall(r"^  (work\w+):\s*(\[\s*\"[^\"]*\"\s*,\s*\"[^\"]*\"\s*\]),", copy, re.M))
         names = set(re.findall(r'\bt\("(work\w+)"|\baction\("(work\w+)"', view))
-        expected = {first or second for first, second in names} - {"workMode_", "workShare_"}
-        expected |= {f"workMode_{mode}" for mode in MODES}
+        expected = {first or second for first, second in names} - {"workMode_", "workModeHint_", "workShare_"}
+        expected |= {f"{prefix}_{mode}" for prefix in ("workMode", "workModeHint") for mode in MODES}
         expected |= {"workShare_sending", "workShare_sent", "workShare_unknown", "workQuotaBefore", "workQuotaAfter"}
         self.assertTrue(expected <= authored.keys(), expected - authored.keys())
         for key in expected:
@@ -231,6 +233,7 @@ class Element extends EventTarget {
     this.attributes = {};
     this.classList = {toggle() {}};
     this.files = [];
+    if (tag === "input" || tag === "textarea") this.value = "";
   }
 
   setAttribute(name, value) {
@@ -239,12 +242,13 @@ class Element extends EventTarget {
   }
   append(...children) {
     for (const child of children) {
-      child.parent = this;
-      this.childNodes.push(child);
-      if (this.tag === "select" && this.value == null) this.value = child.value;
+      const node = child instanceof Element ? child : Object.assign(new Element("#text"), {text: String(child)});
+      node.parent = this;
+      this.childNodes.push(node);
+      if (this.tag === "select" && this.value == null) this.value = node.value;
     }
   }
-  replaceChildren(...children) { this.childNodes = []; this.append(...children); }
+  replaceChildren(...children) { this.text = ""; this.childNodes = []; this.append(...children); }
   set textContent(value) { this.text = value; this.childNodes = []; }
   get textContent() { return (this.text ?? "") + this.childNodes.map(child => child.textContent).join(""); }
   *findAll(tag) {
@@ -252,6 +256,10 @@ class Element extends EventTarget {
     for (const child of this.childNodes) yield* child.findAll(tag);
   }
   querySelector(tag) { return [...this.findAll(tag)][0]; }
+  get lastElementChild() { return this.childNodes.at(-1); }
+  getBoundingClientRect() { return {top: 500, bottom: 300}; }
+  scrollIntoView() {}
+  setCustomValidity(message) { this.validationMessage = message; }
   remove() { this.parent.childNodes = this.parent.childNodes.filter(child => child !== this); }
   showModal() { this.open = true; }
   close() { this.open = false; this.dispatchEvent(new Event("close")); }
@@ -261,6 +269,9 @@ class Element extends EventTarget {
 
 const dialogs = new Element("dialogs");
 globalThis.Node = Element;
+globalThis.location = {pathname: "/app", hash: "#/chat"};
+globalThis.history = {replaceState: (_state, _title, hash) => { location.hash = hash; }};
+globalThis.window = {innerHeight: 700};
 Object.defineProperty(globalThis, "crypto", {value: webcrypto});
 globalThis.document = {
   documentElement: {lang: "en"}, getElementById: () => dialogs,
@@ -351,14 +362,15 @@ for (const mode of ["analysis", "auto", "council", "court", "tournament", "shado
   if (mode === "shadow") attachment.files = [{name: "image.png", size: 4}];
   if (mode === "tournament") candidates.value = "4";
   if (mode === "autopilot") {
-    schedule.value = "2040-02-31 14:00";
+    assert.equal(schedule.attributes.type, "datetime-local");
+    schedule.value = "2040-02-31T14:00";
     panel.querySelector("textarea").value = "Prompt";
     submitted = null;
     panel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
     await tick();
     assert.equal(submitted, null);
     assert.match(panel.textContent, /valid date/);
-    schedule.value = "2040-01-02 14:00";
+    schedule.value = "2040-01-02T14:00";
   }
   panel.querySelector("textarea").value = "Prompt";
   panel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
@@ -381,8 +393,8 @@ click(stage, "Assign Work");
 stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
 const followUp = dialog();
 change(followUp.querySelector("select"), "autopilot");
-const [offsetTime, largeFile] = [...followUp.findAll("input")];
-offsetTime.value = "2040-01-02T06:00:00-05:00";
+const [localTime, largeFile] = [...followUp.findAll("input")];
+localTime.value = "2040-01-02T14:00";
 largeFile.files = [{name: "large.png", size: 2_000_001}];
 followUp.querySelector("textarea").value = "Follow up";
 submitted = null;
@@ -411,9 +423,9 @@ const expectPost = async (panel, button, path, data) => {
 let panel = await open({mode: "autopilot", status: "awaiting_approval", run_at: "2040-01-02T11:00:00Z",
   approval: {digest: "schedule", runs: 1}});
 assert.match(panel.textContent, /Scheduled runs: 1/);
-assert.match(panel.textContent, /2040-01-02T11:00:00Z/);
+assert.ok(panel.textContent.includes(new Date("2040-01-02T11:00:00Z").toLocaleString("en")));
 assert.match(panel.textContent, /fixture-model.*0 tokens/);
-assert.match(panel.textContent, /Attempt 2.*Retry.*Provider switched/);
+assert.match(panel.textContent, /Attempt 2.*Retry.*Agent switched/);
 assert.match(panel.textContent, /Cached account quota.*42% remaining.*Stale observation/);
 await expectPost(panel, "Approve schedule", "/approve", {digest: "schedule"});
 assert.equal(named(panel, "Approve schedule"), undefined);

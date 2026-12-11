@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from oksoko.adapters.base import curated_prelaunch_diagnostic
 from oksoko.adapters.local_openai import (
     DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
 )
@@ -39,6 +41,7 @@ from oksoko.auth_flow import AuthFlowError, AuthFlowService, FLOW_ID, acknowledg
 from oksoko.auth_profiles import PROFILE_NAME_RE
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
+from oksoko.billing import BillingEvidence
 from oksoko.config import GlobalConfig, load_global_config, set_billing_ack, update_global_config
 from oksoko.connector_github import GitHubConnector
 from oksoko.connector_scoped_api import CustomAPIConnector
@@ -61,14 +64,14 @@ from oksoko.observability import TaskTimelineNotFoundError, redacted_journal_eve
 from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
 from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
-    normalize_language, normalize_ui_mode, translate, translate_service_text,
+    normalize_language, normalize_ui_mode, translate, translate_service_text, translate_telegram_service,
 )
 from oksoko.platform import UnsafePathError, find_executable_on_path, get_platform
 from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
 from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
-from oksoko.store import LeaseConflictError, StoreError
+from oksoko.store import LeaseConflictError, StoreError, safe_error_detail
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
 from oksoko.ui.assets import load_asset, render_index_html
@@ -228,7 +231,7 @@ class AccessPairingManager:
                 self._code = None
                 return False
             if len(self._attempts) >= 5:
-                raise RequestError(429, "error.rejected")
+                raise RequestError(429, "error.pair_limited")
             self._attempts.append(now)
             candidate = code.upper() if len(code) in (8, 9) and code.isascii() else "---------"
             if len(candidate) == 8:
@@ -287,9 +290,18 @@ class _PanelSessions:
                     break
         self._sessions = loaded
 
-    def _save(self) -> None:
+    def _sync_parent(self) -> None:
+        assert self._path is not None
+        if os.name == "posix":
+            fd = os.open(self._path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    def _save(self) -> bool:
         if self._path is None:
-            return
+            return True
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
@@ -304,15 +316,19 @@ class _PanelSessions:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as handle:
                     json.dump(payload, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 os.replace(tmp_name, self._path)
+                self._sync_parent()
             except BaseException:
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
                 raise
+            return True
         except OSError:
-            pass
+            return False
 
     def issue(self, origin: str) -> tuple[str, str]:
         key, csrf = secrets.token_hex(32), secrets.token_hex(32)
@@ -344,7 +360,16 @@ class _PanelSessions:
             session = self._sessions.get(digest)
             if session is not None and session[0] == origin:
                 del self._sessions[digest]
-                self._save()
+                if not self._save():
+                    # Removing the whole persisted file is a fail-closed fallback: an
+                    # older session snapshot must not become valid after restart.
+                    if self._path is not None:
+                        try:
+                            self._path.unlink(missing_ok=True)
+                            self._sync_parent()
+                        except OSError:
+                            self._sessions[digest] = session
+                            raise RequestError(503, "error.logout_save") from None
 
 
 def validate_remote_origin(value: object) -> tuple[str, str]:
@@ -407,19 +432,105 @@ def _project_providers(project: ProjectRecord) -> list[str]:
     return [provider for provider in project.allowed_providers if _text(provider) == provider]
 
 
-def _task_payload(task: TaskRecord) -> dict[str, Any]:
+def _next_action(reason: Any, installed: Any, authenticated: Any) -> str:
+    if installed is False:
+        return "install"
+    if authenticated is False or reason in {"sign_in_required", "paid_session"}:
+        return "signin"
+    if reason in {"billing_unverified", "billing_ack_required"}:
+        return "confirm_billing"
+    if reason in {"routing_policy", "not_allowed", "project_excluded", "account_excluded"}:
+        return "allow_routing"
+    if reason in {"quota_unknown", "quota_stale", "quota_exhausted", "quota_below_threshold", "quota_reserved",
+                  "provider_offline"}:
+        return "refresh_quota"
+    if reason in {"verification_stale", "verification_failed", "verification_timeout", "unchecked"}:
+        return "verify"
+    return "none"
+
+
+_AGENT_REASON_KEYS = {
+    "install": "install", "signin": "signin", "verify": "verify",
+    "confirm_billing": "billing", "allow_routing": "routing",
+    "refresh_quota": "quota", "none": "ready",
+}
+
+
+def _agent_reason_text(lang: str, kind: str, reason: str | None, action: str,
+                       usable: float | None = None, threshold: float | None = None) -> str:
+    if reason == "paid_session":
+        return translate(lang, "signin.paid_session")
+    if reason == "settings_override":
+        return translate(lang, "agent.reason.settings_override")
+    if reason == "api_key_required":
+        return translate(lang, "agent.reason.api_key_required")
+    if action == "install":
+        return translate(lang, "agent.reason.install")
+    if action == "verify" and reason in {"billing_unverified", "billing_ack_required"}:
+        return translate(lang, "agent.reason.billing_verify")
+    if (kind == "aider" and reason == "discovery_only"
+            or action == "signin" and kind in {"opencode", "qwen", "gemini", "aider"}):
+        return translate(lang, "agent.help." + kind)
+    if reason in {"verification_failed", "verification_timeout", "sign_in_required"}:
+        return translate(lang, "signin." + reason)
+    if reason in {"quota_unknown", "quota_stale", "quota_exhausted", "quota_reserved",
+                  "quota_below_threshold", "explicit_only", "unsupported_capability", "disabled",
+                  "provider_offline", "discovery_only", "unknown_profile", "provider_unavailable",
+                  "account_excluded", "routing_policy"}:
+        return translate(lang, "agent.reason." + reason, usable=f"{usable:g}" if usable is not None else "",
+                         threshold=f"{threshold:g}" if threshold is not None else "")
+    return translate(lang, "agent.reason." + _AGENT_REASON_KEYS[action if action != "none" or not reason else "verify"])
+
+
+def _task_payload(task: TaskRecord, lang: str = "en") -> dict[str, Any]:
+    detail = safe_error_detail(task.error_kind.value, task.error_message)
+    if (task.assigned_provider == "grok" and task.permission_scope == PermissionScope.CHAT_ONLY
+            and detail == "process_error (phase=isolation, reason=isolation_required)"):
+        detail = translate(lang, "agent.grok_chat_only")
     return {
         "id": task.task_id,
         "status": task.status.value,
         "title": _text(task.description),
         "result": _text(task.result_summary, 8_000),
         "error": _text(task.error_message, 1_000),
+        "error_detail": detail,
         "provider": _text(task.assigned_provider),
         "scope": task.permission_scope.value,
         "role": task.role.value,
         "updated_at": task.updated_at,
         "next_retry_at": task.next_retry_at,
     }
+
+
+def _present_error_detail(lang: str, detail: str) -> str:
+    for key in ("status.paused_quota", "setup.status.sign_in"):
+        if detail == translate("en", key):
+            return translate(lang, key)
+    if match := re.fullmatch(r"\w+ \(phase=(\w+), reason=(\w+)\)", detail):
+        if diagnostic := curated_prelaunch_diagnostic(*match.groups()):
+            return translate(lang, "error.admission_" + diagnostic[1])
+    for key in ("error.admission_no_agent", "error.admission_worker"):
+        prefix = translate("en", key)
+        if detail.startswith(prefix + (" " if key == "error.admission_no_agent" else ": ")):
+            return translate(lang, key) + detail[len(prefix):]
+    return translate_service_text(lang, detail)
+
+
+def _present_telegram_service(lang: str, payload: dict[str, Any]) -> dict[str, Any]:
+    detail = payload.get("detail")
+    return {**payload, "detail": translate_telegram_service(lang, detail)}
+
+
+def _safe_error_detail(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    reason = redact_secrets(value).replace("\r", " ").replace("\n", " ").strip()
+    if not reason or len(reason) > 300 or any(ord(char) < 32 for char in reason):
+        return None
+    # These fields contain classified reason codes. Arbitrary provider output is not a detail.
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,79}", reason):
+        return None
+    return reason
 
 
 def _project_settings(project: ProjectRecord) -> dict[str, Any]:
@@ -502,11 +613,13 @@ def _preview_lines(head: bytes, size: int) -> dict[str, Any]:
 
 def deliverable_preview_payload(item: dict[str, Any]) -> dict[str, Any]:
     """Shared bounded patch preview for Panel and CLI review."""
+    unrelated = item["unrelated_changed_files"]
     return {
         "project_id": item["project_id"], "task_id": _text(item["task_id"]),
         "manifest_sha256": item["manifest_sha256"], "patch_sha256": item["patch_sha256"],
         "size_bytes": item["size_bytes"], "limit_bytes": PREVIEW_BYTES, "limit_lines": PREVIEW_LINES,
         "proof": item["proof"],
+        "unrelated_changed_files": [_text(path, 4096) for path in unrelated] if unrelated is not None else None,
         **_preview_lines(item["head"], item["size_bytes"]),
     }
 
@@ -651,7 +764,7 @@ class PanelJobs:
         jobs = [job for job in submissions if job["id"] not in admitted]
         finished = []
         for task in tasks.values():
-            job = _task_payload(task)
+            job = _task_payload(task, lang)
             if task.mode == Mode.TEAM and task.parent_task_id is None:
                 job["who_did_the_work"] = team_work_summary(store, task)
             (jobs if task.status in OPEN_STATUSES else finished).append(job)
@@ -671,7 +784,7 @@ class PanelJobs:
 
     def quota_state(
         self, project: ProjectRecord | None = None, *, refresh: bool = False, expert: bool = False,
-        provider_names: list[str] | None = None,
+        provider_names: list[str] | None = None, billing_evidence: dict[str, BillingEvidence] | None = None,
     ) -> dict[str, Any]:
         providers = provider_names if provider_names is not None else (
             _project_providers(project) if project else work_providers(self.engine)
@@ -680,7 +793,7 @@ class PanelJobs:
             if not self.quota_refresh.acquire(blocking=False):
                 raise RequestError(409, "error.quota_busy")
             try:
-                self.engine.refresh_quotas(providers)
+                self.engine.refresh_quotas(providers, refresh_shared_seats=True)
             finally:
                 self.quota_refresh.release()
         observations = self.engine.store.list_quota_snapshots()
@@ -706,27 +819,50 @@ class PanelJobs:
                       for name in sorted(set(providers) - snapshots.keys()))
         result = {"quotas": quotas, "clock_skew_suspected": skew}
         if expert:
-            result["expert"] = self._expert_state(project, providers, {**observations, **snapshots}, now)
+            result["expert"] = self._expert_state(project, providers, {**observations, **snapshots}, now,
+                                                  billing_evidence=billing_evidence)
         return result
 
     def _expert_state(
         self, project: ProjectRecord | None, providers: list[str],
         snapshots: dict[str, QuotaSnapshot], now: datetime,
+        *, billing_evidence: dict[str, BillingEvidence] | None = None,
     ) -> dict[str, Any]:
         engine = self.engine
-        policy = RoutingPolicy(project.routing_policy if project else engine.config.routing_policy)
+        config = engine.refresh_config()
+        policy = RoutingPolicy(project.routing_policy if project else config.routing_policy)
         enabled = engine._enabled_adapter_names()
         pools = engine._quota_pools_map()
         families = engine._agent_families_map()
-        decision = engine._route(
-            initial_selection=True, snapshots=snapshots, allowed_providers=providers,
-            available_adapters=enabled, enabled_adapters=enabled,
-            capabilities_map=engine._capabilities_map(), quota_pools=pools, policy=policy,
-            project_reserves=project.quota_reserves if project else engine.config.quota_reserves,
-            required_capabilities=engine._required_capabilities_for(
+        route_options = {
+            "snapshots": snapshots, "available_adapters": enabled, "enabled_adapters": enabled,
+            "refresh_shared_seats": False, "now": now,
+            "capabilities_map": engine._capabilities_map(), "quota_pools": pools, "policy": policy,
+            "project_reserves": project.quota_reserves if project else config.quota_reserves,
+            "required_capabilities": engine._required_capabilities_for(
                 Role.DIRECTOR, PermissionScope.READ_ONLY if project else PermissionScope.CHAT_ONLY,
             ),
+        }
+        if billing_evidence is not None:
+            route_options["billing_evidence"] = {**billing_evidence, **engine._billing_observations}
+        decision = engine._route(
+            initial_selection=True, include_excluded_candidates=billing_evidence is not None, **route_options,
+            allowed_providers=project.allowed_providers if project else config.allowed_providers,
         )
+        card_details = {}
+        if billing_evidence is not None:
+            candidates = {item["provider"]: item for item in decision.candidates}
+            explicit_telemetry = [name for name, item in candidates.items()
+                                  if item["status"] == "explicit_only" and engine._no_percentage_telemetry(name)]
+            if explicit_telemetry:
+                explicit = engine._route(explicit_provider=True, allowed_providers=explicit_telemetry, **route_options)
+                candidates.update({item["provider"]: {**item, "explicit_only": True} for item in explicit.candidates})
+            card_details = {
+                "quota_candidates": {name: {key: candidate.get(key) for key in
+                                            ("eligible", "status", "usable_pct", "explicit_only")}
+                                     for name, candidate in candidates.items()},
+                "hard_quota_threshold_pct": config.hard_quota_threshold_pct,
+            }
         pool_summaries = engine.router.summarize_quota_pools(
             providers=providers, snapshots=snapshots, quota_pools=pools,
             agent_families=families, now=now,
@@ -747,6 +883,7 @@ class PanelJobs:
         return {
             "eligible_agents": [_text(item["provider"]) for item in decision.candidates if item["eligible"]],
             "routing_policy": policy.value,
+            **card_details,
             "codex_quota_conflict": any(pool.get("observation_conflict") for pool in pool_summaries.values()),
             "quota_pools": [{"name": _text(name), "windows": windows} for name, windows in windows_by_pool.items()],
         }
@@ -829,10 +966,13 @@ def _validate_runtime_settings_patch(data: dict[str, Any]) -> dict[str, Any]:
         elif key == "quota_reserves":
             if type(value) is not dict:
                 raise RequestError(400, "error.json")
-            reserves: dict[str, float] = {}
+            reserves: dict[str, float | None] = {}
             for name, pct in value.items():
                 if type(name) is not str or not ADAPTER_NAME_RE.fullmatch(name):
                     raise RequestError(400, "error.json")
+                if pct is None:
+                    reserves[name] = None
+                    continue
                 if type(pct) not in (int, float) or not (0 <= pct <= 100):
                     raise RequestError(400, "error.json")
                 reserves[name] = float(pct)
@@ -974,6 +1114,22 @@ class PanelServer(http.server.ThreadingHTTPServer):
 
     def process_request(self, request, client_address) -> None:
         if not self.slots.acquire(blocking=False):
+            language = "en"
+            try:
+                peek = request.recv(2048, socket.MSG_PEEK)
+                if b"accept-language: tr" in peek.lower():
+                    language = "tr"
+            except OSError:
+                pass
+            message = translate(language, "error.panel_busy")
+            body = json.dumps({"error": message, "code": "busy"}).encode("utf-8")
+            response = (b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json; charset=utf-8\r\n"
+                        b"Retry-After: 2\r\nConnection: close\r\nCache-Control: no-store\r\nContent-Length: "
+                        + str(len(body)).encode("ascii") + b"\r\n\r\n" + body)
+            try:
+                request.sendall(response)
+            except OSError:
+                pass
             self.shutdown_request(request)
             return
         try:
@@ -1041,6 +1197,10 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if allow := getattr(self, "_allow_header", None):
+            self.send_header("Allow", allow)
+        if retry := getattr(self, "_retry_after", None):
+            self.send_header("Retry-After", str(retry))
         if filename := getattr(self, "_download_name", None):
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         if cookie := getattr(self, "_set_cookie", None):
@@ -1146,6 +1306,21 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(404, "error.project_removed")
         return project
 
+    def _project_routing_configurable(self, project: ProjectRecord) -> bool:
+        engine = self.server.jobs.engine
+        folders = self.server.onboarding.folders
+        if engine.store._read_only or folders is None:
+            return False
+        try:
+            folder = Path(project.canonical_path).relative_to(folders.root.resolve())
+            binding = folders.bind(folder.as_posix())
+            path = (folders.root / binding["path"]).resolve()
+            existing = engine.store.get_project_by_path(path)
+            return bool(existing and existing.project_id == project.project_id
+                        and not engine.project_overlaps_installed_source(path))
+        except (FolderError, GitError, OSError, PolicyViolationError, StoreError, ValueError):
+            return False
+
     def _deliverables_api(self, project: ProjectRecord, task_id: str | None) -> dict[str, Any]:
         engine = self.server.jobs.engine
         project_path = Path(project.canonical_path)
@@ -1156,6 +1331,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 )
                 deliverables = [_deliverable_payload(item) for item in items]
                 for item in deliverables:
+                    task = engine.store.get_task(item["task_id"], project_id=project.project_id)
+                    if task is not None:
+                        item["title"] = _text(task.description)
                     if item["verified"]:
                         item["applied"] = _delivery_applied(engine, project, item)
                 return {"project_id": project.project_id, "deliverables": deliverables}
@@ -1165,6 +1343,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         except (GitError, OSError, ValueError) as exc:
             raise RequestError(409, "error.deliverable_unverified") from exc
         payload = _deliverable_payload(item)
+        task = engine.store.get_task(payload["task_id"], project_id=project.project_id)
+        if task is not None:
+            payload["title"] = _text(task.description)
         if payload["verified"]:
             payload["applied"] = _delivery_applied(engine, project, payload)
         return {"project_id": project.project_id, **payload, "proof": item["proof"]}
@@ -1174,6 +1355,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         try:
             item = engine.read_deliverable_patch(
                 Path(project.canonical_path), task_id, limit=PREVIEW_BYTES, expected_project_id=project.project_id,
+                include_checkout_changes=True,
             )
         except (StoreError, PolicyViolationError) as exc:
             raise RequestError(404, "error.deliverable_missing") from exc
@@ -1467,7 +1649,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self._method("POST")
             data = self._control_body({"code": str}, {"session": bool})
             if not self.server.pairing.exchange(data["code"]):
-                raise RequestError(401, "error.access_required")
+                raise RequestError(401, "error.pair_invalid")
             payload = {"access_key": self.server.token}
             if data.get("session"):
                 payload["csrf_token"] = self._issue_session()
@@ -1490,27 +1672,88 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self._session_cookie("", 0)
             self._json(200, {"logged_out": True})
 
-    def _signin_api(self, path: str) -> tuple[int, dict[str, Any]]:
+    def _signin_api(self, path: str, *, include_outcome: bool = True) -> tuple[int, dict[str, Any]]:
         flows = self.server.auth_flows
+        def present(payload: dict[str, Any]) -> dict[str, Any]:
+            if not include_outcome:
+                return payload
+            result = self._signin_result(flows.result(payload), self._requested_language())
+            return {**payload, "result": result}
         if path == SIGNIN_PATH:
             self._method("POST")
             data = self._control_body({"provider": str}, {"profile": str})
-            return 202, flows.start(data["provider"], data.get("profile"))
+            payload = flows.start(data["provider"], data.get("profile"))
+            return 202, present(payload)
         match = SIGNIN_FLOW_PATH.fullmatch(path)
         if match is None or not FLOW_ID.fullmatch(match[1]):
             raise RequestError(404, "error.page_missing")
         if match[2]:
             self._method("POST")
-            return 200, flows.submit_code(match[1], self._control_body({"code": str})["code"])
+            payload = flows.submit_code(match[1], self._control_body({"code": str})["code"])
+            return 200, present(payload)
         if self.command == "DELETE":
             self._control_body({})
-            return 200, flows.cancel(match[1])
+            payload = flows.cancel(match[1])
+            return 200, present(payload)
         self._method("GET")
         self._control_body({})
-        return 200, flows.status(match[1])
+        payload = flows.status(match[1])
+        return 200, present(payload)
 
-    def _doctor_api(self, engine: OksokoEngine) -> dict[str, Any]:
-        status = self.server.onboarding.status(include_discovery=True)
+    @staticmethod
+    def _signin_result(payload: dict[str, Any], lang: str) -> dict[str, Any]:
+        if payload.get("state") == "pending":
+            signed_in = admitted = False
+            code = "pending"
+        else:
+            signed_in = payload.get("signed_in") is True
+            admitted = payload.get("admitted") is True
+            code = payload.get("code") or (
+                "flow_expired" if payload.get("state") == "expired" else
+                "signin_failed" if not signed_in else "billing_unverified"
+            )
+        key = "signin." + (code if code in {"pending", "verified", "sign_in_required", "billing_unverified",
+                                            "paid_session", "routing_policy", "verification_failed",
+                                            "verification_timeout", "signin_failed", "unknown_profile", "not_allowed",
+                                            "flow_expired"}
+                            else "signin_failed")
+        return {"signed_in": signed_in, "admitted": admitted, "code": code, "message": translate(lang, key)}
+
+    @staticmethod
+    def _localized_verify(payload: dict[str, Any], lang: str) -> dict[str, Any]:
+        results = []
+        for item in payload.get("providers", []):
+            reason = item.get("reason")
+            action = _next_action(reason, item.get("installed"), item.get("authenticated"))
+            code = reason
+            if code is None and item.get("admitted") is True:
+                code = "not_allowed" if item.get("routing_allowed") is False else "verified"
+                action = _next_action(code, True, None)
+            key = "signin." + (code if code in {
+                "verified", "sign_in_required", "billing_unverified", "paid_session", "routing_policy",
+                "verification_failed", "verification_timeout", "unknown_profile", "not_allowed",
+            } else "verification_failed")
+            kind = item.get("agent")
+            message = (_agent_reason_text(lang, kind, reason, action)
+                       if action in {"install", "signin"} else translate(lang, key))
+            results.append({**item, "next_action": action, "message": message})
+        return {**payload, "providers": results}
+
+    def _refresh_verified_quotas(self, results: list[dict[str, Any]]) -> None:
+        jobs = self.server.jobs
+        names = [item["name"] for item in results if item.get("admitted") and item.get("routing_allowed")]
+        if not names or jobs.engine.store._read_only:
+            return
+        with jobs.quota_refresh:
+            jobs.engine.refresh_quotas(names, refresh_shared_seats=True)
+
+    def _doctor_api(self, engine: OksokoEngine, lang: str = DEFAULT_LANGUAGE) -> dict[str, Any]:
+        query = self._query("project_id")
+        project = self._project(query["project_id"]) if "project_id" in query else None
+        with self.server._config_lock:
+            engine.refresh_config()
+            engine.registry.discover_optional_clis()
+        status = self.server.onboarding.status(include_discovery=True, project=project)
         setup = status["setup_check"]
         tools = dict(setup["tools"])
         for name, item in status["optional_provider_discovery"]["providers"].items():
@@ -1518,13 +1761,21 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         for name in INSTALL_PAGES.keys() - tools.keys():
             executable = find_executable_on_path(name)
             tools[name] = {"status": "found" if executable else "missing", "path": executable}
+        providers = [{key: item.get(key) for key in ("name", "installed", "authenticated", "reason")}
+                     for item in status["providers"]]
+        cards = self._agent_status(engine, project, lang, onboarding=status)["agents"]
+        provider_guidance = [
+            {"name": card["id"], "reason": card["reason"], "next_action": card["next_action"],
+             "message": card["blockers"][0]["text"] if card["blockers"] else translate(lang, "agent.reason.ready")}
+            for card in cards
+        ]
         return redact_data({
             "ok": True,
             "host": {**get_platform().info(), **setup["platform"]},
             "tools": tools,
             "store": {"read_only": engine.store._read_only, "workspaces": len(status["workspaces"])},
-            "providers": [{key: item.get(key) for key in ("name", "installed", "authenticated", "reason")}
-                          for item in status["providers"]],
+            "providers": providers,
+            "provider_guidance": provider_guidance,
         })
 
     def _adapter_config_api(self, engine: OksokoEngine) -> dict[str, Any]:
@@ -1602,6 +1853,133 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self.server.onboarding.forget_verification(name)
         return {"provider": provider, **settings}
 
+    def _agent_status(
+        self, engine: OksokoEngine, project: ProjectRecord | None, lang: str,
+        *, onboarding: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self.server._config_lock:
+            engine.refresh_config()
+            if onboarding is None:
+                engine.registry.discover_optional_clis()
+            config = load_global_config(engine.paths)
+        onboarding = onboarding or self.server.onboarding.status(include_discovery=True, project=project)
+        checks = {item["name"]: item for item in onboarding["providers"]}
+        setup = self.server.setup_wizard.status(onboarding_status=onboarding)
+        cards = setup["providers"]
+        optional = {item["id"]: item["installed"] for item in setup["optional_providers"]}
+        native_names = {card["id"] for card in cards}
+        for name in dict.fromkeys((*INSTALL_PAGES, *API_ADAPTERS, *config.auth_profiles)):
+            if name in native_names or name == "ollama":
+                continue
+            check = checks.get(name, {})
+            kind = config.auth_profiles.get(name, {}).get("provider", name)
+            adapter = engine.registry.get(name)
+            detected = optional.get(kind, False) or check.get("installed") is True
+            if name in API_ADAPTERS and type(adapter) is API_ADAPTERS[name]:
+                detected = detected or adapter.is_installed()
+            elif name in INSTALL_PAGES and not detected and check.get("installed") is not False:
+                is_installed = getattr(adapter, "is_installed", None)
+                detected = is_installed() if is_installed is not None else bool(find_executable_on_path(kind))
+            auth = check.get("authenticated")
+            ready = check.get("admitted", False) and check.get("allowed", False)
+            state = ("missing" if not detected else "sign_in" if auth is False else
+                     "ready" if ready else "blocked" if check.get("admitted") else "unchecked")
+            cards.append({"id": name, "kind": kind, "detected": detected, "authenticated": auth,
+                          "ready": ready, "state": state,
+                          "checkable": adapter is not None and check.get("reason") not in {
+                              "unknown_profile", "disabled", "discovery_only",
+                          }})
+        names = [card["id"] for card in cards]
+        billing_evidence = self.server.onboarding.routing_evidence(names, config.billing_acks)
+        quotas = self.server.jobs.quota_state(project, expert=True, provider_names=names,
+                                             billing_evidence=billing_evidence)
+        quota_rows = quotas["quotas"]
+        expert = quotas["expert"]
+        candidates = expert["quota_candidates"]
+        threshold = expert["hard_quota_threshold_pct"]
+        quota_by_name = {item["name"]: item for item in quota_rows}
+
+        def _quota_for(agent_name: str) -> dict[str, Any] | None:
+            direct = quota_by_name.get(agent_name)
+            if direct is not None:
+                return direct
+            prefix = f"{agent_name} · "
+            matches = [item for item in quota_rows if str(item.get("name", "")).startswith(prefix)]
+            if not matches:
+                return None
+            numeric = [
+                item for item in matches
+                if isinstance(item.get("remaining_pct"), (int, float)) and not isinstance(item.get("remaining_pct"), bool)
+            ]
+            if numeric:
+                return min(numeric, key=lambda item: float(item["remaining_pct"]))
+            return matches[0]
+
+        agents = []
+        for card in cards:
+            name = card["id"]
+            check = checks.get(name, {})
+            binding = self.server.onboarding.verified_billing_binding(name)
+            allowed = check.get("allowed", False)
+            if project is not None:
+                allowed = name in project.allowed_providers
+            quota = _quota_for(name)
+            reason = check.get("reason")
+            candidate = candidates.get(name, {})
+            usable = candidate.get("usable_pct")
+            route_status = candidate.get("status")
+            quota_status = quota["status"] if quota else "unknown"
+            quota_reason = {
+                "hard_quota_threshold": "quota_below_threshold",
+                "shared_pool_exhausted": "quota_exhausted",
+                "reserved_for_critical": "quota_reserved",
+                "auth_required": "sign_in_required",
+                "offline": "provider_offline",
+                "policy_excluded": "routing_policy",
+                "hard_quota_unknown": "quota_stale" if quota_status == "stale" else "quota_unknown",
+            }.get(route_status)
+            telemetry_exception = (route_status == "hard_quota_unknown"
+                                   and candidate.get("explicit_only") and engine._no_percentage_telemetry(name))
+            if not allowed and reason is None:
+                reason = "project_excluded" if project is not None else "not_allowed"
+            route_eligible = bool(candidate.get("eligible") or telemetry_exception)
+            if reason is None and not route_eligible:
+                reason = quota_reason or route_status or "provider_unavailable"
+            if not card.get("detected"):
+                reason = "api_key_required" if name in API_ADAPTERS else "provider_unavailable"
+            elif reason == "billing_unverified" and check.get("installed") is None:
+                reason = "unchecked"
+            action = "none" if reason == "api_key_required" else _next_action(
+                reason, card.get("detected"), check.get("authenticated"))
+            if action == "confirm_billing" and binding is None:
+                action = "verify"
+            routable = bool(card.get("detected") and check.get("admitted") and allowed and route_eligible)
+            blockers = [] if routable else [{
+                "code": reason or action,
+                "text": _agent_reason_text(lang, card["kind"], reason, action, usable, threshold),
+            }]
+            agents.append({
+                **card, "id": _text(name), "kind": _text(card["kind"]),
+                "allowed": allowed, "reason": reason,
+                "admitted": check.get("admitted", False),
+                "quota": {**quota, "usable_pct": usable, "hard_threshold_pct": threshold,
+                          "telemetry_exception": telemetry_exception} if quota else None,
+                "blockers": blockers, "next_action": action, "routable": routable,
+                "explicit_only": bool(candidate.get("explicit_only")),
+                **({"chat_only_note": translate(lang, "agent.grok_chat_only")} if card["kind"] == "grok" else {}),
+                "can_acknowledge_billing": binding is not None, "billing_binding": binding,
+                "billing_acknowledged": name in config.billing_acks,
+                "removable": name in config.auth_profiles,
+                "label": _text(config.auth_profiles.get(name, {}).get("label")),
+                "configurable": name in API_ADAPTERS,
+                "enabled": name not in config.disabled_adapters,
+                "install": (self.server.provider_installer.status(card["kind"])
+                            if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
+            })
+        return {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"],
+                "ollama_install": self.server.provider_installer.status("ollama"),
+                "ollama_installed": bool(find_executable_on_path("ollama"))}
+
     def _agents_api(self, path: str, engine: OksokoEngine) -> tuple[int, dict[str, Any]]:
         if path == SIGNIN_PATH:
             with self.server._config_lock:
@@ -1613,82 +1991,20 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/agents/status":
             self._method("GET")
             self._control_body({})
-            with self.server._config_lock:
-                engine.registry.discover_optional_clis()
-                config = load_global_config(engine.paths)
-            onboarding = self.server.onboarding.status(include_discovery=True)
-            checks = {item["name"]: item for item in onboarding["providers"]}
-            setup = self.server.setup_wizard.status(onboarding_status=onboarding)
-            cards = setup["providers"]
-            optional = {item["id"]: item["installed"] for item in setup["optional_providers"]}
-            native_names = {card["id"] for card in cards}
-            for name in dict.fromkeys((*INSTALL_PAGES, *API_ADAPTERS, *config.auth_profiles)):
-                if name in native_names or name == "ollama":
-                    continue
-                check = checks.get(name, {})
-                kind = config.auth_profiles.get(name, {}).get("provider", name)
-                adapter = engine.registry.get(name)
-                detected = optional.get(kind, False) or check.get("installed") is True
-                if name in API_ADAPTERS and type(adapter) is API_ADAPTERS[name]:
-                    detected = detected or adapter.is_installed()
-                elif name in INSTALL_PAGES and adapter is not None:
-                    detected = True
-                auth = check.get("authenticated")
-                ready = check.get("admitted", False) and check.get("allowed", False)
-                state = ("missing" if not detected else "sign_in" if auth is False else
-                         "ready" if ready else "blocked" if check.get("admitted") else "unchecked")
-                cards.append({"id": name, "kind": kind, "detected": detected, "authenticated": auth,
-                              "ready": ready, "state": state,
-                              "checkable": adapter is not None and check.get("reason") not in {
-                                  "unknown_profile", "disabled", "discovery_only",
-                              }})
-            quotas = self.server.jobs.quota_state(provider_names=[card["id"] for card in cards])
-            quota_rows = quotas["quotas"]
-            quota_by_name = {item["name"]: item for item in quota_rows}
-
-            def _quota_for(agent_name: str) -> dict[str, Any] | None:
-                direct = quota_by_name.get(agent_name)
-                if direct is not None:
-                    return direct
-                prefix = f"{agent_name} · "
-                matches = [item for item in quota_rows if str(item.get("name", "")).startswith(prefix)]
-                if not matches:
-                    return None
-                numeric = [
-                    item for item in matches
-                    if isinstance(item.get("remaining_pct"), (int, float)) and not isinstance(item.get("remaining_pct"), bool)
-                ]
-                if numeric:
-                    return min(numeric, key=lambda item: float(item["remaining_pct"]))
-                return matches[0]
-
-            agents = []
-            for card in cards:
-                name = card["id"]
-                check = checks.get(name, {})
-                binding = self.server.onboarding.verified_billing_binding(name)
-                agents.append({
-                    **card, "id": _text(name), "kind": _text(card["kind"]),
-                    "allowed": check.get("allowed", False), "reason": check.get("reason"),
-                    "admitted": check.get("admitted", False), "quota": _quota_for(name),
-                    "can_acknowledge_billing": binding is not None, "billing_binding": binding,
-                    "billing_acknowledged": name in config.billing_acks,
-                    "removable": name in config.auth_profiles,
-                    "label": _text(config.auth_profiles.get(name, {}).get("label")),
-                    "configurable": name in API_ADAPTERS,
-                    "enabled": name not in config.disabled_adapters,
-                    "install": (self.server.provider_installer.status(card["kind"])
-                                if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
-                })
-            return 200, {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"],
-                         "ollama_install": self.server.provider_installer.status("ollama")}
+            query = self._query("project_id")
+            project = self._project(query["project_id"]) if "project_id" in query else None
+            return 200, self._agent_status(engine, project, self._requested_language())
         if install := AGENT_INSTALL_PATH.fullmatch(path):
             installer = self.server.provider_installer
             if self.command == "GET":
                 self._control_body({})
                 return 200, installer.status(install[1])
             self._method("POST")
-            data = self._control_body({"confirmed": bool})
+            data = self._control_body({}, {"confirmed": bool, "recheck": bool})
+            if data == {"recheck": True}:
+                return 200, installer.recheck(install[1])
+            if data.keys() != {"confirmed"}:
+                raise RequestError(400, "error.json")
             return 202, installer.start(install[1], confirmed=data["confirmed"])
         if toggle := AGENT_TOGGLE_PATH.fullmatch(path):
             self._method("POST")
@@ -1718,15 +2034,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 return replace(current, disabled_adapters=sorted(disabled))
 
             with self.server._config_lock:
-                updated = update_global_config(engine.paths, toggle_agent)
-                engine.config = updated
-                if getattr(engine, "router", None) is not None:
-                    engine.router.config = updated
-                if engine.registry.get(profile) is not None:
-                    if enabled:
-                        engine.registry.enable(profile)
-                    else:
-                        engine.registry.disable(profile)
+                update_global_config(engine.paths, toggle_agent)
+                engine.refresh_config()
             return 200, {"profile": profile, "enabled": enabled}
         if path == "/api/agents/billing-ack":
             self._method("POST")
@@ -1934,9 +2243,21 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return 200, service.status()
         if path == "/api/onboarding/verify" and self.command == "POST":
             data = self._read_json()
-            if self.server.token in json.dumps(data):
+            if not isinstance(data, dict) or self.server.token in json.dumps(data):
                 raise RequestError(400, "error.onboarding_request")
-            return 200, service.verify(data)
+            refresh_quota = data.pop("refresh_quota", False)
+            if not isinstance(refresh_quota, bool):
+                raise RequestError(400, "error.onboarding_request")
+            project = None
+            if "project_id" in data:
+                project_id = data.pop("project_id")
+                if not isinstance(project_id, str):
+                    raise RequestError(400, "error.invalid_project")
+                project = self._project(project_id)
+            result = service.verify(data, project=project)
+            if refresh_quota:
+                self._refresh_verified_quotas(result["providers"])
+            return 200, self._localized_verify(result, self._requested_language())
         if path == "/api/onboarding/plan" and self.command == "POST":
             return 200, {"plan": service.plan(self._read_json())}
         if path == "/api/onboarding/complete" and self.command == "POST":
@@ -2003,7 +2324,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         setup, telegram = self.server.setup_wizard, self.server.telegram_wizard
         if self.command == "GET":
             if path == "/api/setup/status":
-                return 200, setup.status()
+                return 200, self._present_setup(setup.status())
             if path == "/api/setup/telegram/status":
                 return 200, {**telegram.status(), "notice": translate(lang, "setup.telegram_notice")}
         elif self.command == "POST" and not path.endswith("/status"):
@@ -2014,7 +2335,13 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if self.server.token in json.dumps(data):
                 raise RequestError(400, "error.setup_request")
             if path == "/api/setup/providers":
-                return 200, setup.verify_providers(data)
+                payload = setup.verify_providers(data)
+                verification = self._localized_verify({"providers": payload.pop("verification", [])}, lang)["providers"]
+                self._refresh_verified_quotas(verification)
+                checks = {item["name"]: item for item in verification}
+                payload["providers"] = [{**item, **checks.get(item["id"], {})} for item in payload["providers"]]
+                payload["verification"] = verification
+                return 200, self._present_setup(payload)
             if path == "/api/setup/workspace":
                 self._require_writable_control()
                 workspace = setup.create_workspace(data)
@@ -2026,6 +2353,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 payload = telegram.check(data)
             return 200, {**payload, "notice": translate(lang, "setup.telegram_notice")}
         raise RequestError(405, "error.method")
+
+    def _present_setup(self, payload: dict[str, Any]) -> dict[str, Any]:
+        config = load_global_config(self.server.jobs.engine.paths)
+        for provider in payload["providers"]:
+            name, kind = provider["id"], provider["kind"]
+            provider["label"] = _text(config.auth_profiles.get(name, {}).get("label"))
+            if not provider["detected"] and kind in INSTALL_PAGES:
+                provider["install"] = self.server.provider_installer.status(kind)
+        return payload
 
     def _telegram_api(self, path: str, lang: str) -> tuple[int, dict[str, Any]]:
         if self.path != path:
@@ -2045,7 +2381,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             payload = {
                 "configured": bool(members), "members": members,
                 "end_to_end_encrypted": False, "notice": translate(lang, "setup.telegram_notice"),
-                "service": service.status(engine.paths),
+                "service": _present_telegram_service(lang, service.status(engine.paths)),
             }
         elif path == TELEGRAM_API + "token":
             self._method("POST")
@@ -2100,10 +2436,17 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     raise RequestError(400, "error.json")
                 payload = {"start": service.start, "stop": service.stop, "restart": service.restart}[action](engine.paths)
+                if action in {"start", "restart"} and not payload.get("active"):
+                    status = 503
+                    payload = {**payload, "error": translate(lang, "error.telegram_start")}
+            payload = _present_telegram_service(lang, payload)
+            if status == 503 and payload["detail"] != payload["error"]:
+                payload["error"] += " " + payload["detail"]
         else:
             raise RequestError(404, "error.page_missing")
         if status >= 400 and "message" in payload:
-            payload = {**payload, "error": payload["message"]}
+            message = payload.get("error") or translate(lang, "error.telegram_action")
+            payload = {**payload, "error": message, "message": message}
         elif status == 404:
             payload = {**payload, "error": translate(lang, "error.page_missing")}
         return status, redact_data(payload)
@@ -2153,7 +2496,14 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         operation = match[2]
         self._method("GET" if operation == "guardian" else "POST")
         if operation == "guardian":
-            return engine.guardian_check(root)
+            report = engine.guardian_check(root)
+            lang = self._requested_language()
+            for finding in report["findings"]:
+                if finding["kind"] == "blocked":
+                    finding["message"] = translate(lang, "guardian.finding.blocked")
+                if detail := finding.get("error_detail"):
+                    finding["error_detail"] = _present_error_detail(lang, detail)
+            return report
         if operation == "route-explain":
             data = self._control_body({}, {
                 "mode": str, "scope": str, "routing_policy": str, "model": str, "effort": str, "prompt": str,
@@ -2269,6 +2619,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             jobs = [payload["job"]]
         for job in jobs:
             error = job.get("error")
+            detail = job.setdefault("error_detail", _safe_error_detail(error))
+            if detail:
+                job["error_detail"] = _present_error_detail(lang, detail)
             if error:
                 job["error"] = translate_service_text(lang, error)
             for field in ("steps", "verification"):
@@ -2280,7 +2633,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(400, "error.rejected")
         if self.command == "GET":
             self._control_body({})
-            return 200, _runtime_settings_payload(engine.config)
+            return 200, _runtime_settings_payload(engine.refresh_config())
         if self.command != "POST":
             raise RequestError(405, "error.method")
         engine.require_control_context()
@@ -2299,17 +2652,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return replace(current, **updates)
 
         with self.server._config_lock:
-            updated = update_global_config(engine.paths, patch_settings)
-            engine.config = updated
-            if getattr(engine, "router", None) is not None:
-                engine.router.config = updated
-            if "disabled_adapters" in updates:
-                disabled = set(updated.disabled_adapters)
-                for name in engine.registry.names():
-                    if name in disabled:
-                        engine.registry.disable(name)
-                    else:
-                        engine.registry.enable(name)
+            update_global_config(engine.paths, patch_settings)
+            updated = engine.refresh_config()
         return 200, _runtime_settings_payload(updated)
 
     def _integrations_api(self, path: str) -> dict:
@@ -2450,14 +2794,14 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 return
             task_control = TASK_CONTROL_PATH.fullmatch(path)
             if task_control or path.startswith("/api/agents/") or path == DOCTOR_PATH:
-                if self.path != path:
+                if self.path != path and path not in {"/api/agents/status", DOCTOR_PATH}:
                     raise RequestError(400, "error.rejected")
                 engine = self.server.jobs.engine
                 engine.require_control_context()
                 if path == DOCTOR_PATH:
                     self._method("GET")
                     self._control_body({})
-                    self._json(200, self._doctor_api(engine))
+                    self._json(200, self._doctor_api(engine, lang))
                     return
                 if engine.store._read_only and not (path == ADAPTER_CONFIG_PATH and self.command == "GET"):
                     raise RequestError(403, "error.setup_read_only")
@@ -2537,6 +2881,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/api/work" or self.path.startswith("/api/work/"):
                 status, payload = self._work_api()
             elif self.path == "/api/quota":
+                if self.command not in {"GET", "POST"}:
+                    self._allow_header = "GET, POST"
+                    raise RequestError(405, "error.quota_method")
                 project = None
                 refresh = self.command == "POST"
                 if refresh:
@@ -2556,7 +2903,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
-                     "writable": not self.server.jobs.engine.store._read_only}
+                     "writable": not self.server.jobs.engine.store._read_only,
+                     "routing_configurable": self._project_routing_configurable(project)}
                     for project in projects if not is_conversation_project(project.canonical_path, self.server.jobs.engine.paths)
                 ]}
             elif self.command == "GET" and self.path.startswith("/api/projects/"):
@@ -2571,14 +2919,38 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             status, payload = 400, {"error": translate_service_text(lang, str(exc))}
         except ConversationError as exc:
             status, payload = exc.status, {"error": translate_service_text(lang, str(exc)), "retryable": exc.retryable}
+            code = exc.code
+            if status == 503 and code in {None, "chat_attempt_failed"}:
+                code = next((key for key in ("chat_no_service", "chat_login", "chat_capacity")
+                             if str(exc) == translate("en", "error." + key)), code)
+            if code:
+                payload["code"] = code
         except RequestError as exc:
+            if exc.status == 429 and str(exc) == "error.pair_limited":
+                self._retry_after = PAIR_TTL
             status, payload = exc.status, {"error": translate(lang, str(exc), **exc.values)}
         except AuthFlowError as exc:
-            status, payload = exc.status, {"error": translate(lang, "error.rejected")}
+            messages = {
+                "This profile already has an active sign-in": "signin.busy",
+                "The sign-in concurrency limit has been reached": "signin.busy",
+                "Invalid sign-in code": "signin.code_rejected",
+                "This flow cannot accept another code": "signin.code_rejected",
+                "Could not submit the sign-in code": "signin.code_rejected",
+            }
+            key = messages.get(str(exc), "signin.cli_missing" if exc.status == 503 else "signin.signin_failed")
+            code = key.removeprefix("signin.")
+            message = translate(lang, key)
+            status, payload = exc.status, {"error": message, "code": code, "message": message,
+                                           "signed_in": False, "admitted": False}
         except PolicyViolationError:
             status, payload = 403, {"error": translate(lang, "error.rejected")}
-        except (ValueError, SecurityError):
-            status, payload = 400, {"error": translate(lang, "error.rejected")}
+        except (ValueError, SecurityError) as exc:
+            if isinstance(exc, ValueError) and str(exc).startswith(
+                ("Unknown global configuration fields:", "Unknown global configuration fields.")
+            ):
+                status, payload = 409, {"error": translate(lang, "error.config_newer"), "code": "config_newer"}
+            else:
+                status, payload = 400, {"error": translate(lang, "error.rejected")}
         except TaskTimelineNotFoundError:
             status, payload = 404, {"error": translate(lang, "error.job_missing")}
         except Exception:

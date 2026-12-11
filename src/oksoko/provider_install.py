@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from oksoko.free_tier import strip_free_tier_credentials
-from oksoko.platform import get_platform
+from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import redact_secrets
 from oksoko.setup_wizard import SetupError
 
@@ -107,6 +107,19 @@ def _install_command(provider: str, host: str) -> _InstallCommand | None:
     return None
 
 
+def _verify_provider_cli(provider: str) -> bool:
+    executable = find_executable_on_path(provider)
+    if executable is None:
+        return False
+    try:
+        result = subprocess.run([executable, "--version"], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=8, check=False, shell=False, env=strip_free_tier_credentials())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
+
+
 def _describe_plan(provider: str, host: str, command: _InstallCommand | None) -> dict[str, Any]:
     if command is None:
         return {"provider": provider, "method": "manual", "url": INSTALL_PAGES[provider]}
@@ -177,6 +190,7 @@ def _run(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
 
 @dataclass
 class _Job:
+    provider: str = ""
     state: str = "running"
     exit_code: int | None = None
     output: str = ""
@@ -210,6 +224,19 @@ class ProviderInstaller:
                 "state": job.state, "exit_code": job.exit_code, "output": job.output}
         return {**plan, **state}
 
+    def recheck(self, provider: str) -> dict[str, Any]:
+        if provider not in INSTALL_PAGES:
+            raise ProviderInstallError(404, "error.page_missing")
+        with self._lock:
+            job = self._jobs.get(provider)
+            if job is not None and job.state == "running":
+                raise ProviderInstallError(409, "error.install_busy")
+        detected = _verify_provider_cli(provider)
+        with self._lock:
+            if detected and job is not None and self._jobs.get(provider) is job:
+                job.state, job.output = "succeeded", ""
+        return {"detected": detected}
+
     def start(self, provider: str, *, confirmed: bool) -> dict[str, Any]:
         command = _install_command(provider, self._platform)
         executable = self._manager_path(command) if command is not None else None
@@ -221,7 +248,7 @@ class ProviderInstaller:
         with self._lock:
             if any(job.state == "running" for job in self._jobs.values()):
                 raise ProviderInstallError(409, "error.install_busy")
-            job = self._jobs[provider] = _Job()
+            job = self._jobs[provider] = _Job(provider=provider)
             try:
                 threading.Thread(target=self._install, args=(job, argv),
                                  name=f"oksoko-install-{provider}", daemon=True).start()
@@ -239,7 +266,11 @@ class ProviderInstaller:
             code, output = None, "Installation timed out."
         except Exception as exc:
             code, output = None, f"Installation could not start: {type(exc).__name__}"
+        verified = code == 0 and _verify_provider_cli(job.provider)
         with self._lock:
             job.exit_code = code
             job.output = redact_secrets(output.strip())[-_OUTPUT_LIMIT:]
-            job.state = "succeeded" if code == 0 else "failed"
+            # The install is complete only when the panel process can launch the CLI.
+            job.state = "succeeded" if verified else "failed"
+            if code == 0 and job.state == "failed":
+                job.output = "The installer finished, but the CLI could not be started from this panel."

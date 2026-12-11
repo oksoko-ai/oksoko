@@ -8,6 +8,7 @@ import re
 import subprocess
 import threading
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -53,6 +54,7 @@ _PRELAUNCH_DENIALS = frozenset({
     ("credits_probe", "metadata_probe_failed"),
     ("billing", "billing_denied"),
     ("model_catalog", "provider_context_changed"),
+    ("model_catalog", "model_unverified"),
     ("launch_verification", "provider_context_changed"),
     ("launch_billing", "billing_denied"),
 })
@@ -71,12 +73,60 @@ def prelaunch_denial_metadata(phase: str, reason: str) -> dict[str, Any]:
 
 _QUOTA_PATTERNS = re.compile(
     r"(?i)(rate[\s_-]?limit|quota[\s_-]?(exceeded|exhausted|reached)|usage[\s_-]?limit|"
-    r"too many requests|\b429\b|hit your limit|credit balance|resets?\s+in|limit reached)"
+    r"too many requests|\b429\b|hit your limit|credit balance|resets?\s+in|limit reached|"
+    r"spending[\s_-]+limit|run out of credits|\bHTTP(?:/\d+(?:\.\d+)?)?\s+402\b|"
+    r"\b402\s+payment required\b|\A402\Z)"
+)
+_SESSION_REFRESH_FAILURE = re.compile(
+    r"(?i)(?:failed|unable|could not) to refresh (?:the )?(?:session|(?:oauth |access )?token)"
+    r"|(?:session|(?:oauth |access )?token) refresh failed|\binvalid_grant\b"
 )
 _AUTH_PATTERNS = re.compile(
     r"(?i)(not logged in|unauthenticated|authentication (failed|required)|invalid api key|"
     r"token expired|login required|\b401\b|\b403\b|please run .*login|unauthorized)"
 )
+# Cheap byte prefilter for discarded streams: every pattern above and below, and every
+# retry hint, contains at least one of these words. Keep it a superset of them.
+_DIAGNOSTIC_HINT = re.compile(b"|".join(map(re.escape, (
+    b"limit", b"quota", b"too many requests", b"429", b"credit", b"reset", b"402", b"refresh", b"invalid_grant",
+    b"logged in", b"authenticat", b"api key", b"expired", b"login", b"401", b"403", b"unauthorized",
+    b"econn", b"etimedout", b"name resolution", b"refused", b"unreachable", b"dns lookup", b"hang up", b"handshake",
+    b"retry-after", b"retry after", b"try again in",
+))))
+
+
+# The non-ASCII characters that match an ASCII letter in a case-insensitive text pattern.
+_UNICODE_CASE = ((b"\xc4\xb0", b"i"), (b"\xc4\xb1", b"i"), (b"\xc5\xbf", b"s"), (b"\xe2\x84\xaa", b"k"))
+_WINDOW_BYTES = 1024
+_WINDOW_MARGIN = 160
+_MAX_WINDOWS = 64  # Per record, so one long record cannot displace the evidence before it.
+_WORD_BYTES = b"abcdefghijklmnopqrstuvwxyz0123456789_."
+
+
+def diagnostic_windows(record: bytes):
+    """Yield the bounded parts of a record that a terminal classifier could match."""
+    folded = record.lower()
+    if not folded.isascii():
+        for character, letter in _UNICODE_CASE:
+            folded = folded.replace(character, letter)
+    covered = windows = 0
+    for hint in _DIAGNOSTIC_HINT.finditer(folded):
+        if covered and hint.start() + _WINDOW_MARGIN <= covered:
+            continue
+        start = max(0, hint.start() - _WINDOW_MARGIN)
+        covered = hint.start() + _WINDOW_BYTES
+        window = folded[start:covered]
+        # A cut number or word must not look complete: "401234567" is not a 401.
+        if start:
+            window = window.lstrip(_WORD_BYTES)
+        if covered < len(folded):
+            window = window.rstrip(_WORD_BYTES)
+        yield window
+        windows += 1
+        if windows == _MAX_WINDOWS:
+            return
+
+
 _NETWORK_PATTERNS = re.compile(
     r"(?i)(econnrefused|econnreset|etimedout|temporary failure in name resolution|"
     r"connection refused|connection reset|network is unreachable|dns lookup failed|"
@@ -98,7 +148,7 @@ def classify_cli_error(returncode: int, stdout: str, stderr: str, timed_out: boo
     out_text = stdout.strip()
     primary = err_text if err_text else out_text
     # Check auth before quota so a 401/login prompt is never misclassified as quota.
-    if _AUTH_PATTERNS.search(primary):
+    if _AUTH_PATTERNS.search(primary) or _SESSION_REFRESH_FAILURE.search(primary):
         return ErrorKind.AUTH_REQUIRED
     if _QUOTA_PATTERNS.search(primary):
         return ErrorKind.QUOTA_EXHAUSTED
@@ -111,7 +161,7 @@ def classify_structured_error(terminal_message: str, stderr: str = "") -> ErrorK
     """Classify a structured terminal error from provider JSON, prioritizing it over benign stderr warnings."""
     msg = (terminal_message or "").strip()
     if msg:
-        if _AUTH_PATTERNS.search(msg):
+        if _AUTH_PATTERNS.search(msg) or _SESSION_REFRESH_FAILURE.search(msg):
             return ErrorKind.AUTH_REQUIRED
         if _QUOTA_PATTERNS.search(msg):
             return ErrorKind.QUOTA_EXHAUSTED
@@ -119,7 +169,7 @@ def classify_structured_error(terminal_message: str, stderr: str = "") -> ErrorK
             return ErrorKind.NETWORK_ERROR
     err = (stderr or "").strip()
     if err:
-        if _AUTH_PATTERNS.search(err):
+        if _AUTH_PATTERNS.search(err) or _SESSION_REFRESH_FAILURE.search(err):
             return ErrorKind.AUTH_REQUIRED
         if _QUOTA_PATTERNS.search(err):
             return ErrorKind.QUOTA_EXHAUSTED
@@ -480,8 +530,96 @@ class RunResult:
     raw_metadata: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class TerminalDiagnostic:
+    kind: ErrorKind
+    retry_after_seconds: int | None = None
+    refresh_failed: bool = False
+
+    @classmethod
+    def classify(cls, text: str) -> TerminalDiagnostic:
+        text = text[:65536]
+        kind = classify_structured_error(text)
+        retry = extract_retry_after_seconds(text) if kind == ErrorKind.QUOTA_EXHAUSTED else None
+        return cls(kind, retry, kind == ErrorKind.AUTH_REQUIRED and bool(_SESSION_REFRESH_FAILURE.search(text)))
+
+
+class StderrClassifier:
+    """Classify a discarded stderr stream with bounded work and memory.
+
+    The first candidates are classified while the stream drains and the last ones at the
+    end, because providers print the terminal cause last. Only classified evidence is kept.
+    """
+
+    HEAD_BYTES = 256 * 1024
+    TAIL_BYTES = 128 * 1024
+    _PRIORITY = {ErrorKind.NETWORK_ERROR: 1, ErrorKind.QUOTA_EXHAUSTED: 2, ErrorKind.AUTH_REQUIRED: 3}
+
+    def __init__(self) -> None:
+        self._diagnostic: TerminalDiagnostic | None = None
+        self._retry_hint: int | None = None
+        self._head = 0
+        self._tail: deque[bytes] = deque()
+        self._tail_bytes = 0
+
+    def feed(self, record: bytes | None) -> None:
+        for window in diagnostic_windows(record or b""):
+            if self._head + len(window) <= self.HEAD_BYTES:
+                self._head += len(window)
+                self._classify(window)
+                continue
+            self._head = self.HEAD_BYTES
+            self._tail.append(window)
+            self._tail_bytes += len(window)
+            while self._tail_bytes > self.TAIL_BYTES:
+                self._tail_bytes -= len(self._tail.popleft())
+
+    def result(self) -> TerminalDiagnostic | None:
+        while self._tail:
+            self._classify(self._tail.popleft())
+        if self._diagnostic is None:
+            return None
+        retry = self._retry_hint if self._diagnostic.kind == ErrorKind.QUOTA_EXHAUSTED else None
+        return replace(self._diagnostic, retry_after_seconds=retry)
+
+    def _classify(self, window: bytes) -> None:
+        text = window.decode("utf-8", errors="replace")
+        candidate = TerminalDiagnostic.classify(text)
+        if self._retry_hint is None:
+            # Providers can report a retry header on its own line.
+            self._retry_hint = candidate.retry_after_seconds or extract_retry_after_seconds(text)
+        priority = self._PRIORITY.get(candidate.kind, 0)
+        if priority and (self._diagnostic is None or priority > self._PRIORITY[self._diagnostic.kind]
+                         or (candidate.refresh_failed and not self._diagnostic.refresh_failed)):
+            self._diagnostic = candidate
+
+
+def classified_error_message(provider: str, kind: ErrorKind, *, refresh_failed: bool = False) -> str:
+    if kind == ErrorKind.QUOTA_EXHAUSTED:
+        return "Grok Build reported a usage or credit limit." if provider == "grok" else "Provider reported a usage limit."
+    if kind == ErrorKind.AUTH_REQUIRED:
+        if refresh_failed:
+            return "Native session refresh failed. Sign in again in the provider CLI."
+        return "Provider requires sign-in."
+    return kind.value
+
+
+def run_bounded_json(
+    runner: ProcessRunner, argv: list[str], *, on_start=None, **kwargs,
+) -> tuple[ProcessResult, TerminalDiagnostic | None]:
+    """Discard raw streams after observing stdout and classifying bounded stderr."""
+    proc = runner.run(
+        argv, on_start=on_start if on_start is not None else lambda pid: None, retain_raw_output=False, **kwargs,
+    )
+    diagnostic = None
+    if proc.stderr_error_kind is not None:
+        diagnostic = TerminalDiagnostic(proc.stderr_error_kind, proc.stderr_retry_after_seconds, proc.stderr_refresh_failed)
+    return proc, diagnostic
+
+
 def parse_json_terminal(
     proc: ProcessResult, provider: str, *, observer_factory: Callable[[], BoundedJsonObserver] | None = None,
+    stderr_diagnostic: TerminalDiagnostic | None = None,
 ) -> RunResult:
     """Use the complete document's evidence and its bounded, extracted output."""
     validation = proc.stdout_validation
@@ -500,29 +638,34 @@ def parse_json_terminal(
     metadata = dict(summary.metadata) if summary else {}
     if output and "final_message" not in metadata:
         metadata["final_message"] = output.removesuffix(OUTPUT_TRUNCATION_MARKER).strip()
-    error = classify_terminal_result(proc, terminal_error)
+    diagnostic = None
+    if not (proc.output_incomplete or proc.canceled or proc.timed_out):
+        if terminal_error and terminal_error.strip():
+            diagnostic = TerminalDiagnostic.classify(terminal_error)
+        elif terminal_error is not None:
+            diagnostic = stderr_diagnostic or TerminalDiagnostic.classify(proc.stderr)
+        elif proc.returncode != 0:
+            diagnostic = stderr_diagnostic or TerminalDiagnostic.classify(proc.stderr.strip() or proc.stdout)
+    error = diagnostic.kind if diagnostic is not None else classify_terminal_result(proc, terminal_error)
+    reason = None
     if error == ErrorKind.NONE and not completed:
         error = ErrorKind.PROCESS_ERROR
-        metadata["parse_error"] = "Missing or invalid terminal result"
-
-    retry_after = None
-    if error == ErrorKind.QUOTA_EXHAUSTED:
-        retry_after = extract_retry_after_seconds(
-            terminal_error or f"{proc.stderr}\n{output or proc.stdout}"
-        )
+        reason = "Missing or invalid terminal result"
+        metadata["parse_error"] = reason
+    elif terminal_error and terminal_error.strip() and not (proc.output_incomplete or proc.canceled or proc.timed_out):
+        reason = sanitize_persisted_text(terminal_error)
     ok = proc.returncode == 0 and error == ErrorKind.NONE
     return RunResult(
         provider=provider,
         ok=ok,
         output_text=output,
         error_kind=error,
-        error_message=None if ok else sanitize_persisted_text(
-            terminal_error or proc.stderr.strip() or output or metadata.get("parse_error")
-            or f"exit code {proc.returncode}"
+        error_message=None if ok else reason or classified_error_message(
+            provider, error, refresh_failed=diagnostic is not None and diagnostic.refresh_failed,
         ),
         returncode=proc.returncode,
         provider_session_id=summary.session_id if summary else None,
-        retry_after_seconds=retry_after,
+        retry_after_seconds=diagnostic.retry_after_seconds if diagnostic else None,
         duration_seconds=proc.duration_seconds,
         pid=proc.pid,
         log_path=proc.log_path,
@@ -535,6 +678,7 @@ def run_probe_cmd(
     context: NativeContext | None = None,
     cwd: Path | None = None,
     max_output_bytes: int = 262_144,
+    raise_on_timeout: bool = False,
 ) -> tuple[int, str, str]:
     try:
         if context is not None:
@@ -591,6 +735,8 @@ def run_probe_cmd(
             proc.wait(timeout=1.0)
         except subprocess.TimeoutExpired:
             pass
+        if raise_on_timeout:
+            raise TimeoutError("Provider metadata probe timed out") from None
         return -1, "", f"Probe command timed out after {timeout}s"
     finally:
         if proc.poll() is not None and plat.is_process_group_alive(proc.pid):
@@ -623,6 +769,7 @@ class BaseAdapter(ABC):
     default_model: str = "default"
     quota_model: QuotaModelType = QuotaModelType.SUBSCRIPTION
     uses_native_context: bool = False
+    uses_live_model_catalog: bool = False
     managed_execution_block: str | None = None
     explicit_dispatch_only: bool = False
     config_root: Path | None = None
@@ -632,11 +779,34 @@ class BaseAdapter(ABC):
         """Return supported model overrides and their effort levels without probing."""
         return ()
 
-    def validate_model_selection(self, model: str | None, effort: str | None) -> None:
+    def validate_model_selection(self, model: str | None, effort: str | None, *, probe: bool = True) -> None:
         validate_option_operand(model, "model")
         validate_option_operand(effort, "effort")
+        catalog = None
+        if probe and self.uses_live_model_catalog and (model not in (None, "default") or effort is not None):
+            try:
+                context = self.native_context(Path("/"))
+                if context is not None:
+                    catalog = self.live_model_catalog(context, self.discover_native(context))
+            except ProviderContextError:
+                pass  # Managed launch validates again in the actual project context.
+        self._validate_model_catalog_selection(model, effort, catalog)
+
+    def validate_passive_model_selection(self, model: str | None, effort: str | None) -> None:
+        if self.uses_live_model_catalog:
+            BaseAdapter.validate_model_selection(self, model, effort, probe=False)
+        else:
+            self.validate_model_selection(model, effort)
+
+    def live_model_catalog(self, context: NativeContext, discovery: AdapterDiscovery) -> tuple[ModelOption, ...] | None:
+        return None
+
+    def _validate_model_catalog_selection(
+        self, model: str | None, effort: str | None, catalog: tuple[ModelOption, ...] | None = None,
+    ) -> None:
         model_id = self.default_model if model is None else model
-        option = next((item for item in self.model_catalog() if item.id == model_id), None)
+        options = self.model_catalog() if catalog is None else catalog
+        option = next((item for item in options if item.id == model_id), None)
         if option is None and model not in (None, "default"):
             raise ValueError(f"Adapter {self.name!r} does not support the requested model")
         if effort is not None and (option is None or effort not in option.efforts):
@@ -773,6 +943,9 @@ class BaseAdapter(ABC):
         """Allow native adapters to reject a request based on current probe evidence."""
         return None
 
+    def _build_native_command(self, request: RunRequest) -> list[str]:
+        return self.build_command(request)
+
     def execute(
         self,
         request: RunRequest,
@@ -783,7 +956,7 @@ class BaseAdapter(ABC):
         is_canceled_fn=None,
         on_output_chunk=None,
     ) -> RunResult:
-        if request.effort is not None:
+        if request.effort is not None and not self.uses_live_model_catalog:
             self.validate_model_selection(request.model, request.effort)
         if request.allow_paid_api_fallback:
             raise ValueError("Paid API fallback is not supported in Oksoko v0.1")
@@ -849,7 +1022,19 @@ class BaseAdapter(ABC):
                              raw_metadata=prelaunch_denial_metadata(*diagnostic))
         if context and (denial := self.check_native_launch(request, discovery, context=context)) is not None:
             return denial
-        argv = self.build_command(replace(request, binary_path=context.binary) if context else request)
+        if context and self.uses_live_model_catalog and (request.model not in (None, "default") or request.effort is not None):
+            try:
+                validate_option_operand(request.model, "model")
+                validate_option_operand(request.effort, "effort")
+                catalog = self.live_model_catalog(context, discovery)
+                self._validate_model_catalog_selection(request.model, request.effort, catalog)
+            except ProviderContextError as exc:
+                return RunResult(self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc), returncode=-1,
+                                 raw_metadata=prelaunch_denial_metadata("model_catalog", "provider_context_changed"))
+            except ValueError as exc:
+                return RunResult(self.name, False, "", ErrorKind.PROCESS_ERROR, str(exc), returncode=-1,
+                                 raw_metadata=prelaunch_denial_metadata("model_catalog", "model_unverified"))
+        argv = self._build_native_command(replace(request, binary_path=context.binary)) if context else self.build_command(request)
         allow_keys = self.allow_env_keys(request.allow_paid_api_fallback)
 
         launch_diagnostic = ("launch_verification", "provider_context_changed")

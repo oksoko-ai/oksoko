@@ -815,10 +815,12 @@ class ControlPlaneAndSplitXdgTests(unittest.TestCase):
             paths = resolve_paths(root / "okhome")
             eng = OksokoEngine(paths=paths, registry=AdapterRegistry([FakeAdapter("a")]))
             err = StringIO()
-            with redirect_stderr(err):
+            out = StringIO()
+            with redirect_stderr(err), redirect_stdout(out):
                 rc = cli_main(["--json", "agents", "capabilities", "nonexistent"], engine=eng)
             self.assertNotEqual(rc, 0)
             self.assertIn("Unknown agent/adapter", err.getvalue())
+            self.assertEqual(out.getvalue(), "")
 
 
 class AuditorHardeningTests(unittest.TestCase):

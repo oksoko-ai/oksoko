@@ -217,6 +217,7 @@ class TimelineAndDeliveryTests(unittest.TestCase):
             uri = f"{api}/deliverables/{task_id}"
             preview, _ = self.request("GET", uri + "/preview")
             review, _ = self.request("GET", uri)
+            self.assertEqual(preview["unrelated_changed_files"], [])
             self.assertEqual(preview, self.cli("deliverables", "preview", task_id, "--json",
                                                engine=self.reopen(read_only=True)))
             self.assertEqual(review["proof"], preview["proof"])

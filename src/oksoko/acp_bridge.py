@@ -20,6 +20,7 @@ from oksoko import __version__
 from oksoko.core import OksokoEngine, PolicyViolationError
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
 from oksoko.mcp_server import client_update_status
+from oksoko.panel_i18n import translate
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import StoreError
 
@@ -135,6 +136,7 @@ class OksokoACPBridge:
         sessions: dict[str, _Session] = {}
         active: dict[str, str | int] = {}
         initialized = False
+        language = "en"
         disconnected = threading.Event()
         lock = threading.Lock()
         output_lock = threading.Lock()
@@ -164,17 +166,23 @@ class OksokoACPBridge:
                     if disconnected.wait(0.1):
                         return
                 safe_receipt = redact_data(receipt)
-                text = safe_receipt.get("result") or safe_receipt.get("message")
-                if text:
-                    write({"method": "session/update", "params": {"sessionId": session_id, "update": {
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": {"type": "text", "text": text},
-                    }}})
-                result = {
-                    "stopReason": "cancelled" if receipt["status"] == "canceled" else "end_turn",
-                    "_meta": {"receipt": safe_receipt},
-                }
-                response = {"id": rpc_id, "result": result}
+                status = receipt["status"]
+                if status in ("succeeded", "canceled"):
+                    if status == "succeeded" and (text := safe_receipt.get("result")):
+                        write({"method": "session/update", "params": {"sessionId": session_id, "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": text},
+                        }}})
+                    response = {"id": rpc_id, "result": {
+                        "stopReason": "cancelled" if status == "canceled" else "end_turn",
+                        "_meta": {"receipt": safe_receipt},
+                    }}
+                else:
+                    known = status if status in ("failed", "paused_quota", "needs_review", "blocked", "interrupted") else "unknown"
+                    response = {"id": rpc_id, "error": {
+                        "code": -32001, "message": f"{translate(language, 'status.' + known)} (session/status {job_id})",
+                        "data": {"job_id": job_id, "status": status},
+                    }}
             except Exception:
                 response = {"id": rpc_id, "error": {
                     "code": -32000, "message": "ACP prompt could not complete. Check session/status before retrying.",
@@ -188,7 +196,7 @@ class OksokoACPBridge:
                 disconnected.set()
 
         def dispatch(message: Any, pool: ThreadPoolExecutor) -> None:
-            nonlocal initialized
+            nonlocal initialized, language
             if (not isinstance(message, dict) or message.get("jsonrpc") != "2.0"
                     or not isinstance(message.get("method"), str)
                     or ("id" in message and type(message["id"]) not in (str, int))):
@@ -216,6 +224,8 @@ class OksokoACPBridge:
                     if initialized or type(params.get("protocolVersion")) is not int or params["protocolVersion"] < 1:
                         raise _RPCError(-32602, "Expected one ACP initialize request with a protocol version")
                     initialized = True
+                    if params.get("_meta", {}).get("language") == "tr":
+                        language = "tr"
                     result = {"protocolVersion": 1, "agentInfo": {"name": "oksoko", "version": __version__},
                               "agentCapabilities": {"loadSession": False, "promptCapabilities": {}},
                               "authMethods": [],

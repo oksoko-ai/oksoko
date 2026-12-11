@@ -69,11 +69,25 @@ Registration and removal require operator context and `--confirm`. Use a readabl
 
 Running a registered process adapter requires Linux with sealed executable snapshots through `memfd_create` and `/proc/self/fd`.
 
-Oksoko stores the descriptor and the approved SHA-256 digest in global configuration. Registration and listing only read plugin files as bytes. Permissions are metadata, and registered descriptors are for inspection only. If the executable changes or becomes inaccessible, the listing reports `digest_verified: false`. To approve new bytes, remove the registration and register the executable again with `--confirm`.
+Oksoko records the descriptor and approved SHA-256 digest in global
+configuration. Registration and listing read the executable as bytes.
+On supported Linux hosts, add the adapter to the project's allowlist and
+select it explicitly for a read-only SOLO run:
 
-## 5. Planned Future Adapters (Post-v0.1)
+```sh
+oksoko run --agent my-adapter --mode solo --scope read_only "Summarize this project"
+```
 
-The SDK is prepared for future community or official adapters including: Kimi Code CLI, DeepSeek (via compatible coding CLI), OpenCode, Qwen Code, Gemini CLI, Aider, Hermes Agent (optional), Ollama local agents, OpenAI-compatible API agents, ACP agents, MCP-exposed agents, and custom user agents.
+Permission declarations are metadata. The process boundary validates the
+protocol and pins the approved executable bytes. The executable runs with
+the host user's OS permissions. A changed or inaccessible executable
+reports `digest_verified: false`. To approve new bytes, remove the
+registration and register the executable again.
+
+## 5. Built-in adapters
+
+See the [current adapter matrix](ADAPTERS.md) for supported providers,
+capabilities, and admission requirements.
 
 ## 6. Independent Adapter Compliance Testing
 

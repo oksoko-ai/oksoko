@@ -323,7 +323,7 @@ class PermissionParityTests(unittest.TestCase):
                         self.assertIsNotNone(self.panel_project(engine, project, "Read fixture", adapter.name))
                     else:
                         job = self.panel_work(engine, project, "Read fixture")
-                        expected = "paused_quota" if reason in ("hold", "reserve") else "failed"
+                        expected = "paused_quota" if reason in ("hold", "reserve") else "blocked"
                         self.assertEqual(job["status"], expected, job)
                     self.assertFalse(any(a.calls for a in (
                         engine.registry.get(name) for name in engine.registry.names()

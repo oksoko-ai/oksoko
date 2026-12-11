@@ -1,5 +1,6 @@
 """RC9 operator diagnostics keep fences, secrets and attempt history in their proper boundaries."""
 
+import os
 from contextlib import redirect_stderr
 from io import StringIO
 from unittest import TestCase
@@ -43,9 +44,18 @@ class OperatorDiagnosticsTests(TestCase):
 
     def test_unexpected_exception_traceback_is_redacted(self):
         engine = self.engine(FakeAdapter("d"))
-        error = StringIO()
-        with patch.object(engine, "get_status", side_effect=RuntimeError("PASSWORD=fixture-trace-secret")), redirect_stderr(error):
-            self.assertEqual(main(["--project", str(self.repo), "status"], engine=engine), 1)
-        self.assertIn("Traceback", error.getvalue())
-        self.assertIn("[REDACTED]", error.getvalue())
-        self.assertNotIn("fixture-trace-secret", error.getvalue())
+        for debug in ("", "1"):
+            with self.subTest(debug=bool(debug)):
+                error = StringIO()
+                with (
+                    patch.dict(os.environ, {"OKSOKO_DEBUG": debug}),
+                    patch.object(engine, "get_status", side_effect=RuntimeError("PASSWORD=fixture-trace-secret")),
+                    redirect_stderr(error),
+                ):
+                    self.assertEqual(main(["--project", str(self.repo), "status"], engine=engine), 1)
+                if debug:
+                    self.assertIn("Traceback", error.getvalue())
+                    self.assertIn("[REDACTED]", error.getvalue())
+                else:
+                    self.assertEqual(error.getvalue(), "oksoko error: Unexpected error; details: oksoko logs\n")
+                self.assertNotIn("fixture-trace-secret", error.getvalue())

@@ -320,8 +320,6 @@
 }
 
 .quick-chat-bar {
-  position: sticky;
-  bottom: 1.25rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -358,6 +356,7 @@
 .chat-main.is-empty {
   padding-block: clamp(1.5rem, 6vh, 4rem) var(--space-4);
 }
+.chat-main.is-empty .composer { position: static; }
 .chat-workspace > .field {
   min-width: 0;
   width: min(100%, 24rem);
@@ -507,6 +506,8 @@ input.pair-input { height: 3.1rem; }
 fieldset.card { margin: 0; box-shadow: none; }
 .theme-toggle.compact { width: 2.05rem; padding: 0; }
 
+.nav .mobile-lock { display: none; }
+
 /* Mobile (< 640px) */
 @media (max-width: 639px) {
   .shell { grid-template: auto 1fr / minmax(0, 1fr); }
@@ -524,7 +525,7 @@ fieldset.card { margin: 0; box-shadow: none; }
   .rail > .brand, .rail-chats, .rail-status { display: none; }
   .nav {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr)) 2.75rem;
     gap: .2rem;
     margin: 0;
     padding: .35rem .35rem max(.45rem, env(safe-area-inset-bottom));
@@ -538,6 +539,7 @@ fieldset.card { margin: 0; box-shadow: none; }
     font-size: .72rem;
     text-align: center;
   }
+  .nav .mobile-lock { display: grid; place-items: center; padding: 0; min-height: 2.75rem; }
   /* Plain block flow: the sticky health bar reserves its own (1- or 2-row) height,
      so the stage heading always starts below it. */
   .shell { display: flex; flex-direction: column; grid-template: none; }
@@ -546,9 +548,23 @@ fieldset.card { margin: 0; box-shadow: none; }
     flex-wrap: wrap;
     align-items: center;
     padding: .6rem .85rem;
+    gap: .4rem;
   }
-  .health-controls { order: -1; margin-inline-start: auto; }
-  .health-agents { order: 1; flex: 1 1 100%; }
+  .health-controls { margin-inline-start: auto; }
+  .health-agents {
+    flex: 1 1 100%;
+    padding-inline-end: 0;
+    -webkit-mask-image: none;
+    mask-image: none;
+    scroll-snap-type: x proximity;
+  }
+  .health-agents:empty { display: none; }
+  .health-agent-link {
+    flex: none;
+    max-inline-size: 100%;
+    white-space: normal;
+    scroll-snap-align: start;
+  }
   .stage {
     flex: 1 1 auto;
     min-width: 0;
@@ -556,10 +572,26 @@ fieldset.card { margin: 0; box-shadow: none; }
     scroll-margin-top: 6rem;
   }
   .chat-mobile-bar { display: flex; }
-  .composer { bottom: calc(4.5rem + env(safe-area-inset-bottom)); }
-  .quick-chat-bar {
-    bottom: calc(4.75rem + env(safe-area-inset-bottom));
-    flex-wrap: wrap;
-  }
+  .chat-main { gap: .75rem; }
+  .chat-main.is-empty { padding-block: 0; }
+  .chat-hero { padding-block: .25rem; }
+  .composer { position: static; }
+  .quick-chat-bar { flex-wrap: wrap; }
   .card, .agent-card { padding: 1.15rem; }
+}
+
+.health { flex-wrap: wrap; }
+.health-agent-link { text-decoration: none; }
+.health-agent-link:focus-visible { outline-offset: -2px; }
+.health .connection-banner { flex: 1 1 100%; }
+.connection-banner p { margin: 0; }
+.agent-card { scroll-margin-block: 6rem; }
+.schedule-note { display: block; }
+
+@media (max-width: 639px) {
+  .health .desktop-controls { display: none; }
+  .health .connection-banner { order: 2; }
+  .shell:has(.composer textarea:focus) .health { position: static; }
+  .send-circle { width: 2.75rem; min-height: 2.75rem; }
+  .chat-thread > :last-child { scroll-margin-bottom: 10rem; }
 }

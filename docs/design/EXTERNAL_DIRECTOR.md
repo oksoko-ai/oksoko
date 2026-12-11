@@ -1,5 +1,7 @@
 # External Director
 
+> Status (2026-12-11). Opt-in local dispatch is available. The Linux pilot below records historical evidence.
+
 ## First development milestone
 
 Start with Claude Code over local MCP, one registered Git project, one Codex
@@ -66,11 +68,13 @@ uses managed cancellation after task binding. The latter verifies process-group
 exit before reporting cancellation. The same owner can open a new connection
 to retrieve the result or cancel the job.
 
-The current development database uses schema 5. Rehearse with
-disposable state or a copy of existing state. A rollback to v0.3.0 requires
-restoring a consistent schema-2 backup.
+The current database uses schema 7. Rehearse with disposable state or a
+copy of existing state. Follow the [upgrade and rollback guide](../INSTALLATION.md#upgrade-and-rollback-from-v03x).
 
-## Linux owner-server pilot results
+## Linux pilot results
+
+The pilot was recorded on 2026-12-04 with the v0.3.1 schema-5 database.
+These observations apply to that setup.
 
 The first live attempt reached the receipt tools in Claude Code 2.1.334. The
 stdio process ended before the worker started. The pending receipt needed
@@ -78,7 +82,7 @@ review with zero authorized launches. This exposed a process lifetime
 dependency, and the isolated project's stale lease was reconciled.
 
 After detaching the supervisor, Claude Code 2.1.334 started a read-only job
-with Codex CLI 0.172.0 and the configured `codex-4` subscription profile. The
+with Codex CLI 0.172.0 and an approved Codex subscription profile. The
 preflight observed 99% remaining Codex quota against a 20% reserve. The client
 closed its first turn while the job was pending. The resumed Claude
 conversation retrieved the completed result with its README reference, the
@@ -86,20 +90,20 @@ actual profile and the quota pool. An explicit replay left exactly one
 authorized worker launch. The public README fixture, Git index and HEAD were
 unchanged, and no active project lease remained.
 
-All six directions completed a read-only request using native clients on the
-owner's Linux server. The originating conversation received the result. The
+All six directions completed a read-only request using native clients on a
+Linux test host. The originating conversation received the result. The
 fixture's tracked content, Git index, HEAD and clean status were unchanged.
 Each replay from another MCP connection returned the original receipt with
 one authorized worker launch.
 
-| Originating client | Managed worker | Completed receipt | Canceled receipt |
+| Originating client | Managed worker | Completion | Cancellation |
 |---|---|---|---|
-| Claude Code | `codex-4` | `ext-74b15fc086e04fc18ca72ad7ce7bdc7d` | `ext-c03701c8eb9248f490beb4f45ce07105` |
-| Claude Code | `agy-2` | `ext-0625904be3ff49228185ccff3b31f8fe` | `ext-22e815e79e704035a6841eb88fa9be69` |
-| Codex | `claude` | `ext-7c299a63ed8d4f11ab8c315a73452ae9` | `ext-106a642375d24a00a4f20ffae8a4b13c` |
-| Codex | `agy-2` | `ext-7749ed2e083f406489f7e77d8c7bd699` | `ext-e0e5c0eb076d4b54ab3c5f42448cfb08` |
-| Antigravity ACP | `claude` | `ext-7427a6e0ae824edca51bc692d4ce4d5f` | `ext-1f320ba213c646a28366c21a4bd2747d` |
-| Antigravity ACP | `codex-4` | `ext-3fe24c43eda64d4e83816af2d91e8708` | `ext-d10e8b8e155e4503ab115afcb7b4f19b` |
+| Claude Code | Codex profile | Completed | Canceled |
+| Claude Code | Antigravity profile | Completed | Canceled |
+| Codex | Claude Code profile | Completed | Canceled |
+| Codex | Antigravity profile | Completed | Canceled |
+| Antigravity ACP | Claude Code profile | Completed | Canceled |
+| Antigravity ACP | Codex profile | Completed | Canceled |
 
 For each cancellation, an authorized connection requested cancellation
 after observing a running worker process group. The group exited before the

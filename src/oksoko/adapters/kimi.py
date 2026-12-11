@@ -25,7 +25,6 @@ _VERSION = re.compile(r"(?:(?:kimi(?:,? version)?|Kimi Code(?: CLI)?) )?v?([0-9]
 _OAUTH_FILES = ("oauth_creds.json", "credentials.json", "credentials/kimi-code.json")
 _MODERN_OAUTH_FILES = ("credentials/managed:kimi-code.json", "credentials/kimi-code.json")
 _ENV_CREDENTIAL = re.compile(r"^kimi-code-env-[0-9a-f]{8,64}\.json$")
-_DEVICE_ID = re.compile(r"[A-Za-z0-9._-]{8,128}")
 _IMPLICIT_FILES = (".env", ".kimi", ".kimi-code", ".mcp.json")
 
 
@@ -43,30 +42,6 @@ def _env_credential_files(root: Path) -> tuple[str, ...]:
     except (FileNotFoundError, NotADirectoryError):
         return ()
     return tuple(f"credentials/{name}" for name in sorted(names) if _ENV_CREDENTIAL.fullmatch(name))
-
-
-def _read_device_id(root: Path) -> str | None:
-    """Read the private, non-secret device identifier; any unsafe or malformed state yields no identity."""
-    platform = get_platform()
-    path = root / "device_id"
-    try:
-        fd = platform.open_nofollow(path, os.O_RDONLY, nonblocking=True, private=True)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or not platform.verify_private_path(path, info, 0, mode_mask=0o077)):
-            return None
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            data = stream.read(257)
-    finally:
-        os.close(fd)
-    try:
-        value = data.decode("ascii").strip()
-    except UnicodeDecodeError:
-        return None
-    return value if len(data) <= 256 and _DEVICE_ID.fullmatch(value) else None
 
 
 def _git_pointer(path: Path, prefix: str = "") -> Path:
@@ -173,7 +148,9 @@ class KimiCodeAdapter(AccountCLIAdapter):
     @staticmethod
     def _probe_version(binary: str) -> str | None:
         with tempfile.TemporaryDirectory(prefix="oksoko-kimi-probe-") as neutral:
-            code, output, _ = run_probe_cmd([binary, "--version"], timeout=5, cwd=Path(neutral), max_output_bytes=4096)
+            code, output, _ = run_probe_cmd(
+                [binary, "--version"], timeout=5, cwd=Path(neutral), max_output_bytes=4096, raise_on_timeout=True,
+            )
         match = _VERSION.fullmatch(output)
         return match[1] if code == 0 and match else None
 
@@ -183,7 +160,7 @@ class KimiCodeAdapter(AccountCLIAdapter):
         home = Path(env.get("USERPROFILE" if os.name == "nt" else "HOME", ""))
         if not version or not home.is_absolute():
             return unknown
-        found: list[tuple[Path, str, dict[str, Any]]] = []
+        found: list[dict[str, Any]] = []
         try:
             for root, files in ((home / ".kimi", _OAUTH_FILES), (home / ".kimi-code", _MODERN_OAUTH_FILES)):
                 try:
@@ -212,36 +189,33 @@ class KimiCodeAdapter(AccountCLIAdapter):
                             or not all(isinstance(data.get(key), str) and data[key].strip()
                                        for key in ("access_token", "refresh_token"))):
                         return unknown
-                    found.append((root, name, data))
+                    found.append(data)
         except (OSError, ValueError, OverflowError, RecursionError):
             return unknown
         if len(found) > 1:
             return unknown  # Ambiguous multi-credential state cannot be bound to one account.
         if len(found) == 1:
-            root, name, data = found[0]
             # Private local OAuth state gives no evidence about server-side Extra Usage, so the billing
             # class stays unknown and an account-scoped confirmation is still required before launch.
-            device = _read_device_id(root)
-            identity = _kimi_account_identity(data)
-            if identity:
-                raw_id = f"{identity}\0{device or ''}"
-                account = "kimi:" + hashlib.sha256(raw_id.encode("utf-8", errors="surrogatepass")).hexdigest()
-            elif device:
-                account = "kimi:" + hashlib.sha256(f"{device}\0{name}".encode("utf-8", errors="surrogatepass")).hexdigest()
-            else:
-                account = None
+            identity = _kimi_account_identity(found[0])
+            account = ("kimi:" + hashlib.sha256(identity.encode("utf-8", errors="surrogatepass")).hexdigest()
+                       if identity else None)
             return AccountCLIAccess(authenticated=True, account_id=account, version=version)
         # No credential files in any native location: signed out (fresh install).
         return AccountCLIAccess(authenticated=False, version=version)
 
     def _billing(self, status: AccountCLIAccess) -> BillingEvidence:
+        has_identity = isinstance(status.account_id, str) and bool(status.account_id.strip())
         if (status.authenticated is True and status.billing_mode == "unknown" and status.overage_enabled is None
-                and status.account_id and status.version):
+                and has_identity and status.version and not status.transient):
             account = hashlib.sha256(status.account_id.encode("utf-8", errors="surrogatepass")).hexdigest()
             return BillingEvidence(summary="Kimi Code requires a current account-scoped billing confirmation",
                                    provenance="Kimi Code account probe", account=account, account_evidence=account,
                                    profile_only=True)
-        return super()._billing(status)
+        billing = super()._billing(status)
+        if billing.mode == "unknown" and not billing.transient and not has_identity:
+            return replace(billing, summary="Kimi Code could not verify the account. Managed jobs are blocked.")
+        return billing
 
     def _accepts_billing(self, status: AccountCLIAccess, billing: BillingEvidence) -> bool:
         return (super()._accepts_billing(status, billing)
@@ -326,9 +300,3 @@ class KimiCodeAdapter(AccountCLIAdapter):
 
     def stdout_observer(self) -> _KimiJsonObserver:
         return _KimiJsonObserver(self.name)
-
-    def parse_output(self, proc):
-        result = super().parse_output(proc)
-        if not result.ok:
-            return replace(result, error_message=f"Kimi Code failed ({result.error_kind.value})")
-        return result
