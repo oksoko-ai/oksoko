@@ -39,7 +39,8 @@ from urllib.parse import quote, unquote, urlsplit
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, OksokoPaths, load_global_config
 from oksoko.git_utils import DELIVERABLE_MANIFEST_CHANGED, _sensitive_entry
-from oksoko.models import QuotaSnapshot
+from oksoko.models import ErrorKind, QuotaSnapshot
+from oksoko.panel_i18n import translate
 from oksoko.platform import (
     PlatformUnsupportedError, ProcessIdentity, WindowsPlatform, compare_process_identity, get_platform,
 )
@@ -120,46 +121,46 @@ _RESTORE_CONFLICT = re.compile(
 # Turkish first (owner decision D4). Every user-facing string lives here.
 MESSAGES_TR: dict[str, str] = {
     "greeting": (
-        "Merhaba, ben Oksoko. Bir iş için düz cümleyle yaz (örneğin: \"oksoko'da README'yi incele\") "
-        "ya da açıklamalı fotoğraf veya dosya gönder. İşleri görmek için \"durum\" yaz. "
-        "Bir işi durdurmak için \"#3 dur\" yazabilir ya da mesajındaki Durdur düğmesine basabilirsin."
+        "Merhaba, ben Oksoko. Bir iş için düz cümleyle yazın (örneğin: \"oksoko'da README'yi incele\") "
+        "ya da açıklamalı fotoğraf veya dosya gönderin. İşleri görmek için \"durum\" yazın. "
+        "Bir işi durdurmak için \"#3 dur\" yazabilirsiniz ya da mesajınızdaki Durdur düğmesine basabilirsiniz."
     ),
     "choose_project": "Bu iş hangi proje için?",
     "card": "Yeni iş\nProje: {project}\nİş: {text}",
     "card_attachment": "📎 {name}",
     "card_follow_up": "#{parent} işinin devamı\nProje: {project}\nCevabın: {text}",
     "btn_follow_up": "↩️ #{job} işinin devamı ({project})",
-    "follow_up_hint": "↩️ Devam etmek için bu mesajı yanıtla.",
+    "follow_up_hint": "↩️ Devam etmek için bu mesajı yanıtlayın.",
     "btn_start": "Başlat · sadece oku",
     "btn_start_write": "Başlat · değişiklik",
     "btn_cancel": "İptal",
     "btn_stop": "Durdur",
     "btn_miniapp": "İşlerim",
-    "queued": "#{job} sırada ({project}). Önündeki iş bitince başlayacak.",
+    "queued": "#{job} sırada ({project}). Önünüzdeki iş bitince başlayacak.",
     "started": "#{job} başladı ({project}).",
     "succeeded": "#{job} bitti ✅ ({project})\n\n{output}",
     "needs_review": "#{job} inceleme gerektiriyor ⚠️ ({project})\n\nNeden: {output}",
-    "review_risk": "\n\nBelirsiz sonuç. Önce sunucuda işi incele. Yeniden çalıştırmak aynı değişikliği iki kez yapabilir.",
+    "review_risk": "\n\nBelirsiz sonuç. Önce sunucuda işi inceleyin. Yeniden çalıştırmak aynı değişikliği iki kez yapabilir.",
     "failed": "#{job} başarısız ❌ ({project})\n\n{output}",
     "failed_reason": "#{job} başlayamadı ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
     "failed_after_run": "#{job} çalıştı ancak başarısız oldu ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
-    "failed_next": ("Ne yapmalı: Yeniden dene düğmesine bas. Yine olursa isteği daha basit yaz "
-                    "veya sunucuda `oksoko logs` çalıştır."),
-    "failed_next_start": "Yeniden dene düğmesine bas; yine olursa sunucuda `oksoko logs` çalıştır.",
-    "next_step_start": "Yeniden dene düğmesine bas; yine olursa sunucuda `oksoko logs` çalıştır.",
+    "failed_next": ("Ne yapmalı: Yeniden dene düğmesine basın. Yine olursa isteği daha basit yazın "
+                    "veya sunucuda `oksoko logs` çalıştırın."),
+    "failed_next_start": "Yeniden dene düğmesine basın; yine olursa sunucuda `oksoko logs` çalıştırın.",
+    "next_step_start": "Yeniden dene düğmesine basın; yine olursa sunucuda `oksoko logs` çalıştırın.",
     "btn_retry": "Yeniden dene",
-    "rerun_risk": "Bu isteği yeniden çalıştırmak aynı değişiklikleri veya dış etkileri iki kez oluşturabilir. Önce önceki işin durumunu incele.",
-    "rerun_unknown": "Önceki işin durumu şu an okunamadı. Biraz sonra yeniden bas.",
+    "rerun_risk": "Bu isteği yeniden çalıştırmak aynı değişiklikleri veya dış etkileri iki kez oluşturabilir. Önce önceki işin durumunu inceleyin.",
+    "rerun_unknown": "Önceki işin durumu şu an okunamadı. Biraz sonra yeniden basın.",
     "btn_confirm_rerun": "Riski anladım · yeniden çalıştır",
-    "generic_error": "Bu işlemde beklenmeyen bir hata oldu. Tekrar dene.",
-    "not_delivered": "#{job} bitti ama sonucu gönderemedim. 'durum' yaz.",
+    "generic_error": "Bu işlemde beklenmeyen bir hata oldu. Tekrar deneyin.",
+    "not_delivered": "#{job} bitti ama sonucu gönderemedim. 'durum' yazın.",
     "still_running": "#{job} hâlâ çalışıyor ({minutes} dk) · ajan: {agent}. Durdurmak için: #{job} dur",
     "stop_which": "Hangisini durdurayım?",
     "stop_none": "Çalışan iş yok.",
     "btn_stop_job": "#{job} · {project} durdur",
     "miniapp_failed": "İşlerim paneli açılamadı (port {port} dolu). Bot çalışmaya devam ediyor.",
-    "pairing_invalid": "Eşleştirme kodu geçersiz veya süresi doldu. Panelden yeni kod al.",
-    "project_changed": "Proje klasörü değişti. Projeyi sunucuda yeniden kaydet (`oksoko init`).",
+    "pairing_invalid": "Eşleştirme kodu geçersiz veya süresi doldu. Panelden yeni kod alın.",
+    "project_changed": "Proje klasörü değişti. Projeyi sunucuda yeniden kaydedin (`oksoko init`).",
     "launch_failed": "İş süreci başlatılamadı.",
     "resumed_result": "Kota yenilenince sunucuda tamamlandı. Ayrıntı için sunucuda `oksoko trace {task}`.",
     "answer_truncated": "(Cevabın devamı kısaltıldı. Tamamı için sunucuda `oksoko logs`.)",
@@ -170,7 +171,7 @@ MESSAGES_TR: dict[str, str] = {
     "status_line": "#{job} · {project} · {state}",
     "status_line_timed": "#{job} · {project} · {state} · {minutes} dk · ajan: {agent}",
     "technical_detail": "Teknik ayrıntı: {output}",
-    "expired": "Bu düğme geçersiz. İsteğini yeniden yaz.",
+    "expired": "Bu düğme geçersiz. İsteğinizi yeniden yazın.",
     "file_gone": "Dosya artık bulunamıyor.",
     "file_too_large": "Dosya 50 MB sınırını aşıyor.",
     "file_empty": "Dosya boş.",
@@ -179,20 +180,20 @@ MESSAGES_TR: dict[str, str] = {
     "dismissed": "Tamam, iptal ettim.",
     "unknown_job": "#{job} diye bir iş bulamadım.",
     "already_done": "#{job} zaten bitmiş.",
-    "no_projects": "Kayıtlı proje yok. Önce sunucuda \"oksoko init\" ile bir proje kaydet.",
-    "too_long": "Mesaj çok uzun. Lütfen işi daha kısa anlat.",
-    "secret_refused": "Mesajında şifre veya anahtar gibi görünen bir şey var. Güvenlik için bu isteği kaydetmedim; gizli bilgiyi çıkarıp tekrar yaz.",
-    "forward_ignored": "İletilen mesajları komut olarak işlemiyorum. İsteğini kendin yaz.",
+    "no_projects": "Kayıtlı proje yok. Önce sunucuda \"oksoko init\" ile bir proje kaydedin.",
+    "too_long": "Mesaj çok uzun. Lütfen işi daha kısa anlatın.",
+    "secret_refused": "Mesajınızda şifre veya anahtar gibi görünen bir şey var. Güvenlik için bu isteği kaydetmedim; gizli bilgiyi çıkarıp tekrar yazın.",
+    "forward_ignored": "İletilen mesajları komut olarak işlemiyorum. İsteğinizi kendiniz yazın.",
     "media_unsupported": (
         "Ses, video, animasyon ve çıkartma mesajlarını işleyemiyorum. "
-        "İsteğini yazıyla ya da açıklamalı fotoğraf veya dosya olarak gönder."
+        "İsteğinizi yazıyla ya da açıklamalı fotoğraf veya dosya olarak gönderin."
     ),
-    "media_caption_required": "Bu dosyayla ne yapmamı istediğini açıklamaya yazıp tekrar gönder.",
+    "media_caption_required": "Bu dosyayla ne yapmamı istediğinizi açıklamaya yazıp tekrar gönderin.",
     "incoming_file_too_large": "Dosya 20 MB sınırını aşıyor.",
     "incoming_file_size_missing": "Dosya boyutu doğrulanamadığı için indirilemedi.",
     "incoming_file_failed": "Ekli dosya Telegram'dan indirilemedi.",
-    "incoming_file_incomplete": "#{job} başlatılmadı. Ekli dosyayı açıklamasıyla birlikte tekrar gönder.",
-    "rerun_file_gone": "Bu işin ekli dosyası artık bulunamıyor. Dosyayı açıklamasıyla birlikte tekrar gönder.",
+    "incoming_file_incomplete": "#{job} başlatılmadı. Ekli dosyayı açıklamasıyla birlikte tekrar gönderin.",
+    "rerun_file_gone": "Bu işin ekli dosyası artık bulunamıyor. Dosyayı açıklamasıyla birlikte tekrar gönderin.",
     "no_output": "(çıktı yok)",
     "delivery_missing": "#{job} için doğrulanmış değişiklik paketi bulunamadı.",
     "delivery_none": "#{job}: dosya değişikliği yok.",
@@ -201,7 +202,7 @@ MESSAGES_TR: dict[str, str] = {
         "Bunlar genelde uygulamayı çalıştırmaya çalışınca oluşur (bağımlılık kurulumu, derleme, .env dosyası). "
         "Güvenlik için hiçbir değişiklik uygulanmadı.\n\n"
         "Oksoko işleri sürekli açık kalan bir local sunucu başlatamaz; iş bitince süreç de kapanır. "
-        "İsteği yalnızca kod değişikliği olarak yeniden gönder, uyguladıktan sonra localde kendin aç."
+        "İsteği yalnızca kod değişikliği olarak yeniden gönderin, uyguladıktan sonra localde kendiniz açın."
     ),
     "delivery_card": "#{job} bitti: {count} dosya değişti\n{files}",
     "btn_diff": "Değişikliği göster",
@@ -210,26 +211,26 @@ MESSAGES_TR: dict[str, str] = {
     "btn_rerun": "Yeniden çalıştır",
     "delivery_changed": "Değişiklik paketi değişmiş veya doğrulanamadı. Hiçbir değişiklik uygulanmadı.",
     "delivery_applied": "#{job} uygulandı: {count} dosya.",
-    "delivery_apply_failed": "#{job} uygulanamadı. Ayrıntılar için sunucuda değişiklik paketini incele.",
+    "delivery_apply_failed": "#{job} uygulanamadı. Ayrıntılar için sunucuda değişiklik paketini inceleyin.",
     "delivery_conflict": (
         "#{job} uygulanamadı: {path} bu iş bittikten sonra projede değişti. Hiçbir dosya değişmedi. "
-        "İsteği projenin güncel hâli üzerinde yeniden çalıştırabilirsin."
+        "İsteği projenin güncel hâli üzerinde yeniden çalıştırabilirsiniz."
     ),
     "delivery_rejected": "#{job} için değişiklik paketi reddedildi.",
     "diff_empty": "Dosya içeriklerinde gösterilecek metin farkı yok.",
     "diff_skipped": "{path}: dosya büyük, ikili veya güvenli olarak okunamadı.",
     "diff_truncated": "… (değişikliğin devamı gösterilmedi)",
     "paused_quota": ("#{job} kota doldu, duraklatıldı ({project}) · sıfırlanma: {reset}. Kendiliğinden devam etmez. "
-                      "Kota yenilenince isteği tekrar gönder ya da 'Başka hesapla' seç."),
+                      "Kota yenilenince isteği tekrar gönderin ya da 'Başka hesapla yeni iş seçenekleri' düğmesine basın."),
     "btn_switch": "Başka hesapla yeni iş seçenekleri",
     "btn_quota_job": "#{job} · kota seçenekleri",
     "btn_fresh": "Onayla · baştan yeni iş",
     "btn_wait": "Reset'i bekle",
-    "quota_waiting": ("#{job} beklemede. Kendiliğinden devam etmez: kota yenilenince isteği tekrar gönder. "
+    "quota_waiting": ("#{job} beklemede. Kendiliğinden devam etmez: kota yenilenince isteği tekrar gönderin. "
                       "Sunucuda devam ettirilirse sonucu buraya gönderirim."),
     "quota_no_account": "Aynı sağlayıcıda kullanılabilir kotası doğrulanmış başka bir hesap yok. #{job} beklemede.",
     "quota_cancel_failed": "#{job} durdurulamadı. Yeni iş başlatılmadı.",
-    "quota_changed": "#{job} için kota duraklaması veya seçilen hesap doğrulanamadı. Durumdan tekrar kontrol et.",
+    "quota_changed": "#{job} için kota duraklaması veya seçilen hesap doğrulanamadı. Durumdan tekrar kontrol edin.",
     "quota_fresh": ("#{job} ve tamamlanan işçileri korunur. Tamamlanan işçiler: {completed}. "
                     "Saklanan çalışma ağaçları ve değişiklik paketleri: {retained}.\n"
                     "İstek, önceki konuşma bağlantısı ve varsa ek dosya yeni işe taşınır. "
@@ -241,7 +242,7 @@ MESSAGES_TR: dict[str, str] = {
     "quota_fresh_exists": "#{original} için onaylanan yeni iş: #{job}.",
     "quota_worker": "işçi",
     "quota_director": "yönetici",
-    "orphan_review": "Sonuç doğrulanamadı. Sunucuda `oksoko logs` ile işin durumunu incele.",
+    "orphan_review": "Sonuç doğrulanamadı. Sunucuda `oksoko logs` ile işin durumunu inceleyin.",
     "state_staging_attachment": "ek dosya hazırlanıyor",
     "state_queued": "sırada",
     "state_running": "çalışıyor",
@@ -252,18 +253,18 @@ MESSAGES_TR: dict[str, str] = {
     "state_paused_quota": "kota bekliyor",
     "setup_token": "BotFather token (yazarken görünmez): ",
     "setup_found": "Bot bulundu: @{username}",
-    "setup_wait": "Şimdi Telegram'da bu bota herhangi bir mesaj gönder. Bekliyorum…",
+    "setup_wait": "Şimdi Telegram'da bu bota herhangi bir mesaj gönderin. Bekliyorum…",
     "setup_confirm": ("Mesaj geldi: {name} (Telegram kimliği {user_id}). "
                       "Bot yalnızca bu hesaba cevap versin mi? [e/H] "),
     "setup_dismissed": "Kurulum iptal edildi; hiçbir şey kaydedilmedi.",
     "setup_saved": "Kaydedildi: {path} (izin 0600). Botu başlatmak için: oksoko bot run",
-    "setup_timeout": "Süre doldu, mesaj gelmedi. Kurulumu tekrar çalıştır.",
+    "setup_timeout": "Süre doldu, mesaj gelmedi. Kurulumu tekrar çalıştırın.",
     "setup_skipped": "Bu mesajı atladım, bekliyorum…",
-    "setup_token_rejected": "Token reddedildi. BotFather'dan yeni token al.",
-    "run_no_user": "Onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştır veya panelden eşleştir.",
+    "setup_token_rejected": "Token reddedildi. BotFather'dan yeni token alın.",
+    "run_no_user": "Onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştırın veya panelden eşleştirin.",
     "bot_running": "Bot çalışıyor (pid {pid}), kullanıcı: {users}, Mini App: {miniapp}",
     "bot_not_running": "Bot çalışmıyor, kullanıcı: {users}, Mini App: {miniapp}",
-    "bot_not_configured": "Bot kurulu değil: onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştır.",
+    "bot_not_configured": "Bot kurulu değil: onaylı Telegram kullanıcısı yok. `oksoko bot setup` çalıştırın.",
     "miniapp_off": "kapalı",
     "thread_reply": "↩️ Panel sohbetine eklendi.\n\n{output}",
     "thread_status_header": "Panel sohbetindeki işler:",
@@ -310,10 +311,10 @@ _ENGINE_REASON_TR = {
 
 
 _ENGINE_NEXT_STEP_TR = {
-    "quota_exhausted": "Kotanın yenilenmesini bekle veya başka bir ajan seç.",
-    "paid_api": "Panelde bu ajanın ücret ayarını kontrol et veya başka bir ajan seç.",
-    "network_error": "İnternet bağlantısını kontrol edip yeniden dene.",
-    "timeout": "İsteği daha küçük parçalara bölüp yeniden dene.",
+    "quota_exhausted": "Kotanın yenilenmesini bekleyin veya başka bir ajan seçin.",
+    "paid_api": "Panelde bu ajanın ücret ayarını kontrol edin veya başka bir ajan seçin.",
+    "network_error": "İnternet bağlantısını kontrol edip yeniden deneyin.",
+    "timeout": "İsteği daha küçük parçalara bölüp yeniden deneyin.",
 }
 
 
@@ -328,13 +329,13 @@ def _telegram_engine_reason(reason: str, provider: str | None = None) -> tuple[s
     next_step = _ENGINE_NEXT_STEP_TR.get(key)
     if key == "auth_required" or next_step is None and "sign in" in value.lower():
         next_step = {
-            "codex": "Codex oturumunu yenileyip doğrulamayı tekrar çalıştır.",
-            "claude": "Claude oturumunu yenileyip doğrulamayı tekrar çalıştır.",
-            "agy": "Antigravity oturumunu yenileyip doğrulamayı tekrar çalıştır.",
-            "grok": "X hesabını kontrol edip Grok doğrulamasını tekrar çalıştır.",
-            "kimi": "Kimi hesabını kontrol edip doğrulamayı tekrar çalıştır.",
-        }.get((provider or "").partition("-")[0], "Ajanın hesabında yeniden oturum açıp tekrar dene.")
-    next_step = next_step or "Yeniden dene. Yine olursa isteği daha basit yaz veya başka bir ajan seç."
+            "codex": "Codex oturumunu yenileyip doğrulamayı tekrar çalıştırın.",
+            "claude": "Claude oturumunu yenileyip doğrulamayı tekrar çalıştırın.",
+            "agy": "Antigravity oturumunu yenileyip doğrulamayı tekrar çalıştırın.",
+            "grok": "X hesabını kontrol edip Grok doğrulamasını tekrar çalıştırın.",
+            "kimi": "Kimi hesabını kontrol edip doğrulamayı tekrar çalıştırın.",
+        }.get((provider or "").partition("-")[0], "Ajanın hesabında yeniden oturum açıp tekrar deneyin.")
+    next_step = next_step or "Yeniden deneyin. Yine olursa isteği daha basit yazın veya başka bir ajan seçin."
     return detail, next_step
 
 
@@ -2085,7 +2086,11 @@ class Bot:
         payload = {"job": job["id"]}
         task = self._task_lookup(job).get("task") or {}
         reset = task.get("next_retry_at") or "unknown"
-        self.send(chat_id, msg("paused_quota", job=job["id"], project=job["project_name"], reset=reset), [[
+        message = msg("paused_quota", job=job["id"], project=job["project_name"], reset=reset)
+        hint = "error.member_failover_disabled"
+        if task.get("reason") == translate("en", hint):
+            message += "\n" + translate("tr", hint)
+        self.send(chat_id, message, [[
             self._button(card, msg("btn_switch"), "switch", payload, chat_id),
             self._button(card, msg("btn_wait"), "wait", payload, chat_id),
         ]])
@@ -2468,6 +2473,10 @@ class Bot:
             return
         answer = ""
         reason = task.get("reason") or ""
+        if task.get("error_kind") == ErrorKind.POLICY_REFUSAL.value:
+            reason = ErrorKind.POLICY_REFUSAL.value
+        elif task.get("error_kind") == "no_changes":
+            reason = translate("tr", "error.no_changes")
         if status == "succeeded":
             if reported_id == task_id and outcome.get("status") == status:
                 answer = _final_answer(outcome)
@@ -2484,7 +2493,8 @@ class Bot:
             status = "needs_review"
         if status == "needs_review" and not reason:
             reason = msg("orphan_review")
-        self._finish(job, status, answer=answer, reason=reason, retry_eligible=status == "failed")
+        self._finish(job, status, answer=answer, reason=reason,
+                     retry_eligible=status == "failed" and reason != ErrorKind.POLICY_REFUSAL.value)
 
     def _recheck_rerun(self, chat_id: int, job_id: int) -> bool:
         """Revoke a rerun that the ledger no longer supports. False means the ledger gave no answer."""
@@ -2494,7 +2504,8 @@ class Bot:
         task = self._task_lookup(job).get("task")
         if task is None:
             return False
-        if task.get("active") is not False or _unreviewed_worker(task):
+        if (task.get("active") is not False or _unreviewed_worker(task)
+                or task.get("error_kind") == ErrorKind.POLICY_REFUSAL.value):
             self.store.update_job(job_id, retry_eligible=0)
         return True
 
@@ -2606,10 +2617,14 @@ class Bot:
 
     def _send_result(self, job: sqlite3.Row, state: str, text: str, *, start_chunk: int = 0) -> None:
         buttons = self._file_buttons(job, text) if text and state != "canceled" else None
-        if state == "failed" and job["retry_eligible"]:
+        policy_refusal = text == ErrorKind.POLICY_REFUSAL.value
+        if state == "failed" and job["retry_eligible"] and not policy_refusal:
             retry = self._button(self._new_card(), msg("btn_retry"), "rerun", {"job": job["id"]}, job["chat_id"])
             buttons = [*(buttons or []), [retry]]
-        if state == "failed":
+        if state == "failed" and policy_refusal:
+            body = msg("failed", job=job["id"], project=job["project_name"],
+                       output=translate("tr", "error.member_policy_refusal"))
+        elif state == "failed":
             reason, next_step = _telegram_engine_reason(_shorten_paths(text, job["project_path"]),
                                                         job["assigned_agent"] or job["agent"])
             template = "failed_reason" if not job["task_id"] else "failed_after_run"
@@ -2618,8 +2633,11 @@ class Bot:
         else:
             output = _shorten_paths(text, job["project_path"]) or msg("no_output")
             if state == "needs_review" and text:
-                excluded = _EXCLUDED_PATHS.search(output)
-                if excluded:
+                if text in (translate("tr", "error.no_changes"), translate("en", "error.no_changes")):
+                    output = translate("tr", "error.no_changes")
+                elif text == translate("en", "error.quota_after_result"):
+                    output = translate("tr", "error.quota_after_result")
+                elif excluded := _EXCLUDED_PATHS.search(output):
                     paths = ", ".join(part.strip().strip("'\"") for part in excluded[1].split(",") if part.strip())
                     output = msg("excluded_files", paths=paths or "?")
                 else:
@@ -2788,8 +2806,6 @@ def setup(
                         store.put("offset", str(offset))
                         store.cancel_jobs_outside_allowlist(config.allowed_user_ids, clock())
             except BlockingIOError:
-                from oksoko.panel_i18n import translate
-
                 raise BotError(translate("tr", "error.setup_telegram_busy")) from None
             greeting_params: dict[str, Any] = {
                 "chat_id": int(chat["id"]),

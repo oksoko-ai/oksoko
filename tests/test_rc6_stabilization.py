@@ -263,6 +263,7 @@ class RC6StabilizationTests(unittest.TestCase):
         self.assertFalse((engine.paths.worktrees_dir / project.project_id / child.task_id).exists())
         self.assertEqual(self.git(self.repo, "branch", "--list", f"oksoko/{child.task_id}"), b"")
         self.assertEqual(engine.store.count_attempts(child.task_id), 0)
+        engine.registry.get("w").enqueue(FakeScriptStep(write_file=("result.txt", "retried edit")))
         result = engine.delegate_subtask(**request)
         self.assertEqual((result["task_id"], result["status"]), (child.task_id, "succeeded"))
 

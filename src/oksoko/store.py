@@ -17,7 +17,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
@@ -852,7 +852,9 @@ class StateStore:
 
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
-        """Serialize gate release and cancellation without holding a SQLite writer."""
+        """Order gate release, cancellation and policy changes for a project."""
+        if self._read_only:
+            raise StoreError("State store is read-only")
         platform = get_platform()
         platform.require_managed_process_groups()
         folder = self.db_path.parent / ".startup-locks"
@@ -1179,6 +1181,14 @@ class StateStore:
             and not tx.execute("SELECT 1 FROM tasks WHERE parent_task_id = ? LIMIT 1", (task["task_id"],)).fetchone()
         )
 
+    @staticmethod
+    def _quota_result_recorded_tx(tx: sqlite3.Connection, task_id: str) -> bool:
+        return tx.execute(
+            "SELECT 1 FROM attempts WHERE task_id = ? AND error_kind = 'quota_exhausted' "
+            "AND error_message = 'quota_after_result' LIMIT 1",
+            (task_id,),
+        ).fetchone() is not None
+
     def _orphan_requires_review_tx(self, tx: sqlite3.Connection, task: sqlite3.Row, unstarted: bool) -> bool:
         if unstarted:
             return False
@@ -1191,6 +1201,7 @@ class StateStore:
             ).fetchone()
             or task["worktree_path"] is not None or task["has_external_side_effects"]
             or (task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value and not task["idempotent"])
+            or self._quota_result_recorded_tx(tx, task["task_id"])
         )
 
     # --- Events ---
@@ -1466,7 +1477,6 @@ class StateStore:
         workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT,
         approved_workspace: tuple[str, dict[str, Any] | None] | None = None,
     ) -> ProjectRecord:
-        now = utc_now_iso()
         try:
             RoutingPolicy(routing_policy)
         except ValueError as exc:
@@ -1477,10 +1487,18 @@ class StateStore:
             if not math.isfinite(fv):
                 raise ValueError(f"Quota reserve for {k!r} must be a finite number")
             reserves[str(k)] = max(0.0, min(95.0, fv))
-        with self.transaction() as tx:
-            resolved, identity = self._identify_project(canonical_path)
-            project_id = make_project_id(resolved)
+        resolved, identity = self._identify_project(canonical_path)
+        project_id = make_project_id(resolved)
+        with closing(self._connect()) as conn:
+            existing = self._single_project_alias(self._project_aliases(conn, resolved, identity))
+        lock_id = existing["project_id"] if existing else project_id
+        with self._startup_lock(lock_id), self.transaction() as tx:
+            if self._identify_project(canonical_path) != (resolved, identity):
+                raise ProjectIdentityError("Project directory changed during registration")
             existing = self._single_project_alias(self._project_aliases(tx, resolved, identity, for_dispatch=True))
+            if (existing["project_id"] if existing else project_id) != lock_id:
+                raise ProjectIdentityError("Project registration changed while waiting for its startup lock")
+            now = utc_now_iso()
             if approved_workspace is not None:
                 expected_identity, expected_state = approved_workspace
                 actual_state = self.project_approval_state(self._row_to_project(existing)) if existing else None
@@ -1588,6 +1606,20 @@ class StateStore:
         finally:
             conn.close()
 
+    def recorded_project_directory_identity(self, project_id: str, canonical_path: Path) -> str | None:
+        """Get the recorded identity for comparison with a directory opened without following links."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT directory_identity FROM projects WHERE project_id = ? AND canonical_path = ?",
+                (project_id, str(canonical_path)),
+            ).fetchone()
+            if row is None:
+                raise ProjectIdentityError("Project no longer matches its registered path")
+            return row["directory_identity"]
+        finally:
+            conn.close()
+
     def get_project(self, project_id: str) -> ProjectRecord | None:
         conn = self._connect()
         try:
@@ -1603,6 +1635,15 @@ class StateStore:
         try:
             rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
             return [self._row_to_project(r) for r in rows]
+        finally:
+            conn.close()
+
+    def list_project_directories(self) -> list[tuple[str, Path, str | None]]:
+        """Read registered paths and recorded identities together for context filtering."""
+        conn = self._connect()
+        try:
+            return [(row["project_id"], Path(row["canonical_path"]), row["directory_identity"]) for row in
+                    conn.execute("SELECT project_id, canonical_path, directory_identity FROM projects")]
         finally:
             conn.close()
 
@@ -1623,7 +1664,7 @@ class StateStore:
             raise ValueError("guardian_enabled must be a boolean")
         if max_parallel_workers is not None and max_parallel_workers != "default":
             validate_worker_limit(max_parallel_workers, "Project max_parallel_workers")
-        with self.transaction() as tx:
+        with self._startup_lock(project_id), self.transaction() as tx:
             row = tx.execute(
                 "SELECT * FROM projects WHERE project_id = ?", (project_id,)
             ).fetchone()
@@ -2319,6 +2360,7 @@ class StateStore:
                 is_risky = (
                     self._uncertain_launch_tx(tx, open_task["task_id"])
                     or self._verified_attempt_tx(tx, open_task["task_id"])
+                    or self._quota_result_recorded_tx(tx, open_task["task_id"])
                     or open_task["worktree_path"] is not None
                     or (
                         had_attempt
@@ -2759,6 +2801,8 @@ class StateStore:
                     if error == ErrorKind.NONE:
                         error = ErrorKind.PROCESS_ERROR
                     reason = f"Recovered persisted worker outcome: {child['task_id']}={state.value}"
+                    if error == ErrorKind.NO_CHANGES:
+                        reason = safe_error_detail(error.value, child["error_message"]) or reason
                     break
                 else:
                     return None
@@ -4093,6 +4137,17 @@ class StateStore:
             tx.execute("UPDATE leases SET child_pid = ? WHERE session_id = ? AND active = 1",
                        (pid, session["session_id"]))
 
+    @staticmethod
+    def _launch_source_project(conn: sqlite3.Connection, task: sqlite3.Row) -> str | None:
+        # TEAM members inherit the policy owner bound to their director's recipe.
+        recipe_task = task
+        if task["parent_task_id"] is not None:
+            recipe_task = conn.execute("SELECT execution_spec_json FROM tasks WHERE task_id = ?",
+                                       (task["parent_task_id"],)).fetchone()
+            if recipe_task is None:
+                raise FencingTokenError("Attempt has no parent task")
+        return json.loads(recipe_task["execution_spec_json"] or "{}").get("source_project_id")
+
     def authorize_attempt_launch(
         self, attempt_id: str, launch: Callable[[], None],
         admit: Callable[[dict[str, QuotaSnapshot], ProjectRecord], None],
@@ -4101,17 +4156,23 @@ class StateStore:
         in_process: bool = False,
     ) -> None:
         """Durably admit a launch before invoking the callback that starts it."""
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                """SELECT t.project_id FROM attempts a JOIN tasks t ON a.task_id = t.task_id
+        with closing(self._connect()) as conn:
+            task = conn.execute(
+                """SELECT t.project_id, t.parent_task_id, t.execution_spec_json
+                   FROM attempts a JOIN tasks t ON a.task_id = t.task_id
                    WHERE a.attempt_id = ?""", (attempt_id,),
             ).fetchone()
-        finally:
-            conn.close()
-        if row is None:
-            raise FencingTokenError("Unknown attempt")
-        with self._startup_lock(row["project_id"]):
+            if task is None:
+                raise FencingTokenError("Unknown attempt")
+            project_id = task["project_id"]
+            source_id = self._launch_source_project(conn, task)
+        project_ids = {project_id}
+        if source_id is not None:
+            project_ids.add(source_id)
+        with ExitStack() as locks:
+            # Acquire all project locks before taking the global policy or SQLite writer lock.
+            for locked_id in sorted(project_ids):
+                locks.enter_context(self._startup_lock(locked_id))
             with (admission_lock if admission_lock is not None else nullcontext()), self.transaction() as tx:
                 attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
                 if not attempt or attempt["status"] != "running" or attempt["launch_authorized"]:
@@ -4127,11 +4188,19 @@ class StateStore:
                 if (task["session_id"] != attempt["session_id"] or task["status"] != TaskStatus.RUNNING.value
                         or task["assigned_provider"] != attempt["provider"] or not self._team_ready_tx(tx, task)):
                     raise FencingTokenError("Attempt no longer matches an admitted task")
+                if task["project_id"] != project_id or self._launch_source_project(tx, task) != source_id:
+                    raise FencingTokenError("Source project authorization changed")
                 project = tx.execute("SELECT * FROM projects WHERE project_id = ?",
                                      (task["project_id"],)).fetchone()
                 self._verify_project_identity_tx(tx, task["project_id"])
                 snapshots = self.list_quota_snapshots(conn=tx)
-                admit(snapshots, self._row_to_project(project))
+                current = self._row_to_project(project)
+                admit(snapshots, current)
+                if source_id is not None:
+                    source = tx.execute("SELECT * FROM projects WHERE project_id = ?", (source_id,)).fetchone()
+                    if source is None or (current.auto_failover and not source["auto_failover"]):
+                        raise FencingTokenError("Source project authorization changed")
+                    admit(snapshots, self._row_to_project(source))
                 if pre_commit_check is not None:
                     pre_commit_check()
                 tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
@@ -4163,6 +4232,7 @@ class StateStore:
         log_path: str | None = None,
         completion_verified: bool = False,
         report: dict[str, Any] | None = None,
+        quota_after_result: bool = False,
     ) -> bool:
         now = utc_now_iso()
         clean_error = safe_error_detail(None, error_message)
@@ -4181,6 +4251,10 @@ class StateStore:
                 status = "launch_uncertain"
             elif status == "not_started" and attempt["launch_authorized"]:
                 status = "failed"
+            if (quota_after_result and status == "failed" and attempt["launch_authorized"]
+                    and error_kind == ErrorKind.QUOTA_EXHAUSTED):
+                # Persist the replay prohibition with the attempt, before updating the task.
+                clean_error = "quota_after_result"
             self._stop_attempt_group(attempt, 0, verify_only=True)
             tx.execute("UPDATE sessions SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
             tx.execute("UPDATE leases SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))

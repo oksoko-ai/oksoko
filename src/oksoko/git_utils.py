@@ -54,6 +54,10 @@ class DeliverableScopeError(GitError):
     """A worker changed or proposed a link outside its registered project."""
 
 
+class NoWorktreeChanges(GitError):
+    """An isolated write produced no project file changes."""
+
+
 DELIVERABLE_MANIFEST_CHANGED = "Deliverable manifest changed since it was approved"
 
 
@@ -78,6 +82,7 @@ _RESTORE_DOWNGRADE_MARKER = (
     b"created the journal before downgrading or changing this checkout.\n"
 )
 _TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"})
+_OKSOKO_PATHS = frozenset({".oksoko", ".oksoko-restore", "devam.md", "devam.oksoko-checkpoint.md"})
 _MAX_DELIVERABLE_FILE_BYTES = 20 * 1024 * 1024
 
 
@@ -516,6 +521,11 @@ def _sensitive_entry(name: str, excludes: list[str]) -> bool:
     return any(is_sensitive_path(str(part), excludes) for part in (path, *path.parents) if part != Path("."))
 
 
+def sensitive_deliverable_path(name: str, excludes: list[str] | None = None) -> bool:
+    """Return whether a relative path is protected by the sensitive-path rules."""
+    return _sensitive_entry(name, [*DEFAULT_SENSITIVE_EXCLUDES, *(excludes or [])])
+
+
 def _ignored_entries(cwd: Path, names: set[str], git_args: tuple[str, ...] = ()) -> set[str]:
     if not names:
         return set()
@@ -694,6 +704,7 @@ def capture_worktree_deliverable(
     max_file_bytes: int = _MAX_DELIVERABLE_FILE_BYTES,
     max_diff_summary_bytes: int = 65_536,
     include_diff_stats: bool = False,
+    require_changes: bool = False,
 ) -> DeliverableBundle:
     """Snapshot worktree bytes against the original base using a private Git index."""
     excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])]
@@ -857,6 +868,10 @@ def capture_worktree_deliverable(
                     "path": name, "status": "M" if old_mode else "A", "size_bytes": len(data),
                     "sha256": hashlib.sha256(data).hexdigest(), "mode": mode, "canonical_oid": oid,
                 })
+
+            if (require_changes and not sensitive and not (ignored - tool_cache)
+                    and not any(not _OKSOKO_PATHS.intersection(Path(row["path"]).parts) for row in records)):
+                raise NoWorktreeChanges()
 
             _capture_git(wt, ["update-index", "-z", "--index-info"], env=env,
                          input_bytes=b"".join(updates + additions))
@@ -1803,18 +1818,73 @@ def _delete_worktree_branch(handle: WorktreeHandle, expected_tip: str) -> bool:
     return not _run_git(["update-ref", "--no-deref", "-d", ref, expected_tip], cwd=handle.repo_root).returncode
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _entry_identity(info: os.stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def project_file_snapshot(
+    root: Path, *, state_roots: Iterable[Path], sensitive_excludes: Iterable[str],
+) -> dict[Path, tuple[int, ...]]:
+    """Fingerprint project files without opening them or running Git filters."""
+    excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *sensitive_excludes]
+    private_roots = {path for path in state_roots if path.is_relative_to(root)}
+
+    def excluded(path: Path) -> bool:
+        relative = path.relative_to(root)
+        return bool(
+            _OKSOKO_PATHS.intersection(relative.parts) or relative.name == ".git"
+            or _TOOL_CACHE_DIRS.intersection(relative.parts)
+            or _sensitive_entry(relative.as_posix(), excludes)
+            or any(path.is_relative_to(private) for private in private_roots)
+        )
+
+    try:
+        checkout = _run_git(["rev-parse", "--is-inside-work-tree"], cwd=root)
+    except GitExecutableMissing:
+        checkout = None
+    if checkout is not None and checkout.returncode == 0 and checkout.stdout.strip() == "true":
+        # Use the same tracked and non-ignored untracked paths as deliverable capture.
+        names = _git_paths(_capture_git(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]))
+        paths = (_safe_entry(root, name) for name in names if not excluded(root / _relative_entry(name)))
+    else:
+        if checkout is not None and "not a git repository" not in checkout.stderr:
+            raise GitError("Cannot verify the project checkout")
+
+        def walk_files() -> Iterator[Path]:
+            for directory, dirs, files in os.walk(root, onerror=_raise_walk_error):
+                parent = Path(directory)
+                dirs[:] = [name for name in dirs if not excluded(parent / name)]
+                yield from (parent / name for name in dirs)
+                yield from (parent / name for name in files if not excluded(parent / name))
+
+        paths = walk_files()
+
+    snapshot = {}
+    for path in paths:
+        try:
+            info = get_platform().lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except UnsafePathError as exc:
+            raise GitError("Cannot verify an unsafe project path") from exc
+        if not stat.S_ISDIR(info.st_mode):
+            snapshot[path.relative_to(root)] = _entry_identity(info)
+    return snapshot
+
+
 def worktree_contents(handle: WorktreeHandle) -> dict[Path, tuple[int, ...] | bytes]:
     """Fingerprint checkout entries, including ignored files and empty directories."""
-    def raise_walk_error(exc: OSError) -> None:
-        raise exc
 
     if not stat.S_ISDIR(handle.worktree_path.lstat().st_mode):
         raise GitError("The isolated worktree is no longer a directory")
     contents: dict[Path, tuple[int, ...] | bytes] = {}
-    for root, dirs, files in os.walk(handle.worktree_path, onerror=raise_walk_error):
+    for root, dirs, files in os.walk(handle.worktree_path, onerror=_raise_walk_error):
         for path in (Path(root), *(Path(root) / name for name in (*dirs, *files))):
-            info = path.lstat()
-            contents[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            contents[path] = _entry_identity(path.lstat())
     git_checks = {
         "HEAD": ["rev-parse", "HEAD"],
         "branch": ["rev-parse", "--symbolic-full-name", "HEAD"],

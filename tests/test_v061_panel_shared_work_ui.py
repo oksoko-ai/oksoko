@@ -265,6 +265,7 @@ class Element extends EventTarget {
   close() { this.open = false; this.dispatchEvent(new Event("close")); }
   focus() {}
   click() { this.dispatchEvent(new Event("click")); }
+  reportValidity() { return true; }
 }
 
 const dialogs = new Element("dialogs");
@@ -459,10 +460,27 @@ assert.ok(requests.some(([method, path]) => method === "GET" && path === "/api/w
 panel.close();
 
 change(stage.querySelector("select"), "workspace");
-assert.equal(stage.querySelector("form").hidden, true);
-click(stage, "New chat");
+const composer = stage.querySelector("form");
+assert.ok(!composer.hidden);
+const chatsBefore = requests.filter(([method, path]) => method === "POST" && path === "/api/chats").length;
 await tick();
-assert.deepEqual(post(), ["POST", "/api/chats", {workspace_id: "workspace"}]);
+assert.equal(requests.filter(([method, path]) => method === "POST" && path === "/api/chats").length, chatsBefore);
+composer.querySelector("textarea").value = "Project question";
+composer.dispatchEvent(new Event("submit", {cancelable: true}));
+await tick();
+await tick();
+const scopedPosts = requests.filter(([method]) => method === "POST").slice(-2);
+assert.deepEqual(scopedPosts[0], ["POST", "/api/chats", {workspace_id: "workspace"}]);
+assert.equal(scopedPosts[1][1], "/api/chats/scoped/messages");
+assert.equal(scopedPosts[1][2].text, "Project question");
+assert.equal(scopedPosts[1][2].workspace_id, "workspace");
 assert.equal(store.chatId, "scoped");
-assert.ok(requests.some(([, path]) => path === "/api/chats/scoped?workspace_id=workspace"));
+click(stage, "Assign Work");
+composer.dispatchEvent(new Event("submit", {cancelable: true}));
+const scopedPanel = dialog();
+scopedPanel.querySelector("textarea").value = "Project work";
+scopedPanel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
+await tick();
+assert.equal(post()[1], "/api/chats/scoped/work");
+assert.equal(submitted.workspace_id, "workspace");
 """

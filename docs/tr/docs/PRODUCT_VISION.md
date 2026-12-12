@@ -25,7 +25,7 @@ Oksoko, yapay zekâ ajanlarını koordine etmek için kendi sunucunuzda barınd�
 
 ### B. Konuşma geçmişi
 
-Panel, konuşma geçmişini sağlayıcıdan bağımsız saklar. Projesiz sohbetlerde ileti gönderilebilir ve konuşmaya devam edilebilir. Çalışma alanı seçimi, sohbet geçmişinin kapsamını belirler. Proje dosyalarına erişmeden sohbet oluşturabilir, listeleyebilir ve önceki sohbetleri açabilirsiniz. Seçilmiş bağlamı koruyarak ajan değiştirme ve konuşmayı farklı arayüzlerde sürdürme hedefleri henüz geliştirme aşamasındadır. [Sohbetin bugünkü işleyişi](USAGE.md#yerel-konuşma-ve-projeler)
+Panel, konuşma geçmişini sağlayıcıdan bağımsız saklar. Projesiz sohbetlerde ileti gönderilebilir ve konuşmaya devam edilebilir. Çalışma alanı seçimi, sohbet geçmişinin kapsamını belirler ve sohbetlerin kayıtlı proje dosyalarının filtrelenmiş bir kopyasını okumasını sağlar. Seçilmiş bağlamı koruyarak ajan değiştirme ve konuşmayı farklı arayüzlerde sürdürme hedefleri henüz geliştirme aşamasındadır. [Sohbetin bugünkü işleyişi](USAGE.md#yerel-konuşma-ve-projeler)
 
 ### C. Çok katmanlı bellek (kesin yalıtım)
 

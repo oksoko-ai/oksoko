@@ -463,6 +463,19 @@ class AgyManagedTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "slash command"):
             self.adapter.build_command(RunRequest("  /usage", self.repo, binary_path="/fixture/agy"))
 
+    def test_quota_error_in_response_preserves_possible_result_text(self):
+        for response, error, expected in (
+            ("quota exhausted", None, ""),
+            ("quota exhausted\nPartial fixture findings", None, "quota exhausted\nPartial fixture findings"),
+            ("quota exhausted", "429 rate limit exceeded", "quota exhausted"),
+        ):
+            with self.subTest(response=response, error=error):
+                doc = {"status": "ERROR", "response": response, "error": error}
+                result = self.adapter.parse_output(ProcessResult(3, json.dumps(doc), "", False, False, 0.1, 1))
+                self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+                self.assertEqual(result.output_text, expected)
+                self.assertEqual(result.raw_metadata.get("final_message"), expected or None)
+
     def routing_project(self, model="gemini-4-neon", *, codex_quota=20, script=None, allow=None):
         self.config["usage"]["groups"][0]["buckets"][1]["remaining_fraction"] = 0.8
         self.configure()
@@ -526,6 +539,17 @@ class AgyManagedTests(unittest.TestCase):
         observed = self.eng.refresh_quotas(["agy"])["agy"]
         self.assertEqual(observed.availability, Availability.EXHAUSTED)
         self.assertEqual(observed.effective_quota_pool, "agy:default:Gemini Models")
+
+    def test_agy_quota_with_possible_result_requires_review(self):
+        codex = self.routing_project()
+        self.configure(turn_error="quota exhausted\nPartial fixture findings")
+        result = self.eng.run_managed_task(project_path=self.repo, prompt="fixture")
+        self.assertEqual(result.task.status, TaskStatus.NEEDS_REVIEW)
+        self.assertEqual(result.task.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(result.failovers, [])
+        self.assertEqual(result.final_output, "")
+        self.assertEqual(self.eng.resume_project(self.repo, task_id=result.task.task_id, force=True), [])
+        self.assertEqual(codex.calls, [])
 
     def test_agy_zero_bucket_at_launch_fails_over_without_a_turn(self):
         self.routing_project()

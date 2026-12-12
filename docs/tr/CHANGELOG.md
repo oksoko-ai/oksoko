@@ -4,6 +4,19 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.6.8]
+
+Değişiklikleri ajanlar ayrı çalışma kopyalarında yazdı. Hiçbirini yazmamış bir ajan sonucu iki kez denetledi.
+
+- **Proje sohbetleri.** Bir proje seçiliyken sohbet yazma kutusu açık kalır. İlk mesaj sohbeti o projeye kaydeder. Mümkün olduğunda her tur, okuma kilidi altında alınan güncel, filtrelenmiş ve salt okunur bir proje kopyasını okur. Gizli yollar, sağlayıcı ayarları, kimlik bilgileri, bağlantılar ve içindeki ayrıca kayıtlı projeler kopyaya alınmaz; kopya tur bitince silinir. Kopya hazırlanamazsa sohbet onsuz yanıt verir ve bunu belirtir. Proje sohbetleri projenin sağlayıcılarına, yönlendirme politikasına ve otomatik geçiş ayarına uyar. Proje sohbetinden İş Ver projenin politikasına uyar; proje klasörü iş klasörü kökünün altındaysa onu seçili getirir.
+- **Konsül komutu.** `oksoko council run BRIEF` uygun ajanlarla salt okunur incelemeler yapar, bulguları bir başkan ajana birleştirtir. `--fix` ile bir ajan yalıtılmış bir düzeltme hazırlar, başka bir ajan onu denetler. Düzeltme onayınızı bekler. Güvenlik reddi ya da sonuçtan sonra biten kota o aşamayı sonlandırır ve hazırlanan düzeltmeyi inceleme için saklar. Sonuçlar `council status` ve `council show` ile okunur.
+- **Üye devri.** Kota bir üyeyi sonuç üretmeden durdurursa ve otomatik geçiş açıksa o adımı uygun başka bir ajan devralabilir. Kapalıysa Oksoko başka bir ajanın devralabileceğini söyler. Sağlayıcının güvenlik politikası retleri ayrı tanınır ve hiçbir zaman başka ajana verilmez. Kota sonuç üretildikten sonra biterse iş yeniden çalıştırılmaz, incelemeye gider.
+- **Hiçbir şeyi değiştirmeyen yazma işleri.** Hiçbir dosyayı değiştirmeden biten bir yazma işi başarılı sayılmaz; `no_changes` nedeniyle incelemeye gider. Bilerek değişiklik yapmayan çalıştırmalar için `--allow-no-changes` kullanılabilir.
+- **OpenCode.** Ücretsiz model denetimi güncel model listesiyle yeniden çalışır, her denemede bir kez yapılır ve yanıt son mesajın tamamıdır.
+- **Codex hataları.** Yapılandırılmış son hata asıl neden olarak kalır; ilgisiz hata çıktısı kota geçişine yol açamaz.
+- **Proje politikası değişiklikleri.** Projenin izinli sağlayıcıları veya yönlendirme politikası değiştiğinde bu değişiklik başlatma kararıyla sıralanır; izni kaldırılan bir sağlayıcı sonradan sohbet veya iş başlatamaz.
+- **Türkçe metinler.** Telegram, Mini App ve panel kullanıcıya "siz" diye hitap eder. Düğmeler ve başlıklar kısa hâlini korur.
+
 ## [0.6.7]
 
 - **Eski Codex bekletmeleri.** Bir Codex profilindeki çalışma sırasında konan kota bekletmesi, sıfırlanma saatinden sonra Codex uygulama sunucusu aynı profil ve havuz için kullanılabilir kota bildirip olağan kullanıma açıkça izin verdiğinde kalkar. Önceden, çakışan bir okumayla birleşip hesap bilgisini kaybetmiş bir bekletme elle temizlenene kadar kalıyordu ve `quota recover` onu reddediyordu.

@@ -259,7 +259,6 @@ function openPanel() {
         type: "button",
         class: "rail-new-chat",
         title: t("newChat"),
-        hidden: Boolean(store.chatWorkspace),
         "aria-label": t("newChat"),
         onclick: () => openChat(null),
       }, svgIcon("plus", 14)));

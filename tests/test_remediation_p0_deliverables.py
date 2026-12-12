@@ -219,7 +219,7 @@ class TestP0DeliverablesAndGitSafety(unittest.TestCase):
         for scope, subtasks in ((PermissionScope.WORKSPACE_WRITE, None),
                                 (PermissionScope.READ_ONLY, [SubtaskSpec("Review", provider="w")])):
             outcome = eng.run_managed_task(project_path=self.repo, director_provider="d", prompt="Review repo",
-                                           permission_scope=scope, subtasks=subtasks)
+                                           permission_scope=scope, subtasks=subtasks, allow_no_changes=True)
             self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
             self.assertEqual(director.calls[-1].permission_scope, scope)
         self.assertEqual(worker.calls[0].permission_scope, PermissionScope.READ_ONLY)

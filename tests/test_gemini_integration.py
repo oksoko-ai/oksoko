@@ -32,7 +32,7 @@ class GeminiIntegrationTests(unittest.TestCase):
     engine = fixtures.SecondRemediationTests.engine
 
     def test_restore_owns_project_lease_through_restore_and_failure(self):
-        engine = self.engine(FakeAdapter("d"), FakeAdapter("w"))
+        engine = self.engine(FakeAdapter("d"), FakeAdapter("w", script=[FakeScriptStep(write_file=("result", "edit"))]))
         result = engine.run_managed_task(
             project_path=self.repo,
             prompt="fixture",

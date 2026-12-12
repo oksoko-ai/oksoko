@@ -791,8 +791,8 @@ h2 {{
       }});
       if (!resp.ok) {{
         showBanner(resp.status === 401 || resp.status === 403
-          ? "Kimlik doğrulaması başarısız. Paneli Telegram sohbetinden tekrar aç."
-          : "Durum alınamadı. Birkaç saniye sonra Yenile'ye bas.");
+          ? "Kimlik doğrulaması başarısız. Paneli Telegram sohbetinden tekrar açın."
+          : "Durum alınamadı. Birkaç saniye sonra Yenile'ye basın.");
         return;
       }}
       const data = await resp.json();

@@ -181,6 +181,8 @@ class OpenCodeOutputTests(unittest.TestCase):
             {"type": "text", "sessionID": "ses_fixture", "part": {"type": "text", "text": f"Café {token[:12]}"}},
             {"type": "tool_use", "part": {"type": "tool", "text": "tool transcript"}},
             {"type": "reasoning", "part": {"type": "reasoning", "text": "private reasoning"}},
+            {"type": "step_start", "part": {"type": "step-start"}},
+            {"type": "part", "part": {"type": "text", "text": token[:12]}},
             {"type": "part", "part": {"type": "text", "text": token[12:] + "\nDone."}},
             {"type": "step_finish", "part": {"type": "step-finish", "reason": "stop"}},
         )
@@ -192,7 +194,7 @@ class OpenCodeOutputTests(unittest.TestCase):
             stdout_validation=observer.result(), stdout_json=observer.output_summary(65536),
         ))
         self.assertTrue(result.ok)
-        self.assertEqual(result.output_text, "Café [REDACTED_GH_TOKEN]\nDone.")
+        self.assertEqual(result.output_text, "[REDACTED_GH_TOKEN]\nDone.")
         self.assertEqual(result.provider_session_id, "ses_fixture")
 
     def test_result_text_takes_precedence_and_single_object_remains_supported(self):

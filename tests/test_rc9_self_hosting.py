@@ -99,7 +99,7 @@ class SelfHostingTests(TestCase):
         package = self.root / "site-packages/oksoko/__init__.py"
         package.parent.mkdir(parents=True)
         package.write_text("fixture installed distribution")
-        engine = self.engine(FakeAdapter("d"))
+        engine = self.engine(FakeAdapter("d", script=[FakeScriptStep(write_file=("fixture.txt", "edit"))]))
         with patch("oksoko.__file__", str(package)):
             self.assertTrue(engine.project_overlaps_installed_source(package.parent))
             self.assertFalse(engine.project_overlaps_installed_source(self.repo))

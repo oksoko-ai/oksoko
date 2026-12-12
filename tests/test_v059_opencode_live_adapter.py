@@ -52,14 +52,14 @@ class OpenCodeLiveAdapterTests(unittest.TestCase):
         self.assertTrue(discovery.healthy)
         self.assertEqual(discovery.billing.mode, "free")
 
-    def test_scopes_pin_listed_model_and_recheck_before_launch(self):
+    def test_scopes_pin_listed_model_with_one_catalog_probe(self):
         for scope in PermissionScope:
             with self.subTest(scope=scope), patch(PROBE, return_value=(0, FREE + "\n" + OTHER, "")) as probe:
                 write = scope == PermissionScope.WORKSPACE_WRITE
                 request = replace(self.request, permission_scope=scope, model=FREE if write else None)
                 result = self.adapter.execute(request, self.runner)
                 self.assertTrue(result.ok, result.error_message)
-                self.assertEqual(probe.call_count, 2)
+                self.assertEqual(probe.call_count, 1)
                 self.assertEqual(self.runner.run.call_args.args[0], [
                     str(self.binary), "run", *([] if write else ["--agent", "plan"]),
                     "--pure", "--format", "json", "--model", FREE if write else OTHER, "--", "Review",
@@ -76,11 +76,14 @@ class OpenCodeLiveAdapterTests(unittest.TestCase):
                     self.assertFalse(result.ok)
         self.runner.run.assert_not_called()
 
-    def test_model_withdrawn_before_launch(self):
+    def test_fresh_attempt_rediscovers_a_withdrawn_model(self):
+        request = replace(self.request, model=FREE)
         with patch(PROBE, side_effect=[(0, FREE, ""), (0, OTHER, "")]):
-            result = self.adapter.execute(self.request, self.runner)
+            self.assertTrue(self.adapter.execute(request, self.runner).ok)
+            result = self.adapter.execute(request, self.runner)
         self.assertFalse(result.ok)
-        self.assertIn("before launch", result.error_message)
+        self.assertEqual(result.error_kind, ErrorKind.PAID_API)
+        self.runner.run.assert_called_once()
 
     def test_paid_environment_or_override_blocks_execution(self):
         with patch(PROBE) as probe:

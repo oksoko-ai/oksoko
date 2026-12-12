@@ -193,6 +193,8 @@ class RC5StabilizationTests(unittest.TestCase):
                 self.assertEqual((entry["status"], entry["launch_authorized"]), ("not_started", 0))
                 self.assertFalse(director.calls)
                 worker.set_quota_snapshot(quota("w", 85))
+                if scope == PermissionScope.WORKSPACE_WRITE:
+                    worker.enqueue(FakeScriptStep(write_file=("result.txt", "resumed edit")))
                 resumed, = engine.resume_project(self.repo, force=True)
                 self.assertEqual(resumed.task.status, TaskStatus.SUCCEEDED)
                 entries = engine.store.list_attempts(child.task_id)

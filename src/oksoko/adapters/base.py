@@ -77,6 +77,10 @@ _QUOTA_PATTERNS = re.compile(
     r"spending[\s_-]+limit|run out of credits|\bHTTP(?:/\d+(?:\.\d+)?)?\s+402\b|"
     r"\b402\s+payment required\b|\A402\Z)"
 )
+_QUOTA_ONLY_TERMINAL = re.compile(
+    r"(?:429[ \t]+)?(?:rate[ \t]+limit[ \t]+exceeded|quota[ \t]+(?:exceeded|exhausted)|too[ \t]+many[ \t]+requests)[.!]?",
+    re.IGNORECASE,
+)
 _SESSION_REFRESH_FAILURE = re.compile(
     r"(?i)(?:failed|unable|could not) to refresh (?:the )?(?:session|(?:oauth |access )?token)"
     r"|(?:session|(?:oauth |access )?token) refresh failed|\binvalid_grant\b"
@@ -92,6 +96,7 @@ _DIAGNOSTIC_HINT = re.compile(b"|".join(map(re.escape, (
     b"logged in", b"authenticat", b"api key", b"expired", b"login", b"401", b"403", b"unauthorized",
     b"econn", b"etimedout", b"name resolution", b"refused", b"unreachable", b"dns lookup", b"hang up", b"handshake",
     b"retry-after", b"retry after", b"try again in",
+    b"cyber_policy", b"content_policy_violation", b"prohibited_content",
 ))))
 
 
@@ -134,6 +139,9 @@ _NETWORK_PATTERNS = re.compile(
 )
 
 
+_POLICY_CODES = re.compile(r"\b(?:cyber_policy|content_policy_violation|prohibited_content)\b", re.IGNORECASE)
+
+
 def classify_cli_error(returncode: int, stdout: str, stderr: str, timed_out: bool, canceled: bool) -> ErrorKind:
     """Distinguish real quota exhaustion from auth, network, timeout, and tool errors."""
     if canceled:
@@ -147,6 +155,8 @@ def classify_cli_error(returncode: int, stdout: str, stderr: str, timed_out: boo
     err_text = stderr.strip()
     out_text = stdout.strip()
     primary = err_text if err_text else out_text
+    if _POLICY_CODES.search(primary):
+        return ErrorKind.POLICY_REFUSAL
     # Check auth before quota so a 401/login prompt is never misclassified as quota.
     if _AUTH_PATTERNS.search(primary) or _SESSION_REFRESH_FAILURE.search(primary):
         return ErrorKind.AUTH_REQUIRED
@@ -158,23 +168,18 @@ def classify_cli_error(returncode: int, stdout: str, stderr: str, timed_out: boo
 
 
 def classify_structured_error(terminal_message: str, stderr: str = "") -> ErrorKind:
-    """Classify a structured terminal error from provider JSON, prioritizing it over benign stderr warnings."""
+    """Use the structured diagnosis, with a veto for explicit stderr policy codes."""
     msg = (terminal_message or "").strip()
-    if msg:
-        if _AUTH_PATTERNS.search(msg) or _SESSION_REFRESH_FAILURE.search(msg):
-            return ErrorKind.AUTH_REQUIRED
-        if _QUOTA_PATTERNS.search(msg):
-            return ErrorKind.QUOTA_EXHAUSTED
-        if _NETWORK_PATTERNS.search(msg):
-            return ErrorKind.NETWORK_ERROR
     err = (stderr or "").strip()
-    if err:
-        if _AUTH_PATTERNS.search(err) or _SESSION_REFRESH_FAILURE.search(err):
-            return ErrorKind.AUTH_REQUIRED
-        if _QUOTA_PATTERNS.search(err):
-            return ErrorKind.QUOTA_EXHAUSTED
-        if _NETWORK_PATTERNS.search(err):
-            return ErrorKind.NETWORK_ERROR
+    if _POLICY_CODES.search(msg) or _POLICY_CODES.search(err):
+        return ErrorKind.POLICY_REFUSAL
+    primary = msg or err
+    if _AUTH_PATTERNS.search(primary) or _SESSION_REFRESH_FAILURE.search(primary):
+        return ErrorKind.AUTH_REQUIRED
+    if _QUOTA_PATTERNS.search(primary):
+        return ErrorKind.QUOTA_EXHAUSTED
+    if _NETWORK_PATTERNS.search(primary):
+        return ErrorKind.NETWORK_ERROR
     return ErrorKind.PROCESS_ERROR
 
 
@@ -182,9 +187,12 @@ def classify_terminal_result(proc: ProcessResult, terminal_error: str | None) ->
     if proc.output_incomplete and not (proc.canceled or proc.timed_out):
         return ErrorKind.PROCESS_ERROR
     if terminal_error is not None and not (proc.canceled or proc.timed_out):
-        if terminal_error.strip():
-            return classify_structured_error(terminal_error)
-        return classify_structured_error("", proc.stderr)
+        kind = classify_structured_error(terminal_error, proc.stderr)
+        if kind == ErrorKind.POLICY_REFUSAL or proc.stderr_error_kind == ErrorKind.POLICY_REFUSAL:
+            return ErrorKind.POLICY_REFUSAL
+        if not terminal_error.strip() and proc.stderr_error_kind is not None:
+            return proc.stderr_error_kind
+        return kind
     return classify_cli_error(proc.returncode, proc.stdout, proc.stderr, proc.timed_out, proc.canceled)
 
 
@@ -300,17 +308,24 @@ class BoundedJsonObserver:
         if (tokens := reported_usage_tokens(parsed.get("usage"))) is not None:
             metadata["usage_tokens"] = tokens
         text = text_val if isinstance(text_val, str) else ""
+        terminal_error = None
+        if failed or parsed.get("is_error") is True:
+            errors = parsed.get("errors")
+            values = [parsed.get("error"), *(errors[:8] if isinstance(errors, list) else [errors])]
+            messages = [self._error_text(value) for value in values]
+            explicit_error = " ".join(message for message in messages if message)
+            terminal_error = explicit_error or text.strip()
+            # Claude and agy can put a bare quota diagnostic in the answer field.
+            # Preserve any separately reported result and any ambiguous answer text.
+            if failed and not explicit_error and _QUOTA_ONLY_TERMINAL.fullmatch(terminal_error):
+                text = ""
+            completed = False
         self._output = JsonTerminalOutput(
             text, session_id if isinstance(session_id, str) else None,
             {key: value for key, value in metadata.items()
              if value is None or isinstance(value, (bool, int, float, str))},
         )
-        if failed or parsed.get("is_error") is True:
-            errors = parsed.get("errors")
-            values = [parsed.get("error"), *(errors[:8] if isinstance(errors, list) else [errors])]
-            messages = [self._error_text(value) for value in values]
-            return False, (" ".join(message for message in messages if message) or text.strip())[:4096]
-        return completed, None
+        return completed, terminal_error[:4096] if terminal_error is not None else None
 
     @staticmethod
     def _error_text(value: object) -> str:
@@ -553,7 +568,8 @@ class StderrClassifier:
 
     HEAD_BYTES = 256 * 1024
     TAIL_BYTES = 128 * 1024
-    _PRIORITY = {ErrorKind.NETWORK_ERROR: 1, ErrorKind.QUOTA_EXHAUSTED: 2, ErrorKind.AUTH_REQUIRED: 3}
+    _PRIORITY = {ErrorKind.NETWORK_ERROR: 1, ErrorKind.QUOTA_EXHAUSTED: 2, ErrorKind.AUTH_REQUIRED: 3,
+                 ErrorKind.POLICY_REFUSAL: 4}
 
     def __init__(self) -> None:
         self._diagnostic: TerminalDiagnostic | None = None
@@ -590,7 +606,8 @@ class StderrClassifier:
             self._retry_hint = candidate.retry_after_seconds or extract_retry_after_seconds(text)
         priority = self._PRIORITY.get(candidate.kind, 0)
         if priority and (self._diagnostic is None or priority > self._PRIORITY[self._diagnostic.kind]
-                         or (candidate.refresh_failed and not self._diagnostic.refresh_failed)):
+                         or (candidate.kind == self._diagnostic.kind
+                             and candidate.refresh_failed and not self._diagnostic.refresh_failed)):
             self._diagnostic = candidate
 
 
@@ -640,8 +657,12 @@ def parse_json_terminal(
         metadata["final_message"] = output.removesuffix(OUTPUT_TRUNCATION_MARKER).strip()
     diagnostic = None
     if not (proc.output_incomplete or proc.canceled or proc.timed_out):
-        if terminal_error and terminal_error.strip():
+        if stderr_diagnostic is not None and stderr_diagnostic.kind == ErrorKind.POLICY_REFUSAL:
+            diagnostic = stderr_diagnostic
+        elif terminal_error and terminal_error.strip():
             diagnostic = TerminalDiagnostic.classify(terminal_error)
+            if diagnostic.kind == ErrorKind.QUOTA_EXHAUSTED and _POLICY_CODES.search(proc.stderr):
+                diagnostic = TerminalDiagnostic(ErrorKind.POLICY_REFUSAL)
         elif terminal_error is not None:
             diagnostic = stderr_diagnostic or TerminalDiagnostic.classify(proc.stderr)
         elif proc.returncode != 0:

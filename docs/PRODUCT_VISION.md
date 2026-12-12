@@ -26,8 +26,8 @@ who are unfamiliar with terminals and provider configuration.
 
 The Panel stores provider-independent conversation history. Project-free
 chats support messages and follow-ups. The workspace selector scopes chat
-history. It supports creating, listing, and reopening chats, with no access
-to project files. Switching agents with curated context and continuing a
+history and lets chats read a filtered copy of the registered project's files.
+Switching agents with curated context and continuing a
 conversation across interfaces remain goals. [Current chat behavior](USAGE.md#local-conversation-and-projects)
 
 ### C. Multi-Layered Memory (Strict Isolation)

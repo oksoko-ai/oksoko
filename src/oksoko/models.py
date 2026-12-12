@@ -193,7 +193,9 @@ class Availability(str, Enum):
 
 class ErrorKind(str, Enum):
     NONE = "none"
+    NO_CHANGES = "no_changes"
     QUOTA_EXHAUSTED = "quota_exhausted"
+    POLICY_REFUSAL = "policy_refusal"
     PAID_API = "paid_api"
     AUTH_REQUIRED = "auth_required"
     NETWORK_ERROR = "network_error"
@@ -201,6 +203,10 @@ class ErrorKind(str, Enum):
     TOOL_ERROR = "tool_error"
     PROCESS_ERROR = "process_error"
     CANCELED = "canceled"
+
+
+class ReplayBlockReason(str, Enum):
+    QUOTA_AFTER_RESULT = "quota_after_result"
 
 
 class CapabilitySupport(str, Enum):

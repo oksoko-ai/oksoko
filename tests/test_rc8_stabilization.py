@@ -85,7 +85,7 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(engine.store.get_latest_checkpoint(project.project_id).task_id, queued.task.task_id)
 
     def test_checkpoint_rejects_malformed_persisted_metadata(self):
-        engine = self.engine(FakeAdapter("d"), FakeAdapter("w"))
+        engine = self.engine(FakeAdapter("d"), FakeAdapter("w", script=[FakeScriptStep(write_file=("result", "done"))]))
         project, director, child = self.staged(engine)
         with engine.store.transaction() as db:
             db.execute("UPDATE checkpoints SET workers_json = ? WHERE task_id = ?", ("[null]", director.task_id))

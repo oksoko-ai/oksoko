@@ -393,11 +393,11 @@ class PanelI18nModesTests(unittest.TestCase):
         ])
         self.assertEqual(rows[1]["attempts"], [
             {"number": 2, "profile": "previous-profile", "model": "earlier-model", "effort": "low", "tokens": 137,
-             "status": "failed", "retry": False, "provider_switch": False},
+             "status": "failed", "retry": False, "provider_switch": False, "error_kind": "none"},
             {"number": 3, "profile": "previous-profile", "model": "earlier-model", "effort": "low", "tokens": None,
-             "status": "failed", "retry": True, "provider_switch": False},
+             "status": "failed", "retry": True, "provider_switch": False, "error_kind": "none"},
             {"number": 5, "profile": "fixture", "model": "recorded-model", "effort": "high", "tokens": 0,
-             "status": "succeeded", "retry": True, "provider_switch": True},
+             "status": "succeeded", "retry": True, "provider_switch": True, "error_kind": "none"},
         ])
         self.assertIsNone(rows[2]["attempts"][0]["model"])
         self.assertIsNone(rows[2]["attempts"][0]["tokens"])

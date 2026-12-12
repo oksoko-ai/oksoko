@@ -25,9 +25,9 @@ from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
-from oksoko.models import Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key
+from oksoko.models import ErrorKind, Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key
 from oksoko.outcomes import OutcomeEvidence
-from oksoko.panel_i18n import translate
+from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import ProjectIdentityError, StateStore, safe_error_detail
@@ -37,9 +37,9 @@ from oksoko.telegram_bot import (
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
-    blocked_stage_message, stage_key, work_providers, work_workspace,
+    blocked_stage_message, quota_stage_message, stage_key, work_providers, work_workspace,
 )
-from oksoko.work_folders import FolderError, WorkFolders
+from oksoko.work_folders import FolderError, WorkFolders, project_root_for_folder
 
 MAX_ATTACHMENT_TEXT = 20_000
 MAX_IMAGE_BYTES = 2_000_000
@@ -87,6 +87,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     share_state TEXT,
     owner_scope TEXT,
     owner_project_id TEXT,
+    chat_workspace_id TEXT,
     candidate_count INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
@@ -154,7 +155,7 @@ TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
-    "candidate_count"
+    "chat_workspace_id, candidate_count"
 )
 _METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort"
 _ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
@@ -166,6 +167,15 @@ def _digest(data: Any) -> str:
 
 def _valid_digest(value: Any, expected: str) -> bool:
     return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{64}", value)) and hmac.compare_digest(value, expected)
+
+
+def _load_steps(encoded: str) -> list[dict[str, Any]]:
+    steps = json.loads(encoded)
+    labels = phase_labels.copy()
+    # The first step of each phase is the stage itself, followed by its numbered subtasks.
+    for step in steps:
+        step["label"] = labels.pop(step["phase"], step["label"])
+    return steps
 
 
 def _explicit_file_request(text: str) -> bool:
@@ -192,7 +202,7 @@ def _attachment(value: Any) -> dict[str, str] | None:
     if value is None:
         return None
     if not isinstance(value, dict):
-        raise ConversationError(400, "Geçerli bir dosya ekle.")
+        raise ConversationError(400, "Geçerli bir dosya ekleyin.")
     name = _checked_text(value.get("name"), "file name", 180)
     if name.startswith(".") or any(char in name for char in "/\\") or any(ord(char) < 32 for char in name):
         raise ConversationError(400, "Dosya adı geçersiz.")
@@ -211,11 +221,11 @@ def _attachment(value: Any) -> dict[str, str] | None:
             raise ConversationError(400, "Görsel verisi geçersiz.") from None
         media = _image_type(image)
         if media is None or media != value["media_type"] or media != IMAGE_MEDIA[suffix]:
-            raise ConversationError(400, "PNG, JPEG veya WebP biçiminde bir görsel ekle.")
+            raise ConversationError(400, "PNG, JPEG veya WebP biçiminde bir görsel ekleyin.")
         if len(image) > MAX_IMAGE_BYTES:
             raise ConversationError(413, "Görsel en fazla 2 MB olabilir.")
         return {"name": name, "media_type": media, "data": base64.b64encode(image).decode("ascii")}
-    raise ConversationError(400, "Desteklenen bir metin dosyası veya görsel ekle.")
+    raise ConversationError(400, "Desteklenen bir metin dosyası veya görsel ekleyin.")
 
 
 def _attribution_label(value: Any) -> str | None:
@@ -272,6 +282,7 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
             })
         history.append({
             **fields, "number": attempt["attempt_number"], "status": attempt["status"],
+            "error_kind": attempt["error_kind"],
             "retry": bool(history), "provider_switch": bool(history) and profile != previous_profile,
             "account_quota_observations": observations,
         })
@@ -284,7 +295,9 @@ class WorkService:
         self.conversations = conversations
         self.engine = conversations.engine
         self.outcomes = OutcomeEvidence(conversations._database, self._agent_family)
-        self.folders = WorkFolders(self.engine.config.sensitive_excludes, self.engine._expected_state_roots())
+        self.folders = WorkFolders(
+            self.engine.config.sensitive_excludes, self.engine._expected_state_roots(), self.engine.store,
+        )
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread = threading.Thread(target=self._serve, name="oksoko-work")
@@ -300,6 +313,12 @@ class WorkService:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_scope TEXT")
             if "owner_project_id" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN owner_project_id TEXT")
+            if "chat_workspace_id" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN chat_workspace_id TEXT")
+                connection.execute(
+                    """UPDATE panel_work SET chat_workspace_id =
+                       (SELECT workspace_id FROM chats WHERE chats.id = panel_work.chat_id)"""
+                )
             if "candidate_count" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN candidate_count INTEGER")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
@@ -358,7 +377,9 @@ class WorkService:
         )}
         if row["mode"] == "tournament":
             data["candidate_count"] = row["candidate_count"] or DEFAULT_TOURNAMENT_CANDIDATES
-        steps = json.loads(row["steps"])
+        if data["error"]:
+            data["error"] = translate_service_text("tr", data["error"])
+        steps = _load_steps(row["steps"])
         data["steps"] = self._active_steps(row, steps)
         data["verification"] = json.loads(row["verification"])
         data["attachment"] = {"name": row["attachment_name"]} if row["attachment_name"] else None
@@ -427,6 +448,8 @@ class WorkService:
                 columns = columns.replace(", folder", ", NULL AS folder")
             if "owner_project_id" not in available:
                 columns = columns.replace(", owner_project_id", ", NULL AS owner_project_id")
+            if "chat_workspace_id" not in available:
+                columns = columns.replace(", chat_workspace_id", ", NULL AS chat_workspace_id")
             if "candidate_count" not in available:
                 columns = columns.replace(", candidate_count", ", NULL AS candidate_count")
             available_metrics = self._columns(connection, "panel_work_metrics")
@@ -439,7 +462,7 @@ class WorkService:
     def _folder_matches_project(
         self, row: sqlite3.Row, project_id: str, projects: list[ProjectRecord],
     ) -> bool:
-        if row["owner_project_id"] is not None and row["owner_project_id"] != project_id:
+        if any(row[field] not in (None, project_id) for field in ("owner_project_id", "chat_workspace_id")):
             return False
         if row["folder"] is None:
             return True  # Folderless jobs are part of the shared operator queue.
@@ -456,11 +479,8 @@ class WorkService:
 
     @staticmethod
     def _project_for_folder(path: Path, projects: list[ProjectRecord]) -> ProjectRecord | None:
-        return max(
-            (project for project in projects if path.is_relative_to(project.canonical_path)),
-            key=lambda project: len(Path(project.canonical_path).parts),
-            default=None,
-        )
+        by_path = {Path(project.canonical_path): project for project in projects}
+        return by_path.get(project_root_for_folder(path, by_path))
 
     def get(
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
@@ -589,6 +609,7 @@ class WorkService:
             if attempt.get("launch_acknowledged", attempt.get("launch_authorized")):
                 history.append({
                     **fields, "number": attempt["attempt_number"], "status": _attribution_label(attempt["status"]),
+                    "error_kind": _attribution_label(attempt["error_kind"]),
                     "retry": bool(history), "provider_switch": bool(history) and provider != previous_provider,
                 })
                 previous_provider = provider
@@ -614,23 +635,45 @@ class WorkService:
             return [self._public(connection, row, metric_columns=metrics) for row in rows]
 
     def folder_policy(
-        self, folder: dict[str, str] | None, owner_project_id: str | None = None,
+        self, folder: dict[str, str] | None, owner_project_id: str | None = None, *,
+        chat_workspace_id: str | None = None,
     ) -> tuple[list[str], dict[str, float]]:
+        project = self.folder_project(folder, owner_project_id, chat_workspace_id=chat_workspace_id)
+        if project is not None:
+            return work_providers(self.engine, project.allowed_providers), project.quota_reserves
+        return work_providers(self.engine), self.engine.config.quota_reserves
+
+    def folder_project(
+        self, folder: dict[str, str] | None, owner_project_id: str | None, *,
+        chat_workspace_id: str | None = None,
+    ) -> ProjectRecord | None:
+        if chat_workspace_id is not None:
+            project = self.conversations._validate_workspace(chat_workspace_id)
+            if folder:
+                self.folders.check(folder)
+                path = self.folders.root.resolve() / folder["path"]
+                projects = self.engine.store.list_projects()
+                selected = self._project_for_folder(path, projects)
+                if selected is None or selected.project_id != chat_workspace_id or any(
+                    other.project_id != chat_workspace_id and Path(other.canonical_path).is_relative_to(path)
+                    for other in projects
+                ):
+                    raise ConversationError(409, translate("en", "error.work_chat_folder"))
+                return self.engine.require_project(Path(project.canonical_path), expected_project_id=chat_workspace_id)
+            return project
         if owner_project_id is not None:
             project = self.engine.store.get_project(owner_project_id)
             selected = self.folders.root.resolve() / folder["path"] if folder else None
             if project is None or selected != Path(project.canonical_path):
                 raise ConversationError(409, "Project authorization changed for this workflow.")
             self.folders.check(folder)
-            project = self.engine.require_project(selected, expected_project_id=owner_project_id)
-            return work_providers(self.engine, project.allowed_providers), project.quota_reserves
+            return self.engine.require_project(selected, expected_project_id=owner_project_id)
         if folder:
             path = self.folders.root.resolve() / folder["path"]
             project = self._project_for_folder(path, self.engine.store.list_projects())
             if project is not None:
-                project = self.engine.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
-                return work_providers(self.engine, project.allowed_providers), project.quota_reserves
-        return work_providers(self.engine), self.engine.config.quota_reserves
+                return self.engine.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
+        return None
 
     def folder_for_project(self, project_path: Path) -> str:
         try:
@@ -645,15 +688,19 @@ class WorkService:
         if (owner_scope is None) != (owner_project_id is None) or (owner_scope is not None and chat_id is not None):
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
-            "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count",
-        }:
+            "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count", "workspace_id",
+        } or ("workspace_id" in data and (owner_scope is not None or not isinstance(data["workspace_id"], str))):
             raise ConversationError(400, "İş isteği geçersiz.")
+        # Work from a project chat names that project, like its messages.
+        workspace_id = data.get("workspace_id")
+        if workspace_id is not None:
+            self.conversations._validate_workspace(workspace_id)
         text = _checked_text(data["text"], "request", MAX_MESSAGE_BYTES)
         text = sanitize_persisted_text(text.strip(), MAX_MESSAGE_BYTES) or ""
         request_id = _checked_text(data["request_id"], "request ID", 128)
         mode = data["mode"]
         if not isinstance(mode, str) or mode not in MODES:
-            raise ConversationError(400, "Geçerli bir çalışma biçimi seç.")
+            raise ConversationError(400, "Geçerli bir çalışma biçimi seçin.")
         candidate_count = data.get("candidate_count", DEFAULT_TOURNAMENT_CANDIDATES)
         if "candidate_count" in data and (
             mode != "tournament" or type(candidate_count) is not int
@@ -667,7 +714,7 @@ class WorkService:
         stamp = None
         if mode == "autopilot":
             if not isinstance(raw_time, str) or len(raw_time) > 40:
-                raise ConversationError(400, "Autopilot için bir zaman seç.")
+                raise ConversationError(400, "Autopilot için bir zaman seçin.")
             selected = parse_iso(raw_time)
             if selected is None or not (raw_time.endswith("Z") or re.search(r"[+-]\d\d:\d\d$", raw_time)):
                 raise ConversationError(400, "Çalıştırma zamanı geçersiz.")
@@ -678,15 +725,16 @@ class WorkService:
         key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
         with self.conversations._database() as connection:
             if chat_id is not None:
-                self.conversations._chat_row(connection, chat_id)
+                chat = self.conversations._chat_row(connection, chat_id, workspace_id=workspace_id)
+                workspace_id = chat["workspace_id"]
             folder = None
             if data.get("folder") is not None:
                 try:
                     folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
                 except FolderError as exc:
                     raise ConversationError(400, str(exc)) from None
-            if owner_project_id is not None:
-                self.folder_policy(folder, owner_project_id)
+            if owner_project_id is not None or workspace_id is not None:
+                self.folder_project(folder, owner_project_id, chat_workspace_id=workspace_id)
             digest_inputs = [mode, text, stamp, attachment]
             if folder:
                 digest_inputs.append(folder)
@@ -697,7 +745,7 @@ class WorkService:
             if chat_id is None:
                 prev = connection.execute(
                     f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE request_key = ?
-                         AND owner_scope IS ? LIMIT 1""", (key, owner_scope),
+                         AND owner_scope IS ? AND chat_workspace_id IS ? LIMIT 1""", (key, owner_scope, workspace_id),
                 ).fetchone()
             else:
                 prev = connection.execute(
@@ -709,44 +757,45 @@ class WorkService:
                 return self._public(connection, prev)
             context = "" if chat_id is None or mode == "autopilot" else recent_context(connection, chat_id)
             if not (folder or context or (attachment and "text" in attachment)) and _explicit_file_request(text):
-                raise ConversationError(400, "Bu iş dosya incelemesi istiyor. Proje veya klasör seç ya da dosyayı ekle.")
+                raise ConversationError(400, "Bu iş dosya incelemesi istiyor. Proje veya klasör seçin ya da dosyayı ekleyin.")
             required = candidate_count + 1 if mode == "tournament" else INDEPENDENT_AGENT_COUNTS.get(mode)
             if required:
                 profiles = self.engine.registry.profiles_map()
                 enabled = self.engine.registry.names(only_enabled=True)
-                families = {profiles[name].agent for name in self.folder_policy(folder, owner_project_id)[0]
+                providers, _ = self.folder_policy(folder, owner_project_id, chat_workspace_id=workspace_id)
+                families = {profiles[name].agent for name in providers
                             if name in enabled and name in profiles}
                 if len(families) < required:
                     raise ConversationError(
                         409, f"Bu çalışma biçimi için {required} farklı ajan gerekiyor. "
-                             "Tek ajanla Analiz ekibi seçeneğini kullanabilirsin.",
+                             "Tek ajanla Analiz ekibi seçeneğini kullanabilirsiniz.",
                     )
             if stamp is not None:
                 now = datetime.now(timezone.utc)
                 if not now < selected <= now + timedelta(days=30):
-                    raise ConversationError(400, "Önümüzdeki 30 gün içinde bir zaman seç.")
+                    raise ConversationError(400, "Önümüzdeki 30 gün içinde bir zaman seçin.")
             self._expire_approvals(connection, _timestamp())
             placeholders = ",".join("?" for _ in PENDING)
             if connection.execute(
                 f"SELECT COUNT(*) FROM panel_work WHERE status IN ({placeholders})", PENDING,
             ).fetchone()[0] >= MAX_PENDING:
-                raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar dene.")
+                raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar deneyin.")
             job_id, now_text = uuid4().hex, _timestamp()
             title = " ".join(text.split())[:80]
             if chat_id is None:
                 chat_id = uuid4().hex
-                connection.execute("INSERT INTO chats (id, title, updated_at) VALUES (?, ?, ?)",
-                                   (chat_id, title, now_text))
+                connection.execute("INSERT INTO chats (id, title, updated_at, workspace_id) VALUES (?, ?, ?, ?)",
+                                   (chat_id, title, now_text, workspace_id))
             status = "awaiting_approval" if stamp else "queued"
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
                    attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
-                   owner_project_id, candidate_count)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   owner_project_id, chat_workspace_id, candidate_count)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
                  json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
-                 owner_scope, owner_project_id, candidate_count if mode == "tournament" else None),
+                 owner_scope, owner_project_id, workspace_id, candidate_count if mode == "tournament" else None),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE
@@ -802,7 +851,7 @@ class WorkService:
                    WHERE status IN ('awaiting_approval','scheduled','queued','running','canceling')""",
             ).fetchone()[0]
             if pending >= MAX_PENDING:
-                raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar dene.")
+                raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar deneyin.")
             connection.execute(
                 "UPDATE panel_work SET status = 'queued', error = NULL, updated_at = ? WHERE id = ?",
                 (_timestamp(), job_id),
@@ -812,7 +861,7 @@ class WorkService:
 
     def review(self, job_id: str, digest: Any, passed: Any) -> dict[str, Any]:
         if type(passed) is not bool:
-            raise ConversationError(400, "Geçerli bir değerlendirme seç.")
+            raise ConversationError(400, "Geçerli bir değerlendirme seçin.")
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
@@ -853,7 +902,7 @@ class WorkService:
             if not confirm:
                 return {"destination": destination, "channel": "Telegram", "message": message, "digest": expected}
             if not _valid_digest(digest, expected):
-                raise ConversationError(409, "Paylaşım önizlemesi değişti. Yeniden kontrol et.")
+                raise ConversationError(409, "Paylaşım önizlemesi değişti. Yeniden kontrol edin.")
             connection.execute("UPDATE panel_work SET share_state = 'sending', updated_at = ? WHERE id = ?",
                                (_timestamp(), job_id))
         try:
@@ -1080,16 +1129,17 @@ class WorkService:
             waiting |= error in (_RECOVERY_RUNNING, _RECOVERY_CANCELING)
             if status == job["status"] and error == job["error"] and result is None:
                 continue
-            steps = json.loads(job["steps"])
+            steps = _load_steps(job["steps"])
             phase = job["phase"]
+            label = phase_labels.get(phase)
             for step in steps:
-                if step["phase"] == phase and step["label"] == phase_labels.get(phase):
+                if step["phase"] == phase and step["label"] == label:
                     if result is not None:
                         step.update(status="succeeded", provider=result["director_provider"])
                     elif status != "queued":
                         step["status"] = status
             if result is not None:
-                steps = [step for step in steps if step["phase"] != phase or step["label"] == phase_labels[phase]]
+                steps = [step for step in steps if step["phase"] != phase or step["label"] == label]
                 steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
                               "provider": child["provider"]}
                              for index, child in enumerate(result["worker_results"], start=1))
@@ -1144,9 +1194,11 @@ class WorkService:
         if task.status == TaskStatus.BLOCKED:
             return "blocked", blocked_stage_message(task.error_kind), None
         if task.status == TaskStatus.FAILED:
-            return "failed", "Ajan bu adımı tamamlayamadı.", None
+            error = (translate("tr", "error.member_policy_refusal") if task.error_kind == ErrorKind.POLICY_REFUSAL
+                     else "Ajan bu adımı tamamlayamadı.")
+            return "failed", error, None
         if task.status == TaskStatus.PAUSED_QUOTA:
-            return "paused_quota", "Uygun ajan kotası dolu.", None
+            return "paused_quota", quota_stage_message(task.error_message), None
         if (task.status != TaskStatus.PENDING or any(attempt["launch_authorized"] for attempt in attempts)
                 or any(store.count_attempts(child.task_id) for child in children)):
             return "needs_review", _RECOVERY_REVIEW, None
@@ -1195,10 +1247,12 @@ class WorkService:
             result, verification, status, error = None, [], "interrupted", None
         except WorkFailed as exc:
             result, verification, status, error = None, [], exc.status, str(exc)
+        except ConversationError as exc:
+            result, verification, status, error = None, [], "failed", str(exc)
         except FolderError as exc:
             result, verification, status, error = None, [], "failed", str(exc)
         except Exception:
-            result, verification, status, error = None, [], "failed", "İş tamamlanamadı. Yeniden deneyebilirsin."
+            result, verification, status, error = None, [], "failed", "İş tamamlanamadı. Yeniden deneyebilirsiniz."
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._row(connection, job_id)["status"] == "canceling":

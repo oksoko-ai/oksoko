@@ -487,6 +487,8 @@ def _task_payload(task: TaskRecord, lang: str = "en") -> dict[str, Any]:
     if (task.assigned_provider == "grok" and task.permission_scope == PermissionScope.CHAT_ONLY
             and detail == "process_error (phase=isolation, reason=isolation_required)"):
         detail = translate(lang, "agent.grok_chat_only")
+    elif detail == translate("en", "error.quota_after_result"):
+        detail = translate(lang, "error.quota_after_result")
     return {
         "id": task.task_id,
         "status": task.status.value,
@@ -1041,6 +1043,7 @@ class PanelServer(http.server.ThreadingHTTPServer):
         self.remote_host = remote[1] if remote else None
         try:
             self.conversations = ConversationService(engine)
+            self.conversations.recover_snapshots()
             try:
                 self.work = WorkService(self.conversations)
             except ConversationError:
@@ -2112,7 +2115,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             validate_option_operand(options.get(key), key)
         return project, prompt.strip(), options
 
-    def _chat_api(self) -> tuple[int, dict[str, Any]]:
+    def _chat_api(self, lang: str) -> tuple[int, dict[str, Any]]:
         service = self.server.conversations
         if self.path == "/api/chat/status" and self.command == "GET":
             return 200, service.status()
@@ -2144,11 +2147,14 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return 200, {"chat": service.get_chat(chat_id, workspace_id=workspace_id)}
         if self.command == "POST" and action == "/messages":
             data = self._read_json()
-            if data.keys() != {"text", "request_id"} or not all(isinstance(value, str) for value in data.values()):
+            # A project chat names its project; send() refuses a chat filed elsewhere.
+            if (not {"text", "request_id"} <= data.keys() <= {"text", "request_id", "workspace_id"}
+                    or not all(isinstance(value, str) for value in data.values())):
                 raise RequestError(400, "error.message_request")
             if self.server.token in data["text"]:
                 raise RequestError(400, "error.key_in_message")
-            return 200, {"chat": service.send(chat_id, data["text"], data["request_id"])}
+            return 200, {"chat": service.send(chat_id, data["text"], data["request_id"],
+                                              workspace_id=data.get("workspace_id"), lang=lang)}
         if self.command == "POST" and action == "/work":
             return self._submit_work(chat_id)
         raise RequestError(405, "error.method")
@@ -2160,6 +2166,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if self.server.token in json.dumps(data):
             raise RequestError(400, "error.key_in_work")
         return 202, {"job": self.server.work.submit(chat_id, data)}
+
+    def _project_work_folder(self, project: ProjectRecord) -> str | None:
+        work = self.server.work
+        if work is None:
+            return None
+        try:
+            path = Path(project.canonical_path).relative_to(work.folders.root.resolve()).as_posix()
+            return work.folders.bind(path)["path"]
+        except (FolderError, OSError, RuntimeError, ValueError):
+            return None
 
     def _work_api(self) -> tuple[int, dict[str, Any]]:
         service = self.server.work
@@ -2877,7 +2893,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             elif path in SETUP_PATHS:
                 status, payload = self._setup_api(path, lang)
             elif self.path == "/api/chat/status" or path == "/api/chats" or path.startswith("/api/chats/"):
-                status, payload = self._chat_api()
+                status, payload = self._chat_api(lang)
             elif self.path == "/api/work" or self.path.startswith("/api/work/"):
                 status, payload = self._work_api()
             elif self.path == "/api/quota":
@@ -2903,6 +2919,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
+                     "work_folder": self._project_work_folder(project),
                      "writable": not self.server.jobs.engine.store._read_only,
                      "routing_configurable": self._project_routing_configurable(project)}
                     for project in projects if not is_conversation_project(project.canonical_path, self.server.jobs.engine.paths)

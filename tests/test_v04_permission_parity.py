@@ -263,7 +263,8 @@ class PermissionParityTests(unittest.TestCase):
     def test_write_team_without_workers_still_has_read_only_director(self):
         engine, project, adapter = self.fixture()
         code, result, err = self.cli(engine, project, "run", "--scope", WRITE.value, "TEAM: summarize")
-        self.assertEqual(code, 0, (result, err))
+        self.assertEqual(code, 2, (result, err))
+        self.assertEqual((result["status"], result["error_kind"]), ("needs_review", "no_changes"))
         self.assertEqual(adapter.calls[0].permission_scope, READ)
         self.assertEqual(engine.store.get_task(result["task_id"]).permission_scope, WRITE)
 

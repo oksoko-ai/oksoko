@@ -176,7 +176,10 @@ class SecondRemediationTests(unittest.TestCase):
 
     def test_cli_delegate_preserves_parent_flags(self):
         from oksoko.cli import main
-        engine = self.engine(FakeAdapter("d"), FakeAdapter("w"))
+        from oksoko.adapters.fake import FakeScriptStep
+
+        worker = FakeAdapter("w", script=[FakeScriptStep(write_file=("result.txt", "fixture output"))])
+        engine = self.engine(FakeAdapter("d"), worker)
         with patch.object(engine, "run_managed_task", wraps=engine.run_managed_task) as run:
             rc = main(["--project", str(self.repo), "run", "--agent", "d",
                        "--scope", "workspace_write", "--idempotent", "--has-external-side-effects",

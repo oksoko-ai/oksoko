@@ -9,7 +9,6 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
@@ -20,7 +19,6 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied
 from oksoko.onboarding import discover_optional_providers
 from oksoko.work import WorkService
-from oksoko.work_execution import StageResult, WorkExecution
 
 
 class OptionalProviderDiscoveryTests(unittest.TestCase):
@@ -192,15 +190,9 @@ class TournamentTests(unittest.TestCase):
             with self.subTest(votes=votes):
                 received = {}
                 handler = self.handler(dict(zip("ABC", votes, strict=True)), received)
-                work = self.make_work(count=4)
+                work = self.make_work(handler, count=4)
                 job = work.submit(None, self.request(str(index), candidate_count=3))
-
-                def fixture_stage(stage, prompt, *, allowed, pinned):
-                    output = handler(SimpleNamespace(working_dir=Path(stage), prompt=prompt), 0).stdout
-                    return StageResult(pinned, stage, output, []), output
-
-                with patch.object(WorkExecution, "_stage", side_effect=fixture_stage):
-                    result = self.run_job(work, job["id"])
+                result = self.run_job(work, job["id"])
                 self.assertIn(expected, result["result"])
                 self.assertEqual([materials["candidate_label"] for materials, _ in received.values()],
                                  ["Candidate A", "Candidate B", "Candidate C"])

@@ -247,7 +247,8 @@ class FifthRemediationTests(unittest.TestCase):
         claude = FakeAdapter("claude", quota_snapshot=quota("claude", 3))
         codex = FakeAdapter("codex", quota_snapshot=quota("codex", 90))
         agy = FakeAdapter("agy", quota_snapshot=quota("agy", 70),
-                          script=[FakeScriptStep(write_file=("local-output.txt", "fixture output\n"))])
+                          script=[FakeScriptStep(write_file=("local-output.txt", "fixture output\n")),
+                                  FakeScriptStep(write_file=("result.txt", "edit"))])
         engine = OksokoEngine(paths=self.paths, registry=AdapterRegistry([claude, codex, agy]))
         record = engine.init_project(repo, allowed_providers=["claude", "codex", "agy"], auto_failover=True)
         outcome = engine.run_managed_task(

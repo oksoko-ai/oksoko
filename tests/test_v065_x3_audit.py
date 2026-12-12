@@ -84,6 +84,7 @@ class PanelRoutingTests(unittest.TestCase):
         engine.store.get_project_by_path.side_effect = by_path.get
         engine.store.list_projects.return_value = projects
         panel.server.conversations = None
+        panel.server.work = SimpleNamespace(folders=folders)
         with (
             patch("oksoko.web.is_conversation_project", return_value=False),
             patch("oksoko.web._ui_preferences", return_value=("en", "simple")),
@@ -92,6 +93,8 @@ class PanelRoutingTests(unittest.TestCase):
         self.assertEqual(code, 200, payload)
         self.assertEqual({project["id"]: project["routing_configurable"] for project in payload["projects"]},
                          {"inside": True, "outside": False, "excluded": False})
+        self.assertEqual({project["id"]: project["work_folder"] for project in payload["projects"]},
+                         {"inside": "inside", "outside": None, "excluded": None})
         self.assertTrue(all(project["writable"] for project in payload["projects"]))
 
 

@@ -36,11 +36,15 @@ Yönetilen Antigravity için izin listesinde bir profil, yalıtılmış bir Git 
 
 Desteklenmeyen yetenekler çekirdeği çökertmez. Bu sınırlar yönlendirmede uygulanır ve `oksoko agents capabilities <name>` ile `oksoko adapters validate` çıktılarında gösterilir.
 
+Codex, denemeyi sonlandıran yapılandırılmış hata iletisi boş değilse onu temel alır. Standart hata akışındaki açık politika ret kodları başka ajana geçişi durdurabilir. Yapılandırılmış hata nedeni boşsa kota, kimlik doğrulama ve ağ hataları standart hata akışından belirlenir.
+
 ## OpenCode CLI bağdaştırıcısı
 
-`opencode` çalışan ajanını açıkça seçin. Oksoko CLI’ı PATH üzerinde veya `~/.opencode/bin` dahil kurulum dizinlerinde bulur. Yerleşik bağdaştırıcı boş bir geçici dizinde `opencode models` çalıştırır ve `opencode/*-free` ile eşleşen model kimliklerini kabul eder. Ortamda engellenen bir API anahtarı varsa, denetim başarısız olursa veya ücretsiz model bulunmazsa çalıştırma engellenir. Her çalıştırmada listeden istenen model `--model` ile sabitlenir. Model belirtilmemişse alfabetik sıradaki ilk ücretsiz model seçilir. Oksoko başlatmadan önce kataloğu yeniden denetler.
+`opencode` çalışan ajanını açıkça seçin. Oksoko CLI’ı PATH üzerinde veya `~/.opencode/bin` dahil kurulum dizinlerinde bulur ve keşfedilen dosyayı dizini PATH üzerinde olmasa da doğrudan çalıştırır. Yerleşik bağdaştırıcı boş bir geçici dizinde `opencode models` çalıştırır ve yalnızca `opencode` sağlayıcısına ait, `-free` ile biten model kimliklerini kabul eder. Ortamda engellenen bir API anahtarı varsa, denetim başarısız olursa veya ücretsiz model bulunmazsa çalıştırma engellenir. Her çalıştırmada listeden istenen model `--model` ile sabitlenir. Model belirtilmemişse alfabetik sıradaki ilk ücretsiz model seçilir. Katalog her çalıştırma denemesinde bir kez, denemenin zaman sınırı içinde en fazla 30 saniye sorgulanır. Oksoko başlatmadan önce çalıştırılabilir dosya, yapılandırma ve ücretlendirme kanıtlarının keşiften bu yana değişmediğini doğrular. Kanıt değişirse başlatma reddedilir ve yeni denemede katalog yeniden keşfedilir.
 
-Sohbet ve salt okunur çalıştırmalarda `--agent plan --pure` kullanılır. Çalışma alanına yazarken Oksoko’nun yönettiği yalıtılmış çalışma kopyasında `--pure` kullanılır. Her iki kip de JSON çıktısını işler ve gizli bilgileri maskeler. Bağdaştırıcıyı kullanan güvenilir bir uygulama `access_probe` üzerinden oturuma özgü ücretlendirme kanıtı sunabilir. Bu işlev kullanıldığında da yazma için listelenmiş ücretsiz bir model gerekir.
+Sohbet ve salt okunur çalıştırmalarda `--agent plan --pure` kullanılır. Çalışma alanına yazarken Oksoko’nun yönettiği yalıtılmış çalışma kopyasında `--pure` kullanılır. Her iki kip de JSON olay akışını işler, başarılı son asistan adımının tüm metin parçalarını döndürür ve gizli bilgileri maskeler. Paragraf araları gibi yalnızca boşluk karakterlerinden oluşan parçalar da korunur. Başarılı bir son iletide en az bir boşluk dışı karakter bulunmalıdır. Sonlandırma olayı olmayan akışlar eksik kabul edilerek reddedilir. `-free` soneki olmayan modeller, mevcut doğrulanmış abonelik ücretlendirme yolu uygulanmadıkça reddedilir. Bağdaştırıcıyı kullanan güvenilir bir uygulama `access_probe` üzerinden oturuma özgü ücretlendirme kanıtı sunabilir. Bu işlev kullanıldığında da yazma için listelenmiş ücretsiz bir model gerekir.
+
+Tamamlanmış bir asistan sonucunu kota hatası izlerse OpenCode bir sonuç üretildiğini bildirir. Başarısız denemenin yanıt metni ve oturum kimliği paylaşılmaz.
 
 ## Grok Build pilotu
 

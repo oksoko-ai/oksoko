@@ -173,7 +173,7 @@ class R2RegressionTests(unittest.TestCase):
         def run():
             return self.engine.run_managed_task(
                 project_path=self.repo, director_provider="fixture", prompt="Fixture",
-                permission_scope=PermissionScope.WORKSPACE_WRITE, idempotency_key="cleanup",
+                permission_scope=PermissionScope.WORKSPACE_WRITE, idempotency_key="cleanup", allow_no_changes=True,
             )
 
         self.fixture.explicit_dispatch_only = True

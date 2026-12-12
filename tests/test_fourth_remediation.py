@@ -196,7 +196,7 @@ class TestFourthRemediation(unittest.TestCase):
 
     def test_aud04_workspace_write_preserves_structured_summary_without_raw_leak(self) -> None:
         secret_like = "unstructured-proprietary-file-line-xyz"
-        claude = FakeAdapter("claude", script=[FakeScriptStep(returncode=0, stdout=secret_like)])
+        claude = FakeAdapter("claude", script=[FakeScriptStep(stdout=secret_like, write_file=("result.txt", "edit"))])
         eng = OksokoEngine(paths=self.paths, registry=AdapterRegistry([claude]))
         eng.init_project(self.repo, allowed_providers=["claude"])
 

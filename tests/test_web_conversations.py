@@ -231,6 +231,13 @@ class WebConversationsTests(unittest.TestCase):
         message = {"text": "Do not dispatch", "request_id": "scoped"}
         self.assertEqual(request("POST", path_b + "/messages", message)[0], 404)
         self.assertEqual(request("POST", path_b + "/messages" + second_query, message)[0], 400)
+        # A project chat accepts messages only when they name its own project.
+        self.assertEqual(request("POST", path_b + "/messages", {**message, "workspace_id": first.project_id})[0], 404)
+        self.assertEqual(request("POST", "/api/chats/" + legacy["id"] + "/messages",
+                                 {**message, "workspace_id": second.project_id})[0], 404)
+        for bad in (None, "", "../one"):
+            self.assertEqual(request("POST", path_b + "/messages", {**message, "workspace_id": bad})[0], 400)
+        self.assertEqual(request("POST", path_b + "/messages", {**message, "folder": "x"})[0], 400)
         work = {"mode": "autopilot", "text": "Review this later", "request_id": "same-key",
                 "run_at": (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()}
         status, payload = request("POST", "/api/work", work)
@@ -238,12 +245,42 @@ class WebConversationsTests(unittest.TestCase):
         with patch.object(server.work.folders, "bind") as bind:
             self.assertEqual(request("POST", path_b + "/work", {**work, "folder": "same-name"})[0], 404)
             bind.assert_not_called()
+        self.assertEqual(request("POST", path_b + "/work", {**work, "workspace_id": first.project_id})[0], 404)
         self.assertEqual(request("POST", path_b + "/work" + second_query, work)[0], 400)
-        self.assertEqual(request("POST", "/api/work", {**work, "workspace_id": second.project_id})[0], 400)
+        status, scoped_work = request("POST", "/api/work", {**work, "workspace_id": second.project_id})
+        self.assertEqual(status, 202, scoped_work)
+        self.assertNotEqual(scoped_work["job"]["chat_id"], payload["job"]["chat_id"])
         self.assertEqual(request("POST", "/api/work", work), (202, payload))
-        self.assertEqual(request("GET", "/api/work"), (200, {"jobs": [payload["job"]]}))
+        status, listed = request("GET", "/api/work")
+        self.assertEqual(status, 200)
+        self.assertCountEqual(listed["jobs"], [payload["job"], scoped_work["job"]])
         self.assertEqual(request("GET", path_b + second_query), (200, {"chat": chat_b}))
         self.assertEqual(self.adapter.calls, [])
+
+    def test_project_chat_sends_with_its_own_project(self) -> None:
+        directory = self.paths.state_dir.parent / "project"
+        directory.mkdir()
+        project = self.engine.init_project(directory)
+        server = self.history_panel()
+
+        def request(method, path, body=None):
+            return self.history_request(server, method, path, body)
+
+        status, payload = request("POST", "/api/chats", {"workspace_id": project.project_id})
+        self.assertEqual(status, 201, payload)
+        path = "/api/chats/" + payload["chat"]["id"]
+        message = {"text": "Bir örnek ver.", "request_id": uuid.uuid4().hex, "workspace_id": project.project_id}
+        status, payload = request("POST", path + "/messages", message)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["chat"]["workspace_id"], project.project_id)
+        self.assertEqual([item["role"] for item in payload["chat"]["messages"]], ["user", "assistant"])
+        self.assertEqual(len(self.adapter.calls), 1)
+        # The chat runs in its private conversation folder, never inside the project.
+        self.assertNotEqual(Path(self.adapter.calls[0].working_dir).resolve(), directory.resolve())
+        self.assertEqual(self.adapter.calls[0].permission_scope, PermissionScope.CHAT_ONLY)
+        listed = request("GET", "/api/chats?" + urlencode({"workspace_id": project.project_id}))[1]["chats"]
+        self.assertEqual([item["id"] for item in listed], [path.rsplit("/", 1)[1]])
+        self.assertEqual(request("GET", "/api/chats")[1]["chats"], [])
 
     def test_private_history_migration_preserves_legacy_turns(self) -> None:
         directory = self.paths.data_dir / "conversations"

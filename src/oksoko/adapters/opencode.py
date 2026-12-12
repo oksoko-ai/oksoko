@@ -7,6 +7,7 @@ import io
 import os
 import re
 import tempfile
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,9 +29,10 @@ from oksoko.adapters.base import (
     run_bounded_json,
     run_probe_cmd,
 )
+from oksoko.adapters.context import _stamp
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
-from oksoko.platform import get_platform
+from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.runner import JsonTerminalOutput, ProcessResult, build_sanitized_env
 from oksoko.security import redact_secrets, validate_option_operand
 
@@ -42,6 +44,39 @@ _API_KEY_ENV = re.compile(
 _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 _FREE_MODEL = re.compile(r"opencode/[A-Za-z0-9][A-Za-z0-9._-]{0,113}-free")
 _SESSION_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_MODELS_PROBE_TIMEOUT_SECONDS = 30
+_CONFIG_FILES = ("opencode.json", "opencode.jsonc")
+
+
+def opencode_user_paths(env: Mapping[str, str]) -> tuple[Path, ...]:
+    """Resolve user settings and credential paths without opening them."""
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    config = (configured_xdg_path(env, "XDG_CONFIG_HOME") or home / ".config") / "opencode"
+    data = (configured_xdg_path(env, "XDG_DATA_HOME") or home / ".local/share") / "opencode"
+    return (config / "config.json", data / "auth.json", *(config / name for name in _CONFIG_FILES))
+
+
+def _launch_evidence(binary: str, cwd: Path, env: Mapping[str, str]) -> tuple:
+    """Pin local paths that can change how the catalog and launch resolve a model."""
+    home = Path(env["HOME"]) if env.get("HOME") else Path.home()
+    system = {
+        "linux": Path("/etc/opencode"),
+        "macos": Path("/Library/Application Support/opencode"),
+        "windows": Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "opencode",
+    }.get(get_platform().os_family)
+    working_dir = cwd.resolve(strict=True)
+    ancestors = (working_dir, *working_dir.parents, home)
+    directories = tuple(parent / ".opencode" for parent in ancestors)
+    if system is not None:
+        directories += (system,)
+    settings = tuple(directory / name for directory in (*ancestors, *directories) for name in _CONFIG_FILES)
+    paths = (Path(binary), *opencode_user_paths(env), *settings)
+    # Metadata is sufficient for change detection. Never open credential files.
+    resolved = tuple(path.resolve() for path in paths)
+    return (
+        working_dir, _stamp(working_dir, identity_only=True),
+        tuple((target, _stamp(target)) for target in resolved),
+    )
 
 
 class OpenCodeStreamObserver(BoundedJsonObserver):
@@ -90,9 +125,17 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 if (tokens := reported_usage_tokens(event.get("usage"))) is not None:
                     metadata["usage_tokens"] = tokens
             elif kind == "step_finish":
-                completed = (isinstance(part, dict) and part.get("type") == "step-finish"
-                             and part.get("reason") == "stop" and len(text_parts) > step_text_start)
-            elif kind in ("step_start", "tool_use") or (isinstance(part, dict) and part.get("type") == "tool"):
+                final_text = (
+                    "".join(text_parts[step_text_start:])
+                    if isinstance(part, dict) and part.get("type") == "step-finish" and part.get("reason") == "stop"
+                    else None
+                )
+                completed = bool(final_text and final_text.strip())
+            elif kind == "step_start":
+                completed = False
+                final_text = None
+                step_text_start = len(text_parts)
+            elif kind == "tool_use" or (isinstance(part, dict) and part.get("type") == "tool"):
                 completed = False
                 final_text = None
                 step_text_start = len(text_parts)
@@ -102,15 +145,17 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                     value = part.get("text")
                 else:
                     value = event.get("text") if kind == "text" and part is None else None
-                if isinstance(value, str) and value.strip():
+                if isinstance(value, str) and value:
                     completed = False
                     final_text = None
                     text_parts.append(value)
+            if completed and self._output is None:
+                # Preserve evidence even if a later event fails the run.
+                self._output = JsonTerminalOutput("", None, {"result_produced": True})
 
-        if not completed or (final_text is None and not text_parts):
+        if not completed or final_text is None:
             return False, None
-        text = final_text if final_text is not None else "".join(text_parts)
-        self._output = JsonTerminalOutput(redact_secrets(text), session_id, metadata)
+        self._output = JsonTerminalOutput(redact_secrets(final_text), session_id, metadata)
         return True, None
 
     @staticmethod
@@ -152,6 +197,10 @@ class _LaunchDenied(Exception):
     pass
 
 
+class _LaunchDeadlineExpired(Exception):
+    pass
+
+
 class OpenCodeAdapter(BaseAdapter):
     name = "opencode"
     binary_name = "opencode"
@@ -166,6 +215,10 @@ class OpenCodeAdapter(BaseAdapter):
         access_probe: Callable[[str, Path, Mapping[str, str]], OpenCodeAccess | None] | None = None,
     ) -> None:
         self._access_probe = access_probe
+
+    @property
+    def uses_free_model_catalog(self) -> bool:
+        return self._access_probe is None
 
     def _find_binary(self) -> str | None:
         found = super()._find_binary()
@@ -183,12 +236,14 @@ class OpenCodeAdapter(BaseAdapter):
         return self._free_models(binary) if binary else ()
 
     @staticmethod
-    def _free_models(binary: str) -> tuple[str, ...]:
+    def _free_models(binary: str, *, timeout: float = _MODELS_PROBE_TIMEOUT_SECONDS) -> tuple[str, ...]:
         if any(_API_KEY_ENV.fullmatch(key) for key in os.environ):
             return ()
         try:
             with tempfile.TemporaryDirectory(prefix="oksoko-opencode-") as neutral_dir:
-                code, output, _ = run_probe_cmd([binary, "models"], timeout=5, cwd=Path(neutral_dir))
+                code, output, _ = run_probe_cmd(
+                    [binary, "models"], timeout=timeout, cwd=Path(neutral_dir),
+                )
         except OSError:
             return ()
         if code != 0:
@@ -228,10 +283,12 @@ class OpenCodeAdapter(BaseAdapter):
         project_root: Path | None = None,
         expected_state_roots: tuple[Path, Path, Path] | None = None,
     ) -> AdapterDiscovery:
-        return self._discover(cwd, build_sanitized_env())
+        return self._discover(self._find_binary(), cwd, build_sanitized_env())
 
-    def _discover(self, cwd: Path, env: dict[str, str], *, require_free: bool = False) -> _OpenCodeDiscovery:
-        binary = self._find_binary()
+    def _discover(
+        self, binary: str | None, cwd: Path, env: dict[str, str], *, require_free: bool = False,
+        free_models: tuple[str, ...] | None = None, probe_timeout: float = _MODELS_PROBE_TIMEOUT_SECONDS,
+    ) -> _OpenCodeDiscovery:
         discovery = _OpenCodeDiscovery(
             self.name,
             bool(binary),
@@ -252,7 +309,7 @@ class OpenCodeAdapter(BaseAdapter):
         if binary is None:
             return discovery
         if self._access_probe is None or require_free:
-            models = self._free_models(binary)
+            models = self._free_models(binary, timeout=probe_timeout) if free_models is None else free_models
             if not models:
                 return replace(discovery, notes="OpenCode did not list a verified free model")
             discovery = replace(discovery, free_models=models)
@@ -371,7 +428,9 @@ class OpenCodeAdapter(BaseAdapter):
             proc, self.name, observer_factory=self.stdout_observer, stderr_diagnostic=stderr_diagnostic,
         )
         if not result.ok:
-            return replace(result, output_text="", provider_session_id=None, raw_metadata={})
+            produced = result.raw_metadata.get("result_produced") is True or bool(result.output_text.strip())
+            return replace(result, output_text="", provider_session_id=None,
+                           raw_metadata={"result_produced": True} if produced else {})
         return replace(
             result,
             output_text=redact_secrets(result.output_text),
@@ -388,7 +447,7 @@ class OpenCodeAdapter(BaseAdapter):
         is_canceled_fn=None,
         on_output_chunk=None,
     ) -> RunResult:
-        def deny(kind: ErrorKind, reason: str, phase: str = "billing", code: str = "billing_denied") -> RunResult:
+        def deny(kind: ErrorKind, reason: str, phase: str | None = "billing", code: str = "billing_denied") -> RunResult:
             return RunResult(
                 self.name,
                 False,
@@ -396,7 +455,7 @@ class OpenCodeAdapter(BaseAdapter):
                 kind,
                 reason,
                 returncode=-1,
-                raw_metadata=prelaunch_denial_metadata(phase, code),
+                raw_metadata=prelaunch_denial_metadata(phase, code) if phase else {"admission_denied": True},
             )
 
         overrides = request.env_overrides or {}
@@ -409,7 +468,21 @@ class OpenCodeAdapter(BaseAdapter):
                 "provider_context",
                 "provider_context_invalid",
             )
+        deadline = time.monotonic() + request.timeout_seconds
         env = build_sanitized_env(env_overrides=overrides)
+        binary = self._find_binary()
+
+        def remaining_time() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise _LaunchDeadlineExpired("OpenCode launch deadline expired")
+            return remaining
+
+        def current_evidence() -> tuple | None:
+            try:
+                return _launch_evidence(binary, request.working_dir, env) if binary else None
+            except (OSError, RuntimeError, ValueError):
+                raise _LaunchDenied("OpenCode executable or configuration could not be verified") from None
 
         def check_billing(discovery: AdapterDiscovery) -> None:
             if not discovery.healthy:
@@ -421,7 +494,17 @@ class OpenCodeAdapter(BaseAdapter):
                 raise _LaunchDenied(discovery.billing.summary)
 
         write = request.permission_scope == PermissionScope.WORKSPACE_WRITE
-        discovery = self._discover(request.working_dir, env, require_free=write)
+        try:
+            evidence = current_evidence()
+            discovery = self._discover(
+                binary, request.working_dir, env, require_free=write,
+                probe_timeout=min(_MODELS_PROBE_TIMEOUT_SECONDS, remaining_time()),
+            )
+            remaining_time()
+        except _LaunchDeadlineExpired as exc:
+            return deny(ErrorKind.TIMEOUT, str(exc), phase=None)
+        except _LaunchDenied as exc:
+            return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_verification", "provider_context_changed")
         try:
             check_billing(discovery)
         except _LaunchDenied as exc:
@@ -435,29 +518,35 @@ class OpenCodeAdapter(BaseAdapter):
         try:
             argv = self.build_command(replace(request, binary_path=discovery.binary_path))
         except ValueError as exc:
-            return RunResult(
-                self.name,
-                False,
-                "",
-                ErrorKind.PROCESS_ERROR,
-                str(exc),
-                returncode=-1,
-                raw_metadata={"admission_denied": True},
-            )
+            return deny(ErrorKind.PROCESS_ERROR, str(exc), phase=None)
         if request.quota_check:
             request.quota_check(self.probe_quota())
 
+        def verify_context() -> None:
+            remaining_time()
+            if (
+                any(_API_KEY_ENV.fullmatch(key) for key in os.environ)
+                or self._find_binary() != binary
+                or build_sanitized_env(env_overrides=overrides) != env
+                or current_evidence() != evidence
+            ):
+                raise _LaunchDenied("OpenCode executable, configuration, or billing evidence changed before launch")
+
         def verify_launch() -> None:
-            current = self._discover(request.working_dir, env, require_free=write)
-            if current != discovery:
-                raise _LaunchDenied("OpenCode executable or billing evidence changed before launch")
-            check_billing(current)
+            if self._access_probe is not None:
+                verify_context()
+                current = self._discover(binary, request.working_dir, env, require_free=write,
+                                         free_models=discovery.free_models)
+                if current != discovery:
+                    raise _LaunchDenied("OpenCode billing evidence changed before launch")
+            check_billing(discovery)
+            verify_context()
 
         try:
             proc, stderr = run_bounded_json(
                 runner, argv,
                 cwd=request.working_dir,
-                timeout_seconds=request.timeout_seconds,
+                timeout_seconds=remaining_time(),
                 prepared_env=env,
                 on_start=on_start,
                 cancel_event=cancel_event,
@@ -465,7 +554,10 @@ class OpenCodeAdapter(BaseAdapter):
                 log_name=request.log_name,
                 stdout_observer=self.stdout_observer(),
                 launch_check=verify_launch,
+                pre_commit_check=verify_context,
             )
+        except _LaunchDeadlineExpired as exc:
+            return deny(ErrorKind.TIMEOUT, str(exc), phase=None)
         except _LaunchDenied as exc:
             return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
         result = self.parse_output(proc, stderr_diagnostic=stderr)

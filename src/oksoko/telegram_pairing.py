@@ -28,7 +28,7 @@ from oksoko.telegram_bot import (
     config_path, load_config, oksoko_argv, safe_text, save_config,
 )
 
-PAIRING_PROMPT = "Oksoko'da onay bekleniyor. Bilgisayardaki panelden onayla."
+PAIRING_PROMPT = "Oksoko'da onay bekleniyor. Bilgisayardaki panelden onaylayın."
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _COMMAND = re.compile(r"/start\s+([a-z0-9]{4})-?([a-z0-9]{4})", re.IGNORECASE | re.ASCII)
 _USERNAME = re.compile(r"[A-Za-z0-9_]{1,32}")

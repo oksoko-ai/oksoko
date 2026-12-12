@@ -24,11 +24,21 @@ On a desktop with a browser, use `oksoko web open` to start or reopen the Panel 
 
 The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. To sign in, open **Agents** in the paired Panel, select the account, and choose **Sign in**. `oksoko auth signin start` returns `panel_required`. Complete any device or return-code step in the Panel. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
 
-Use the **Chat workspace** selector to view a registered workspace's chat
-history or create a chat there. Choose **Project-free chats** to return to
-ordinary chat and submit messages or workflows. The workspace selection scopes
-history only and grants no access to project files. To supply project files to
-a job, use the folder selector described below.
+Use the **Chat workspace** selector to start or reopen a chat in a registered
+workspace. Each turn uses a fresh, filtered, read-only copy of the project's
+eligible text and source files. Oksoko holds a shared project read lease while
+copying and removes the copy after inference stops. It also cleans up abandoned
+copies during recovery and removes legacy copies when you clear the chat.
+The copy skips separately registered projects within the tree and excludes
+provider settings and credential paths, including paths under configured
+environment roots such as OpenCode's XDG directories.
+The project supplies the provider allowlist, routing and failover settings, and
+quota reserves. Oksoko checks the source project policy again at launch. If
+final authorization is already in progress, a policy update waits for the
+provider to start or for startup to fail. If the copy is unavailable, including
+while a project write holds the lease, the chat can still answer from
+conversation history and adds a short note to the reply.
+Choose **Project-free chats** to chat without project files.
 
 The authenticated loopback API also supports workspace-scoped conversation history.
 Use the registered `id` from `GET /api/projects` as `workspace_id`. To create a
@@ -39,9 +49,17 @@ selected scope returns `404`, just like an unknown chat ID. The empty creation
 body `{}` and reads without a selector use project-free history, including
 existing conversations migrated in place.
 
-Scoped chats currently support creation, listing, and retrieval. Message and
-workflow submissions for these chats are rejected, including requests that omit
-the workspace selector.
+Include `workspace_id` in the body when posting a message or assigning work
+from a scoped chat. If **Assign Work** is your first action, `POST /api/work`
+with `workspace_id` creates the scoped chat and its first job together. The
+panel preselects the project's folder when it is available under the configured
+folder root. You can clear the selection or choose a folder in the same project.
+A selected folder must exclude any separately registered projects inside it.
+Every stage uses the chat project's provider policy, including jobs without a
+folder. Work that uses a registered project's folder follows that project's
+policy when the chat has no project. In both cases, the same launch check and
+policy update ordering apply to each provider start, including TEAM members.
+To request file changes, use **Projects & Jobs → Assign Work → Write**.
 
 Conversation history is stored under the private data directory. A bounded number of recent turns and the most recent completed report can supply context for a follow-up.
 
@@ -49,12 +67,14 @@ Conversation history is stored under the private data directory. A bounded numbe
 
 Choose **İş ver** from a conversation or **Yeni iş** from **İşler**. Describe the outcome in your own words. **Analiz ekibi** plans two bounded subtasks, runs them through managed `TEAM`, and synthesizes the report. Follow the stages in the conversation or **İşler**. These workflows use the chat-only scope, the existing quota and billing gates, and isolated internal workspaces. They do not write to user projects. An attached UTF-8 text file (up to 20 KB) is available to participating agents. Attaching a PNG, JPEG, or WebP image (up to 2 MB) requires an eligible image-capable provider. That provider's visual observations supply context for the remaining stages.
 
-Every work mode can optionally use a folder selected in **Proje veya klasör**. The panel browses the server's `~/projects` directory by default. Set `OKSOKO_WEB_PROJECT_ROOT` to an absolute directory to choose a different browsing root. Oksoko prepares one private copy of eligible text and source files for the job and makes the same context available to its stages. A registered project supplies the provider allowlist and quota reserves for its folder and descendants. The copy excludes hidden paths, links, common dependency and export directories, provider instruction files, and detected secrets. Choose a smaller folder if the context exceeds the copy limits. Leaving the selector empty works for everyday questions and analyses.
+Every work mode can optionally use a folder selected in **Proje veya klasör**. The panel browses the server's `~/projects` directory by default. Set `OKSOKO_WEB_PROJECT_ROOT` to an absolute directory to choose a different browsing root. Oksoko prepares one private copy of eligible text and source files for the job and makes the same context available to its stages. The innermost registered project containing the selected folder supplies the provider allowlist and quota reserves. Oksoko refuses the selection if the folder falls under a different project's policy at copy time. The copy skips separately registered project subtrees, hidden paths, links, common dependency and export directories, and detected secrets. It also skips provider settings and credential paths, including those resolved from the environment. Choose a smaller folder if the context exceeds the copy limits. Leaving the selector empty works for everyday questions and analyses.
 
 For a new job that directly asks agents to inspect named local files, select their folder or attach the source text. Folder work allows up to five minutes per attempt, within the configured task timeout. A Tournament can finish with feedback and no winner when no answer meets both scope and grounding.
 
 - **Oksoko seçsin** picks a direct summary for simple summarization requests and a team analysis for other requests.
 - **Council** uses two distinct agent families and quota pools to gather different perspectives. **Court** uses separate author, critic, and judge agents. **Tournament** uses two to four distinct candidates and a separate judge. It compares candidates against the same criteria. Court requires three eligible agents. Tournament requires one eligible agent per candidate plus the judge. Multiple profiles of the same agent do not count as separate agents.
+
+If a member runs out of quota before returning a result, automatic failover can reassign its step. Council workers, Court roles, and Tournament candidates and judge keep their separate agent families and quota pools during reassignment. Folder work also follows the registered project's automatic failover setting.
 - **Shadow Agent** reviews available context for risks when invoked. **Autopilot** schedules one read-only workflow for an explicitly approved time, up to 30 days ahead. It runs the approved input using the configured quota and billing policy. If the panel is closed at the scheduled time, it runs when the panel next opens. Scheduled, queued, and completed jobs are retained across restarts. A worker interrupted by a restart is shown as interrupted. A quota-paused job can be resumed without rerunning its completed stages.
 
 The job details show launched agents, elapsed time, reported tokens when available, and comparable account quota changes observed around a stage. Account quota changes can include concurrent use. Selection uses available quota and permissions as eligibility conditions. With at least three comparable verified jobs for each competing eligible profile in the last 60 days, Oksoko compares the verified outcomes within the same task category and role. Report reviews use an agent outside the producing roles when available. You can also mark an eligible report as suitable or incomplete. With insufficient comparable evidence, Oksoko uses existing quota routing.
@@ -168,6 +188,10 @@ oksoko run --agent claude --priority critical "Review the authentication hotfix"
 ```
 
 CLI-delegated workers receive the run's scope, idempotency and external-effect flags. The task's scope bounds all workers. In a TEAM run with workers and `--scope workspace_write`, the director runs read-only, including during failover and resume. Workers write in isolated worktrees, and their changes reach the registered checkout only through confirmed deliverable application. A write-worker package containing excluded paths pauses for review and retains the original worktree.
+
+If an agent runs out of quota after producing a result, the task moves to `needs_review`. A TEAM task also moves to review when this happens to one of its workers. Oksoko skips failover and leaves these tasks out of the `oksoko resume` queue. Claude and Antigravity can report a standalone quota diagnostic in the answer field of a failed run. Oksoko treats a recognized standalone diagnostic as a quota stop before a result. Separately reported or ambiguous answer text still requires review.
+
+A write run or worker that exits successfully without changing project files ends in `needs_review` with reason code `no_changes`. The CLI, Panel, and Telegram report “The agent finished without changing any file.” Oksoko compares the registered project's files before and after a direct write or checks an isolated worktree against its starting commit. Oksoko state and handover notes do not count toward completion. Existing delivery safety checks still apply. If the requested work may legitimately leave all files unchanged, pass `oksoko run --allow-no-changes`. The option also applies to the run's TEAM workers. Read-only and chat runs can succeed without file changes.
 
 TEAM runs can execute independent workers concurrently. The global default is two workers across the projects that share an Oksoko state directory. Each project inherits the global cap unless it sets its own cap. The lower cap applies. Each configured account quota pool allows one active worker attempt by default, including attempts made during failover. All three settings accept integers from 1 to 8.
 
@@ -406,6 +430,26 @@ Present the returned schedule and approval digest to the operator. After
 explicit approval, pass that digest to `oksoko work approve JOB_ID --digest DIGEST`
 or the matching MCP tool. The runner observes the schedule when it is active.
 
+### Run a project council
+
+From a registered project, run a read-only review or add `--fix` to prepare a change for approval.
+
+```bash
+oksoko council run "Review the retry logic for duplicate writes"
+oksoko council run "Review and fix duplicate writes" --project /path/to/project \
+  --members claude,codex,agy --chair claude --auditor codex --fix --timeout 600 --json
+oksoko council status ID --project /path/to/project
+oksoko council show ID --project /path/to/project
+```
+
+By default, every automatically routable project agent with fresh capacity above its reserve reviews the brief. Use `--members` to name reviewers explicitly, including an explicit-selection agent. Named agents still pass the project's allowlist, quota, billing and provider checks. Each task stays with its assigned agent. The summary records skipped agents and their reasons. Synthesis requires reports from at least two distinct agent families with separate quota pools. The chair can be a reviewer. If you omit `--chair`, the first reviewer able to synthesize the reports produces numbered findings with severity.
+
+With `--fix`, the council requires a clean Git checkout. After acquiring the project lease it records the commit SHA as `base_commit` in the summary. Each reviewer, the chair, the writer and the auditor get separate worktrees at that commit. One reviewer makes the fixes. Before audit, the council checks that the verified delivery manifest names the same commit. A mismatch stops the run and leaves the delivery available for manual review.
+
+An auditor from a different agent family and quota pool reviews the verified diff read-only. By default the auditor comes from the successful reviewers. `--auditor` can also select another allowed agent. If the chair or auditor refuses the request under its safety policy or exhausts its quota after producing a result, the council stops without assigning the phase to another provider. The summary records the provider and task ID in `skipped`. For quota after a result, the entry includes `replay_blocked_reason: quota_after_result` and the task stays in `needs_review`. Any captured writer delivery remains available for review. The command runs sequentially, and `--timeout` applies to each agent task.
+
+Use the ID from the run with `status` for progress or `show` for the reports, findings and audit. All three commands accept `--json`. The summary contains the directory under `state/councils/<project-id>/<id>/` and the `deliverable_task_ids`, including captures awaiting a manual audit. A completed fix stays in `needs_review`. In the registered project, run `oksoko deliverables inspect TASK_ID`, review the patch with `oksoko deliverables preview TASK_ID`, then use the digest-bound apply command below if you approve.
+
 ## 6. Manual Quota Recovery & Deliverable Application
 ```bash
 # Explicitly recover a runtime-exhausted provider without live telemetry (requires --confirm)
@@ -546,7 +590,7 @@ A final answer can offer up to four files from the project's checkout. Tap a [�
 
 When a job pauses for quota, [Başka hesapla yeni iş seçenekleri] checks for an allowed profile with fresh, usable quota from the same provider. For Antigravity, this check uses the quota pool for the resolved model group of the candidate profile. The confirmation shows the starting profile and role, completed workers, and retained work. Normal routing applies to the other roles. Configured failover can choose another profile or provider during the run. A change to the native CLI login within the same profile can cause the job to run under a different account. If confirmed, the new job repeats the request from the beginning and carries the previous conversation context and any retained attachment. The original job stays paused with its work. [Reset'i bekle] continues waiting for quota.
 
-Use [Başlat · değişiklik] to start a TEAM write job with an isolated worker and a read-only director. The bot sends the director's summary first and the approval card under it. A job cannot start a server that stays running, so ask for code changes and open the app yourself after applying them. When a verified deliverable is ready, use [Değişikliği göster] to preview it, [Uygula] to apply the approved package, or [Reddet] to reject it.
+Use [Başlat · değişiklik] to start a TEAM write job with an isolated worker and a read-only director. When there is a verified change, the bot sends the director's summary followed by the approval card. If the worker finishes without changing any file, the bot sends a review summary with the reason. A job cannot start a server that stays running, so ask for code changes and open the app yourself after applying them. When a verified deliverable is ready, use [Değişikliği göster] to preview it, [Uygula] to apply the approved package, or [Reddet] to reject it.
 
 If a file changed since the job's base commit, the bot names the conflicting file and closes the approval card. The rerun button asks for a second confirmation, because the earlier job may already have made changes, then queues the original request with the same project and scope against the current checkout. A job whose outcome is uncertain has no rerun button: review it first. Any new deliverable needs its own approval. Failed apply commands are recorded in `<state>/telegram/bot.log` with redacted diagnostics.
 

@@ -27,7 +27,7 @@ from oksoko.runner import ProcessResult
 @dataclass
 class FakeScriptStep:
     returncode: int = 0
-    stdout: str = "OK"
+    stdout: str | None = None
     stderr: str = ""
     sleep_seconds: float = 0.0
     write_file: tuple[str, str] | None = None  # (relative_path, content)
@@ -160,7 +160,8 @@ class FakeAdapter(BaseAdapter):
             code_lines.append(f"p = pathlib.Path({rel_path!r})")
             code_lines.append("p.parent.mkdir(parents=True, exist_ok=True)")
             code_lines.append(f"p.write_text({content!r}, encoding='utf-8')")
-        code_lines.append(f"sys.stdout.write({step.stdout!r})")
+        stdout = step.stdout if step.stdout is not None else ("OK" if step.returncode == 0 else "")
+        code_lines.append(f"sys.stdout.write({stdout!r})")
         code_lines.append(f"sys.stderr.write({step.stderr!r})")
         code_lines.append(f"sys.exit({step.returncode!r})")
         return [sys.executable, "-c", "\n".join(code_lines)]

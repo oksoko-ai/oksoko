@@ -39,11 +39,15 @@ from the Oksoko checkpoint. [Provider usage](USAGE.md#antigravity)
 
 Unsupported capabilities never crash Core; they are enforced during routing and reported via `oksoko agents capabilities <name>` and `oksoko adapters validate`.
 
+Codex uses a nonempty structured terminal error as the primary failure diagnosis. Explicit policy refusal codes on stderr can still stop failover. For a structured failure with an empty reason, stderr supplies the quota, authentication, or network diagnosis.
+
 ## OpenCode CLI adapter
 
-Select the `opencode` worker explicitly. Oksoko finds the CLI on PATH or in its installation directories, including `~/.opencode/bin`. The stock adapter runs `opencode models` in an empty temporary directory and accepts model IDs matching `opencode/*-free`. A blocked API-key environment, failed probe, or missing free model prevents execution. Every stock run pins the requested listed model with `--model` or selects the alphabetically first free model. Oksoko checks the catalog again before launch.
+Select the `opencode` worker explicitly. Oksoko finds the CLI on PATH or in its installation directories, including `~/.opencode/bin`, and invokes the discovered binary directly even when its directory is not on PATH. The stock adapter runs `opencode models` in an empty temporary directory and accepts only model IDs from the `opencode` provider that end in `-free`. A blocked API-key environment, failed probe, or missing free model prevents execution. Every stock run pins the requested listed model with `--model` or selects the alphabetically first free model. Each execution attempt probes the catalog once, for up to 30 seconds within the attempt timeout. The launch gate verifies the executable, configuration and billing evidence against that attempt's discovery. If the evidence changes, Oksoko refuses launch and a new attempt must discover the catalog again.
 
-Chat-only and read-only runs use `--agent plan --pure`. Workspace writes use `--pure` inside an Oksoko-managed isolated worktree. Both modes consume JSON output and redact secrets. A trusted embedding can still provide session-specific billing evidence through `access_probe`. Writes also require a listed free model when using this hook.
+Chat-only and read-only runs use `--agent plan --pure`. Workspace writes use `--pure` inside an Oksoko-managed isolated worktree. Both modes consume the JSON event stream, require a terminal successful assistant step, and return all text parts from the final assistant message while redacting secrets. This preserves standalone whitespace parts such as paragraph breaks. A successful final message must contain non-whitespace text. A stream without its terminal event is rejected as incomplete. A trusted embedding can still provide session-specific billing evidence through `access_probe`. Writes also require a listed free model when using this hook. Models without the `-free` suffix remain refused unless the existing verified-subscription billing path applies.
+
+If a quota error follows a completed assistant result, OpenCode reports that a result was produced and withholds the failed attempt's response text and session ID.
 
 ## Grok Build pilot
 

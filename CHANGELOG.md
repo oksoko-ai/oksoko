@@ -2,6 +2,19 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.8]
+
+Agents wrote the changes in separate checkouts. An agent that wrote none of them audited the result twice.
+
+- **Project chats.** With a project selected, the chat composer stays available. The first message files the chat under that project. When possible, each turn reads a fresh, filtered, read-only copy of the project, taken under a read lease. Hidden paths, provider settings, credentials, links and separately registered projects inside it are left out, and the copy is removed after the turn. If the copy is unavailable, the chat answers without it and says so. Project chats follow the project's providers, routing policy and failover setting. Assign work from a project chat follows the project's policy and preselects its folder when the folder is under the work-folder root.
+- **Council command.** `oksoko council run BRIEF` runs read-only reviews with the available agents, has a chair merge the findings, and with `--fix` has one writer prepare an isolated change and a separate agent audit it. The change waits for your approval. A safety refusal, or a quota stop after a result, ends that phase and keeps any prepared change for review. `council status` and `council show` read the results.
+- **Member failover.** When quota stops a member before it produces a result, an eligible agent can take over that stage if automatic failover is on. Otherwise Oksoko says that another agent could take it. Provider safety-policy refusals are recognized and are never handed to another agent. Quota that runs out after a result sends the task to review instead of running it again.
+- **Writes that changed nothing.** A write task that ends without changing a file goes to review with the reason `no_changes` instead of succeeding. `--allow-no-changes` keeps the old result for intentional no-op runs.
+- **OpenCode.** The free-model check works again with the current model list, runs once per attempt, and the reply is the full final message.
+- **Codex errors.** A structured terminal error stays the primary reason, so unrelated stderr text cannot trigger quota failover.
+- **Project policy changes.** Changes to a project's allowed providers or routing policy are serialized with launch, so a revoked provider cannot start a chat or job afterwards.
+- **Turkish text.** Telegram, the Mini App and the panel address the user with "siz". Buttons and titles keep their short form.
+
 ## [0.6.7]
 
 - **Stale Codex holds.** A runtime quota hold on a Codex profile ends after its reset time when the Codex app server reports available quota for the same profile and pool and explicitly allows ordinary use. Before, a hold that had lost its account identity in a conflicting merge stayed until manual cleanup, and `quota recover` refused it.

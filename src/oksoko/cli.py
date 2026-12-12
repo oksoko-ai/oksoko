@@ -10,6 +10,7 @@ import sqlite3
 import math
 import os
 import platform
+import shlex
 import sys
 import threading
 import traceback
@@ -29,6 +30,7 @@ from oksoko.config import (
     set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
 from oksoko.conversation import ConversationError, ConversationService
+from oksoko.council import Council
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
@@ -38,6 +40,7 @@ from oksoko.memory_layers import (
 from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
 from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType, parse_iso
 from oksoko.observability import REPLAY_RISKS, format_timeline
+from oksoko.panel_i18n import translate
 from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.state_ownership import runtime_guard
@@ -124,6 +127,15 @@ class _RedactingArgumentParser(argparse.ArgumentParser):
         if self.json_failure:
             print(json.dumps({"status": "failed", "error": safe_error_detail(None, message) or ""}))
         super().error(message)
+
+
+def _council_text(key: str, **values: str) -> str:
+    return translate(_council_language(), "council." + key, **values)
+
+
+def _council_language() -> str:
+    locale = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG", "")
+    return "tr" if locale.lower().split(".")[0].split("_")[0] == "tr" else "en"
 
 
 def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
@@ -425,6 +437,24 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_explain.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                            help="Emit machine-readable JSON output")
 
+    council = sub.add_parser("council", help=_council_text("help"))
+    council.json_failure = json_run_errors
+    council_actions = council.add_subparsers(dest="action", required=True)
+    for action in ("run", "status", "show"):
+        command = council_actions.add_parser(action, help=_council_text(action))
+        command.json_failure = json_run_errors
+        command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=_council_text("json_help"))
+        command.add_argument("--project", type=Path, default=argparse.SUPPRESS, help=_council_text("project_help"))
+        if action == "run":
+            command.add_argument("brief")
+            command.add_argument("--members", help=_council_text("members_help"))
+            command.add_argument("--chair", help=_council_text("chair_help"))
+            command.add_argument("--auditor", help=_council_text("auditor_help"))
+            command.add_argument("--fix", action="store_true", help=_council_text("fix_help"))
+            command.add_argument("--timeout", type=int, help=_council_text("timeout_help"))
+        else:
+            command.add_argument("id")
+
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
     p_run.json_failure = json_run_errors
@@ -443,6 +473,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         default="read_only",
         help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit in an isolated copy (default: read_only)",
     )
+    p_run.add_argument("--allow-no-changes", action="store_true",
+                       help="Allow a write task and its workers to succeed without changing files")
     p_run.add_argument(
         "--delegate",
         action="append",
@@ -730,6 +762,39 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
         service.close()
 
 
+def _run_council_command(engine: OksokoEngine, project_path: Path, args: argparse.Namespace) -> int:
+    council = Council(engine, project_path, language=_council_language())
+    if args.action == "run":
+        data = council.run(
+            args.brief, members=[n.strip() for n in args.members.split(",")] if args.members is not None else None,
+            chair=args.chair, auditor=args.auditor, fix=args.fix, timeout=args.timeout,
+            on_start=None if args.json else lambda id: print(_council_text("started", id=id), file=sys.stderr, flush=True),
+        )
+    else:
+        data = council.read(args.id, show=args.action == "show")
+
+    def display(summary):
+        print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
+        print(summary["directory"])
+        print(_council_text("roles"), " / ".join(summary[key] or "—" for key in ("chair", "writer", "auditor")))
+        for item in summary["skipped"]:
+            print(_council_text("skipped"), item["provider"], item["reason"])
+        if summary.get("reason"):
+            print(summary["reason"])
+        for item in summary["reviewers"]:
+            print(_council_text("review"), item["provider"], item["task_id"])
+        for item in summary.get("reports", []):
+            print(f"\n{item['provider']}\n{item['report']}")
+        for key in ("findings", "audit"):
+            if key in summary:
+                print(f"\n{_council_text(key)}\n{summary[key]}")
+        for task_id in summary["deliverable_task_ids"]:
+            print(shlex.join(["oksoko", "--project", str(project_path), "deliverables", "inspect", task_id]))
+
+    _print_output(data, args.json, display)
+    return int(args.action == "run" and data["status"] == "stopped")
+
+
 def _worker_report_command(args: argparse.Namespace, paths: OksokoPaths) -> int:
     managed = has_managed_worker_marker()
     env_task = os.environ.get("OKSOKO_TASK_ID")
@@ -781,7 +846,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         argv.insert(0, "--json")
     parser = build_parser(json_run_errors=bool(json_positions))
     args, extras = parser.parse_known_args(argv)
-    json_run = args.command == "run" and args.json
+    json_run = args.command in ("run", "council") and args.json
     if extras:
         parser.json_failure = json_run
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -1024,6 +1089,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
         read_only_observability = (
             args.command == "trace"
+            or (args.command == "council" and args.action != "run")
             or (args.command == "deliverables" and args.action == "preview")
             or (args.command == "agents" and args.action == "fleet-preview")
             or (args.command == "handover" and args.plan)
@@ -1038,6 +1104,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                        (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)),
         )
         eng.require_control_context()
+        if args.command == "council":
+            return _run_council_command(eng, project_path, args)
         if args.command == "artifacts":
             if args.artifact_action == "add":
                 data = eng.register_artifact(project_path, args.path)
@@ -1469,6 +1537,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 idempotency_key=args.idempotency_key,
                 has_external_side_effects=args.has_external_side_effects,
                 idempotent=args.idempotent,
+                allow_no_changes=args.allow_no_changes,
                 include_personal_memory=args.include_personal_memory,
             )
             if args.result_envelope:
@@ -1499,6 +1568,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 "output": outcome.final_output,
                 **({"final_message": outcome.final_message} if outcome.final_message else {}),
                 "needs_human_action": outcome.needs_human_action,
+                **({"error_kind": outcome.task.error_kind.value} if outcome.task.error_message else {}),
                 **({"deliverable_path": outcome.task.deliverable_path} if outcome.task.deliverable_path else {}),
             }
             routing_reason = (

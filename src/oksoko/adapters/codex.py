@@ -408,12 +408,13 @@ class CodexTurnEvidence:
             diagnostic = TerminalDiagnostic.classify(message)
             previous = self._errors.get(diagnostic.kind)
             if (previous is None
+                    or (message.strip() and not previous[0].strip())
                     or (diagnostic.refresh_failed and not previous[1].refresh_failed)
                     or (diagnostic.retry_after_seconds is not None and previous[1].retry_after_seconds is None)):
                 self._errors[diagnostic.kind] = (message, diagnostic)
 
     def result(self) -> tuple[bool, str | None]:
-        for kind in (ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED,
+        for kind in (ErrorKind.POLICY_REFUSAL, ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED,
                      ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
             if kind in self._errors:
                 return False, self._errors[kind][0]
@@ -730,8 +731,14 @@ class CodexAdapter(BaseAdapter):
         if (tokens := summary.metadata.get("usage_tokens")) is not None:
             metadata["usage_tokens"] = tokens
         output_text = summary.text or proc.stdout.strip()
-        evidence_text = terminal_error or f"{proc.stderr}\n{output_text}"
-        retry_after = extract_retry_after_seconds(evidence_text) if err_kind == ErrorKind.QUOTA_EXHAUSTED else None
+        stderr_fallback = terminal_error is not None and not terminal_error.strip()
+        primary = proc.stderr if stderr_fallback else terminal_error
+        retry_after = None
+        if err_kind == ErrorKind.QUOTA_EXHAUSTED:
+            retry_after = extract_retry_after_seconds(primary if primary is not None else f"{proc.stderr}\n{output_text}")
+            if stderr_fallback and retry_after is None:
+                retry_after = proc.stderr_retry_after_seconds
+            metadata["result_produced"] = bool(summary.text)
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
         if ok and (checks := summary.metadata.get("check_commands")):
             metadata["check_commands"] = checks
@@ -749,8 +756,10 @@ class CodexAdapter(BaseAdapter):
                     metadata["partial_message"] = message
         err_msg = None
         if not ok:
-            diagnostic = TerminalDiagnostic.classify(terminal_error or proc.stderr or proc.stdout)
-            refresh_failed = err_kind == ErrorKind.AUTH_REQUIRED and diagnostic.refresh_failed
+            diagnostic = TerminalDiagnostic.classify(primary if primary is not None else proc.stderr or proc.stdout)
+            refresh_failed = err_kind == ErrorKind.AUTH_REQUIRED and (
+                diagnostic.refresh_failed or (stderr_fallback and proc.stderr_refresh_failed)
+            )
             # Core persists its own classified reason. At the adapter boundary,
             # retain the redacted terminal reason and the actionable refresh diagnosis.
             terminal_reason = None

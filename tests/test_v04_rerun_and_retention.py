@@ -130,6 +130,7 @@ class RerunAndRetentionTests(unittest.TestCase):
         git("init", "-b", "main")
         git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
             "commit", "--allow-empty", "-m", "Initial")
+        self.original.enqueue(FakeScriptStep(write_file=("first.txt", "original edit")))
         original = self.run_original(permission_scope=PermissionScope.WORKSPACE_WRITE).task
         for adapter in (self.original, self.alternative):
             adapter.enqueue(FakeScriptStep(write_file=("artifact.txt", "replayed artifact")))

@@ -25,6 +25,7 @@ from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitTimeoutError
 from oksoko.models import ErrorKind, Mode, PermissionScope, TaskStatus
+from oksoko.panel_i18n import translate
 from oksoko.runner import ProcessRunner
 from oksoko.web import _PanelHandler
 
@@ -168,7 +169,7 @@ class AdmissionTests(unittest.TestCase):
 
         with patch.object(self.worker, "execute", side_effect=with_final):
             options = dict(director_provider="fixture", mode=Mode.SOLO, permission_scope=PermissionScope.WORKSPACE_WRITE,
-                           idempotency_key="write-fixture")
+                           idempotency_key="write-fixture", allow_no_changes=True)
             outcome = self.run_task(**options)
             cached = self.run_task(**options)
         self.assertEqual(outcome.final_output, "Final answer")
@@ -178,7 +179,7 @@ class AdmissionTests(unittest.TestCase):
     def test_completed_delivery_cleanup_retries_without_discarding_later_edits(self):
         self.worker.explicit_dispatch_only = True
         options = dict(director_provider="fixture", mode=Mode.SOLO, permission_scope=PermissionScope.WORKSPACE_WRITE,
-                       idempotency_key="cleanup-fixture")
+                       idempotency_key="cleanup-fixture", allow_no_changes=True)
         with patch("oksoko.core.remove_isolated_worktree", return_value=False):
             outcome = self.run_task(**options)
         task = outcome.task
@@ -225,13 +226,15 @@ class AdmissionTests(unittest.TestCase):
         self.worker.enqueue(FakeScriptStep(returncode=1, stderr="429 Too Many Requests private transcript"))
         outcome = self.run_task(director_provider="fixture")
         self.assertEqual(outcome.task.status, TaskStatus.PAUSED_QUOTA)
-        reason = outcome.task.error_message
+        reason = translate("en", "error.member_failover_disabled")
+        self.assertEqual(outcome.task.error_message, reason)
         attempt, = self.engine.store.list_attempts(outcome.task.task_id)
-        self.assertEqual(attempt["error_message"], reason)
-        self.assertNotEqual(reason, outcome.task.error_kind.value)
-        self.assertNotIn("private transcript", reason)
+        self.assertEqual(attempt["error_message"], translate("en", "status.paused_quota"))
+        self.assertEqual(attempt["error_kind"], ErrorKind.QUOTA_EXHAUSTED.value)
         findings = self.engine.guardian_check(self.repo)["findings"]
-        self.assertEqual(next(item["error_detail"] for item in findings if item["kind"] == "paused_quota"), reason)
+        finding = next(item for item in findings if item["kind"] == "paused_quota")
+        self.assertEqual(finding["error_detail"], reason)
+        self.assertNotIn("private transcript", json.dumps((attempt, finding)))
 
     def test_git_timeout_retains_checkout_without_claiming_a_change(self):
         self.worker.explicit_dispatch_only = True

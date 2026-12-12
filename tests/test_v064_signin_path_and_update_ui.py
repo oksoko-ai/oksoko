@@ -75,7 +75,7 @@ class TestUpdateUi(unittest.TestCase):
         self.assertIn(".filter(Boolean)", settings)
         self.assertIn("updateManualHint:", i18n)
         self.assertIn("openRelease:", i18n)
-        self.assertIn("Sürümü indir", i18n)
+        self.assertIn('"Sürümü indir"', i18n)
         self.assertIn("LaunchAgent/systemd", i18n)
 
 

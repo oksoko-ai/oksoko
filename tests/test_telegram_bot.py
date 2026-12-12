@@ -289,7 +289,7 @@ class TelegramBotTests(unittest.TestCase):
         job = self.store.job(1)
         self.assertEqual(job["result_message_id"], result_id)
         self.assertIn("Hangilerini yapalım?", job["answer"])
-        self.assertTrue(self.api.texts()[-1].endswith("Devam etmek için bu mesajı yanıtla."))
+        self.assertTrue(self.api.texts()[-1].endswith("Devam etmek için bu mesajı yanıtlayın."))
 
     def test_reply_to_result_continues_the_job_with_its_context(self):
         result_id = self.finish_first_job()
@@ -350,7 +350,7 @@ class TelegramBotTests(unittest.TestCase):
         joined = "\n\n".join(parts)
         for i in range(1, 9):
             self.assertIn(f"{i}. ", joined)
-        self.assertTrue(parts[-1].endswith("Devam etmek için bu mesajı yanıtla."))
+        self.assertTrue(parts[-1].endswith("Devam etmek için bu mesajı yanıtlayın."))
 
     def test_replayed_expired_and_foreign_callbacks_are_rejected(self):
         self.deliver(message("oksoko'da README'yi incele"))
@@ -613,7 +613,7 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_long_requests_are_refused(self):
         self.deliver(message("oksoko " + "a" * (tb.MAX_REQUEST + 1)))
-        self.assertEqual(self.api.texts()[-1], "Mesaj çok uzun. Lütfen işi daha kısa anlat.")
+        self.assertEqual(self.api.texts()[-1], "Mesaj çok uzun. Lütfen işi daha kısa anlatın.")
 
     def test_final_message_and_local_paths(self):
         self.start_job()
@@ -633,7 +633,7 @@ class TelegramBotTests(unittest.TestCase):
         self.start_job()
         self.finish_job(0, {"status": "succeeded", "output": "Working…\n\nFinished.\n\n"})
         self.bot.tick()
-        self.assertTrue(self.api.texts()[-1].endswith("\n\nFinished.\n\n↩️ Devam etmek için bu mesajı yanıtla."))
+        self.assertTrue(self.api.texts()[-1].endswith("\n\nFinished.\n\n↩️ Devam etmek için bu mesajı yanıtlayın."))
         self.assertNotIn("Working", self.api.texts()[-1])
 
     def attachment_project(self):
@@ -812,7 +812,7 @@ class TelegramBotTests(unittest.TestCase):
         self.finished_write(final_message="README.md güncellendi.")
         texts = self.api.texts()
         self.assertIn("README.md güncellendi.", texts[-2])
-        self.assertTrue(texts[-2].endswith("Devam etmek için bu mesajı yanıtla."))
+        self.assertTrue(texts[-2].endswith("Devam etmek için bu mesajı yanıtlayın."))
         self.assertTrue(texts[-1].startswith("#1 bitti: 1 dosya değişti"))
         card_id = self.api.next_message_id
         self.deliver(self.reply("localde görebilir miyiz?", card_id))
@@ -820,12 +820,16 @@ class TelegramBotTests(unittest.TestCase):
         self.deliver(press(self.api.buttons()[0]["callback_data"], update_id=150))
         self.assertIn("Your answer (#1):\nREADME.md güncellendi.", self.launcher.launched[1][0][-1])
 
-    def test_write_job_without_changes_says_so_after_the_answer(self):
+    def test_write_job_without_changes_shows_review_reason_without_approval(self):
         self.start_job(write=True)
-        self.finish_job(0, {"status": "succeeded", "task_id": "parent", "final_message": "Bu bir uyarı."})
+        self.finish_job(0, {"status": "needs_review", "task_id": "parent",
+                            "reason": "The agent finished without changing any file."})
+        self.status_tasks[0]["error_kind"] = "no_changes"
         self.bot.tick()
-        self.assertIn("Bu bir uyarı.", self.api.texts()[-2])
-        self.assertEqual(self.api.texts()[-1], "#1: dosya değişikliği yok.")
+        self.assertEqual(self.store.job(1)["status"], "needs_review")
+        self.assertIsNone(self.store.job(1)["answer"])
+        self.assertIn("Ajan hiçbir dosyayı değiştirmeden bitirdi.", self.api.texts()[-1])
+        self.assertEqual(self.api.buttons(), [])
 
     def test_write_job_tells_the_worker_not_to_run_the_app(self):
         self.start_job(write=True)
