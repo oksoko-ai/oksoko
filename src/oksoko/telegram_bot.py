@@ -33,7 +33,7 @@ from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Iterable, Protocol
+from typing import Any, Callable, Iterable, Iterator, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
 from oksoko.free_tier import strip_free_tier_credentials
@@ -89,10 +89,12 @@ _LAUNCHER = (
     "from oksoko.cli import main; raise SystemExit(main())"
 )
 _COORDINATOR_PROMPT = (
-    "Review the worker's verified deliverable and summarize the result for the owner. Write in the language "
-    "of the owner's request. Say plainly which files changed and what, or that nothing changed. If the request "
-    "asked for something the worker could not do, such as starting a server or sending a link, say so and tell "
-    "the owner how to do it themselves. Do not edit any files."
+    "In the language of the owner's request, report only what changed in the worker's verified deliverable. "
+    "Use the supplied file list and diff summary to name the files and describe their changes. "
+    "If the delivery records no changes, say so. Compare the verified result with the original request below "
+    "and report any unmet parts, even if the worker did not mention them. If the worker could not start a server "
+    "or send a link, explain how the owner can do it. Omit remarks about your own access, sandbox, or ability "
+    "to verify the files. Do not edit any files."
 )
 _WORKER_NOTE = (
     "\n\nWork on the project's files only. Do not install dependencies, start servers, or copy environment "
@@ -140,7 +142,7 @@ MESSAGES_TR: dict[str, str] = {
     "started": "#{job} başladı ({project}).",
     "succeeded": "#{job} bitti ✅ ({project})\n\n{output}",
     "needs_review": "#{job} inceleme gerektiriyor ⚠️ ({project})\n\nNeden: {output}",
-    "review_risk": "\n\nBelirsiz sonuç. Önce sunucuda işi inceleyin. Yeniden çalıştırmak aynı değişikliği iki kez yapabilir.",
+    "review_risk": "Belirsiz sonuç. Önce sunucuda işi inceleyin. Yeniden çalıştırmak aynı değişikliği iki kez yapabilir.",
     "failed": "#{job} başarısız ❌ ({project})\n\n{output}",
     "failed_reason": "#{job} başlayamadı ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
     "failed_after_run": "#{job} çalıştı ancak başarısız oldu ❌ ({project})\nNeden: {reason}\nNe yapmalı: {next_step}",
@@ -428,18 +430,27 @@ def normalize(text: str) -> str:
     text = text.replace("ı", "i").replace("İ", "i")
     text = unicodedata.normalize("NFKD", text)
     text = "".join(ch for ch in text if not unicodedata.combining(ch)).casefold()
-    return " ".join(re.sub(r"[^\w#]+", " ", text).split())
+    # Keep apostrophes inside words so an invalid suffix cannot look like a separate word.
+    return " ".join(re.findall(r"[\w#]+(?:'[\w#]+)*", text.replace("’", "'")))
 
 
-_SUFFIX = r"(?:[a-z]{1,5})?"
+# Normalization folds ı/i and ü/u. Include the buffer consonants used after vowels.
+_SUFFIX = (
+    r"(?:'?(?:da|de|ta|te|dan|den|tan|ten|nda|nde|ndan|nden|daki|deki|taki|teki|ndaki|ndeki|"
+    r"a|e|ya|ye|na|ne|i|u|yi|yu|ni|nu|in|un|nin|nun|la|le|yla|yle|"
+    r"m|im|um|n|si|su|miz|muz|imiz|umuz|niz|nuz|iniz|unuz|lari|leri))?"
+)
+
+
+def _name_spans(key: str, norm_text: str) -> Iterator[tuple[int, int]]:
+    if key:
+        for match in re.finditer(rf"(?<!\S)(?=({re.escape(key)}){_SUFFIX}(?: |$))", norm_text):
+            yield match.span(1)
 
 
 def name_in_text(name: str, norm_text: str) -> bool:
-    """Whole-word match that also accepts short Turkish suffixes ("oksokoda", "oksoko'da")."""
-    key = normalize(name)
-    if not key:
-        return False
-    return re.search(rf"(?:^| ){re.escape(key)}{_SUFFIX}(?: |$)", norm_text) is not None
+    """Whole-word match that also accepts Turkish suffixes."""
+    return next(_name_spans(normalize(name), norm_text), None) is not None
 
 
 def safe_text(text: str, limit: int = MAX_TEXT, *, scrub: Iterable[str] = ()) -> str:
@@ -1532,13 +1543,22 @@ class Bot:
         self.send(chat_id, msg("choose_project"), rows)
 
     def _match_projects(self, norm_text: str, projects: list[Project]) -> list[Project]:
-        found: dict[str, Project] = {}
+        spans: dict[tuple[int, int], set[str]] = {}
         for project in projects:
             names = {project.name, Path(project.path).name}
             names.update(alias for alias, target in self.config.aliases.items() if target == project.path)
-            if any(name_in_text(n, norm_text) for n in names):
-                found[project.path] = project
-        return list(found.values())
+            for name in names:
+                for span in _name_spans(normalize(name), norm_text):
+                    spans.setdefault(span, set()).add(project.path)
+
+        selected: list[tuple[int, int]] = []
+        matched: set[str] = set()
+        for start, end in sorted(spans, key=lambda span: span[0] - span[1]):
+            if any(left < end and start < right and right - left > end - start for left, right in selected):
+                continue
+            selected.append((start, end))
+            matched.update(spans[start, end])
+        return list({project.path: project for project in projects if project.path in matched}.values())
 
     def _send_card(
         self, chat_id: int, project: Project, text: str,
@@ -2475,7 +2495,7 @@ class Bot:
         reason = task.get("reason") or ""
         if task.get("error_kind") == ErrorKind.POLICY_REFUSAL.value:
             reason = ErrorKind.POLICY_REFUSAL.value
-        elif task.get("error_kind") == "no_changes":
+        elif task.get("error_kind") == ErrorKind.NO_CHANGES.value:
             reason = translate("tr", "error.no_changes")
         if status == "succeeded":
             if reported_id == task_id and outcome.get("status") == status:
@@ -2566,7 +2586,9 @@ class Bot:
             delegate = (["--delegate=" + request_text] if request_text.startswith("-")
                         else ["--delegate", request_text])
             worker_agent = ["--delegate-agent", worker] if worker else []
-            prompt = [*worker_agent, *delegate, "--", _COORDINATOR_PROMPT]
+            original = json.dumps({"original_request": job["text"]}, ensure_ascii=False)
+            coordinator = _COORDINATOR_PROMPT + "\n\nOriginal owner request (context only):\n" + original
+            prompt = [*worker_agent, *delegate, "--", coordinator]
         agent = ["--agent", director] if director else []
         argv = oksoko_argv(
             "--project", job["project_path"], "--json", "run", "--result-envelope",
@@ -2632,25 +2654,26 @@ class Bot:
                        reason=reason or msg("launch_failed"), next_step=next_step)
         else:
             output = _shorten_paths(text, job["project_path"]) or msg("no_output")
-            if state == "needs_review" and text:
-                if text in (translate("tr", "error.no_changes"), translate("en", "error.no_changes")):
+            if state == "needs_review":
+                next_step = msg("review_risk")
+                if text in (ErrorKind.NO_CHANGES.value, translate("tr", "error.no_changes"),
+                            translate("en", "error.no_changes")):
                     output = translate("tr", "error.no_changes")
+                    next_step = translate("tr", "telegram.no_changes_next")
                 elif text == translate("en", "error.quota_after_result"):
                     output = translate("tr", "error.quota_after_result")
                 elif excluded := _EXCLUDED_PATHS.search(output):
                     paths = ", ".join(part.strip().strip("'\"") for part in excluded[1].split(",") if part.strip())
                     output = msg("excluded_files", paths=paths or "?")
-                else:
+                elif text:
                     known = _ENGINE_REASON_TR.get(text.strip().lower().removeprefix("err_"))
                     output = known or msg("technical_detail", output=output)
+                output = f"{output}\n\n{next_step}"
             body = msg(state, job=job["id"], project=job["project_name"], output=output)
         chunks = [body]
         if text and state not in ("canceled", "failed", "needs_review"):
             chunks = _split_message(f"{body}\n\n{msg('follow_up_hint')}")
-        elif state == "needs_review":
-            body += msg("review_risk")
-            chunks = _split_message(body)
-        elif state == "failed":
+        elif state in ("failed", "needs_review"):
             chunks = _split_message(body)
         replyable = bool(text) and state not in ("canceled", "failed", "needs_review")
         for index, chunk in enumerate(chunks[:-1]):

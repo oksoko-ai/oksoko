@@ -107,6 +107,8 @@ _TRANSLATIONS = {
     'telegram.service.start_failed': ('Oksoko Telegram botu başlatılamadı.', 'Could not start the Oksoko Telegram bot.'),
     'telegram.service.exited': ('Telegram botu kapandı veya kilidini alamadı.', 'The Telegram bot exited or could not acquire its lock.'),
     'telegram.service.stop_failed': ('Oksoko Telegram botu durdurulamadı.', 'Could not stop the Oksoko Telegram bot.'),
+    'telegram.no_changes_next': ('İstediğiniz değişikliği daha açık tarif ederek görevi yeniden gönderebilirsiniz.',
+                                 'You can send the task again with a clearer description of the change you want.'),
     'error.panel_busy': ('Panel meşgul. Birkaç saniye sonra tekrar deneyin.', 'The panel is busy. Try again in a few seconds.'),
     'error.quota_method': ('Kotayı görüntülemek için GET, yenilemek için POST kullanın.', 'View quota with GET or refresh it with POST.'),
     'error.logout_save': ('Oksoko çıkış işlemini kaydedemedi. Panel depolama alanı kullanılabilir olduğunda tekrar deneyin.', 'Oksoko could not save the sign-out. Retry when panel storage is available.'),

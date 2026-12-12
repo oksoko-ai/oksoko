@@ -763,7 +763,8 @@ class TelegramBotTests(unittest.TestCase):
         self.assertEqual(argv[6:], [
             "--project", "/p/oksoko", "--json", "run", "--result-envelope", "--scope", "workspace_write", "--timeout", "1800",
             "--idempotency-key", self.store.job(1)["idempotency_key"], "--delegate", request + tb._WORKER_NOTE,
-            "--", tb._COORDINATOR_PROMPT,
+            "--", tb._COORDINATOR_PROMPT + "\n\nOriginal owner request (context only):\n"
+            + json.dumps({"original_request": request}, ensure_ascii=False),
         ])
 
     def test_production_launcher_starts_write_job(self):

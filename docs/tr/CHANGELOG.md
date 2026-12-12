@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.6.9]
+
+0.6.8'in ilk canlı Telegram denemesinden çıkan düzeltmeler. Değişiklikleri ajanlar yazdı; hiçbirini yazmamış bir ajan denetledi.
+
+- **Telegram'da proje adları.** Proje adından sonra yalnızca gerçek Türkçe ekler kabul edilir; "DEN" gibi kısa bir ad artık "deneme" kelimesiyle eşleşmez. Daha uzun ad yalnızca eşleşmeler üst üste bindiğinde öne geçer; ayrı ayrı geçen adlar yine proje seçimini açar.
+- **Telegram inceleme mesajları.** `no_changes` olarak bildirilen bir yazma işinde "yeniden çalıştırmak değişikliği tekrarlayabilir" uyarısı çıkmaz; görevi daha açık tarifle yeniden göndermeniz önerilir.
+- **Telegram özetleri.** Yazma işini özetleyen ajan artık asıl isteği de alır. Ondan doğrulanmış değişiklikleri ve isteğin yapılmayan kısımlarını söylemesi, kendi erişimiyle ilgili notları yazmaması istenir.
+
 ## [0.6.8]
 
 Değişiklikleri ajanlar ayrı çalışma kopyalarında yazdı. Hiçbirini yazmamış bir ajan sonucu iki kez denetledi.

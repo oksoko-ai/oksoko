@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.6.9]
+
+Fixes from the first live Telegram test of 0.6.8. Agents wrote the changes; an agent that wrote none of them audited them.
+
+- **Telegram project names.** Only real Turkish suffixes count after a project name, so a short name such as "DEN" no longer matches "deneme". A longer name wins only when the matches overlap; independent names still bring up the project picker.
+- **Telegram review messages.** A write job reported as `no_changes` no longer carries the warning that running it again could repeat a change; it suggests sending the task again with clearer instructions.
+- **Telegram summaries.** The agent that summarizes a write job now also receives the original request. It is asked to report the verified changes and any part of the request that was not done, and to leave out remarks about its own access.
+
 ## [0.6.8]
 
 Agents wrote the changes in separate checkouts. An agent that wrote none of them audited the result twice.
