@@ -620,7 +620,7 @@ class Council:
     def _report(self, summary, session, member, prompt, save, cancel_event, receipt=None):
         result = self._stage(summary, session, member, prompt, save, cancel_event)
         code = result["code"]
-        if receipt and (code is None
+        if receipt and (result["status"] == TaskStatus.SUCCEEDED.value
                         or result.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value):
             receipt()
         if code is None:
