@@ -19,7 +19,7 @@ Oksoko is a self-hosted, provider-independent system for running and coordinatin
 - Claude Code, OpenAI Codex, and Antigravity (`agy`) support managed routing when admitted. Antigravity uses fail-closed usage and credit checks. Other adapters have provider-specific setup and dispatch limits. Managed execution disables paid API fallback. [Adapter matrix](docs/ADAPTERS.md)
 - Oksoko supports user-local installation on Linux, macOS, and Windows, with optional background Panel services. [Installation guide](docs/INSTALLATION.md)
 
-The latest release is v0.6.9. See the [changelog](CHANGELOG.md) for release history and the [roadmap](ROADMAP.md#remaining-development-work) for open work.
+The latest release is v0.7.0. See the [changelog](CHANGELOG.md) for release history and the [roadmap](ROADMAP.md#remaining-development-work) for open work.
 
 ## Quick Start
 
@@ -29,6 +29,35 @@ On macOS, extract the release to a folder you plan to keep and double-click `Ins
 
 On Linux, extract the release to a folder you plan to keep and run `Install-Oksoko.sh` from your file manager. It checks for Python 3.11 or newer, installs for your user, and opens the panel already signed in. Reopen it from the **Oksoko** applications menu entry. The panel starts at login when a systemd user session is available. [Linux installation](docs/INSTALLATION.md#double-click-install-on-linux)
 
+### First five minutes
+
+Try the offline simulated demo before connecting any provider, then run your first real read-only job:
+
+```bash
+# [SIMULATED — OFFLINE DEMO] No provider CLI or network calls; requires Git.
+# Uses fake providers (demo-primary, demo-backup, demo-director) in a disposable
+# temp directory and discards it afterwards. `--apply` only touches that temp checkout.
+oksoko try
+oksoko try --json
+oksoko try --apply
+
+# [REAL PROVIDER] Register your project and run a read-only SOLO review (default scope)
+cd /path/to/your/project
+oksoko init
+oksoko agents
+oksoko quota
+oksoko run --agent codex "Summarize architecture risks in src/"
+
+# [REAL PROVIDER] Handover, inspect what was saved, and run a configured council
+oksoko handover --to claude
+oksoko status
+oksoko council run "Review retry logic" --members codex@default:highest,claude@sonnet:high --rounds 2
+oksoko council status COUNCIL_ID --json   # inspect requested/sent/verified effort and skip/failure codes
+oksoko council retry COUNCIL_ID           # retry only failed or skipped reviewers
+```
+
+See [Usage Guide](docs/USAGE.md#4-monitoring-handover--queue-control) for what handover saves, what reaches the next director prompt, and what `oksoko_read_memory` returns.
+
 ```bash
 # Install the user-local CLI wrapper (no sudo required)
 ./scripts/install.sh
@@ -37,22 +66,12 @@ On Linux, extract the release to a folder you plan to keep and run `Install-Okso
 oksoko --version
 oksoko paths
 
-# Switch to your target project directory and register it
-cd /path/to/your/project
-oksoko init
-
-# Inspect available agents and quota state (runs provider probes)
-oksoko agents
-oksoko quota
-
 # Run a managed TEAM task with automatic failover support and one or more --delegate options
 oksoko run --agent codex --mode team \
   --delegate "claude:Review the authentication module's input validation" \
   "Review the authentication module and summarize risks"
 
-# Check status, resume from checkpoint, or manually transfer leadership
-oksoko status
-oksoko handover --to claude
+# Resume from checkpoint
 oksoko resume
 ```
 

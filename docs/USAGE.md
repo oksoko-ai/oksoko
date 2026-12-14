@@ -314,6 +314,18 @@ registered project and its local state.
 
 After manual handover, the next automatic dispatch uses the current quota policy. Select a specific eligible provider with `oksoko run --agent <provider>` when that is the intended route.
 
+### Offline demo vs real provider calls
+
+`oksoko try` runs a **simulated offline demo** using fake providers (`demo-primary`, `demo-backup`, `demo-director`) inside a disposable temporary Git workspace and temporary Oksoko state directory. It makes no network calls, performs no real provider admission or billing probes, and discards the workspace on exit. Passing `oksoko try --apply` only applies the sample patch inside that disposable checkout. A passing demo verifies local Git and Oksoko mechanics; it does not prove that a real provider CLI is signed in or admitted.
+
+### What handover saves, delivers, and exposes
+
+| Stage | What is included | What stays out / limitations |
+|---|---|---|
+| **Saved checkpoint (SQLite)** | `checkpoint_id`, `summary`, `next_step`, `completed_items`, `pending_items`, `decisions`, `test_evidence`, `failed_attempts`, `open_issues`. Automatic success checkpoints link owner `decision` entries by reference ID or record `"No rationale recorded"`. | Raw agent replies are never copied into persistent memory. |
+| **Delivered to successor director prompt** | The right project/task/attempt checkpoint with checkpoint ID provenance and dedicated per-section budgets for all checkpoint fields, plus remaining budget for human notes (without duplicating `summary`). Manual `oksoko handover` does not shadow a richer working checkpoint. | Truncated sections are explicitly marked. Unrelated tasks, other projects, and intentionally deleted memory are excluded. |
+| **MCP `oksoko_read_memory`** | Full un-truncated memory for the bound project: merged `devam_md` + `sha256` for development workspaces, or structured `checkpoint` dict (+ empty `devam_md`) for non-development workspaces. | Read-only by default. Writable `oksoko_checkpoint` accepts optional `failed_attempts` and `open_issues`, but never accepts agent-claimed `test_evidence`. |
+
 ### Project Guardian
 
 Enable local oversight for the current registered project with
@@ -437,10 +449,14 @@ From a registered project, run a read-only review or add `--fix` to prepare a ch
 ```bash
 oksoko council run "Review the retry logic for duplicate writes"
 oksoko council run "Review and fix duplicate writes" --project /path/to/project \
-  --members claude,codex,agy --chair claude --auditor codex --fix --timeout 600 --json
-oksoko council status ID --project /path/to/project
+  --members claude@sonnet:high,codex@default:highest,agy --chair claude --auditor codex --fix --timeout 600 --json
+oksoko council run "Review retry behavior" --members codex@default:highest,claude@sonnet:high --rounds 2
+oksoko council status ID --project /path/to/project --json
 oksoko council show ID --project /path/to/project
+oksoko council retry ID --project /path/to/project
 ```
+
+Use `profile`, `profile@model`, or `profile@model:effort` in `--members`, `--chair`, and `--auditor` (`:highest` requests the highest supported effort; explicit effort values fail pre-launch if unsupported). Per-run selections do not modify persistent global or profile config. `council status ID --json` records requested, sent, and runtime-verified model/effort (`UNKNOWN` when unverified), deduplicated quota pools, lossless finding tracking (`finding_tracking`, `missing_findings`, `unresolved_loss`), and distinct failure codes (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`). Use `oksoko council retry ID` to re-run only failed or skipped reviewers while preserving completed reports and invalidating stale synthesis. To diagnose why a profile was skipped or failed, combine `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30`, and `oksoko trace TASK_ID --json`.
 
 By default, every automatically routable project agent with fresh capacity above its reserve reviews the brief. Use `--members` to name reviewers explicitly, including an explicit-selection agent. Named agents still pass the project's allowlist, quota, billing and provider checks. Each task stays with its assigned agent. The summary records skipped agents and their reasons. Synthesis requires reports from at least two distinct agent families with separate quota pools. The chair can be a reviewer. If you omit `--chair`, the first reviewer able to synthesize the reports produces numbered findings with severity.
 

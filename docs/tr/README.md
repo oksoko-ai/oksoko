@@ -21,7 +21,7 @@ Oksoko, yapay zekâ ajanlarını çalıştırmak ve birlikte yönetmek için ken
 - Claude Code, OpenAI Codex ve Antigravity (`agy`) kabul koşullarını sağladığında yönetilen yönlendirmeye katılabilir. Antigravity kullanım ve krediyi denetlerken “emin değilse engelle” (fail-closed) ilkesini uygular. Diğer bağdaştırıcıların kurulum ve iş gönderme sınırları sağlayıcıya göre değişir. Yönetilen çalıştırmada ücretli API’ye geçiş kapalıdır. [Bağdaştırıcı tablosu](docs/ADAPTERS.md)
 - Oksoko, Linux, macOS ve Windows’ta kullanıcıya özel kurulumu destekler. İsterseniz paneli arka planda hizmet olarak çalıştırabilirsiniz. [Kurulum kılavuzu](docs/INSTALLATION.md)
 
-En son sürüm v0.6.9’dur. Sürüm geçmişi için [değişiklik günlüğüne](CHANGELOG.md), kalan işler için [yol haritasına](ROADMAP.md#kalan-geliştirme-işleri) bakın.
+En son sürüm v0.7.0’dur. Sürüm geçmişi için [değişiklik günlüğüne](CHANGELOG.md), kalan işler için [yol haritasına](ROADMAP.md#kalan-geliştirme-işleri) bakın.
 
 ## Hızlı başlangıç
 
@@ -30,6 +30,29 @@ Kurulum için Python 3.11 veya üzeri gerekir. Doğrulanmış kaynak güncelleme
 macOS’ta sürüm arşivini kalıcı olarak kullanacağınız bir klasöre açın ve Finder’da `Install-Oksoko.command` dosyasına çift tıklayın. Oksoko hesabınıza kurulur, panel oturum açıldığında başlatılmak üzere ayarlanır ve oturumunuz açık olarak karşınıza gelir. Tekrar açmak için `~/.local/bin/oksoko web open` komutunu kullanın. Komutu onayladığınızda panel eksik Claude Code ve Codex CLI’larını Homebrew ile kurabilir. [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum)
 
 Linux’ta sürüm arşivini kalıcı olarak kullanacağınız bir klasöre açın ve dosya yöneticisinden `Install-Oksoko.sh` dosyasını çalıştırın. Kurucu Python 3.11 veya üzerini denetler, Oksoko’yu hesabınıza kurar ve paneli oturumunuz açık olarak açar. Tekrar açmak için uygulama menüsündeki **Oksoko** öğesini kullanın. systemd kullanıcı oturumu varsa panel oturum açıldığında başlar. [Linux kurulumu](docs/INSTALLATION.md#linuxta-çift-tıklayarak-kurulum)
+
+### İlk beş dakika
+
+Gerçek bir sağlayıcı bağlamadan önce çevrimdışı simüle edilmiş demoyu deneyebilir, ardından ilk salt okunur gerçek görevinizi çalıştırabilirsiniz:
+
+```bash
+# [SİMÜLE EDİLMİŞ ÇEVRİMDIŞI DEMO] Sağlayıcı CLI veya ağ çağrısı yapmaz; Git gerekir.
+# Geçici dizinde sahte sağlayıcılar (demo-primary, demo-backup, demo-director) kullanır;
+# `--apply` yalnızca geçici çalışma kopyasına uygular.
+oksoko try
+oksoko try --json
+
+# [GERÇEK SAĞLAYICI] Projeyi kaydedip ilk salt okunur SOLO incelemeyi çalıştırın
+cd /path/to/your/project
+oksoko init
+oksoko run --agent codex "Summarize architecture risks in src/"
+
+# [GERÇEK SAĞLAYICI] Devir ve konsül komutları
+oksoko handover --to claude
+oksoko council run "Review retry logic" --members codex@default:highest,claude@sonnet:high --rounds 2
+oksoko council status COUNCIL_ID --json
+oksoko council retry COUNCIL_ID
+```
 
 ```bash
 # CLI sarmalayıcısını hesabınıza kurun (sudo gerekmez)
