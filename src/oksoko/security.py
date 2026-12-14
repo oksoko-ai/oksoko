@@ -430,7 +430,7 @@ def sanitize_persisted_text(text: str | None, limit: int = MAX_PERSISTED_TEXT_CH
 
 
 def _is_secret_field(key: str, value: object) -> bool:
-    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip()).replace("-", "_").lower()
+    normalized = _normalize_technical_key(key)
     # A field named token is opaque. Protocol counters such as fencing_token
     # are separate fields and must retain their original type and value.
     if type(value) is int and normalized in (

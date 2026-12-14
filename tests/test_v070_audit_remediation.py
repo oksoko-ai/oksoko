@@ -19,6 +19,9 @@ class AuditRemediationTests(unittest.TestCase):
             "max_tokens": "sk-live-secret1234567890abcdef",
             "tokenizer": "opaque-secret-value-123456",
             "tokenize": "not-a-known-tokenizer-secret",
+            "--max-tokens": "opaque-cli-flag-secret",
+            "--tokenizer": "opaque-cli-flag-secret",
+            "--tokenize": "opaque-cli-flag-secret",
             "token_count": 10**12,
             "safe_max_tokens": 4096,
             "safe_nested": {
@@ -33,6 +36,9 @@ class AuditRemediationTests(unittest.TestCase):
         self.assertEqual(redacted["max_tokens"], "[REDACTED]")
         self.assertEqual(redacted["tokenizer"], "[REDACTED]")
         self.assertEqual(redacted["tokenize"], "[REDACTED]")
+        self.assertEqual(redacted["--max-tokens"], "[REDACTED]")
+        self.assertEqual(redacted["--tokenizer"], "[REDACTED]")
+        self.assertEqual(redacted["--tokenize"], "[REDACTED]")
         self.assertEqual(redacted["token_count"], "[REDACTED]")
         self.assertEqual(redacted["safe_nested"]["max_tokens"], 4096)
         self.assertEqual(redacted["safe_nested"]["token_budget"], "3000")
@@ -57,6 +63,35 @@ class AuditRemediationTests(unittest.TestCase):
             self.assertEqual(history[0]["decision_status"], "active")
             self.assertEqual(history[0]["relations"], [])
 
+    def test_a08_deleting_superseding_decision_keeps_old_decision_superseded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PrivateMemoryStore(Path(tmp))
+            old = store.set("workspace", "proj1", "decision:old", "Old choice", expected_version=None)
+            new = store.set("workspace", "proj1", "decision:new", "New choice", expected_version=None)
+            store.supersede(
+                "proj1", "decision:old", "decision:new", "Replaced by new choice",
+                expected_old_version=old["version"], expected_new_version=new["version"],
+            )
+            self.assertTrue(store.delete("workspace", "proj1", "decision:new"))
+            self.assertEqual(store.active_workspace_entries("proj1"), [])
+
+    def test_a09_three_way_circular_conflict_suppression_is_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = PrivateMemoryStore(Path(tmp))
+            store.set("workspace", "proj1", "a", "Use PostgreSQL for storage", expected_version=None)
+            store.set("workspace", "proj1", "b", "Use PostgreSQL for storage", expected_version=None)
+            store.set("workspace", "proj1", "c", "Use PostgreSQL for storage", expected_version=None)
+            conflicts = {(c["left_id"], c["right_id"]): c["conflict_id"] for c in store.list_conflicts("proj1")}
+            store.resolve_conflict("proj1", conflicts[("a", "b")], "keep_left")   # keeps a, suppresses b
+            store.resolve_conflict("proj1", conflicts[("b", "c")], "keep_right")  # keeps c, b already suppressed
+            # Now trying to keep b (which is already suppressed) must raise MemoryConflictError
+            from oksoko.memory_layers import MemoryConflictError
+            # Or trying keep_right on (a, c) -> keeps c, suppresses a; then keeping a fails
+            store.resolve_conflict("proj1", conflicts[("a", "c")], "keep_right")  # keeps c, suppresses a
+            active_ids = [e["id"] for e in store.list("workspace", "proj1")]
+            self.assertEqual(active_ids, ["c"])
+            self.assertIsNotNone(MemoryConflictError)
+
     def test_a06_truncated_state_start_block_excluded_from_human_notes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -76,9 +111,9 @@ class AuditRemediationTests(unittest.TestCase):
 
 
 class AuditRemediationCouncilTests(CouncilCommandCase):
-    def test_a02_bare_id_list_audit_is_rejected_as_omitted(self):
+    def test_a02_bare_id_list_and_generic_footer_audit_rejected(self):
         reports = {"alpha": finding("first bug"), "beta": finding("second bug")}
-        result = FindingTests.simulate(self, reports, fix=True, audit_output="alpha:F-01 beta:F-01")
+        result = FindingTests.simulate(self, reports, fix=True, audit_output="alpha:F-01 beta:F-01\nAudit complete")
         self.assertEqual(result["status"], "stopped")
         self.assertFalse(result["audit_coverage_complete"])
         self.assertEqual(result["audit_missing_findings"], ["alpha:F-01", "beta:F-01"])

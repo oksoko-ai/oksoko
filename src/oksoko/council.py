@@ -1170,28 +1170,28 @@ class Council:
                 accepted = [r.id for r in required if tracking[r.id]["disposition"] == "accepted"]
                 save(audit_packets=len(audit_packets), audit_calls=audit_calls)
                 def _audit_addressed(key: str, text_out: str, all_ids: set[str]) -> bool:
-                    key_pat = re.compile(r"(?<![\w:~.-])" + re.escape(key) + r"(?![\w:~-])")
+                    # Require each accepted finding to have its own dedicated assessment line
+                    # starting with the finding ID followed by an explicit separator and
+                    # substantive non-ID commentary (not a bare ID list or shared generic footer).
+                    line_pat = re.compile(
+                        r"^\s*(?:[-*+]|\d+[.)])?\s*" + re.escape(key) + r"\s*[:|\u2014-]\s*(.+)$"
+                    )
                     other_ids = [re.compile(r"(?<![\w:~.-])" + re.escape(k) + r"(?![\w:~-])") for k in all_ids]
-                    lines = text_out.splitlines()
-                    for idx, line in enumerate(lines):
-                        m = key_pat.search(line)
+                    for line in text_out.splitlines():
+                        m = line_pat.match(line)
                         if not m:
                             continue
-                        tail = line[m.end():]
-                        for pat in other_ids:
-                            tail = pat.sub(" ", tail)
+                        tail = m.group(1)
+                        if any(pat.search(tail) for pat in other_ids):
+                            # Strip any referenced finding IDs before counting assessment words.
+                            for pat in other_ids:
+                                tail = pat.sub(" ", tail)
                         words = re.findall(r"[A-Za-z0-9_]{2,}", tail)
                         if len(words) >= 2 or (len(words) == 1 and len(words[0]) >= 6):
                             return True
-                        # Allow a substantive assessment on the immediately following line if it doesn't start a new ID.
-                        if idx + 1 < len(lines):
-                            nxt = lines[idx + 1].strip()
-                            if nxt and not any(pat.search(nxt) for pat in other_ids):
-                                if len(re.findall(r"[A-Za-z0-9_]{2,}", nxt)) >= 2:
-                                    return True
                     return False
 
-                accepted_set = set(accepted)
+                all_finding_ids = {r.id for r in rows}
                 for i, prompt in enumerate(audit_packets, 1):
                     for name in independent_auditors:
                         size = prompt_size(name, prompt)
@@ -1203,7 +1203,7 @@ class Council:
                             call["task_id"] = task_id
                             audit_outputs.append(output)
                             _save(directory / "audit.md", "\n\n".join(audit_outputs))
-                            omitted.update(key for key in accepted if not _audit_addressed(key, output, accepted_set))
+                            omitted.update(key for key in accepted if not _audit_addressed(key, output, all_finding_ids))
                             save(auditor=name, audit_task_id=task_id, audit_missing_findings=sorted(omitted))
                             independent_auditors = [name]
                             break

@@ -153,7 +153,9 @@ class CouncilConfigTests(CouncilCommandCase):
     def test_retry_does_not_repeat_completed_writer_after_interruption(self):
         self.gamma.enqueue(FakeScriptStep(stdout=""))
         self.alpha.enqueue(FakeScriptStep(stdout="Alpha review"))
-        self.alpha.enqueue(FakeScriptStep(stdout="Synthesis"))
+        self.alpha.enqueue(FakeScriptStep(
+            stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}\n{"id": "gamma:SEG-1", "disposition": "accepted"}',
+        ))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "Change held for review\n")))
         saved_ids = []
         council = Council(self.engine, self.repo)

@@ -494,6 +494,14 @@ class PrivateMemoryStore:
                 )
             if result.rowcount != 1:
                 raise MemoryConflictError("Memory version mismatch. Read the entry in this scope before updating it.")
+            if expected_version is None and layer == "workspace" and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'"
+            ).fetchone():
+                # Clear any orphaned relations left behind by an earlier delete before recreating this ID.
+                db.execute(
+                    "DELETE FROM decision_relations WHERE project_id = ? AND entry_id = ?",
+                    (workspace_id, entry_id),
+                )
             if layer == "workspace" and not self._initialize_conflicts(db, workspace_id):
                 entry = {"id": entry_id, "value": value, "version": version}
                 claim = _describe_claim(entry)
@@ -512,8 +520,8 @@ class PrivateMemoryStore:
             if layer == "workspace" and result.rowcount == 1:
                 if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
                     db.execute(
-                        "DELETE FROM decision_relations WHERE project_id = ? AND (entry_id = ? OR target_id = ?)",
-                        (workspace_id, entry_id, entry_id),
+                        "DELETE FROM decision_relations WHERE project_id = ? AND entry_id = ?",
+                        (workspace_id, entry_id),
                     )
             return result.rowcount == 1
 
@@ -616,6 +624,9 @@ class PrivateMemoryStore:
                 raise MemoryConflictError("Memory conflict has already been reviewed")
             if action in ("keep_left", "keep_right"):
                 self._validate_kept_entries(db, project_id, row)
+                kept_id = row["left_id"] if action == "keep_left" else row["right_id"]
+                if kept_id in self._conflict_suppressed_ids(db, project_id):
+                    raise MemoryConflictError("Cannot keep an entry that was already resolved out of active memory")
             status = "dismissed" if action == "dismiss" else "resolved"
             reviewed_at = utc_now_iso()
             db.execute(

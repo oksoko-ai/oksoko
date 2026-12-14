@@ -3030,11 +3030,12 @@ class OksokoEngine:
                         if isinstance(item, str) and item.startswith(prefix):
                             body = item[len(prefix):]
                             kept = []
-                            for part in body.split(", "):
-                                m = re.match(r"^workspace:(.+?) \(version [0-9a-f]+\)$", part)
-                                if m:
-                                    if m.group(1) in active_decision_ids:
-                                        kept.append(part)
+                            for full_ref, entry_id in re.findall(
+                                r"(workspace:(.+?) \(version [0-9a-f]+\))(?=, workspace:|, \+\d+ more|\Z)",
+                                body,
+                            ):
+                                if entry_id in active_decision_ids:
+                                    kept.append(full_ref)
                             filtered.append(f"{prefix}{', '.join(kept)}" if kept else NO_RATIONALE_RECORDED)
                         else:
                             filtered.append(item)
@@ -4835,6 +4836,10 @@ class OksokoEngine:
                         expected_fencing_token=session.fencing_token,
                     )
                     cp = self.store.get_latest_task_checkpoint(project.project_id, task_rec.task_id)
+                    if cp is None:
+                        cp = replay_checkpoint
+                    if cp is None and rerun_source_id is not None:
+                        cp = self.store.get_latest_task_checkpoint(project.project_id, rerun_source_id)
                     cp = cp or self._save_checkpoint_and_memory(
                         project=project,
                         session_id=session.session_id,
@@ -5515,7 +5520,7 @@ class OksokoEngine:
                         if next_dec.selected_provider is not None and not project.auto_failover:
                             failover_hint = translate("en", "error.member_failover_disabled")
                         if next_dec.selected_provider is not None and project.auto_failover:
-                            cp_ho = task_checkpoint or self._save_checkpoint_and_memory(
+                            cp_ho = task_checkpoint or starting_checkpoint or self._save_checkpoint_and_memory(
                                 project=project,
                                 session_id=current_session.session_id,
                                 task_id=task_rec.task_id,
