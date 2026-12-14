@@ -2991,6 +2991,30 @@ class OksokoEngine:
             parts.append(f"User Goal:\n{goal}")
         return "\n\n".join(parts)
 
+    def _worker_prompt(self, provider: str, spec: SubtaskSpec) -> str:
+        """Render the worker request, including provider-specific instructions."""
+        worker_prompt = (
+            f"Oksoko Role: WORKER (scope={spec.permission_scope.value}). "
+            "You MUST NOT delegate to other agents or claim DIRECTOR role."
+        )
+        if not self.registry.is_in_process_openai(provider):
+            worker_prompt += (
+                '\n\nTo send an advisory update to the director, use '
+                '`oksoko report --kind checkpoint --message "Progress summary"`. '
+                'Use `needs_input` to request a decision or `stuck` to report a blocker.'
+            )
+        worker_prompt += f"\n\nSubtask:\n{spec.description}"
+        if spec.acceptance_criteria:
+            worker_prompt += f"\n\nAcceptance criteria:\n{spec.acceptance_criteria}"
+        if spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
+            worker_prompt += (
+                "\n\nIn your final message, report the outcome of the tests you actually ran. "
+                f"Include exactly one line with {_TEST_RESULT_PREFIX}passed, "
+                f"{_TEST_RESULT_PREFIX}failed, or {_TEST_RESULT_PREFIX}not_run. "
+                "Use failed if any test failed. Use not_run if none ran."
+            )
+        return self._augment_provider_prompt(provider, worker_prompt, spec.permission_scope)
+
     def _augment_provider_prompt(self, provider: str, prompt: str, scope: PermissionScope) -> str:
         """Guide native Antigravity in headless sessions while preserving slash-command rejection."""
         if not self.registry.is_native_agy(provider) or prompt.lstrip().startswith("/"):
@@ -3572,28 +3596,8 @@ class OksokoEngine:
                     **fence,
                     assigned_provider=current_provider,
                 )
-                worker_prompt = (
-                    f"Oksoko Role: WORKER (scope={spec.permission_scope.value}). "
-                    "You MUST NOT delegate to other agents or claim DIRECTOR role."
-                )
-                if not in_process_openai:
-                    worker_prompt += (
-                        '\n\nTo send an advisory update to the director, use '
-                        '`oksoko report --kind checkpoint --message "Progress summary"`. '
-                        'Use `needs_input` to request a decision or `stuck` to report a blocker.'
-                    )
-                worker_prompt += f"\n\nSubtask:\n{spec.description}"
-                if spec.acceptance_criteria:
-                    worker_prompt += f"\n\nAcceptance criteria:\n{spec.acceptance_criteria}"
-                if spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
-                    worker_prompt += (
-                        "\n\nIn your final message, report the outcome of the tests you actually ran. "
-                        f"Include exactly one line with {_TEST_RESULT_PREFIX}passed, "
-                        f"{_TEST_RESULT_PREFIX}failed, or {_TEST_RESULT_PREFIX}not_run. "
-                        "Use failed if any test failed. Use not_run if none ran."
-                    )
                 req = RunRequest(
-                    prompt=self._augment_provider_prompt(current_provider, worker_prompt, spec.permission_scope),
+                    prompt=self._worker_prompt(current_provider, spec),
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
                     timeout_seconds=task_rec.timeout_seconds,

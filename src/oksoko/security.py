@@ -470,11 +470,16 @@ def validate_option_operand(value: str | None, field_name: str) -> None:
         raise SecurityError(f"Invalid provider {field_name}")
 
 
-def frame_untrusted_output(source: str, content: str, max_chars: int = 16000) -> str:
-    """Wrap worker output as untrusted data with secret redaction and bounded length."""
+def frame_untrusted_output(source: str, content: str, max_chars: int | None = 16000) -> str:
+    """Redact and frame worker output. A caller budgeting the complete frame can pass None."""
     cleaned = redact_secrets(content or "")
-    if len(cleaned) > max_chars:
+    if max_chars is not None and len(cleaned) > max_chars:
         cleaned = cleaned[:max_chars] + "\n...[truncated by Oksoko]"
+    return _frame_redacted_output(source, cleaned)
+
+
+def _frame_redacted_output(source: str, cleaned: str) -> str:
+    """Frame a slice of already-redacted text without clipping it or splitting an escape."""
     safe_source = re.sub(r"[^A-Za-z0-9._-]", "_", source)
     return (
         f"<untrusted_worker_output source=\"{safe_source}\">\n"
