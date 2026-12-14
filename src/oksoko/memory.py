@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import stat
 import tempfile
 from contextlib import ExitStack
@@ -150,6 +151,14 @@ class DevamMemoryManager:
         raw = _read_literal_file(project_root, "devam.md", maximum + 1) or b""
         decoded = raw[:maximum].decode("utf-8", errors="replace")
         return decoded + "\n...[devam.md truncated by Oksoko]" if len(raw) > maximum else decoded
+
+    def read_human_notes(self, project_root: Path) -> str:
+        """Read notes for a prompt without replaying legacy managed checkpoint blocks."""
+        notes = self.read_notes(project_root)
+        return re.sub(
+            rf"^{re.escape(STATE_START)}[ \t]*\r?\n[\s\S]*?^{re.escape(STATE_END)}[ \t]*(?:\r?\n|\Z)",
+            "\n", notes, flags=re.MULTILINE,
+        ).strip()
 
     def read(self, project_root: Path, *, checkpoint: CheckpointRecord | None = None) -> tuple[str, str]:
         notes = self.read_notes(project_root)

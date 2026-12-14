@@ -4704,16 +4704,36 @@ class StateStore:
                     "tasks": [dict(row) for row in tasks], "external_jobs": [dict(row) for row in jobs]}
 
     def get_latest_checkpoint(self, project_id: str) -> CheckpointRecord | None:
-        conn = self._connect()
-        try:
-            # P1-11: Order by monotonic rowid DESC so same-second checkpoints ALWAYS return the newest!
+        """Return project state, falling back to a manual handover notice if it is the only state."""
+        with closing(self._connect()) as conn:
+            # Match the persisted shape of manual notices, including rows from older releases.
             row = conn.execute(
-                "SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0 ORDER BY rowid DESC LIMIT 1",
+                """SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0
+                   AND publication_issue IS NULL
+                   ORDER BY CASE WHEN task_id IS NULL
+                       AND summary GLOB 'Manual leadership handover from *'
+                       AND next_step = 'Continue project work with ' || director_provider || ' as DIRECTOR.'
+                       AND decisions_json LIKE '["Handover reason: %'
+                       AND completed_json = '[]' AND pending_json = '[]' AND test_evidence_json = '[]'
+                       AND failed_attempts_json = '[]' AND open_issues_json = '[]'
+                   THEN 1 ELSE 0 END, rowid DESC LIMIT 1""",
                 (project_id,),
             ).fetchone()
             return self._row_to_checkpoint(row) if row else None
-        finally:
-            conn.close()
+
+    def get_latest_task_checkpoint(
+        self, project_id: str, task_id: str, *, session_id: str | None = None,
+    ) -> CheckpointRecord | None:
+        """Read the newest published checkpoint for a task or its outgoing director session."""
+        with closing(self._connect()) as conn:
+            query = """SELECT * FROM checkpoints WHERE project_id = ? AND task_id = ?
+                       AND pending_publication = 0 AND publication_issue IS NULL"""
+            params = (project_id, task_id)
+            if session_id is not None:
+                query += " AND session_id = ?"
+                params += (session_id,)
+            row = conn.execute(query + " ORDER BY rowid DESC LIMIT 1", params).fetchone()
+            return self._row_to_checkpoint(row) if row else None
 
     def get_task_checkpoint(self, project_id: str, task_id: str, checkpoint_id: str) -> CheckpointRecord | None:
         """Read a published checkpoint belonging to the specified task."""
