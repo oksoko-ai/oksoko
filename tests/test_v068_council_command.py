@@ -83,10 +83,22 @@ class CouncilCommandTests(CouncilCommandCase):
         self.assertEqual(self.git("status", "--porcelain"), b"")
 
     def test_fix_is_isolated_held_and_the_verified_diff_is_audited(self):
+        import re
         self.alpha.enqueue(FakeScriptStep(stdout="alpha report"))
         self.alpha.enqueue(FakeScriptStep(stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}'))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "corrected\n")))
-        self.gamma.enqueue(FakeScriptStep(stdout="alpha:SEG-1 | Verified the changed line.\nbeta:SEG-1 | Verified the changed line."))
+        recorded_audit = []
+
+        def audit_handler(req, _attempt=None):
+            delivery_id = re.search(r"Delivery ID: ([^\s.]+)\.", req.prompt).group(1)
+            body = "\n".join(
+                json.dumps({"id": fid, "decision": "verified", "delivery_id": delivery_id, "evidence": "+corrected"})
+                for fid in ("alpha:SEG-1", "beta:SEG-1")
+            )
+            recorded_audit.append(body)
+            return FakeScriptStep(stdout=body)
+
+        self.gamma._dynamic_handler = audit_handler
         result = self.council("run", "Correct the solution", "--members", "alpha,beta", "--chair", "alpha",
                               "--auditor", "gamma", "--fix", "--timeout", "12")
         self.assertEqual(result["status"], "needs_review")
@@ -103,7 +115,7 @@ class CouncilCommandTests(CouncilCommandCase):
         self.assertIn("+corrected", audit.prompt)
         self.assertIn("-original", audit.prompt)
         shown = self.council("show", result["id"])
-        self.assertEqual(shown["audit"], "alpha:SEG-1 | Verified the changed line.\nbeta:SEG-1 | Verified the changed line.")
+        self.assertEqual(shown["audit"], recorded_audit[0])
         self.assertEqual(self.file.read_text(), "original\n")
         self.assertEqual(self.git("status", "--porcelain"), b"")
         delivery = self.engine.inspect_deliverable(self.repo, task_id)

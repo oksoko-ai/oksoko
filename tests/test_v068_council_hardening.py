@@ -66,11 +66,23 @@ class CouncilHardeningTests(CouncilCommandCase):
 
     def test_all_fix_stages_read_the_same_revision_after_head_moves(self):
         baseline = self.git("rev-parse", "HEAD").decode().strip()
+        import json
+        import re
         self.queue_writer()
         self.beta.enqueue(FakeScriptStep(stdout="Review"))
-        self.beta.enqueue(FakeScriptStep(
-            stdout="alpha:SEG-1 | verified in diff\nbeta:SEG-1 | verified in diff\ngamma:SEG-1 | verified in diff",
-        ))
+
+        def beta_audit(req, _attempt=None):
+            m = re.search(r"Delivery ID: ([^\s.]+)\.", req.prompt)
+            if not m:
+                return FakeScriptStep(stdout="Review")
+            delivery_id = m.group(1)
+            body = "\n".join(
+                json.dumps({"id": fid, "decision": "verified", "delivery_id": delivery_id, "evidence": "+corrected"})
+                for fid in ("alpha:SEG-1", "beta:SEG-1", "gamma:SEG-1")
+            )
+            return FakeScriptStep(stdout=body)
+
+        self.beta._dynamic_handler = beta_audit
         observations = []
         build = FakeAdapter.build_command
 

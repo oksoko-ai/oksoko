@@ -109,17 +109,56 @@ class AuditRemediationTests(unittest.TestCase):
 
 
 class AuditRemediationCouncilTests(CouncilCommandCase):
-    def test_a02_bare_id_list_and_generic_footer_audit_rejected(self):
+    def test_a02_structured_audit_rejects_ungrounded_or_wrong_delivery_and_accepts_grounded(self):
+        import json as _json
+        import re as _re
         reports = {"alpha": finding("first bug"), "beta": finding("second bug")}
+        # 1. Bare IDs, generic prose, and ungrounded "diff reviewed" (even in JSON with valid delivery_id) must fail.
         for bad_audit in (
             "alpha:F-01 beta:F-01\nAudit complete",
             "alpha:F-01 | Audit complete\nbeta:F-01 | Audit complete",
-            "alpha:F-01 | verified | Audit complete\nbeta:F-01 | verified | Audit complete",
+            "alpha:F-01 | verified | diff reviewed\nbeta:F-01 | verified | diff reviewed",
+            lambda p: "\n".join(
+                _json.dumps({
+                    "id": fid,
+                    "decision": "verified",
+                    "delivery_id": _re.search(r"Delivery ID: ([^\s.]+)\.", p).group(1),
+                    "evidence": "diff reviewed",
+                })
+                for fid in ("alpha:F-01", "beta:F-01")
+            ),
+            lambda p: "\n".join(
+                _json.dumps({
+                    "id": fid,
+                    "decision": "verified",
+                    "delivery_id": "0" * 64,
+                    "evidence": "+corrected",
+                })
+                for fid in ("alpha:F-01", "beta:F-01")
+            ),
         ):
             result = FindingTests.simulate(self, reports, fix=True, audit_output=bad_audit)
             self.assertEqual(result["status"], "stopped")
             self.assertFalse(result["audit_coverage_complete"])
             self.assertEqual(result["audit_missing_findings"], ["alpha:F-01", "beta:F-01"])
+
+        # 2. Grounded structured JSON with matching delivery_id and verbatim diff snippet must pass.
+        good = lambda p: "\n".join(
+            _json.dumps({
+                "id": fid,
+                "decision": "verified",
+                "delivery_id": _re.search(r"Delivery ID: ([^\s.]+)\.", p).group(1),
+                "evidence": "+corrected",
+            })
+            for fid in ("alpha:F-01", "beta:F-01")
+        )
+        ok_result = FindingTests.simulate(self, reports, fix=True, audit_output=good)
+        self.assertEqual(ok_result["status"], "needs_review")
+        self.assertTrue(ok_result["audit_coverage_complete"])
+        self.assertEqual(ok_result["audit_status"], "valid")
+        self.assertEqual(ok_result["audit_missing_findings"], [])
+        self.assertIn("alpha:F-01", ok_result["audit_findings"])
+        self.assertIn("beta:F-01", ok_result["audit_findings"])
 
 
 if __name__ == "__main__":

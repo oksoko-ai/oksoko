@@ -148,7 +148,11 @@ class TestUniversalAgentExtensibility(unittest.TestCase):
         self.assertEqual(failover_out.failovers[0]["to"], "kimi-fake")
         devam_text, _ = eng.memory.read(self.proj)
         self.assertIn("kimi-fake", devam_text)
-        self.assertIn("Kimi took over as DIRECTOR", devam_text)
+        self.assertIn("Analyze architecture and record checkpoint", devam_text)
+        self.assertIn("Task completed successfully.", devam_text)
+        self.assertIn("No rationale recorded", devam_text)
+        # P-08 / A-07 privacy contract: raw provider replies are never copied into persistent memory.
+        self.assertNotIn("Kimi took over as DIRECTOR", devam_text)
 
         # Criterion 2, 3, 5: kimi-fake acts directly as DIRECTOR, reads previous devam.md, and delegates worker
         direct_out = eng.run_managed_task(
@@ -160,8 +164,10 @@ class TestUniversalAgentExtensibility(unittest.TestCase):
         self.assertEqual(direct_out.task.status, TaskStatus.SUCCEEDED)
         self.assertEqual(direct_out.director_provider, "kimi-fake")
         self.assertEqual(direct_out.worker_results[0]["provider"], "codex")
-        # Verify shared memory from previous task was delivered to kimi-fake
-        self.assertIn("Kimi took over as DIRECTOR", kimi.calls[1].prompt)
+        # Verify structured checkpoint memory from previous task was delivered to kimi-fake without raw reply leakage
+        self.assertIn("Analyze architecture and record checkpoint", kimi.calls[1].prompt)
+        self.assertIn("kimi-fake", kimi.calls[1].prompt)
+        self.assertNotIn("Kimi took over as DIRECTOR", kimi.calls[1].prompt)
 
     def test_06_unsupported_capabilities_safely_enforced(self) -> None:
         """Criterion 6: Text-only / non-director adapter cannot lead or write files; Core handles cleanly."""

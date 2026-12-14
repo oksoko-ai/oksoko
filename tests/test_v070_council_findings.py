@@ -34,10 +34,32 @@ class FindingTests(CouncilCommandCase):
             elif spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
                 return dict(task_id=task_id, status="needs_review", deliverable_manifest={"ok": True})
             elif spec.provider == "gamma" and fix:
-                ids = list(dict.fromkeys(re.findall(r'(?:alpha|beta):F-\d+', prompt)))
-                output = audit_output if audit_output is not None else "\n".join(
-                    f"{fid} | verified in diff (+corrected)" for fid in ids
-                )
+                if audit_output is not None:
+                    output = audit_output(prompt) if callable(audit_output) else audit_output
+                else:
+                    ids = list(dict.fromkeys(re.findall(r'(?:alpha|beta):F-\d+', prompt)))
+                    delivery_match = re.search(r"Delivery ID: ([^\s.]+)\.", prompt)
+                    delivery_id = delivery_match.group(1) if delivery_match else ""
+                    range_match = re.search(r"Verified patch excerpt (\d+-\d+)", prompt)
+                    excerpt_range = range_match.group(1) if range_match else "0-0"
+                    patch_match = re.search(
+                        r'<untrusted_worker_output source="verified_patch">\n(.*?)\n</untrusted_worker_output>',
+                        prompt, re.S,
+                    )
+                    import html as _html
+                    excerpt = _html.unescape(patch_match.group(1)) if patch_match else ""
+                    snippet = next((ln for ln in excerpt.splitlines() if len(ln.strip()) >= 4), "")
+                    if snippet:
+                        output = "\n".join(
+                            json.dumps({"id": fid, "decision": "verified", "delivery_id": delivery_id, "evidence": snippet})
+                            for fid in ids
+                        )
+                    else:
+                        output = "\n".join(
+                            json.dumps({"id": fid, "decision": "no_relevant_change", "delivery_id": delivery_id,
+                                        "evidence": f"excerpt {excerpt_range}"})
+                            for fid in ids
+                        )
             else:
                 if interrupt and interrupt(prompt):
                     raise KeyboardInterrupt
