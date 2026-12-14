@@ -41,6 +41,11 @@ from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CAND
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_MAX_FRAME_BYTES = 1_048_576  # 1 MiB
+# Limits for the agent-written failed_attempts / open_issues notes of oksoko_checkpoint.
+MAX_CHECKPOINT_NOTE_ITEMS = 20
+MAX_CHECKPOINT_NOTE_CHARS = 500
+MAX_CHECKPOINT_NOTES_TOTAL_CHARS = 4000
+_CHECKPOINT_NOTE_FIELDS = ("failed_attempts", "open_issues")
 UPDATE_CHECK = "oksoko_update_check"
 EXTERNAL_WORKER_PREFLIGHT = "oksoko_external_worker_preflight"
 EXTERNAL_JOB_RESERVE = "oksoko_external_job_reserve"
@@ -212,7 +217,13 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "oksoko_checkpoint",
-        "description": "Commit a verified checkpoint to SQLite (connection-owned DIRECTOR only).",
+        "description": (
+            "Commit a checkpoint to SQLite (connection-owned DIRECTOR only). failed_attempts and open_issues are "
+            "agent-reported notes (secret-redacted; at most "
+            f"{MAX_CHECKPOINT_NOTE_ITEMS} non-blank items of {MAX_CHECKPOINT_NOTE_CHARS} characters, "
+            f"{MAX_CHECKPOINT_NOTES_TOTAL_CHARS} in total per field). "
+            "test_evidence is never accepted: verified proof is recorded only by Oksoko itself."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -224,8 +235,17 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "completed_items": {"type": "array", "items": {"type": "string"}},
                 "pending_items": {"type": "array", "items": {"type": "string"}},
                 "decisions": {"type": "array", "items": {"type": "string"}},
+                **{
+                    field: {
+                        "type": "array",
+                        "items": {"type": "string", "maxLength": MAX_CHECKPOINT_NOTE_CHARS},
+                        "maxItems": MAX_CHECKPOINT_NOTE_ITEMS,
+                    }
+                    for field in _CHECKPOINT_NOTE_FIELDS
+                },
             },
             "required": ["project_path", "session_id", "fencing_token", "summary", "next_step"],
+            "additionalProperties": False,
         },
     },
     {
@@ -359,6 +379,28 @@ def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
                 raise MCPInvalidParamsError(f"Argument {key!r} must be an array of strings")
         if "enum" in prop and val not in prop["enum"]:
             raise MCPInvalidParamsError(f"Argument {key!r} must be one of {prop['enum']}")
+    if tool_name == "oksoko_checkpoint":
+        for field in _CHECKPOINT_NOTE_FIELDS:
+            _checkpoint_notes(args, field)
+
+
+def _checkpoint_notes(args: dict[str, Any], field: str) -> list[str]:
+    """Validate one optional agent-written checkpoint note list and return its redacted items."""
+    items = args.get(field, [])
+    if len(items) > MAX_CHECKPOINT_NOTE_ITEMS:
+        raise MCPInvalidParamsError(f"Argument {field!r} accepts at most {MAX_CHECKPOINT_NOTE_ITEMS} items")
+    for item in items:
+        if not item.strip() or "\x00" in item:
+            raise MCPInvalidParamsError(f"Argument {field!r} items must be non-blank text without NUL bytes")
+        if len(item) > MAX_CHECKPOINT_NOTE_CHARS:
+            raise MCPInvalidParamsError(
+                f"Argument {field!r} items must be at most {MAX_CHECKPOINT_NOTE_CHARS} characters"
+            )
+    if sum(map(len, items)) > MAX_CHECKPOINT_NOTES_TOTAL_CHARS:
+        raise MCPInvalidParamsError(
+            f"Argument {field!r} must total at most {MAX_CHECKPOINT_NOTES_TOTAL_CHARS} characters"
+        )
+    return [redact_secrets(item) for item in items]
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -684,9 +726,10 @@ class OksokoMCPServer:
                 completed_items=list(args.get("completed_items") or []),
                 pending_items=list(args.get("pending_items") or []),
                 decisions=list(args.get("decisions") or []),
+                # Agent claims about tests are never recorded as verified evidence.
                 test_evidence=[],
-                failed_attempts=[],
-                open_issues=[],
+                failed_attempts=_checkpoint_notes(args, "failed_attempts"),
+                open_issues=_checkpoint_notes(args, "open_issues"),
                 next_step=str(args["next_step"]),
                 fencing_token=fencing_token,
             )

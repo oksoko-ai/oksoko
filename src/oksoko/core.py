@@ -148,6 +148,11 @@ from oksoko.workspace_workflows import build_workspace_workflow_prompt
 
 
 LEASE_HEARTBEAT_SECONDS = 15.0
+# Recorded verbatim when an automatic success checkpoint has no owner-recorded rationale to cite.
+NO_RATIONALE_RECORDED = "No rationale recorded"
+_DECISION_ENTRY = re.compile(r"decision(?:[:_.\- ].*)?", re.IGNORECASE | re.DOTALL)
+_MAX_RATIONALE_REFERENCES = 5
+_MAX_RATIONALE_ID_CHARS = 64
 _LOG = logging.getLogger(__name__)
 _TEST_RESULT_PREFIX = "OKSOKO_TEST_RESULT="
 
@@ -2942,6 +2947,29 @@ class OksokoEngine:
                 parts.append(frame_untrusted_memory(layer, body))
         return "\n\n".join(parts)
 
+    def _owner_rationale_decisions(self, project: ProjectRecord) -> list[str]:
+        """Reference the project's owner-recorded decisions by ID and version, never by content.
+
+        Only workspace entries the owner named ``decision`` or ``decision:<topic>`` qualify; personal
+        entries and other workspace notes never count as rationale. Entries are read at call time, so
+        an entry deleted after the prompt was assembled is not cited, and no entry value is copied
+        into the persisted checkpoint.
+        """
+        try:
+            entries = self._private_memory.list("workspace", project.project_id)
+        except (SecurityError, sqlite3.Error, OSError):
+            return []
+        refs = []
+        for entry in entries:
+            if _DECISION_ENTRY.fullmatch(entry["id"]):
+                label = sanitize_persisted_text(entry["id"], _MAX_RATIONALE_ID_CHARS) or ""
+                refs.append(f"workspace:{label} (version {entry['version'][:12]})")
+        if not refs:
+            return []
+        shown, hidden = refs[:_MAX_RATIONALE_REFERENCES], len(refs) - _MAX_RATIONALE_REFERENCES
+        more = f", +{hidden} more" if hidden > 0 else ""
+        return [f"Rationale source (owner memory, content not copied): {', '.join(shown)}{more}"]
+
     def _build_director_prompt(
         self,
         project: ProjectRecord,
@@ -5271,6 +5299,8 @@ class OksokoEngine:
                                 if failovers
                                 else []
                             ),
+                            # Never invent or ask a model to guess a rationale: cite owner decisions or say none exist.
+                            *(self._owner_rationale_decisions(project) or [NO_RATIONALE_RECORDED]),
                         ],
                         test_evidence=[
                             f"Worker {w['provider']} ({w['task_id']}): {w['status']}"
