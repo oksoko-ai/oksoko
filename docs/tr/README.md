@@ -90,4 +90,8 @@ Tekrarlanabilir bir sorunu [GitHub Issues](https://github.com/oksoko-ai/oksoko/i
 
 ## Lisans
 
-[Apache License 2.0](../../LICENSE) ile lisanslanmıştır.
+Copyright 2026 Oksoko Maintainers. [Elastic License 2.0 (ELv2)](../../LICENSE) (`Elastic-2.0`) ile lisanslanmıştır; atıf ayrıntıları için [NOTICE](../../NOTICE) dosyasına bakın.
+
+- Bireysel ve şirket içi ücretsiz kullanım, kendi sunucunuzda barındırma ve değiştirme serbesttir.
+- Üçüncü taraflara barındırılan veya yönetilen hizmet (SaaS) olarak sunulamaz.
+- Telif, lisans ve diğer lisans veren bildirimleri değiştirilemez, kaldırılamaz veya gizlenemez.

@@ -9,7 +9,7 @@ who are unfamiliar with terminals and provider configuration.
 
 ## 2. Core Principles & Non-Commercial Ethos
 
-- **Open-Source (Apache-2.0) & Non-Commercial Focus:** Oksoko exists to solve real user problems, reduce vendor lock-in, and build sustainable open-source infrastructure. Feature paywalls, usage throttling, mandatory cloud accounts, ads, and forced telemetry are explicitly out of scope.
+- **Elastic License 2.0 (ELv2) & Non-Commercial Focus:** Oksoko is licensed under the Elastic License 2.0 (`Elastic-2.0`) and exists to solve real user problems, reduce vendor lock-in, and build sustainable self-hosted infrastructure. Feature paywalls, usage throttling, mandatory cloud accounts, ads, and forced telemetry are explicitly out of scope.
 - **Self-Hosted & Local-First:** Runs on a local workstation or self-hosted server. The core requires no Oksoko cloud account.
 - **Zero-Dependency Core:** Python 3.11+ standard library Core; optional adapters, connectors, interfaces, and integrations manage their own isolated optional dependencies.
 - **Provider independence.** Managed routing supports eligible Claude Code, Codex, and Antigravity profiles. Other adapters have individual admission requirements. Hermes remains an optional integration proposal. [Adapter matrix](ADAPTERS.md)

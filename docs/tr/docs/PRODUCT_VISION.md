@@ -8,7 +8,7 @@ Oksoko, yapay zekâ ajanlarını koordine etmek için kendi sunucunuzda barınd�
 
 ## 2. Temel ilkeler ve ticari olmayan yaklaşım
 
-- **Açık kaynak (Apache-2.0) ve ticari olmayan amaç:** Oksoko gerçek kullanıcı sorunlarını çözmek, tek bir satıcıya bağımlılığı azaltmak ve sürdürülebilir bir açık kaynak altyapısı kurmak için vardır. Özellikleri ödeme duvarı arkasına koymak, kullanımı kısmak, bulut hesabını zorunlu tutmak, reklam ve zorunlu telemetri kapsam dışıdır.
+- **Elastic License 2.0 (ELv2) ve ticari olmayan amaç:** Oksoko, Elastic License 2.0 (`Elastic-2.0`) ile lisanslanmıştır; gerçek kullanıcı sorunlarını çözmek, tek bir satıcıya bağımlılığı azaltmak ve sürdürülebilir bir kendi sunucunuzda barındırılabilir altyapı kurmak için vardır. Özellikleri ödeme duvarı arkasına koymak, kullanımı kısmak, bulut hesabını zorunlu tutmak, reklam ve zorunlu telemetri kapsam dışıdır.
 - **Kendi sunucunda barındırma ve önce yerel çalışma:** Yerel bilgisayarda veya kendi sunucunuzda çalışır. Çekirdek için Oksoko bulut hesabı gerekmez.
 - **Bağımlılıksız çekirdek:** Core, Python 3.11+ standart kütüphanesini kullanır. İsteğe bağlı bağdaştırıcılar, bağlayıcılar, arayüzler ve entegrasyonlar kendi yalıtılmış, isteğe bağlı bağımlılıklarını yönetir.
 - **Sağlayıcı bağımsızlığı:** Yönetilen yönlendirme, uygun Claude Code, Codex ve Antigravity profillerini destekler. Diğer bağdaştırıcıların kendi kabul koşulları vardır. Hermes isteğe bağlı bir entegrasyon önerisidir. [Bağdaştırıcı matrisi](ADAPTERS.md)

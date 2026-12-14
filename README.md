@@ -88,4 +88,8 @@ Report a reproducible problem in [GitHub Issues](https://github.com/oksoko-ai/ok
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Copyright 2026 Oksoko Maintainers. Licensed under the [Elastic License 2.0 (ELv2)](LICENSE) (`Elastic-2.0`); see [NOTICE](NOTICE) for attribution details.
+
+- Free to use, self-host, and modify for personal or internal company use.
+- May not be offered to third parties as a hosted or managed service (SaaS).
+- Copyright, licensing, and other licensor notices may not be altered, removed, or obscured.
