@@ -76,6 +76,7 @@ class AuditRemediationTests(unittest.TestCase):
             self.assertEqual(store.active_workspace_entries("proj1"), [])
 
     def test_a09_three_way_circular_conflict_suppression_is_blocked(self):
+        from oksoko.memory_layers import MemoryConflictError
         with tempfile.TemporaryDirectory() as tmp:
             store = PrivateMemoryStore(Path(tmp))
             store.set("workspace", "proj1", "a", "Use PostgreSQL for storage", expected_version=None)
@@ -83,14 +84,11 @@ class AuditRemediationTests(unittest.TestCase):
             store.set("workspace", "proj1", "c", "Use PostgreSQL for storage", expected_version=None)
             conflicts = {(c["left_id"], c["right_id"]): c["conflict_id"] for c in store.list_conflicts("proj1")}
             store.resolve_conflict("proj1", conflicts[("a", "b")], "keep_left")   # keeps a, suppresses b
-            store.resolve_conflict("proj1", conflicts[("b", "c")], "keep_right")  # keeps c, b already suppressed
-            # Now trying to keep b (which is already suppressed) must raise MemoryConflictError
-            from oksoko.memory_layers import MemoryConflictError
-            # Or trying keep_right on (a, c) -> keeps c, suppresses a; then keeping a fails
             store.resolve_conflict("proj1", conflicts[("a", "c")], "keep_right")  # keeps c, suppresses a
+            with self.assertRaises(MemoryConflictError):
+                store.resolve_conflict("proj1", conflicts[("b", "c")], "keep_left")  # cannot keep already-suppressed b
             active_ids = [e["id"] for e in store.list("workspace", "proj1")]
             self.assertEqual(active_ids, ["c"])
-            self.assertIsNotNone(MemoryConflictError)
 
     def test_a06_truncated_state_start_block_excluded_from_human_notes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,10 +111,14 @@ class AuditRemediationTests(unittest.TestCase):
 class AuditRemediationCouncilTests(CouncilCommandCase):
     def test_a02_bare_id_list_and_generic_footer_audit_rejected(self):
         reports = {"alpha": finding("first bug"), "beta": finding("second bug")}
-        result = FindingTests.simulate(self, reports, fix=True, audit_output="alpha:F-01 beta:F-01\nAudit complete")
-        self.assertEqual(result["status"], "stopped")
-        self.assertFalse(result["audit_coverage_complete"])
-        self.assertEqual(result["audit_missing_findings"], ["alpha:F-01", "beta:F-01"])
+        for bad_audit in (
+            "alpha:F-01 beta:F-01\nAudit complete",
+            "alpha:F-01 | Audit complete\nbeta:F-01 | Audit complete",
+        ):
+            result = FindingTests.simulate(self, reports, fix=True, audit_output=bad_audit)
+            self.assertEqual(result["status"], "stopped")
+            self.assertFalse(result["audit_coverage_complete"])
+            self.assertEqual(result["audit_missing_findings"], ["alpha:F-01", "beta:F-01"])
 
 
 if __name__ == "__main__":

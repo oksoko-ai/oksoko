@@ -3029,13 +3029,22 @@ class OksokoEngine:
                     for item in value:
                         if isinstance(item, str) and item.startswith(prefix):
                             body = item[len(prefix):]
-                            kept = []
-                            for full_ref, entry_id in re.findall(
-                                r"(workspace:(.+?) \(version [0-9a-f]+\))(?=, workspace:|, \+\d+ more|\Z)",
-                                body,
-                            ):
-                                if entry_id in active_decision_ids:
-                                    kept.append(full_ref)
+                            # Match exact serialized `workspace:<id> (version <12hex>)` tokens for
+                            # currently active decisions directly (immune to commas or markers inside IDs).
+                            matched_spans: list[tuple[int, int, str]] = []
+                            occupied: list[tuple[int, int]] = []
+                            for entry_id in sorted(active_decision_ids, key=len, reverse=True):
+                                if not entry_id:
+                                    continue
+                                pat = re.compile(re.escape(f"workspace:{entry_id} (version ") + r"[0-9a-f]{12}\)")
+                                for m in pat.finditer(body):
+                                    s, e = m.span()
+                                    if any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied):
+                                        continue
+                                    occupied.append((s, e))
+                                    matched_spans.append((s, e, m.group(0)))
+                            matched_spans.sort(key=lambda t: t[0])
+                            kept = [tok for _, _, tok in matched_spans]
                             filtered.append(f"{prefix}{', '.join(kept)}" if kept else NO_RATIONALE_RECORDED)
                         else:
                             filtered.append(item)
