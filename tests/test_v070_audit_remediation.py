@@ -114,6 +114,7 @@ class AuditRemediationCouncilTests(CouncilCommandCase):
         for bad_audit in (
             "alpha:F-01 beta:F-01\nAudit complete",
             "alpha:F-01 | Audit complete\nbeta:F-01 | Audit complete",
+            "alpha:F-01 | verified | Audit complete\nbeta:F-01 | verified | Audit complete",
         ):
             result = FindingTests.simulate(self, reports, fix=True, audit_output=bad_audit)
             self.assertEqual(result["status"], "stopped")

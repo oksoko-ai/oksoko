@@ -3012,37 +3012,40 @@ class OksokoEngine:
                 ("summary", 600), ("next_step", 320), ("completed_items", 400), ("pending_items", 400),
                 ("decisions", 440), ("test_evidence", 400), ("failed_attempts", 300), ("open_issues", 300),
             )
-            active_decision_ids: set[str] | None = None
+            active_decision_refs: set[tuple[str, str]] | None = None
             try:
-                active_decision_ids = {
-                    sanitize_persisted_text(entry["id"], _MAX_RATIONALE_ID_CHARS) or ""
+                active_decision_refs = {
+                    (sanitize_persisted_text(entry["id"], _MAX_RATIONALE_ID_CHARS) or "", entry["version"][:12])
                     for entry in self._private_memory.active_workspace_entries(project.project_id)
+                    if _DECISION_ENTRY.fullmatch(entry["id"])
                 }
             except (SecurityError, sqlite3.Error, OSError):
-                active_decision_ids = None
+                active_decision_refs = None
             sections = []
             for field_name, budget in section_budgets:
                 value = getattr(checkpoint, field_name)
-                if field_name == "decisions" and isinstance(value, (list, tuple)) and active_decision_ids is not None:
+                if field_name == "decisions" and isinstance(value, (list, tuple)) and active_decision_refs is not None:
                     filtered = []
                     prefix = "Rationale source (owner memory, content not copied): "
                     for item in value:
                         if isinstance(item, str) and item.startswith(prefix):
                             body = item[len(prefix):]
                             # Match exact serialized `workspace:<id> (version <12hex>)` tokens for
-                            # currently active decisions directly (immune to commas or markers inside IDs).
+                            # currently active decision entries with matching version prefixes only.
                             matched_spans: list[tuple[int, int, str]] = []
                             occupied: list[tuple[int, int]] = []
-                            for entry_id in sorted(active_decision_ids, key=len, reverse=True):
+                            for entry_id, ver_prefix in sorted(active_decision_refs, key=lambda t: len(t[0]), reverse=True):
                                 if not entry_id:
                                     continue
-                                pat = re.compile(re.escape(f"workspace:{entry_id} (version ") + r"[0-9a-f]{12}\)")
-                                for m in pat.finditer(body):
-                                    s, e = m.span()
-                                    if any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied):
+                                literal_ref = f"workspace:{entry_id} (version {ver_prefix})"
+                                start = 0
+                                while (idx := body.find(literal_ref, start)) != -1:
+                                    end = idx + len(literal_ref)
+                                    start = end
+                                    if any(not (end <= os_ or idx >= oe_) for os_, oe_ in occupied):
                                         continue
-                                    occupied.append((s, e))
-                                    matched_spans.append((s, e, m.group(0)))
+                                    occupied.append((idx, end))
+                                    matched_spans.append((idx, end, literal_ref))
                             matched_spans.sort(key=lambda t: t[0])
                             kept = [tok for _, _, tok in matched_spans]
                             filtered.append(f"{prefix}{', '.join(kept)}" if kept else NO_RATIONALE_RECORDED)

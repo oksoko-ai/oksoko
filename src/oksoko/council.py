@@ -1183,10 +1183,14 @@ class Council:
                         r"^(?:audit(?:ed)?|complete(?:d)?|done|ok|pass(?:ed)?|good|looks?\s+good|checked|reviewed|lgtm|none|n/?a|yes|no)[\s.!,:;|—-]*$",
                         re.IGNORECASE,
                     )
+                    status_label = re.compile(
+                        r"(?:^|\|)\s*(?:verified|unresolved|fixed|resolved|pass(?:ed)?|fail(?:ed)?)\s*(?=\||$)",
+                        re.IGNORECASE,
+                    )
                     evidence_cue = re.compile(
-                        r"\b(?:verified|fixed|resolved|unresolved|missing|regression|no[\s_-]+relevant[\s_-]+change|"
-                        r"diff|hunk|line|lines|file|patch|changed|change|updated|added|removed|replaced|correct(?:ed)?|"
-                        r"implement(?:ed)?|covered|excerpt|test(?:ed|s)?)\b|[+\-]\w|\.[a-z]{1,4}:\d+",
+                        r"\b(?:no[\s_-]+relevant[\s_-]+change|diff|hunk|line|lines|file|patch|changed|change|"
+                        r"updated|added|removed|replaced|correct(?:ed)?|implement(?:ed)?|covered|excerpt|"
+                        r"regression|missing|test(?:ed|s)?)\b|[+\-]\w|\.[a-z]{1,4}:\d+",
                         re.IGNORECASE,
                     )
                     for line in text_out.splitlines():
@@ -1195,10 +1199,11 @@ class Council:
                         if any(pat.search(line) for pat in other_pats):
                             continue
                         cleaned = key_pat.sub(" ", line).strip(" \t-*+:|—•0123456789.)")
-                        if not cleaned or generic_only.fullmatch(cleaned):
+                        detail = status_label.sub(" ", cleaned).strip(" \t-*+:|—•0123456789.)")
+                        if not detail or generic_only.fullmatch(detail):
                             continue
-                        words = re.findall(r"[A-Za-z0-9_]{2,}", cleaned)
-                        if len(words) >= 2 and evidence_cue.search(cleaned):
+                        words = re.findall(r"[A-Za-z0-9_]{2,}", detail)
+                        if len(words) >= 2 and evidence_cue.search(detail):
                             return True
                     return False
 
