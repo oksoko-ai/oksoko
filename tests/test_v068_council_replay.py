@@ -35,7 +35,9 @@ class CouncilReplayTests(CouncilCommandCase):
 
     def test_default_auditor_stops_and_keeps_writer_delivery(self):
         self.alpha.enqueue(FakeScriptStep(stdout="Review"))
-        self.alpha.enqueue(FakeScriptStep(stdout="Findings"))
+        self.alpha.enqueue(FakeScriptStep(
+            stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}\n{"id": "gamma:SEG-1", "disposition": "accepted"}',
+        ))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "corrected\n")))
         self.beta.enqueue(FakeScriptStep(stdout="Review"))
         self.beta.enqueue(FakeScriptStep(returncode=1, stdout="Audit result", stderr="429 quota exceeded",

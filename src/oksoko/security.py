@@ -434,11 +434,13 @@ def _is_secret_field(key: str, value: object) -> bool:
     # A field named token is opaque. Protocol counters such as fencing_token
     # are separate fields and must retain their original type and value.
     if type(value) is int and normalized in (
-        "fencing_token", "new_fencing_token", "expected_fencing_token", "parent_fencing_token", "token_count",
+        "fencing_token", "new_fencing_token", "expected_fencing_token", "parent_fencing_token",
     ):
         return False
     if _is_harmless_technical_kv(key, value):
         return False
+    if normalized in _TECHNICAL_TOKEN_COUNT_KEYS or normalized in _TECHNICAL_TOKENIZER_KEYS:
+        return True
     return (normalized in {"token", "cookie", "set_cookie", "account_key", "accountkey"}
             or normalized.endswith("_token") or normalized.endswith("_cookie")
             or bool(_SECRET_FIELD.search(normalized)))

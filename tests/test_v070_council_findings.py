@@ -34,7 +34,10 @@ class FindingTests(CouncilCommandCase):
             elif spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
                 return dict(task_id=task_id, status="needs_review", deliverable_manifest={"ok": True})
             elif spec.provider == "gamma" and fix:
-                output = audit_output if audit_output is not None else "Audited " + " ".join(re.findall(r'(?:alpha|beta):F-\d+', prompt))
+                ids = list(dict.fromkeys(re.findall(r'(?:alpha|beta):F-\d+', prompt)))
+                output = audit_output if audit_output is not None else "\n".join(
+                    f"{fid} | verified in diff (+corrected)" for fid in ids
+                )
             else:
                 if interrupt and interrupt(prompt):
                     raise KeyboardInterrupt
@@ -230,13 +233,10 @@ class FindingTests(CouncilCommandCase):
     def test_unstructured_prose_audit_requires_owner_review(self):
         result = self.simulate({"alpha": "notes A", "beta": "notes B"}, answer=lambda *_: "Review solution.txt",
                                fix=True, audit_output="Looks good")
-        self.assertEqual(result["status"], "needs_review")
+        self.assertEqual(result["status"], "stopped")
         self.assertTrue(result["unresolved_loss"])
-        self.assertFalse(result["fix_coverage_complete"])
-        self.assertFalse(result["audit_coverage_complete"])
-        for _, _, prompt in self.requests[-2:]:
-            self.assertIn("notes A", prompt)
-            self.assertIn("notes B", prompt)
+        self.assertFalse(any(scope == PermissionScope.WORKSPACE_WRITE for _, scope, _ in self.requests))
+        self.assertFalse(result["deliverable_task_ids"])
 
     def test_incomplete_upstream_report_blocks_fix(self):
         reports = {"alpha": finding("partial", "start\n...[output truncated by Oksoko]\nend"),

@@ -155,10 +155,16 @@ class DevamMemoryManager:
     def read_human_notes(self, project_root: Path) -> str:
         """Read notes for a prompt without replaying legacy managed checkpoint blocks."""
         notes = self.read_notes(project_root)
-        return re.sub(
+        cleaned = re.sub(
             rf"^{re.escape(STATE_START)}[ \t]*\r?\n[\s\S]*?^{re.escape(STATE_END)}[ \t]*(?:\r?\n|\Z)",
             "\n", notes, flags=re.MULTILINE,
-        ).strip()
+        )
+        # Also strip any truncated managed block whose closing marker fell past MAX_NOTES_BYTES.
+        cleaned = re.sub(
+            rf"^{re.escape(STATE_START)}[ \t]*\r?\n[\s\S]*\Z",
+            "\n", cleaned, flags=re.MULTILINE,
+        )
+        return cleaned.strip()
 
     def read(self, project_root: Path, *, checkpoint: CheckpointRecord | None = None) -> tuple[str, str]:
         notes = self.read_notes(project_root)

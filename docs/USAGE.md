@@ -158,8 +158,10 @@ The global setting defaults to `off`. With it disabled, automatic failover, proa
 - Use `oksoko --project PATH memory conflicts` to list potential conflicts
   between saved workspace entries. Inspect the referenced entries with
   `memory view workspace ENTRY_ID`, then run `memory resolve CONFLICT_ID --action ACTION`
-  in the same scope. `keep_left` and `keep_right` remove the other entry if both
-  versions still match. `keep_both` resolves the conflict and `dismiss` dismisses
+  in the same scope. `keep_left` and `keep_right` keep the chosen entry active
+  and suppress the other from active lists while preserving it in history (without
+  creating a `supersedes` relation; explicit deletion uses `memory delete`).
+  `keep_both` resolves the conflict and `dismiss` dismisses
   it, with both entries preserved. Use `memory conflicts --status all --json`
   to see pending items and recorded reviews.
 - Use `oksoko artifacts list` to inspect the project's registered files.

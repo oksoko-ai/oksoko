@@ -2959,7 +2959,7 @@ class OksokoEngine:
         into the persisted checkpoint.
         """
         try:
-            entries = self._private_memory.list("workspace", project.project_id)
+            entries = self._private_memory.active_workspace_entries(project.project_id)
         except (SecurityError, sqlite3.Error, OSError):
             return []
         refs = []
@@ -3012,9 +3012,33 @@ class OksokoEngine:
                 ("summary", 600), ("next_step", 320), ("completed_items", 400), ("pending_items", 400),
                 ("decisions", 440), ("test_evidence", 400), ("failed_attempts", 300), ("open_issues", 300),
             )
+            active_decision_ids: set[str] | None = None
+            try:
+                active_decision_ids = {
+                    sanitize_persisted_text(entry["id"], _MAX_RATIONALE_ID_CHARS) or ""
+                    for entry in self._private_memory.active_workspace_entries(project.project_id)
+                }
+            except (SecurityError, sqlite3.Error, OSError):
+                active_decision_ids = None
             sections = []
             for field_name, budget in section_budgets:
                 value = getattr(checkpoint, field_name)
+                if field_name == "decisions" and isinstance(value, (list, tuple)) and active_decision_ids is not None:
+                    filtered = []
+                    prefix = "Rationale source (owner memory, content not copied): "
+                    for item in value:
+                        if isinstance(item, str) and item.startswith(prefix):
+                            body = item[len(prefix):]
+                            kept = []
+                            for part in body.split(", "):
+                                m = re.match(r"^workspace:(.+?) \(version [0-9a-f]+\)$", part)
+                                if m:
+                                    if m.group(1) in active_decision_ids:
+                                        kept.append(part)
+                            filtered.append(f"{prefix}{', '.join(kept)}" if kept else NO_RATIONALE_RECORDED)
+                        else:
+                            filtered.append(item)
+                    value = filtered
                 text = value if isinstance(value, str) else "\n".join(f"- {item}" for item in value or ())
                 text = redact_secrets(text.strip())
                 if len(text) > budget:
@@ -5333,8 +5357,7 @@ class OksokoEngine:
                         task_id=task_rec.task_id,
                         director_provider=current_provider,
                         workers=workers_used,
-                        summary=("Task completed successfully." if private_memory_context else
-                                 sanitize_persisted_text(res.output_text, 800) or "Task completed successfully."),
+                        summary="Task completed successfully.",
                         completed_items=[clean_prompt],
                         pending_items=[],
                         decisions=[
@@ -5568,7 +5591,7 @@ class OksokoEngine:
                             expected_session_id=current_session.session_id,
                             expected_fencing_token=current_session.fencing_token,
                         )
-                        cp = task_checkpoint or self._save_checkpoint_and_memory(
+                        cp = task_checkpoint or starting_checkpoint or self._save_checkpoint_and_memory(
                             project=project,
                             session_id=current_session.session_id,
                             task_id=task_rec.task_id,

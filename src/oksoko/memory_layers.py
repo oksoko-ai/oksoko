@@ -228,18 +228,18 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
         else:
             matches = _literal_matches(db, term_groups, literal, rows)
 
-    results = []
+    ranked = []
     for index in matches:
         layer, entry_id, provenance, source_ref, body, decision_status = documents[index]
         if term_groups:
             rank = sum(1 for group in doc_groups[index] if any(variant in query_variants for variant in group))
         else:
             rank = rows[index][2].count(literal)
-        results.append(dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
-                            provenance=provenance, snippet=_snippet(body, query_variants, literal), advisory_rank=rank,
-                            decision_status=decision_status))
-    return sorted(results, key=lambda row: (row.get("decision_status") == "inactive",
-                                            -row["advisory_rank"], row["layer"], row["entry_id"]))
+        row = dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
+                   provenance=provenance, snippet=_snippet(body, query_variants, literal), advisory_rank=rank)
+        ranked.append((decision_status == "inactive", -rank, layer, entry_id, row))
+    ranked.sort(key=lambda item: item[:4])
+    return [item[4] for item in ranked]
 
 
 def _describe_claim(entry: dict) -> tuple[str, str, set[str]]:
@@ -317,7 +317,33 @@ class PrivateMemoryStore:
             scope = (layer, workspace_id)
             rows = (db.execute(query + " ORDER BY id", scope) if entry_id is None
                     else db.execute(query + " AND id = ?", (*scope, entry_id)))
-            return [dict(row) for row in rows]
+            items = [dict(row) for row in rows]
+            if layer == "workspace" and entry_id is None:
+                suppressed = self._conflict_suppressed_ids(db, workspace_id)
+                items = [item for item in items if item["id"] not in suppressed]
+            return items
+
+    @staticmethod
+    def _conflict_suppressed_ids(db: sqlite3.Connection, project_id: str) -> set[str]:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'memory_conflicts' AND type = 'table'").fetchone():
+            return set()
+        suppressed = set()
+        for row in db.execute(
+            """
+            SELECT c.action, c.left_id, c.left_version, c.right_id, c.right_version,
+                   l.version AS cur_left, r.version AS cur_right
+            FROM memory_conflicts c
+            LEFT JOIN entries l ON l.layer = 'workspace' AND l.workspace_id = c.project_id AND l.id = c.left_id
+            LEFT JOIN entries r ON r.layer = 'workspace' AND r.workspace_id = c.project_id AND r.id = c.right_id
+            WHERE c.project_id = ? AND c.status = 'resolved' AND c.action IN ('keep_left', 'keep_right')
+            """,
+            (project_id,),
+        ):
+            if row["action"] == "keep_left" and row["cur_right"] == row["right_version"]:
+                suppressed.add(row["right_id"])
+            elif row["action"] == "keep_right" and row["cur_left"] == row["left_version"]:
+                suppressed.add(row["left_id"])
+        return suppressed
 
     @staticmethod
     def _decision_state(db: sqlite3.Connection, project_id: str) -> tuple[set[str], set[str]]:
@@ -483,15 +509,22 @@ class PrivateMemoryStore:
                 "DELETE FROM entries WHERE layer = ? AND workspace_id = ? AND id = ?",
                 (layer, workspace_id, entry_id),
             )
+            if layer == "workspace" and result.rowcount == 1:
+                if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
+                    db.execute(
+                        "DELETE FROM decision_relations WHERE project_id = ? AND (entry_id = ? OR target_id = ?)",
+                        (workspace_id, entry_id, entry_id),
+                    )
             return result.rowcount == 1
 
-    @staticmethod
-    def _workspace_entries(db: sqlite3.Connection, project_id: str) -> list[dict]:
+    @classmethod
+    def _workspace_entries(cls, db: sqlite3.Connection, project_id: str) -> list[dict]:
+        suppressed = cls._conflict_suppressed_ids(db, project_id)
         rows = db.execute(
             "SELECT id, value, version FROM entries WHERE layer = 'workspace' AND workspace_id = ? ORDER BY id",
             (project_id,),
         )
-        return [dict(row) for row in rows]
+        return [dict(row) for row in rows if row["id"] not in suppressed]
 
     @staticmethod
     def _queue_conflict(db: sqlite3.Connection, project_id: str, first: dict, second: dict,

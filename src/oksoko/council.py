@@ -1079,10 +1079,7 @@ class Council:
                                     for entry in entries])
 
             if fix:
-                # A legacy prose synthesis has no explicit decisions. Preserve its owner-held
-                # workflow only when every source segment fit in one acknowledged call.
-                legacy_prose = legacy and not coverage.decisions[0] and not summary.get("incomplete_reports")
-                if summary["unresolved_loss"] and not legacy_prose:
+                if summary["unresolved_loss"]:
                     raise ValueError("Finding coverage is incomplete. See missing_findings before implementing fixes.")
                 save(phase="fix")
                 models = {name: member["model"]["planned"] for name, member in by_name.items()}
@@ -1104,8 +1101,7 @@ class Council:
                 save(writer=writer)
                 # Each write task owns a fresh worktree. Send one complete input or stop before editing.
                 tracking = summary["finding_tracking"]
-                required = [r for r in rows if tracking[r.id]["disposition"] in ("accepted", "merged")
-                            or (legacy_prose and tracking[r.id]["disposition"] == "unaddressed")]
+                required = [r for r in rows if tracking[r.id]["disposition"] in ("accepted", "merged")]
                 if not required:
                     raise ValueError("No accepted findings to implement.")
                 dispositions = {r.id: {k: tracking[r.id][k] for k in ("source", "span", "disposition", "target")
@@ -1173,6 +1169,29 @@ class Council:
                 omitted = set()
                 accepted = [r.id for r in required if tracking[r.id]["disposition"] == "accepted"]
                 save(audit_packets=len(audit_packets), audit_calls=audit_calls)
+                def _audit_addressed(key: str, text_out: str, all_ids: set[str]) -> bool:
+                    key_pat = re.compile(r"(?<![\w:~.-])" + re.escape(key) + r"(?![\w:~-])")
+                    other_ids = [re.compile(r"(?<![\w:~.-])" + re.escape(k) + r"(?![\w:~-])") for k in all_ids]
+                    lines = text_out.splitlines()
+                    for idx, line in enumerate(lines):
+                        m = key_pat.search(line)
+                        if not m:
+                            continue
+                        tail = line[m.end():]
+                        for pat in other_ids:
+                            tail = pat.sub(" ", tail)
+                        words = re.findall(r"[A-Za-z0-9_]{2,}", tail)
+                        if len(words) >= 2 or (len(words) == 1 and len(words[0]) >= 6):
+                            return True
+                        # Allow a substantive assessment on the immediately following line if it doesn't start a new ID.
+                        if idx + 1 < len(lines):
+                            nxt = lines[idx + 1].strip()
+                            if nxt and not any(pat.search(nxt) for pat in other_ids):
+                                if len(re.findall(r"[A-Za-z0-9_]{2,}", nxt)) >= 2:
+                                    return True
+                    return False
+
+                accepted_set = set(accepted)
                 for i, prompt in enumerate(audit_packets, 1):
                     for name in independent_auditors:
                         size = prompt_size(name, prompt)
@@ -1184,8 +1203,7 @@ class Council:
                             call["task_id"] = task_id
                             audit_outputs.append(output)
                             _save(directory / "audit.md", "\n\n".join(audit_outputs))
-                            omitted.update(key for key in accepted if not re.search(
-                                r"(?<![\w:~.-])" + re.escape(key) + r"(?![\w:~-])", output))
+                            omitted.update(key for key in accepted if not _audit_addressed(key, output, accepted_set))
                             save(auditor=name, audit_task_id=task_id, audit_missing_findings=sorted(omitted))
                             independent_auditors = [name]
                             break

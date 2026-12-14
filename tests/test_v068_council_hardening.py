@@ -9,9 +9,10 @@ from test_v068_council_command import CouncilCommandCase
 
 
 class CouncilHardeningTests(CouncilCommandCase):
-    def queue_writer(self):
+    def queue_writer(self, members=("alpha", "beta", "gamma")):
         self.alpha.enqueue(FakeScriptStep(stdout="Review"))
-        self.alpha.enqueue(FakeScriptStep(stdout="Findings"))
+        decisions = "\n".join(f'{{"id": "{name}:SEG-1", "disposition": "accepted"}}' for name in members)
+        self.alpha.enqueue(FakeScriptStep(stdout=decisions))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "corrected\n")))
 
     def assert_refusal(self, result, phase, provider):
@@ -66,6 +67,10 @@ class CouncilHardeningTests(CouncilCommandCase):
     def test_all_fix_stages_read_the_same_revision_after_head_moves(self):
         baseline = self.git("rev-parse", "HEAD").decode().strip()
         self.queue_writer()
+        self.beta.enqueue(FakeScriptStep(stdout="Review"))
+        self.beta.enqueue(FakeScriptStep(
+            stdout="alpha:SEG-1 | verified in diff\nbeta:SEG-1 | verified in diff\ngamma:SEG-1 | verified in diff",
+        ))
         observations = []
         build = FakeAdapter.build_command
 
@@ -94,7 +99,7 @@ class CouncilHardeningTests(CouncilCommandCase):
         previous = self.git("rev-parse", "HEAD").decode().strip()
         self.file.write_text("current baseline\n")
         self.git("commit", "-qam", "Set council baseline")
-        self.queue_writer()
+        self.queue_writer(members=("alpha", "beta"))
 
         def wrong_writer_base(project, trees, task_id, **kwargs):
             if self.engine.store.get_task(task_id).permission_scope == PermissionScope.WORKSPACE_WRITE:

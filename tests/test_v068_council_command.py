@@ -84,9 +84,9 @@ class CouncilCommandTests(CouncilCommandCase):
 
     def test_fix_is_isolated_held_and_the_verified_diff_is_audited(self):
         self.alpha.enqueue(FakeScriptStep(stdout="alpha report"))
-        self.alpha.enqueue(FakeScriptStep(stdout="1. [High] Correct solution.txt"))
+        self.alpha.enqueue(FakeScriptStep(stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}'))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "corrected\n")))
-        self.gamma.enqueue(FakeScriptStep(stdout="Verified the changed line."))
+        self.gamma.enqueue(FakeScriptStep(stdout="alpha:SEG-1 | Verified the changed line.\nbeta:SEG-1 | Verified the changed line."))
         result = self.council("run", "Correct the solution", "--members", "alpha,beta", "--chair", "alpha",
                               "--auditor", "gamma", "--fix", "--timeout", "12")
         self.assertEqual(result["status"], "needs_review")
@@ -103,7 +103,7 @@ class CouncilCommandTests(CouncilCommandCase):
         self.assertIn("+corrected", audit.prompt)
         self.assertIn("-original", audit.prompt)
         shown = self.council("show", result["id"])
-        self.assertEqual(shown["audit"], "Verified the changed line.")
+        self.assertEqual(shown["audit"], "alpha:SEG-1 | Verified the changed line.\nbeta:SEG-1 | Verified the changed line.")
         self.assertEqual(self.file.read_text(), "original\n")
         self.assertEqual(self.git("status", "--porcelain"), b"")
         delivery = self.engine.inspect_deliverable(self.repo, task_id)
@@ -157,6 +157,8 @@ class CouncilCommandTests(CouncilCommandCase):
         self.engine.init_project(self.repo, allowed_providers=["alpha", "alpha-alias", "beta"])
         for auditor in ("alpha", "alpha-alias"):
             with self.subTest(auditor=auditor):
+                self.alpha.enqueue(FakeScriptStep(stdout="Review"))
+                self.alpha.enqueue(FakeScriptStep(stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}'))
                 result = self.council("run", "Review", "--members", "alpha,beta", "--fix", "--auditor", auditor,
                                       expected=1)
                 self.assertIn("independent auditor", result["reason"])
@@ -165,7 +167,7 @@ class CouncilCommandTests(CouncilCommandCase):
 
     def test_auditor_failure_preserves_delivery_without_fallback(self):
         self.alpha.enqueue(FakeScriptStep(stdout="Review"))
-        self.alpha.enqueue(FakeScriptStep(stdout="Findings"))
+        self.alpha.enqueue(FakeScriptStep(stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}'))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "corrected\n")))
         self.gamma.enqueue(FakeScriptStep(returncode=1, stderr="429 quota exceeded"))
         result = self.council("run", "Review", "--members", "alpha,beta", "--auditor", "gamma", "--fix", expected=1)
@@ -178,7 +180,7 @@ class CouncilCommandTests(CouncilCommandCase):
 
     def test_oversize_diff_is_kept_for_review_without_sending_a_partial_audit(self):
         self.alpha.enqueue(FakeScriptStep(stdout="Check the solution."))
-        self.alpha.enqueue(FakeScriptStep(stdout="1. [High] Expand the solution."))
+        self.alpha.enqueue(FakeScriptStep(stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}'))
         self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "fixture text\n" * 5100)))
         result = self.council("run", "Review", "--members", "alpha,beta", "--auditor", "gamma", "--fix", expected=1)
         self.assertIn("64 KiB", result["reason"])
