@@ -8,7 +8,6 @@ import re
 import sqlite3
 import stat
 import unicodedata
-from collections import Counter
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -91,39 +90,92 @@ def redact_memory_entries(entries: list[dict]) -> list[dict]:
 
 
 def _normalize(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
+    composed = unicodedata.normalize("NFKC", text)
+    return composed.replace("\u0130", "i").casefold().replace("i\u0307", "i")
+
+
+def _turkish_fold(text: str) -> str:
+    composed = unicodedata.normalize("NFKC", text)
+    return composed.replace("\u0130", "i").replace("I", "ı").casefold().replace("i\u0307", "i")
+
+
+def _iter_word_spans(text: str) -> Iterator[tuple[int, str]]:
+    start = -1
+    for idx, ch in enumerate(text):
+        if ch.isalnum():
+            if start == -1:
+                start = idx
+        elif start != -1 and unicodedata.category(ch) in ("Mn", "Mc"):
+            continue
+        elif start != -1:
+            yield start, text[start:idx]
+            start = -1
+    if start != -1:
+        yield start, text[start:]
 
 
 def _tokens(text: str) -> list[str]:
     return _WORD.findall(_normalize(text))
 
 
-def _fts_matches(db: sqlite3.Connection, terms: tuple[str, ...], rows: list[tuple]) -> list[int]:
+def _token_groups(text: str) -> list[tuple[str, ...]]:
+    groups: list[tuple[str, ...]] = []
+    for _, raw in _iter_word_spans(text):
+        std_tokens = _WORD.findall(_normalize(raw))
+        tr_tokens = _WORD.findall(_turkish_fold(raw))
+        if len(std_tokens) == len(tr_tokens):
+            for std, tr in zip(std_tokens, tr_tokens):
+                groups.append((std,) if std == tr else (std, tr))
+        else:
+            for std in std_tokens:
+                groups.append((std,))
+    return groups
+
+
+def _fts_matches(db: sqlite3.Connection, term_groups: tuple[tuple[str, ...], ...], rows: list[tuple]) -> list[int]:
     # All terms are normalized and space-delimited before SQLite tokenizes them.
     db.execute("CREATE VIRTUAL TABLE temp.memory_fts USING fts5(words, tokenize='ascii')")
     db.executemany("INSERT INTO memory_fts(rowid, words) VALUES (?, ?)", ((r[0], r[1]) for r in rows))
-    expression = " AND ".join(f'"{term}"' for term in terms)
+    clauses = [
+        f'"{group[0]}"' if len(group) == 1 else "(" + " OR ".join(f'"{term}"' for term in group) + ")"
+        for group in term_groups
+    ]
+    expression = " AND ".join(clauses)
     return [row[0] for row in db.execute("SELECT rowid FROM memory_fts WHERE memory_fts MATCH ?", (expression,))]
 
 
-def _literal_matches(db: sqlite3.Connection, terms: tuple[str, ...], literal: str,
+def _literal_matches(db: sqlite3.Connection, term_groups: tuple[tuple[str, ...], ...], literal: str,
                      rows: list[tuple]) -> list[int]:
     db.execute("CREATE TEMP TABLE memory_search (id INTEGER PRIMARY KEY, words TEXT, body TEXT)")
     db.executemany("INSERT INTO memory_search VALUES (?, ?, ?)", rows)
-    if terms:
-        where = " AND ".join("instr(' ' || words || ' ', ?) > 0" for _ in terms)
-        parameters = tuple(f" {term} " for term in terms)
+    if term_groups:
+        clauses: list[str] = []
+        parameters: list[str] = []
+        for group in term_groups:
+            if len(group) == 1:
+                clauses.append("instr(' ' || words || ' ', ?) > 0")
+                parameters.append(f" {group[0]} ")
+            else:
+                clauses.append("(" + " OR ".join("instr(' ' || words || ' ', ?) > 0" for _ in group) + ")")
+                parameters.extend(f" {term} " for term in group)
+        where = " AND ".join(clauses)
+        params: tuple[str, ...] = tuple(parameters)
     else:
-        where, parameters = "instr(body, ?) > 0", (literal,)
-    return [row[0] for row in db.execute(f"SELECT id FROM memory_search WHERE {where}", parameters)]
+        where, params = "instr(body, ?) > 0", (literal,)
+    return [row[0] for row in db.execute(f"SELECT id FROM memory_search WHERE {where}", params)]
 
 
-def _snippet(body: str, terms: tuple[str, ...], literal: str, length: int = 240) -> str:
-    if terms:
-        start = next((match.start() for match in _WORD.finditer(body)
-                      if _normalize(match.group()) in terms), 0)
+def _snippet(body: str, query_variants: set[str] | tuple[str, ...], literal: str, length: int = 240) -> str:
+    if query_variants:
+        start = next(
+            (pos for pos, raw in _iter_word_spans(body)
+             if any(variant in query_variants for group in _token_groups(raw) for variant in group)),
+            0,
+        )
     else:
         start = _normalize(body).find(literal)
+        if start < 0:
+            start = 0
     left = min(max(0, start - length // 4), max(0, len(body) - length))
     right = left + length
     return ("…" if left else "") + body[left:right] + ("…" if right < len(body) else "")
@@ -133,8 +185,10 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
     """Search one project's redacted projections in an ephemeral SQLite index."""
     if not query.strip() or len(query) > 512 or "\x00" in query:
         raise ValueError("Memory search requires 1–512 characters without NUL bytes")
-    literal = _normalize(query.strip())
-    terms = tuple(dict.fromkeys(_tokens(literal)))
+    stripped_query = query.strip()
+    literal = _normalize(stripped_query)
+    term_groups = tuple(dict.fromkeys(_token_groups(stripped_query)))
+    query_variants = {variant for group in term_groups for variant in group}
     documents = []
     for layer in WORKSPACE_MEMORY_LAYERS:
         for entry in redact_memory_entries(layers.get(layer, [])):
@@ -156,28 +210,33 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
             documents.append((layer, entry_id, provenance, source_ref, body,
                               entry.get("decision_status", "active")))
 
-    rows = [(index, " ".join(_tokens(f"{entry_id} {body}")), _normalize(f"{entry_id} {body}"))
-            for index, (_, entry_id, _, _, body, _) in enumerate(documents)]
+    doc_groups = [_token_groups(f"{entry_id} {body}") for _, entry_id, _, _, body, _ in documents]
+    rows = [
+        (index, " ".join(variant for group in groups for variant in group), _normalize(f"{entry_id} {body}"))
+        for index, ((_, entry_id, _, _, body, _), groups) in enumerate(zip(documents, doc_groups))
+    ]
     plain_query = not _FTS_OPERATOR.search(query) and all(char.isalnum() or char.isspace() for char in literal)
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("PRAGMA temp_store = MEMORY")
-        if terms and plain_query:
+        if term_groups and plain_query:
             try:
-                matches = _fts_matches(db, terms, rows)
+                matches = _fts_matches(db, term_groups, rows)
             except sqlite3.OperationalError as exc:
                 if str(exc) != "no such module: fts5":
                     raise
-                matches = _literal_matches(db, terms, literal, rows)
+                matches = _literal_matches(db, term_groups, literal, rows)
         else:
-            matches = _literal_matches(db, terms, literal, rows)
+            matches = _literal_matches(db, term_groups, literal, rows)
 
     results = []
     for index in matches:
         layer, entry_id, provenance, source_ref, body, decision_status = documents[index]
-        counts = Counter(rows[index][1].split())
-        rank = sum(counts[term] for term in terms) if terms else rows[index][2].count(literal)
+        if term_groups:
+            rank = sum(1 for group in doc_groups[index] if any(variant in query_variants for variant in group))
+        else:
+            rank = rows[index][2].count(literal)
         results.append(dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
-                            provenance=provenance, snippet=_snippet(body, terms, literal), advisory_rank=rank,
+                            provenance=provenance, snippet=_snippet(body, query_variants, literal), advisory_rank=rank,
                             decision_status=decision_status))
     return sorted(results, key=lambda row: (row.get("decision_status") == "inactive",
                                             -row["advisory_rank"], row["layer"], row["entry_id"]))

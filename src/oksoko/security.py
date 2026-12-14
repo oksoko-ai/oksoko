@@ -73,6 +73,61 @@ _JWT_PREFIX = re.compile(r"\beyJ")
 _JWT_RUN = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*")
 
 
+_TECHNICAL_TOKEN_COUNT_KEYS = frozenset({
+    "max_tokens",
+    "token_budget",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "context_tokens",
+    "input_tokens",
+    "output_tokens",
+    "cached_tokens",
+    "reasoning_tokens",
+    "token_count",
+    "token_limit",
+})
+_TECHNICAL_COUNT_VALUE = re.compile(r"^\d{1,10}$")
+_TECHNICAL_TOKENIZER_KEYS = frozenset({
+    "tokenize",
+    "tokenizer",
+})
+_TECHNICAL_TOKENIZER_VALUES = frozenset({
+    "ascii",
+    "unicode61",
+    "porter",
+    "trigram",
+    "bpe",
+    "wordpiece",
+    "sentencepiece",
+    "unigram",
+    "tiktoken",
+    "cl100k_base",
+    "o200k_base",
+    "p50k_base",
+    "p50k_edit",
+    "r50k_base",
+    "gpt2",
+})
+
+
+def _normalize_technical_key(key: str) -> str:
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip().strip("-")).replace("-", "_").lower()
+
+
+def _is_harmless_technical_kv(key: str, value: object) -> bool:
+    normalized = _normalize_technical_key(key)
+    if normalized in _TECHNICAL_TOKEN_COUNT_KEYS:
+        if type(value) is int:
+            return 0 <= value <= 9_999_999_999
+        if isinstance(value, str):
+            return bool(_TECHNICAL_COUNT_VALUE.fullmatch(value))
+        return False
+    if normalized in _TECHNICAL_TOKENIZER_KEYS:
+        return isinstance(value, str) and value.lower() in _TECHNICAL_TOKENIZER_VALUES
+    return False
+
+
 def _is_secret_assignment_key(key: str) -> bool:
     normalized = key.strip("-").replace("-", "_").lower()
     if not normalized:
@@ -265,6 +320,7 @@ def _redact_assignments(text: str) -> str:
             value = text[start:end]
             replacement = "[REDACTED]"
             finish = end
+            safe_to_exempt = closed
             position = max(end + closed, position)
         elif opening in ('"', "'"):
             delimiter = opening * 3 if text.startswith(opening * 3, start) else opening
@@ -273,6 +329,7 @@ def _redact_assignments(text: str) -> str:
             value = text[value_start:end]
             replacement = delimiter + "[REDACTED]" + (delimiter if closed else "")
             finish = end + (len(delimiter) if closed else 0)
+            safe_to_exempt = closed and len(delimiter) == 1
         else:
             canonical = _REDACTION_MARKER.match(text, start)
             if canonical is not None and _BARE_VALUE.match(text, canonical.end()) is None:
@@ -284,7 +341,10 @@ def _redact_assignments(text: str) -> str:
             finish = val.end()
             value = text[start:finish]
             replacement = "[REDACTED]"
-        if not _REDACTION_MARKER.fullmatch(value):
+            safe_to_exempt = True
+        if not _REDACTION_MARKER.fullmatch(value) and not (
+            safe_to_exempt and _is_harmless_technical_kv(match["key"], value)
+        ):
             chunks.extend((text[copied_to:start], replacement))
             copied_to = finish
         position = max(finish, position)
@@ -376,6 +436,8 @@ def _is_secret_field(key: str, value: object) -> bool:
     if type(value) is int and normalized in (
         "fencing_token", "new_fencing_token", "expected_fencing_token", "parent_fencing_token", "token_count",
     ):
+        return False
+    if _is_harmless_technical_kv(key, value):
         return False
     return (normalized in {"token", "cookie", "set_cookie", "account_key", "accountkey"}
             or normalized.endswith("_token") or normalized.endswith("_cookie")
