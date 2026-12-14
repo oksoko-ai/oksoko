@@ -26,6 +26,18 @@ MAX_RECORD_BYTES = 1_048_576
 OUTPUT_TRUNCATION_MARKER = "\n...[output truncated by Oksoko]\n"
 
 _terminal_report: ContextVar[dict[str, Any] | None] = ContextVar("terminal_report", default=None)
+_process_evidence: ContextVar[list[ProcessResult] | None] = ContextVar("process_evidence", default=None)
+
+
+@contextmanager
+def capture_process_evidence():
+    """Expose process results to the calling managed stage before adapter parsing."""
+    results: list[ProcessResult] = []
+    token = _process_evidence.set(results)
+    try:
+        yield results
+    finally:
+        _process_evidence.reset(token)
 
 
 @contextmanager
@@ -732,7 +744,7 @@ class ProcessRunner:
         # With exit code 0 this is evidence only for an explicit failure on stdout.
         diagnostic = None if timed_out or canceled or output_incomplete else stderr_classifier.result()
 
-        return ProcessResult(
+        result = ProcessResult(
             returncode=proc.returncode if proc.returncode is not None else -1,
             stdout=stdout,
             stderr=stderr,
@@ -753,3 +765,6 @@ class ProcessRunner:
             stderr_retry_after_seconds=diagnostic.retry_after_seconds if diagnostic else None,
             stderr_refresh_failed=bool(diagnostic and diagnostic.refresh_failed),
         )
+        if (evidence := _process_evidence.get()) is not None:
+            evidence[:] = [result]
+        return result

@@ -449,21 +449,37 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_explain.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                            help="Emit machine-readable JSON output")
 
-    council = sub.add_parser("council", help=_council_text("help"))
+    council_examples = (
+        '  oksoko council run "Review retry behavior" --members codex@gpt-5.4:highest,claude@sonnet:high --rounds 2\n'
+        "  oksoko council retry COUNCIL_ID\n"
+        "\nUse profile@model:highest to request the highest supported effort."
+        "\nOther effort values request an exact match."
+    )
+    council = sub.add_parser("council", help=_council_text("help"), epilog=council_examples,
+                             formatter_class=argparse.RawDescriptionHelpFormatter)
     council.json_failure = json_run_errors
     council_actions = council.add_subparsers(dest="action", required=True)
-    for action in ("run", "status", "show"):
-        command = council_actions.add_parser(action, help=_council_text(action))
+    for action in ("run", "status", "show", "retry"):
+        command = council_actions.add_parser(
+            action, help="Retry failed or skipped reviewers" if action == "retry" else _council_text(action),
+            description=("Retry failed or skipped reviews using the original brief, Git commit and round. "
+                         "Completed reports and held deliveries are preserved.") if action == "retry" else None,
+            epilog=council_examples if action == "run" else None,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+        )
         command.json_failure = json_run_errors
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=_council_text("json_help"))
         command.add_argument("--project", type=Path, default=argparse.SUPPRESS, help=_council_text("project_help"))
         if action == "run":
             command.add_argument("brief")
-            command.add_argument("--members", help=_council_text("members_help"))
-            command.add_argument("--chair", help=_council_text("chair_help"))
-            command.add_argument("--auditor", help=_council_text("auditor_help"))
+            selection_help = "Use profile, profile@model, or profile@model:effort."
+            command.add_argument("--members", help=f"{_council_text('members_help')} {selection_help}")
+            command.add_argument("--chair", help=f"{_council_text('chair_help')} {selection_help}")
+            command.add_argument("--auditor", help=f"{_council_text('auditor_help')} {selection_help}")
             command.add_argument("--fix", action="store_true", help=_council_text("fix_help"))
             command.add_argument("--timeout", type=int, help=_council_text("timeout_help"))
+            command.add_argument("--rounds", type=int, choices=(1, 2), default=1,
+                                 help="Review independently in one round, or add a second round with frozen reports")
         else:
             command.add_argument("id")
 
@@ -779,23 +795,47 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
     if args.action == "run":
         data = council.run(
             args.brief, members=[n.strip() for n in args.members.split(",")] if args.members is not None else None,
-            chair=args.chair, auditor=args.auditor, fix=args.fix, timeout=args.timeout,
+            chair=args.chair, auditor=args.auditor, fix=args.fix, timeout=args.timeout, rounds=args.rounds,
             on_start=None if args.json else lambda id: print(_council_text("started", id=id), file=sys.stderr, flush=True),
         )
+    elif args.action == "retry":
+        data = council.retry(args.id)
     else:
         data = council.read(args.id, show=args.action == "show")
 
     def display(summary):
+        def display_member(label, member):
+            selection = " ".join(
+                f"{key}(requested={values['requested'] or '—'}, sent={values['sent'] or '—'}, "
+                f"verified={values['verified']})"
+                for key in ("model", "effort") for values in (member[key],)
+            )
+            print(label, member["provider"], member["status"],
+                  f"({member['agent']}, {member['effective_quota_pool']})", selection)
+
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
         print(summary["directory"])
         print(_council_text("roles"), " / ".join(summary[key] or "—" for key in ("chair", "writer", "auditor")))
+        if summary.get("retry_status"):
+            print("Retry", summary["retry_status"])
+        if summary.get("synthesis_status") == "stale":
+            print("Synthesis is stale. The saved review inputs have changed.")
+        if summary.get("stop_code"):
+            print("Stop code", summary["stop_code"])
+        for role, member in summary.get("roles", {}).items():
+            if member is not None:
+                display_member(role.capitalize(), member)
+        for number, members in summary.get("round_members", {}).items():
+            for member in members:
+                display_member(f"Round {number}", member)
         for item in summary["skipped"]:
-            print(_council_text("skipped"), item["provider"], item["reason"])
+            code = f" [{item['code']}]" if "code" in item else ""
+            print(_council_text("skipped"), item["provider"] + code, item["reason"])
         if summary.get("reason"):
             print(summary["reason"])
         for item in summary["reviewers"]:
             print(_council_text("review"), item["provider"], item["task_id"])
-        for item in summary.get("reports", []):
+        for item in (*summary.get("reports", []), *summary.get("second_round_reports", [])):
             print(f"\n{item['provider']}\n{item['report']}")
         for key in ("findings", "audit"):
             if key in summary:
@@ -804,6 +844,8 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             print(shlex.join(["oksoko", "--project", str(project_path), "deliverables", "inspect", task_id]))
 
     _print_output(data, args.json, display)
+    if args.action == "retry":
+        return int(data["retry_status"] not in ("completed", "noop"))
     return int(args.action == "run" and data["status"] == "stopped")
 
 
@@ -1101,7 +1143,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
         read_only_observability = (
             args.command == "trace"
-            or (args.command == "council" and args.action != "run")
+            or (args.command == "council" and args.action in ("show", "status"))
             or (args.command == "deliverables" and args.action == "preview")
             or (args.command == "agents" and args.action == "fleet-preview")
             or (args.command == "handover" and args.plan)

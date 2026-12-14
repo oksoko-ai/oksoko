@@ -2581,6 +2581,7 @@ class OksokoEngine:
         is_canceled_fn=None,
         report_attribution: bool = False,
         solo_read_worker_only: bool = False,
+        stage_evidence: dict[str, Any] | None = None,
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core."""
         adapter = self.registry.get(provider)
@@ -2823,6 +2824,8 @@ class OksokoEngine:
             raise
         except Exception as exc:
             msg = f"Adapter execution fault (isolated): {type(exc).__name__}"
+            if stage_evidence is not None and isinstance(exc, OSError):
+                stage_evidence["execution_error"] = "timeout" if isinstance(exc, TimeoutError) else "spawn_error"
             self.store.append_event("adapter.fault_isolated", "oksoko.core",
                                     {"provider": provider, "error": msg})
             return RunResult(
@@ -3331,6 +3334,8 @@ class OksokoEngine:
         _independent_failover: Callable[[Callable[[set[str]], RoutingDecision], bool], RoutingDecision] | None = None,
         _council_stage: bool = False,
         _council_base_commit: str | None = None,
+        _council_selection: FleetMember | None = None,
+        _council_evidence: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR."""
         self.require_control_context()
@@ -3341,6 +3346,10 @@ class OksokoEngine:
         self.store.verify_director_lease(project.project_id, parent_session_id, parent_fencing_token)
         if _council_stage and spec.provider is None:
             raise PolicyViolationError("A council stage requires a named worker")
+        if _council_selection is not None and (
+            not _council_stage or _council_selection.profile != spec.provider or _patch_candidate is not None
+        ):
+            raise PolicyViolationError("Invalid council worker selection")
         council_write = _council_stage and spec.permission_scope == PermissionScope.WORKSPACE_WRITE
         if council_write:
             if not _council_base_commit:
@@ -3387,6 +3396,9 @@ class OksokoEngine:
         if _council_base_commit is not None:
             worker_execution_spec["base_commit"] = _council_base_commit
         model = effort = None
+        if _council_selection is not None:
+            model, effort = _council_selection.model, _council_selection.effort
+            worker_execution_spec.update(model=model, effort=effort)
         if _patch_candidate is not None:
             self._require_separate_checkout(project_root)
             model = _patch_candidate.member.model
@@ -3714,8 +3726,11 @@ class OksokoEngine:
                     requested_provider=spec.provider, worktree=worktree_handle, cancel_event=cancel_evt,
                     write_project=project_root if council_write else None,
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
-                    report_attribution=task_rec.parent_task_id is not None,
+                    report_attribution=task_rec.parent_task_id is not None or _council_stage,
+                    stage_evidence=_council_evidence,
                 )
+                if _council_evidence is not None:
+                    _council_evidence["result"] = res
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 quota_denied = res.error_kind == ErrorKind.QUOTA_EXHAUSTED
                 quota_after_result = _quota_after_result(res)
