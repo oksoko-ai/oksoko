@@ -1431,7 +1431,38 @@ class OksokoEngine:
     def search_memory(self, query: str, *, project_path: Path, workspace_id: str | None = None) -> list[dict]:
         project = self._memory_project("workspace", project_path, workspace_id)
         layers = {layer: self._list_memory(layer, project) for layer in WORKSPACE_MEMORY_LAYERS}
+        layers["workspace"] = self._private_memory.list_for_search("workspace", project.project_id) + [
+            entry for entry in layers["workspace"]
+            if entry.get("id") == "devam.md" or entry.get("id", "").startswith("checkpoint:")
+        ]
         return search_workspace_memory(project.project_id, layers, query)
+
+    def decision_history(self, *, project_path: Path, workspace_id: str | None = None,
+                         entry_id: str | None = None) -> list[dict]:
+        project = self._memory_project("workspace", project_path, workspace_id)
+        return redact_data(self._private_memory.history(project.project_id, entry_id))
+
+    def supersede_memory_decision(self, old_id: str, new_id: str, rationale: str, *,
+                                  project_path: Path, expected_old_version: str,
+                                  expected_new_version: str, workspace_id: str | None = None,
+                                  source: str = "owner", scope: str | None = None) -> dict:
+        project = self._memory_project("workspace", project_path, workspace_id)
+        self._check_editable_memory("workspace", old_id)
+        self._check_editable_memory("workspace", new_id)
+        return redact_data(self._private_memory.supersede(
+            project.project_id, old_id, new_id, rationale, expected_old_version=expected_old_version,
+            expected_new_version=expected_new_version, source=source, scope=scope,
+        ))
+
+    def reject_memory_decision(self, entry_id: str, rationale: str, *, project_path: Path,
+                               expected_version: str, workspace_id: str | None = None,
+                               source: str = "owner", scope: str | None = None) -> dict:
+        project = self._memory_project("workspace", project_path, workspace_id)
+        self._check_editable_memory("workspace", entry_id)
+        return redact_data(self._private_memory.reject(
+            project.project_id, entry_id, rationale, expected_version=expected_version,
+            source=source, scope=scope,
+        ))
 
     def list_memory_conflicts(self, *, project_path: Path, workspace_id: str | None = None,
                               status: str = "pending") -> list[dict]:
@@ -2904,7 +2935,8 @@ class OksokoEngine:
             layers.append(("personal", ""))
         parts = []
         for layer, scope in layers:
-            entries = redact_memory_entries(self._private_memory.list(layer, scope))
+            entries = (redact_memory_entries(self._private_memory.active_workspace_entries(scope))
+                       if layer == "workspace" else redact_memory_entries(self._private_memory.list(layer, scope)))
             if entries:
                 body = "\n".join(f"{entry['id']}: {entry['value']}" for entry in entries)
                 parts.append(frame_untrusted_memory(layer, body))

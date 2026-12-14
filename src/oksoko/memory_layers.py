@@ -56,6 +56,24 @@ CREATE TABLE IF NOT EXISTS memory_conflicts (
 _SCAN_SCHEMA = """
 CREATE TABLE IF NOT EXISTS memory_conflict_scans (project_id TEXT PRIMARY KEY)
 """
+# Keep lifecycle metadata out of entries: older Oksoko versions use positional
+# five-column INSERTs, and a sixth column would break those writers on rollback.
+_RELATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS decision_relations (
+    relation_id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    entry_id TEXT NOT NULL,
+    relation_type TEXT NOT NULL CHECK (relation_type IN ('superseded', 'rejected')),
+    target_id TEXT,
+    entry_version TEXT NOT NULL,
+    entry_value TEXT NOT NULL,
+    rationale TEXT NOT NULL,
+    source TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (project_id, entry_id, relation_type)
+)
+"""
 _WORD = re.compile(r"[^\W_]+")
 _FTS_OPERATOR = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b")
 
@@ -135,10 +153,11 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
             body = entry["value"] if "value" in entry else json.dumps(
                 {key: value for key, value in entry.items() if key != "id"}, ensure_ascii=False, sort_keys=True,
             )
-            documents.append((layer, entry_id, provenance, source_ref, body))
+            documents.append((layer, entry_id, provenance, source_ref, body,
+                              entry.get("decision_status", "active")))
 
     rows = [(index, " ".join(_tokens(f"{entry_id} {body}")), _normalize(f"{entry_id} {body}"))
-            for index, (_, entry_id, _, _, body) in enumerate(documents)]
+            for index, (_, entry_id, _, _, body, _) in enumerate(documents)]
     plain_query = not _FTS_OPERATOR.search(query) and all(char.isalnum() or char.isspace() for char in literal)
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("PRAGMA temp_store = MEMORY")
@@ -154,12 +173,14 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
 
     results = []
     for index in matches:
-        layer, entry_id, provenance, source_ref, body = documents[index]
+        layer, entry_id, provenance, source_ref, body, decision_status = documents[index]
         counts = Counter(rows[index][1].split())
         rank = sum(counts[term] for term in terms) if terms else rows[index][2].count(literal)
         results.append(dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
-                            provenance=provenance, snippet=_snippet(body, terms, literal), advisory_rank=rank))
-    return sorted(results, key=lambda row: (-row["advisory_rank"], row["layer"], row["entry_id"]))
+                            provenance=provenance, snippet=_snippet(body, terms, literal), advisory_rank=rank,
+                            decision_status=decision_status))
+    return sorted(results, key=lambda row: (row.get("decision_status") == "inactive",
+                                            -row["advisory_rank"], row["layer"], row["entry_id"]))
 
 
 def _describe_claim(entry: dict) -> tuple[str, str, set[str]]:
@@ -238,6 +259,137 @@ class PrivateMemoryStore:
             rows = (db.execute(query + " ORDER BY id", scope) if entry_id is None
                     else db.execute(query + " AND id = ?", (*scope, entry_id)))
             return [dict(row) for row in rows]
+
+    @staticmethod
+    def _decision_state(db: sqlite3.Connection, project_id: str) -> tuple[set[str], set[str]]:
+        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
+            return set(), set()
+        superseded = {row[0] for row in db.execute(
+            "SELECT entry_id FROM decision_relations WHERE project_id = ? AND relation_type = 'superseded'",
+            (project_id,),
+        )}
+        rejected = {row[0] for row in db.execute(
+            "SELECT entry_id FROM decision_relations WHERE project_id = ? AND relation_type = 'rejected'",
+            (project_id,),
+        )}
+        return superseded, rejected
+
+    def list_for_search(self, layer: str, workspace_id: str) -> list[dict]:
+        """Return searchable entries tagged with lifecycle state without changing their legacy shape."""
+        entries = self.list(layer, workspace_id)
+        if layer != "workspace" or not entries:
+            return entries
+        with self._database() as db:
+            if db is None:
+                return entries
+            superseded, rejected = self._decision_state(db, workspace_id)
+            return [{**entry, "decision_status": "inactive" if entry["id"] in superseded | rejected else "active"}
+                    for entry in entries]
+
+    def active_workspace_entries(self, project_id: str) -> list[dict]:
+        """List only decisions still active for agent prompt and handover context."""
+        with self._database() as db:
+            if db is None:
+                return []
+            superseded, rejected = self._decision_state(db, project_id)
+            return [entry for entry in self._workspace_entries(db, project_id)
+                    if entry["id"] not in superseded | rejected]
+
+    def history(self, project_id: str, entry_id: str | None = None) -> list[dict]:
+        """Return workspace text and lifecycle records for owner-authorized history views."""
+        with self._database() as db:
+            if db is None:
+                return []
+            query = ("SELECT id, value, version FROM entries WHERE layer = 'workspace' AND workspace_id = ?")
+            parameters: tuple = (project_id,)
+            if entry_id is not None:
+                query += " AND id = ?"
+                parameters += (entry_id,)
+            entries = [dict(row) for row in db.execute(query + " ORDER BY id", parameters)]
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
+                return [{**entry, "relations": []} for entry in entries]
+            for entry in entries:
+                entry["relations"] = [dict(row) for row in db.execute(
+                    "SELECT relation_type, target_id, entry_version, entry_value, rationale, source, scope, created_at "
+                    "FROM decision_relations WHERE project_id = ? AND entry_id = ? ORDER BY created_at",
+                    (project_id, entry["id"]),
+                )]
+                if entry["relations"]:
+                    entry["value"] = entry["relations"][0]["entry_value"]
+                entry["decision_status"] = "inactive" if entry["relations"] else "active"
+            return entries
+
+    def supersede(self, project_id: str, old_id: str, new_id: str, rationale: str, *,
+                  expected_old_version: str, expected_new_version: str,
+                  source: str = "owner", scope: str | None = None) -> dict:
+        """Record an explicit owner decision while preserving both entry rows."""
+        if old_id == new_id:
+            raise ValueError("A decision cannot supersede itself")
+        if not rationale.strip() or not source.strip():
+            raise ValueError("Decision rationale and source are required")
+        with self._database(write=True) as db:
+            db.execute(_RELATION_SCHEMA)
+            old = db.execute("SELECT version, value FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ?",
+                             (project_id, old_id)).fetchone()
+            new = db.execute("SELECT version FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ?",
+                             (project_id, new_id)).fetchone()
+            if old is None or new is None:
+                raise KeyError("Decision target is missing or ambiguous in this workspace")
+            if old["version"] != expected_old_version or new["version"] != expected_new_version:
+                raise MemoryConflictError("Memory entries changed since they were reviewed")
+            if db.execute("SELECT 1 FROM decision_relations WHERE project_id = ? AND entry_id = ? "
+                          "AND relation_type IN ('superseded', 'rejected')", (project_id, old_id)).fetchone():
+                raise MemoryConflictError("Decision is already inactive")
+            if db.execute("SELECT 1 FROM decision_relations WHERE project_id = ? AND entry_id = ? "
+                          "AND relation_type = 'rejected'", (project_id, new_id)).fetchone():
+                raise MemoryConflictError("A rejected decision cannot supersede another decision")
+            # Relations point from the newer decision to its predecessor for cycle checks.
+            seen = set()
+            frontier = [old_id]
+            while frontier:
+                current = frontier.pop()
+                if current == new_id:
+                    raise ValueError("Decision supersession would create a cycle")
+                if current in seen:
+                    continue
+                seen.add(current)
+                frontier.extend(row[0] for row in db.execute(
+                    "SELECT entry_id FROM decision_relations WHERE project_id = ? "
+                    "AND relation_type = 'superseded' AND target_id = ?", (project_id, current),
+                ))
+            relation = {"relation_id": uuid4().hex, "project_id": project_id, "entry_id": old_id,
+                        "relation_type": "superseded", "target_id": new_id, "entry_version": old["version"],
+                        "entry_value": old["value"],
+                        "rationale": rationale, "source": source, "scope": scope or project_id,
+                        "created_at": utc_now_iso()}
+            db.execute("INSERT INTO decision_relations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       tuple(relation.values()))
+            return relation
+
+    def reject(self, project_id: str, entry_id: str, rationale: str, *, expected_version: str,
+               source: str = "owner", scope: str | None = None) -> dict:
+        """Mark a decision rejected without deleting its text or provenance."""
+        if not rationale.strip() or not source.strip():
+            raise ValueError("Decision rationale and source are required")
+        with self._database(write=True) as db:
+            db.execute(_RELATION_SCHEMA)
+            entry = db.execute("SELECT version, value FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ?",
+                               (project_id, entry_id)).fetchone()
+            if entry is None:
+                raise KeyError("Decision target is missing or ambiguous in this workspace")
+            if entry["version"] != expected_version:
+                raise MemoryConflictError("Memory entry changed since it was reviewed")
+            if db.execute("SELECT 1 FROM decision_relations WHERE project_id = ? AND entry_id = ?",
+                          (project_id, entry_id)).fetchone():
+                raise MemoryConflictError("Decision already has a lifecycle action")
+            relation = {"relation_id": uuid4().hex, "project_id": project_id, "entry_id": entry_id,
+                        "relation_type": "rejected", "target_id": None, "entry_version": entry["version"],
+                        "entry_value": entry["value"],
+                        "rationale": rationale, "source": source, "scope": scope or project_id,
+                        "created_at": utc_now_iso()}
+            db.execute("INSERT INTO decision_relations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       tuple(relation.values()))
+            return relation
 
     def set(self, layer: str, workspace_id: str, entry_id: str, value: str,
             *, expected_version: str | None) -> dict:
@@ -371,7 +523,7 @@ class PrivateMemoryStore:
             if row["status"] != "pending":
                 raise MemoryConflictError("Memory conflict has already been reviewed")
             if action in ("keep_left", "keep_right"):
-                self._keep_one(db, project_id, row, action)
+                self._validate_kept_entries(db, project_id, row)
             status = "dismissed" if action == "dismiss" else "resolved"
             reviewed_at = utc_now_iso()
             db.execute(
@@ -383,16 +535,11 @@ class PrivateMemoryStore:
                     "reviewed_at": reviewed_at, "stale": False}
 
     @staticmethod
-    def _keep_one(db: sqlite3.Connection, project_id: str, row: sqlite3.Row, action: str) -> None:
-        keep, remove = ("left", "right") if action == "keep_left" else ("right", "left")
-        result = db.execute(
-            """
-            DELETE FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ? AND version = ?
-            AND EXISTS (SELECT 1 FROM entries WHERE layer = 'workspace' AND workspace_id = ?
-                        AND id = ? AND version = ?)
-            """,
-            (project_id, row[f"{remove}_id"], row[f"{remove}_version"],
-             project_id, row[f"{keep}_id"], row[f"{keep}_version"]),
-        )
-        if result.rowcount != 1:
-            raise MemoryConflictError("Memory entries changed since this conflict was queued")
+    def _validate_kept_entries(db: sqlite3.Connection, project_id: str, row: sqlite3.Row) -> None:
+        for side in ("left", "right"):
+            current = db.execute(
+                "SELECT version FROM entries WHERE layer = 'workspace' AND workspace_id = ? AND id = ?",
+                (project_id, row[f"{side}_id"]),
+            ).fetchone()
+            if current is None or current["version"] != row[f"{side}_version"]:
+                raise MemoryConflictError("Memory entries changed since this conflict was queued")

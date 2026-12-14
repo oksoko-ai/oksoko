@@ -196,8 +196,20 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     resolve = memory_commands.add_parser("resolve", help="Review a queued workspace memory conflict")
     resolve.add_argument("conflict_id")
     resolve.add_argument("--action", required=True, choices=MEMORY_REVIEW_ACTIONS,
-                         help="Keep one side and delete the other, keep both, or dismiss the conflict")
-    for command in (search, conflicts, resolve):
+                         help="Keep one side, keep both, or dismiss the conflict without deleting either entry")
+    history = memory_commands.add_parser("history", help="View workspace decision lifecycle history")
+    history.add_argument("entry_id", nargs="?")
+    supersede = memory_commands.add_parser("supersede", help="Record that a newer decision supersedes an older one")
+    supersede.add_argument("old_entry_id")
+    supersede.add_argument("new_entry_id")
+    supersede.add_argument("--rationale", required=True)
+    supersede.add_argument("--expected-old-version", required=True)
+    supersede.add_argument("--expected-new-version", required=True)
+    reject = memory_commands.add_parser("reject", help="Record an owner rejection without deleting the decision")
+    reject.add_argument("entry_id")
+    reject.add_argument("--rationale", required=True)
+    reject.add_argument("--expected-version", required=True)
+    for command in (search, conflicts, resolve, history, supersede, reject):
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     # init
@@ -1123,6 +1135,23 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         if args.command == "memory":
             if args.memory_action == "search":
                 _print_output({"results": eng.search_memory(args.query, project_path=project_path)}, args.json)
+                return 0
+            if args.memory_action == "history":
+                _print_output({"entries": eng.decision_history(project_path=project_path, entry_id=args.entry_id)}, args.json)
+                return 0
+            if args.memory_action == "supersede":
+                result = eng.supersede_memory_decision(
+                    args.old_entry_id, args.new_entry_id, args.rationale, project_path=project_path,
+                    expected_old_version=args.expected_old_version, expected_new_version=args.expected_new_version,
+                )
+                _print_output(result, args.json)
+                return 0
+            if args.memory_action == "reject":
+                result = eng.reject_memory_decision(
+                    args.entry_id, args.rationale, project_path=project_path,
+                    expected_version=args.expected_version,
+                )
+                _print_output(result, args.json)
                 return 0
             if args.memory_action == "conflicts":
                 _print_output({"conflicts": eng.list_memory_conflicts(project_path=project_path, status=args.status)},
