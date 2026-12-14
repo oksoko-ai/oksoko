@@ -237,7 +237,11 @@ def _audit_packets(intro, text, budget):
 def _audit_decisions(output, expected, *, delivery_id, excerpt, start, end, total, packet_index):
     """Parse structured JSON-lines audit judgments and verify delivery ID + diff evidence."""
     valid_decisions = ("verified", "unresolved", "no_relevant_change")
-    range_cues = (f"{start}-{end}", f"character {start} of {total}", f"packet {packet_index}")
+    exact_diff_lines = {
+        ln.strip() for ln in excerpt.splitlines()
+        if ln.startswith(("+", "-", "@@", "diff --git ", "--- ", "+++ ")) and len(ln.strip()) >= 4
+    }
+    exact_range_tokens = {f"{start}-{end}", f"excerpt {start}-{end}"}
     parsed: dict[str, dict[str, Any]] = {}
     conflicted: set[str] = set()
     for line in output.splitlines():
@@ -265,10 +269,10 @@ def _audit_decisions(output, expected, *, delivery_id, excerpt, start, end, tota
         if len(ev) < 4:
             continue
         if decision in ("verified", "unresolved"):
-            if ev not in excerpt:
+            if ev not in exact_diff_lines:
                 continue
         else:
-            if not any(cue in ev for cue in range_cues):
+            if ev not in exact_range_tokens:
                 continue
         record = {"decision": decision, "delivery_id": item_delivery, "evidence": ev, "packet": packet_index}
         if key in parsed and parsed[key] != record:

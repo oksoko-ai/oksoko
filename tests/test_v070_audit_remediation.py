@@ -136,6 +136,24 @@ class AuditRemediationCouncilTests(CouncilCommandCase):
                 })
                 for fid in ("alpha:F-01", "beta:F-01")
             ),
+            lambda p: "\n".join(
+                _json.dumps({
+                    "id": fid,
+                    "decision": "no_relevant_change",
+                    "delivery_id": _re.search(r"Delivery ID: ([^\s.]+)\.", p).group(1),
+                    "evidence": "packet 1",
+                })
+                for fid in ("alpha:F-01", "beta:F-01")
+            ),
+            lambda p: "\n".join(
+                _json.dumps({
+                    "id": fid,
+                    "decision": "no_relevant_change",
+                    "delivery_id": _re.search(r"Delivery ID: ([^\s.]+)\.", p).group(1),
+                    "evidence": "excerpt 10-1429",
+                })
+                for fid in ("alpha:F-01", "beta:F-01")
+            ),
         ):
             result = FindingTests.simulate(self, reports, fix=True, audit_output=bad_audit)
             self.assertEqual(result["status"], "stopped")

@@ -48,7 +48,11 @@ class FindingTests(CouncilCommandCase):
                     )
                     import html as _html
                     excerpt = _html.unescape(patch_match.group(1)) if patch_match else ""
-                    snippet = next((ln for ln in excerpt.splitlines() if len(ln.strip()) >= 4), "")
+                    snippet = next(
+                        (ln.strip() for ln in excerpt.splitlines()
+                         if ln.startswith(("+", "-", "@@", "diff --git ", "--- ", "+++ ")) and len(ln.strip()) >= 4),
+                        "",
+                    )
                     if snippet:
                         output = "\n".join(
                             json.dumps({"id": fid, "decision": "verified", "delivery_id": delivery_id, "evidence": snippet})
