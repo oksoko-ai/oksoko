@@ -1,5 +1,19 @@
 # Oksoko Usage Guide
 
+## Checking results in v0.7.1
+
+```bash
+oksoko task-status TASK_ID
+oksoko council status COUNCIL_ID --strict --json
+oksoko council show COUNCIL_ID
+oksoko council retry COUNCIL_ID
+oksoko quota history COUNCIL_ID
+```
+
+Use the actual `tsk-…` identifier or the original idempotency key in the registered project. For a council, inspect `outcome` to distinguish execution, requested and reporting members, evidence delivery, decisions and audit. Default command exit codes still describe execution. For example, a completed run with unresolved decisions returns 0, a stopped run returns 1, and `--strict` on an otherwise successful but incomplete result returns 3. A fix awaiting review still needs owner approval. A retry can leave synthesis stale.
+
+Large frozen reports travel in indexed, digest-bound parts. A reviewer must evaluate the supplied part. Missing evaluation, changed input or an uncertain launch can require manual review. Treat dissent and changed opinions as review records. Only a valid source-qualified chair disposition can authorize inclusion in a proposed fix. For a changed project directory, confirm the original path and restore the expected folder or separately register a new reviewed copy. Global diagnostics do not rebind it.
+
 ## 1. Diagnostics & Discovery
 
 Run `oksoko setup check` to report the platform, Python version, and local
@@ -458,7 +472,7 @@ oksoko council show ID --project /path/to/project
 oksoko council retry ID --project /path/to/project
 ```
 
-Use `profile`, `profile@model`, or `profile@model:effort` in `--members`, `--chair`, and `--auditor` (`:highest` requests the highest supported effort; explicit effort values fail pre-launch if unsupported). Per-run selections do not modify persistent global or profile config. `council status ID --json` records requested, sent, and runtime-verified model/effort (`UNKNOWN` when unverified), deduplicated quota pools, lossless finding tracking (`finding_tracking`, `missing_findings`, `unresolved_loss`), and distinct failure codes (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`). Use `oksoko council retry ID` to re-run only failed or skipped reviewers while preserving completed reports and invalidating stale synthesis. To diagnose why a profile was skipped or failed, combine `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30`, and `oksoko trace TASK_ID --json`.
+Use `profile`, `profile@model`, or `profile@model:effort` in `--members`, `--chair`, and `--auditor` (`:highest` requests the highest supported effort; explicit effort values fail pre-launch if unsupported). Per-run selections do not modify persistent global or profile config. `council status ID --json` records requested, planned, sent, and runtime-verified model/effort (`UNKNOWN` when unverified), deduplicated quota pools, source-qualified finding tracking (`finding_tracking`, `missing_findings`, `unresolved_loss`), and distinct failure codes (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`). Use `oksoko council retry ID` to re-run only failed or skipped reviewers while preserving completed reports and invalidating stale synthesis. To diagnose why a profile was skipped or failed, combine `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30`, and `oksoko trace TASK_ID --json`.
 
 By default, every automatically routable project agent with fresh capacity above its reserve reviews the brief. Use `--members` to name reviewers explicitly, including an explicit-selection agent. Named agents still pass the project's allowlist, quota, billing and provider checks. Each task stays with its assigned agent. The summary records skipped agents and their reasons. Synthesis requires reports from at least two distinct agent families with separate quota pools. The chair can be a reviewer. If you omit `--chair`, the first reviewer able to synthesize the reports produces numbered findings with severity.
 

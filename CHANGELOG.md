@@ -2,6 +2,10 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.1]
+
+Local release candidate for reliability and documentation. Adds project-scoped quota history, explicit council completeness and strict validation, indexed second-round review, provider diagnostics, task-ID lookup and bilingual installation guidance. Panel design and quota visualization are deferred to v0.8.0.
+
 ## [0.7.0]
 
 Reliability and continuity release. Multiple agent profiles implemented the changes in isolated slices; an independent auditor profile that contributed no code audited the combined candidate.

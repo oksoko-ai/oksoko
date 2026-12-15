@@ -5,6 +5,21 @@ participate in managed failover. Eligibility requires project authorization,
 billing evidence, capacity, a valid lease, and safe replay. Antigravity also
 requires its usage and credit checks and an isolated Git worktree.
 
+## Quota history in v0.7.1
+
+Run these commands from a registered project. Replace each ID with the one printed by Oksoko. The workflow command uses a local job ID.
+
+```bash
+oksoko quota history
+oksoko --json quota history TASK_ID
+oksoko --json quota history COUNCIL_ID
+oksoko --json work status JOB_ID --quota-history
+```
+
+The first command shows the latest 100 project attempts. Each adapter invocation has a separate local SQLite record, including retries, council stages and tournament evaluations. Native probes use account limit metadata, passive status-line telemetry or usage information. An unsupported adapter has no percentage readings. History queries do not launch an agent. A measurement failure does not authorize a blocked call. A hard stop can leave an open record with a missing end observation.
+
+Inspect `attempts` for task, parent, profile, provider, pool, UTC times, source, freshness limits and reset boundaries. `pools` compares the outer observations across related attempts without adding overlapping deltas. The 5-hour, 7-day and 30-day windows remain separate. A drop from 90% to 85% means `delta_pp=-5` and `decrease_pp=5`. Concurrent use can contribute. No cost or savings estimate is implied. Missing, stale, ambiguous or reset readings and account or pool changes can suppress a comparison. Consult `signals`. History starts when the version collecting these observations is used.
+
 ## 1. Honest Quota Normalization
 
 Providers use different usage models (`QuotaModelType`: `subscription`, `short_window`, `weekly_monthly`, `model_based`, `shared_pool`, `api_budget`, `token_based`, `local_capacity`, `unknown`). Oksoko normalizes observed windows into `QuotaSnapshot` records containing:
