@@ -204,6 +204,22 @@ CREATE TABLE IF NOT EXISTS worker_reports (
 )
 """
 
+_QUOTA_HISTORY_SQL = """
+CREATE TABLE IF NOT EXISTS quota_history (
+    attempt_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    parent_task_id TEXT,
+    profile_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    quota_pool TEXT,
+    started_at TEXT NOT NULL,
+    before_json TEXT,
+    finished_at TEXT,
+    after_json TEXT,
+    outcome TEXT NOT NULL DEFAULT 'running'
+)
+"""
+
 SCHEMA_SQL = """
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -708,6 +724,8 @@ class StateStore:
                     conn.execute(_CONTINUITY_INDEX_SQL)
                 if not self._read_only and not self._has_worker_reports(conn):
                     conn.execute(_WORKER_REPORTS_SQL)
+                if not self._read_only:
+                    conn.execute(_QUOTA_HISTORY_SQL)
                 return
             # The preceding schema has all the required read fields except the opt-in, which defaults off.
             if self._immutable and version == 6:
@@ -729,6 +747,7 @@ class StateStore:
                     conn.execute(_CONTINUITY_RECEIPTS_SQL)
                     conn.execute(_CONTINUITY_INDEX_SQL)
                     conn.execute(_WORKER_REPORTS_SQL)
+                    conn.execute(_QUOTA_HISTORY_SQL)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -783,6 +802,7 @@ class StateStore:
                 conn.execute(_CONTINUITY_RECEIPTS_SQL)
                 conn.execute(_CONTINUITY_INDEX_SQL)
                 conn.execute(_WORKER_REPORTS_SQL)
+                conn.execute(_QUOTA_HISTORY_SQL)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -4402,6 +4422,109 @@ class StateStore:
                 snapshot = candidate
             self._write_quota_snapshot(tx, snapshot)
         return snapshot
+
+    def record_quota_measurement(
+        self, attempt_id: str, *, task_id: str, parent_task_id: str | None, profile_id: str,
+        provider: str, quota_pool: str | None, before: QuotaSnapshot | None, started_at: str,
+    ) -> None:
+        """Create one durable pre-call measurement without retaining raw provider output."""
+        if self._read_only:
+            return
+        from oksoko.quota_history import quota_evidence
+        evidence = quota_evidence(before)
+        with self.transaction(busy_timeout_ms=500) as tx:
+            binding = tx.execute(
+                """SELECT t.task_id, t.parent_task_id FROM attempts a
+                   JOIN tasks t ON t.task_id = a.task_id WHERE a.attempt_id = ?""", (attempt_id,),
+            ).fetchone()
+            if binding:
+                task_id, parent_task_id = binding["task_id"], binding["parent_task_id"]
+            tx.execute(
+                """INSERT OR IGNORE INTO quota_history
+                   (attempt_id, task_id, parent_task_id, profile_id, provider, quota_pool,
+                    started_at, before_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (attempt_id, task_id, parent_task_id, profile_id, provider, quota_pool, started_at,
+                 json.dumps(evidence, sort_keys=True, separators=(",", ":")) if evidence else None),
+            )
+
+    def finish_quota_measurement(
+        self, attempt_id: str, *, after: QuotaSnapshot | None, outcome: str, finished_at: str,
+    ) -> None:
+        """Finish a measurement; a crash leaves an explicit pending row."""
+        if self._read_only:
+            return
+        from oksoko.quota_history import quota_evidence
+        allowed = {"succeeded", "failed", "canceled", "exception", "interrupted"}
+        outcome = outcome if outcome in allowed else "failed"
+        evidence = quota_evidence(after)
+        with self.transaction(busy_timeout_ms=500) as tx:
+            tx.execute(
+                """UPDATE quota_history SET finished_at = ?, after_json = ?, outcome = ?
+                   WHERE attempt_id = ? AND outcome = 'running'""",
+                (finished_at, json.dumps(evidence, sort_keys=True, separators=(",", ":")) if evidence else None,
+                 outcome, attempt_id),
+            )
+
+    def list_quota_measurements(
+        self, *, task_id: str | None = None, parent_task_id: str | None = None,
+        attempt_id: str | None = None, limit: int = 1000,
+        project_id: str | None = None, root_task_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return safe per-attempt measurements, newest first."""
+        if not 0 <= limit <= 10000:
+            raise ValueError("limit must be between 0 and 10000")
+        with closing(self._connect()) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_history'").fetchone():
+                return []
+            clauses, params = [], []
+            if project_id is not None:
+                clauses.append("task_id IN (SELECT task_id FROM tasks WHERE project_id = ?)")
+                params.append(project_id)
+            if root_task_id is not None:
+                clauses.append("(task_id = ? OR parent_task_id = ?)")
+                params.extend((root_task_id, root_task_id))
+            for column, value in (("task_id", task_id), ("parent_task_id", parent_task_id),
+                                  ("attempt_id", attempt_id)):
+                if value is not None:
+                    clauses.append(f"{column} = ?")
+                    params.append(value)
+            where = " WHERE " + " AND ".join(clauses) if clauses else ""
+            rows = conn.execute(
+                "SELECT * FROM quota_history" + where + " ORDER BY started_at DESC, attempt_id LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+        from oksoko.quota_history import compare_snapshots
+        result = []
+        for row in rows:
+            item = dict(row)
+            for name in ("before_json", "after_json"):
+                raw = item.pop(name)
+                item[name.removesuffix("_json")] = json.loads(raw) if raw else None
+            item["comparison"] = compare_snapshots(
+                item["before"], item["after"], started=parse_iso(item["started_at"]),
+                now=parse_iso(item["finished_at"]) or parse_iso(item["started_at"]),
+            )
+            if item["outcome"] == "running":
+                item["comparison"]["signals"].append("incomplete_interrupted_or_in_flight")
+            result.append(item)
+        return result
+
+    def prune_quota_measurements(self, *, keep: int = 10000) -> int:
+        """Retain only the newest rows; the delete is serialized with other writers."""
+        if self._read_only:
+            return 0
+        if keep < 0:
+            raise ValueError("keep must be non-negative")
+        with self.transaction() as tx:
+            if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_history'").fetchone():
+                return 0
+            before = tx.total_changes
+            tx.execute(
+                """DELETE FROM quota_history WHERE attempt_id IN (
+                       SELECT attempt_id FROM quota_history ORDER BY started_at DESC, attempt_id
+                       LIMIT -1 OFFSET ?)""", (keep,),
+            )
+            return tx.total_changes - before
 
     def recover_runtime_quota_pool(
         self, provider: str, pool: str, registered_pools: dict[str, str],

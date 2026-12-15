@@ -2734,21 +2734,75 @@ class OksokoEngine:
             check_readonly = worktree is not None and req.permission_scope != PermissionScope.WORKSPACE_WRITE
             before = worktree_contents(worktree) if check_readonly else None
             capture_report = report_attribution and isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
-            with capture_terminal_report(capture_report) as report:
-                result = adapter.execute(
-                    replace(
-                        req,
-                        billing_check=check_current_billing,
-                        isolated_worktree=worktree.worktree_path if worktree else None,
-                        quota_check=check_current_quota if native_admission else None,
-                        project_root=current_project_root,
-                        expected_state_roots=self._expected_state_roots(),
+            # Runtime quota history is advisory telemetry. Probe and persistence failures
+            # must never gate or fail the actual adapter call.
+            def runtime_quota_probe():
+                # Only built-in metadata probes can be invoked here. Never launch
+                # a third-party plugin, fallback model or a nested managed task.
+                from oksoko.adapters.fake import FakeAdapter
+
+                try:
+                    if type(adapter) is AgyAdapter:
+                        snap = self.registry.safe_probe_quota(provider, model=req.model or self.config.agy_model)
+                    elif type(adapter) in (ClaudeAdapter, CodexAdapter, FakeAdapter):
+                        snap = self.registry.safe_probe_quota(provider)
+                    else:
+                        return None
+                    observations = {name: value for name, value in self.store.list_quota_snapshots().items()
+                                    if name in current_project.allowed_providers}
+                    observations[provider] = snap
+                    aliases = quota_pool_aliases(observations, self._quota_pools_map(),
+                                                 datetime.now(timezone.utc), self._agent_families_map())
+                    pool = snap.effective_quota_pool
+                    return replace(snap, quota_pool=aliases.get(pool, pool))
+                except Exception as exc:
+                    _LOG.debug("Quota observation unavailable (%s)", type(exc).__name__)
+                return None
+
+            quota_before = runtime_quota_probe()
+            try:
+                profile = self.registry.get_profile(provider)
+                self.store.record_quota_measurement(
+                    attempt_id, task_id="", parent_task_id=None,
+                    profile_id=profile.profile_id if profile else provider,
+                    provider=profile.provider if profile else provider,
+                    quota_pool=quota_before.effective_quota_pool if quota_before else (
+                        profile.effective_quota_pool if profile else None
                     ),
-                    runner,
-                    on_start=None if in_process else record_pid,
-                    cancel_event=cancel_event,
-                    is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
+                    before=quota_before, started_at=utc_now_iso(),
                 )
+            except Exception as exc:
+                _LOG.debug("Runtime quota start persistence failed (%s)", type(exc).__name__)
+            measurement_outcome = "exception"
+            with capture_terminal_report(capture_report) as report:
+                try:
+                    result = adapter.execute(
+                        replace(
+                            req,
+                            billing_check=check_current_billing,
+                            isolated_worktree=worktree.worktree_path if worktree else None,
+                            quota_check=check_current_quota if native_admission else None,
+                            project_root=current_project_root,
+                            expected_state_roots=self._expected_state_roots(),
+                        ),
+                        runner,
+                        on_start=None if in_process else record_pid,
+                        cancel_event=cancel_event,
+                        is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
+                    )
+                    measurement_outcome = ("succeeded" if result.ok else
+                                           "canceled" if result.error_kind == ErrorKind.CANCELED else "failed")
+                except TaskCanceledError:
+                    measurement_outcome = "canceled"
+                    raise
+                finally:
+                    quota_after = runtime_quota_probe()
+                    try:
+                        self.store.finish_quota_measurement(
+                            attempt_id, after=quota_after, outcome=measurement_outcome, finished_at=utc_now_iso(),
+                        )
+                    except Exception as exc:
+                        _LOG.debug("Runtime quota finish persistence failed (%s)", type(exc).__name__)
             # Adapter messages can contain arbitrary CLI output, even on admission denial.
             if not result.ok and result.raw_metadata.get("admission_denied") is True:
                 result = _sanitize_prelaunch_failure(result)
