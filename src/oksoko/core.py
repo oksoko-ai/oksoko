@@ -30,7 +30,7 @@ from oksoko.acceptance import (
 )
 from oksoko.adapters.base import (
     ADAPTER_CONTRACT_VERSION, AdapterCapabilities, AdapterDiscovery, AdapterManifest, BaseAdapter, RunRequest,
-    RunResult, classified_error_message, curated_prelaunch_diagnostic,
+    RunResult, classified_error_message, curated_prelaunch_diagnostic, default_task_timeouts,
 )
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.claude import ClaudeAdapter
@@ -3510,6 +3510,8 @@ class OksokoEngine:
                 raise TaskAdmissionError("External job already has a managed task")
             if existing_w is not None and requires_original_prompt(existing_w):
                 raise PolicyViolationError(_PROMPT_REVIEW)
+            if existing_w and "idle_timeout_seconds" in (existing_w.execution_spec or {}):
+                worker_execution_spec["idle_timeout_seconds"] = existing_w.execution_spec["idle_timeout_seconds"]
             if existing_w is not None and (
                 existing_w.role != Role.WORKER or existing_w.parent_task_id != parent_task_id
                 or existing_w.description != redact_secrets(spec.description)
@@ -3643,7 +3645,14 @@ class OksokoEngine:
 
         worker_timeout = spec.timeout_seconds
         if worker_timeout is None:
-            worker_timeout = existing_w.timeout_seconds if existing_w else self.config.default_timeout_seconds
+            if existing_w:
+                worker_timeout = existing_w.timeout_seconds
+            else:
+                worker_timeout, idle_timeout = default_task_timeouts(
+                    spec.permission_scope, effort, self.config.default_timeout_seconds,
+                )
+                if idle_timeout is not None:
+                    worker_execution_spec["idle_timeout_seconds"] = idle_timeout
         validate_task_timeout(worker_timeout)
 
         worker_limit = self.config.max_parallel_workers
@@ -3778,6 +3787,7 @@ class OksokoEngine:
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
                     timeout_seconds=task_rec.timeout_seconds,
+                    idle_timeout_seconds=(task_rec.execution_spec or {}).get("idle_timeout_seconds"),
                     model=self._resolve_attempt_model(current_provider, model),
                     effort=effort,
                     log_name=f"{task_rec.task_id}-att{attempt_num}-{current_provider}",
@@ -4739,8 +4749,18 @@ class OksokoEngine:
                     raise
             return session
 
+        if timeout_source := existing_task or _rerun_source:
+            if "idle_timeout_seconds" in (timeout_source.execution_spec or {}):
+                execution_spec["idle_timeout_seconds"] = timeout_source.execution_spec["idle_timeout_seconds"]
         if timeout_seconds is None:
-            timeout_seconds = existing_task.timeout_seconds if existing_task else self.config.default_timeout_seconds
+            if existing_task:
+                timeout_seconds = existing_task.timeout_seconds
+            else:
+                timeout_seconds, idle_timeout = default_task_timeouts(
+                    self._director_scope(resolved_mode, permission_scope), effort, self.config.default_timeout_seconds,
+                )
+                if idle_timeout is not None:
+                    execution_spec["idle_timeout_seconds"] = idle_timeout
         validate_task_timeout(timeout_seconds)
 
         def create_director_task(session: SessionRecord) -> tuple[TaskRecord, bool]:
@@ -5258,6 +5278,7 @@ class OksokoEngine:
                     working_dir=director_cwd,
                     permission_scope=director_scope,
                     timeout_seconds=task_rec.timeout_seconds,
+                    idle_timeout_seconds=(task_rec.execution_spec or {}).get("idle_timeout_seconds"),
                     model=self._resolve_attempt_model(current_provider, model),
                     effort=effort,
                     allow_paid_api_fallback=effective_paid_fallback,

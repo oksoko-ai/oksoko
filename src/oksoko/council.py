@@ -458,6 +458,7 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
     records = summary.get("finding_tracking", {})
     delivered = (bool(records) and summary.get("synthesis_status") == "valid"
                  and not summary.get("incomplete_reports")
+                 and summary.get("round_2_complete", True)
                  and all(row.get("delivered") for row in records.values()))
     decisions = (delivered and summary.get("unresolved_loss") is False
                  and all(row.get("disposition") in ("accepted", "merged", "rejected")
@@ -642,7 +643,7 @@ class Council:
         }
         if "round" in member:
             entry["round"] = member["round"]
-        for key in ("error_kind", "replay_blocked_reason"):
+        for key in ("error_kind", "replay_blocked_reason", "process_diagnostics"):
             if result.get(key):
                 entry[key] = result[key]
         if result.get("replay_blocked_reason"):
@@ -708,6 +709,11 @@ class Council:
         result["code"] = _failure_code(result, raw, process, evidence, attempt, output)
         if result["code"] is None and OUTPUT_TRUNCATION_MARKER.strip() in raw_output:
             result["code"] = "truncated_output"
+        if result["code"] in ("timeout", "cancelled"):
+            details = getattr(process, "diagnostics", None)
+            diagnostic = details.message() if details else result["code"]
+            if details:
+                result["process_diagnostics"] = details.to_dict()
         if result["code"]:
             parse_error = raw.raw_metadata.get("parse_error") if raw else None
             result["diagnostic"] = _diagnostic(diagnostic or parse_error or result.get("error_message") or "")

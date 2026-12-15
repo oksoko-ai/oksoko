@@ -1632,24 +1632,27 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     timeout_seconds=args.timeout,
                 ))
 
-            outcome = eng.run_managed_task(
-                project_path=project_path,
-                prompt=args.prompt,
-                director_provider=args.agent,
-                mode=Mode(args.mode) if args.mode else None,
-                priority=TaskPriority(args.priority),
-                permission_scope=PermissionScope(args.scope),
-                subtasks=subtasks or None,
-                timeout_seconds=args.timeout,
-                model=args.model,
-                effort=args.effort,
-                working_subdir=args.subdir,
-                idempotency_key=args.idempotency_key,
-                has_external_side_effects=args.has_external_side_effects,
-                idempotent=args.idempotent,
-                allow_no_changes=args.allow_no_changes,
-                include_personal_memory=args.include_personal_memory,
-            )
+            from oksoko.runner import capture_process_evidence
+
+            with capture_process_evidence() as processes:
+                outcome = eng.run_managed_task(
+                    project_path=project_path,
+                    prompt=args.prompt,
+                    director_provider=args.agent,
+                    mode=Mode(args.mode) if args.mode else None,
+                    priority=TaskPriority(args.priority),
+                    permission_scope=PermissionScope(args.scope),
+                    subtasks=subtasks or None,
+                    timeout_seconds=args.timeout,
+                    model=args.model,
+                    effort=args.effort,
+                    working_subdir=args.subdir,
+                    idempotency_key=args.idempotency_key,
+                    has_external_side_effects=args.has_external_side_effects,
+                    idempotent=args.idempotent,
+                    allow_no_changes=args.allow_no_changes,
+                    include_personal_memory=args.include_personal_memory,
+                )
             if args.result_envelope:
                 from oksoko.telegram_bot import MAX_ANSWER, _final_answer
 
@@ -1684,6 +1687,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             from oksoko.quota_reporting import project_history
 
             data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
+            diagnostics = [proc.diagnostics for proc in processes if (proc.timed_out or proc.canceled)
+                           and proc.diagnostics]
+            if diagnostics:
+                data["process_diagnostics"] = [item.to_dict() for item in diagnostics]
+                if not args.json:
+                    for item in diagnostics:
+                        print(item.message(), file=sys.stderr)
             routing_reason = (
                 outcome.routing_decision.reason
                 if outcome.routing_decision is not None

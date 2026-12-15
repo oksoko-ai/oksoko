@@ -11,6 +11,7 @@ import time
 from collections import deque
 from contextlib import suppress
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -48,7 +49,7 @@ from oksoko.platform import get_platform
 from oksoko.proof import recorded_command
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
-    JsonTerminalOutput, ProcessResult, build_sanitized_env,
+    JsonTerminalOutput, ProcessProgress, ProcessResult, build_sanitized_env,
 )
 from oksoko.security import redact_secrets, validate_option_operand
 
@@ -357,8 +358,10 @@ class CodexTurnEvidence:
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
+        self._progress_items: set[bytes] = set()
+        self._turn_failed = False
 
-    def feed(self, line: bytes | str | None) -> None:
+    def feed(self, line: bytes | str | None) -> ProcessProgress | None:
         if line is None:
             self.valid = False
             return
@@ -369,7 +372,7 @@ class CodexTurnEvidence:
         if not line.strip():
             return
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=unique_provider_json)
         except (ValueError, RecursionError):
             self.valid = False
             return
@@ -394,11 +397,17 @@ class CodexTurnEvidence:
                 command = recorded_command(item.get("command"), item.get("exit_code"))
                 if command and item.get("status") in ("completed", "failed"):
                     self._check_commands.append(command)
+            if not self.completed and not self._turn_failed and isinstance(item, dict):
+                return self._item_progress(item)
         elif kind == "turn.completed":
+            progress = not self.completed and not self._turn_failed
             self.valid = self.valid and not self.completed and isinstance(event.get("usage"), dict)
             self.usage_tokens = reported_usage_tokens(event.get("usage"))
             self.completed = True
+            if progress and self.usage_tokens is not None:
+                return ProcessProgress.TURN_COMPLETED
         elif kind in ("turn.failed", "error") or kind.startswith("error."):
+            self._turn_failed = self._turn_failed or kind == "turn.failed"
             detail = event.get("error")
             message = " ".join(filter(None, (
                 BoundedJsonObserver._error_text(detail),
@@ -412,6 +421,39 @@ class CodexTurnEvidence:
                     or (diagnostic.refresh_failed and not previous[1].refresh_failed)
                     or (diagnostic.retry_after_seconds is not None and previous[1].retry_after_seconds is None)):
                 self._errors[diagnostic.kind] = (message, diagnostic)
+
+    def _item_progress(self, item: dict[str, Any]) -> ProcessProgress | None:
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or not 0 < len(item_id) <= 128 or len(self._progress_items) >= 1024:
+            return None
+        kind = item.get("type")
+        status = item.get("status")
+        if kind == "agent_message":
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                return None
+        elif kind == "command_execution":
+            if status not in ("completed", "failed") or type(item.get("exit_code")) is not int:
+                return None
+            command = item.get("command")
+            if not isinstance(command, str) or not command.strip():
+                return None
+        elif kind == "file_change":
+            changes = item.get("changes")
+            if status != "completed" or not isinstance(changes, list) or not changes:
+                return None
+        elif kind == "mcp_tool_call":
+            if status not in ("completed", "failed") or not all(
+                isinstance(item.get(key), str) and item[key].strip() for key in ("server", "tool")
+            ):
+                return None
+        else:
+            return None
+        fingerprint = sha256(item_id.encode("utf-8", errors="surrogatepass")).digest()
+        if fingerprint in self._progress_items:
+            return None
+        self._progress_items.add(fingerprint)
+        return ProcessProgress(kind)
 
     def result(self) -> tuple[bool, str | None]:
         for kind in (ErrorKind.POLICY_REFUSAL, ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED,
@@ -453,6 +495,8 @@ class CodexAdapter(BaseAdapter):
     provider_name = "openai"
     uses_native_context = True
     uses_live_model_catalog = True
+    supports_progress_timeout = True
+    startup_stderr_banner = "Reading additional input from stdin"
     _config_root_env_key = "CODEX_HOME"
 
     def __init__(self, *, config_root: Path | None = None) -> None:
@@ -708,6 +752,8 @@ class CodexAdapter(BaseAdapter):
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
         metadata: dict[str, object] = {}
+        if proc.diagnostics is not None:
+            metadata["process_diagnostics"] = proc.diagnostics.to_dict()
         validation = proc.stdout_validation
         summary = proc.stdout_json
         if summary is None or validation is None:
@@ -765,9 +811,12 @@ class CodexAdapter(BaseAdapter):
             terminal_reason = None
             if terminal_error and not (proc.canceled or proc.timed_out or proc.output_incomplete or refresh_failed):
                 terminal_reason = " ".join(redact_secrets(terminal_error).split())[:300]
-            err_msg = metadata.get("parse_error") or terminal_reason or classified_error_message(
-                self.name, err_kind, refresh_failed=refresh_failed,
-            )
+            if proc.diagnostics is not None and (proc.timed_out or proc.canceled):
+                err_msg = proc.diagnostics.message()
+            else:
+                err_msg = metadata.get("parse_error") or terminal_reason or classified_error_message(
+                    self.name, err_kind, refresh_failed=refresh_failed,
+                )
 
         return RunResult(
             provider=self.name,

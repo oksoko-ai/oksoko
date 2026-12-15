@@ -391,6 +391,7 @@ class AccountCLIAdapter(BaseAdapter):
         try:
             proc, stderr = run_bounded_json(
                 runner, argv, cwd=request.working_dir, timeout_seconds=request.timeout_seconds, prepared_env=env,
+                read_only=request.permission_scope != PermissionScope.WORKSPACE_WRITE,
                 on_start=on_start, cancel_event=cancel_event, is_canceled_fn=is_canceled_fn,
                 log_name=request.log_name, stdout_observer=self._launch_observer(env),
                 launch_check=verify_launch,

@@ -547,6 +547,7 @@ class OpenCodeAdapter(BaseAdapter):
                 runner, argv,
                 cwd=request.working_dir,
                 timeout_seconds=remaining_time(),
+                read_only=not write,
                 prepared_env=env,
                 on_start=on_start,
                 cancel_event=cancel_event,

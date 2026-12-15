@@ -44,6 +44,21 @@ MANAGED_WORKER_ENV_KEYS = frozenset({
     "OKSOKO_TASK_ID", "OKSOKO_ATTEMPT_ID",
 })
 
+
+def default_task_timeouts(scope: PermissionScope, effort: str | None, ceiling: int) -> tuple[int, int | None]:
+    """Return the hard limit and the idle window for adapters with verified progress."""
+    idle = {
+        PermissionScope.CHAT_ONLY: 90,
+        PermissionScope.READ_ONLY: 150,
+        PermissionScope.WORKSPACE_WRITE: 210,
+    }[scope] + {"none": -30, "minimal": -30, "low": -15, "high": 60, "xhigh": 120,
+                "max": 150, "ultra": 150}.get(effort, 0)
+    # Allow a progressing high-effort review to continue beyond a short interactive budget.
+    multiplier = 3 if effort in ("high", "xhigh", "max", "ultra") else 2
+    hard = min(ceiling, multiplier * idle)
+    return hard, idle if idle < hard else None
+
+
 _PRELAUNCH_DENIALS = frozenset({
     ("isolation", "isolation_required"),
     ("provider_context", "provider_context_invalid"),
@@ -527,6 +542,7 @@ class RunRequest:
     authorize_in_process_launch: Callable[[Callable[[], None]], None] | None = field(
         default=None, repr=False, compare=False,
     )
+    idle_timeout_seconds: int | None = None
 
 
 @dataclass(frozen=True)
@@ -791,6 +807,8 @@ class BaseAdapter(ABC):
     quota_model: QuotaModelType = QuotaModelType.SUBSCRIPTION
     uses_native_context: bool = False
     uses_live_model_catalog: bool = False
+    supports_progress_timeout: bool = False
+    startup_stderr_banner: str | None = None
     managed_execution_block: str | None = None
     explicit_dispatch_only: bool = False
     config_root: Path | None = None
@@ -1082,6 +1100,9 @@ class BaseAdapter(ABC):
                 argv,
                 cwd=context.cwd if context else request.working_dir,
                 timeout_seconds=request.timeout_seconds,
+                idle_timeout_seconds=request.idle_timeout_seconds if self.supports_progress_timeout else None,
+                read_only=request.permission_scope != PermissionScope.WORKSPACE_WRITE,
+                startup_stderr_banner=self.startup_stderr_banner,
                 env_overrides=request.env_overrides,
                 strip_env_keys=self.strip_env_keys(request.allow_paid_api_fallback),
                 allow_env_keys=allow_keys,

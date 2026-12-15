@@ -325,6 +325,7 @@ class GrokAdapter(BaseAdapter):
         try:
             proc, stderr = run_bounded_json(
                 runner, argv, cwd=cwd, timeout_seconds=request.timeout_seconds,
+                read_only=True,
                 prepared_env=env, on_start=on_start, cancel_event=cancel_event, is_canceled_fn=is_canceled_fn,
                 log_name=request.log_name, stdout_observer=self.stdout_observer(),
                 launch_check=verify_launch,
