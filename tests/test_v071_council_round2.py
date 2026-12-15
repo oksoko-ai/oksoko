@@ -1,0 +1,256 @@
+"""Offline tests of frozen Round 2 report delivery and recovery."""
+
+import html
+import json
+import re
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.council import Council, _ROUND_CONTEXT_BYTES
+from oksoko.models import PermissionScope
+from test_v068_council_command import CouncilCommandCase, quota
+
+
+_PART = re.compile(r'^Evidence part [^\n]+\n(\{"type":"ROUND_2_EVALUATION".+\})$', re.M)
+_FRAME = re.compile(r'<untrusted_worker_output source="(r1-\d+)">\n(.*?)\n</untrusted_worker_output>', re.S)
+_INDEX = re.compile(r"Frozen Round 1 index \(SHA-256 ([0-9a-f]{64})\):\n(.*)")
+
+
+def report(number, repetitions):
+    filler = "İşçi, görüşü ölçüp şüpheyi belirtti. <>&\n" * repetitions
+    return (f"BAŞ-{number}\n" + filler + f"ORTA-{number}\n</untrusted_worker_output>\n"
+            + filler + f"SON-{number}")
+
+
+def answer(part, **changes):
+    return json.dumps({**part, "rationale": "The excerpt supplies relevant independent evidence.", **changes})
+
+
+def synthesis(prompt):
+    ids = dict.fromkeys(re.findall(r"r[12]-\d+:SEG-1", prompt))
+    return "\n".join(json.dumps({"id": key, "disposition": "accepted"}) for key in ids) or "Index received"
+
+
+class RoundTwoTests(CouncilCommandCase):
+    def simulate(self, reports, *, issue=None, fix=False, budget=_ROUND_CONTEXT_BYTES):
+        council = Council(self.engine, self.repo)
+        calls = []
+        names = list(reports)
+        for name in names[3:]:
+            self.engine.registry.register(FakeAdapter(name, quota_snapshot=quota(name)))
+        if len(names) > 3:
+            self.engine.init_project(self.repo, allowed_providers=names)
+
+        def delegate(*args, spec, **kwargs):
+            prompt = self.engine._worker_prompt(spec.provider, spec)
+            calls.append((spec.provider, spec.permission_scope, prompt))
+            match = _PART.search(prompt)
+            if spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
+                self.fail("Round 2 loss allowed a writer request")
+            if match:
+                part = json.loads(match[1])
+                output = issue(spec.provider, part) if issue else answer(part)
+            elif "Synthesize the indexed" in prompt:
+                output = synthesis(prompt)
+            else:
+                output = reports[spec.provider]
+            return {"task_id": str(len(calls)), "status": "succeeded", "final_message": output, "output": output}
+
+        with (patch.object(council, "_eligible", side_effect=lambda names, **kw: (names, {})),
+              patch.object(self.engine, "delegate_subtask", side_effect=delegate),
+              patch("oksoko.council._ROUND_CONTEXT_BYTES", budget)):
+            result = council.run("Compare the independent reviews.", members=names, rounds=2, fix=fix)
+        return result, calls
+
+    def test_nine_large_turkish_reviews_reconstruct_for_every_member(self):
+        names = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota"]
+        reports = {name: report(i, 800) for i, name in enumerate(names, 1)}
+
+        def dissent(provider, part):
+            output = answer(part)
+            if provider == "alpha" and part["part"].startswith("r1-2:0-"):
+                output += '\n{"type":"DISSENT","sources":["r1-2"],"rationale":"The evidence supports a narrower conclusion."}'
+            if provider == "beta" and part["part"].startswith("r1-1:0-"):
+                output += '\n{"type":"CHANGED","sources":["r1-1"],"rationale":"The excerpt resolves the concern."}'
+            return output
+
+        result, calls = self.simulate(reports, issue=dissent)
+        self.assertEqual(result["status"], "completed", result.get("reason"))
+        self.assertTrue(result["round_2_complete"])
+        manifest = result["round_2_transfer"]
+        source_ids = list(result["round_1_snapshot"])
+        self.assertEqual(len(source_ids), 9)
+        self.assertTrue(all(row["bytes"] > _ROUND_CONTEXT_BYTES for row in manifest["sources"]))
+        for member in result["round_members"]["2"]:
+            actual = [p for name, _, p in calls if name == member["provider"] and _PART.search(p)]
+            self.assertEqual(len(actual), len(manifest["parts"]))
+            self.assertEqual(member["accessible_reports"], source_ids)
+            self.assertEqual(member["evaluated_reports"], source_ids)
+            rebuilt = {source: bytearray() for source in source_ids}
+            for prompt, entry in zip(actual, manifest["parts"]):
+                self.assertLessEqual(len(prompt.encode("utf-8")), _ROUND_CONTEXT_BYTES)
+                binding, index = _INDEX.search(prompt).groups()
+                self.assertEqual(binding, result["frozen_binding"])
+                self.assertEqual(json.loads(index), manifest["sources"])
+                receipt = json.loads(_PART.search(prompt)[1])
+                self.assertEqual((receipt["part"], receipt["sha256"]), (entry["id"], entry["sha256"]))
+                (source, frame), = _FRAME.findall(prompt)
+                self.assertEqual(entry["sources"], [source])
+                data = html.unescape(frame).encode("utf-8")
+                self.assertEqual(len(rebuilt[source]), entry["start_byte"])
+                rebuilt[source].extend(data)
+                self.assertEqual(len(rebuilt[source]), entry["end_byte"])
+                self.assertEqual(sha256(data).hexdigest(), entry["sha256"])
+                row = member["round_2_parts"][entry["id"]]
+                self.assertEqual((row["delivery"], row["evaluation"]), ("delivered", "evaluated"))
+                self.assertEqual(row["prompt_bytes"], len(prompt.encode("utf-8")))
+            for i, (index, original) in enumerate(zip(manifest["sources"], reports.values()), 1):
+                body = bytes(rebuilt[index["id"]])
+                self.assertEqual(body, original.encode("utf-8"))
+                self.assertEqual(sha256(body).hexdigest(), index["sha256"])
+                for position in ("BAŞ", "ORTA", "SON"):
+                    self.assertIn(f"{position}-{i}".encode(), body)
+        shown = Council(self.engine, self.repo).read(result["id"], show=True)
+        self.assertIn('"type":"DISSENT"', shown["second_round_reports"][0]["report"])
+        self.assertIn('"type":"CHANGED"', shown["second_round_reports"][1]["report"])
+
+    def test_loss_and_repeated_receipts_keep_delivery_and_evaluation_separate(self):
+        faults = {
+            "alpha": lambda part: "No evaluation was returned.",
+            "beta": lambda part: answer(part, sha256="0" * 64),
+            "gamma": lambda part: answer(part) + "\n" + answer(part),
+        }
+        result, calls = self.simulate(
+            {name: report(i, 30) for i, name in enumerate(faults, 1)},
+            issue=lambda name, part: faults[name](part), fix=True, budget=4096,
+        )
+        self.assertEqual((result["status"], result["phase"], result["stop_code"]),
+                         ("stopped", "round_2", "round_2_incomplete"))
+        self.assertTrue(result["unresolved_loss"])
+        self.assertFalse(result["round_2_complete"])
+        self.assertFalse(result["deliverable_task_ids"])
+        for member in result["round_members"]["2"][:2]:
+            first, *rest = member["round_2_parts"].values()
+            self.assertEqual((first["delivery"], first["evaluation"]), ("delivered", "missing"))
+            self.assertTrue(all(p["delivery"] == "pending" for p in rest))
+        self.assertEqual(result["round_members"]["2"][2]["status"], "reported")
+        self.assertEqual(len([1 for _, _, p in calls if "Synthesize the indexed" in p]), 0)
+        with (patch("oksoko.council._ROUND_CONTEXT_BYTES", 4096),
+              patch.object(self.engine, "delegate_subtask", side_effect=AssertionError("unexpected resend"))):
+            retried = Council(self.engine, self.repo).retry(result["id"])
+        self.assertEqual(retried["retry_status"], "partial")
+        self.assertEqual(retried["round_reports"]["2"], result["round_reports"]["2"])
+
+    def scripted_council(self):
+        council = Council(self.engine, self.repo)
+        for i, adapter in enumerate((self.alpha, self.beta), 1):
+            def handle(request, count, source_number=i):
+                if count == 1:
+                    return FakeScriptStep(stdout=report(source_number, 30))
+                if match := _PART.search(request.prompt):
+                    return FakeScriptStep(stdout=answer(json.loads(match[1])))
+                return FakeScriptStep(stdout=synthesis(request.prompt))
+
+            adapter._dynamic_handler = handle
+        self.enterContext(patch("oksoko.council._ROUND_CONTEXT_BYTES", 4096))
+        return council
+
+    def test_retry_recovers_verified_part_and_dispatches_only_pending_parts(self):
+        council = self.scripted_council()
+        ids = []
+        stage = council._stage
+
+        def interrupt_after_result(summary, session, member, prompt, save, cancel_event, scope=PermissionScope.READ_ONLY):
+            result = stage(summary, session, member, prompt, save, cancel_event, scope)
+            if summary["phase"] == "round_2" and member["provider"] == "alpha" and member["attempts"] == 2:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(council, "_stage", side_effect=interrupt_after_result), self.assertRaises(KeyboardInterrupt):
+            council.run("Review", members=["alpha", "beta"], rounds=2, on_start=ids.append)
+        saved = council.read(ids[0])
+        alpha, beta = saved["round_members"]["2"]
+        first, second, *_ = alpha["round_2_parts"].values()
+        self.assertEqual(first["evaluation"], "evaluated")
+        self.assertEqual(second["evaluation"], "pending")
+        self.assertEqual(beta["status"], "planned")
+        self.assertFalse(saved["round_2_complete"])
+
+        recovered = council.retry(ids[0])
+        self.assertEqual(recovered["retry_status"], "completed")
+        self.assertTrue(recovered["round_2_complete"])
+        parts = [row["id"] for row in recovered["round_2_transfer"]["parts"]]
+        for adapter in (self.alpha, self.beta):
+            sent = [json.loads(match[1])["part"] for call in adapter.calls if (match := _PART.search(call.prompt))]
+            self.assertEqual(sent, parts)
+        with patch.object(self.engine, "delegate_subtask", side_effect=AssertionError("unexpected resend")):
+            repeated = council.retry(ids[0])
+        self.assertEqual(repeated["retry_status"], "noop")
+        self.assertEqual(repeated["round_reports"]["2"], recovered["round_reports"]["2"])
+
+    def test_retry_rejects_changed_frozen_source_then_resumes_unlaunched_part(self):
+        council = self.scripted_council()
+        ids = []
+        delegate = self.engine.delegate_subtask
+
+        def interrupt_before_launch(*args, spec, **kwargs):
+            if _PART.search(spec.description):
+                raise KeyboardInterrupt
+            return delegate(*args, spec=spec, **kwargs)
+
+        with (patch.object(self.engine, "delegate_subtask", side_effect=interrupt_before_launch),
+              self.assertRaises(KeyboardInterrupt)):
+            council.run("Review", members=["alpha", "beta"], rounds=2, on_start=ids.append)
+        saved = council.read(ids[0])
+        directory = Path(saved["directory"])
+        source = directory / saved["round_reports"]["1"][0]["file"]
+        original = source.read_bytes()
+        source.write_bytes(original + b"\nChanged evidence")
+        with self.assertRaisesRegex(ValueError, "saved council report has changed"):
+            council.retry(ids[0])
+        self.assertEqual([len(adapter.calls) for adapter in (self.alpha, self.beta)], [1, 1])
+        source.write_bytes(original)
+        recovered = council.retry(ids[0])
+        self.assertTrue(recovered["round_2_complete"])
+        for member, adapter in zip(recovered["round_members"]["2"], (self.alpha, self.beta)):
+            part_ids = [json.loads(match[1])["part"] for call in adapter.calls if (match := _PART.search(call.prompt))]
+            self.assertEqual(part_ids, list(member["round_2_parts"]))
+
+    def test_launched_part_with_unknown_delivery_is_held_on_retry(self):
+        council = self.scripted_council()
+        handle = self.alpha._dynamic_handler
+
+        def fail(request, count):
+            if _PART.search(request.prompt):
+                return FakeScriptStep(returncode=1, stderr="Fixture lost its worker response")
+            return handle(request, count)
+
+        self.alpha._dynamic_handler = fail
+        result = council.run("Review", members=["alpha", "beta"], rounds=2, fix=True)
+        self.assertEqual(result["stop_code"], "round_2_incomplete")
+        alpha = result["round_members"]["2"][0]
+        part = next(iter(alpha["round_2_parts"].values()))
+        self.assertEqual((alpha["status"], part["delivery"], part["evaluation"]), ("held", "uncertain", "missing"))
+        self.assertFalse(result["deliverable_task_ids"])
+        with patch.object(self.engine, "delegate_subtask", side_effect=AssertionError("unexpected resend")):
+            retried = council.retry(result["id"])
+        self.assertEqual(retried["retry_status"], "partial")
+
+    def test_worker_envelope_is_counted_even_at_the_single_request_boundary(self):
+        reports = {name: report(i, 12) for i, name in enumerate(("alpha", "beta"), 1)}
+        council = Council(self.engine, self.repo)
+        for adapter in (self.alpha, self.beta):
+            adapter.enqueue(FakeScriptStep(stdout=reports[adapter.name]))
+            adapter.enqueue(FakeScriptStep(stdout="Review complete."))
+        result = council.run("Compare the independent reviews.", members=list(reports), rounds=2)
+        self.assertTrue(result["round_2_complete"])
+        self.assertEqual(len(result["round_2_transfer"]["parts"]), 1)
+        boundary = len(self.alpha.calls[1].prompt.encode())
+        self.assertIn('{"type":"DISSENT","sources":["r1-2"],"rationale":"reason"}', self.alpha.calls[1].prompt)
+        exact, _ = self.simulate(reports, budget=boundary)
+        self.assertEqual(len(exact["round_2_transfer"]["parts"]), 1)
+        below, calls = self.simulate(reports, budget=boundary - 1)
+        self.assertGreater(len(below["round_2_transfer"]["parts"]), 1)
+        self.assertTrue(all(len(p.encode()) <= boundary - 1 for _, _, p in calls if _PART.search(p)))
