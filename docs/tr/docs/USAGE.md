@@ -2,6 +2,20 @@
 
 > Bu sayfa [İngilizce aslının](../../../docs/USAGE.md) çevirisidir. Fark olursa İngilizcesi geçerlidir.
 
+## v0.7.1 sonuç denetimi
+
+```bash
+oksoko task-status TASK_ID
+oksoko council status COUNCIL_ID --strict --json
+oksoko council show COUNCIL_ID
+oksoko council retry COUNCIL_ID
+oksoko quota history COUNCIL_ID
+```
+
+Kayıtlı projede gerçek `tsk-…` kimliğini veya ilk isteğin tekrarsızlık anahtarını kullanın. Konsülde `outcome` alanı çalışmayı, istenen ve rapor veren üyeleri, kanıt teslimini, kararları ve denetimi ayrı gösterir. Varsayılan çıkış kodları komutun çalışmasını bildirir. Örneğin çözülmemiş kararlarla tamamlanan koşu 0, duran koşu 1 döner. `--strict` diğer koşullarda başarılı sayılan eksik sonuç için 3 döner. İncelemedeki düzeltme hâlâ sahibinin onayını gerektirir. Tekrar denemesi sentezi geçersiz kılabilir.
+
+Büyük raporlar dondurulup dizin ve içerik özetiyle parçalara ayrılır. İncelemeci kendisine verilen parçayı değerlendirmelidir. Eksik değerlendirme, değişen girdi veya belirsiz başlatma elle inceleme gerektirebilir. İtirazlar ve görüş değişiklikleri inceleme kayıtlarıdır. Önerilen düzeltmeye dahil etmek için kaynağa bağlı geçerli bir başkan kararı gerekir. Dizin kimliği değişirse özgün yolu doğrulayıp beklenen klasörü geri getirin veya incelenmiş yeni kopyayı ayrı kaydedin. Global tanılama kaydı yeniden bağlamaz.
+
 ## 1. Tanılama ve keşif
 
 Sağlayıcılara bağlanmadan veya durum kaydı oluşturmadan platformu, Python sürümünü ve makinedeki sağlayıcı programlarını görmek için `oksoko setup check` çalıştırın.

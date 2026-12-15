@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.1]
+
+Güvenilirlik ve belgeler için yerel sürüm adayı. Proje kapsamlı kota geçmişi, konsül sonuç denetimi, dizinli ikinci tur, sağlayıcı tanılaması, görev kimliğiyle sorgulama ve iki dilde kurulum rehberi eklendi. Panel tasarımı ve kota görünümü v0.8.0’a bırakıldı.
+
+## [0.7.0]
+
+Görev devrinde kontrol noktaları, konsülde bulgu takibi, denetim kanıtları ve gizlilik kontrolleri geliştirildi. Ayrıntılar için [İngilizce değişiklik günlüğüne](../../CHANGELOG.md#070) bakın.
+
 ## [0.6.9]
 
 0.6.8'in ilk canlı Telegram denemesinden çıkan düzeltmeler. Değişiklikleri ajanlar yazdı; hiçbirini yazmamış bir ajan denetledi.

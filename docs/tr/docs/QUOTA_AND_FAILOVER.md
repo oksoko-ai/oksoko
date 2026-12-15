@@ -4,6 +4,21 @@
 
 Claude Code, OpenAI Codex ve izin listesindeki Antigravity profilleri, yönetilen işlerde başka ajana geçişe katılabilir. Bunun için projenin izni, ücretlendirme kanıtı, kullanılabilir kapasite, geçerli kullanım hakkı ve işlemin güvenle tekrarlanabilmesi gerekir. Antigravity ayrıca kullanım ve kredi denetimlerinin geçmesini ve yalıtılmış bir Git çalışma kopyası (worktree) ister.
 
+## v0.7.1 kota geçmişi
+
+Komutları kayıtlı bir projede çalıştırın. Kimliklerin yerine Oksoko’nun verdiği değerleri yazın. İş akışı komutu yerel iş kimliğini kullanır.
+
+```bash
+oksoko quota history
+oksoko --json quota history TASK_ID
+oksoko --json quota history COUNCIL_ID
+oksoko --json work status JOB_ID --quota-history
+```
+
+İlk komut projenin son 100 denemesini gösterir. Her adaptör çağrısı yerel SQLite veritabanında ayrı izlenir. Tekrarlar, konsül aşamaları ve turnuva değerlendirmeleri buna dahildir. Ölçüm için hesap limitleri, pasif durum satırı veya kullanım bilgisi okunur. Desteklenmeyen adaptörlerde yüzde bulunmaz. Geçmiş sorgusu ajan çalıştırmaz. Ölçüm hatası engellenen bir çağrıya izin vermez. Sert kesinti, son ölçümü eksik bir kayıt bırakabilir.
+
+`attempts` alanında görev, ana görev, profil, sağlayıcı, havuz, UTC zamanları, kaynak, tazelik sınırları ve yenilenme anları bulunur. `pools` ilişkili denemelerin ilk ve son gözlemlerini karşılaştırır. Çakışan farkları toplamaz. 5 saat, 7 gün ve 30 gün ayrı gösterilir. %90’dan %85’e düşüş `delta_pp=-5` ve `decrease_pp=5` anlamına gelir. Eşzamanlı kullanım etkili olabilir. Maliyet veya tasarruf tahmini yapılmaz. Eksik, bayat, belirsiz ya da yenilenmiş ölçümlerde ve hesap veya havuz değiştiğinde fark gösterilmeyebilir. Nedenler `signals` alanındadır. Geçmiş, ölçüm yapan sürümle başlar.
+
 ## 1. Kota verilerini karşılaştırılabilir hâle getirme
 
 Sağlayıcıların kullanım modelleri farklıdır (`QuotaModelType`: `subscription`, `short_window`, `weekly_monthly`, `model_based`, `shared_pool`, `api_budget`, `token_based`, `local_capacity`, `unknown`). Oksoko gözlemlenen zaman pencerelerini şu alanları içeren `QuotaSnapshot` kayıtlarına dönüştürür:
