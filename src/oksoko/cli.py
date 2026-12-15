@@ -10,6 +10,7 @@ import sqlite3
 import math
 import os
 import platform
+import re
 import shlex
 import sys
 import threading
@@ -45,7 +46,8 @@ from oksoko.platform import find_executable_on_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.state_ownership import runtime_guard
 from oksoko.store import (
-    WORKER_REPORT_KINDS, CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, StateStore, StoreError,
+    WORKER_REPORT_KINDS, CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, ProjectDirectoryChangedError,
+    StateStore, StoreError,
     has_managed_worker_marker, is_managed_worker_readonly, safe_error_detail, sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
@@ -415,9 +417,9 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     selection = p_tui.add_mutually_exclusive_group()
     selection.add_argument("--job", metavar="ID", help="Show detail for a shared workflow job")
     selection.add_argument("--task", metavar="ID", help="Show detail for a task in this project")
-    p_task_status = sub.add_parser("task-status", help="Look up an exact project task by idempotency key")
-    p_task_status.add_argument("idempotency_key")
-    p_task_status.add_argument("--task-id", help="Require the request to match this task ID")
+    p_task_status = sub.add_parser("task-status", help="Look up a project task by task ID or idempotency key")
+    p_task_status.add_argument("idempotency_key", metavar="TASK_ID_OR_KEY", nargs="?")
+    p_task_status.add_argument("--task-id", help="Look up this task ID, or require a supplied key to match it")
     p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
 
     p_report = sub.add_parser("report", help="Submit or list advisory updates from an active worker attempt")
@@ -919,6 +921,47 @@ def _worker_report_command(args: argparse.Namespace, paths: OksokoPaths) -> int:
     return 0
 
 
+_TASK_ID = re.compile(r"tsk-[0-9a-f]{12}")
+_OTHER_ID = re.compile(r"(?:tsk|ses|wrk|att|council|ext|rpt|warm)-.*|[0-9a-f]{32}")
+
+
+def _run_task_status(engine: OksokoEngine, project_path: Path, args: argparse.Namespace) -> int:
+    def failure(code: str, message: str) -> int:
+        if args.json:
+            _print_output({"task": None, "code": code, "error": message}, True)
+        else:
+            print(f"oksoko error: {message}", file=sys.stderr)
+        return 1
+
+    key, task_id = args.idempotency_key, args.task_id
+    try:
+        # With both arguments the ID is always a guard on the exact request key.
+        if key is None and not _TASK_ID.fullmatch(task_id or ""):
+            return failure("wrong_id_type", "Expected a task ID (tsk-...) or an idempotency key")
+        if task_id is None and _OTHER_ID.fullmatch(key):
+            # Preserve literal request keys that look like IDs. Do not reconcile unknown IDs.
+            project = engine.require_project(project_path)
+            if engine.store.find_task_by_idempotency_key(project.project_id, key) is None:
+                if not _TASK_ID.fullmatch(key):
+                    return failure("wrong_id_type", "Expected a task ID (tsk-...) or an idempotency key")
+                task_id, key = key, None
+        data = engine.get_task_status(project_path, key, reconcile=args.reconcile, task_id=task_id)
+    except (StoreError, OSError, sqlite3.DatabaseError):
+        return failure("task_unavailable", "Task or project unavailable, or request key does not match")
+    if key is None and data["task"] is None:
+        return failure("task_not_found", "Task not found in the requested project")
+    _print_output(data, args.json)
+    return 0
+
+
+def _warn_global_only(data: dict[str, Any], as_json: bool) -> None:
+    warning = ("Registered project directory identity has changed. Showing global information only. "
+               "Verify and restore the original directory or register a reviewed copy at a separate path.")
+    data.update(scope="global", warnings=[warning])
+    if not as_json:
+        print(f"oksoko warning: {warning}", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> int:
     # argparse accepts root options only before the command. Normalize the
     # global JSON switch so it works at any depth without duplicating it.
@@ -1274,7 +1317,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return _run_work_command(eng, args)
 
         if args.command == "doctor":
-            data = eng.doctor()
+            try:
+                eng.store.get_project_by_path(project_path)
+            except ProjectDirectoryChangedError:
+                data = eng.doctor(reconcile=False)
+                _warn_global_only(data, args.json)
+            else:
+                data = eng.doctor()
             _print_output(
                 data,
                 args.json,
@@ -1428,10 +1477,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.action == "recover":
                 if len(args.spec) != 1:
                     raise ValueError("Usage: oksoko quota recover <provider> --confirm")
+                eng.store.get_project_by_path(project_path)
                 data = eng.recover_quota(args.spec[0], confirmed=args.confirm, reason=args.reason)
                 _print_output(data, args.json)
                 return 0
-            data = eng.quota_summary(project_path)
+            try:
+                data = eng.quota_summary(project_path)
+            except ProjectDirectoryChangedError:
+                data = eng.quota_summary(persist=False)
+                _warn_global_only(data, args.json)
             _add_stale_quota_readings(data["quotas"], eng.paths.state_dir)
             _print_output(data, args.json, lambda d: _print_quota(d))
             return 0
@@ -1599,9 +1653,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "task-status":
-            _print_output(eng.get_task_status(project_path, args.idempotency_key, reconcile=args.reconcile,
-                                              task_id=args.task_id), args.json)
-            return 0
+            return _run_task_status(eng, project_path, args)
 
         if args.command == "run":
             if args.result_envelope and args.idempotency_key:

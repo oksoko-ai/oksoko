@@ -85,6 +85,10 @@ class ProjectIdentityError(StoreError):
     """The requested project cannot be safely identified."""
 
 
+class ProjectDirectoryChangedError(ProjectIdentityError):
+    """An existing directory no longer matches its recorded registration."""
+
+
 class ProjectApprovalChanged(StoreError):
     """The approved project state no longer matches the registration."""
 
@@ -1606,7 +1610,7 @@ class StateStore:
         try:
             row = self._single_project_alias(self._project_aliases(conn, resolved, identity))
             if row and row["directory_identity"] not in (None, identity):
-                raise ProjectIdentityError("Registered project directory identity has changed")
+                raise ProjectDirectoryChangedError("Registered project directory identity has changed")
             return self._row_to_project(row) if row else None
         finally:
             conn.close()

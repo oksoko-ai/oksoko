@@ -664,10 +664,10 @@ class OksokoEngine:
 
     # --- Discovery & Diagnostics ---
 
-    def doctor(self) -> dict[str, Any]:
+    def doctor(self, *, reconcile: bool = True) -> dict[str, Any]:
         """Inspect host environment, SQLite store, and fault-isolated adapter discovery safely."""
         self.require_control_context()
-        reconciled = self.store.reconcile_stale_leases()
+        reconciled = self.store.reconcile_stale_leases() if reconcile else []
         adapters_info = []
         claude_profiles = {"default"} if self.registry.get("claude") is not None else set()
         global_config = load_global_config(self.paths)
@@ -1568,16 +1568,24 @@ class OksokoEngine:
         }
 
     def get_task_status(
-        self, project_path: Path, idempotency_key: str, *, reconcile: bool = False, task_id: str | None = None,
+        self, project_path: Path, idempotency_key: str | None, *, reconcile: bool = False, task_id: str | None = None,
     ) -> dict[str, Any]:
-        """Look up one registered request without probing providers or dispatching work."""
+        """Look up a request, or return task metadata only when no request key is supplied."""
         project = self.require_project(project_path)
         if Path(project.canonical_path) != project_path.resolve():
             raise StoreError("Task lookup requires the canonical registered project path")
+        by_id = idempotency_key is None
+        if by_id and task_id is None:
+            raise StoreError("Task lookup requires a task ID or idempotency key")
         if task_id is not None:
             known = self.store.get_task(task_id, project_id=project.project_id)
-            if known is None or known.idempotency_key != idempotency_key:
+            if known is None:
+                if by_id:
+                    return {"task": None}
                 raise StoreError("Task ID does not match the registered request")
+            if not by_id and known.idempotency_key != idempotency_key:
+                raise StoreError("Task ID does not match the registered request")
+            idempotency_key = known.idempotency_key
         if reconcile:
             self.store.reconcile_stale_leases(project_id=project.project_id)
         task, active = self.store.task_status_by_key(project.project_id, idempotency_key)
@@ -1598,10 +1606,20 @@ class OksokoEngine:
                 "retained_delivery": bool(record.deliverable_path),
                 "final_message": None,
                 "error_kind": error_kind,
-                "reason": safe_error_detail(error_kind, record.error_message) or (None if error_kind == "none" else error_kind),
+                "reason": None if by_id else (
+                    safe_error_detail(error_kind, record.error_message) or (None if error_kind == "none" else error_kind)
+                ),
                 "next_retry_at": retry.isoformat().replace("+00:00", "Z") if (retry := parse_iso(record.next_retry_at)) else None,
             }
-            if (record.status == TaskStatus.SUCCEEDED and attempts and attempts[-1]["status"] == "succeeded"
+            if by_id:
+                result.update(
+                    project_id=project.project_id, profile=record.assigned_provider, parent_task_id=record.parent_task_id,
+                    attempts=[{field: attempt.get(field) for field in (
+                        "attempt_id", "attempt_number", "provider", "status", "error_kind",
+                        "started_at", "finished_at", "model", "effort", "completion_verified",
+                    )} for attempt in attempts],
+                )
+            elif (record.status == TaskStatus.SUCCEEDED and attempts and attempts[-1]["status"] == "succeeded"
                     and attempts[-1]["completion_verified"]):
                 result["final_message"] = sanitize_persisted_text(attempts[-1]["output_summary"], 8000)
             return result
@@ -1610,11 +1628,13 @@ class OksokoEngine:
             raise StoreError("The registered task is unavailable")
         if task is None:
             return {"task": None, "allowed_providers": project.allowed_providers}
+        if by_id and task.parent_task_id and self.store.get_task(task.parent_task_id, project_id=project.project_id) is None:
+            raise StoreError("The registered task is unavailable")
         attempts = self.store.list_attempts(task.task_id)
         detail = summary(task, attempts)
         active = active or any(attempt["status"] == "running" for attempt in attempts)
         children = []
-        for child in self.store.list_child_tasks(task.task_id):
+        for child in self.store.list_child_tasks(task.task_id, project_id=project.project_id):
             attempts = self.store.list_attempts(child.task_id)
             active = active or any(attempt["status"] == "running" for attempt in attempts)
             children.append(summary(child, attempts))
