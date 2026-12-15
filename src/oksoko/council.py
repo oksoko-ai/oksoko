@@ -440,6 +440,33 @@ def _failure_code(result, raw, process, evidence, attempt, output):
     return kind or "process_error"
 
 
+def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
+    """Derive completeness on read, including for stale or pre-tracking records."""
+    rounds = {}
+    plans = summary.get("round_members", {})
+    reports = summary.get("round_reports", {})
+    for number in range(1, summary.get("rounds", 1) + 1):
+        key = str(number)
+        members = plans.get(key, [])
+        reported = {row["report_id"] for row in reports.get(key, [])}
+        count = sum(m["status"] == "reported" and m["report_id"] in reported for m in members)
+        rounds[key] = {"requested": len(members), "reported": count}
+    participation = all(r["requested"] > 0 and r["reported"] == r["requested"] for r in rounds.values())
+    execution = (summary["status"] in ("completed", "needs_review")
+                 and summary.get("retry_status") in (None, "completed", "noop"))
+    records = summary.get("finding_tracking", {})
+    delivered = (bool(records) and summary.get("synthesis_status") == "valid"
+                 and not summary.get("incomplete_reports")
+                 and all(row.get("delivered") for row in records.values()))
+    decisions = (delivered and summary.get("unresolved_loss") is False
+                 and all(row.get("disposition") in ("accepted", "merged", "rejected")
+                         for row in records.values()))
+    audit = not summary.get("fix") or summary.get("audit_status") == "valid"
+    return dict(execution_complete=execution, rounds=rounds, participation_complete=participation,
+                coverage_complete=delivered, decisions_complete=decisions, audit_complete=audit,
+                complete=execution and participation and decisions and audit)
+
+
 class Council:
     def __init__(self, engine: OksokoEngine, project_path: Path, *, language: str = "en"):
         self.engine = engine

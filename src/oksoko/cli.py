@@ -30,7 +30,7 @@ from oksoko.config import (
     set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
 from oksoko.conversation import ConversationError, ConversationService
-from oksoko.council import Council
+from oksoko.council import Council, council_outcome
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.git_utils import GitError
 from oksoko.memory import MemoryConflictError
@@ -467,6 +467,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
             epilog=council_examples if action == "run" else None,
             formatter_class=argparse.RawDescriptionHelpFormatter,
         )
+        command.add_argument("--strict", action="store_true",
+                             help="Exit 3 on incomplete review when the command otherwise succeeds")
         command.json_failure = json_run_errors
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=_council_text("json_help"))
         command.add_argument("--project", type=Path, default=argparse.SUPPRESS, help=_council_text("project_help"))
@@ -803,6 +805,8 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
     else:
         data = council.read(args.id, show=args.action == "show")
 
+    data["outcome"] = outcome = council_outcome(data)
+
     def display(summary):
         def display_member(label, member):
             selection = " ".join(
@@ -814,6 +818,12 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
                   f"({member['agent']}, {member['effective_quota_pool']})", selection)
 
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
+        if not outcome["complete"]:
+            print("INCOMPLETE", " ".join(f"{key}={value}" for key, value in outcome.items()
+                                         if key.endswith("_complete")))
+            for reason, ids in summary.get("missing_findings", {}).items():
+                if ids:
+                    print(reason, len(ids), ", ".join(ids[:10]))
         print(summary["directory"])
         print(_council_text("roles"), " / ".join(summary[key] or "—" for key in ("chair", "writer", "auditor")))
         if summary.get("retry_status"):
@@ -844,9 +854,10 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             print(shlex.join(["oksoko", "--project", str(project_path), "deliverables", "inspect", task_id]))
 
     _print_output(data, args.json, display)
-    if args.action == "retry":
-        return int(data["retry_status"] not in ("completed", "noop"))
-    return int(args.action == "run" and data["status"] == "stopped")
+    if ((args.action == "retry" and data["retry_status"] not in ("completed", "noop"))
+            or (args.action == "run" and data["status"] == "stopped")):
+        return 1
+    return 3 if args.strict and not outcome["complete"] else 0
 
 
 def _worker_report_command(args: argparse.Namespace, paths: OksokoPaths) -> int:
