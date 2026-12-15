@@ -40,7 +40,7 @@ _UNKNOWN = "UNKNOWN"
 _DIAGNOSTIC_CHARS = 512
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _PROVIDER_EFFORT_LEVELS = {
-    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "ultra"),
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
     "claude": ("low", "medium", "high", "max"),
     "agy": ("low", "medium", "high", "xhigh", "max"),
 }
