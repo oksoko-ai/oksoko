@@ -163,13 +163,18 @@ class ProcessTimeoutTests(unittest.TestCase):
             "import json, os, sys\n"
             "sys.stdin.read()\n"
             "assert os.getcwd() == os.path.abspath(os.sep)\n"
-            "allowed = {'SYSTEMROOT'} if os.name == 'nt' else {'LC_CTYPE'}\n"
-            "assert set(os.environ) <= allowed\n"
+            "assert 'PYTHONDONTWRITEBYTECODE' not in os.environ\n"
+            "assert 'FIXTURE_SECRET' not in os.environ\n"
+            "allowed = {'SYSTEMROOT'} if os.name == 'nt' else (\n"
+            "    {'LC_CTYPE', '__CF_USER_TEXT_ENCODING', '__PYVENV_LAUNCHER__'} if sys.platform == 'darwin' else {'LC_CTYPE'}\n"
+            ")\n"
+            "assert set(os.environ) <= allowed, sorted(os.environ)\n"
             "print(json.dumps({'version': 1, 'output': 'isolated'}))\n"
         )
         request = RunRequest("Inspect fixture", self.root, PermissionScope.READ_ONLY, timeout_seconds=3)
         command = (sys.executable, "-I", "-S", str(peer))
-        with patch("oksoko.adapters.process_host._PILOT_COMMAND", command), \
+        with patch.dict(os.environ, {"FIXTURE_SECRET": "must-not-leak"}), \
+                patch("oksoko.adapters.process_host._PILOT_COMMAND", command), \
                 patch.object(self.runner, "run", wraps=self.runner.run) as run:
             result = OfflineProcessAdapter().execute(request, self.runner)
         self.assertTrue(result.ok, result)
