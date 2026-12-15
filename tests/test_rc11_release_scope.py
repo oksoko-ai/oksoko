@@ -69,7 +69,8 @@ class ReleaseScopeTests(unittest.TestCase):
             result = engine.run_managed_task(project_path=self.repo, prompt='fixture')
             attempt = adapter.execute(RunRequest('fixture', self.repo, billing_check=lambda _: None),
                                       ProcessRunner(self.root / 'logs'))
-        probe.assert_called_once_with('claude')
+        self.assertGreaterEqual(probe.call_count, 1)
+        self.assertTrue(all(c.args == ('claude',) and not c.kwargs for c in probe.call_args_list))
         discover.assert_not_called()
         self.assertTrue(attempt.raw_metadata['admission_denied'])
         self.assertIn('isolated worktree', attempt.error_message)

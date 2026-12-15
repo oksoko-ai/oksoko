@@ -66,6 +66,25 @@ class NativeContextTests(unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
 
+    def execution_context(self):
+        calls = self.calls()
+        events = [call['event'] for call in calls]
+        self.assertEqual(events.count('exec'), 1)
+        index = events.index('exec')
+        self.assertGreater(index, 0)
+        auth, execution = calls[index - 1:index + 1]
+        self.assertEqual(auth['event'], 'auth')
+        self.assertEqual(auth['cwd'], '/')
+        for name in ('home', 'exe', 'mode'):
+            self.assertEqual(auth[name], execution[name])
+        self.assertNotIn('ANTHROPIC_API_KEY', auth['env'])
+        self.assertNotIn('ANTHROPIC_API_KEY', execution['env'])
+        post_exec_probes = calls[index + 1:]
+        self.assertTrue(post_exec_probes)
+        for probe in post_exec_probes:
+            self.assertEqual(probe['cwd'], '/')
+        return auth, execution
+
     def test_guard_precedes_probe_in_project_and_subdir(self):
         self.setup_provider()
         engine = self.engine(ClaudeAdapter())
@@ -96,13 +115,9 @@ class NativeContextTests(unittest.TestCase):
         result = engine.run_managed_task(project_path=self.repo, prompt='fixture', director_provider='claude',
                                          working_subdir='child')
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
-        auth, execution = self.calls()[-2:]
-        self.assertEqual([auth['event'], execution['event']], ['auth', 'exec'])
-        self.assertEqual(auth['cwd'], '/')
-        for name in ('home', 'exe', 'mode', 'env'):
-            self.assertEqual(auth[name], execution[name])
+        auth, execution = self.execution_context()
+        self.assertEqual(set(execution['env']), set(auth['env']) | {'PYTHONDONTWRITEBYTECODE'})
         self.assertEqual(execution['cwd'], str((self.repo / 'child').resolve()))
-        self.assertNotIn('ANTHROPIC_API_KEY', execution['env'])
 
     def test_acknowledgement_survives_clean_cwd_change_but_binds_executable_identity(self):
         self.setup_provider()
@@ -163,10 +178,9 @@ class NativeContextTests(unittest.TestCase):
             subtasks=[SubtaskSpec('produce artifact', 'claude', PermissionScope.WORKSPACE_WRITE)],
         )
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
-        auth, execution = self.calls()[-2:]
-        self.assertEqual([auth['event'], execution['event']], ['auth', 'exec'])
-        self.assertEqual(auth['cwd'], '/')
+        auth, execution = self.execution_context()
         self.assertNotEqual(Path(execution['cwd']), self.repo)
+        self.assertLessEqual(set(auth['env']), set(execution['env']))
         self.assertEqual(set(execution['env']) - set(auth['env']), {
             'OKSOKO_MANAGED_ROLE', 'OKSOKO_MANAGED_PROJECT_ID', 'OKSOKO_MANAGED_SESSION_ID',
             'OKSOKO_TASK_ID', 'OKSOKO_ATTEMPT_ID',

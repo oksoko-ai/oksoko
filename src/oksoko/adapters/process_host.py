@@ -259,7 +259,6 @@ class OfflineProcessAdapter(BaseAdapter):
             cwd=Path("/"), prepared_env={}, timeout_seconds=request.timeout_seconds, stdin_text=frame,
             stdout_observer=_ReplyObserver(), capture_limit_bytes=MAX_FRAME_BYTES, retain_raw_output=False,
             cancel_event=cancel_event, is_canceled_fn=is_canceled_fn, on_start=on_start, log_name=request.log_name,
-            read_only=request.permission_scope != PermissionScope.WORKSPACE_WRITE,
         )
         if not self.registered_plugin:
             return self.parse_output(runner.run(self.build_command(request), **run_options))
