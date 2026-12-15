@@ -104,7 +104,7 @@ Katılımı, kapsamı ve karar durumunu ayrı kontrol edin. Komut tamamlansa da 
 
 Oksoko yerel çalışır ve görev durumunu SQLite’ta tutar. Verdiğiniz erişim kapsamında istemler, proje dosyaları, incelemeler ve kontrol noktası bağlamı sağlayıcıya gidebilir. Sırları çalışma alanı dışında tutun. Proje erişimini sınırlayın ve yerel günlükleri koruyun. Yalıtılmış yazma teslimatlarını ve içerik özetini uygulamaya onay vermeden önce inceleyin. [Güvenlik kılavuzuna](docs/SECURITY.md) bakın.
 
-Gerçek işler sağlayıcıların CLI oturumlarını kullanır. Oksoko uygunluğu denetler ve ücretli API’ye geçişi engeller. Kullanımı onaylamadan önce abonelik koşullarını, aşım ayarlarını ve varsa kredi politikasını kontrol edin. Sağlayıcının sınırları ve ücretleri geçerlidir.
+Gerçek işler sağlayıcıların CLI oturumlarını kullanır. Oksoko uygunluk doğrulanamazsa çalıştırmayı engeller (fail-closed) ve ücretli API’ye geçişe izin vermez. Kullanımı onaylamadan önce abonelik koşullarını, aşım ayarlarını ve varsa kredi politikasını kontrol edin. Sağlayıcının sınırları ve ücretleri geçerlidir.
 
 ## Built with Oksoko
 

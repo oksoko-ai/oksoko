@@ -157,19 +157,25 @@ class ProcessTimeoutTests(unittest.TestCase):
             "quota_wait",
         )
 
-    def test_offline_process_adapter_sets_read_only_python_environment(self):
+    def test_offline_process_adapter_preserves_empty_environment_at_root(self):
         peer = self.root / "peer.py"
         peer.write_text(
             "import json, os, sys\n"
             "sys.stdin.read()\n"
-            "print(json.dumps({'version': 1, 'output': os.environ.get('PYTHONDONTWRITEBYTECODE', '')}))\n"
+            "assert os.getcwd() == os.path.abspath(os.sep)\n"
+            "allowed = {'SYSTEMROOT'} if os.name == 'nt' else {'LC_CTYPE'}\n"
+            "assert set(os.environ) <= allowed\n"
+            "print(json.dumps({'version': 1, 'output': 'isolated'}))\n"
         )
         request = RunRequest("Inspect fixture", self.root, PermissionScope.READ_ONLY, timeout_seconds=3)
         command = (sys.executable, "-I", "-S", str(peer))
-        with patch("oksoko.adapters.process_host._PILOT_COMMAND", command):
+        with patch("oksoko.adapters.process_host._PILOT_COMMAND", command), \
+                patch.object(self.runner, "run", wraps=self.runner.run) as run:
             result = OfflineProcessAdapter().execute(request, self.runner)
         self.assertTrue(result.ok, result)
-        self.assertEqual(result.output_text, "1")
+        self.assertEqual(result.output_text, "isolated")
+        self.assertEqual(run.call_args.kwargs["cwd"], Path("/"))
+        self.assertEqual(run.call_args.kwargs["prepared_env"], {})
 
     @unittest.skipUnless(os.name == "posix", "The fake app-server uses a POSIX executable script")
     def test_warm_read_only_codex_allows_python_import_without_bytecode(self):

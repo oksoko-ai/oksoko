@@ -102,7 +102,7 @@ Check participation, coverage and decision status separately. A finished command
 
 Oksoko runs locally and stores task state in SQLite. A provider can receive prompts, project files, reviews and checkpoint context under the access you grant. Keep secrets out of the workspace. Restrict project access and protect local logs. Review isolated write deliveries and their digest before approving application. See [Security](docs/SECURITY.md).
 
-Real work uses provider CLI sessions. Oksoko checks eligibility and blocks paid API fallback. Check subscription terms, overage settings and any credit policy before confirming usage. Provider limits and charges still apply.
+Real work uses provider CLI sessions. Oksoko uses fail-closed eligibility checks and blocks paid API fallback. Check subscription terms, overage settings and any credit policy before confirming usage. Provider limits and charges still apply.
 
 ## Built with Oksoko
 
