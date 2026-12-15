@@ -394,7 +394,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_quota.add_argument(
         "spec",
         nargs="*",
-        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID",
+        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID "
+        "(lists the newest 100 rows; up to 10,000 completed rows are stored, running rows are never pruned)",
     )
     p_quota.add_argument(
         "--confirm",

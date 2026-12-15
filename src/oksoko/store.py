@@ -4476,6 +4476,7 @@ class StateStore:
                 (finished_at, json.dumps(evidence, sort_keys=True, separators=(",", ":")) if evidence else None,
                  outcome, attempt_id),
             )
+            self._prune_quota_measurements_tx(tx, keep=_QUOTA_HISTORY_RETENTION)
 
     def list_quota_measurements(
         self, *, task_id: str | None = None, parent_task_id: str | None = None,
@@ -4524,9 +4525,9 @@ class StateStore:
     @staticmethod
     def _prune_quota_measurements_tx(tx: sqlite3.Connection, *, keep: int) -> int:
         return tx.execute(
-            """DELETE FROM quota_history WHERE attempt_id IN (
-                   SELECT attempt_id FROM quota_history ORDER BY started_at DESC, attempt_id
-                   LIMIT -1 OFFSET ?)""", (keep,),
+            """DELETE FROM quota_history WHERE outcome != 'running' AND attempt_id IN (
+                   SELECT attempt_id FROM quota_history WHERE outcome != 'running'
+                   ORDER BY started_at DESC, attempt_id LIMIT -1 OFFSET ?)""", (keep,),
         ).rowcount
 
     def prune_quota_measurements(self, *, keep: int = _QUOTA_HISTORY_RETENTION) -> int:

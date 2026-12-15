@@ -118,6 +118,7 @@ from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, WindowsPlatform, get_platform
 from oksoko.quota import (
     QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity, quota_pool_aliases,
+    history_quota_pool,
     stale_codex_seat_peers,
 )
 from oksoko.runner import ProcessRunner, capture_terminal_report
@@ -2782,11 +2783,9 @@ class OksokoEngine:
                         return None
                     observations = {name: value for name, value in self.store.list_quota_snapshots().items()
                                     if name in current_project.allowed_providers}
-                    observations[provider] = snap
-                    aliases = quota_pool_aliases(observations, self._quota_pools_map(),
-                                                 datetime.now(timezone.utc), self._agent_families_map())
-                    pool = snap.effective_quota_pool
-                    return replace(snap, quota_pool=aliases.get(pool, pool))
+                    pool = history_quota_pool(provider, snap, observations, self._quota_pools_map(),
+                                              datetime.now(timezone.utc), self._agent_families_map())
+                    return replace(snap, quota_pool=pool)
                 except Exception as exc:
                     _LOG.debug("Quota observation unavailable (%s)", type(exc).__name__)
                 return None

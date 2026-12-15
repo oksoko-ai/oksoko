@@ -130,6 +130,30 @@ def quota_pool_aliases(
     return {pool: root(pool) for pool in links}
 
 
+def history_quota_pool(
+    probed_name: str, probed: QuotaSnapshot, snapshots: dict[str, QuotaSnapshot],
+    pools: dict[str, str], now: datetime, agent_families: dict[str, str] | None = None,
+) -> str:
+    """Pool label for quota_history telemetry (never used for routing or admission).
+
+    A stored peer snapshot that went stale cannot prove its window is shared, and a
+    distinct non-empty seat_scope marks an independent seat. Such peers are excluded
+    so a fresh seat reading is not attributed to a stale peer's pool. Peers with the
+    same or a missing seat_scope, and fresh peers, keep the normal coalescing rules.
+    """
+    observations = {
+        name: value for name, value in snapshots.items()
+        if name == probed_name or not (
+            probed.seat_scope and value.seat_scope and value.seat_scope != probed.seat_scope
+            and not value.is_fresh(now)
+        )
+    }
+    observations[probed_name] = probed
+    aliases = quota_pool_aliases(observations, pools, now, agent_families)
+    pool = probed.effective_quota_pool
+    return aliases.get(pool, pool)
+
+
 def stale_codex_seat_peers(
     exhausted_pools: set[str], snapshots: dict[str, QuotaSnapshot], pools: dict[str, str],
     now: datetime, agent_families: dict[str, str],
