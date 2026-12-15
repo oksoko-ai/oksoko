@@ -45,8 +45,12 @@ MANAGED_WORKER_ENV_KEYS = frozenset({
 })
 
 
-def default_task_timeouts(scope: PermissionScope, effort: str | None, ceiling: int) -> tuple[int, int | None]:
-    """Return the hard limit and the idle window for adapters with verified progress."""
+def default_task_timeouts(
+    scope: PermissionScope, effort: str | None, ceiling: int, *, supports_progress_timeout: bool,
+) -> tuple[int, int | None]:
+    """Return the hard limit and any idle window supported by the adapter."""
+    if not supports_progress_timeout:
+        return ceiling, None
     idle = {
         PermissionScope.CHAT_ONLY: 90,
         PermissionScope.READ_ONLY: 150,

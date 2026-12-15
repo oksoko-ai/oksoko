@@ -560,6 +560,8 @@ without a restart.
 
 Set global defaults with `--default-agents LIST`, `--provider-priority LIST`, `--timeout SECONDS`, and `--retries N`. Both lists are comma-separated. Set the proactive quota percentages with `--proactive-warn PCT`, `--proactive-soft-stop PCT`, and `--proactive-handover PCT`. Use these `oksoko config` options separately from project settings.
 
+The `--timeout` option sets `default_timeout_seconds`. Standard adapters use it directly as the default hard timeout. Progress-aware adapters such as Codex also enforce an idle timeout and may cap the default hard timeout lower depending on permission scope and effort, never exceeding `default_timeout_seconds`. Verified progress resets the idle window, and the hard limit still caps the total runtime.
+
 Quota reserves protect capacity for critical tasks. Provider holds and exhausted pools
 block admission at every priority. The proactive quota warnings at 20% and 10%
 usable capacity are advisory by default. The 10% warning uses the existing

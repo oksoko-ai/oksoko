@@ -106,7 +106,7 @@ def compare_snapshots(before, after, *, now=None, started=None):
         elif comparable:
             changes.append(dict(window=name, before_pct=x, after_pct=y, delta_pp=round(y - x, 6),
                                 decrease_pp=round(x - y, 6)))
-    if changes:
+    if any(change["delta_pp"] != 0 for change in changes):
         signals.append("external_or_shared_pool_change")
     return {"changes": changes, "signals": list(dict.fromkeys(signals))}
 

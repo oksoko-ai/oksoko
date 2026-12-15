@@ -38,7 +38,7 @@ Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku,
 | **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum) |
 | **Windows** (`x86_64`) | `Install-Oksoko.cmd` (**Oksoko** Başlat menüsü kısayolu ekler) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Görev Zamanlayıcı (`OksokoPanel`) | [Windows kurulumu](docs/INSTALLATION.md#windowsta-kullanıcıya-özel-kurulum) |
 
-Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#güncel-sınırlar) belgelerine bakın.
+Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#v071-doğrulama-kapsamı) belgelerine bakın.
 
 ## Paneli terminal açmadan kullanın
 

@@ -5,7 +5,7 @@ import unittest
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
 from oksoko.quota_history import compare_snapshots, quota_evidence
@@ -37,6 +37,15 @@ class QuotaHistoryTests(unittest.TestCase):
         now = datetime(2026, 12, 15, 10, 2, tzinfo=timezone.utc)
         delta = compare_snapshots(self.snapshot(90), self.snapshot(85, observed="2026-12-15T10:01:00+00:00"), now=now)
         self.assertEqual(delta["changes"][0]["delta_pp"], -5)
+        self.assertIn("external_or_shared_pool_change", delta["signals"])
+
+    def test_unchanged_quota_does_not_report_a_shared_pool_change(self):
+        now = datetime(2026, 12, 15, 10, 2, tzinfo=timezone.utc)
+        before = self.snapshot(90)
+        after = self.snapshot(90, observed="2026-12-15T10:01:00+00:00")
+        result = compare_snapshots(before, after, now=now)
+        self.assertEqual(result["changes"][0]["delta_pp"], 0)
+        self.assertEqual(result["signals"], [])
 
     def test_missing_stale_reset_pool_and_incomplete_states_are_distinguished(self):
         now = datetime(2026, 12, 15, 10, 2, tzinfo=timezone.utc)
@@ -62,6 +71,29 @@ class QuotaHistoryTests(unittest.TestCase):
             self.assertEqual(rows[0]["outcome"], "succeeded")
             self.assertEqual(store.prune_quota_measurements(keep=0), 1)
             self.assertEqual(store.list_quota_measurements(), [])
+
+    def test_record_prunes_oversized_history_and_keeps_new_measurement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            start = datetime(2026, 12, 15, 6, tzinfo=timezone.utc)
+            with store.transaction() as tx:
+                tx.executemany(
+                    """INSERT INTO quota_history (attempt_id, task_id, profile_id, provider, started_at, outcome)
+                       VALUES (?, 't1', 'work', 'fixture', ?, 'succeeded')""",
+                    ((f"a{index:05d}", (start + timedelta(seconds=index)).isoformat()) for index in range(10001)),
+                )
+            store.record_quota_measurement(
+                "new", task_id="t1", parent_task_id=None, profile_id="work", provider="fixture",
+                quota_pool="p1", before=self.snapshot(90), started_at="2026-12-15T10:00:00+00:00",
+            )
+            store.finish_quota_measurement(
+                "new", after=self.snapshot(85), outcome="succeeded", finished_at="2026-12-15T10:01:00+00:00",
+            )
+            with store.transaction() as tx:
+                self.assertEqual(tx.execute("SELECT count(*) FROM quota_history").fetchone()[0], 10000)
+                self.assertEqual(tx.execute("SELECT min(attempt_id) FROM quota_history").fetchone()[0], "a00002")
+            row, = store.list_quota_measurements(attempt_id="new")
+            self.assertEqual(row["outcome"], "succeeded")
 
     def test_schema_seven_database_gets_additive_table_and_concurrent_writes(self):
         with tempfile.TemporaryDirectory() as tmp:

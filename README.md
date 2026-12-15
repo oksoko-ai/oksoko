@@ -36,7 +36,7 @@ For guided setup, ask “Read [AI_INSTALL.md](AI_INSTALL.md), inspect my system 
 | **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS install](docs/INSTALLATION.md#double-click-install-on-macos) |
 | **Windows** (`x86_64`) | `Install-Oksoko.cmd` (adds **Oksoko** Start menu shortcut) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Task Scheduler (`OksokoPanel`) | [Windows install](docs/INSTALLATION.md#user-local-install-on-windows) |
 
-See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platform-support) and [Known Limitations](KNOWN_LIMITATIONS.md#v070-verification-scope) for current verification coverage across platforms.
+See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platform-support) and [Known Limitations](KNOWN_LIMITATIONS.md#v071-verification-scope) for current verification coverage across platforms.
 
 ## Open the panel without a terminal
 
