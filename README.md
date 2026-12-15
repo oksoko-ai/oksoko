@@ -10,82 +10,103 @@
 
 **English** | [Türkçe](docs/tr/README.md)
 
-Oksoko is a self-hosted, provider-independent system for running and coordinating AI agents. Its Python core uses the standard library and stores task state in SQLite.
+Working in Claude Code and want a second opinion from Codex? Oksoko lets you ask another allowed agent to review the same project. When you switch agents, a saved checkpoint gives the next agent the decisions, evidence and remaining work. Check it before resuming. A handover depends on the available context, permissions and quota.
 
-## Current features
+## Install with an assistant
 
-- The local Web Panel supports chat, project work, provider setup, and delivery review. The optional Telegram bot supports project jobs and approvals. The CLI, local MCP server, and local ACP bridge cover additional operator and client workflows. [Usage guide](docs/USAGE.md)
-- Managed jobs use allowlists, billing checks, quota reserves, and checkpointed failover where supported. Write workers use isolated Git worktrees. Applying their changes requires approval of the delivery digest. [Quota and failover](docs/QUOTA_AND_FAILOVER.md)
-- Claude Code, OpenAI Codex, and Antigravity (`agy`) support managed routing when admitted. Antigravity uses fail-closed usage and credit checks. Other adapters have provider-specific setup and dispatch limits. Managed execution disables paid API fallback. [Adapter matrix](docs/ADAPTERS.md)
-- Oksoko supports user-local installation on Linux, macOS, and Windows, with optional background Panel services. [Installation guide](docs/INSTALLATION.md)
+Give these two lines to an assistant that can access the repository and run commands on your machine.
 
-The latest release is v0.7.0. See the [changelog](CHANGELOG.md) for release history and the [roadmap](ROADMAP.md#remaining-development-work) for open work.
+```text
+https://github.com/oksoko-ai/oksoko
+Install this for me.
+```
 
-## Quick Start
+For guided setup, ask “Read [AI_INSTALL.md](AI_INSTALL.md), inspect my system without making changes, then show me the install location, what persists and what starts automatically.” Approve that local plan once. Keep sign-in personal. Decide separately on extra software, accounts, subscription declarations, charges, MCP settings, project import and the first real task.
 
-Installation requires Python 3.11 or newer. Git is required for verified source updates and development workspaces that use Git worktree isolation. To use the shell wrapper, put `~/.local/bin` on your `PATH` or call it by its full path. Run the installer from the extracted release or source checkout (on Windows PowerShell, run `.\scripts\install.ps1` and invoke `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` — see [Windows installation](docs/INSTALLATION.md#user-local-install-on-windows)). On Windows without a terminal, extract the release and double-click `Install-Oksoko.cmd`: it installs Oksoko for your user, starts the panel at logon, adds an **Oksoko** Start menu shortcut, and opens the panel, where missing provider CLIs and extra accounts can be added.
+## Prerequisites, Official Releases, and Platforms
 
-On macOS, extract the release to a folder you plan to keep and double-click `Install-Oksoko.command` in Finder. It installs for your user, starts the panel at login, and opens it already signed in. Reopen it with `~/.local/bin/oksoko web open`. The panel can install missing Claude Code and Codex CLIs through Homebrew after you confirm the command. [macOS installation](docs/INSTALLATION.md#double-click-install-on-macos)
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout documents the local `v0.7.1` candidate ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
+- **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
+- **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
 
-On Linux, extract the release to a folder you plan to keep and run `Install-Oksoko.sh` from your file manager. It checks for Python 3.11 or newer, installs for your user, and opens the panel already signed in. Reopen it from the **Oksoko** applications menu entry. The panel starts at login when a systemd user session is available. [Linux installation](docs/INSTALLATION.md#double-click-install-on-linux)
+| Platform | Terminal-free launcher | CLI installer & wrapper | Background Panel service | Guide |
+|---|---|---|---|---|
+| **Linux** (`x86_64`) | `Install-Oksoko.sh` (file manager; adds **Oksoko** app menu entry) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `systemd` user session (when available) | [Linux install](docs/INSTALLATION.md#double-click-install-on-linux) |
+| **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS install](docs/INSTALLATION.md#double-click-install-on-macos) |
+| **Windows** (`x86_64`) | `Install-Oksoko.cmd` (adds **Oksoko** Start menu shortcut) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Task Scheduler (`OksokoPanel`) | [Windows install](docs/INSTALLATION.md#user-local-install-on-windows) |
 
-### First five minutes
+See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platform-support) and [Known Limitations](KNOWN_LIMITATIONS.md#v070-verification-scope) for current verification coverage across platforms.
 
-Try the offline simulated demo before connecting any provider, then run your first real read-only job:
+## Open the panel without a terminal
+
+1. Extract the reviewed archive to a folder you will keep. Open the launcher in the table. It installs a user command and can register a background service on supported systems.
+2. Open the local panel in your browser. Check **Agents & Quota**. With a ready account, choose an authorized project and profile. If an account is missing, check the CLI, sign in yourself and verify the account before starting work.
+3. Use the **CLI** below for the handover and council examples. For delegation inside Claude Code, configure the optional [local MCP connection](docs/USAGE.md) and allow scoped delegation. Read-only MCP alone does not dispatch workers.
+
+With a running service, `oksoko web open` opens the panel. Without one, both that command and `oksoko web --open` can stay in the foreground. Supervise the process and check the local response with a timeout. On a headless host use private pairing as described in the [installation guide](docs/INSTALLATION.md).
+
+## CLI Setup, Offline Demo, First Real Task, and Council
+
+### 1. User-local CLI install and offline check
+
+From an extracted release or reviewed checkout (no `sudo` required; add `~/.local/bin` to `PATH` or call `~/.local/bin/oksoko`; on Windows PowerShell run `.\scripts\install.ps1` and invoke `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd`):
 
 ```bash
-# [SIMULATED — OFFLINE DEMO] No provider CLI or network calls; requires Git.
-# Uses fake providers (demo-primary, demo-backup, demo-director) in a disposable
-# temp directory and discards it afterwards. `--apply` only touches that temp checkout.
+./scripts/install.sh
+
+# Verify local installation and discover CLIs offline (no provider calls)
+oksoko --version
+oksoko paths
+oksoko setup check
+```
+
+### 2. Offline simulated demo
+
+Try Oksoko's task, failover, and deliverable flow before connecting any real provider. `oksoko try` requires Git, makes no provider CLI or network calls, runs fake providers (`demo-primary`, `demo-backup`, `demo-director`) in a disposable temporary checkout, and discards it on exit. `--apply` only touches that temporary checkout.
+
+```bash
 oksoko try
 oksoko try --json
 oksoko try --apply
-
-# [REAL PROVIDER] Register your project and run a read-only SOLO review (default scope)
-cd /path/to/your/project
-oksoko init
-oksoko agents
-oksoko quota
-oksoko run --agent codex "Summarize architecture risks in src/"
-
-# [REAL PROVIDER] Handover, inspect what was saved, and run a configured council
-oksoko handover --to claude
-oksoko status
-oksoko council run "Review retry logic" --members codex@default:highest,claude@sonnet:high --rounds 2
-oksoko council status COUNCIL_ID --json   # inspect requested/sent/verified effort and skip/failure codes
-oksoko council retry COUNCIL_ID           # retry only failed or skipped reviewers
 ```
 
-See [Usage Guide](docs/USAGE.md#4-monitoring-handover--queue-control) for what handover saves, what reaches the next director prompt, and what `oksoko_read_memory` returns.
+### 3. First real read-only task
+
+In a clean Git project you may share with both agents, check the accounts and quota before authorizing the last command. Replace the path with your project.
 
 ```bash
-# Install the user-local CLI wrapper (no sudo required)
-./scripts/install.sh
-
-# Verify local installation without provider calls
-oksoko --version
-oksoko paths
-
-# Run a managed TEAM task with automatic failover support and one or more --delegate options
-oksoko run --agent codex --mode team \
-  --delegate "claude:Review the authentication module's input validation" \
-  "Review the authentication module and summarize risks"
-
-# Resume from checkpoint
-oksoko resume
+cd /path/to/your/project
+oksoko init --allow codex,claude
+oksoko agents
+oksoko quota
+oksoko run --scope read_only --agent codex "Review the retry logic in src/"
 ```
 
-## AI-Assisted Installation
+To switch directors, preview `oksoko handover --plan`. If Claude is eligible and you want to transfer control, run `oksoko handover --to claude`. Check `oksoko status` and the [checkpoint](docs/USAGE.md#4-monitoring-handover--queue-control) before using `oksoko resume`.
 
-Give a terminal-enabled assistant (such as Claude Code, Codex, or Antigravity) this repository URL and ask it in plain language to install Oksoko and guide you. It follows the bilingual [AI installation guide](AI_INSTALL.md) to install, update, verify, or remove Oksoko on Linux, macOS, or Windows. The guide uses the user-local installer scripts (`scripts/install.sh` / `scripts/install.ps1`), detects supported CLIs locally, and proposes read-only MCP configuration for approval. Home and configured state paths may use symlinked ancestors.
+### 4. Two eligible council members
 
-Linux, macOS veya Windows’ta kurulum, güncelleme, doğrulama ve kaldırma için terminal erişimli bir yapay zekâ ajanına (Claude Code, Codex veya Antigravity) bu depo adresini verip sade Türkçe ile kurmasını ve sizi yönlendirmesini isteyebilirsiniz. Ajan [Türkçe kurulum kılavuzunu](AI_INSTALL.md#türkçe) izler, mevcut istemcileri yerel olarak saptar ve salt okunur MCP yapılandırmasını onayınıza sunar. Ev ve durum dizinlerine sembolik bağlantı içeren üst yollardan erişilebilir.
+Check that both accounts are allowed, pass billing and quota checks and support the selected effort. This example launches real reviews and synthesis. Substitute the returned ID in the following queries.
 
-## Safe local operation
+```bash
+oksoko council run "Review retry logic" --members codex@default:high,claude@default:high --rounds 2
+oksoko council status COUNCIL_ID --json --strict
+oksoko council show COUNCIL_ID
+oksoko quota history COUNCIL_ID
+```
 
-Use `oksoko paths` and `scripts/uninstall.sh --purge-state --dry-run` to inspect state before removal. Install from a reviewed commit in a separate checkout. Use the development checkout for direct writes, applying deliverables and running tests. Reinstall from a reviewed commit when updating the running source.
+Check participation, coverage and decision status separately. A finished command can leave unresolved findings. `--strict` signals incomplete results to automation. Quota changes can include other activity. See [usage](docs/USAGE.md) and [quota history](docs/QUOTA_AND_FAILOVER.md).
 
-Known paid sessions are blocked. `oksoko agents billing-ack <provider> --confirm` requires a verified account and an explicit subscription and disabled-overage confirmation. Status and resume report blocked prompt reviews when stored text cannot authenticate the original request.
+## Access, privacy and charges
+
+Oksoko runs locally and stores task state in SQLite. A provider can receive prompts, project files, reviews and checkpoint context under the access you grant. Keep secrets out of the workspace. Restrict project access and protect local logs. Review isolated write deliveries and their digest before approving application. See [Security](docs/SECURITY.md).
+
+Real work uses provider CLI sessions. Oksoko checks eligibility and blocks paid API fallback. Check subscription terms, overage settings and any credit policy before confirming usage. Provider limits and charges still apply.
+
+## Built with Oksoko
+
+For v0.7.0, agents worked on separate assignments. A coordinator distributed and integrated the work, people decided scope and approvals, and a separate auditor profile reviewed the combined candidate.
 
 ## Documentation
 
@@ -97,6 +118,10 @@ Known paid sessions are blocked. `oksoko agents billing-ack <provider> --confirm
 - [Security & Threat Model](docs/SECURITY.md)
 - [Installation & Rollback](docs/INSTALLATION.md)
 - [Usage Guide](docs/USAGE.md)
+- [AI-Assisted Installation](AI_INSTALL.md)
+- [Known Limitations](KNOWN_LIMITATIONS.md)
+- [Changelog](CHANGELOG.md)
+- [Roadmap](ROADMAP.md#remaining-development-work)
 - [Brand & Sources](docs/BRAND.md)
 - [Release checklist and validation plan](docs/RELEASE_V1_CHECKLIST.md)
 - [Archive](docs/archive/README.md)

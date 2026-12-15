@@ -12,86 +12,103 @@
 
 [English](../../README.md) | **Türkçe**
 
-Oksoko, yapay zekâ ajanlarını çalıştırmak ve birlikte yönetmek için kendi sunucunuza kurabileceğiniz, sağlayıcıdan bağımsız bir sistemdir. Python çekirdeği standart kütüphaneyi kullanır ve görev durumunu SQLite’ta saklar.
+Claude Code ile çalışırken Codex’ten ikinci bir görüş almak mı istiyorsunuz? Oksoko, aynı projeyi izin verdiğiniz başka bir ajana inceletmenizi sağlar. Ajan değiştirdiğinizde yeni ajan kaydedilen kontrol noktasından kararları, kanıtları ve kalan işi görebilir. Devam etmeden önce kaydı gözden geçirin. Devir, eldeki bağlama, izinlere ve kotaya bağlıdır.
 
-## Mevcut özellikler
+## Asistanla kurulum
 
-- Yerel web panelinden sohbet edebilir, projeler üzerinde çalışabilir, sağlayıcıları kurabilir ve teslimatları inceleyebilirsiniz. İsteğe bağlı Telegram botu proje işlerini ve onayları destekler. CLI, yerel MCP sunucusu ve yerel ACP köprüsü de operatörler ve istemciler için ek iş akışları sunar. [Kullanım kılavuzu](docs/USAGE.md)
-- Yönetilen işlerde izin listeleri, ücretlendirme kontrolleri ve kota rezervleri kullanılır. Desteklendiğinde, kontrol noktasından başka ajana geçiş (failover) yapılabilir. Yazma yetkili çalışan ajanlar yalıtılmış Git çalışma kopyaları (worktree) kullanır. Değişikliklerini uygulamak için teslimatın özet değerini onaylamanız gerekir. [Kota ve başka ajana geçiş](docs/QUOTA_AND_FAILOVER.md)
-- Claude Code, OpenAI Codex ve Antigravity (`agy`) kabul koşullarını sağladığında yönetilen yönlendirmeye katılabilir. Antigravity kullanım ve krediyi denetlerken “emin değilse engelle” (fail-closed) ilkesini uygular. Diğer bağdaştırıcıların kurulum ve iş gönderme sınırları sağlayıcıya göre değişir. Yönetilen çalıştırmada ücretli API’ye geçiş kapalıdır. [Bağdaştırıcı tablosu](docs/ADAPTERS.md)
-- Oksoko, Linux, macOS ve Windows’ta kullanıcıya özel kurulumu destekler. İsterseniz paneli arka planda hizmet olarak çalıştırabilirsiniz. [Kurulum kılavuzu](docs/INSTALLATION.md)
+Depoya erişebilen ve bilgisayarınızda komut çalıştırabilen bir asistana şu iki satırı verin.
 
-En son sürüm v0.7.0’dur. Sürüm geçmişi için [değişiklik günlüğüne](CHANGELOG.md), kalan işler için [yol haritasına](ROADMAP.md#kalan-geliştirme-işleri) bakın.
-
-## Hızlı başlangıç
-
-Kurulum için Python 3.11 veya üzeri gerekir. Doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı kullanan geliştirme alanları için Git gerekir. Kabuk sarmalayıcısını çalıştırmak için `~/.local/bin` dizinini `PATH` değişkenine ekleyin veya tam yolunu kullanın. Kurucuyu sürüm arşivini açtığınız klasörden ya da kaynak çalışma dizininden çalıştırın. Windows PowerShell’de `.\scripts\install.ps1` betiğini, ardından `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` komutunu çalıştırın ([Windows kurulumu](docs/INSTALLATION.md#windowsta-kullanıcıya-özel-kurulum)). Windows’ta terminal kullanmadan kurmak için arşivi açıp `Install-Oksoko.cmd` dosyasına çift tıklayın. Oksoko hesabınıza kurulur, panel oturum açıldığında başlatılır ve Başlat menüsüne **Oksoko** kısayolu eklenir. Açılan panelden eksik sağlayıcı CLI’larını ve ek hesapları ekleyebilirsiniz.
-
-macOS’ta sürüm arşivini kalıcı olarak kullanacağınız bir klasöre açın ve Finder’da `Install-Oksoko.command` dosyasına çift tıklayın. Oksoko hesabınıza kurulur, panel oturum açıldığında başlatılmak üzere ayarlanır ve oturumunuz açık olarak karşınıza gelir. Tekrar açmak için `~/.local/bin/oksoko web open` komutunu kullanın. Komutu onayladığınızda panel eksik Claude Code ve Codex CLI’larını Homebrew ile kurabilir. [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum)
-
-Linux’ta sürüm arşivini kalıcı olarak kullanacağınız bir klasöre açın ve dosya yöneticisinden `Install-Oksoko.sh` dosyasını çalıştırın. Kurucu Python 3.11 veya üzerini denetler, Oksoko’yu hesabınıza kurar ve paneli oturumunuz açık olarak açar. Tekrar açmak için uygulama menüsündeki **Oksoko** öğesini kullanın. systemd kullanıcı oturumu varsa panel oturum açıldığında başlar. [Linux kurulumu](docs/INSTALLATION.md#linuxta-çift-tıklayarak-kurulum)
-
-### İlk beş dakika
-
-Gerçek bir sağlayıcı bağlamadan önce çevrimdışı simüle edilmiş demoyu deneyebilir, ardından ilk salt okunur gerçek görevinizi çalıştırabilirsiniz:
-
-```bash
-# [SİMÜLE EDİLMİŞ ÇEVRİMDIŞI DEMO] Sağlayıcı CLI veya ağ çağrısı yapmaz; Git gerekir.
-# Geçici dizinde sahte sağlayıcılar (demo-primary, demo-backup, demo-director) kullanır;
-# `--apply` yalnızca geçici çalışma kopyasına uygular.
-oksoko try
-oksoko try --json
-
-# [GERÇEK SAĞLAYICI] Projeyi kaydedip ilk salt okunur SOLO incelemeyi çalıştırın
-cd /path/to/your/project
-oksoko init
-oksoko run --agent codex "Summarize architecture risks in src/"
-
-# [GERÇEK SAĞLAYICI] Devir ve konsül komutları
-oksoko handover --to claude
-oksoko council run "Review retry logic" --members codex@default:highest,claude@sonnet:high --rounds 2
-oksoko council status COUNCIL_ID --json
-oksoko council retry COUNCIL_ID
+```text
+https://github.com/oksoko-ai/oksoko
+Bunu benim için kur.
 ```
 
+Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku, sistemimi değişiklik yapmadan incele, kurulum yerini, kalıcı dosyaları ve otomatik başlayacak hizmetleri göster.” deyin. Yerel planı bir kez onaylayın. Kişisel girişi kendiniz yapın. Ek yazılım, hesap işlemleri, abonelik beyanı, ücret, MCP ayarı, proje aktarımı ve ilk gerçek görev için ayrı karar verin.
+
+## Önkoşullar, Resmî Sürümler ve Platformlar
+
+- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya yerel `v0.7.1` adayını anlatır ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
+- **Python 3.11 veya üzeri:** Kurulum ve çalıştırma için gereklidir. Çekirdeğin dış çalışma zamanı bağımlılığı yoktur.
+- **Git:** Temel kurulum ve Git kullanmayan sohbet/araştırma alanları için isteğe bağlıdır; çevrimdışı demo (`oksoko try`), doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı ile teslimat geri yükleme kullanan `development` alanları için gereklidir.
+- **Sağlayıcı CLI’ları ve hesapları:** Çevrimdışı simüle edilmiş demo için gerekmez. Yalnızca gerçek sağlayıcı görevleri için gereklidir (Claude Code, OpenAI Codex, Antigravity `agy` veya isteğe bağlı bağdaştırıcılar; bkz. [Yerleşik bağdaştırıcılar ve yetenekleri](docs/ADAPTERS.md)).
+
+| Platform | Terminal gerektirmeyen başlatıcı | CLI kurucusu ve sarmalayıcı | Arka plan Panel hizmeti | Kılavuz |
+|---|---|---|---|---|
+| **Linux** (`x86_64`) | `Install-Oksoko.sh` (dosya yöneticisi; **Oksoko** uygulama menüsü öğesi ekler) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `systemd` kullanıcı oturumu (varsa) | [Linux kurulumu](docs/INSTALLATION.md#linuxta-çift-tıklayarak-kurulum) |
+| **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum) |
+| **Windows** (`x86_64`) | `Install-Oksoko.cmd` (**Oksoko** Başlat menüsü kısayolu ekler) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Görev Zamanlayıcı (`OksokoPanel`) | [Windows kurulumu](docs/INSTALLATION.md#windowsta-kullanıcıya-özel-kurulum) |
+
+Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#güncel-sınırlar) belgelerine bakın.
+
+## Paneli terminal açmadan kullanın
+
+1. İncelenmiş arşivi saklayacağınız klasöre çıkarıp tablodaki başlatıcıyı açın. Başlatıcı kullanıcı komutunu kurar ve desteklenen sistemlerde arka plan hizmeti kaydedebilir.
+2. Yerel panelde **Ajanlar ve Kota** bölümüne bakın. Hesap hazırsa yetkili olduğunuz projeyi ve profili seçin. Hesap eksikse sağlayıcının komut satırı aracını kontrol edin, girişi kendiniz yapın ve göreve başlamadan önce hesabı doğrulayın.
+3. Aşağıdaki devir ve konsül örnekleri **CLI** kullanır. Claude Code içinden görev devretmek için isteğe bağlı [yerel MCP bağlantısını](docs/USAGE.md) yapılandırıp sınırlı görev devrine izin verin. Salt okunur MCP tek başına işçi başlatmaz.
+
+Hizmet çalışıyorsa `oksoko web open` paneli açar. Hizmet yoksa bu komut da `oksoko web --open` da ön planda kalabilir. Süreci gözetim altında başlatıp yerel yanıtı süre sınırıyla kontrol edin. Ekransız sunucuda [kurulum kılavuzundaki](docs/INSTALLATION.md) özel eşleştirmeyi kullanın.
+
+## CLI Kurulumu, Çevrimdışı Demo, İlk Gerçek Görev ve Konsül
+
+### 1. Kullanıcıya özel CLI kurulumu ve çevrimdışı denetim
+
+Açılmış sürüm klasöründen veya incelenmiş kaynak dizininden çalıştırın (`sudo` gerekmez; `~/.local/bin` dizinini `PATH`’e ekleyin veya `~/.local/bin/oksoko` yolunu kullanın; Windows PowerShell’de `.\scripts\install.ps1` çalıştırıp `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` komutunu çağırın):
+
 ```bash
-# CLI sarmalayıcısını hesabınıza kurun (sudo gerekmez)
 ./scripts/install.sh
 
-# Sağlayıcılara çağrı yapmadan yerel kurulumu doğrulayın
+# Sağlayıcı çağrısı yapmadan yerel kurulumu ve mevcut CLI'ları doğrulayın
 oksoko --version
 oksoko paths
-
-# Hedef proje dizinine geçip projeyi kaydedin
-cd /path/to/your/project
-oksoko init
-
-# Kullanılabilir ajanları ve kota durumunu inceleyin (sağlayıcı denetimleri çalışır)
-oksoko agents
-oksoko quota
-
-# Bir veya daha fazla --delegate seçeneğiyle otomatik başka ajana geçişi destekleyen yönetilen bir TEAM görevi çalıştırın
-oksoko run --agent codex --mode team \
-  --delegate "claude:Review the authentication module's input validation" \
-  "Review the authentication module and summarize risks"
-
-# Durumu kontrol edin, kontrol noktasından sürdürün veya yönetimi elle devredin
-oksoko status
-oksoko handover --to claude
-oksoko resume
+oksoko setup check
 ```
 
-## Yapay zekâ destekli kurulum
+### 2. Çevrimdışı simüle edilmiş demo
 
-Terminal erişimi olan bir asistana (Claude Code, Codex veya Antigravity gibi) bu deponun adresini verin. Oksoko’yu kurmasını ve size yol göstermesini kendi sözcüklerinizle isteyin. Asistan Linux, macOS veya Windows’ta Oksoko’yu kurmak, güncellemek, doğrulamak veya kaldırmak için iki dilli [yapay zekâ ile kurulum kılavuzunu](../../AI_INSTALL.md) izler. Kılavuz kullanıcıya özel kurulum betiklerini (`scripts/install.sh` / `scripts/install.ps1`) kullanır, desteklenen CLI’ları yerelde bulur ve salt okunur MCP yapılandırmasını onayınıza sunar. Ev dizini ve yapılandırılmış durum dizinlerinin üst dizinleri sembolik bağlantı olabilir.
+Gerçek bir sağlayıcı bağlamadan önce Oksoko’nun görev, başka ajana geçiş ve teslimat akışını deneyin. `oksoko try` Git gerektirir, sağlayıcı CLI’larına veya ağa çağrı yapmaz, geçici bir Git kopyasında sahte sağlayıcılar (`demo-primary`, `demo-backup`, `demo-director`) kullanır ve çıkışta bu geçici alanı siler. `--apply` yalnızca bu geçici kopyaya uygular.
 
-Linux, macOS veya Windows’ta kurulum, güncelleme, doğrulama ve kaldırma için terminal erişimli bir yapay zekâ ajanına (Claude Code, Codex veya Antigravity) bu depo adresini verip sade Türkçe ile kurmasını ve sizi yönlendirmesini isteyebilirsiniz. Ajan [Türkçe kurulum kılavuzunu](../../AI_INSTALL.md#türkçe) izler, mevcut istemcileri yerel olarak saptar ve salt okunur MCP yapılandırmasını onayınıza sunar. Ev ve durum dizinlerine sembolik bağlantı içeren üst yollardan erişilebilir.
+```bash
+oksoko try
+oksoko try --json
+oksoko try --apply
+```
 
-## Yerelde güvenli çalışma
+### 3. İlk gerçek salt okunur görev
 
-Kaldırmadan önce `oksoko paths` ve `scripts/uninstall.sh --purge-state --dry-run` ile durumu inceleyin. İncelenmiş bir commit’i ayrı bir çalışma dizininden kurun. Doğrudan yazma, teslimatları uygulama ve testler için geliştirme dizinini kullanın. Çalışan kaynak kodunu güncellerken incelenmiş bir commit’ten yeniden kurun.
+İki ajanla da paylaşma izniniz olan temiz bir Git projesinde çalışın. Yolu kendi projenizle değiştirin. Son komuta onay vermeden önce hesapları ve kotayı kontrol edin.
 
-Ücretli olduğu bilinen oturumlar engellenir. `oksoko agents billing-ack <provider> --confirm` için doğrulanmış bir hesap gerekir. Aboneliği kullandığınızı ve kota aşımına bağlı ücretlendirmenin kapalı olduğunu açıkça onaylamanız gerekir. Kayıtlı metin özgün isteği doğrulamaya yetmiyorsa durum ve sürdürme komutları, istem incelemesinin engellendiğini bildirir.
+```bash
+cd /path/to/your/project
+oksoko init --allow codex,claude
+oksoko agents
+oksoko quota
+oksoko run --scope read_only --agent codex "Review the retry logic in src/"
+```
+
+Yönetici değiştirmek için önce `oksoko handover --plan` ile seçeneklere bakın. Claude uygunsa ve devretmek istiyorsanız `oksoko handover --to claude` çalıştırın. `oksoko resume` öncesinde `oksoko status` çıktısını ve [kontrol noktasını](docs/USAGE.md) inceleyin.
+
+### 4. İki uygun üyeli konsül
+
+İki hesabın da projede izinli olduğunu, ücret ve kota denetimlerinden geçtiğini, seçilen eforu desteklediğini doğrulayın. Bu örnek gerçek incelemeler ve sentez başlatır. Sorgularda dönen kimliği kullanın.
+
+```bash
+oksoko council run "Review retry logic" --members codex@default:high,claude@default:high --rounds 2
+oksoko council status COUNCIL_ID --json --strict
+oksoko council show COUNCIL_ID
+oksoko quota history COUNCIL_ID
+```
+
+Katılımı, kapsamı ve karar durumunu ayrı kontrol edin. Komut tamamlansa da açık bulgular kalabilir. `--strict` otomasyona eksik sonucu bildirir. Kota değişimleri başka kullanımları da içerebilir. [Kullanım](docs/USAGE.md) ve [kota geçmişi](docs/QUOTA_AND_FAILOVER.md) kılavuzlarına bakın.
+
+## Erişim, gizlilik ve ücretler
+
+Oksoko yerel çalışır ve görev durumunu SQLite’ta tutar. Verdiğiniz erişim kapsamında istemler, proje dosyaları, incelemeler ve kontrol noktası bağlamı sağlayıcıya gidebilir. Sırları çalışma alanı dışında tutun. Proje erişimini sınırlayın ve yerel günlükleri koruyun. Yalıtılmış yazma teslimatlarını ve içerik özetini uygulamaya onay vermeden önce inceleyin. [Güvenlik kılavuzuna](docs/SECURITY.md) bakın.
+
+Gerçek işler sağlayıcıların CLI oturumlarını kullanır. Oksoko uygunluğu denetler ve ücretli API’ye geçişi engeller. Kullanımı onaylamadan önce abonelik koşullarını, aşım ayarlarını ve varsa kredi politikasını kontrol edin. Sağlayıcının sınırları ve ücretleri geçerlidir.
+
+## Built with Oksoko
+
+v0.7.0 geliştirilirken ajanlar ayrı görevler üstlendi. Koordinatör işleri dağıttı ve birleştirdi. Kapsama ve onaylara insanlar karar verdi. Ayrı bir denetçi profili birleşik adayı inceledi.
 
 ## Belgeler
 
@@ -103,6 +120,10 @@ Kaldırmadan önce `oksoko paths` ve `scripts/uninstall.sh --purge-state --dry-r
 - [Güvenlik ve tehdit modeli](docs/SECURITY.md)
 - [Kurulum ve geri alma](docs/INSTALLATION.md)
 - [Kullanım kılavuzu](docs/USAGE.md)
+- [Yapay zekâ destekli kurulum](../../AI_INSTALL.md#türkçe)
+- [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)
+- [Değişiklik günlüğü](CHANGELOG.md)
+- [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri)
 - [Marka ve kaynaklar](docs/BRAND.md)
 - [Sürüm kontrol listesi ve doğrulama planı](docs/RELEASE_V1_CHECKLIST.md)
 - [Arşiv](docs/archive/README.md)

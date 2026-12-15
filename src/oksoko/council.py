@@ -39,6 +39,11 @@ _REPORT_VERSION = 1
 _UNKNOWN = "UNKNOWN"
 _DIAGNOSTIC_CHARS = 512
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_PROVIDER_EFFORT_LEVELS = {
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "ultra"),
+    "claude": ("low", "medium", "high", "max"),
+    "agy": ("low", "medium", "high", "xhigh", "max"),
+}
 _RUNTIME_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
 _QUOTA_STATUSES = {"exhausted", "shared_pool_exhausted", "reserved_for_critical", "hard_quota_threshold"}
 _ROUTE_REASONS = {
@@ -643,6 +648,44 @@ class Council:
             "status": "planned", "started": False,
         }
 
+    @staticmethod
+    def _resolve_highest_effort(adapter, family: str, model: str | None, options: tuple[Any, ...]) -> tuple[str | None, str]:
+        order = _PROVIDER_EFFORT_LEVELS.get(family, _EFFORT_LEVELS)
+        model_id = adapter.default_model if model is None else model
+        option = next((item for item in options if item.id == model_id), None)
+        levels = option.efforts if option else ()
+        resolved_model = model
+        if not levels and family == "agy" and isinstance(model, str) and model and model != "default":
+            base = None
+            matched: list[str] = []
+            prefix = f"{model}-"
+            direct = [
+                item.id[len(prefix):]
+                for item in options
+                if not item.efforts and item.id.startswith(prefix) and item.id[len(prefix):] in order
+            ]
+            if direct:
+                base = model
+                matched = direct
+            elif option is not None:
+                candidate, sep, suffix = model.rpartition("-")
+                if sep and candidate and suffix in order:
+                    base = candidate
+                    base_prefix = f"{base}-"
+                    base_option = next((item for item in options if item.id == base and item.efforts), None)
+                    matched = list(base_option.efforts) if base_option is not None else []
+                    matched.extend(
+                        item.id[len(base_prefix):]
+                        for item in options
+                        if not item.efforts and item.id.startswith(base_prefix) and item.id[len(base_prefix):] in order
+                    )
+            if base is not None and matched:
+                resolved_model = base
+                levels = tuple(dict.fromkeys(matched))
+        if levels and all(level in order for level in levels):
+            return resolved_model, max(levels, key=order.index)
+        raise ValueError("The highest supported effort could not be determined for this model")
+
     def _plan_selection(self, member: dict[str, Any], *, retry=False) -> None:
         name, model = member["provider"], member["model"]["requested"]
         effort = member["effort"]["requested"]
@@ -663,14 +706,8 @@ class Council:
             model, effort = member["model"]["planned"], member["effort"]["planned"]
         elif effort == "highest":
             options = adapter.model_catalog() if catalog is None else catalog
-            option = next((item for item in options if item.id == model), None)
-            levels = option.efforts if option else ()
-            if len(levels) == 1:
-                effort = levels[0]
-            elif levels and all(level in _EFFORT_LEVELS for level in levels):
-                effort = max(levels, key=_EFFORT_LEVELS.index)
-            else:
-                raise ValueError("The highest supported effort could not be determined for this model")
+            family = adapter.name if adapter.name in _PROVIDER_EFFORT_LEVELS else member["agent"]
+            model, effort = self._resolve_highest_effort(adapter, family, model, options)
         if catalog is not None:
             adapter._validate_model_catalog_selection(model, effort, catalog)
         elif adapter.uses_live_model_catalog:

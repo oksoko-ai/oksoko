@@ -49,6 +49,7 @@ class AgyDiscovery(AdapterDiscovery):
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _CLAUDE_GPT_POOL = "Claude and GPT models"
 _CLAUDE_GPT_MODEL = re.compile(r"^(?:claude|gpt)(?:[\W_]|\d|$)", re.IGNORECASE)
+_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 
 
 def _usage_quota_account(data: dict[str, Any]) -> tuple[str, str | None] | None:
@@ -245,15 +246,21 @@ class AgyAdapter(BaseAdapter):
     def _validate_model_catalog_selection(
         self, model: str | None, effort: str | None, catalog: tuple[ModelOption, ...] | None = None,
     ) -> None:
-        if catalog is not None and effort is not None:
-            if not model or not any(option.id == f"{model}-{effort}" for option in catalog):
+        if effort is not None:
+            options = self.model_catalog() if catalog is None else catalog
+            supported = bool(model) and effort in _EFFORT_LEVELS and any(
+                (option.id == f"{model}-{effort}" and not option.efforts)
+                or (option.id == model and effort in option.efforts)
+                for option in options
+            )
+            if not supported:
                 raise ValueError("Adapter 'agy' does not support the requested effort for this model")
             return
         if catalog is not None:
             # Preserve the established base aliases when the CLI lists their effort-specific variants.
             listed = {option.id for option in catalog}
-            if any(option.id == model and any(
-                f"{model}-{level}" in listed for level in option.efforts
+            if any(option.id == model and option.efforts and any(
+                f"{model}-{level}" in listed for level in (*option.efforts, *_EFFORT_LEVELS)
             ) for option in self.model_catalog()):
                 return
         super()._validate_model_catalog_selection(model, effort, catalog)
