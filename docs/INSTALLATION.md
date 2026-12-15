@@ -13,9 +13,19 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v070-verification-scope) tracks open verification for v0.7.0. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v071-verification-scope) tracks open verification for v0.7.1. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
+
+## Starting the panel without blocking installation
+
+Before launching, check the configured port and existing service. The default is `127.0.0.1:8765`. Stop if another application owns the address. Use an independently supervised process for any server command. Poll `GET /` on loopback for HTTP 200 and the Oksoko page with a finite deadline (for example 45 seconds). Report a timeout or early exit. Keep the PID and private output for the user. Never start a second copy on timeout.
+
+- **Installed service.** Reuse the existing service and port. On a desktop, `oksoko web open` can start the registered service. If unavailable, it can fall back to a foreground server.
+- **Desktop without a service.** `oksoko web --open` starts a foreground server. Launch it as a separate job and explain how to stop that job. The basic POSIX wrapper installer does not enable login startup.
+- **Headless host.** Use `oksoko web pair` for an existing panel or supervise `oksoko web --pair` for a new one. Use an approved private connection to loopback. Share only the short-lived pairing code privately with the owner. Never expose the port or access key.
+
+After reinstalling, verify one service registration and one responding listener. Do not create a second service to recover a stalled launch.
 
 ## Double-click install on Linux
 
@@ -215,12 +225,12 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.7.0 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.7.0`. The first writable state open migrates
+2. Install v0.7.1 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.7.1`. The first writable state open migrates
    the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.7.0 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.7.1 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version

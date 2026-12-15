@@ -15,9 +15,19 @@
 | **macOS** (Intel) | `x86_64` | Platform davranışı test düzeneklerinde benzetimle sınandı. Gerçek cihazda doğrulama bekleniyor. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (veya açıkça belirtilen `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Windows üzerinde çalışan CI testleri kullanıcıya özel kurma/kaldırmayı (`-InstallDir` ve Görev Zamanlayıcı hizmetleri dahil), sarmalayıcıyı, yapılandırmayı, durum sahipliğini ve ACL’leri, yönetilen süreç gözetimini, çökme sonrası kurtarmayı, WAL yardımcı dosyalarını, panel/iş/bellek/Telegram işlevlerini ve Git teslimatını kapsar. Fiziksel Windows cihazındaki uçtan uca deneme ertelendi. | Yapılandırma için `%APPDATA%\oksoko\config`, veri ve durum için `%LOCALAPPDATA%\oksoko` veya `OKSOKO_HOME` / Görev Zamanlayıcı |
 
-[External Director pilotu](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) önceki doğrulama sonuçlarını belgeler. v0.6.9 için açık doğrulama işleri [bilinen sınırlamalar](../KNOWN_LIMITATIONS.md#v069-doğrulama-kapsamı) belgesinde izlenir. Özellik geliştirme ve kararlılık çalışmaları bittikten sonra toplu ve bağımsız doğrulama planlanıyor.
+[External Director pilotu](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) önceki doğrulama sonuçlarını belgeler. v0.7.1 için açık doğrulama işleri [bilinen sınırlamalar](../KNOWN_LIMITATIONS.md#v071-doğrulama-kapsamı) belgesinde izlenir. Özellik geliştirme ve kararlılık çalışmaları bittikten sonra toplu ve bağımsız doğrulama planlanıyor.
 
 Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md) bakın.
+
+## Kurulumu bekletmeden paneli başlatma
+
+Önce ayarlı portu ve mevcut servisi kontrol edin. Varsayılan adres `127.0.0.1:8765`. Adresi başka bir uygulama kullanıyorsa durun. Sunucu komutlarını bağımsız, izlenebilir süreçte başlatın. Yerel adreste `GET /` isteğiyle HTTP 200 ve Oksoko sayfasını sınırlı süre boyunca (örneğin 45 saniye) kontrol edin. Zaman aşımını veya erken kapanmayı bildirin. Süreç kimliğini ve özel çıktıyı kullanıcı için saklayın. Süre dolunca ikinci kopya başlatmayın.
+
+- **Kurulu servis.** Mevcut servisi ve portu kullanın. Masaüstünde `oksoko web open` kayıtlı servisi başlatabilir. Servis bulunmazsa komut ön planda kalabilir.
+- **Servissiz masaüstü.** `oksoko web --open` ön planda sunucu başlatır. Ayrı bir iş olarak çalıştırıp nasıl durdurulacağını açıklayın. Temel POSIX komut kurulumu otomatik başlatmayı açmaz.
+- **Ekransız sunucu.** Çalışan panel için `oksoko web pair`, yeni panel için ayrı süreçte `oksoko web --pair` kullanın. Yerel adrese onaylı özel bağlantıyla erişin. Yalnızca kısa süreli eşleştirme kodunu sahibine özel olarak iletin. Portu veya erişim anahtarını dışarı açmayın.
+
+Yeniden kurulumda tek servis kaydı ve tek yanıt veren dinleyici olduğunu kontrol edin. Takılan açılışı düzeltmek için ikinci servis oluşturmayın.
 
 ## Linux’ta çift tıklayarak kurulum
 
@@ -140,8 +150,8 @@ oksoko integrate --dry-run
 ## v0.3.x sürümünden yükseltme ve geri alma
 
 1. Paneli, botu, kuyruk, MCP ve ACP süreçlerini durdurun. Yönetilen işlerin bitmesini bekleyin. `oksoko paths` ile yapılandırma, veri ve durum dizinlerini bulun. Ana SQLite veritabanının tutarlı bir yedeğini alın. Panel geçmişini, özel belleği ve saklanan teslimatları yedekle birlikte tutun. Önceki kaynağın veya paketin tam olarak aynı sürümünü erişilebilir tutun.
-2. v0.6.9’u ayrı ve incelenmiş bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısında `0.6.9` yazdığını doğrulayın. Durum ilk kez yazılabilir açıldığında ana veritabanı şema 2’den (v0.3.0) veya şema 5’ten (v0.3.1) şema 7’ye geçirilir. Hizmetleri yeniden başlatmadan önce kayıtlı projeleri, son görevleri ve saklanan teslimatları doğrulayın.
-3. Geri almak için v0.6.9’u durdurun ve durumunun ayrı bir kopyasını saklayın. Yükseltme öncesi anlık görüntüyü özgün durum dizinlerine geri yükleyin. Kök dizinleri ve sahiplik işaretlerini koruyun. Tam olarak eski v0.3.x sürümünü yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürüm şema 7’yi reddettiği için yükseltme öncesinden eşleşen durum verilerine ihtiyaç duyar.
+2. v0.7.1’u ayrı ve incelenmiş bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısında `0.7.1` yazdığını doğrulayın. Durum ilk kez yazılabilir açıldığında ana veritabanı şema 2’den (v0.3.0) veya şema 5’ten (v0.3.1) şema 7’ye geçirilir. Hizmetleri yeniden başlatmadan önce kayıtlı projeleri, son görevleri ve saklanan teslimatları doğrulayın.
+3. Geri almak için v0.7.1’u durdurun ve durumunun ayrı bir kopyasını saklayın. Yükseltme öncesi anlık görüntüyü özgün durum dizinlerine geri yükleyin. Kök dizinleri ve sahiplik işaretlerini koruyun. Tam olarak eski v0.3.x sürümünü yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürüm şema 7’yi reddettiği için yükseltme öncesinden eşleşen durum verilerine ihtiyaç duyar.
 
 ## v0.3.0’dan yükseltme ve geri alma
 
