@@ -12,7 +12,8 @@ import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable
 
@@ -60,8 +61,8 @@ class _TerminalReport:
         self.fields: dict[str, Any] = {}
         self.overflow = False
 
-    def feed(self, chunk: bytes | None) -> None:
-        self.observer.feed(chunk)
+    def feed(self, chunk: bytes | None) -> ProcessProgress | None:
+        progress = self.observer.feed(chunk)
         if chunk is None:
             return
         if self.line_oriented:
@@ -72,6 +73,7 @@ class _TerminalReport:
             else:
                 self.overflow = True
                 self.buffer.clear()
+        return progress
 
     def _read(self, raw: bytes | bytearray, *, event_stream: bool) -> None:
         try:
@@ -300,6 +302,43 @@ class JsonTerminalOutput:
     metadata: dict[str, Any]
 
 
+class ProcessProgress(StrEnum):
+    AGENT_MESSAGE = "agent_message"
+    COMMAND_EXECUTION = "command_execution"
+    FILE_CHANGE = "file_change"
+    MCP_TOOL_CALL = "mcp_tool_call"
+    TURN_COMPLETED = "turn_completed"
+
+
+@dataclass(frozen=True)
+class ProcessDiagnostics:
+    timeout_seconds: float
+    idle_timeout_seconds: float | None
+    duration_seconds: float
+    last_output_seconds: float | None
+    last_progress_seconds: float | None
+    last_progress: ProcessProgress | None
+    stdout_bytes: int
+    stderr_bytes: int
+    returncode: int
+    stop_reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    def message(self) -> str:
+        limit = f"Limit {self.timeout_seconds:g}s"
+        if self.idle_timeout_seconds is not None:
+            limit += f", idle limit {self.idle_timeout_seconds:g}s"
+        progress = "none" if self.last_progress is None else f"{self.last_progress} at {self.last_progress_seconds:g}s"
+        activity = "none" if self.last_output_seconds is None else f"at {self.last_output_seconds:g}s"
+        return (
+            f"{self.stop_reason}. {limit}. Elapsed {self.duration_seconds:g}s. "
+            f"Last progress {progress}. Last output {activity} "
+            f"(stdout {self.stdout_bytes} bytes, stderr {self.stderr_bytes} bytes). Exit {self.returncode}."
+        )
+
+
 @dataclass(frozen=True)
 class ProcessResult:
     returncode: int
@@ -321,6 +360,7 @@ class ProcessResult:
     stderr_error_kind: ErrorKind | None = None
     stderr_retry_after_seconds: int | None = None
     stderr_refresh_failed: bool = False
+    diagnostics: ProcessDiagnostics | None = None
 
 
 def _read_bounded(
@@ -330,7 +370,7 @@ def _read_bounded(
     stream_name: str = "stdout",
     on_output_chunk: Callable[[str, str], None] | None = None,
     observe: Callable[[bytes | None], None] | None = None,
-    stats: dict[str, int | bool] | None = None,
+    stats: dict[str, int | float | bool] | None = None,
     *,
     line_oriented: bool = True,
     truncate_long_records: bool = False,
@@ -338,29 +378,50 @@ def _read_bounded(
     """Read stream up to limit_bytes while draining the remainder to prevent deadlock."""
     captured = 0
     total_bytes = 0
+    record = bytearray()
     skipping_record = False
-    observe_records = observe is not None and line_oriented
     while True:
-        chunk = stream.readline(MAX_RECORD_BYTES + 1) if observe_records else stream.read(8192)
+        chunk = stream.read1(8192)
         if not chunk:
             break
         total_bytes += len(chunk)
+        if stats is not None:
+            stats["last_output"] = time.monotonic()
         if observe is not None:
             try:
-                if not observe_records:
+                if not line_oriented:
                     observe(chunk)
-                elif not skipping_record:
-                    observe(chunk if len(chunk) <= MAX_RECORD_BYTES or truncate_long_records else None)
+                else:
+                    parts = chunk.split(b"\n")
+                    for index, part in enumerate(parts):
+                        complete = index < len(parts) - 1
+                        if not skipping_record:
+                            piece = part + b"\n" if complete else part
+                            remaining = MAX_RECORD_BYTES + 1 - len(record)
+                            record.extend(piece[:remaining])
+                            if len(record) > MAX_RECORD_BYTES:
+                                observe(bytes(record) if truncate_long_records else None)
+                                skipping_record = True
+                                record.clear()
+                            elif complete:
+                                observe(bytes(record))
+                                record.clear()
+                        if complete:
+                            skipping_record = False
             except Exception:
                 if stats is not None:
                     stats["observer_failed"] = True
                 observe = None
-                observe_records = False
-            skipping_record = observe_records and len(chunk) > MAX_RECORD_BYTES and not chunk.endswith(b"\n")
         if captured < limit_bytes:
             remaining = limit_bytes - captured
             sink.append(chunk[:remaining])
             captured += min(len(chunk), remaining)
+    if observe is not None and record:
+        try:
+            observe(bytes(record))
+        except Exception:
+            if stats is not None:
+                stats["observer_failed"] = True
     truncated = total_bytes > limit_bytes
     if stats is not None:
         stats["bytes"] = total_bytes
@@ -378,6 +439,10 @@ def _read_bounded(
 def terminate_process_group(pid: int, grace_seconds: float = 3.0) -> bool:
     """Delegate process-group termination to the active PlatformAdapter."""
     return get_platform().terminate_process_group(pid, grace_seconds=grace_seconds)
+
+
+class _StartupTimeout(TimeoutError):
+    pass
 
 
 class ProcessRunner:
@@ -405,7 +470,10 @@ class ProcessRunner:
         argv: list[str],
         *,
         cwd: Path,
-        timeout_seconds: int = 600,
+        timeout_seconds: float = 600,
+        idle_timeout_seconds: float | None = None,
+        read_only: bool = False,
+        startup_stderr_banner: str | None = None,
         env_overrides: dict[str, str] | None = None,
         strip_env_keys: tuple[str, ...] = (),
         allow_env_keys: tuple[str, ...] = (),
@@ -440,6 +508,8 @@ class ProcessRunner:
             strip_env_keys=strip_env_keys,
             allow_env_keys=allow_env_keys,
         )
+        if read_only or self.os_readonly_sandbox:
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
         plat = get_platform()
         plat.require_managed_process_groups()
         if self.os_readonly_sandbox:
@@ -462,13 +532,20 @@ class ProcessRunner:
                 env["SYSTEMROOT"] = system_root
 
         started = time.monotonic()
+        hard_limit = max(1, timeout_seconds)
+        deadline = started + hard_limit
 
         def should_cancel() -> bool:
             return bool((cancel_event and cancel_event.is_set())
                         or (is_canceled_fn and is_canceled_fn()))
 
         if should_cancel():
-            return ProcessResult(125, "", "", False, True, 0, 0)
+            result = ProcessResult(125, "", "", False, True, 0, 0, diagnostics=ProcessDiagnostics(
+                hard_limit, idle_timeout_seconds, 0, None, None, None, 0, 0, 125, "canceled_before_launch",
+            ))
+            if (evidence := _process_evidence.get()) is not None:
+                evidence[:] = [result]
+            return result
         gate_read = gate_write = ack_read = ack_write = None
         command = safe_argv
         if launch_check is not None:
@@ -515,8 +592,8 @@ class ProcessRunner:
 
         out_chunks: list[bytes] = []
         err_chunks: list[bytes] = []
-        out_stats: dict[str, int | bool] = {"bytes": 0, "truncated": False}
-        err_stats: dict[str, int | bool] = {"bytes": 0, "truncated": False}
+        out_stats: dict[str, int | float | bool] = {"bytes": 0, "truncated": False}
+        err_stats: dict[str, int | float | bool] = {"bytes": 0, "truncated": False}
 
         def read_output(stream, limit, sink, name, callback, observe, stats, **kwargs):
             try:
@@ -528,10 +605,19 @@ class ProcessRunner:
         destination = _terminal_report.get()
         report = _TerminalReport(stdout_observer) if destination is not None and stdout_observer is not None else None
         observer = report or stdout_observer
+        last_progress: tuple[float, ProcessProgress] | None = None
+        stopped_at: float | None = None
+
+        def observe_stdout(chunk: bytes | None) -> None:
+            nonlocal last_progress
+            progress = observer.feed(chunk)
+            if isinstance(progress, ProcessProgress) and stopped_at is None:
+                last_progress = time.monotonic(), progress
+
         t_out = threading.Thread(
             target=read_output,
             args=(proc.stdout, raw_capture_limit, out_chunks, "stdout", on_output_chunk,
-                  observer.feed if observer else None, out_stats),
+                  observe_stdout if observer else None, out_stats),
             kwargs={"line_oriented": getattr(observer, "line_oriented", True)},
             daemon=True,
         )
@@ -546,8 +632,19 @@ class ProcessRunner:
         timed_out = False
         canceled = False
         completed_normally = False
-        deadline = started + max(1, timeout_seconds)
+        stop_reason = None
         input_writer = None
+
+        def interruption(now: float, *, draining: bool = False) -> str | None:
+            if canceled or should_cancel():
+                return "canceled"
+            if now >= deadline:
+                return "drain_timeout" if draining else "hard_timeout"
+            if not draining and idle_timeout_seconds is not None:
+                progress = last_progress
+                if now >= max(running_since, progress[0] if progress else running_since) + idle_timeout_seconds:
+                    return "idle_timeout"
+            return None
 
         def write_input() -> None:
             try:
@@ -576,15 +673,18 @@ class ProcessRunner:
                                 launch_check()
                             remaining = min(5.0, deadline - time.monotonic())
                             if remaining <= 0:
-                                raise TimeoutError("Startup deadline expired before gate release")
+                                raise _StartupTimeout("Startup deadline expired before gate release")
                             os.write(gate_write, b"1")
                             if windows:
-                                _wait_windows_ack(ack_read, remaining, should_cancel)
+                                try:
+                                    _wait_windows_ack(ack_read, remaining, should_cancel)
+                                except TimeoutError as exc:
+                                    raise _StartupTimeout(str(exc)) from exc
                             else:
                                 with selectors.DefaultSelector() as selector:
                                     selector.register(ack_read, selectors.EVENT_READ)
                                     if not selector.select(remaining):
-                                        raise TimeoutError("Timed out confirming agent startup")
+                                        raise _StartupTimeout("Timed out confirming agent startup")
                             # EOF means the gate exited without starting the agent.
                             if os.read(ack_read, 1) != b"1":
                                 raise RuntimeError("Agent startup gate closed before acknowledgement")
@@ -603,12 +703,20 @@ class ProcessRunner:
                             authorize_launch(launch)
                     except _WindowsStartupCanceled:
                         canceled = True
+                    except _StartupTimeout:
+                        timed_out = True
+                        stop_reason = "startup_timeout"
+                        stopped_at = time.monotonic()
                     except BrokenPipeError:
                         if not should_cancel():
                             raise
                         canceled = True
                 os.close(gate_write)
                 gate_write = None
+
+            running_since = time.monotonic()
+            if timed_out:
+                terminate_process_group(pgid, grace_seconds=1.5)
 
             if windows and proc.stdin is not None:
                 input_writer = threading.Thread(target=write_input, daemon=True)
@@ -617,13 +725,12 @@ class ProcessRunner:
                 os.set_blocking(proc.stdin.fileno(), False)
 
             while proc.poll() is None:
-                if canceled or should_cancel():
-                    canceled = True
-                    terminate_process_group(pgid, grace_seconds=1.5)
-                    proc.poll()
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
+                now = time.monotonic()
+                if reason := interruption(now):
+                    stop_reason = stop_reason or reason
+                    stopped_at = stopped_at or now
+                    canceled = canceled or reason == "canceled"
+                    timed_out = timed_out or reason != "canceled"
                     terminate_process_group(pgid, grace_seconds=1.5)
                     proc.poll()
                     break
@@ -651,12 +758,12 @@ class ProcessRunner:
             # P1-05: Ensure the ENTIRE process group (including lingering grandchildren) has exited
             # before returning! Wait up to remaining deadline, then terminate any stragglers.
             while plat.is_process_group_alive(pgid):
-                if should_cancel():
-                    canceled = True
-                    terminate_process_group(pgid)
-                    break
-                if time.monotonic() >= deadline:
-                    timed_out = True
+                now = time.monotonic()
+                if reason := interruption(now, draining=True):
+                    stop_reason = stop_reason or reason
+                    stopped_at = stopped_at or now
+                    canceled = canceled or reason == "canceled"
+                    timed_out = timed_out or reason != "canceled"
                     terminate_process_group(pgid)
                     break
                 time.sleep(0.05)
@@ -703,7 +810,19 @@ class ProcessRunner:
 
         stdout = b"".join(out_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""
         stderr = b"".join(err_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""
+        if startup_stderr_banner is not None:
+            stderr = "".join(
+                line for line in stderr.splitlines(keepends=True)
+                if line.strip().removesuffix("...") != startup_stderr_banner
+            )
         duration = round(time.monotonic() - started, 3)
+        last_output = max(out_stats.get("last_output", started), err_stats.get("last_output", started))
+        diagnostics = ProcessDiagnostics(
+            hard_limit, idle_timeout_seconds, duration, round(last_output - started, 3) if last_output > started else None,
+            round(last_progress[0] - started, 3) if last_progress else None, last_progress[1] if last_progress else None,
+            int(out_stats["bytes"]), int(err_stats["bytes"]), proc.returncode,
+            "canceled" if canceled else stop_reason or ("exited" if proc.returncode == 0 else "nonzero_exit"),
+        )
 
         saved_log_path: str | None = None
         if log_name:
@@ -715,6 +834,7 @@ class ProcessRunner:
                 f"=== EXIT ===\nreturncode={proc.returncode} timed_out={timed_out} canceled={canceled} duration={duration}s\n"
                 f"=== DIAGNOSTICS ===\nstdout_bytes={out_stats['bytes']} stdout_truncated={out_stats['truncated']} "
                 f"stderr_bytes={err_stats['bytes']} stderr_truncated={err_stats['truncated']}\n"
+                f"{diagnostics.message()}\n"
                 f"=== STDOUT ===\n{redact_secrets(stdout) if on_start is None else '[omitted]'}\n"
                 f"=== STDERR ===\n{redact_secrets(stderr) if on_start is None else '[omitted]'}\n"
             )
@@ -764,6 +884,7 @@ class ProcessRunner:
             stderr_error_kind=diagnostic.kind if diagnostic else None,
             stderr_retry_after_seconds=diagnostic.retry_after_seconds if diagnostic else None,
             stderr_refresh_failed=bool(diagnostic and diagnostic.refresh_failed),
+            diagnostics=diagnostics,
         )
         if (evidence := _process_evidence.get()) is not None:
             evidence[:] = [result]
