@@ -5,7 +5,7 @@ import json
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeScriptStep
@@ -103,3 +103,20 @@ class ComparisonTests(unittest.TestCase):
         pool, = result["pools"]
         self.assertEqual({x["window"]: x["decrease_pp"] for x in pool["changes"]},
                          {"5h": 5, "7d": 5, "30d": 5})
+
+    def test_legacy_stage_metrics_do_not_conflate_accounts_or_windows(self):
+        from oksoko.work_execution import _observation_delta
+
+        now = datetime.now(timezone.utc)
+        reset = (now + timedelta(hours=1)).isoformat()
+        before = QuotaSnapshot("one", Availability.AVAILABLE, quota_pool="p", account_scope="a",
+                               observed_at=(now - timedelta(seconds=2)).isoformat(),
+                               windows=(QuotaWindow("5h", 90, reset_at=reset),))
+        after = replace(before, observed_at=now.isoformat(), windows=(QuotaWindow("5h", 85, reset_at=reset),))
+        self.assertEqual(_observation_delta(before, after), 5)
+        self.assertIsNone(_observation_delta(before, replace(after, account_scope="b")))
+        self.assertIsNone(_observation_delta(before, replace(after, seat_scope="b")))
+        self.assertFalse(compare_snapshots(before, before)["changes"])
+        week = (QuotaWindow("7d", 95, reset_at=reset),)
+        self.assertIsNone(_observation_delta(replace(before, windows=before.windows + week),
+                                             replace(after, windows=after.windows + week)))

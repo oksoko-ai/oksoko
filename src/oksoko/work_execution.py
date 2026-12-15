@@ -179,20 +179,19 @@ def recovered_stage(
 def _observation_delta(before: QuotaSnapshot | None, after: QuotaSnapshot | None) -> float | None:
     if before is None or after is None or not (before.is_fresh() and after.is_fresh()):
         return None
-    earlier_observation, later_observation = parse_iso(before.observed_at), parse_iso(after.observed_at)
-    if earlier_observation is None or later_observation is None or (after.effective_quota_pool, after.source, after.model_scope) != (
-        before.effective_quota_pool, before.source, before.model_scope,
-    ) or later_observation <= earlier_observation:
+    from oksoko.quota_history import compare_snapshots
+
+    first, last = parse_iso(before.observed_at), parse_iso(after.observed_at)
+    if not first or not last or last <= first:
         return None
-    windows = {(window.name, window.reset_at): window.remaining_pct for window in before.windows if window.reset_at}
-    deltas = []
-    for window in after.windows:
-        earlier = windows.get((window.name, window.reset_at))
-        if earlier is not None and window.remaining_pct is not None:
-            delta = earlier - window.remaining_pct
-            if delta >= 0:
-                deltas.append(delta)
-    return round(max(deltas), 3) if deltas else None
+    # The legacy scalar can represent only one unambiguous window. Keep the
+    # complete per-window record in quota history and never sum a shared pool.
+    changes = compare_snapshots(before, after)["changes"]
+    if len(changes) != 1 or not any(
+        w.reset_at and w.name == changes[0]["window"] for w in before.windows
+    ):
+        return None
+    return round(changes[0]["decrease_pp"], 3)
 
 
 def _simple_summary(text: str) -> bool:
@@ -438,7 +437,9 @@ class WorkExecution:
         providers = sorted({item["provider"] for values in attempts.values() for item in values
                             if item["launch_authorized"]})
         after = self.engine.refresh_quotas(providers) if providers else {}
-        deltas = {name: _observation_delta(before.get(name), after.get(name)) for name in providers}
+        pools = [after[name].effective_quota_pool for name in providers if name in after]
+        deltas = {name: _observation_delta(before.get(name), after[name]) for name in providers
+                  if name in after and pools.count(after[name].effective_quota_pool) == 1}
         entries = []
         for task_id, role, tokens, duration in tasks:
             actual = [item for item in attempts[task_id] if item["launch_authorized"] and item["finished_at"]]
