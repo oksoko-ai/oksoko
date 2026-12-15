@@ -286,31 +286,67 @@ def _audit_decisions(output, expected, *, delivery_id, excerpt, start, end, tota
 
 
 def _decisions(output, expected, known):
-    decisions = {}
-    for line in output.splitlines():
-        if not line.lstrip().startswith("{"):
+    """Yield each JSON decision line and any claims it makes about expected IDs."""
+    from oksoko.council_decisions import object_pairs
+
+    for number, line in enumerate(output.split("\n"), 1):
+        line = line.strip()
+        if not line.startswith("{"):
             continue
-        try:
-            item = json.loads(line)
-        except (ValueError, RecursionError):
+        pairs = object_pairs(line)
+        if pairs is None:
+            yield dict(line=number, reason="malformed_json", text=_diagnostic(line)), {}
             continue
-        if not isinstance(item, dict):
+        item = dict(pairs)
+        if len(item) != len(pairs):
+            ids = list(dict.fromkeys(v for k, v in pairs if k == "id" and isinstance(v, str)))
+            reason = "duplicate_fields"
+            yield dict(line=number, reason=reason, ids=[_diagnostic(key) for key in ids], text=_diagnostic(line)), {
+                key: dict(disposition="unresolved", decision_issue=reason) for key in ids if key in expected
+            }
             continue
+
         key, status = item.get("id"), item.get("disposition")
-        if not isinstance(key, str) or key not in expected:
+        record = {"line": number}
+        for field in ("id", "disposition", "target"):
+            if isinstance(item.get(field), str):
+                record[field] = _diagnostic(item[field])
+        if isinstance(item.get("rationale"), str):
+            record["rationale"] = redact_secrets(item["rationale"])
+        if isinstance(item.get("source"), str):
+            record["claimed_source"] = _diagnostic(item["source"])
+        if not isinstance(key, str) or key not in known:
+            yield dict(record, reason="unknown_id"), {}
             continue
+        record["source"] = known[key]
+        if key not in expected:
+            yield dict(record, reason="unexpected_id"), {}
+            continue
+
         value = {"disposition": status}
-        if status == "rejected" and isinstance(item.get("rationale"), str) and item["rationale"].strip():
-            value["rationale"] = item["rationale"]
-        elif (status == "merged" and isinstance(item.get("target"), str)
-              and item["target"] != key and item["target"] in known):
-            value["target"] = item["target"]
+        reason = None
+        if "source" in item and item["source"] != known[key]:
+            reason = "source_mismatch"
+        elif status == "rejected":
+            rationale = item.get("rationale")
+            if isinstance(rationale, str) and rationale.strip():
+                value["rationale"] = redact_secrets(rationale.strip())
+            else:
+                reason = "missing_rationale"
+        elif status == "merged":
+            target = item.get("target")
+            if not isinstance(target, str) or target not in known:
+                reason = "unknown_target"
+            elif target == key:
+                reason = "self_merge"
+            else:
+                value["target"] = target
         elif status != "accepted":
-            value = {"disposition": "unresolved"}
-        if key in decisions and decisions[key] != value:
-            value = {"disposition": "unresolved"}
-        decisions[key] = value
-    return decisions
+            reason = "explicitly_unresolved" if status == "unresolved" else "invalid_disposition"
+        if reason:
+            record["reason"] = reason
+            value = dict(disposition="unresolved", decision_issue=reason)
+        yield record, {key: value}
 
 
 class _Coverage:
@@ -321,27 +357,29 @@ class _Coverage:
         self.packets = packets
         self.received = set()
         self.decisions = [{} for _ in packets]
+        self.history = []
+        self.sources = {f.id: f.source for f in findings}
         self.parts = {f.id: [] for f in findings}
         for i, packet in enumerate(packets):
             for key in packet.ids:
                 self.parts[key].append(i)
 
-    def record(self, index, output):
+    def record(self, index, output, *, retry=False, task_id=None):
         packet = self.packets[index]
         decisions = self.decisions[index]
-        for key, value in _decisions(output, packet.ids, self.parts).items():
-            previous = decisions.get(key)
-            if previous is None or previous["disposition"] == "unresolved":
-                decisions[key] = value
-            elif (previous["disposition"], previous.get("target")) != (value["disposition"], value.get("target")):
-                decisions[key] = {"disposition": "unresolved"}
+        expected = self.missing(index) if retry or packet.index_only else packet.ids
+        for record, claims in _decisions(output, set(expected), self.sources):
+            self.history.append(dict(record, packet=index + 1, retry=retry, task_id=task_id))
+            for key, value in claims.items():
+                previous = decisions.get(key)
+                if previous is None:
+                    decisions[key] = value
+                elif previous != value and previous["disposition"] != "unresolved":
+                    decisions[key] = dict(disposition="unresolved", decision_issue="conflicting_decisions")
 
-    def addressed(self, index):
+    def missing(self, index):
         packet = self.packets[index]
-        return packet.index_only or all(
-            self.decisions[index].get(key, {}).get("disposition") in ("accepted", "rejected", "merged")
-            for key in packet.ids
-        )
+        return [] if packet.index_only else [key for key in packet.ids if key not in self.decisions[index]]
 
     def snapshot(self):
         tracking = {}
@@ -349,37 +387,50 @@ class _Coverage:
         for row in self.findings:
             parts = self.parts[row.id]
             delivered = all(i in self.received for i in parts)
-            values = [self.decisions[i].get(row.id) for i in parts if not self.packets[i].index_only]
+            evidence_parts = [i for i in parts if not self.packets[i].index_only]
+            values = [self.decisions[i][row.id] for i in evidence_parts if row.id in self.decisions[i]]
+            issue = next((v["decision_issue"] for v in values if "decision_issue" in v), None)
+            if not issue and len({(v["disposition"], v.get("target")) for v in values}) > 1:
+                issue = "conflicting_packets"
             item = dict(source=row.source, span=[row.start, row.end], unstructured=row.unstructured,
                         delivered=delivered, packets=[i + 1 for i in parts], **row.metadata)
             if not delivered:
                 missing["not_delivered"].append(row.id)
                 item["disposition"] = "unaddressed"
-            elif None in values:
+            elif issue:
+                item.update(disposition="unresolved", decision_issue=issue)
+            elif not values or len(values) != len(evidence_parts):
                 missing["unaddressed"].append(row.id)
                 item["disposition"] = "unaddressed"
-            elif len({(v["disposition"], v.get("target")) for v in values}) != 1:
-                item["disposition"] = "unresolved"
             else:
                 item.update(values[0])
                 if item["disposition"] == "rejected":
                     item["rationale"] = "\n".join(dict.fromkeys(v["rationale"] for v in values))
             tracking[row.id] = item
+        # Evaluate the original graph before changing dispositions so cycle
+        # detection and failure reasons do not depend on finding order.
+        merge_issues = {}
         for key, item in tracking.items():
-            # A merged finding must ultimately point to an accepted finding.
-            target = item
-            visited = set()
-            while target["disposition"] == "merged":
-                dest = target["target"]
-                if dest in visited:
-                    break
-                visited.add(dest)
-                target = tracking[dest]
-            if item["disposition"] == "merged" and target["disposition"] != "accepted":
-                item["disposition"] = "unresolved"
+            if item["disposition"] != "merged" or key in merge_issues:
+                continue
+            dest, chain = key, set()
+            while tracking[dest]["disposition"] == "merged" and dest not in chain and dest not in merge_issues:
+                chain.add(dest)
+                dest = tracking[dest]["target"]
+            if dest in chain:
+                issue = "merge_cycle"
+            elif dest in merge_issues:
+                issue = merge_issues[dest]
+            else:
+                issue = None if tracking[dest]["disposition"] == "accepted" else "merge_target_unresolved"
+            merge_issues.update(dict.fromkeys(chain, issue))
+        for key, item in tracking.items():
+            if issue := merge_issues.get(key):
+                item.update(disposition="unresolved", decision_issue=issue)
             if item["disposition"] == "unresolved":
                 missing["unresolved"].append(key)
-        return dict(finding_tracking=tracking, missing_findings=missing, unresolved_loss=any(missing.values()))
+        return dict(finding_tracking=tracking, finding_decision_history=self.history,
+                    missing_findings=missing, unresolved_loss=any(missing.values()))
 
 
 def _save(path: Path, text: str) -> None:
@@ -460,7 +511,8 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
                  and not summary.get("incomplete_reports")
                  and summary.get("round_2_complete", True)
                  and all(row.get("delivered") for row in records.values()))
-    decisions = (delivered and summary.get("unresolved_loss") is False
+    decisions = (delivered and not summary.get("decision_reviews")
+                 and summary.get("unresolved_loss") is False
                  and all(row.get("disposition") in ("accepted", "merged", "rejected")
                          for row in records.values()))
     audit = not summary.get("fix") or summary.get("audit_status") == "valid"
@@ -787,10 +839,20 @@ class Council:
         if round_no == 1:
             summary["reviewers"].append({"provider": member["provider"], "task_id": task_id})
         else:
-            for kind, source, detail in re.findall(r"^(DISSENT|CHANGED) (r1-[1-9][0-9]*): ([^\n]+)", report, re.M):
-                if source in entry["accessible_reports"]:
-                    summary["decisions"].append({"type": kind.lower(), "source": source, "report": entry["report_id"],
-                                                 "detail": _diagnostic(detail)})
+            from oksoko.council_decisions import review_decision
+
+            accessible = set(entry["accessible_reports"])
+            for number, line in enumerate(report.split("\n"), 1):
+                decision = review_decision(line, accessible)
+                if decision is None:
+                    continue
+                decision.update(report=entry["report_id"], line=number)
+                if "reason" in decision:
+                    summary.setdefault("decision_reviews", []).append(dict(decision, text=_diagnostic(line)))
+                else:
+                    decision["source"] = decision["sources"][0]
+                    decision["detail"] = decision["rationale"] = _diagnostic(decision["rationale"])
+                    summary.setdefault("decisions", []).append(decision)
         if summary.get("findings_task_id"):
             summary["synthesis_status"] = "stale"
         if summary.get("audit_task_id"):
@@ -1352,8 +1414,10 @@ class Council:
                 return len(rendered.encode("utf-8"))
 
             budget = _SYNTHESIS_BYTES - max(prompt_size(name, "") for name in chairs)
-            packets = _packets(_SYNTHESIS + brief + "\n\n", rows, reports, budget)
+            prefix = _SYNTHESIS + brief + "\n\n"
+            packets = _packets(prefix, rows, reports, budget)
             coverage = _Coverage(rows, packets)
+            by_id = {row.id: row for row in rows}
             calls = []
             save(synthesis_calls=calls, synthesis_packets=len(packets), synthesis_budget_bytes=_SYNTHESIS_BYTES,
                  **coverage.snapshot())
@@ -1362,11 +1426,14 @@ class Council:
             retries_left = 8
             legacy = len(packets) == 1 and all(row.unstructured for row in rows)
             for i, packet in enumerate(packets):
+                prompt = packet.prompt
                 for attempt in range(2):
                     response = None
                     for name in ([chosen] if chosen else chairs):
                         call = dict(packet=i + 1, index_only=packet.index_only, provider=name, retry=bool(attempt),
-                                    prompt_bytes=prompt_size(name, packet.prompt), received=False)
+                                    prompt_bytes=prompt_size(name, prompt), received=False)
+                        if attempt:
+                            call["requested_ids"] = coverage.missing(i)
                         calls.append(call)
                         save()
 
@@ -1375,35 +1442,44 @@ class Council:
                             call["received"] = True
                             summary.update(coverage.snapshot())
 
-                        response = role_report("chair", name, packet.prompt, receipt=received)
+                        response = role_report("chair", name, prompt, receipt=received)
                         if response or i in coverage.received:
                             chosen = name
                             break
                     if response:
                         task_id, output = response
                         call["task_id"] = task_id
+                        coverage.record(i, output, retry=bool(attempt), task_id=task_id)
                         if not packet.index_only:
                             outputs.append(output)
-                            coverage.record(i, output)
                             _save(directory / "findings.md", "\n\n".join(outputs))
                             summary["findings_task_id"] = task_id
                     save(chair=chosen or chair, **coverage.snapshot())
-                    if response and (legacy or coverage.addressed(i)):
+                    missing = coverage.missing(i)
+                    if response and (not missing or (legacy and not fix)):
                         break
                     if attempt or not retries_left:
                         break
+                    if not packet.index_only and len(missing) < len(packet.ids):
+                        # Multi-ID packets carry whole findings. A split finding
+                        # keeps its exact original packet when its decision is absent.
+                        retry_packets = _packets(prefix, [by_id[key] for key in missing], reports, budget)
+                        if len(retry_packets) != 1 or retry_packets[0].index_only:
+                            break
+                        prompt = retry_packets[0].prompt
                     retries_left -= 1
                 if not chosen:
                     raise ValueError(translate(self.lang, "council.no_chair"))
             if not outputs:
                 raise ValueError(translate(self.lang, "council.no_chair"))
             findings = "\n\n".join(outputs)
-            save(synthesis_status="valid",
+            save(synthesis_status="incomplete" if summary["unresolved_loss"] else "valid",
                  synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values()
                                     for entry in entries])
 
             if fix:
-                if summary["unresolved_loss"]:
+                outcome = council_outcome(summary)
+                if not outcome["participation_complete"] or not outcome["decisions_complete"]:
                     raise ValueError("Finding coverage is incomplete. See missing_findings before implementing fixes.")
                 save(phase="fix")
                 models = {name: member["model"]["planned"] for name, member in by_name.items()}
