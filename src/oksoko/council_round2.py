@@ -45,16 +45,18 @@ class RoundTwoPacket:
     def evaluated(self, response):
         if self.part is None:
             return bool(response.strip())
+        from oksoko.council_decisions import object_pairs
+
         evaluations = set()
         for line in response.splitlines():
             if not line.lstrip().startswith("{"):
                 continue
-            try:
-                record = json.loads(line)
-            except (ValueError, RecursionError):
+            pairs = object_pairs(line)
+            if not pairs or ("type", "ROUND_2_EVALUATION") not in pairs:
                 continue
-            if not isinstance(record, dict) or record.get("type") != "ROUND_2_EVALUATION":
-                continue
+            record = dict(pairs)
+            if len(record) != len(pairs):
+                return False
             rationale = record.get("rationale")
             if (record.get("part") != self.id or record.get("sha256") != self.part["sha256"]
                     or not isinstance(rationale, str) or rationale.strip() in ("", _ASSESSMENT_PLACEHOLDER)):

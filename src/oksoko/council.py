@@ -512,11 +512,12 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
     execution = (summary["status"] in ("completed", "needs_review")
                  and summary.get("retry_status") in (None, "completed", "noop"))
     records = summary.get("finding_tracking", {})
-    delivered = (bool(records) and summary.get("synthesis_status") == "valid"
+    delivered = (bool(records) and summary.get("synthesis_status") in ("valid", "incomplete")
                  and not summary.get("incomplete_reports")
                  and summary.get("round_2_complete", True)
                  and all(row.get("delivered") for row in records.values()))
-    decisions = (delivered and not summary.get("decision_reviews")
+    decisions = (delivered and summary.get("synthesis_status") == "valid"
+                 and not summary.get("decision_reviews")
                  and summary.get("unresolved_loss") is False
                  and all(row.get("disposition") in ("accepted", "merged", "rejected")
                          for row in records.values()))

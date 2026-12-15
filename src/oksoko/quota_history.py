@@ -52,7 +52,7 @@ def _fresh(evidence, at):
     if not observed or observed > at or evidence.get("source") == "claude_statusline:stale":
         return False
     deadline = parse_iso(evidence.get("fresh_until"))
-    if deadline:
+    if deadline and evidence.get("source") == "claude_statusline":
         return at <= deadline
     return (at - observed).total_seconds() <= evidence.get("ttl_seconds", 0)
 
@@ -81,7 +81,7 @@ def compare_snapshots(before, after, *, now=None, started=None):
     first, last = parse_iso(left.get("observed_at")), parse_iso(right.get("observed_at"))
     if end < start or (first and last and last < first):
         signals.append("clock_skew")
-    if started and last and last < started:
+    if last and ((started and last < started) or first == last):
         signals.append("no_new_observation")
     a = {w["name"]: w for w in left["windows"]}
     b = {w["name"]: w for w in right["windows"]}

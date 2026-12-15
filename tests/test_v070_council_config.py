@@ -150,8 +150,27 @@ class CouncilConfigTests(CouncilCommandCase):
         self.assertIn("checkout has changed", self.council("retry", result["id"], expected=1)["error"])
         self.assertEqual(len(self.alpha.calls), 1)
 
-    def test_retry_does_not_repeat_completed_writer_after_interruption(self):
+    def test_missing_first_round_report_blocks_writer_even_after_successful_quorum(self):
         self.gamma.enqueue(FakeScriptStep(stdout=""))
+        self.alpha.enqueue(FakeScriptStep(stdout="Alpha review"))
+        self.alpha.enqueue(FakeScriptStep(
+            stdout='{"id":"alpha:SEG-1","disposition":"accepted"}\n{"id":"beta:SEG-1","disposition":"accepted"}',
+        ))
+        council = Council(self.engine, self.repo)
+        original = council.run("Review and fix", fix=True)
+        self.assertEqual(original["status"], "stopped")
+        self.assertEqual(original["synthesis_status"], "valid")
+        self.assertIn("coverage is incomplete", original["reason"])
+        result = council.retry(original["id"])
+        self.assertEqual(result["deliverable_task_ids"], [])
+        self.assertEqual(result["synthesis_status"], "stale")
+        self.assertEqual(len(self.alpha.calls), 2)
+        self.assertEqual(len(self.gamma.calls), 2)
+        self.assertEqual(self.file.read_text(), "original\n")
+
+    def test_retry_does_not_repeat_completed_writer_after_interruption(self):
+        # Since 0.7.1 every requested report is required before a writer can start.
+        self.gamma.enqueue(FakeScriptStep(stdout="Gamma review"))
         self.alpha.enqueue(FakeScriptStep(stdout="Alpha review"))
         self.alpha.enqueue(FakeScriptStep(
             stdout='{"id": "alpha:SEG-1", "disposition": "accepted"}\n{"id": "beta:SEG-1", "disposition": "accepted"}\n{"id": "gamma:SEG-1", "disposition": "accepted"}',
@@ -176,7 +195,8 @@ class CouncilConfigTests(CouncilCommandCase):
         result = council.retry(saved_ids[0])
         self.assertEqual(result["deliverable_task_ids"], [delivery])
         self.assertEqual(len(self.alpha.calls), 3)
-        self.assertEqual(len(self.gamma.calls), 2)
+        self.assertEqual(len(self.gamma.calls), 1)
+        self.assertEqual(result["retry_status"], "noop")
         self.assertEqual(self.file.read_text(), "original\n")
 
     def test_round_two_stops_when_a_shared_quota_pool_runs_out(self):
