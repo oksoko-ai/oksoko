@@ -824,35 +824,26 @@ class ProcessRunner:
             "canceled" if canceled else stop_reason or ("exited" if proc.returncode == 0 else "nonzero_exit"),
         )
 
-        saved_log_path: str | None = None
-        if log_name:
-            self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-            safe_log = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in log_name)
-            path = self.logs_dir / f"{safe_log}.log"
-            redacted = (
-                f"=== COMMAND ===\n{safe_argv[0]} (args redacted/count={len(safe_argv) - 1})\n"
-                f"=== EXIT ===\nreturncode={proc.returncode} timed_out={timed_out} canceled={canceled} duration={duration}s\n"
-                f"=== DIAGNOSTICS ===\nstdout_bytes={out_stats['bytes']} stdout_truncated={out_stats['truncated']} "
-                f"stderr_bytes={err_stats['bytes']} stderr_truncated={err_stats['truncated']}\n"
-                f"{diagnostics.message()}\n"
-                f"=== STDOUT ===\n{redact_secrets(stdout) if on_start is None else '[omitted]'}\n"
-                f"=== STDERR ===\n{redact_secrets(stderr) if on_start is None else '[omitted]'}\n"
-            )
-            with open_private_text(path, private_parent=True) as fh:
-                fh.write(redacted)
-            saved_log_path = str(path)
-
         validation = None
         stdout_json = None
+        observer_invalid_reason: str | None = None
         output_incomplete = any(
             reader.is_alive() or stats.get("read_failed") or not stats.get("complete")
             for reader, stats in ((t_out, out_stats), (t_err, err_stats))
         )
         if stdout_observer is not None:
             validation = (False, None)
-            if not output_incomplete and not out_stats.get("observer_failed"):
+            if output_incomplete:
+                observer_invalid_reason = "output_incomplete"
+            elif out_stats.get("observer_failed"):
+                observer_invalid_reason = "observer_failed"
+            else:
                 try:
                     validation = stdout_observer.result()
+                    if not validation[0]:
+                        reason = getattr(stdout_observer, "invalid_reason", None)
+                        if isinstance(reason, str) and reason:
+                            observer_invalid_reason = reason[:48]
                     output_summary = getattr(stdout_observer, "output_summary", None)
                     if output_summary is not None:
                         stdout_json = output_summary(capture_limit)
@@ -860,6 +851,27 @@ class ProcessRunner:
                         destination.update(report.result())
                 except Exception:
                     validation = (False, None)
+                    observer_invalid_reason = "observer_failed"
+
+        saved_log_path: str | None = None
+        if log_name:
+            self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            safe_log = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in log_name)
+            path = self.logs_dir / f"{safe_log}.log"
+            observer_line = f"observer_invalid_reason={observer_invalid_reason}\n" if observer_invalid_reason else ""
+            redacted = (
+                f"=== COMMAND ===\n{safe_argv[0]} (args redacted/count={len(safe_argv) - 1})\n"
+                f"=== EXIT ===\nreturncode={proc.returncode} timed_out={timed_out} canceled={canceled} duration={duration}s\n"
+                f"=== DIAGNOSTICS ===\nstdout_bytes={out_stats['bytes']} stdout_truncated={out_stats['truncated']} "
+                f"stderr_bytes={err_stats['bytes']} stderr_truncated={err_stats['truncated']}\n"
+                f"{observer_line}"
+                f"{diagnostics.message()}\n"
+                f"=== STDOUT ===\n{redact_secrets(stdout) if on_start is None else '[omitted]'}\n"
+                f"=== STDERR ===\n{redact_secrets(stderr) if on_start is None else '[omitted]'}\n"
+            )
+            with open_private_text(path, private_parent=True) as fh:
+                fh.write(redacted)
+            saved_log_path = str(path)
 
         # With exit code 0 this is evidence only for an explicit failure on stdout.
         diagnostic = None if timed_out or canceled or output_incomplete else stderr_classifier.result()

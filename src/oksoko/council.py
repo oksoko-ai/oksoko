@@ -38,6 +38,7 @@ _ROUND_CONTEXT_BYTES = 64 * 1024
 _REPORT_VERSION = 1
 _UNKNOWN = "UNKNOWN"
 _DIAGNOSTIC_CHARS = 512
+_MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS = 2
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _PROVIDER_EFFORT_LEVELS = {
     "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"),
@@ -806,7 +807,10 @@ class Council:
                 result["process_diagnostics"] = details.to_dict()
         if result["code"]:
             parse_error = raw.raw_metadata.get("parse_error") if raw else None
-            result["diagnostic"] = _diagnostic(diagnostic or parse_error or result.get("error_message") or "")
+            if result["code"] == "parse_error" and parse_error:
+                result["diagnostic"] = _diagnostic(parse_error)
+            else:
+                result["diagnostic"] = _diagnostic(diagnostic or parse_error or result.get("error_message") or "")
         result["launched"] = bool(attempt and attempt["launch_acknowledged"])
         return result
 
@@ -1462,6 +1466,8 @@ class Council:
             outputs = []
             chosen = None
             retries_left = 8
+            consecutive_parse_errors = 0
+            parse_error_tripped = False
             legacy = len(packets) == 1 and all(row.unstructured for row in rows)
             for i, packet in enumerate(packets):
                 prompt = packet.prompt
@@ -1481,7 +1487,19 @@ class Council:
                             summary.update(coverage.snapshot())
 
                         response = role_report("chair", name, prompt, receipt=received)
-                        if response or i in coverage.received:
+                        if response:
+                            consecutive_parse_errors = 0
+                            chosen = name
+                            break
+                        chair_code = roles["chair"].get("code") if roles.get("chair") else None
+                        if chair_code == "parse_error":
+                            consecutive_parse_errors += 1
+                            if consecutive_parse_errors >= _MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS:
+                                parse_error_tripped = True
+                                break
+                        else:
+                            consecutive_parse_errors = 0
+                        if i in coverage.received:
                             chosen = name
                             break
                     if response:
@@ -1493,6 +1511,8 @@ class Council:
                             _save(directory / "findings.md", "\n\n".join(outputs))
                             summary["findings_task_id"] = task_id
                     save(chair=chosen or chair, **coverage.snapshot())
+                    if parse_error_tripped:
+                        break
                     missing = coverage.missing(i)
                     if response and (not missing or (legacy and not fix)):
                         break
@@ -1506,14 +1526,32 @@ class Council:
                             break
                         prompt = retry_packets[0].prompt
                     retries_left -= 1
+                if parse_error_tripped:
+                    break
                 if not chosen:
                     raise ValueError(translate(self.lang, "council.no_chair"))
-            if not outputs:
-                raise ValueError(translate(self.lang, "council.no_chair"))
+            if parse_error_tripped:
+                reason = (
+                    f"Synthesis stopped after {_MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS} consecutive chair "
+                    "parse_error failures; partial decisions preserved and missing findings recorded."
+                )
+                save(
+                    synthesis_status="incomplete",
+                    unresolved_loss=True,
+                    stop_code="synthesis_parse_error",
+                    reason=reason,
+                    synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values()
+                                       for entry in entries],
+                )
+                if not outputs:
+                    raise ValueError(reason)
+            else:
+                if not outputs:
+                    raise ValueError(translate(self.lang, "council.no_chair"))
+                save(synthesis_status="incomplete" if summary["unresolved_loss"] else "valid",
+                     synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values()
+                                        for entry in entries])
             findings = "\n\n".join(outputs)
-            save(synthesis_status="incomplete" if summary["unresolved_loss"] else "valid",
-                 synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values()
-                                    for entry in entries])
 
             if fix:
                 outcome = council_outcome(summary)
