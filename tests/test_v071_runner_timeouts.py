@@ -7,19 +7,24 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from oksoko.adapters.base import default_task_timeouts
+from oksoko.adapters.base import RunRequest, default_task_timeouts
 from oksoko.adapters.codex import CodexAdapter, CodexTurnEvidence
-from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.adapters.process_host import OfflineProcessAdapter
 from oksoko.adapters.registry import AdapterRegistry
-from oksoko.config import resolve_paths
+from oksoko.config import GlobalConfig, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine, SubtaskSpec
 from oksoko.council import _failure_code
 from oksoko.models import Availability, ErrorKind, Mode, PermissionScope, QuotaSnapshot, QuotaWindow, TaskStatus
 from oksoko.platform import get_platform
 from oksoko.runner import ProcessProgress, ProcessRunner, capture_process_evidence, capture_terminal_report
+from oksoko.store import StateStore
+from oksoko.warm_codex import WarmCodexPool
+from test_v058_warm_codex_pilot import _FAKE_SERVER
 
 
 class ProcessTimeoutTests(unittest.TestCase):
@@ -152,6 +157,47 @@ class ProcessTimeoutTests(unittest.TestCase):
             "quota_wait",
         )
 
+    def test_offline_process_adapter_sets_read_only_python_environment(self):
+        peer = self.root / "peer.py"
+        peer.write_text(
+            "import json, os, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({'version': 1, 'output': os.environ.get('PYTHONDONTWRITEBYTECODE', '')}))\n"
+        )
+        request = RunRequest("Inspect fixture", self.root, PermissionScope.READ_ONLY, timeout_seconds=3)
+        command = (sys.executable, "-I", "-S", str(peer))
+        with patch("oksoko.adapters.process_host._PILOT_COMMAND", command):
+            result = OfflineProcessAdapter().execute(request, self.runner)
+        self.assertTrue(result.ok, result)
+        self.assertEqual(result.output_text, "1")
+
+    @unittest.skipUnless(os.name == "posix", "The fake app-server uses a POSIX executable script")
+    def test_warm_read_only_codex_allows_python_import_without_bytecode(self):
+        profile = self.root / "profile"
+        profile.mkdir()
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        (workspace / "fixture_module.py").write_text("VALUE = 1\n")
+        binary = workspace / "codex"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import os, fixture_module\n"
+            "assert os.environ.get('PYTHONDONTWRITEBYTECODE') == '1'\n"
+            "assert fixture_module.VALUE == 1\n"
+            + _FAKE_SERVER
+        )
+        binary.chmod(0o700)
+        adapter = CodexAdapter(config_root=profile)
+        store = StateStore(self.root / "state.db")
+        with patch.dict(os.environ, {"PYTHONDONTWRITEBYTECODE": ""}), \
+                patch.object(adapter, "_find_binary", return_value=str(binary)), WarmCodexPool(store) as pool:
+            turn = adapter.run_warm_turn(
+                pool, "Inspect fixture", auth_profile="fixture", project_id="fixture", workspace_path=workspace,
+                permission_scope=PermissionScope.READ_ONLY, idempotency_key="read-only-import", timeout_seconds=4,
+            )
+        self.assertIn("Final", turn.output_text)
+        self.assertFalse((workspace / "__pycache__").exists())
+
 
 class ManagedTimeoutTests(unittest.TestCase):
     def setUp(self):
@@ -182,26 +228,89 @@ class ManagedTimeoutTests(unittest.TestCase):
         )
 
     def test_default_budget_varies_by_scope_and_effort_and_respects_ceiling(self):
-        self.assertEqual(default_task_timeouts(PermissionScope.CHAT_ONLY, "low", 600), (150, 75))
-        self.assertEqual(default_task_timeouts(PermissionScope.READ_ONLY, "high", 600), (600, 210))
-        self.assertEqual(default_task_timeouts(PermissionScope.WORKSPACE_WRITE, "xhigh", 600), (600, 330))
-        self.assertEqual(default_task_timeouts(PermissionScope.READ_ONLY, "xhigh", 60), (60, None))
+        for scope, effort, ceiling, expected in (
+            (PermissionScope.CHAT_ONLY, "low", 600, (150, 75)),
+            (PermissionScope.READ_ONLY, "high", 600, (600, 210)),
+            (PermissionScope.WORKSPACE_WRITE, "xhigh", 600, (600, 330)),
+            (PermissionScope.READ_ONLY, "xhigh", 60, (60, None)),
+        ):
+            with self.subTest(scope=scope, effort=effort, ceiling=ceiling):
+                self.assertEqual(
+                    default_task_timeouts(scope, effort, ceiling, supports_progress_timeout=True), expected,
+                )
+
+    def assert_managed_timeouts(self, hard, idle):
+        director = self.engine.run_managed_task(
+            project_path=self.repo, prompt="Inspect fixture", permission_scope=PermissionScope.READ_ONLY,
+        ).task
+        session = self.engine.store.create_director_session(
+            self.project.project_id, "fixture-director", Mode.TEAM, permission_scope=PermissionScope.READ_ONLY,
+        )
+        try:
+            result = self.engine.delegate_subtask(
+                project_path=self.repo, parent_session_id=session.session_id,
+                parent_fencing_token=session.fencing_token, parent_task_id=None,
+                spec=SubtaskSpec("Inspect fixture as worker", provider="fixture"),
+            )
+        finally:
+            self.engine._release_session(session.session_id, status="completed")
+        worker = self.engine.store.get_task(result["task_id"])
+        for task, request in zip((director, worker), self.fake.calls[-2:], strict=True):
+            self.assertEqual(task.status, TaskStatus.SUCCEEDED)
+            self.assertEqual((task.timeout_seconds, request.timeout_seconds), (hard, hard))
+            self.assertEqual(request.idle_timeout_seconds, idle)
+            if idle is None:
+                self.assertNotIn("idle_timeout_seconds", task.execution_spec)
+            else:
+                self.assertEqual(task.execution_spec["idle_timeout_seconds"], idle)
+
+    def test_adapters_without_progress_keep_default_and_configured_hard_budgets(self):
+        self.assertFalse(self.fake.supports_progress_timeout)
+        self.assert_managed_timeouts(600, None)
+        save_global_config(self.engine.paths, GlobalConfig(default_timeout_seconds=1800))
+        self.assert_managed_timeouts(1800, None)
+
+    def test_adapters_with_progress_use_reduced_hard_and_idle_budgets(self):
+        self.fake.supports_progress_timeout = True
+        save_global_config(self.engine.paths, GlobalConfig(default_timeout_seconds=1800))
+        self.assert_managed_timeouts(300, 150)
+
+    def test_director_failover_to_adapter_without_progress_restores_configured_hard_budget(self):
+        self.fake.supports_progress_timeout = True
+        self.fake.enqueue(FakeScriptStep(returncode=1, stderr="429 usage limit reached, retry-after: 600"))
+        peer = FakeAdapter("peer", quota_snapshot=replace(self.quota(80), provider="peer", account_scope="peer-account"))
+        self.engine.registry.register(peer)
+        self.engine.update_project_config(self.repo, allowed_providers=["fixture", "peer"], auto_failover=True)
+        save_global_config(self.engine.paths, GlobalConfig(default_timeout_seconds=1800))
+
+        result = self.engine.run_managed_task(
+            project_path=self.repo, prompt="Inspect fixture", mode=Mode.TEAM, director_provider="fixture",
+            permission_scope=PermissionScope.READ_ONLY,
+        )
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
+        first, = self.fake.calls
+        second, = peer.calls
+        self.assertEqual((first.timeout_seconds, first.idle_timeout_seconds), (300, 150))
+        self.assertEqual((second.timeout_seconds, second.idle_timeout_seconds), (1800, None))
 
     def test_quota_wait_does_not_launch_or_spend_stored_default_budget(self):
+        self.fake.supports_progress_timeout = True
         self.fake.set_quota_snapshot(self.quota(0))
         paused = self.engine.run_managed_task(
             project_path=self.repo, prompt="Inspect fixture", idempotency_key="quota-timeout",
         ).task
         self.assertEqual(paused.status, TaskStatus.PAUSED_QUOTA)
+        self.assertEqual(paused.timeout_seconds, 600)
+        self.assertNotIn("idle_timeout_seconds", paused.execution_spec)
         self.assertEqual(self.fake.calls, [])
         self.fake.set_quota_snapshot(self.quota(80))
         resumed, = self.engine.resume_project(self.repo, task_id=paused.task_id, force=True)
         self.assertEqual((resumed.task.task_id, resumed.task.status), (paused.task_id, TaskStatus.SUCCEEDED))
         request, = self.fake.calls
-        self.assertEqual(request.timeout_seconds, paused.timeout_seconds)
-        self.assertEqual(request.idle_timeout_seconds, paused.execution_spec["idle_timeout_seconds"])
+        self.assertEqual((request.timeout_seconds, request.idle_timeout_seconds), (300, 150))
 
     def test_explicit_480_seconds_keeps_entire_budget(self):
+        self.fake.supports_progress_timeout = True
         result = self.engine.run_managed_task(
             project_path=self.repo, prompt="Inspect with explicit timeout", timeout_seconds=480,
         )

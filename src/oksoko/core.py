@@ -1805,6 +1805,18 @@ class OksokoEngine:
         return scope
 
     @staticmethod
+    def _attempt_timeouts(
+        task: TaskRecord, adapter: BaseAdapter, scope: PermissionScope, effort: str | None,
+    ) -> tuple[int, int | None]:
+        recipe = task.execution_spec or {}
+        if (ceiling := recipe.get("default_timeout_seconds")) is not None:
+            return default_task_timeouts(
+                scope, effort, ceiling, supports_progress_timeout=adapter.supports_progress_timeout,
+            )
+        idle_timeout = recipe.get("idle_timeout_seconds") if adapter.supports_progress_timeout else None
+        return task.timeout_seconds, idle_timeout
+
+    @staticmethod
     def _require_subtask_scopes(mode: Mode, scope: PermissionScope, subtasks: list[SubtaskSpec]) -> None:
         if subtasks and mode != Mode.TEAM:
             raise PolicyViolationError(f"{mode.value.upper()} mode cannot dispatch worker subtasks")
@@ -3530,8 +3542,10 @@ class OksokoEngine:
                 raise TaskAdmissionError("External job already has a managed task")
             if existing_w is not None and requires_original_prompt(existing_w):
                 raise PolicyViolationError(_PROMPT_REVIEW)
-            if existing_w and "idle_timeout_seconds" in (existing_w.execution_spec or {}):
-                worker_execution_spec["idle_timeout_seconds"] = existing_w.execution_spec["idle_timeout_seconds"]
+            if existing_w:
+                for key in ("default_timeout_seconds", "idle_timeout_seconds"):
+                    if key in (existing_w.execution_spec or {}):
+                        worker_execution_spec[key] = existing_w.execution_spec[key]
             if existing_w is not None and (
                 existing_w.role != Role.WORKER or existing_w.parent_task_id != parent_task_id
                 or existing_w.description != redact_secrets(spec.description)
@@ -3668,8 +3682,12 @@ class OksokoEngine:
             if existing_w:
                 worker_timeout = existing_w.timeout_seconds
             else:
+                ceiling = self.config.default_timeout_seconds
+                validate_task_timeout(ceiling)
+                worker_execution_spec["default_timeout_seconds"] = ceiling
                 worker_timeout, idle_timeout = default_task_timeouts(
-                    spec.permission_scope, effort, self.config.default_timeout_seconds,
+                    spec.permission_scope, effort, ceiling,
+                    supports_progress_timeout=getattr(self.registry.get(chosen_provider), "supports_progress_timeout", False),
                 )
                 if idle_timeout is not None:
                     worker_execution_spec["idle_timeout_seconds"] = idle_timeout
@@ -3802,12 +3820,13 @@ class OksokoEngine:
                     **fence,
                     assigned_provider=current_provider,
                 )
+                attempt_timeout, attempt_idle = self._attempt_timeouts(task_rec, adapter, spec.permission_scope, effort)
                 req = RunRequest(
                     prompt=self._worker_prompt(current_provider, spec),
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
-                    timeout_seconds=task_rec.timeout_seconds,
-                    idle_timeout_seconds=(task_rec.execution_spec or {}).get("idle_timeout_seconds"),
+                    timeout_seconds=attempt_timeout,
+                    idle_timeout_seconds=attempt_idle,
                     model=self._resolve_attempt_model(current_provider, model),
                     effort=effort,
                     log_name=f"{task_rec.task_id}-att{attempt_num}-{current_provider}",
@@ -4770,20 +4789,29 @@ class OksokoEngine:
             return session
 
         if timeout_source := existing_task or _rerun_source:
-            if "idle_timeout_seconds" in (timeout_source.execution_spec or {}):
-                execution_spec["idle_timeout_seconds"] = timeout_source.execution_spec["idle_timeout_seconds"]
-        if timeout_seconds is None:
-            if existing_task:
-                timeout_seconds = existing_task.timeout_seconds
-            else:
-                timeout_seconds, idle_timeout = default_task_timeouts(
-                    self._director_scope(resolved_mode, permission_scope), effort, self.config.default_timeout_seconds,
-                )
-                if idle_timeout is not None:
-                    execution_spec["idle_timeout_seconds"] = idle_timeout
+            for key in ("default_timeout_seconds", "idle_timeout_seconds"):
+                if key in (timeout_source.execution_spec or {}):
+                    execution_spec[key] = timeout_source.execution_spec[key]
+        if existing_task is not None:
+            timeout_seconds = existing_task.timeout_seconds
+        elif timeout_seconds is None:
+            timeout_seconds = execution_spec["default_timeout_seconds"] = self.config.default_timeout_seconds
         validate_task_timeout(timeout_seconds)
 
-        def create_director_task(session: SessionRecord) -> tuple[TaskRecord, bool]:
+        def create_director_task(session: SessionRecord, *, queued: bool = False) -> tuple[TaskRecord, bool]:
+            hard_timeout = timeout_seconds
+            if existing_task is None:
+                adapter = None if queued else self.registry.get(session.provider)
+                supports_progress = getattr(adapter, "supports_progress_timeout", False)
+                if (ceiling := execution_spec.get("default_timeout_seconds")) is not None:
+                    hard_timeout, idle_timeout = default_task_timeouts(
+                        director_scope, effort, ceiling, supports_progress_timeout=supports_progress,
+                    )
+                    execution_spec.pop("idle_timeout_seconds", None)
+                    if idle_timeout is not None:
+                        execution_spec["idle_timeout_seconds"] = idle_timeout
+                elif not supports_progress:
+                    execution_spec.pop("idle_timeout_seconds", None)
             try:
                 task, created = self.store.create_task(
                     project_id=project.project_id,
@@ -4798,7 +4826,7 @@ class OksokoEngine:
                     acceptance_criteria=acceptance_criteria,
                     working_dir=str(target_cwd),
                     idempotency_key=idempotency_key,
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=hard_timeout,
                     retry_budget=self.config.max_retries,
                     has_external_side_effects=has_external_side_effects,
                     idempotent=idempotent,
@@ -4912,7 +4940,7 @@ class OksokoEngine:
                 released = False
                 release_status = queue_status.value
                 try:
-                    task_rec, created_new = create_director_task(session)
+                    task_rec, created_new = create_director_task(session, queued=True)
                     if not created_new and task_rec.status in _CACHED_TASK_STATES:
                         release_status = "completed"
                         result = self._cached_director_outcome(task_rec)
@@ -5293,12 +5321,13 @@ class OksokoEngine:
                 )
                 if acceptance_criteria:
                     full_prompt += f"\n\nAcceptance criteria:\n{acceptance_criteria}"
+                attempt_timeout, attempt_idle = self._attempt_timeouts(task_rec, adapter, director_scope, effort)
                 req = RunRequest(
                     prompt=self._augment_provider_prompt(current_provider, full_prompt, director_scope),
                     working_dir=director_cwd,
                     permission_scope=director_scope,
-                    timeout_seconds=task_rec.timeout_seconds,
-                    idle_timeout_seconds=(task_rec.execution_spec or {}).get("idle_timeout_seconds"),
+                    timeout_seconds=attempt_timeout,
+                    idle_timeout_seconds=attempt_idle,
                     model=self._resolve_attempt_model(current_provider, model),
                     effort=effort,
                     allow_paid_api_fallback=effective_paid_fallback,

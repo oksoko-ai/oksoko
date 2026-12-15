@@ -223,6 +223,10 @@ CREATE TABLE IF NOT EXISTS quota_history (
     outcome TEXT NOT NULL DEFAULT 'running'
 )
 """
+_QUOTA_HISTORY_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_quota_history_started ON quota_history(started_at DESC, attempt_id)
+"""
+_QUOTA_HISTORY_RETENTION = 10000
 
 SCHEMA_SQL = """
 
@@ -730,6 +734,7 @@ class StateStore:
                     conn.execute(_WORKER_REPORTS_SQL)
                 if not self._read_only:
                     conn.execute(_QUOTA_HISTORY_SQL)
+                    conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                 return
             # The preceding schema has all the required read fields except the opt-in, which defaults off.
             if self._immutable and version == 6:
@@ -752,6 +757,7 @@ class StateStore:
                     conn.execute(_CONTINUITY_INDEX_SQL)
                     conn.execute(_WORKER_REPORTS_SQL)
                     conn.execute(_QUOTA_HISTORY_SQL)
+                    conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -807,6 +813,7 @@ class StateStore:
                 conn.execute(_CONTINUITY_INDEX_SQL)
                 conn.execute(_WORKER_REPORTS_SQL)
                 conn.execute(_QUOTA_HISTORY_SQL)
+                conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -4436,7 +4443,7 @@ class StateStore:
             return
         from oksoko.quota_history import quota_evidence
         evidence = quota_evidence(before)
-        with self.transaction(busy_timeout_ms=500) as tx:
+        with self.transaction() as tx:
             binding = tx.execute(
                 """SELECT t.task_id, t.parent_task_id FROM attempts a
                    JOIN tasks t ON t.task_id = a.task_id WHERE a.attempt_id = ?""", (attempt_id,),
@@ -4450,6 +4457,7 @@ class StateStore:
                 (attempt_id, task_id, parent_task_id, profile_id, provider, quota_pool, started_at,
                  json.dumps(evidence, sort_keys=True, separators=(",", ":")) if evidence else None),
             )
+            self._prune_quota_measurements_tx(tx, keep=_QUOTA_HISTORY_RETENTION)
 
     def finish_quota_measurement(
         self, attempt_id: str, *, after: QuotaSnapshot | None, outcome: str, finished_at: str,
@@ -4513,7 +4521,15 @@ class StateStore:
             result.append(item)
         return result
 
-    def prune_quota_measurements(self, *, keep: int = 10000) -> int:
+    @staticmethod
+    def _prune_quota_measurements_tx(tx: sqlite3.Connection, *, keep: int) -> int:
+        return tx.execute(
+            """DELETE FROM quota_history WHERE attempt_id IN (
+                   SELECT attempt_id FROM quota_history ORDER BY started_at DESC, attempt_id
+                   LIMIT -1 OFFSET ?)""", (keep,),
+        ).rowcount
+
+    def prune_quota_measurements(self, *, keep: int = _QUOTA_HISTORY_RETENTION) -> int:
         """Retain only the newest rows; the delete is serialized with other writers."""
         if self._read_only:
             return 0
@@ -4522,13 +4538,7 @@ class StateStore:
         with self.transaction() as tx:
             if not tx.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='quota_history'").fetchone():
                 return 0
-            before = tx.total_changes
-            tx.execute(
-                """DELETE FROM quota_history WHERE attempt_id IN (
-                       SELECT attempt_id FROM quota_history ORDER BY started_at DESC, attempt_id
-                       LIMIT -1 OFFSET ?)""", (keep,),
-            )
-            return tx.total_changes - before
+            return self._prune_quota_measurements_tx(tx, keep=keep)
 
     def recover_runtime_quota_pool(
         self, provider: str, pool: str, registered_pools: dict[str, str],

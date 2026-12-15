@@ -110,6 +110,7 @@ def _spawn(context: NativeContext, scope: PermissionScope, deadline: float) -> s
     env = strip_free_tier_credentials(context.env)
     for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
         env.pop(key, None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     options = dict(cwd=context.cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                    stderr=subprocess.DEVNULL, shell=False)
     if not isinstance(platform, WindowsPlatform):
