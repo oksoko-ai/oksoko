@@ -986,7 +986,9 @@ class Council:
 
     @staticmethod
     def _round_two_response_path(directory, member, packet):
-        return directory / f"round-2-{member['report_id']}-{packet.id.replace(':', '-')}.md"
+        revision = member["round_2_parts"][packet.id].get("revision", 0)
+        suffix = f"-retry-{int(revision)}" if revision else ""
+        return directory / f"round-2-{member['report_id']}-{packet.id.replace(':', '-')}{suffix}.md"
 
     def _round_two_response(self, directory, member, packet, digest):
         response = _load(self._round_two_response_path(directory, member, packet))
@@ -1049,12 +1051,20 @@ class Council:
             for attempt in self.engine.store.list_attempts(task_id)
         ))
 
-    def _review_round_two_member(self, directory, summary, session, member, packets, save, cancel_event):
+    def _review_round_two_member(self, directory, summary, session, member, packets, save, cancel_event,
+                                 *, selected=None):
         parts = member["round_2_parts"]
         for packet in packets:
             part = parts[packet.id]
             if part["evaluation"] == "evaluated":
                 continue
+            if selected is not None:
+                if packet.id not in selected:
+                    continue
+                # Keep the previous receipt file intact, including across interrupted retries.
+                if part["evaluation"] == "missing":
+                    part = parts[packet.id] = dict(delivery="pending", evaluation="pending",
+                                                   revision=part.get("revision", 0) + 1)
             if part["delivery"] != "pending" and not part.get("retry_empty"):
                 break
             size = self._round_two_prompt_size(member, packet.prompt)
@@ -1237,7 +1247,58 @@ class Council:
             counts[round_no] = len(pending) + recovered
         return counts
 
-    def retry(self, council_id: str, *, cancel_event: Event | None = None) -> dict[str, Any]:
+    def _retry_held(self, summary, session, directory, save, cancel_event, selector, part_id):
+        matches = [m for m in summary["round_members"].get("2", [])
+                   if selector in (m["provider"], m["report_id"])]
+        if len(matches) != 1:
+            raise ValueError(f"Unknown or ambiguous Round 2 member: {selector}. Round 1 cannot be retried here.")
+        member = matches[0]
+        if (str(member.get("round")) != "2" or member["status"] != "held"
+                or member.get("active_round_2_part") or not summary.get("round_2_transfer")
+                or any(r["report_id"] == member["report_id"] for r in summary["round_reports"]["2"])):
+            raise ValueError(f"{selector} is not a held Round 2 reviewer eligible for retry.")
+        if member.get("code") != "round_2_evaluation_missing":
+            raise ValueError(f"Cannot retry held member {selector}: {member.get('code')}.")
+        # The missing-receipt code can mask the original task failure.
+        failures = [row for row in summary["skipped"] if row["provider"] == member["provider"]
+                    and str(row.get("round")) == "2" and row.get("task_id") == member.get("task_id")]
+        for row in [member, *failures]:
+            reason = row.get("replay_blocked_reason")
+            if reason:
+                raise ValueError(f"Replay blocked for {selector}: {reason}.")
+            for code in (row.get("code"), row.get("error_kind")):
+                if code in (ErrorKind.POLICY_REFUSAL.value, "interrupted_result", ReplayBlockReason.QUOTA_AFTER_RESULT.value):
+                    raise ValueError(f"Cannot retry held member {selector}: {code}.")
+
+        packets = self._prepare_round_two(directory, summary, save)
+        parts = member["round_2_parts"]
+        missing = {key for key, part in parts.items() if part.get("evaluation") == "missing"}
+        if not missing or (part_id is not None and part_id not in missing):
+            raise ValueError("Select a missing Round 2 evaluation part.")
+        selected = {part_id} if part_id is not None else missing | {
+            key for key, part in parts.items() if part["evaluation"] == part["delivery"] == "pending"
+        }
+        name = member["provider"]
+        current = self._member(FleetMember(name))
+        if any(current[key] != member[key] for key in ("agent", "effective_quota_pool", "configured_model")):
+            raise ValueError("The original council profile has changed.")
+        self._plan_selection(member, retry=True)
+        roster, denied = self._eligible([name], explicit=summary["explicit_members"],
+                                        models={name: member["model"]["planned"]})
+        if name not in roster:
+            raise ValueError(denied[name][1])
+        save(phase="round_2")
+        self._review_round_two_member(directory, summary, session, member, packets, save, cancel_event,
+                                      selected=selected)
+        if member["status"] == "planned" and any(parts[key]["evaluation"] != "evaluated" for key in missing):
+            member.update(status="held", code="round_2_evaluation_missing")
+        save(round_2_complete=self._round_two_complete(summary))
+        return {"1": 0, "2": 1}
+
+    def retry(self, council_id: str, *, cancel_event: Event | None = None,
+              retry_held: str | None = None, retry_part: str | None = None) -> dict[str, Any]:
+        if retry_part is not None and retry_held is None:
+            raise ValueError("--part requires --retry-held.")
         self.engine.require_control_context()
         self.read(council_id)  # Validate the project and private directory before locking it.
         directory = self.state / council_id
@@ -1275,13 +1336,16 @@ class Council:
                     for entry in entries:
                         self._read_report(directory, entry)
                 writer = summary["roles"]["writer"]
-                if writer and writer["status"] == "running":
+                if retry_held is None and writer and writer["status"] == "running":
                     task = self.engine.store.find_task_by_idempotency_key(self.project.project_id, writer["task_key"])
                     if task and (digest := self.engine.store.recorded_delivery_digest(self.project.project_id, task.task_id)):
                         writer.update(status="reported", task_id=task.task_id)
                         save(writer_task_id=task.task_id, deliverable_task_ids=[task.task_id],
                              manifest_sha256=digest)
-                counts = self._retry_members(summary, session, directory, save, cancel_event)
+                if retry_held is None:
+                    counts = self._retry_members(summary, session, directory, save, cancel_event)
+                else:
+                    counts = self._retry_held(summary, session, directory, save, cancel_event, retry_held, retry_part)
                 remaining = any(
                     member["status"] in ("failed", "skipped", "held", "running")
                     or (round_no == "2" and member["status"] == "planned")
