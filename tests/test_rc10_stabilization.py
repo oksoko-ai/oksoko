@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -428,21 +429,64 @@ class RedactionConsistencyAndPerformanceTests(unittest.TestCase):
             "authorization_url: https://example.invalid",
         )
 
+    SCALING_SIZES = (64 * 1024, 256 * 1024)
+    SCALING_TRIALS = 5
+    SCALING_MAX_SECONDS = 0.5
+    SCALING_MAX_RATIO = 6.0
+
+    def assert_scales_linearly(self, func, unit):
+        """Warm up once, then take paired interleaved trials and compare per-size medians."""
+        small_size, large_size = self.SCALING_SIZES
+        small = (unit * (small_size // len(unit) + 1))[:small_size]
+        large = (unit * (large_size // len(unit) + 1))[:large_size]
+        func(small)  # warmup: regex caches, allocator and import effects stay out of the samples
+        small_times, large_times = [], []
+        for _ in range(self.SCALING_TRIALS):
+            t0 = time.perf_counter()
+            func(small)
+            small_times.append(time.perf_counter() - t0)
+            t0 = time.perf_counter()
+            func(large)
+            large_times.append(time.perf_counter() - t0)
+        median_small = statistics.median(small_times)
+        median_large = statistics.median(large_times)
+        self.assertLessEqual(
+            median_large, self.SCALING_MAX_SECONDS,
+            f"median large time {median_large:.4f}s exceeds limit; samples={large_times}",
+        )
+        ratio = median_large / max(median_small, 1e-6)
+        self.assertLessEqual(
+            ratio, self.SCALING_MAX_RATIO,
+            f"scaling ratio {ratio:.2f} exceeds limit; small={small_times} large={large_times}",
+        )
+        return median_small, median_large
+
     def test_hyphenated_adversarial_inputs_remain_linear(self):
         for name, unit in (
             ("hyphen_run", "x-api-key-fragment-"),
             ("auth_eq_spam", "authorization= "),
             ("quoted_x_api", '"X-Api-Key: sample '),
         ):
-            timings = []
-            for size in (64 * 1024, 256 * 1024):
-                text = (unit * (size // len(unit) + 1))[:size]
-                t0 = time.perf_counter()
-                redact_secrets(text)
-                timings.append(time.perf_counter() - t0)
-            with self.subTest(name=name, timings=timings):
-                self.assertLessEqual(timings[1], 0.5)
-                self.assertLessEqual(timings[1] / max(timings[0], 1e-6), 6.0)
+            with self.subTest(name=name):
+                self.assert_scales_linearly(redact_secrets, unit)
+
+    def test_scaling_helper_catches_synthetic_quadratic_function(self):
+        def quadratic(text):
+            steps = len(text) // 256
+            for _ in range(steps):
+                for _ in range(steps):
+                    pass
+
+        with self.assertRaisesRegex(AssertionError, "scaling ratio"):
+            self.assert_scales_linearly(quadratic, "x-api-key-fragment-")
+
+        def linear(text):
+            total = 0
+            for _ in range(len(text) // 4):
+                total += 1
+            return total
+
+        self.assert_scales_linearly(linear, "x-api-key-fragment-")
 
     def test_sqlite_wal_checkpoint_logs_mcp_zero_leak_and_prompt_integrity(self):
         with tempfile.TemporaryDirectory() as td:

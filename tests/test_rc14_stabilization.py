@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from contextlib import closing, redirect_stdout
@@ -101,21 +102,44 @@ class RC14StabilizationTests(unittest.TestCase):
         self.assertEqual(engine.store.get_session(out.task.session_id).status, "completed")
         self.assertGreaterEqual(calls["n"], 2)
 
-    def test_rc13_03_run_probe_cmd_isolates_pgid_and_bounds_output(self):
-        pid_file = self.root / "gc.pid"
-        probe_py = self.root / "probe.py"
+    def _write_group_probe(self, pid_file: Path, startup_delay: float = 0.0) -> Path:
+        """Probe script that publishes its process group atomically before spawning a grandchild.
+
+        The pgid file is written (temp file + fsync + os.replace) before the grandchild
+        is spawned and before the probe sleeps, so a timeout kill can never leave the
+        test without a readable pgid once the probe has started running.
+        """
+        probe_py = self.root / f"probe_{pid_file.stem}.py"
         probe_py.write_text(
             "import os, subprocess, sys, time\n"
-            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(3)'], "
+            f"time.sleep({startup_delay!r})\n"
+            f"target = {str(pid_file)!r}\n"
+            "tmp = target + '.tmp'\n"
+            "with open(tmp, 'w') as handle:\n"
+            "    handle.write(str(os.getpgrp()))\n"
+            "    handle.flush()\n"
+            "    os.fsync(handle.fileno())\n"
+            "os.replace(tmp, target)\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], "
             "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-            f"open({str(pid_file)!r}, 'w').write(str(os.getpgrp()))\n"
-            "time.sleep(3)\n",
+            "time.sleep(5)\n",
             encoding="utf-8",
         )
-        rc, _, _ = run_probe_cmd([sys.executable, str(probe_py)], timeout=0.3)
+        return probe_py
+
+    def _assert_probe_group_killed(self, pid_file: Path, startup_delay: float, timeout: float) -> None:
+        probe_py = self._write_group_probe(pid_file, startup_delay)
+        started = time.monotonic()
+        rc, _, _ = run_probe_cmd([sys.executable, str(probe_py)], timeout=timeout)
+        elapsed = time.monotonic() - started
         self.assertEqual(rc, -1)
+        # Real timeout termination: well before the 5 s sleeps would have ended.
+        self.assertLess(elapsed, 4.0)
         group_id = int(pid_file.read_text(encoding="utf-8"))
         self.assertFalse(get_platform().is_process_group_alive(group_id))
+
+    def test_rc13_03_run_probe_cmd_isolates_pgid_and_bounds_output(self):
+        self._assert_probe_group_killed(self.root / "gc.pid", startup_delay=0.0, timeout=0.8)
 
         rc_big, _, err_big = run_probe_cmd(
             [sys.executable, "-c", "print('A' * 1024)"],
@@ -124,6 +148,12 @@ class RC14StabilizationTests(unittest.TestCase):
         )
         self.assertEqual(rc_big, -1)
         self.assertIn("maximum byte limit", err_big)
+
+    def test_rc13_03_run_probe_cmd_survives_350ms_startup_delay_before_pgid_publish(self):
+        # The probe publishes its pgid only after a 350 ms startup delay. The timeout
+        # (1.5 s) leaves a deterministic margin over that delay, so the pgid file always
+        # exists when the timeout kill fires, and the kill must still be a real one.
+        self._assert_probe_group_killed(self.root / "delayed.pid", startup_delay=0.35, timeout=1.5)
 
     def test_rc13_04_readonly_mcp_quota_performs_zero_sqlite_writes(self):
         paths = resolve_paths(self.root / "ro-state")

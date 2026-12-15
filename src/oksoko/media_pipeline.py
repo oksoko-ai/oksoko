@@ -413,21 +413,31 @@ def _run_media_process(argv: list[str], *, cwd: Path, env: dict[str, str], shell
 
 
 def _trusted_tool_path(path: str | Path, root: Path, *, executable: bool) -> Path:
+    """Validate a tool path; ValueError messages name the failed check but never include paths."""
     candidate = Path(path)
-    if (not candidate.is_absolute() or ".." in candidate.parts
-            or candidate == root or root in candidate.parents):
-        raise ValueError
+    if not candidate.is_absolute():
+        raise ValueError("tool path is not absolute")
+    if ".." in candidate.parts:
+        raise ValueError("tool path contains a '..' component")
+    if candidate == root or root in candidate.parents:
+        raise ValueError("tool path is inside the workspace root")
     _reject_link_components(candidate)
     mode = candidate.stat().st_mode
-    if (not stat.S_ISREG(mode) or mode & (stat.S_IWGRP | stat.S_IWOTH)
-            or executable and not os.access(candidate, os.X_OK)):
-        raise ValueError
+    if not stat.S_ISREG(mode):
+        raise ValueError("tool path is not a regular file")
+    if mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ValueError(f"tool file is group/world-writable (mode {stat.S_IMODE(mode):04o})")
+    if executable and not os.access(candidate, os.X_OK):
+        raise ValueError("tool file is not executable")
     for parent in candidate.parents:
         mode = parent.stat().st_mode
         if mode & (stat.S_IWGRP | stat.S_IWOTH) and not mode & stat.S_ISVTX:
-            raise ValueError
+            raise ValueError(
+                "non-sticky group/world-writable parent directory "
+                f"(mode {stat.S_IMODE(mode):04o})"
+            )
         if executable and (os.pathsep in str(parent) or not str(parent)):
-            raise ValueError
+            raise ValueError("parent directory path contains the PATH separator")
     return candidate
 
 
@@ -527,7 +537,10 @@ class MediaExtractor:
                     else discover_media_tools(names=(name,), workspace_root=root)[name].path)
             if path is not None:
                 return _trusted_tool_path(path, root, executable=True)
-        except (OSError, ValueError, TypeError, MediaPipelineError):
+        except ValueError as exc:
+            detail = f": {exc}" if str(exc) else ""
+            raise MediaPipelineError(f"Unsafe executable path for {name}{detail}", code="unsafe_tool", tool=name) from None
+        except (OSError, TypeError, MediaPipelineError):
             raise MediaPipelineError(f"Unsafe executable path for {name}", code="unsafe_tool", tool=name) from None
         raise MediaPipelineError(f"Required media tool is not installed: {name}", code="missing_tool", tool=name)
 

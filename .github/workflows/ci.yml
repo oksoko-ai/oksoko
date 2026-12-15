@@ -30,10 +30,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Environment
@@ -46,10 +46,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       # Excludes POSIX state ownership/purge (test_rc9_state_ownership)
@@ -57,7 +57,7 @@ jobs:
       - name: Run offline Windows test slice
         env:
           PYTHONPATH: src;tests
-        run: python -B -W default -m unittest -v test_v04_windows_execution test_v04_windows_platform test_setup_check test_v0410_windows_installer test_v053_windows_claude_quota test_v053_windows_codex_quota test_v054_windows_services_and_packaging test_v055_windows_runtime test_v055_windows_recovery_and_wal test_v056_windows_hardening test_v057_windows_issue16
+        run: python -B -W default -m unittest -v test_v04_windows_execution test_v04_windows_platform test_setup_check test_v0410_windows_installer test_v053_windows_claude_quota test_v053_windows_codex_quota test_v054_windows_services_and_packaging test_v055_windows_runtime test_v055_windows_recovery_and_wal test_v056_windows_hardening test_v057_windows_issue16 test_windows_panel_fixes
 
   macos:
     name: macos / py${{ matrix.python-version }}
@@ -68,10 +68,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - name: Environment
