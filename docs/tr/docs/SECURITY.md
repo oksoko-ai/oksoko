@@ -4,7 +4,9 @@
 
 ## Tehdit modelinin özeti
 
-| Tehdit | Oksoko v0.7.1’de alınan önlem |
+> **TD-02 (salt okunur denetçiler).** Salt okunur denetçiler `ClaudeAdapter` `--permission-mode plan` ve `os_readonly_sandbox` (`--ro-bind / /`, yazılabilir `/tmp` yok) altında çalışır. Bu kısıtlar bilinçlidir ve test çalıştırmak için gevşetilmez. Bağımsız doğrulamada salt okunur statik denetimi, commit SHA’sına bağlı değiştirilemez CI matrisi kayıtlarıyla ve/veya doğrulanmış salt okunur yetenekli denetçilerle birleştirin. Bkz. [Bilinen sınırlamalar](../../KNOWN_LIMITATIONS.md#td-02-salt-okunur-denetçi-kısıtları).
+
+| Tehdit | Oksoko v0.7.2’de alınan önlem |
 |---|---|
 | **Kabuk veya argüman enjeksiyonu** | Tüm alt süreçler `subprocess.Popen` veya `asyncio` ile, `shell=False` ve açık bir `list[str]` argüman listesi kullanılarak çağrılır. İstem metni kabuk komutlarına eklenmez. Desteklenen yerlerde seçenekleri sonlandırmak için `--` kullanılır. |
 | **Yol veya sembolik bağlantıyla dizin dışına çıkma** | Tüm proje ve dosya yolları `Path.resolve()` ile çözümlenir ve kayıtlı proje kökü içinde kaldıkları doğrulanır. Dışarıya yönlendiren sembolik bağlantılar reddedilir. |
