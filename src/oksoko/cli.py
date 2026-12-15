@@ -386,13 +386,13 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         "action",
         nargs="?",
         default="show",
-        choices=["show", "reserve", "recover"],
+        choices=["show", "reserve", "recover", "history"],
         help="Sub-action (default: show)",
     )
     p_quota.add_argument(
         "spec",
         nargs="*",
-        help="For `quota reserve`: provider=percent specs; for `quota recover`: provider name",
+        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID",
     )
     p_quota.add_argument(
         "--confirm",
@@ -696,6 +696,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         if action == "approve":
             command.add_argument("--digest", required=True, help="Schedule approval digest shown by status")
         if action == "status":
+            command.add_argument("--quota-history", action="store_true", help="Include measured workflow quota history")
             command.add_argument("--attribution", action="store_true", help="Include TEAM attempts and cached account quota")
 
     p_int = sub.add_parser(
@@ -784,12 +785,25 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
         elif args.action == "approve":
             _print_output(service.approve(args.job_id, args.digest), args.json)
         elif args.action == "status":
-            _print_output(service.get(args.job_id, include_attribution=args.attribution), args.json)
+            job = service.get(args.job_id, include_attribution=args.attribution)
+            if args.quota_history:
+                from oksoko.quota_reporting import work_history
+
+                job["quota_history"] = work_history(service, args.job_id)
+            _print_output(job, args.json)
         else:
             _print_output(getattr(service, args.action)(args.job_id), args.json)
         return 0
     finally:
         service.close()
+
+
+def _quota_result(lookup, *args):
+    # Reporting is advisory. Never turn a completed dispatch into a retryable failure.
+    try:
+        return lookup(*args)
+    except Exception:
+        return {"unavailable": True}
 
 
 def _run_council_command(engine: OksokoEngine, project_path: Path, args: argparse.Namespace) -> int:
@@ -805,7 +819,11 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
     else:
         data = council.read(args.id, show=args.action == "show")
 
+    from oksoko.quota_reporting import council_history
+
     data["outcome"] = outcome = council_outcome(data)
+    if data.get("project_id") == council.project.project_id:
+        data["quota_history"] = _quota_result(council_history, engine.store, data)
 
     def display(summary):
         def display_member(label, member):
@@ -825,6 +843,7 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
                 if ids:
                     print(reason, len(ids), ", ".join(ids[:10]))
         print(summary["directory"])
+        print(f"Quota: oksoko quota history {summary['id']}")
         print(_council_text("roles"), " / ".join(summary[key] or "—" for key in ("chair", "writer", "auditor")))
         if summary.get("retry_status"):
             print("Retry", summary["retry_status"])
@@ -1154,6 +1173,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
         read_only_observability = (
             args.command == "trace"
+            or (args.command == "quota" and args.action == "history")
             or (args.command == "council" and args.action in ("show", "status"))
             or (args.command == "deliverables" and args.action == "preview")
             or (args.command == "agents" and args.action == "fleet-preview")
@@ -1387,6 +1407,14 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0 if all(i["valid"] for i in items) else 1
 
         if args.command == "quota":
+            if args.action == "history":
+                from oksoko.quota_reporting import display_history, project_history
+
+                if len(args.spec) > 1:
+                    raise ValueError("Usage: oksoko quota history [TASK_ID|COUNCIL_ID]")
+                history = project_history(eng, project_path, args.spec[0] if args.spec else None)
+                _print_output(history, args.json, display_history)
+                return 0
             if args.action == "reserve":
                 reserves = _parse_reserves(args.spec)
                 if not reserves:
@@ -1653,6 +1681,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 **({"error_kind": outcome.task.error_kind.value} if outcome.task.error_message else {}),
                 **({"deliverable_path": outcome.task.deliverable_path} if outcome.task.deliverable_path else {}),
             }
+            from oksoko.quota_reporting import project_history
+
+            data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
             routing_reason = (
                 outcome.routing_decision.reason
                 if outcome.routing_decision is not None
@@ -1664,6 +1695,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 lambda d: print(
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
+                    f"Quota: oksoko quota history {outcome.task.task_id}\n"
                     f"Selection: {redact_secrets(routing_reason)}\n"
                     f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")

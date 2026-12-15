@@ -664,6 +664,7 @@ class Council:
             member.get("round"), name, model, effort, member["attempts"], _digest(prompt),
         ]
         member["task_key"] = "council:" + _digest(json.dumps(binding))
+        summary.setdefault("quota_task_keys", []).append(member["task_key"])
         save()
         evidence = {}
         with capture_process_evidence() as processes:
