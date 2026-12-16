@@ -7,8 +7,9 @@ import math
 import os
 import re
 import stat
+import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import InitVar, asdict, dataclass, field, fields
 from datetime import datetime
@@ -153,6 +154,109 @@ class OksokoPaths:
         ) for root in inspect_roots(self)]
 
 
+_WRAPPER_MARKER = "# OKSOKO-MANAGED-WRAPPER"
+_PATH_ENV_NAMES = ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+_home_warning_emitted = False
+
+
+@dataclass(frozen=True)
+class HomeMismatch:
+    """The process HOME differs from the Oksoko installation owner's home."""
+
+    owner_home: Path
+    current_home: str | None
+    source: str  # "wrapper" (install-recorded) or "passwd"
+
+    def message(self) -> str:
+        current = "is unset" if self.current_home is None else "differs from the installation owner's home"
+        return (f"oksoko: warning: HOME {current}; using {str(self.owner_home)[:240]} for Oksoko state and provider "
+                "paths. Set OKSOKO_HOME or XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_STATE_HOME to choose another location.")
+
+
+def explicit_path_env(env: Mapping[str, str] | None = None) -> bool:
+    """Whether the caller explicitly chose Oksoko state locations (these always win)."""
+    source = os.environ if env is None else env
+    return any(source.get(name) for name in _PATH_ENV_NAMES)
+
+
+def wrapper_owner_home(argv0: str | None = None) -> Path | None:
+    """Owner home recorded by a managed ``<home>/.local/bin/oksoko`` wrapper (the install.sh location)."""
+    if os.name == "nt":
+        return None
+    raw = sys.argv[0] if argv0 is None and sys.argv else argv0
+    if not raw:
+        return None
+    path = Path(os.path.abspath(raw))
+    if path.name != "oksoko" or path.parent.name != "bin" or path.parent.parent.name != ".local":
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
+                    or info.st_uid not in (os.getuid(), 0)):
+                return None
+            head = stream.read(256).decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    if head[:2] != ["#!/bin/sh", _WRAPPER_MARKER]:
+        return None
+    owner = path.parents[2]
+    return owner if owner.is_absolute() and owner != Path(owner.anchor) else None
+
+
+def passwd_home() -> Path | None:
+    try:
+        import pwd
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except (ImportError, KeyError, OSError):
+        return None
+    return home if home.is_absolute() else None
+
+
+def detect_home_mismatch(
+    env: Mapping[str, str] | None = None,
+    *,
+    owner_home: Path | None = None,
+    argv0: str | None = None,
+    use_passwd: bool = False,
+) -> HomeMismatch | None:
+    """Detect HOME drift. Returns None when explicit overrides exist or HOME matches the owner."""
+    source = os.environ if env is None else env
+    if explicit_path_env(source):
+        return None
+    origin = "wrapper"
+    owner = owner_home or wrapper_owner_home(argv0)
+    if owner is None and use_passwd:
+        owner, origin = passwd_home(), "passwd"
+    if owner is None:
+        return None
+    current = source.get("HOME") or None
+    if current is not None:
+        try:
+            if os.path.realpath(current) == os.path.realpath(owner):
+                return None
+        except (OSError, ValueError):
+            pass
+    return HomeMismatch(owner, current, origin)
+
+
+def restore_install_owner_home() -> HomeMismatch | None:
+    """Through the managed wrapper with a drifted HOME: restore the owner's HOME and warn once on stderr."""
+    global _home_warning_emitted
+    mismatch = detect_home_mismatch()
+    if mismatch is None or mismatch.source != "wrapper":
+        return None
+    os.environ["HOME"] = str(mismatch.owner_home)
+    if not _home_warning_emitted:
+        _home_warning_emitted = True
+        try:
+            print(mismatch.message(), file=sys.stderr)
+        except OSError:
+            pass
+    return mismatch
+
+
 def resolve_paths(
     base_dir: Path | None = None,
     *,
@@ -164,6 +268,7 @@ def resolve_paths(
         root = plat.canonical_state_path(base_dir, resolve_leaf=True)
         return OksokoPaths(root / "config", root / "data", root / "state", platform_adapter=plat)
 
+    restore_install_owner_home()
     override = os.environ.get("OKSOKO_HOME")
     if override and plat.os_family != "windows":
         root = Path(override).expanduser().resolve()
