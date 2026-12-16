@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.3]
+
+Salt okunur bağımsız denetim izolasyonu (`TD-02`), denetçi geçici dizin ön kontrolü ve 2. tur `DISSENT`/`CHANGED` JSON dokümantasyonu (`DOC-V072-01`).
+
+- **İzole salt-okunur doğrulama (`TD-02`).** `ProcessRunner` (`os_readonly_sandbox=True`) içine isteğe bağlı özel `0700` RAM-tabanlı `--tmpfs /tmp` (`sandbox_writable_tmpfs`), `--unshare-net` (`sandbox_unshare_net`) ve `cwd` `/tmp` altındaysa otomatik salt-okunur yeniden bağlama eklendi. Sağlayıcı CLI kum havuzlarını gevşetmeden çevrimdışı test komutlarını salt-okunur kaynak ağacı üzerinde çalıştırıp tahrifata dayanıklı JSON makbuzu (`head_sha`, `pre_tree_sha256 == post_tree_sha256`, maskelenmiş çıktı, `receipt_sha256`) üreten ve kaynak değişikliğinde fail-closed (`exit 2`) duran `oksoko verify-readonly` (`src/oksoko/verify_readonly.py`) eklendi.
+- **Denetçi geçici dizin ön kontrolü.** Denetim öncesinde gerçek `tempfile.TemporaryDirectory()` + dosya yazma yoklaması yapan ve bilinen sağlayıcı kum havuzu kısıtlarını (`claude --permission-mode plan`, `codex -s read-only`) bildiren `oksoko verify-readonly --check-tempdir [--provider AD]` eklendi.
+- **Belgeler (`DOC-V072-01`).** `docs/USAGE.md` ve `docs/tr/docs/USAGE.md` içine eksiksiz 2. tur `DISSENT`/`CHANGED` JSON örnekleri (`sources: ["r1-2"]` rapor kimlikleri) ile `oksoko verify-readonly` kullanımı eklendi; `KNOWN_LIMITATIONS.md` (EN/TR) güncellendi.
+
 ## [0.7.2]
 
 Canlı saha güvenilirliği, test kararlılığı ve operasyonel dayanıklılık düzeltmeleri.

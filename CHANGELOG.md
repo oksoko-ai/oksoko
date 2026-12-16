@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.3]
+
+Read-only independent audit isolation (`TD-02`), auditor temp-dir pre-checks, and Round 2 `DISSENT`/`CHANGED` JSON documentation (`DOC-V072-01`).
+
+- **Isolated read-only verification (`TD-02`).** Extended `ProcessRunner` (`os_readonly_sandbox=True`) with optional private `0700` RAM-backed `--tmpfs /tmp` (`sandbox_writable_tmpfs`) and `--unshare-net` (`sandbox_unshare_net`), plus automatic read-only re-bind when `cwd` resides under `/tmp`. Added `oksoko verify-readonly` (`src/oksoko/verify_readonly.py`) to run offline test commands against a read-only source tree without loosening provider CLI sandboxes, emitting a tamper-evident JSON receipt (`head_sha`, `pre_tree_sha256 == post_tree_sha256`, redacted output tail, `receipt_sha256`) and failing closed (`exit 2`) if any source mutation occurs.
+- **Auditor temp-dir capability pre-check.** Added `oksoko verify-readonly --check-tempdir [--provider NAME]` to test real `tempfile.TemporaryDirectory()` + file write behavior and surface known provider sandbox policies (`claude --permission-mode plan`, `codex -s read-only`) before launching an audit.
+- **Documentation (`DOC-V072-01`).** Added complete, verified Round 2 `DISSENT` and `CHANGED` JSON examples (`sources: ["r1-2"]` report IDs) and `oksoko verify-readonly` guidance to `docs/USAGE.md` and `docs/tr/docs/USAGE.md`, and updated `KNOWN_LIMITATIONS.md` (EN/TR).
+
 ## [0.7.2]
 
 Live field reliability, test stability and operational resilience fixes.

@@ -25,11 +25,11 @@ Bu belge güncel kısıtları kaydeder. Önceki sürümlerin tarihli notları, h
 
 Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter` salt okunur denetimleri `--permission-mode plan` kullanır; `os_readonly_sandbox` ise yazılabilir `/tmp` olmadan `--ro-bind / /` kullanır. Geçici dosya gerektiren testler bu nedenle denetçi içinde başarısız olabilir veya atlanabilir. Oksoko testleri geçirmek için bu kısıtları gevşetmez. Denetçinin statik incelemesini yalnızca salt okunur kanıt sayın.
 
-Önerilen bağımsız doğrulama kanıtı: salt okunur statik denetimi, değiştirilemez ve commit SHA’sına bağlı CI matrisi kayıtlarıyla ve/veya doğrulanmış salt okunur yetenekli denetçilerin sonuçlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
+Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
-## v0.7.2 doğrulama kapsamı
+## v0.7.3 doğrulama kapsamı
 
-Takip kayıtlarına girişler ve yapılandırılmamış raporların tamamı da girer. Teslim onayı, inceleyenin görüşü anladığını kanıtlamaz. Komut tamamlansa bile kararlar eksik olabilir. `--strict` kullanıp kayıtları inceleyin. Havuzdaki değişime başka kullanım da yansıyabilir. Eksik veya bayat ölçüm karşılaştırmayı sınırlar. Panelde geçmiş gösterimi ertelendi.
+`oksoko verify-readonly`, sağlayıcı kum havuzlarını (`claude --permission-mode plan`, `codex -s read-only`) gevşetmeden Oksoko aracılı izole salt-okunur test yürütmeyi çözer; bu sağlayıcılar kendi süreçleri içinde doğrudan geçici dizin yazımını engellemeye devam eder. Takip kayıtlarına girişler ve yapılandırılmamış raporların tamamı da girer. Teslim onayı, inceleyenin görüşü anladığını kanıtlamaz. Komut tamamlansa bile kararlar eksik olabilir. `--strict` kullanıp kayıtları inceleyin. Havuzdaki değişime başka kullanım da yansıyabilir. Eksik veya bayat ölçüm karşılaştırmayı sınırlar. Panelde geçmiş gösterimi ertelendi.
 
 ## v0.6.9 doğrulama kapsamı
 

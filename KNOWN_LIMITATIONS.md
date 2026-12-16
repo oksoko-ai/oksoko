@@ -23,11 +23,11 @@ This document records current constraints. Dated notes from earlier releases are
 
 Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-only audits use `--permission-mode plan`, and the `os_readonly_sandbox` uses `--ro-bind / /` without a writable `/tmp`. Tests that need temporary files can therefore fail or be skipped inside such an auditor. Oksoko does not relax these restrictions to make tests pass. Treat an auditor's static review as read-only evidence only.
 
-Recommended independent verification evidence: combine the read-only static audit with immutable, commit-SHA-bound CI matrix logs, and/or results from verified read-only-capable auditors. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
+Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
-## v0.7.2 verification scope
+## v0.7.3 verification scope
 
-Coverage records include introductory segments and whole unstructured reports. A receipt cannot prove that a reviewer understood an argument. A completed command may still have missing decisions. Use `--strict` and inspect the saved results. Quota changes are observations of a pool, which can include other activity. Missing or stale telemetry limits comparisons. Panel history is deferred.
+`oksoko verify-readonly` solves Oksoko-mediated isolated read-only test execution without loosening provider sandboxes (`claude --permission-mode plan`, `codex -s read-only`), which still block direct temporary-directory writes inside the provider process itself. Coverage records include introductory segments and whole unstructured reports. A receipt cannot prove that a reviewer understood an argument. A completed command may still have missing decisions. Use `--strict` and inspect the saved results. Quota changes are observations of a pool, which can include other activity. Missing or stale telemetry limits comparisons. Panel history is deferred.
 
 ## v0.7.0 verification scope
 
