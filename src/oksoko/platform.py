@@ -87,11 +87,14 @@ def compare_process_identity(recorded: str | None, current: str | None) -> Proce
 # The gate runs as a separate `python -I -c` interpreter: it must stay self-contained and
 # never reference names from this module (tests/test_start_gate_script.py checks this).
 _START_GATE = """
+import ctypes
 import datetime
 import hashlib
 import json
 import os
 import signal
+import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -125,7 +128,7 @@ else:
 
 pump_threads = []
 pump_results = {}
-oversized_flag = [False]
+oversized_by_stream = {"stdout": False, "stderr": False}
 devnull_fd = None
 if spool_cfg and spool_cfg.get("spool_dir"):
     spool_dir = spool_cfg["spool_dir"]
@@ -133,10 +136,16 @@ if spool_cfg and spool_cfg.get("spool_dir"):
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         open_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
     out_fd = err_fd = out_r = out_w = err_r = err_w = None
     try:
         out_fd = os.open(os.path.join(spool_dir, "stdout.log"), open_flags, 0o600)
+        if not stat.S_ISREG(os.fstat(out_fd).st_mode):
+            raise OSError("Non-regular stdout spool file")
         err_fd = os.open(os.path.join(spool_dir, "stderr.log"), open_flags, 0o600)
+        if not stat.S_ISREG(os.fstat(err_fd).st_mode):
+            raise OSError("Non-regular stderr spool file")
         out_r, out_w = os.pipe()
         err_r, err_w = os.pipe()
         os.dup2(out_w, 1)
@@ -163,9 +172,9 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                 if not blk:
                     break
                 total += len(blk)
-                if not oversized_flag[0]:
+                if not oversized_by_stream[key]:
                     if total > max_bytes:
-                        oversized_flag[0] = True
+                        oversized_by_stream[key] = True
                     else:
                         h.update(blk)
                         view = memoryview(blk)
@@ -187,7 +196,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                 os.close(file_fd)
             except OSError:
                 pass
-            pump_results[key] = (total, None if oversized_flag[0] else h.hexdigest())
+            pump_results[key] = (total, None if oversized_by_stream[key] else h.hexdigest())
 
     t_o = threading.Thread(target=_pump, args=(out_r, out_fd, "stdout"), daemon=True)
     t_e = threading.Thread(target=_pump, args=(err_r, err_fd, "stderr"), daemon=True)
@@ -279,14 +288,16 @@ while group_has_members():
     time.sleep(0.05)
 
 for pt in pump_threads:
-    pt.join(timeout=5)
+    pt.join(timeout=15)
 
 exit_code = rc if rc >= 0 else 128 - rc
 if spool_cfg and spool_cfg.get("spool_dir"):
     try:
         out_len, out_sha = pump_results.get("stdout", (0, None))
         err_len, err_sha = pump_results.get("stderr", (0, None))
-        oversized = oversized_flag[0]
+        out_over = bool(oversized_by_stream["stdout"])
+        err_over = bool(oversized_by_stream["stderr"])
+        oversized = out_over or err_over
         start_id = None
         if sys.platform.startswith("linux"):
             try:
@@ -303,6 +314,26 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                     start_id = boot_id + ":" + starttime
             except OSError:
                 pass
+        elif sys.platform == "darwin":
+            try:
+                proc_info = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidinfo
+                proc_info.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+                proc_info.restype = ctypes.c_int
+                info = ctypes.create_string_buffer(136)
+                if proc_info(leader, 3, 0, info, len(info)) == len(info):
+                    actual_pid, = struct.unpack_from("=I", info, 12)
+                    seconds, microseconds = struct.unpack_from("=QQ", info, 120)
+                    if actual_pid == leader and seconds and microseconds < 1000000:
+                        sysctl = ctypes.CDLL(None).sysctlbyname
+                        sysctl.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                           ctypes.c_void_p, ctypes.c_size_t]
+                        sysctl.restype = ctypes.c_int
+                        boot = ctypes.create_string_buffer(64)
+                        size = ctypes.c_size_t(len(boot))
+                        if sysctl(b"kern.bootsessionuuid", boot, ctypes.byref(size), None, 0) == 0 and boot.value:
+                            start_id = "darwin:" + boot.value.decode("ascii") + ":" + str(seconds) + ":" + str(microseconds)
+            except (AttributeError, OSError, UnicodeError):
+                pass
         receipt = {
             "attempt_id": spool_cfg.get("attempt_id"),
             "task_id": spool_cfg.get("task_id"),
@@ -313,8 +344,10 @@ if spool_cfg and spool_cfg.get("spool_dir"):
             "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "stdout_bytes": out_len,
             "stderr_bytes": err_len,
-            "stdout_sha256": None if oversized else out_sha,
-            "stderr_sha256": None if oversized else err_sha,
+            "stdout_sha256": None if out_over else out_sha,
+            "stderr_sha256": None if err_over else err_sha,
+            "stdout_oversized": out_over,
+            "stderr_oversized": err_over,
             "oversized": oversized,
         }
         tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
@@ -322,7 +355,12 @@ if spool_cfg and spool_cfg.get("spool_dir"):
         rflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
         if hasattr(os, "O_NOFOLLOW"):
             rflags |= os.O_NOFOLLOW
+        if hasattr(os, "O_NONBLOCK"):
+            rflags |= os.O_NONBLOCK
         rfd = os.open(tmp_path, rflags, 0o600)
+        if not stat.S_ISREG(os.fstat(rfd).st_mode):
+            os.close(rfd)
+            raise OSError("Non-regular exit receipt file")
         try:
             with os.fdopen(rfd, "wb", closefd=True) as rf:
                 rf.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))

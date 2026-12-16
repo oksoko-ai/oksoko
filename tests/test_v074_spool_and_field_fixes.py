@@ -122,6 +122,8 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             self.assertLessEqual((spool.spool_dir / "stdout.log").stat().st_size, 256)
             receipt = json.loads((spool.spool_dir / "exit.json").read_text(encoding="utf-8"))
             self.assertTrue(receipt["oversized"])
+            self.assertTrue(receipt["stdout_oversized"])
+            self.assertFalse(receipt["stderr_oversized"])
             self.assertIsNone(receipt["stdout_sha256"])
 
             insp = inspect_attempt_spool(
@@ -143,6 +145,37 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             )
             self.assertEqual(insp2.status, "oversized")
             self.assertIsNone(insp2.recovered)
+
+    def test_stderr_oversized_does_not_truncate_stdout_and_marks_output_incomplete(self) -> None:
+        """Round 2 New P1 #2: per-stream oversized isolation + output_incomplete when spool overflows."""
+        class _DummyObserver:
+            line_oriented = False
+            def feed(self, chunk):
+                return None
+            def result(self):
+                return True, "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = prepare_attempt_spool(root, "att-errbig-1", "tsk-errbig-1", fencing_token=4, max_spool_bytes=128)
+            runner = ProcessRunner(root / "logs", create=True)
+            res = runner.run(
+                [sys.executable, "-c", "import sys; sys.stderr.write('E'*512); sys.stdout.write('OK_STDOUT')"],
+                cwd=root,
+                timeout_seconds=30,
+                spool=spool,
+                preserve_spool=True,
+                stdout_observer=_DummyObserver(),
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, "OK_STDOUT")
+            receipt = json.loads((spool.spool_dir / "exit.json").read_text(encoding="utf-8"))
+            self.assertFalse(receipt["stdout_oversized"])
+            self.assertTrue(receipt["stderr_oversized"])
+            self.assertIsNotNone(receipt["stdout_sha256"])
+            self.assertIsNone(receipt["stderr_sha256"])
+            self.assertTrue(res.output_incomplete)
+            self.assertEqual(res.stdout_validation, (False, None))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "real Linux <boot_id>:<starttime> test")
     def test_real_start_gate_receipt_matches_linux_process_start_id_in_reconcile(self) -> None:
@@ -363,20 +396,37 @@ class V073FieldFixesTests(unittest.TestCase):
 
         with mock.patch.object(AgyAdapter, "_TRANSIENT_PROBE_BACKOFF_SECONDS", 0.0):
             # 1) Transient timeout then success -> retried once (2 calls total).
-            with mock.patch("oksoko.adapters.agy.run_probe_cmd", side_effect=[(-1, "", ""), (0, ok_json, "")]) as m:
+            with mock.patch(
+                "oksoko.adapters.agy.run_probe_cmd",
+                side_effect=[(-1, "", "Probe command timed out after 30s"), (0, ok_json, "")],
+            ) as m:
                 rc, data = AgyAdapter._probe(ctx, "usage")
                 self.assertEqual(rc, 0)
                 self.assertEqual(data, {"groups": []})
                 self.assertEqual(m.call_count, 2)
                 self.assertEqual(ctx.verify.call_count, 1)
 
-            # 2) Persistent transient error -> max 1 retry (2 calls total), fails closed.
+            # 2) Persistent transient timeout -> max 1 retry (2 calls total), fails closed.
             ctx.verify.reset_mock()
-            with mock.patch("oksoko.adapters.agy.run_probe_cmd", side_effect=[(-1, "", ""), (-1, "", "")]) as m:
+            with mock.patch(
+                "oksoko.adapters.agy.run_probe_cmd",
+                side_effect=[
+                    (-1, "", "Probe command timed out after 30s"),
+                    (-1, "", "Probe command timed out after 30s"),
+                ],
+            ) as m:
                 rc, data = AgyAdapter._probe(ctx, "usage")
                 self.assertEqual(rc, -1)
                 self.assertEqual(data, {})
                 self.assertEqual(m.call_count, 2)
+
+            # 3) Permanent rc=-1 spawn error or byte-limit error -> 0 retries, fail-closed.
+            for permanent_err in ("No such file or directory", "Probe command output exceeded maximum byte limit"):
+                with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(-1, "", permanent_err)) as m:
+                    rc, data = AgyAdapter._probe(ctx, "usage")
+                    self.assertEqual(rc, -1)
+                    self.assertEqual(data, {})
+                    self.assertEqual(m.call_count, 1)
 
             # 3) Explicit auth failure -> 0 retries (1 call total), fail-closed.
             ctx.verify.reset_mock()

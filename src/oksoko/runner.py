@@ -181,11 +181,13 @@ _WINDOWS_ENV_KEYS = frozenset({
 })
 
 _WINDOWS_START_GATE = """
+import ctypes
 import datetime
 import hashlib
 import json
 import msvcrt
 import os
+import stat
 import subprocess
 import sys
 import threading
@@ -206,7 +208,7 @@ if len(cmd_args) >= 2 and cmd_args[0] == "--spool-json":
 popen_kwargs = {"shell": False}
 pump_threads = []
 pump_results = {}
-oversized_flag = [False]
+oversized_by_stream = {"stdout": False, "stderr": False}
 if spool_cfg and spool_cfg.get("spool_dir"):
     popen_kwargs["stdout"] = subprocess.PIPE
     popen_kwargs["stderr"] = subprocess.PIPE
@@ -218,15 +220,21 @@ if spool_cfg and spool_cfg.get("spool_dir"):
         h = hashlib.sha256()
         total = 0
         try:
-            with open(fpath, "wb") as out_fh:
+            if os.path.islink(fpath):
+                raise OSError("Symlink spool file rejected")
+            fd = os.open(fpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY)
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise OSError("Non-regular spool file rejected")
+            with os.fdopen(fd, "wb", closefd=True) as out_fh:
                 while True:
                     blk = pipe.read(65536)
                     if not blk:
                         break
                     total += len(blk)
-                    if not oversized_flag[0]:
+                    if not oversized_by_stream[key]:
                         if total > max_bytes:
-                            oversized_flag[0] = True
+                            oversized_by_stream[key] = True
                         else:
                             h.update(blk)
                             out_fh.write(blk)
@@ -239,7 +247,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                 pipe.close()
             except OSError:
                 pass
-            pump_results[key] = (total, None if oversized_flag[0] else h.hexdigest())
+            pump_results[key] = (total, None if oversized_by_stream[key] else h.hexdigest())
     t_o = threading.Thread(target=_pump, args=(agent.stdout, os.path.join(spool_dir, "stdout.log"), "stdout"), daemon=True)
     t_e = threading.Thread(target=_pump, args=(agent.stderr, os.path.join(spool_dir, "stderr.log"), "stderr"), daemon=True)
     t_o.start()
@@ -249,30 +257,53 @@ os.write(ack, b"1")
 os.close(ack)
 rc = agent.wait()
 for pt in pump_threads:
-    pt.join(timeout=5)
+    pt.join(timeout=15)
 if spool_cfg and spool_cfg.get("spool_dir"):
     try:
         out_len, out_sha = pump_results.get("stdout", (0, None))
         err_len, err_sha = pump_results.get("stderr", (0, None))
-        oversized = oversized_flag[0]
+        out_over = bool(oversized_by_stream["stdout"])
+        err_over = bool(oversized_by_stream["stderr"])
+        oversized = out_over or err_over
         leader = os.getpid()
+        start_id = None
+        try:
+            from ctypes import wintypes as w
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetCurrentProcess.restype = w.HANDLE
+            k32.GetProcessTimes.argtypes = [w.HANDLE, ctypes.POINTER(w.FILETIME), ctypes.POINTER(w.FILETIME),
+                                            ctypes.POINTER(w.FILETIME), ctypes.POINTER(w.FILETIME)]
+            k32.GetProcessTimes.restype = w.BOOL
+            created, exited, system, user = (w.FILETIME() for _ in range(4))
+            if k32.GetProcessTimes(k32.GetCurrentProcess(), ctypes.byref(created), ctypes.byref(exited),
+                                   ctypes.byref(system), ctypes.byref(user)):
+                ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+                if ticks:
+                    start_id = "windows:filetime:" + str(ticks)
+        except Exception:
+            pass
         receipt = {
             "attempt_id": spool_cfg.get("attempt_id"),
             "task_id": spool_cfg.get("task_id"),
             "fencing_token": spool_cfg.get("fencing_token"),
             "pgid": leader,
-            "process_start_id": None,
+            "process_start_id": start_id,
             "returncode": rc,
             "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "stdout_bytes": out_len,
             "stderr_bytes": err_len,
-            "stdout_sha256": None if oversized else out_sha,
-            "stderr_sha256": None if oversized else err_sha,
+            "stdout_sha256": None if out_over else out_sha,
+            "stderr_sha256": None if err_over else err_sha,
+            "stdout_oversized": out_over,
+            "stderr_oversized": err_over,
             "oversized": oversized,
         }
         tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
         dst_path = os.path.join(spool_cfg["spool_dir"], "exit.json")
-        with open(tmp_path, "wb") as rf:
+        if os.path.islink(tmp_path):
+            raise OSError("Symlink receipt file rejected")
+        rfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY)
+        with os.fdopen(rfd, "wb", closefd=True) as rf:
             rf.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))
             rf.flush()
             os.fsync(rf.fileno())
@@ -556,6 +587,18 @@ class _SpoolTailStream:
                 return True
             if self._closed:
                 return False
+            plat = get_platform()
+            if isinstance(plat, WindowsPlatform):
+                try:
+                    linfo = plat.lstat(self._path)
+                except (FileNotFoundError, OSError):
+                    return False
+                if not stat.S_ISREG(linfo.st_mode) or stat.S_ISLNK(linfo.st_mode):
+                    return False
+                try:
+                    plat.verified_acl(self._path)
+                except Exception:
+                    return False
             flags = os.O_RDONLY
             if hasattr(os, "O_NOFOLLOW"):
                 flags |= os.O_NOFOLLOW
@@ -1048,6 +1091,20 @@ class ProcessRunner:
                     proc.stdin.close()
                 except OSError:
                     pass
+            spool_oversized = False
+            if active_spool is not None:
+                try:
+                    rpath = active_spool.spool_dir / "exit.json"
+                    if rpath.is_file() and not rpath.is_symlink():
+                        rec_data = json.loads(rpath.read_text(encoding="utf-8"))
+                        if isinstance(rec_data, dict):
+                            spool_oversized = bool(
+                                rec_data.get("stdout_oversized")
+                                or rec_data.get("stderr_oversized")
+                                or rec_data.get("oversized")
+                            )
+                except Exception:
+                    pass
             if active_spool is not None and completed_normally and not effective_preserve_spool and readers_stopped:
                 from oksoko.attempt_spool import cleanup_attempt_spool
 
@@ -1072,7 +1129,7 @@ class ProcessRunner:
         validation = None
         stdout_json = None
         observer_invalid_reason: str | None = None
-        output_incomplete = any(
+        output_incomplete = spool_oversized or any(
             reader.is_alive() or stats.get("read_failed") or not stats.get("complete")
             for reader, stats in ((t_out, out_stats), (t_err, err_stats))
         )

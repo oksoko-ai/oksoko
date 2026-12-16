@@ -121,14 +121,14 @@ class AgyAdapter(BaseAdapter):
 
     @classmethod
     def _is_transient_probe_failure(cls, rc: int, stdout: str, stderr: str) -> bool:
-        """Allowlist strictly transient probe/IPC failures; never retry paid_api (rc=2), auth errors, or unknown failures."""
+        """Allowlist strictly transient probe/IPC failures; never retry paid_api (rc=2), auth errors, spawn errors, or byte-limit failures."""
         if rc == 2:
             return False
         combined = f"{stdout}\n{stderr}"
         if cls._EXPLICIT_AUTH_ERROR_RE.search(combined):
             return False
-        if rc == -1:
-            return True
+        if "exceeded maximum byte limit" in combined.lower():
+            return False
         if rc == 0 and not stdout.strip():
             return True
         return cls._TRANSIENT_ERROR_RE.search(combined) is not None

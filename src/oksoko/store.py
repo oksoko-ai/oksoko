@@ -2757,7 +2757,8 @@ class StateStore:
             stray_tasks = conn.execute(
                 """
                 SELECT t.task_id, t.project_id, t.session_id, t.has_external_side_effects,
-                       t.permission_scope, t.idempotent, t.worktree_path, t.cancel_requested
+                       t.permission_scope, t.idempotent, t.worktree_path, t.cancel_requested,
+                       s.fencing_token
                 FROM tasks t
                 JOIN sessions s ON s.session_id = t.session_id
                 WHERE t.status IN ('running', 'leased') AND s.status != 'active'
@@ -2788,7 +2789,7 @@ class StateStore:
                             self.db_path.parent,
                             att["attempt_id"],
                             expected_task_id=att["task_id"],
-                            expected_fencing_token=None,
+                            expected_fencing_token=st["fencing_token"],
                             expected_pgid=att["pgid"],
                             expected_process_start_id=att["process_start_id"],
                         )
@@ -4453,64 +4454,68 @@ class StateStore:
         now = utc_now_iso()
         clean_error = safe_error_detail(None, error_message)
         clean_output = sanitize_persisted_text(output_summary)
+        early_canceled_launched: bool | None = None
         with self.transaction() as tx:
             attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
             if attempt and attempt["status"] == "canceled":
                 task = tx.execute("SELECT cancel_requested FROM tasks WHERE task_id = ?",
                                   (attempt["task_id"],)).fetchone()
                 if task and task["cancel_requested"]:
-                    return bool(attempt["launch_authorized"])
-            if not attempt or attempt["status"] != "running":
-                raise FencingTokenError("Attempt is inactive")
-            session = self._verify_execution_session_tx(tx, attempt["session_id"])
-            if attempt["launch_authorized"] and not attempt["launch_acknowledged"] and status != "canceled":
-                status = "launch_uncertain"
-            elif status == "not_started" and attempt["launch_authorized"]:
-                status = "failed"
-            if (quota_after_result and status == "failed" and attempt["launch_authorized"]
-                    and error_kind == ErrorKind.QUOTA_EXHAUSTED):
-                # Persist the replay prohibition with the attempt, before updating the task.
-                clean_error = "quota_after_result"
-            self._stop_attempt_group(attempt, 0, verify_only=True)
-            tx.execute("UPDATE sessions SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
-            tx.execute("UPDATE leases SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
-            tx.execute(
-                """
-                UPDATE attempts
-                SET status = ?, error_kind = ?, error_message = ?,
-                    output_summary = ?, log_path = ?, finished_at = ?, completion_verified = ?
-                WHERE attempt_id = ?
-                """,
-                (
-                    status,
-                    error_kind.value,
-                    clean_error or (error_kind.value if error_kind != ErrorKind.NONE else None),
-                    clean_output or None,
-                    log_path,
-                    now,
-                    int(status == "succeeded" and completion_verified and bool(attempt["launch_authorized"])),
-                    attempt_id,
-                ),
-            )
-            if tx.execute("SELECT 1 FROM attempt_attribution WHERE attempt_id = ?", (attempt_id,)).fetchone():
-                row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
-                                 (attempt["provider"],)).fetchone()
-                quota = self._decode_quota_snapshot(attempt["provider"], row[0]) if row else None
-                reported = {}
-                for key in ("input_tokens", "output_tokens"):
-                    count = (report or {}).get(key)
-                    if type(count) is int and 0 <= count < 2**60:
-                        reported[key] = count
-                for key in ("model", "reasoning_effort"):
-                    label = (report or {}).get(key)
-                    if isinstance(label, str) and len(label) <= 240:
-                        reported[key] = sanitize_persisted_text(label, 240)
+                    early_canceled_launched = bool(attempt["launch_authorized"])
+            if early_canceled_launched is None:
+                if not attempt or attempt["status"] != "running":
+                    raise FencingTokenError("Attempt is inactive")
+                session = self._verify_execution_session_tx(tx, attempt["session_id"])
+                if attempt["launch_authorized"] and not attempt["launch_acknowledged"] and status != "canceled":
+                    status = "launch_uncertain"
+                elif status == "not_started" and attempt["launch_authorized"]:
+                    status = "failed"
+                if (quota_after_result and status == "failed" and attempt["launch_authorized"]
+                        and error_kind == ErrorKind.QUOTA_EXHAUSTED):
+                    # Persist the replay prohibition with the attempt, before updating the task.
+                    clean_error = "quota_after_result"
+                self._stop_attempt_group(attempt, 0, verify_only=True)
+                tx.execute("UPDATE sessions SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
+                tx.execute("UPDATE leases SET child_pid = NULL WHERE session_id = ?", (session["session_id"],))
                 tx.execute(
-                    "UPDATE attempt_attribution SET after_quota = ?, report = ? WHERE attempt_id = ?",
-                    (self._quota_evidence(quota, attempt["model"]), json.dumps(reported), attempt_id),
+                    """
+                    UPDATE attempts
+                    SET status = ?, error_kind = ?, error_message = ?,
+                        output_summary = ?, log_path = ?, finished_at = ?, completion_verified = ?
+                    WHERE attempt_id = ?
+                    """,
+                    (
+                        status,
+                        error_kind.value,
+                        clean_error or (error_kind.value if error_kind != ErrorKind.NONE else None),
+                        clean_output or None,
+                        log_path,
+                        now,
+                        int(status == "succeeded" and completion_verified and bool(attempt["launch_authorized"])),
+                        attempt_id,
+                    ),
                 )
-            launched_result = bool(attempt["launch_authorized"])
-        # Clean up per-attempt spool ONLY after SQLite transaction has committed.
+                if tx.execute("SELECT 1 FROM attempt_attribution WHERE attempt_id = ?", (attempt_id,)).fetchone():
+                    row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
+                                     (attempt["provider"],)).fetchone()
+                    quota = self._decode_quota_snapshot(attempt["provider"], row[0]) if row else None
+                    reported = {}
+                    for key in ("input_tokens", "output_tokens"):
+                        count = (report or {}).get(key)
+                        if type(count) is int and 0 <= count < 2**60:
+                            reported[key] = count
+                    for key in ("model", "reasoning_effort"):
+                        label = (report or {}).get(key)
+                        if isinstance(label, str) and len(label) <= 240:
+                            reported[key] = sanitize_persisted_text(label, 240)
+                    tx.execute(
+                        "UPDATE attempt_attribution SET after_quota = ?, report = ? WHERE attempt_id = ?",
+                        (self._quota_evidence(quota, attempt["model"]), json.dumps(reported), attempt_id),
+                    )
+                launched_result = bool(attempt["launch_authorized"])
+            else:
+                launched_result = early_canceled_launched
+        # Clean up per-attempt spool ONLY after SQLite transaction has committed (including canceled early-return).
         from oksoko.attempt_spool import cleanup_attempt_spool, valid_attempt_id
 
         if valid_attempt_id(attempt_id):
