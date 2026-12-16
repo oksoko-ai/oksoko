@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sqlite3
 import stat
@@ -160,6 +161,16 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
 SCHEMA_VERSION = 7
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
+# v0.7.5 (FIELD-V073-01): bounded retry of write-transaction acquisition
+# (connect + PRAGMA busy_timeout + BEGIN IMMEDIATE) on SQLite contention only.
+# The transaction body is never re-run. Total budget when busy_timeout_ms is None:
+SQLITE_ACQUIRE_BUDGET_MS = 30000
+# Total budget floor when a caller passes an explicit busy_timeout_ms (the budget is
+# max(busy_timeout_ms, this)), so a 200 ms heartbeat probe waits ~2 s in total, not 30 s.
+SQLITE_EXPLICIT_ACQUIRE_BUDGET_MS = 2000
+# Jittered exponential backoff between attempts: base * 2**n capped, then uniform(d/2, d).
+SQLITE_RETRY_BACKOFF_BASE_S = 0.01
+SQLITE_RETRY_BACKOFF_MAX_S = 0.25
 EXTERNAL_DIRECTOR_PROVIDER = "external_mcp"
 SHARED_READ_DIRECTOR = "shared_read_pool"
 WORKER_REPORT_KINDS = ("checkpoint", "needs_input", "stuck", "done")
@@ -871,20 +882,57 @@ class StateStore:
         """Read committed state through SQLite, including an existing WAL."""
         return cls(db_path, read_only=True)
 
+    def _acquire_write_transaction(self, busy_timeout_ms: int | None) -> sqlite3.Connection:
+        """Open a connection and BEGIN IMMEDIATE, retrying SQLite contention only.
+
+        Returns a connection inside an open write transaction. Non-contention errors
+        propagate immediately; after the budget is spent the last contention error is
+        re-raised. No connection is leaked and no lock is held while sleeping.
+        """
+        if busy_timeout_ms is None:
+            budget_s = SQLITE_ACQUIRE_BUDGET_MS / 1000
+            per_attempt_ms = SQLITE_BUSY_TIMEOUT_MS
+        else:
+            budget_s = max(busy_timeout_ms, SQLITE_EXPLICIT_ACQUIRE_BUDGET_MS) / 1000
+            per_attempt_ms = busy_timeout_ms
+        deadline = time.monotonic() + budget_s
+        delay = SQLITE_RETRY_BACKOFF_BASE_S
+        while True:
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = self._connect()
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                attempt_ms = max(1, min(per_attempt_ms, remaining_ms))
+                if busy_timeout_ms is not None or attempt_ms < SQLITE_BUSY_TIMEOUT_MS:
+                    conn.execute(f"PRAGMA busy_timeout = {attempt_ms:d}")
+                conn.execute("BEGIN IMMEDIATE;")
+                return conn
+            except BaseException as exc:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                remaining = deadline - time.monotonic()
+                if not is_sqlite_contention(exc) or remaining <= 0:
+                    raise
+                time.sleep(min(random.uniform(delay / 2, delay), remaining))
+                delay = min(delay * 2, SQLITE_RETRY_BACKOFF_MAX_S)
+
     @contextmanager
     def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        conn = self._acquire_write_transaction(busy_timeout_ms)
         try:
-            if busy_timeout_ms is not None:
-                conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms:d}")
-            conn.execute("BEGIN IMMEDIATE;")
             yield conn
             if conn.in_transaction:
                 conn.execute("COMMIT;")
-        except Exception:
-            # P3-01: Guard ROLLBACK so lock contention errors on BEGIN IMMEDIATE are never masked!
-            if conn.in_transaction:
-                conn.execute("ROLLBACK;")
+        except BaseException:
+            # P3-01: a failing ROLLBACK must never mask the original (e.g. lock) error.
+            try:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
             raise
         finally:
             conn.close()
