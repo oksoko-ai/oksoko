@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.2]
+
+Live field reliability, test stability and operational resilience fixes.
+
+- **Live field reliability.** Hardened `CodexTurnEvidence` JSONL parsing with safe, secret-free parse diagnostics (`V072-RUNTIME-001`). Chair synthesis now stops after 2 consecutive `parse_error` results, preserves partial decisions and blocks `--fix` (`V072-RUNTIME-002`). `FEAT-01` `quota_history` attributes usage to independent seat pools instead of aliasing a stale peer seat (`V072-QUOTA-001`). Retention pruning protects rows with `outcome='running'` (`V072-QUOTA-002`).
+- **Test stability and CI.** Paired median warmup stabilizes the linear redaction test (`V072-TEST-001`). The probe timeout test uses a deterministic atomic pgid publish (`V072-TEST-002`). `_trusted_tool_path` emits safe diagnostic messages and is covered by 4-mode (`0700`/`1777`/`0775`/`0777`) tests (`V072-SEC-002`). GitHub Actions moved to Node 24 (`actions/checkout@v7`, `actions/setup-python@v7`) with a Windows test-slice coverage guard that preserves the 7/7 CI matrix (`V072-CI-001`).
+- **Operational resilience.** `oksoko council retry --retry-held <member>` is an explicit operator opt-in for safe read-only Round 2 missing evaluations; default `held` protection is unchanged (`V072-RUNTIME-003`). Heartbeat contention deadline exhaustion now fails closed as `lease_lost` (`V072-RUNTIME-004`). Read-only worker prompts omit the unusable `oksoko report` hint (`V072-RUNTIME-005`).
+- **Documentation.** Documented TD-02 (read-only auditor constraints and the recommended independent verification evidence), `--retry-held`, and `quota history` limits.
+
 ## [0.7.1]
 
 Local release candidate for reliability and documentation. Adds project-scoped quota history, explicit council completeness and strict validation, indexed second-round review, provider diagnostics, task-ID lookup and bilingual installation guidance. Panel design and quota visualization are deferred to v0.8.0.

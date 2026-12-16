@@ -1,6 +1,6 @@
 # Oksoko Usage Guide
 
-## Checking results in v0.7.1
+## Checking results in v0.7.2
 
 ```bash
 oksoko task-status TASK_ID
@@ -472,7 +472,7 @@ oksoko council show ID --project /path/to/project
 oksoko council retry ID --project /path/to/project
 ```
 
-Use `profile`, `profile@model`, or `profile@model:effort` in `--members`, `--chair`, and `--auditor` (`:highest` requests the highest supported effort; explicit effort values fail pre-launch if unsupported). Per-run selections do not modify persistent global or profile config. `council status ID --json` records requested, planned, sent, and runtime-verified model/effort (`UNKNOWN` when unverified), deduplicated quota pools, source-qualified finding tracking (`finding_tracking`, `missing_findings`, `unresolved_loss`), and distinct failure codes (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`). Use `oksoko council retry ID` to re-run only failed or skipped reviewers while preserving completed reports and invalidating stale synthesis. To diagnose why a profile was skipped or failed, combine `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30`, and `oksoko trace TASK_ID --json`.
+Use `profile`, `profile@model`, or `profile@model:effort` in `--members`, `--chair`, and `--auditor` (`:highest` requests the highest supported effort; explicit effort values fail pre-launch if unsupported). Per-run selections do not modify persistent global or profile config. `council status ID --json` records requested, planned, sent, and runtime-verified model/effort (`UNKNOWN` when unverified), deduplicated quota pools, source-qualified finding tracking (`finding_tracking`, `missing_findings`, `unresolved_loss`), and distinct failure codes (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`). Use `oksoko council retry ID` to re-run only failed or skipped reviewers while preserving completed reports and invalidating stale synthesis. `oksoko council retry ID --retry-held <member>` is an explicit operator opt-in that re-runs a held member's safe read-only Round 2 missing evaluations; without it, `held` protection stays intact. `oksoko quota history` reads at most 10,000 rows from the local history and shows the latest 100 project attempts. To diagnose why a profile was skipped or failed, combine `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30`, and `oksoko trace TASK_ID --json`.
 
 By default, every automatically routable project agent with fresh capacity above its reserve reviews the brief. Use `--members` to name reviewers explicitly, including an explicit-selection agent. Named agents still pass the project's allowlist, quota, billing and provider checks. Each task stays with its assigned agent. The summary records skipped agents and their reasons. Synthesis requires reports from at least two distinct agent families with separate quota pools. The chair can be a reviewer. If you omit `--chair`, the first reviewer able to synthesize the reports produces numbered findings with severity.
 

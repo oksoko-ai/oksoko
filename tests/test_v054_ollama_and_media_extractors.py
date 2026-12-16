@@ -325,6 +325,45 @@ class MediaExtractionTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "unsafe_tool")
         run.assert_not_called()
 
+    @unittest.skipIf(os.name == "nt", "POSIX directory mode bits")
+    def test_trusted_tool_path_ancestor_directory_modes(self):
+        from oksoko.media_pipeline import _trusted_tool_path
+
+        cases = (
+            (0o700, True),
+            (0o1777, True),
+            (0o775, False),
+            (0o777, False),
+        )
+        for mode, accepted in cases:
+            with self.subTest(mode=oct(mode)):
+                tool_dir = self.bin.parent / f"tools-{mode:o}"
+                tool_dir.mkdir(mode=0o700)
+                tool = tool_dir / "pdftotext"
+                tool.write_bytes(b"fixture")
+                tool.chmod(0o700)
+                tool_dir.chmod(mode)
+                try:
+                    if accepted:
+                        self.assertEqual(_trusted_tool_path(tool, self.root, executable=True), tool)
+                        self.assertEqual(
+                            self.extractor(Mock(), binary_resolver=lambda _: tool)._binary("pdftotext", self.root),
+                            tool,
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            ValueError, r"non-sticky group/world-writable parent directory \(mode %04o\)" % mode,
+                        ) as direct:
+                            _trusted_tool_path(tool, self.root, executable=True)
+                        self.assertNotIn(str(tool_dir), str(direct.exception))
+                        with self.assertRaises(MediaPipelineError) as error:
+                            self.extractor(Mock(), binary_resolver=lambda _: tool)._binary("pdftotext", self.root)
+                        self.assertEqual((error.exception.code, error.exception.tool), ("unsafe_tool", "pdftotext"))
+                        self.assertIn("non-sticky group/world-writable parent directory", str(error.exception))
+                        self.assertNotIn(str(tool_dir), str(error.exception))
+                finally:
+                    tool_dir.chmod(0o700)
+
     def test_timeout_output_limits_and_unsafe_output_files(self):
         pdf = self.fixture("input.pdf", b"%PDF-1.4\n")
         wav = self.fixture("input.wav", b"RIFF1234WAVE")

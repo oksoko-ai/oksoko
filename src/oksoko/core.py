@@ -118,6 +118,7 @@ from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, WindowsPlatform, get_platform
 from oksoko.quota import (
     QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity, quota_pool_aliases,
+    history_quota_pool,
     stale_codex_seat_peers,
 )
 from oksoko.runner import ProcessRunner, capture_terminal_report
@@ -2672,6 +2673,21 @@ class OksokoEngine:
                         except Exception as exc:
                             _LOG.debug("Could not record heartbeat recovery (%s)", type(exc).__name__)
                     return True
+            if (retries and not before_launch and not done.is_set() and not canceled()
+                    and time.monotonic() >= deadline):
+                # Contention outlasted the renewal deadline: stop the adapter fail-closed
+                # instead of letting it keep running without a renewed lease.
+                lease_lost.set()
+                try:
+                    with self.store.transaction(busy_timeout_ms=HEARTBEAT_BUSY_TIMEOUT_MS) as db:
+                        self.store.append_event(
+                            "lease.heartbeat_exhausted", "oksoko.core",
+                            {"session_id": session_id, "retries": retries,
+                             "elapsed_seconds": round(time.monotonic() - started, 3)},
+                            project_id=project.project_id, session_id=session_id, conn=db,
+                        )
+                except Exception as exc:
+                    _LOG.debug("Could not record heartbeat exhaustion (%s)", type(exc).__name__)
             return False
 
         def heartbeat() -> None:
@@ -2782,11 +2798,9 @@ class OksokoEngine:
                         return None
                     observations = {name: value for name, value in self.store.list_quota_snapshots().items()
                                     if name in current_project.allowed_providers}
-                    observations[provider] = snap
-                    aliases = quota_pool_aliases(observations, self._quota_pools_map(),
-                                                 datetime.now(timezone.utc), self._agent_families_map())
-                    pool = snap.effective_quota_pool
-                    return replace(snap, quota_pool=aliases.get(pool, pool))
+                    pool = history_quota_pool(provider, snap, observations, self._quota_pools_map(),
+                                              datetime.now(timezone.utc), self._agent_families_map())
+                    return replace(snap, quota_pool=pool)
                 except Exception as exc:
                     _LOG.debug("Quota observation unavailable (%s)", type(exc).__name__)
                 return None
@@ -3197,7 +3211,8 @@ class OksokoEngine:
             f"Oksoko Role: WORKER (scope={spec.permission_scope.value}). "
             "You MUST NOT delegate to other agents or claim DIRECTOR role."
         )
-        if not self.registry.is_in_process_openai(provider):
+        if (not self.registry.is_in_process_openai(provider)
+                and spec.permission_scope not in (PermissionScope.READ_ONLY, PermissionScope.CHAT_ONLY)):
             worker_prompt += (
                 '\n\nTo send an advisory update to the director, use '
                 '`oksoko report --kind checkpoint --message "Progress summary"`. '

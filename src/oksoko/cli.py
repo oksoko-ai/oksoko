@@ -394,7 +394,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_quota.add_argument(
         "spec",
         nargs="*",
-        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID",
+        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID "
+        "(lists the newest 100 rows; up to 10,000 completed rows are stored, running rows are never pruned)",
     )
     p_quota.add_argument(
         "--confirm",
@@ -486,6 +487,11 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                                  help="Review independently in one round, or add a second round with frozen reports")
         else:
             command.add_argument("id")
+            if action == "retry":
+                command.add_argument("--retry-held", metavar="MEMBER",
+                                     help="Retry only a held Round 2 reviewer by provider or report ID")
+                command.add_argument("--part", metavar="PART_ID",
+                                     help="Limit --retry-held to one missing Round 2 evaluation")
 
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
@@ -817,7 +823,7 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             on_start=None if args.json else lambda id: print(_council_text("started", id=id), file=sys.stderr, flush=True),
         )
     elif args.action == "retry":
-        data = council.retry(args.id)
+        data = council.retry(args.id, retry_held=args.retry_held, retry_part=args.part)
     else:
         data = council.read(args.id, show=args.action == "show")
 
@@ -834,7 +840,8 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
                 f"verified={values['verified']})"
                 for key in ("model", "effort") for values in (member[key],)
             )
-            print(label, member["provider"], member["status"],
+            code = f" [{member['code']}]" if member.get("code") else ""
+            print(label, member["provider"], member["status"] + code,
                   f"({member['agent']}, {member['effective_quota_pool']})", selection)
 
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")

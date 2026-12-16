@@ -345,13 +345,28 @@ def _query_codex_app_server(
                 proc.wait(timeout=1.0)
 
 
+_BENIGN_CODEX_EVENT_RE = re.compile(r"^(?:codex|response)\.[A-Za-z0-9_.-]{1,64}$")
+_SAFE_EVENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.]+")
+_TRANSIENT_RECONNECT_RE = re.compile(r"^reconnecting\b", re.IGNORECASE)
+_MAX_INVALID_REASON_CHARS = 48
+
+
+def _safe_unexpected_event_reason(kind: str) -> str:
+    redacted = redact_secrets(kind).strip()
+    match = _SAFE_EVENT_TOKEN_RE.match(redacted)
+    prefix = match.group(0)[:24] if match else "unknown"
+    return f"unexpected_event_type:{prefix}"[:_MAX_INVALID_REASON_CHARS]
+
+
 class CodexTurnEvidence:
     """Track one complete JSONL turn without retaining the transcript."""
 
     def __init__(self) -> None:
         self.valid = True
         self.completed = False
+        self.invalid_reason: str | None = None
         self._errors: dict[ErrorKind, tuple[str, TerminalDiagnostic]] = {}
+        self._transient_errors: dict[ErrorKind, tuple[str, TerminalDiagnostic]] = {}
         self.session_id: str | None = None
         self.usage_tokens: int | None = None
         self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
@@ -361,24 +376,63 @@ class CodexTurnEvidence:
         self._progress_items: set[bytes] = set()
         self._turn_failed = False
 
+    def _invalidate(self, reason: str) -> None:
+        self.valid = False
+        if self.invalid_reason is None:
+            self.invalid_reason = reason[:_MAX_INVALID_REASON_CHARS]
+
+    def _record_error(self, event: dict[str, Any], *, transient_allowed: bool) -> None:
+        detail = event.get("error")
+        message = " ".join(filter(None, (
+            BoundedJsonObserver._error_text(detail),
+            BoundedJsonObserver._error_text({key: event.get(key) for key in ("code", "message")}),
+        )))
+        message = message[:4096]
+        diagnostic = TerminalDiagnostic.classify(message)
+        is_transient = (
+            transient_allowed
+            and bool(_TRANSIENT_RECONNECT_RE.match(message.strip()))
+            and diagnostic.kind not in (ErrorKind.POLICY_REFUSAL, ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED)
+        )
+        target = self._transient_errors if is_transient else self._errors
+        previous = target.get(diagnostic.kind)
+        if (previous is None
+                or (message.strip() and not previous[0].strip())
+                or (diagnostic.refresh_failed and not previous[1].refresh_failed)
+                or (diagnostic.retry_after_seconds is not None and previous[1].retry_after_seconds is None)):
+            target[diagnostic.kind] = (message, diagnostic)
+
     def feed(self, line: bytes | str | None) -> ProcessProgress | None:
         if line is None:
-            self.valid = False
+            self._invalidate("oversized_record")
             return
         raw = line.encode("utf-8", errors="replace") if isinstance(line, str) else line
         if len(raw) > MAX_RECORD_BYTES:
-            self.valid = False
+            self._invalidate("oversized_record")
             return
         if not line.strip():
             return
         try:
             event = json.loads(line, object_pairs_hook=unique_provider_json)
-        except (ValueError, RecursionError):
-            self.valid = False
+        except (ValueError, RecursionError) as exc:
+            if isinstance(exc, ValueError) and str(exc) == "Duplicate provider JSON key":
+                self._invalidate("duplicate_json_key")
+            else:
+                self._invalidate("invalid_json")
             return
-        kind = event.get("type") if isinstance(event, dict) else None
-        if not isinstance(kind, str) or not (kind == "error" or kind.startswith(("thread.", "turn.", "item.", "error."))):
-            self.valid = False
+        if not isinstance(event, dict):
+            self._invalidate("non_object_json")
+            return
+        kind = event.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            self._invalidate("missing_event_type")
+            return
+        if not (kind == "error" or kind.startswith(("thread.", "turn.", "item.", "error."))):
+            if _BENIGN_CODEX_EVENT_RE.fullmatch(kind):
+                if kind.endswith((".error", ".failed")) or event.get("error") is not None:
+                    self._record_error(event, transient_allowed=False)
+                return
+            self._invalidate(_safe_unexpected_event_reason(kind))
             return
         session = event.get("thread_id") or event.get("session_id")
         if self.session_id is None and isinstance(session, str):
@@ -401,26 +455,17 @@ class CodexTurnEvidence:
                 return self._item_progress(item)
         elif kind == "turn.completed":
             progress = not self.completed and not self._turn_failed
-            self.valid = self.valid and not self.completed and isinstance(event.get("usage"), dict)
+            if self.completed:
+                self._invalidate("duplicate_turn_completed")
+            elif not isinstance(event.get("usage"), dict):
+                self._invalidate("missing_usage")
             self.usage_tokens = reported_usage_tokens(event.get("usage"))
             self.completed = True
             if progress and self.usage_tokens is not None:
                 return ProcessProgress.TURN_COMPLETED
         elif kind in ("turn.failed", "error") or kind.startswith("error."):
             self._turn_failed = self._turn_failed or kind == "turn.failed"
-            detail = event.get("error")
-            message = " ".join(filter(None, (
-                BoundedJsonObserver._error_text(detail),
-                BoundedJsonObserver._error_text({key: event.get(key) for key in ("code", "message")}),
-            )))
-            message = message[:4096]
-            diagnostic = TerminalDiagnostic.classify(message)
-            previous = self._errors.get(diagnostic.kind)
-            if (previous is None
-                    or (message.strip() and not previous[0].strip())
-                    or (diagnostic.refresh_failed and not previous[1].refresh_failed)
-                    or (diagnostic.retry_after_seconds is not None and previous[1].retry_after_seconds is None)):
-                self._errors[diagnostic.kind] = (message, diagnostic)
+            self._record_error(event, transient_allowed=(kind == "error"))
 
     def _item_progress(self, item: dict[str, Any]) -> ProcessProgress | None:
         item_id = item.get("id")
@@ -460,7 +505,14 @@ class CodexTurnEvidence:
                      ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
             if kind in self._errors:
                 return False, self._errors[kind][0]
-        return self.valid and self.completed, None
+        if self.valid and self.completed and not self._turn_failed:
+            return True, None
+        for kind in (ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
+            if kind in self._transient_errors:
+                return False, self._transient_errors[kind][0]
+        if self.valid and not self.completed and self.invalid_reason is None:
+            self.invalid_reason = "missing_turn_completed"
+        return False, None
 
     def output_summary(self, max_bytes: int) -> JsonTerminalOutput:
         output: list[bytes] = []
@@ -478,10 +530,13 @@ class CodexTurnEvidence:
                 or (self._messages and len(self._messages[-1]) > max_bytes)):
             text += OUTPUT_TRUNCATION_MARKER
         metadata = {}
+        ok, _ = self.result()
         if self.usage_tokens is not None:
             metadata["usage_tokens"] = self.usage_tokens
-        if self._check_commands and self.result()[0]:
+        if self._check_commands and ok:
             metadata["check_commands"] = list(self._check_commands)
+        if not ok and self.invalid_reason is not None:
+            metadata["invalid_reason"] = self.invalid_reason
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
@@ -772,7 +827,19 @@ class CodexAdapter(BaseAdapter):
         err_kind = classify_terminal_result(proc, terminal_error)
         if err_kind == ErrorKind.NONE and not completed:
             err_kind = ErrorKind.PROCESS_ERROR
-            metadata["parse_error"] = "Missing or invalid Codex turn completion"
+            detail = summary.metadata.get("invalid_reason")
+            if not isinstance(detail, str) or not detail:
+                if proc.output_incomplete:
+                    detail = "output_incomplete"
+                elif proc.stdout_truncated:
+                    detail = "truncated_stream"
+                else:
+                    detail = None
+            if detail:
+                metadata["parse_error_detail"] = detail
+                metadata["parse_error"] = f"Missing or invalid Codex turn completion ({detail})"
+            else:
+                metadata["parse_error"] = "Missing or invalid Codex turn completion"
 
         if (tokens := summary.metadata.get("usage_tokens")) is not None:
             metadata["usage_tokens"] = tokens

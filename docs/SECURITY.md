@@ -2,7 +2,9 @@
 
 ## Threat Model Summary
 
-| Threat | Mitigation in Oksoko v0.7.1 |
+> **TD-02 (read-only auditors).** Read-only auditors run under `ClaudeAdapter` `--permission-mode plan` and `os_readonly_sandbox` (`--ro-bind / /`, no writable `/tmp`). These restrictions are intentional and are not relaxed to run tests. For independent verification, combine the read-only static audit with immutable commit-SHA-bound CI matrix logs and/or verified read-only-capable auditors. See [Known Limitations](../KNOWN_LIMITATIONS.md#td-02-read-only-auditor-constraints).
+
+| Threat | Mitigation in Oksoko v0.7.2 |
 |---|---|
 | **Shell / Argv Injection** | All subprocess calls use `subprocess.Popen` / `asyncio` with `shell=False` and explicit `list[str]` arguments. Prompt strings are never interpolated into shell commands, and `--` option terminators are used where supported. |
 | **Path & Symlink Traversal** | All project and file paths are resolved via `Path.resolve()` and verified to stay within the registered project root. Escaping symlinks are rejected. |

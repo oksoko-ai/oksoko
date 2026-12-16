@@ -4,6 +4,15 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.2]
+
+Canlı saha güvenilirliği, test kararlılığı ve operasyonel dayanıklılık düzeltmeleri.
+
+- **Canlı saha güvenilirliği.** `CodexTurnEvidence` JSONL ayrıştırması sağlamlaştırıldı; gizli bilgi içermeyen güvenli ayrıştırma tanılaması eklendi (`V072-RUNTIME-001`). Başkan sentezi art arda 2 `parse_error` sonrasında durur, kısmi kararları korur ve `--fix` komutunu engeller (`V072-RUNTIME-002`). `FEAT-01` `quota_history` kullanımı bayat eş koltuğa değil bağımsız koltuk havuzlarına atfeder (`V072-QUOTA-001`). Saklama temizliği `outcome='running'` kayıtlarını korur (`V072-QUOTA-002`).
+- **Test kararlılığı ve CI.** Doğrusal gizleme testi eşlenmiş medyan ısınmasıyla kararlı hale getirildi (`V072-TEST-001`). Yoklama zaman aşımı testi belirleyici ve atomik pgid yayımı kullanır (`V072-TEST-002`). `_trusted_tool_path` güvenli tanı iletileri verir ve 4 kipli (`0700`/`1777`/`0775`/`0777`) testlerle kapsanır (`V072-SEC-002`). GitHub Actions Node 24’e geçti (`actions/checkout@v7`, `actions/setup-python@v7`); Windows test dilimi kapsam koruması 7/7 CI matrisini korur (`V072-CI-001`).
+- **Operasyonel dayanıklılık.** `oksoko council retry --retry-held <üye>`, güvenli salt okunur 2. tur eksik değerlendirmeleri için açık operatör onayıdır; varsayılan `held` koruması değişmedi (`V072-RUNTIME-003`). Kalp atışı çekişmesinde süre dolarsa `lease_lost` ile güvenli şekilde durulur (`V072-RUNTIME-004`). Salt okunur işçi istemlerinden kullanılamayan `oksoko report` ipucu çıkarıldı (`V072-RUNTIME-005`).
+- **Belgeler.** TD-02 (salt okunur denetçi kısıtları ve önerilen bağımsız doğrulama kanıtı), `--retry-held` ve `quota history` sınırları belgelendi.
+
 ## [0.7.1]
 
 Güvenilirlik ve belgeler için yerel sürüm adayı. Proje kapsamlı kota geçmişi, konsül sonuç denetimi, dizinli ikinci tur, sağlayıcı tanılaması, görev kimliğiyle sorgulama ve iki dilde kurulum rehberi eklendi. Panel tasarımı ve kota görünümü v0.8.0’a bırakıldı.
