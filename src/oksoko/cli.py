@@ -469,6 +469,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     council_examples = (
         '  oksoko council run "Review retry behavior" --members codex@gpt-5.4:highest,claude@sonnet:high --rounds 2\n'
         "  oksoko council retry COUNCIL_ID\n"
+        "  oksoko council resolve COUNCIL_ID FINDING_ID --action accept\n"
         "\nUse profile@model:highest to request the highest supported effort."
         "\nOther effort values request an exact match."
     )
@@ -476,9 +477,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                              formatter_class=argparse.RawDescriptionHelpFormatter)
     council.json_failure = json_run_errors
     council_actions = council.add_subparsers(dest="action", required=True)
-    for action in ("run", "status", "show", "retry"):
+    action_help = {"retry": "Retry failed or skipped reviewers", "resolve": "Close an unresolved finding"}
+    for action in ("run", "status", "show", "retry", "resolve"):
         command = council_actions.add_parser(
-            action, help="Retry failed or skipped reviewers" if action == "retry" else _council_text(action),
+            action, help=action_help[action] if action in action_help else _council_text(action),
             description=("Retry failed or skipped reviews using the original brief, Git commit and round. "
                          "Completed reports and held deliveries are preserved.") if action == "retry" else None,
             epilog=council_examples if action == "run" else None,
@@ -506,6 +508,12 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                                      help="Retry only a held Round 2 reviewer by provider or report ID")
                 command.add_argument("--part", metavar="PART_ID",
                                      help="Limit --retry-held to one missing Round 2 evaluation")
+            elif action == "resolve":
+                command.add_argument("finding_id", metavar="FINDING_ID")
+                command.add_argument("--action", dest="resolution_action", required=True,
+                                     choices=("accept", "reject", "merge"))
+                command.add_argument("--target", metavar="FINDING_ID", help="Target finding in the same council")
+                command.add_argument("--rationale", help="Reason for the decision (required for rejection)")
 
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
@@ -838,6 +846,9 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
         )
     elif args.action == "retry":
         data = council.retry(args.id, retry_held=args.retry_held, retry_part=args.part)
+    elif args.action == "resolve":
+        data = council.resolve(args.id, args.finding_id, args.resolution_action,
+                               target=args.target, rationale=args.rationale)
     else:
         data = council.read(args.id, show=args.action == "show")
 
@@ -859,6 +870,9 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
                   f"({member['agent']}, {member['effective_quota_pool']})", selection)
 
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
+        if args.action == "resolve":
+            resolution = summary["operator_resolutions"][-1]
+            print("Finding", resolution["id"], resolution["disposition"], f"(complete={outcome['complete']})")
         if not outcome["complete"]:
             print("INCOMPLETE", " ".join(f"{key}={value}" for key, value in outcome.items()
                                          if key.endswith("_complete")))

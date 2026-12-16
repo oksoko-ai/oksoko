@@ -16,6 +16,18 @@ Use the actual `tsk-…` identifier or the original idempotency key in the regis
 
 Large frozen reports travel in indexed, digest-bound parts. A reviewer must evaluate the supplied part. Missing evaluation, changed input or an uncertain launch can require manual review. Treat dissent and changed opinions as review records. Only a valid source-qualified chair disposition can authorize inclusion in a proposed fix. For a changed project directory, confirm the original path and restore the expected folder or separately register a new reviewed copy. Global diagnostics do not rebind it.
 
+### Close unresolved council findings
+
+Use `council status COUNCIL_ID --json` to inspect `missing_findings.unresolved` and each finding's `decision_issue` in `finding_tracking`. Use `council show COUNCIL_ID` to read the reports and chair synthesis.
+
+```bash
+oksoko council resolve COUNCIL_ID r1-4:F-06 --action accept --json
+oksoko council resolve COUNCIL_ID r1-5:F-05 --action reject --rationale "Outside the agreed scope"
+oksoko council resolve COUNCIL_ID r1-6:F-03 --action merge --target r1-4:F-06
+```
+
+Resolve each delivered and addressed finding once, after the council stops running. Operator merges require a source finding in the same council with an accepted decision or a valid merge. Chair merges can also name a unique top-level synthesis label such as `- **R2-F-07 · Finding title**`. Each operator decision is recorded in `operator_resolutions` and `finding_decision_history`. A fix council still requires a valid audit.
+
 ### Round 2 `DISSENT` and `CHANGED` JSON format
 
 During Round 2 cross-review, state disagreements or revised conclusions as single-line JSON objects referencing **Round 1 report IDs** (such as `"r1-2"` from the frozen Round 1 index, not inner finding IDs like `"r1-2:F-01"`):

@@ -18,6 +18,18 @@ Kayıtlı projede gerçek `tsk-…` kimliğini veya ilk isteğin tekrarsızlık 
 
 Büyük raporlar dondurulup dizin ve içerik özetiyle parçalara ayrılır. İncelemeci kendisine verilen parçayı değerlendirmelidir. Eksik değerlendirme, değişen girdi veya belirsiz başlatma elle inceleme gerektirebilir. İtirazlar ve görüş değişiklikleri inceleme kayıtlarıdır. Önerilen düzeltmeye dahil etmek için kaynağa bağlı geçerli bir başkan kararı gerekir. Dizin kimliği değişirse özgün yolu doğrulayıp beklenen klasörü geri getirin veya incelenmiş yeni kopyayı ayrı kaydedin. Global tanılama kaydı yeniden bağlamaz.
 
+### Çözülmemiş konsül bulgularını kapatma
+
+`council status COUNCIL_ID --json` çıktısında `missing_findings.unresolved` listesini ve `finding_tracking` içindeki `decision_issue` alanını inceleyin. Raporları ve başkan sentezini okumak için `council show COUNCIL_ID` komutunu kullanın.
+
+```bash
+oksoko council resolve COUNCIL_ID r1-4:F-06 --action accept --json
+oksoko council resolve COUNCIL_ID r1-5:F-05 --action reject --rationale "Outside the agreed scope"
+oksoko council resolve COUNCIL_ID r1-6:F-03 --action merge --target r1-4:F-06
+```
+
+Konsülün çalışması bittikten sonra teslim edilmiş ve ele alınmış her bulguyu bir kez kapatabilirsiniz. Bir operatörün birleştirme hedefi, aynı konsülde kabul edilmiş veya geçerli biçimde birleştirilmiş bir kaynak bulgu olmalıdır. Başkan ayrıca `- **R2-F-07 · Finding title**` gibi benzersiz bir üst düzey sentez etiketi kullanabilir. Operatör kararları `operator_resolutions` ve `finding_decision_history` alanlarına kaydedilir. Düzeltme konsülü için geçerli bir denetim hâlâ gereklidir.
+
 ### 2. Tur `DISSENT` ve `CHANGED` JSON biçimi
 
 2. tur çapraz incelemesinde itirazlarınızı veya değişen görüşlerinizi tek satırlık JSON nesneleri olarak yazın. `sources` listesinde iç bulgu kimliği (`"r1-2:F-01"`) değil, dondurulmuş 1. tur dizinindeki **rapor kimliğini** (`"r1-2"`) kullanın:
