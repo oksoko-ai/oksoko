@@ -53,13 +53,26 @@ _TEMPDIR_PROBE_CODE = (
 
 
 def compute_source_tree_digest(root: Path) -> str:
-    """Return a deterministic SHA-256 over all non-.git paths, modes, and contents."""
+    """Return a deterministic SHA-256 over all non-.git paths, modes, symlinks, and contents."""
     resolved = root.resolve(strict=True)
     digest = hashlib.sha256()
     for dirpath, dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
         rel_dir = os.path.relpath(dirpath, resolved).replace(os.sep, "/")
         digest.update(f"D\0{rel_dir}\0".encode("utf-8"))
+        next_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d == ".git":
+                continue
+            full_dir = os.path.join(dirpath, d)
+            st_dir = os.lstat(full_dir)
+            if stat.S_ISLNK(st_dir.st_mode):
+                rel_link = d if rel_dir == "." else f"{rel_dir}/{d}"
+                mode = stat.S_IMODE(st_dir.st_mode)
+                target = os.readlink(full_dir)
+                digest.update(f"L\0{rel_link}\0{mode:o}\0{target}\0".encode("utf-8"))
+            else:
+                next_dirs.append(d)
+        dirnames[:] = next_dirs
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
             rel_file = name if rel_dir == "." else f"{rel_dir}/{name}"
@@ -242,7 +255,7 @@ def run_readonly_verification(
         "oksoko_version": __version__,
         "repo_path": str(resolved),
         "head_sha": head_sha,
-        "command": list(argv),
+        "command": [redact_secrets(str(arg)) for arg in argv],
         "isolation_mode": isolation_mode,
         "network_isolated": network_isolated,
         "pre_tree_sha256": pre_tree_sha256,

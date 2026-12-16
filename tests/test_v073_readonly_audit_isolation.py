@@ -151,6 +151,28 @@ class TestReadonlyAuditIsolation(unittest.TestCase):
             )
             self.assertNotIn(secret, receipt["stdout_tail"])
             self.assertNotIn(secret, receipt["stderr_tail"])
+            self.assertNotIn(secret, json.dumps(receipt["command"]))
+
+    @unittest.skipIf(os.name == "nt", "Directory symlinks require elevated privileges on Windows")
+    def test_tree_digest_detects_directory_symlink_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            target_dir = root / "external_dir"
+            logs = root / "logs"
+            repo.mkdir(mode=0o700)
+            target_dir.mkdir(mode=0o700)
+            (repo / "keep.txt").write_text("clean\n", encoding="utf-8")
+
+            receipt = run_readonly_verification(
+                repo_path=repo,
+                argv=[sys.executable, "-B", "-c", f"import os; os.symlink({str(target_dir)!r}, 'linked_dir')"],
+                logs_dir=logs,
+                prefer_os_sandbox=False,
+            )
+            self.assertEqual(receipt["exit_code"], 0)
+            self.assertFalse(receipt["source_integrity_ok"])
+            self.assertFalse(receipt["ok"])
 
     def test_check_auditor_tempdir_capability_and_provider_policies(self) -> None:
         with tempfile.TemporaryDirectory() as td:

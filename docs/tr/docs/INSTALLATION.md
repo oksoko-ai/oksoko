@@ -150,8 +150,8 @@ oksoko integrate --dry-run
 ## v0.3.x sürümünden yükseltme ve geri alma
 
 1. Paneli, botu, kuyruk, MCP ve ACP süreçlerini durdurun. Yönetilen işlerin bitmesini bekleyin. `oksoko paths` ile yapılandırma, veri ve durum dizinlerini bulun. Ana SQLite veritabanının tutarlı bir yedeğini alın. Panel geçmişini, özel belleği ve saklanan teslimatları yedekle birlikte tutun. Önceki kaynağın veya paketin tam olarak aynı sürümünü erişilebilir tutun.
-2. v0.7.3’yi ayrı ve incelenmiş bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısında `0.7.3` yazdığını doğrulayın. Durum ilk kez yazılabilir açıldığında ana veritabanı şema 2’den (v0.3.0) veya şema 5’ten (v0.3.1) şema 7’ye geçirilir. Hizmetleri yeniden başlatmadan önce kayıtlı projeleri, son görevleri ve saklanan teslimatları doğrulayın.
-3. Geri almak için v0.7.3’yi durdurun ve durumunun ayrı bir kopyasını saklayın. Yükseltme öncesi anlık görüntüyü özgün durum dizinlerine geri yükleyin. Kök dizinleri ve sahiplik işaretlerini koruyun. Tam olarak eski v0.3.x sürümünü yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürüm şema 7’yi reddettiği için yükseltme öncesinden eşleşen durum verilerine ihtiyaç duyar.
+2. v0.7.3’ü ayrı ve incelenmiş bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısında `0.7.3` yazdığını doğrulayın. Durum ilk kez yazılabilir açıldığında ana veritabanı şema 2’den (v0.3.0) veya şema 5’ten (v0.3.1) şema 7’ye geçirilir. Hizmetleri yeniden başlatmadan önce kayıtlı projeleri, son görevleri ve saklanan teslimatları doğrulayın.
+3. Geri almak için v0.7.3’ü durdurun ve durumunun ayrı bir kopyasını saklayın. Yükseltme öncesi anlık görüntüyü özgün durum dizinlerine geri yükleyin. Kök dizinleri ve sahiplik işaretlerini koruyun. Tam olarak eski v0.3.x sürümünü yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürüm şema 7’yi reddettiği için yükseltme öncesinden eşleşen durum verilerine ihtiyaç duyar.
 
 ## v0.3.0’dan yükseltme ve geri alma
 
