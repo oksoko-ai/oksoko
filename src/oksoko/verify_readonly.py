@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import time
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from oksoko import __version__
+from oksoko.git_utils import inspect_git
 from oksoko.platform import PlatformUnsupportedError
 from oksoko.runner import ProcessRunner
 from oksoko.security import redact_secrets
@@ -80,19 +80,11 @@ def compute_source_tree_digest(root: Path) -> str:
 
 def _git_head_sha(repo_path: Path) -> str | None:
     try:
-        proc = subprocess.run(
-            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        snap = inspect_git(repo_path)
+    except Exception:
         return None
-    if proc.returncode != 0:
-        return None
-    sha = proc.stdout.strip()
-    return sha if len(sha) == 40 else None
+    sha = snap.head_sha if snap.is_git_repo else None
+    return sha if isinstance(sha, str) and len(sha) == 40 else None
 
 
 def probe_provider_tempdir_policy(provider: str) -> dict[str, Any]:

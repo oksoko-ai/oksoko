@@ -534,8 +534,8 @@ class ProcessRunner:
                     "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp",
                 ])
                 env["TMPDIR"] = "/tmp"
-                if resolved_cwd != Path("/tmp") and Path("/tmp") in resolved_cwd.parents:
-                    bwrap_argv.extend(["--ro-bind", str(resolved_cwd), str(resolved_cwd)])
+            if any(mount in resolved_cwd.parents for mount in (Path("/tmp"), Path("/dev"))):
+                bwrap_argv.extend(["--ro-bind", str(resolved_cwd), str(resolved_cwd)])
             bwrap_argv.extend(["--chdir", str(resolved_cwd), "--", *safe_argv])
             safe_argv = bwrap_argv
         windows = isinstance(plat, WindowsPlatform)
