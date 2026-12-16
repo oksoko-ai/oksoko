@@ -209,6 +209,7 @@ def run_readonly_verification(
 
     if use_bwrap:
         isolation_mode = "linux_bwrap_ro_tmpfs"
+        readonly_enforcement = "kernel_ro_bind"
         network_isolated = not allow_network
         runner = ProcessRunner(
             logs_dir=logs_dir,
@@ -225,6 +226,7 @@ def run_readonly_verification(
         )
     else:
         isolation_mode = "isolated_tmpdir_tree_hash"
+        readonly_enforcement = "end_state_tree_hash_only"
         network_isolated = False
         with tempfile.TemporaryDirectory(prefix="oksoko-ro-verify-") as tmpdir:
             try:
@@ -257,6 +259,7 @@ def run_readonly_verification(
         "head_sha": head_sha,
         "command": [redact_secrets(str(arg)) for arg in argv],
         "isolation_mode": isolation_mode,
+        "readonly_enforcement": readonly_enforcement,
         "network_isolated": network_isolated,
         "pre_tree_sha256": pre_tree_sha256,
         "post_tree_sha256": post_tree_sha256,

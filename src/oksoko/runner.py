@@ -529,6 +529,8 @@ class ProcessRunner:
                 bwrap_argv.append("--unshare-net")
             resolved_cwd = cwd.resolve(strict=True)
             if self.sandbox_writable_tmpfs:
+                if resolved_cwd == Path("/tmp"):
+                    raise ValueError("OS read-only sandbox with writable tmpfs cannot use /tmp itself as cwd")
                 bwrap_argv.extend([
                     "--perms", "0700", "--size", str(self.sandbox_tmpfs_bytes),
                     "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp",

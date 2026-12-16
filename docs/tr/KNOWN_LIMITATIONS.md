@@ -29,7 +29,7 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 ## v0.7.3 doğrulama kapsamı
 
-`oksoko verify-readonly`, sağlayıcı kum havuzlarını (`claude --permission-mode plan`, `codex -s read-only`) gevşetmeden Oksoko aracılı izole salt-okunur test yürütmeyi çözer; bu sağlayıcılar kendi süreçleri içinde doğrudan geçici dizin yazımını engellemeye devam eder. Takip kayıtlarına girişler ve yapılandırılmamış raporların tamamı da girer. Teslim onayı, inceleyenin görüşü anladığını kanıtlamaz. Komut tamamlansa bile kararlar eksik olabilir. `--strict` kullanıp kayıtları inceleyin. Havuzdaki değişime başka kullanım da yansıyabilir. Eksik veya bayat ölçüm karşılaştırmayı sınırlar. Panelde geçmiş gösterimi ertelendi.
+`oksoko verify-readonly`, sağlayıcı kum havuzlarını (`claude --permission-mode plan`, `codex -s read-only`) gevşetmeden Oksoko aracılı izole salt-okunur test yürütmeyi çözer; bu sağlayıcılar kendi süreçleri içinde doğrudan geçici dizin yazımını engellemeye devam eder. Linux’ta (`bwrap`) `readonly_enforcement` değeri `kernel_ro_bind` (`EROFS`), Linux dışı yedek platformlarda ise `end_state_tree_hash_only` olur (kalıcı değişiklikleri yakalar, bitmeden kendini geri alan geçici yazmaları yakalamaz). Takip kayıtlarına girişler ve yapılandırılmamış raporların tamamı da girer. Teslim onayı, inceleyenin görüşü anladığını kanıtlamaz. Komut tamamlansa bile kararlar eksik olabilir. `--strict` kullanıp kayıtları inceleyin. Havuzdaki değişime başka kullanım da yansıyabilir. Eksik veya bayat ölçüm karşılaştırmayı sınırlar. Panelde geçmiş gösterimi ertelendi.
 
 ## v0.6.9 doğrulama kapsamı
 

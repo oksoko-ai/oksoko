@@ -27,7 +27,7 @@ Recommended independent verification evidence: run `oksoko verify-readonly --pat
 
 ## v0.7.3 verification scope
 
-`oksoko verify-readonly` solves Oksoko-mediated isolated read-only test execution without loosening provider sandboxes (`claude --permission-mode plan`, `codex -s read-only`), which still block direct temporary-directory writes inside the provider process itself. Coverage records include introductory segments and whole unstructured reports. A receipt cannot prove that a reviewer understood an argument. A completed command may still have missing decisions. Use `--strict` and inspect the saved results. Quota changes are observations of a pool, which can include other activity. Missing or stale telemetry limits comparisons. Panel history is deferred.
+`oksoko verify-readonly` solves Oksoko-mediated isolated read-only test execution without loosening provider sandboxes (`claude --permission-mode plan`, `codex -s read-only`), which still block direct temporary-directory writes inside the provider process itself. On Linux (`bwrap`), `readonly_enforcement` is `kernel_ro_bind` (`EROFS`); on non-Linux fallback platforms, `readonly_enforcement` is `end_state_tree_hash_only` (detects persistent mutations, not transient self-reverting writes). Coverage records include introductory segments and whole unstructured reports. A receipt cannot prove that a reviewer understood an argument. A completed command may still have missing decisions. Use `--strict` and inspect the saved results. Quota changes are observations of a pool, which can include other activity. Missing or stale telemetry limits comparisons. Panel history is deferred.
 
 ## v0.7.0 verification scope
 

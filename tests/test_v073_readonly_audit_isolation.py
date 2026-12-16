@@ -68,6 +68,7 @@ class TestReadonlyAuditIsolation(unittest.TestCase):
             )
             self.assertTrue(receipt["ok"], receipt)
             self.assertEqual(receipt["isolation_mode"], "linux_bwrap_ro_tmpfs")
+            self.assertEqual(receipt["readonly_enforcement"], "kernel_ro_bind")
             self.assertTrue(receipt["network_isolated"])
             self.assertTrue(receipt["source_integrity_ok"])
             self.assertEqual(receipt["pre_tree_sha256"], receipt["post_tree_sha256"])
@@ -107,6 +108,7 @@ class TestReadonlyAuditIsolation(unittest.TestCase):
             )
             self.assertTrue(receipt["ok"], receipt)
             self.assertEqual(receipt["isolation_mode"], "isolated_tmpdir_tree_hash")
+            self.assertEqual(receipt["readonly_enforcement"], "end_state_tree_hash_only")
             self.assertTrue(receipt["source_integrity_ok"])
             payload = json.loads(receipt["stdout_tail"].strip().splitlines()[-1])
             self.assertTrue(payload["tmpdir"])
@@ -173,6 +175,17 @@ class TestReadonlyAuditIsolation(unittest.TestCase):
             self.assertEqual(receipt["exit_code"], 0)
             self.assertFalse(receipt["source_integrity_ok"])
             self.assertFalse(receipt["ok"])
+
+    @unittest.skipUnless(_has_bwrap(), "Linux bwrap read-only sandbox unavailable")
+    def test_bwrap_refuses_tmp_root_as_cwd_with_writable_tmpfs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            runner = ProcessRunner(
+                logs_dir=Path(td) / "logs",
+                os_readonly_sandbox=True,
+                sandbox_writable_tmpfs=True,
+            )
+            with self.assertRaisesRegex(ValueError, "/tmp"):
+                runner.run([sys.executable, "-B", "-c", "print('no')"], cwd=Path("/tmp"), read_only=True)
 
     def test_check_auditor_tempdir_capability_and_provider_policies(self) -> None:
         with tempfile.TemporaryDirectory() as td:
