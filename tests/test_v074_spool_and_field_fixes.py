@@ -19,6 +19,7 @@ from oksoko import cli
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.context import NativeContext
 from oksoko.attempt_spool import (
+    MAX_RECEIPT_BYTES,
     SpoolConfig,
     inspect_attempt_spool,
     prepare_attempt_spool,
@@ -27,7 +28,7 @@ from oksoko.config import resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.models import Mode, PermissionScope, Role, TaskStatus, utc_now_iso
 from oksoko.platform import _START_GATE, PlatformUnsupportedError
-from oksoko.runner import ProcessRunner
+from oksoko.runner import _WINDOWS_START_GATE, ProcessRunner
 from oksoko.store import StateStore
 
 
@@ -47,6 +48,7 @@ class DurableSpoolRunnerTests(unittest.TestCase):
                 spool=spool,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(res.output_incomplete)
             parsed = json.loads(res.stdout)
             self.assertEqual(parsed["tail"], "FINAL_MARKER_999")
             self.assertEqual(len(parsed["items"]), 50)
@@ -176,6 +178,45 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             self.assertIsNone(receipt["stderr_sha256"])
             self.assertTrue(res.output_incomplete)
             self.assertEqual(res.stdout_validation, (False, None))
+
+    def test_missing_oversized_or_write_failed_receipt_marks_output_incomplete(self) -> None:
+        cases = (
+            ("missing", "os.replace(tmp_path, dst_path)", "os.unlink(tmp_path)"),
+            (
+                "oversized",
+                'json.dumps(receipt, sort_keys=True).encode("utf-8")',
+                f"json.dumps(receipt, sort_keys=True).encode('utf-8').ljust({MAX_RECEIPT_BYTES + 1}, b' ')",
+            ),
+            ("write_failed", "h.update(blk)", "raise OSError('Injected spool write failure')"),
+        )
+        for case, original, replacement in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                spool = prepare_attempt_spool(root, "att-receipt-1", "tsk-receipt-1", fencing_token=5)
+                runner = ProcessRunner(root / "logs", create=True)
+                # Change the gate before launch so receipt generation cannot race the runner's read.
+                with mock.patch.multiple(
+                    "oksoko.runner",
+                    _START_GATE=_START_GATE.replace(original, replacement),
+                    _WINDOWS_START_GATE=_WINDOWS_START_GATE.replace(original, replacement),
+                ):
+                    res = runner.run(
+                        [sys.executable, "-c", "print('output')"],
+                        cwd=root,
+                        timeout_seconds=30,
+                        spool=spool,
+                        preserve_spool=True,
+                    )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIs(res.output_incomplete, True)
+                receipt_path = spool.spool_dir / "exit.json"
+                if case == "missing":
+                    self.assertFalse(receipt_path.exists())
+                elif case == "oversized":
+                    self.assertEqual(receipt_path.stat().st_size, MAX_RECEIPT_BYTES + 1)
+                else:
+                    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    self.assertIs(receipt["write_failed"], True)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "real Linux <boot_id>:<starttime> test")
     def test_real_start_gate_receipt_matches_linux_process_start_id_in_reconcile(self) -> None:
@@ -421,12 +462,22 @@ class V073FieldFixesTests(unittest.TestCase):
                 self.assertEqual(m.call_count, 2)
 
             # 3) Permanent rc=-1 spawn error or byte-limit error -> 0 retries, fail-closed.
-            for permanent_err in ("No such file or directory", "Probe command output exceeded maximum byte limit"):
-                with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(-1, "", permanent_err)) as m:
+            ctx.verify.reset_mock()
+            for permanent_err in (
+                "No such file or directory",
+                "Probe command output exceeded maximum byte limit",
+                "[Errno 11] Resource temporarily unavailable",
+                "[Errno 110] Probe command timed out",
+                "spawn timed out",
+            ):
+                with self.subTest(stderr=permanent_err), mock.patch(
+                    "oksoko.adapters.agy.run_probe_cmd", return_value=(-1, "", permanent_err),
+                ) as m:
                     rc, data = AgyAdapter._probe(ctx, "usage")
                     self.assertEqual(rc, -1)
                     self.assertEqual(data, {})
                     self.assertEqual(m.call_count, 1)
+                    ctx.verify.assert_not_called()
 
             # 3) Explicit auth failure -> 0 retries (1 call total), fail-closed.
             ctx.verify.reset_mock()

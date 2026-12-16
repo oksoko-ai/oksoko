@@ -122,6 +122,8 @@ class AgyAdapter(BaseAdapter):
     @classmethod
     def _is_transient_probe_failure(cls, rc: int, stdout: str, stderr: str) -> bool:
         """Allowlist strictly transient probe/IPC failures; never retry paid_api (rc=2), auth errors, spawn errors, or byte-limit failures."""
+        if rc == -1:
+            return stderr.startswith("Probe command timed out")
         if rc == 2:
             return False
         combined = f"{stdout}\n{stderr}"

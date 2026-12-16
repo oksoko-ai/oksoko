@@ -17,6 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable
 
+from oksoko.attempt_spool import MAX_RECEIPT_BYTES, _read_private_bounded
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.models import ErrorKind
 from oksoko.platform import _START_GATE, LinuxPlatformAdapter, PlatformUnsupportedError, WindowsPlatform, get_platform
@@ -209,6 +210,7 @@ popen_kwargs = {"shell": False}
 pump_threads = []
 pump_results = {}
 oversized_by_stream = {"stdout": False, "stderr": False}
+write_failed_flag = [False]
 if spool_cfg and spool_cfg.get("spool_dir"):
     popen_kwargs["stdout"] = subprocess.PIPE
     popen_kwargs["stderr"] = subprocess.PIPE
@@ -241,7 +243,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
         except OSError:
-            pass
+            write_failed_flag[0] = True
         finally:
             try:
                 pipe.close()
@@ -297,12 +299,16 @@ if spool_cfg and spool_cfg.get("spool_dir"):
             "stdout_oversized": out_over,
             "stderr_oversized": err_over,
             "oversized": oversized,
+            "write_failed": bool(write_failed_flag[0]),
         }
         tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
         dst_path = os.path.join(spool_cfg["spool_dir"], "exit.json")
         if os.path.islink(tmp_path):
             raise OSError("Symlink receipt file rejected")
         rfd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_BINARY)
+        if not stat.S_ISREG(os.fstat(rfd).st_mode):
+            os.close(rfd)
+            raise OSError("Non-regular exit receipt file")
         with os.fdopen(rfd, "wb", closefd=True) as rf:
             rf.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))
             rf.flush()
@@ -1091,19 +1097,18 @@ class ProcessRunner:
                     proc.stdin.close()
                 except OSError:
                     pass
-            spool_oversized = False
+            spool_incomplete = active_spool is not None
             if active_spool is not None:
                 try:
-                    rpath = active_spool.spool_dir / "exit.json"
-                    if rpath.is_file() and not rpath.is_symlink():
-                        rec_data = json.loads(rpath.read_text(encoding="utf-8"))
-                        if isinstance(rec_data, dict):
-                            spool_oversized = bool(
-                                rec_data.get("stdout_oversized")
-                                or rec_data.get("stderr_oversized")
-                                or rec_data.get("oversized")
-                            )
-                except Exception:
+                    receipt, error = _read_private_bounded(active_spool.spool_dir / "exit.json", MAX_RECEIPT_BYTES)
+                    if error is None and receipt is not None:
+                        rec_data = json.loads(receipt.decode("utf-8"))
+                        if isinstance(rec_data, dict) and not any(
+                            rec_data.get(flag, True)
+                            for flag in ("oversized", "stdout_oversized", "stderr_oversized", "write_failed")
+                        ):
+                            spool_incomplete = False
+                except (OSError, ValueError, RecursionError):
                     pass
             if active_spool is not None and completed_normally and not effective_preserve_spool and readers_stopped:
                 from oksoko.attempt_spool import cleanup_attempt_spool
@@ -1129,7 +1134,7 @@ class ProcessRunner:
         validation = None
         stdout_json = None
         observer_invalid_reason: str | None = None
-        output_incomplete = spool_oversized or any(
+        output_incomplete = spool_incomplete or any(
             reader.is_alive() or stats.get("read_failed") or not stats.get("complete")
             for reader, stats in ((t_out, out_stats), (t_err, err_stats))
         )

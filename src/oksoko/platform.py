@@ -129,6 +129,7 @@ else:
 pump_threads = []
 pump_results = {}
 oversized_by_stream = {"stdout": False, "stderr": False}
+write_failed_flag = [False]
 devnull_fd = None
 if spool_cfg and spool_cfg.get("spool_dir"):
     spool_dir = spool_cfg["spool_dir"]
@@ -182,7 +183,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                         while written < len(view):
                             written += os.write(file_fd, view[written:])
         except OSError:
-            pass
+            write_failed_flag[0] = True
         finally:
             try:
                 os.close(read_fd)
@@ -349,6 +350,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
             "stdout_oversized": out_over,
             "stderr_oversized": err_over,
             "oversized": oversized,
+            "write_failed": bool(write_failed_flag[0]),
         }
         tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
         dst_path = os.path.join(spool_cfg["spool_dir"], "exit.json")
