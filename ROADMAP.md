@@ -35,6 +35,7 @@
 - The Panel, Telegram bot, CLI, local MCP, and local ACP cover their respective job workflows. User-local installation and setup are available on Linux, macOS, and Windows.
 - The adapter catalog, SDK compliance kits, scoped connectors, and media extraction are available with platform and admission limits.
 - The Panel includes quota handoff cards, Proof and delivery review, worker reports, memory search and conflict review, saved fleets, and patch comparison. The offline demo and read-only warm Codex pilot are also available.
+- v0.7.5 added council operator resolution, SQLite contention retries, managed-wrapper owner `HOME` resolution, flexible Claude status-line quota parsing with a passive `rate_limit_event` pilot, TD-07 advisory quota signals, and built-in OpenCode live free-model routing, pinning, and panel status.
 
 See the [changelog](CHANGELOG.md) for release details.
 

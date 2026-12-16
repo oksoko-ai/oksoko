@@ -2,7 +2,7 @@
 
 > Bu sayfa [İngilizce aslının](../../../docs/USAGE.md) çevirisidir. Fark olursa İngilizcesi geçerlidir.
 
-## v0.7.3 sonuç denetimi
+## v0.7.5 sonuç denetimi
 
 ```bash
 oksoko task-status TASK_ID

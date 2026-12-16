@@ -1,6 +1,6 @@
 # Oksoko Usage Guide
 
-## Checking results in v0.7.3
+## Checking results in v0.7.5
 
 ```bash
 oksoko task-status TASK_ID
