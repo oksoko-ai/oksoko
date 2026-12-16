@@ -135,9 +135,10 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             self.assertEqual(insp.status, "oversized")
             self.assertIsNone(insp.recovered)
 
-            # Even if exit.json claims oversized=False, fstat cap rejects oversized stdout.log before hashing.
+            # The fstat cap also rejects oversized stdout.log when all flags are false.
             (spool.spool_dir / "stdout.log").write_bytes(b"B" * 512)
             receipt["oversized"] = False
+            receipt["stdout_oversized"] = False
             receipt["stdout_sha256"] = "0" * 64
             receipt["stderr_sha256"] = hashlib.sha256(b"").hexdigest()
             (spool.spool_dir / "exit.json").write_text(json.dumps(receipt), encoding="utf-8")
@@ -146,6 +147,7 @@ class DurableSpoolRunnerTests(unittest.TestCase):
                 expected_pgid=None, max_spool_bytes=256,
             )
             self.assertEqual(insp2.status, "oversized")
+            self.assertEqual(insp2.reason, "stdout_oversized")
             self.assertIsNone(insp2.recovered)
 
     def test_stderr_oversized_does_not_truncate_stdout_and_marks_output_incomplete(self) -> None:
@@ -433,6 +435,33 @@ class OrphanSpoolReconciliationTests(unittest.TestCase):
                     )
                     self.assertEqual(insp.status, "invalid")
                     self.assertEqual(insp.reason, "spool_write_failed")
+
+    def test_inspect_validates_oversized_flags(self) -> None:
+        cases = (
+            ({"oversized": False, "stdout_oversized": True}, "invalid", "contradictory_oversized_flags"),
+            ({"oversized": False, "stderr_oversized": True}, "invalid", "contradictory_oversized_flags"),
+            ({"stdout_oversized": True}, "oversized", "spool_marked_oversized"),
+            ({"oversized": 0}, "invalid", "invalid_oversized_flag"),
+            ({"stdout_oversized": None}, "invalid", "invalid_oversized_flag"),
+            ({"oversized": True, "stderr_oversized": 0}, "invalid", "invalid_oversized_flag"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, lease, task, att_id, spool = self._setup_orphaned_attempt(
+                root, attempt_id="att-oversized-flags-1", secret_stdout="output",
+            )
+            receipt_path = spool.spool_dir / "exit.json"
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            del receipt["oversized"]
+            for flags, status, reason in cases:
+                with self.subTest(flags=flags):
+                    receipt_path.write_text(json.dumps({**receipt, **flags}), encoding="utf-8")
+                    inspection = inspect_attempt_spool(
+                        root, att_id, expected_task_id=task.task_id,
+                        expected_fencing_token=lease.fencing_token, expected_pgid=424242,
+                    )
+                    self.assertEqual(inspection.status, status)
+                    self.assertEqual(inspection.reason, reason)
 
     @unittest.skipUnless(os.name == "posix", "symlink test requires POSIX")
     def test_inspect_rejects_symlink_spool_file(self) -> None:

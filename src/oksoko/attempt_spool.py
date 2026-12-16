@@ -233,7 +233,14 @@ def inspect_attempt_spool(
 
     if "write_failed" in receipt and receipt.get("write_failed") is not False:
         return SpoolInspection("invalid", reason="spool_write_failed")
-    if receipt.get("oversized") is True:
+    oversized_flags = ("oversized", "stdout_oversized", "stderr_oversized")
+    if any(flag in receipt and type(receipt[flag]) is not bool for flag in oversized_flags):
+        return SpoolInspection("invalid", reason="invalid_oversized_flag")
+    oversized = receipt.get("oversized")
+    stream_oversized = receipt.get("stdout_oversized") is True or receipt.get("stderr_oversized") is True
+    if oversized is False and stream_oversized:
+        return SpoolInspection("invalid", reason="contradictory_oversized_flags")
+    if oversized is True or stream_oversized:
         return SpoolInspection("oversized", reason="spool_marked_oversized")
     if receipt.get("attempt_id") != attempt_id:
         return SpoolInspection("invalid", reason="attempt_id_mismatch")
