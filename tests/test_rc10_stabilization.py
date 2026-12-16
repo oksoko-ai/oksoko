@@ -434,20 +434,23 @@ class RedactionConsistencyAndPerformanceTests(unittest.TestCase):
     SCALING_MAX_SECONDS = 0.5
     SCALING_MAX_RATIO = 6.0
 
-    def assert_scales_linearly(self, func, unit):
-        """Warm up once, then take paired interleaved trials and compare per-size medians."""
+    def assert_scales_linearly(self, func, unit, *, clock=None):
+        """Warm up both sizes, then take paired interleaved trials and compare per-size medians."""
+        timer = time.perf_counter if clock is None else clock
         small_size, large_size = self.SCALING_SIZES
         small = (unit * (small_size // len(unit) + 1))[:small_size]
         large = (unit * (large_size // len(unit) + 1))[:large_size]
-        func(small)  # warmup: regex caches, allocator and import effects stay out of the samples
+        # Warm up both sizes so regex caches, allocator growth, and imports stay out of samples.
+        func(small)
+        func(large)
         small_times, large_times = [], []
         for _ in range(self.SCALING_TRIALS):
-            t0 = time.perf_counter()
+            t0 = timer()
             func(small)
-            small_times.append(time.perf_counter() - t0)
-            t0 = time.perf_counter()
+            small_times.append(timer() - t0)
+            t0 = timer()
             func(large)
-            large_times.append(time.perf_counter() - t0)
+            large_times.append(timer() - t0)
         median_small = statistics.median(small_times)
         median_large = statistics.median(large_times)
         self.assertLessEqual(
@@ -471,22 +474,91 @@ class RedactionConsistencyAndPerformanceTests(unittest.TestCase):
                 self.assert_scales_linearly(redact_secrets, unit)
 
     def test_scaling_helper_catches_synthetic_quadratic_function(self):
-        def quadratic(text):
-            steps = len(text) // 256
-            for _ in range(steps):
-                for _ in range(steps):
-                    pass
+        def make_clock(small_durations, large_durations):
+            # Interleaved (start, end) timestamps per paired trial; warmup runs before any clock read.
+            now = 0.0
+            ticks = []
+            for s_dur, l_dur in zip(small_durations, large_durations):
+                ticks.append(now)
+                now += s_dur
+                ticks.append(now)
+                ticks.append(now)
+                now += l_dur
+                ticks.append(now)
+            it = iter(ticks)
+            return lambda: next(it)
+
+        def make_work_clock(small_size):
+            # Deterministic clock advancing proportionally to synthetic O(n) or O(n^2) work units.
+            state = {"now": 0.0, "calls": []}
+
+            def record(units, size):
+                state["calls"].append(size)
+                state["now"] += units
+
+            return (lambda: state["now"]), record, state["calls"]
+
+        # 1. Warmup runs both small and large before measurement; 4x linear work is accepted.
+        clock, record, calls = make_work_clock(self.SCALING_SIZES[0])
+
+        def linear_work(text):
+            record(0.01 * (len(text) / self.SCALING_SIZES[0]), len(text))
+
+        med_s, med_l = self.assert_scales_linearly(linear_work, "x-api-key-fragment-", clock=clock)
+        self.assertEqual(calls[:2], list(self.SCALING_SIZES))
+        self.assertEqual(len(calls), 2 + 2 * self.SCALING_TRIALS)
+        self.assertAlmostEqual(med_s, 0.01, places=6)
+        self.assertAlmostEqual(med_l, 0.04, places=6)
+
+        # 2. Exact 6x scaling boundary is accepted (power-of-two seconds avoid float rounding drift).
+        med_s, med_l = self.assert_scales_linearly(
+            lambda _text: None,
+            "x-api-key-fragment-",
+            clock=make_clock([0.015625] * 5, [0.09375] * 5),
+        )
+        self.assertEqual(med_l / med_s, 6.0)
+
+        # 3. Scaling strictly above 6x is rejected.
+        with self.assertRaisesRegex(AssertionError, "scaling ratio"):
+            self.assert_scales_linearly(
+                lambda _text: None,
+                "x-api-key-fragment-",
+                clock=make_clock([0.01] * 5, [0.061] * 5),
+            )
+
+        # 4. 16x synthetic quadratic growth is rejected.
+        q_clock, q_record, _ = make_work_clock(self.SCALING_SIZES[0])
+
+        def quadratic_work(text):
+            scale = len(text) / self.SCALING_SIZES[0]
+            q_record(0.01 * scale * scale, len(text))
 
         with self.assertRaisesRegex(AssertionError, "scaling ratio"):
-            self.assert_scales_linearly(quadratic, "x-api-key-fragment-")
+            self.assert_scales_linearly(quadratic_work, "x-api-key-fragment-", clock=q_clock)
 
-        def linear(text):
-            total = 0
-            for _ in range(len(text) // 4):
-                total += 1
-            return total
+        # 5. Absolute 0.5s ceiling is enforced even when the ratio is well below 6x.
+        with self.assertRaisesRegex(AssertionError, "median large time"):
+            self.assert_scales_linearly(
+                lambda _text: None,
+                "x-api-key-fragment-",
+                clock=make_clock([0.15] * 5, [0.51] * 5),
+            )
 
-        self.assert_scales_linearly(linear, "x-api-key-fragment-")
+        # 6. Median absorbs isolated outlier spikes while still catching persistent slowdowns.
+        med_s, med_l = self.assert_scales_linearly(
+            lambda _text: None,
+            "x-api-key-fragment-",
+            clock=make_clock([0.01, 0.01, 0.01, 0.01, 0.09], [0.04, 0.04, 0.04, 0.04, 0.30]),
+        )
+        self.assertAlmostEqual(med_s, 0.01, places=6)
+        self.assertAlmostEqual(med_l, 0.04, places=6)
+
+        with self.assertRaisesRegex(AssertionError, "scaling ratio"):
+            self.assert_scales_linearly(
+                lambda _text: None,
+                "x-api-key-fragment-",
+                clock=make_clock([0.01] * 5, [0.04, 0.04, 0.07, 0.07, 0.07]),
+            )
 
     def test_sqlite_wal_checkpoint_logs_mcp_zero_leak_and_prompt_integrity(self):
         with tempfile.TemporaryDirectory() as td:
