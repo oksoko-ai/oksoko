@@ -57,7 +57,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
 
     def test_contract_and_default_registry_discovery(self) -> None:
         adapter = OpenCodeAdapter()
-        self.assertTrue(adapter.explicit_dispatch_only)
+        self.assertFalse(adapter.explicit_dispatch_only)
         self.assertEqual(adapter.manifest().contract_version, "1.0")
 
         with patch("oksoko.adapters.base.find_executable_on_path", side_effect=lambda n: str(self.binary) if n == "opencode" else None):
@@ -67,7 +67,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
             self.assertTrue(validation["valid"], validation)
             disc = reg.get("opencode").discover()
             self.assertTrue(disc.installed)
-            self.assertFalse(disc.healthy)  # Stock adapter fails closed without verified session probe.
+            self.assertFalse(disc.healthy)  # Stock adapter requires a verified free catalog.
 
     def test_api_key_environment_is_blocked_fail_closed(self) -> None:
         adapter = OpenCodeAdapter(
@@ -93,14 +93,14 @@ class OpenCodeAdapterTests(unittest.TestCase):
             prompt="Inspect repository",
             working_dir=self.root,
             permission_scope=PermissionScope.READ_ONLY,
-            model="subq/savant-1.4",
+            model="opencode/savant-1.4-free",
             binary_path=str(self.binary),
         )
         argv = adapter.build_command(req)
         self.assertEqual(
             argv,
             [str(self.binary), "run", "--agent", "plan", "--pure", "--format", "json", "--model",
-             "subq/savant-1.4", "--", "Inspect repository"],
+             "opencode/savant-1.4-free", "--", "Inspect repository"],
         )
 
         # Workspace write, paid fallback, and flag-shaped models are rejected.
@@ -108,6 +108,7 @@ class OpenCodeAdapterTests(unittest.TestCase):
             RunRequest(prompt="x", working_dir=self.root, permission_scope=PermissionScope.WORKSPACE_WRITE),
             RunRequest(prompt="x", working_dir=self.root, permission_scope=PermissionScope.READ_ONLY, allow_paid_api_fallback=True),
             RunRequest(prompt="x", working_dir=self.root, permission_scope=PermissionScope.READ_ONLY, model="--evil"),
+            RunRequest(prompt="x", working_dir=self.root, model="openai/gpt"),
             RunRequest(prompt="   ", working_dir=self.root, permission_scope=PermissionScope.READ_ONLY),
         ):
             with self.assertRaises((ValueError, SecurityError)):

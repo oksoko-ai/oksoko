@@ -1,0 +1,320 @@
+"""Offline FEAT-03 regressions for OpenCode free models, routing, and panel pins."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from http.cookies import SimpleCookie
+from unittest.mock import Mock, patch
+
+from oksoko.adapters import OpenCodeAdapter, RunRequest
+from oksoko.adapters.opencode import OpenCodeModelSelection
+from oksoko.config import GlobalConfig, load_global_config, update_global_config
+from oksoko.core import PolicyViolationError, SubtaskSpec
+from oksoko.council import Council
+from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskStatus
+from oksoko.opencode_models import OpenCodeModelHistory, rank_free_models
+from oksoko.provider_install import install_plan
+from oksoko.runner import ProcessResult
+from oksoko.web import PanelServer
+
+if __package__:
+    from .test_v057_auth_flow_and_api import LocalStateCase, SESSION
+else:
+    from test_v057_auth_flow_and_api import LocalStateCase, SESSION
+
+A = "opencode/alpha-free"
+B = "opencode/beta-free"
+C = "opencode/charlie-free"
+PAID = "opencode/premium"
+PROBE = "oksoko.adapters.opencode.run_probe_cmd"
+API = "/api/agents/opencode/models"
+CATEGORY = "analysis:comparison"
+SUCCESS = '{"type":"result","result":"Done"}'
+QUOTA = '{"type":"error","error":{"data":{"statusCode":429,"message":"rate limit exceeded"}}}'
+UNAVAILABLE = '{"type":"error","error":{"name":"ProviderModelNotFoundError"}}'
+
+
+class OpenCodeFixture(LocalStateCase):
+    def setUp(self):
+        super().setUp()
+        self.binary = self.root / ("opencode.exe" if os.name == "nt" else "opencode")
+        self.binary.write_text("#!/bin/sh\nexit 1\n")
+        self.binary.chmod(0o700)
+        self.adapter = OpenCodeAdapter()
+        self.engine.registry.register(self.adapter)
+        self.enterContext(patch.object(self.engine.registry, "discover_optional_clis"))
+        self.enterContext(patch.object(self.adapter, "_find_binary", return_value=str(self.binary)))
+        self.catalog = self.enterContext(patch(PROBE, return_value=(0, "\n".join((B, A, PAID, "other/x-free")), "")))
+        self.history = OpenCodeModelHistory(self.engine.paths.state_dir)
+
+    def pin(self, model):
+        return update_global_config(self.engine.paths, lambda config: replace(config, opencode_model=model))
+
+
+class OpenCodeModelTests(OpenCodeFixture):
+    def test_history_is_private_validated_and_ranked_by_role_and_category(self):
+        for model, category, role, ok in (
+            (A, CATEGORY, "director", False),
+            (A, CATEGORY, "director", True),
+            (B, CATEGORY, "director", True),
+            (C, CATEGORY, "worker", True),
+        ):
+            self.history.record(model, category, role, ok=ok, duration_seconds=0.01)
+        rows = self.history.read()
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["duration_ms"], 10)
+        self.assertEqual(rank_free_models([C, B, A, PAID], rows, CATEGORY, "director"), (B, A, C))
+        self.assertEqual(rank_free_models([B, A, C], rows, CATEGORY, "worker"), (C, A, B))
+        self.assertEqual(rank_free_models([B, A, C], rows, "analysis:review", "director"), (A, B, C))
+        self.assertEqual(rank_free_models([B, C, A], rows[:1], CATEGORY, "director"), (B, C, A))
+        if os.name == "posix":
+            self.assertEqual(self.history.path.stat().st_mode & 0o777, 0o600)
+        self.history.path.write_text(json.dumps([{**rows[0], "prompt": "discarded"}]))
+        self.assertEqual(self.history.read(), [])
+        self.history.record(B, CATEGORY, "director", ok=True, duration_seconds=1)
+        self.assertEqual([row["model"] for row in self.history.read()], [B])
+        self.history.path.write_bytes(b"{broken")
+        self.assertEqual(self.history.read(), [])
+
+    def test_concurrent_records_merge_and_unsafe_files_are_ignored(self):
+        def write(index):
+            self.history.record(A, CATEGORY, "director", ok=bool(index % 2), duration_seconds=0)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(write, range(32)))
+        self.assertEqual(len(self.history.read()), 32)
+        if os.name == "posix":
+            self.history.path.unlink()
+            target = self.root / "outside.json"
+            target.write_text("sentinel")
+            self.history.path.symlink_to(target)
+            self.assertEqual(self.history.read(), [])
+            with self.assertRaises(OSError):
+                write(0)
+            self.assertEqual(target.read_text(), "sentinel")
+
+    def test_pin_config_round_trips_and_rejects_invalid_values(self):
+        self.assertEqual(GlobalConfig.from_dict({}).opencode_model, "default")
+        self.assertEqual(self.pin(B).to_dict()["opencode_model"], B)
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, B)
+        for value in (None, 5, PAID, "other/model-free", "opencode/bad/nested-free", "opencode/-free"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                GlobalConfig.from_dict({"opencode_model": value})
+
+    def test_adapter_rechecks_pin_and_ranks_only_live_free_models(self):
+        def run_cli(argv, *, launch_check, **kwargs):
+            launch_check()
+            return ProcessResult(0, SUCCESS, "", False, False, 0, 1)
+
+        runner = Mock()
+        runner.run.side_effect = run_cli
+        self.history.record(B, CATEGORY, "worker", ok=True, duration_seconds=1)
+        selection = OpenCodeModelSelection(history=tuple(self.history.read()), category=CATEGORY, role="worker")
+        request = RunRequest("Compare", self.root)
+
+        def chosen(req=request, options=selection):
+            result = self.adapter.execute(req, runner, model_selection=options)
+            self.assertTrue(result.ok, result.error_message)
+            command = runner.run.call_args.args[0]
+            self.assertEqual(command[command.index("--model") + 1], result.raw_metadata["opencode_model"])
+            return result.raw_metadata
+
+        self.assertEqual(self.adapter.discover_free_models(), (A, B))
+        self.assertEqual(chosen()["opencode_model"], B)
+        self.assertEqual(chosen(options=replace(selection, pin=A))["opencode_model"], A)
+        self.assertEqual(chosen(replace(request, model=B), replace(selection, pin=A))["opencode_model"], B)
+        self.catalog.return_value = (0, PAID + "\n" + B, "")
+        self.assertEqual(chosen(options=replace(selection, pin=A))["opencode_fallback_from"], A)
+        with patch.dict(os.environ, {"OPENCODE_API_KEY": "blocked"}):
+            self.catalog.reset_mock()
+            self.assertEqual(self.adapter.discover_free_models(), ())
+            self.assertFalse(self.adapter.execute(request, runner).ok)
+            self.catalog.assert_not_called()
+        write = replace(request, permission_scope=PermissionScope.WORKSPACE_WRITE, isolated_worktree=self.root)
+        with self.assertRaisesRegex(ValueError, "explicitly free"):
+            self.adapter.build_command(write)
+        self.assertFalse(self.adapter.execute(replace(write, isolated_worktree=None), runner).ok)
+        self.assertEqual(chosen(write)["opencode_model"], B)
+
+    def test_only_early_structured_model_failures_allow_replay(self):
+        for error in (
+            QUOTA, UNAVAILABLE,
+            '{"type":"error","error":{"name":"ProviderAuthError"}}',
+            '{"type":"error","error":{"data":{"statusCode":402,"message":"Payment required"}}}',
+        ):
+            with self.subTest(error=error):
+                result = self.adapter.parse_output(ProcessResult(1, error, "", False, False, 0, 1))
+                self.assertTrue(result.raw_metadata["opencode_retryable_model_error"])
+                tool = '{"type":"tool_use","part":{"type":"tool"}}'
+                output = error + "\n" + tool
+                result = self.adapter.parse_output(ProcessResult(1, output, "", False, False, 0, 1))
+                self.assertNotIn("opencode_retryable_model_error", result.raw_metadata)
+
+    def test_linux_install_plan_uses_official_npm_package(self):
+        plan = install_plan("opencode", platform="linux", npm_available=True)
+        self.assertEqual((plan["method"], plan["package"], plan["publisher"]), ("npm", "opencode-ai", "Anomaly"))
+        self.assertEqual(plan["command"], "npm install -g opencode-ai")
+
+
+@unittest.skipUnless(os.name == "posix", "Managed process fixture uses POSIX executable scripts")
+class OpenCodeManagedTests(OpenCodeFixture):
+    def setUp(self):
+        super().setUp()
+        self.project = self.root / "project"
+        self.project.mkdir()
+        for argv in (["init", "-q"], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                    "commit", "-qm", "Base", "--allow-empty"]):
+            subprocess.run(["git", *argv], cwd=self.project, check=True, capture_output=True)
+        self.engine.init_project(self.project, allowed_providers=["opencode"], routing_policy=RoutingPolicy.AUTO)
+
+    def fake_cli(self, failure, *, prefix="", write=False):
+        self.binary.write_text(
+            "#!/bin/sh\n"
+            'while [ "$1" != "--model" ]; do [ "$#" -gt 0 ] || exit 2; shift; done\n'
+            f'if [ "$2" = "{A}" ]; then\n'
+            + (f"printf '%s\\n' '{prefix}'\n" if prefix else "")
+            + f"printf '%s\\n' '{failure}'\nexit 1\nfi\n"
+            + ("printf 'written\\n' > output.txt\n" if write else "")
+            + f"printf '%s\\n' '{SUCCESS}'\n"
+        )
+
+    def run_task(self, **kwargs):
+        return self.engine.run_managed_task(project_path=self.project, prompt="Compare and choose", timeout_seconds=10, **kwargs)
+
+    def test_auto_routing_and_quota_fallback_use_distinct_verified_attempts(self):
+        self.pin(A)
+        self.fake_cli(QUOTA)
+        outcome = self.run_task()
+        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED, outcome.task.error_message)
+        self.assertEqual(outcome.director_provider, "opencode")
+        attempts = self.engine.store.list_attempts(outcome.task.task_id)
+        self.assertEqual([row["status"] for row in attempts], ["failed", "succeeded"])
+        self.assertTrue(all(row["launch_acknowledged"] for row in attempts))
+        self.assertTrue(self.engine.store.completion_verified(outcome.task.task_id))
+        self.assertEqual([(row["model"], row["role"], row["ok"]) for row in self.history.read()],
+                         [(A, "director", False), (B, "director", True)])
+        events = self.engine.store.list_events(task_id=outcome.task.task_id, event_type="opencode.model_attempt")
+        self.assertEqual(len(events), 2)
+        self.assertIn("fallback_from", str(events[0]))
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, A)
+
+    def test_explicit_and_started_work_do_not_get_a_model_retry(self):
+        self.pin(A)
+        self.fake_cli(UNAVAILABLE)
+        explicit = self.run_task(model=A)
+        self.assertEqual(len(self.engine.store.list_attempts(explicit.task.task_id)), 1)
+        self.assertNotEqual(explicit.task.status, TaskStatus.SUCCEEDED)
+        self.fake_cli(QUOTA, prefix='{"type":"tool_use","part":{"type":"tool"}}')
+        started = self.run_task()
+        self.assertEqual(len(self.engine.store.list_attempts(started.task.task_id)), 1)
+        self.assertNotEqual(started.task.status, TaskStatus.SUCCEEDED)
+
+    def test_team_worker_retries_model_unavailability_in_isolated_checkout(self):
+        self.pin(A)
+        self.fake_cli(UNAVAILABLE, write=True)
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        self.worker.set_quota_snapshot(self.quota(90))
+        outcome = self.run_task(
+            director_provider="fixture", mode=Mode.TEAM, permission_scope=PermissionScope.WORKSPACE_WRITE,
+            subtasks=[SubtaskSpec("Compare and edit", "opencode", PermissionScope.WORKSPACE_WRITE)],
+        )
+        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED, outcome.task.error_message)
+        self.assertFalse((self.project / "output.txt").exists())
+        worker = outcome.worker_results[0]
+        self.assertEqual(worker["provider"], "opencode")
+        self.assertEqual([(row["model"], row["role"], row["ok"]) for row in self.history.read()],
+                         [(A, "worker", False), (B, "worker", True)])
+
+    def test_explicit_council_member_uses_free_models_and_records_council_outcome(self):
+        self.pin(B)
+        self.fake_cli(UNAVAILABLE)
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        council = Council(self.engine, self.project)
+        result = council.run("Compare options", members=["opencode", "fixture"], chair="fixture", timeout=10)
+        self.assertIn("opencode", {member["provider"] for member in result["reviewers"]})
+        self.assertTrue(any(row["role"] == "council" and row["model"] == B and row["ok"]
+                            for row in self.history.read()))
+
+    def test_routing_excludes_missing_unverified_paid_and_disallowed(self):
+        for policy in (RoutingPolicy.AUTO, RoutingPolicy.MAX_QUOTA):
+            self.engine.init_project(self.project, allowed_providers=["opencode"], routing_policy=policy)
+            decision = self.engine.explain_route(self.project, probe=True)
+            self.assertTrue(next(row for row in decision["candidates"] if row["provider"] == "opencode")["eligible"])
+        with patch.object(self.adapter, "_find_binary", return_value=None):
+            denied = self.engine.explain_route(self.project, probe=True)["candidates"][0]
+            self.assertFalse(denied["eligible"])
+        with patch.dict(os.environ, {"OPENCODE_API_KEY": "blocked"}):
+            denied = self.engine.explain_route(self.project, probe=True)["candidates"][0]
+            self.assertFalse(denied["eligible"])
+        self.catalog.return_value = (0, PAID, "")
+        self.assertFalse(self.engine.explain_route(self.project, probe=True)["candidates"][0]["eligible"])
+        self.engine.init_project(self.project, allowed_providers=["fixture"])
+        self.assertNotIn("opencode", [row["provider"] for row in self.engine.explain_route(self.project, probe=True)["candidates"]])
+
+
+class OpenCodePanelTests(OpenCodeFixture):
+    def setUp(self):
+        super().setUp()
+        self.server = self.run_server(PanelServer)
+
+    def request(self, method, path=API, expected=200, *, model=None, bearer=True, headers=None):
+        outgoing = {"Origin": self.server.origin}
+        if bearer:
+            outgoing["Authorization"] = f"Bearer {self.server.token}"
+        body = None
+        if model is not None:
+            outgoing["Content-Type"] = "application/json"
+            body = json.dumps({"model": model})
+        outgoing.update(headers or {})
+        with closing(self.connection(*self.server.server_address, timeout=5)) as connection:
+            connection.request(method, path, body, outgoing)
+            response = connection.getresponse()
+            raw = response.read()
+            self.assertNotIn(self.server.token.encode(), raw)
+            self.assertEqual(response.status, expected, raw)
+            return json.loads(raw), response.headers
+
+    def test_model_status_and_pin_save_reset(self):
+        self.history.record(B, CATEGORY, "director", ok=True, duration_seconds=0.01)
+        status, _ = self.request("GET")
+        self.assertEqual(status["free_models"], [A, B])
+        self.assertEqual(status["pin"], "default")
+        self.assertEqual(status["history"][0]["model"], B)
+        for invalid in (PAID, C, "other/model-free"):
+            self.request("POST", expected=400, model=invalid)
+        status, _ = self.request("POST", model=B)
+        self.assertTrue(status["pin_available"])
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, B)
+        payload, _ = self.request("GET", "/api/agents/status")
+        card = next(row for row in payload["agents"] if row["id"] == "opencode")
+        self.assertEqual(card["opencode_models"]["pin"], B)
+        self.assertEqual(card["opencode_models"]["free_models"], [A, B])
+        self.catalog.return_value = (0, PAID, "")
+        status, _ = self.request("GET")
+        self.assertFalse(status["free_available"])
+        self.assertEqual(status["pin"], B)
+        self.request("POST", model="default")
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, "default")
+
+    def test_model_pin_requires_auth_csrf_control_context_and_writable_store(self):
+        self.request("GET", expected=401, bearer=False)
+        self.request("POST", expected=401, model=A, bearer=False)
+        session, headers = self.request("POST", SESSION)
+        cookie = SimpleCookie(headers["Set-Cookie"])["oksoko_session"]
+        browser = {"Cookie": f"{cookie.key}={cookie.value}"}
+        self.request("POST", expected=403, model=A, bearer=False, headers=browser)
+        browser["X-Oksoko-CSRF"] = session["csrf_token"]
+        self.request("POST", model=A, bearer=False, headers=browser)
+        with patch.object(self.engine.store, "_read_only", True):
+            self.request("GET")
+            self.request("POST", expected=403, model=B)
+        with patch.object(self.engine, "require_control_context", side_effect=PolicyViolationError("denied")):
+            self.request("POST", expected=403, model=B)
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, A)

@@ -487,6 +487,8 @@ _TRANSLATIONS = {
     'error.project_billing_unverified': ('Ajanın aboneliği doğrulanamadı. Resmî uygulamadaki oturumu kontrol edin.', 'The agent’s subscription could not be verified. Check sign-in in its official app.'),
     'error.project_no_eligible_provider': ('Ajan uygunluk denetimi nedeniyle iş başlatılamadı. Ajan ve proje yönlendirme ayarlarını kontrol edin.', 'No eligible agent could start the job. Check agent and project routing settings.'),
     'error.quota_busy': ('Kotalar zaten güncelleniyor.', 'Quota refresh is already running.'),
+    'error.opencode_model': ('Listelenen ücretsiz bir OpenCode modeli seçin veya otomatik seçime dönün.',
+                             'Choose a listed free OpenCode model or reset to automatic selection.'),
     'error.rejected': ('İstek reddedildi.', 'Request rejected.'),
     'error.connector_hosts': ('Yalnızca genel HTTPS ana makinelerine izin verilir (en fazla 16).',
                               'Enter up to 16 public HTTPS hosts.'),

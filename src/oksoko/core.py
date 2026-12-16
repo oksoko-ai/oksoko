@@ -37,7 +37,7 @@ from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import NativeContext
 from oksoko.adapters.grok import GrokAdapter
-from oksoko.adapters.opencode import OpenCodeAdapter
+from oksoko.adapters.opencode import OpenCodeAdapter, OpenCodeModelSelection
 from oksoko.adapters.registry import AdapterRegistry, default_registry
 from oksoko.artifacts import ArtifactRegistry
 from oksoko.auth_profiles import (
@@ -113,6 +113,7 @@ from oksoko.models import (
     scope_allows,
 )
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
+from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
 from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, WindowsPlatform, get_platform
@@ -2444,7 +2445,9 @@ class OksokoEngine:
 
     def _no_percentage_telemetry(self, provider: str) -> bool:
         adapter = self.registry.get(provider)
-        if adapter is None or not self.registry.explicit_dispatch_only(provider):
+        if adapter is None or not (
+            self.registry.explicit_dispatch_only(provider) or isinstance(adapter, OpenCodeAdapter)
+        ):
             return False
         if getattr(adapter, "quota_model", QuotaModelType.SUBSCRIPTION) == QuotaModelType.SUBSCRIPTION:
             return False
@@ -2569,6 +2572,51 @@ class OksokoEngine:
         except Exception as exc:
             _LOG.warning("Could not release session during exception handling (%s)", type(exc).__name__)
 
+    def _opencode_model_selection(
+        self, adapter: BaseAdapter, prompt: str, role: str, previous_model: str | None,
+    ) -> OpenCodeModelSelection | None:
+        if isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog:
+            return OpenCodeModelSelection(
+                pin=self.config.opencode_model,
+                history=tuple(OpenCodeModelHistory(self.paths.state_dir).read()),
+                category=outcome_category(prompt), role=role, previous_model=previous_model,
+            )
+        return None
+
+    def _record_opencode_model_outcome(
+        self, selection: OpenCodeModelSelection | None, result: RunResult,
+        *, launched: bool, project_id: str, task_id: str, attempt_id: str,
+    ) -> None:
+        model = result.raw_metadata.get("opencode_model")
+        if selection is None or not launched or not is_free_model(model) or result.error_kind == ErrorKind.CANCELED:
+            return
+        try:
+            if result.ok and not self.store.completion_verified(task_id):
+                return
+            OpenCodeModelHistory(self.paths.state_dir).record(
+                model, selection.category, selection.role, ok=result.ok, duration_seconds=result.duration_seconds,
+            )
+        except Exception as exc:
+            _LOG.debug("Could not persist OpenCode model history (%s)", type(exc).__name__)
+        try:
+            event = {"attempt_id": attempt_id, "model": model, "ok": result.ok,
+                     "error_kind": result.error_kind.value}
+            if is_free_model(fallback_from := result.raw_metadata.get("opencode_fallback_from")):
+                event["fallback_from"] = fallback_from
+            self.store.append_event("opencode.model_attempt", "oksoko.core", event,
+                                    project_id=project_id, task_id=task_id)
+        except Exception as exc:
+            _LOG.debug("Could not persist OpenCode model attempt (%s)", type(exc).__name__)
+
+    def _opencode_fallback_model(self, result: RunResult, task: TaskRecord, deadline: float) -> str | None:
+        model = result.raw_metadata.get("opencode_model")
+        if (not task.has_external_side_effects and not result.ok
+                and result.raw_metadata.get("opencode_retryable_model_error") is True
+                and is_free_model(model) and time.monotonic() < deadline
+                and not self.store.has_uncertain_launch(task.task_id)):
+            return model
+        return None
+
     def _resolve_attempt_model(self, provider: str, model: str | None = None) -> str | None:
         if self.registry.is_native_agy(provider):
             return model or self.config.agy_model
@@ -2615,6 +2663,7 @@ class OksokoEngine:
         report_attribution: bool = False,
         solo_read_worker_only: bool = False,
         stage_evidence: dict[str, Any] | None = None,
+        opencode_selection: OpenCodeModelSelection | None = None,
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core."""
         adapter = self.registry.get(provider)
@@ -2760,13 +2809,13 @@ class OksokoEngine:
             explicit_only = self.registry.explicit_dispatch_only(provider)
             agy_snapshot = None
             native_agy = self.registry.is_native_agy(provider)
-            native_admission = native_agy or explicit_only
+            opencode_catalog = isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog
+            native_admission = native_agy or explicit_only or opencode_catalog
             if not native_admission:
                 disc = self._discover_billing(provider, cwd=req.working_dir, project_root=current_project_root)
                 if disc.project_context_blocked:
                     raise WorkerUnavailable(translate("en", "error.project_provider_context"))
                 self._require_billing(provider, evidence=disc.billing)
-            opencode_catalog = isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog
             self._admit_launch(provider, current_project, priority, self.store.list_quota_snapshots(),
                                model=req.model, authoritative_view=False, model_validated=opencode_catalog)
 
@@ -2793,7 +2842,8 @@ class OksokoEngine:
                 )
 
             check_readonly = worktree is not None and req.permission_scope != PermissionScope.WORKSPACE_WRITE
-            before = worktree_contents(worktree) if check_readonly else None
+            check_opencode_replay = worktree is not None and not read_only and opencode_selection is not None
+            before = worktree_contents(worktree) if check_readonly or check_opencode_replay else None
             capture_report = report_attribution and isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
             # Runtime quota history is advisory telemetry. Probe and persistence failures
             # must never gate or fail the actual adapter call.
@@ -2850,6 +2900,7 @@ class OksokoEngine:
                         on_start=None if in_process else record_pid,
                         cancel_event=cancel_event,
                         is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
+                        **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
                     )
                     measurement_outcome = ("succeeded" if result.ok else
                                            "canceled" if result.error_kind == ErrorKind.CANCELED else "failed")
@@ -2878,7 +2929,17 @@ class OksokoEngine:
                 result = replace(result, error_message=reason)
             if report:
                 result = replace(result, raw_metadata={**result.raw_metadata, **report})
-            if before is not None:
+            if check_opencode_replay and result.raw_metadata.get("opencode_retryable_model_error"):
+                try:
+                    unchanged = before == worktree_contents(worktree)
+                except (GitError, OSError):
+                    unchanged = False
+                if not unchanged:
+                    metadata = dict(result.raw_metadata)
+                    metadata.pop("opencode_retryable_model_error")
+                    metadata["retain_worktree"] = True
+                    result = replace(result, raw_metadata=metadata)
+            if check_readonly and before is not None:
                 worktree_error = None
                 try:
                     if before != worktree_contents(worktree):
@@ -2890,6 +2951,8 @@ class OksokoEngine:
                 if worktree_error:
                     kind = result.error_kind
                     metadata = {"retain_worktree": True}
+                    if opencode_catalog and "opencode_model" in result.raw_metadata:
+                        metadata["opencode_model"] = result.raw_metadata["opencode_model"]
                     if _quota_after_result(result):
                         metadata["result_produced"] = True
                     elif kind not in (ErrorKind.POLICY_REFUSAL, ErrorKind.PAID_API):
@@ -2910,7 +2973,7 @@ class OksokoEngine:
                     )
                 elif result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not result.raw_metadata.get("admission_denied"):
                     self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
-            if result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not explicit_only:
+            if result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not explicit_only and not opencode_catalog:
                 if not native_agy:
                     self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
                 elif (agy_snapshot is not None and req.model == self.config.agy_model
@@ -3805,6 +3868,8 @@ class OksokoEngine:
             attempt_num = self.store.last_attempt_number(task_rec.task_id)
             run_attempts = 0
             max_lifetime_attempts = (task_rec.retry_budget + 1) * 3
+            opencode_previous_model = None
+            opencode_deadline = None
             while True:
                 attempt_num += 1
                 tried_workers.add(current_provider)
@@ -3817,7 +3882,9 @@ class OksokoEngine:
                 if worktree_handle is None and (
                     spec.permission_scope == PermissionScope.WORKSPACE_WRITE
                     or _council_base_commit is not None
-                    or native_agy or (self.registry.explicit_dispatch_only(current_provider) and not in_process_openai
+                    or native_agy or (isinstance(adapter, OpenCodeAdapter)
+                                      and spec.permission_scope == PermissionScope.READ_ONLY)
+                    or (self.registry.explicit_dispatch_only(current_provider) and not in_process_openai
                                       and not (isinstance(adapter, GrokAdapter)
                                                and spec.permission_scope == PermissionScope.CHAT_ONLY))
                 ):
@@ -3887,6 +3954,13 @@ class OksokoEngine:
                 })
                 cancel_evt = self._cancel_events.setdefault(task_rec.task_id, threading.Event())
 
+                opencode_selection = self._opencode_model_selection(
+                    adapter, spec.description, "council" if _council_stage else Role.WORKER.value, opencode_previous_model,
+                )
+                if opencode_selection is not None:
+                    if opencode_deadline is None:
+                        opencode_deadline = time.monotonic() + req.timeout_seconds
+                    req = replace(req, timeout_seconds=max(0, opencode_deadline - time.monotonic()))
                 res = self._safe_execute_adapter(
                     current_provider,
                     req,
@@ -3898,6 +3972,7 @@ class OksokoEngine:
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
                     report_attribution=task_rec.parent_task_id is not None or _council_stage,
                     stage_evidence=_council_evidence,
+                    opencode_selection=opencode_selection,
                 )
                 if _council_evidence is not None:
                     _council_evidence["result"] = res
@@ -3940,6 +4015,17 @@ class OksokoEngine:
 
                 if request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id):
                     raise TaskCanceledError(f"Worker {task_rec.task_id} is canceled")
+                if opencode_selection is not None:
+                    self._record_opencode_model_outcome(
+                        opencode_selection, res, launched=launched, project_id=project.project_id,
+                        task_id=task_rec.task_id, attempt_id=att_id,
+                    )
+                    if (launched and opencode_previous_model is None and attempt_num < max_lifetime_attempts
+                            and (alternate_for := self._opencode_fallback_model(
+                                res, task_rec, opencode_deadline,
+                            )) is not None):
+                        opencode_previous_model = alternate_for
+                        continue
                 if res.ok:
                     if worktree_handle is not None and spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
                         try:
@@ -4253,7 +4339,8 @@ class OksokoEngine:
                     }
 
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
-                        and not native_agy and not self.registry.explicit_dispatch_only(current_provider)):
+                        and not native_agy and opencode_selection is None
+                        and not self.registry.explicit_dispatch_only(current_provider)):
                     self._mark_provider_auth_required(current_provider, res.error_message)
 
                 final_status = (
@@ -5294,6 +5381,8 @@ class OksokoEngine:
             attempt_num = self.store.last_attempt_number(task_rec.task_id)
             run_attempts = 0
             max_lifetime_attempts = (task_rec.retry_budget + 1) * 3
+            opencode_previous_model = None
+            opencode_deadline = None
             while True:
                 attempt_num += 1
                 tried_directors.add(current_provider)
@@ -5313,7 +5402,14 @@ class OksokoEngine:
                 )
 
                 director_cwd = target_cwd
-                if (native_agy or (self.registry.explicit_dispatch_only(current_provider)
+                if director_worktree is not None and isinstance(adapter, OpenCodeAdapter) and opencode_previous_model:
+                    director_cwd = validate_path_within(
+                        director_worktree.effective_working_dir,
+                        director_worktree.effective_working_dir / target_cwd.relative_to(project_root),
+                    )
+                elif (native_agy or (isinstance(adapter, OpenCodeAdapter)
+                                    and director_scope != PermissionScope.CHAT_ONLY)
+                        or (self.registry.explicit_dispatch_only(current_provider)
                                    and not (isinstance(self.registry.get(current_provider), GrokAdapter)
                                             and director_scope == PermissionScope.CHAT_ONLY))
                         or (is_rerun and director_scope == PermissionScope.WORKSPACE_WRITE)):
@@ -5397,6 +5493,13 @@ class OksokoEngine:
                     except (GitError, OSError):
                         pass  # A successful exit still needs review if file changes cannot be verified.
 
+                opencode_selection = self._opencode_model_selection(
+                    adapter, clean_prompt, Role.DIRECTOR.value, opencode_previous_model,
+                )
+                if opencode_selection is not None:
+                    if opencode_deadline is None:
+                        opencode_deadline = time.monotonic() + req.timeout_seconds
+                    req = replace(req, timeout_seconds=max(0, opencode_deadline - time.monotonic()))
                 res = self._safe_execute_adapter(
                     current_provider,
                     req,
@@ -5407,6 +5510,7 @@ class OksokoEngine:
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
                     report_attribution=mode == Mode.TEAM,
+                    opencode_selection=opencode_selection,
                     solo_read_worker_only=(
                         resolved_mode == Mode.SOLO and permission_scope == PermissionScope.READ_ONLY
                         and not subtasks and not is_rerun and current_provider == director_provider
@@ -5517,6 +5621,17 @@ class OksokoEngine:
                         needs_human_action="Task canceled.",
                     )
 
+                if opencode_selection is not None:
+                    self._record_opencode_model_outcome(
+                        opencode_selection, res, launched=launched, project_id=project.project_id,
+                        task_id=task_rec.task_id, attempt_id=att_id,
+                    )
+                    if (launched and opencode_previous_model is None and attempt_num < max_lifetime_attempts
+                            and (alternate_for := self._opencode_fallback_model(
+                                res, task_rec, opencode_deadline,
+                            )) is not None):
+                        opencode_previous_model = alternate_for
+                        continue
                 # Provider output can repeat or paraphrase facts and notes. Keep those
                 # responses out of reusable checkpoint memory even after consent or deletion.
                 checkpoint_error = None if private_memory_context else res.error_message
@@ -5792,7 +5907,8 @@ class OksokoEngine:
                         )
 
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
-                        and not native_agy and not self.registry.explicit_dispatch_only(current_provider)):
+                        and not native_agy and opencode_selection is None
+                        and not self.registry.explicit_dispatch_only(current_provider)):
                     self._mark_provider_auth_required(current_provider, res.error_message)
 
                 final_status = (

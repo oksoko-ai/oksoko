@@ -36,6 +36,7 @@ from oksoko.adapters.local_openai import (
     DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
 )
 from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
+from oksoko.adapters.opencode import OpenCodeAdapter
 from oksoko.adapters.registry import API_ADAPTERS, api_adapter_settings
 from oksoko.auth_flow import AuthFlowError, AuthFlowService, FLOW_ID, acknowledge_profile_billing, create_clean_profile
 from oksoko.auth_profiles import PROFILE_NAME_RE
@@ -61,6 +62,7 @@ from oksoko.models import (
     utc_now_iso,
 )
 from oksoko.observability import TaskTimelineNotFoundError, redacted_journal_event
+from oksoko.opencode_models import OpenCodeModelHistory, validate_model_pin
 from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
 from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
@@ -1856,6 +1858,50 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self.server.onboarding.forget_verification(name)
         return {"provider": provider, **settings}
 
+    @staticmethod
+    def _opencode_model_status(engine: OksokoEngine, pin: str, *, fresh: bool = False) -> dict[str, Any]:
+        adapter = engine.registry.get("opencode")
+        if adapter is None:
+            adapter = OpenCodeAdapter()
+        if isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog:
+            now = time.monotonic()
+            cached = getattr(adapter, "_panel_free_models_cache", None)
+            if not fresh and cached is not None and cached[0] > now:
+                models = cached[1]
+            else:
+                # The card status endpoint must stay responsive even when a fresh
+                # OpenCode install has to fetch its catalog slowly. The dedicated
+                # model endpoint (fresh=True) can wait longer for a live probe.
+                models = adapter.discover_free_models(timeout=(12.0 if fresh else 2.0))
+                adapter._panel_free_models_cache = (now + 30.0, models)
+        else:
+            models = ()
+        return {
+            "pin": pin,
+            "pin_available": pin in models,
+            "free_available": bool(models),
+            "free_models": list(models),
+        }
+
+    def _opencode_models_api(self, engine: OksokoEngine) -> dict[str, Any]:
+        if self.command == "GET":
+            self._control_body({})
+            config = load_global_config(engine.paths)
+            status = self._opencode_model_status(engine, config.opencode_model, fresh=True)
+        else:
+            self._method("POST")
+            self._require_writable_control()
+            model = self._control_body({"model": str})["model"]
+            try:
+                validate_model_pin(model)
+            except ValueError as exc:
+                raise RequestError(400, "error.opencode_model") from exc
+            status = self._opencode_model_status(engine, model)
+            if model != "default" and not status["pin_available"]:
+                raise RequestError(400, "error.opencode_model")
+            update_global_config(engine.paths, lambda config: replace(config, opencode_model=model))
+        return {**status, "history": OpenCodeModelHistory(engine.paths.state_dir).read()}
+
     def _agent_status(
         self, engine: OksokoEngine, project: ProjectRecord | None, lang: str,
         *, onboarding: dict[str, Any] | None = None,
@@ -1946,6 +1992,10 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if not allowed and reason is None:
                 reason = "project_excluded" if project is not None else "not_allowed"
             route_eligible = bool(candidate.get("eligible") or telemetry_exception)
+            model_status = self._opencode_model_status(engine, config.opencode_model) if name == "opencode" else None
+            if model_status is not None and not model_status["free_available"]:
+                route_eligible = False
+                reason = reason or "provider_unavailable"
             if reason is None and not route_eligible:
                 reason = quota_reason or route_status or "provider_unavailable"
             if not card.get("detected"):
@@ -1975,6 +2025,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 "removable": name in config.auth_profiles,
                 "label": _text(config.auth_profiles.get(name, {}).get("label")),
                 "configurable": name in API_ADAPTERS,
+                **({"opencode_models": model_status} if model_status is not None else {}),
                 "enabled": name not in config.disabled_adapters,
                 "install": (self.server.provider_installer.status(card["kind"])
                             if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
@@ -1991,6 +2042,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             return self._signin_api(path)
         if path == ADAPTER_CONFIG_PATH:
             return 200, self._adapter_config_api(engine)
+        if path == "/api/agents/opencode/models":
+            return 200, self._opencode_models_api(engine)
         if path == "/api/agents/status":
             self._method("GET")
             self._control_body({})
@@ -2819,7 +2872,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     self._control_body({})
                     self._json(200, self._doctor_api(engine, lang))
                     return
-                if engine.store._read_only and not (path == ADAPTER_CONFIG_PATH and self.command == "GET"):
+                if engine.store._read_only and not (
+                    path in {ADAPTER_CONFIG_PATH, "/api/agents/opencode/models"} and self.command == "GET"
+                ):
                     raise RequestError(403, "error.setup_read_only")
                 if task_control:
                     status, payload = 200, self._task_control_api(engine, task_control)

@@ -31,6 +31,7 @@ HOMEBREW_CASKS = {
 }
 HOMEBREW_FORMULAS = {"opencode": ("opencode", "Anomaly")}
 NPM_PACKAGES = {
+    "opencode": ("opencode-ai", "Anomaly"),
     "gemini": ("@google/gemini-cli", "Google"),
     "qwen": ("@qwen-code/qwen-code", "Alibaba / Qwen"),
 }

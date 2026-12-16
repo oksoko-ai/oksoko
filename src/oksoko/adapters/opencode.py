@@ -1,4 +1,4 @@
-"""Explicitly selected, zero-overage OpenCode CLI adapter (`opencode`)."""
+"""Zero-overage OpenCode CLI adapter (`opencode`)."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from oksoko.adapters.base import (
 from oksoko.adapters.context import _stamp
 from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
+from oksoko.opencode_models import is_free_model, rank_free_models
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.runner import JsonTerminalOutput, ProcessResult, build_sanitized_env
 from oksoko.security import redact_secrets, validate_option_operand
@@ -42,7 +43,12 @@ _API_KEY_ENV = re.compile(
     re.IGNORECASE,
 )
 _MODEL_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
-_FREE_MODEL = re.compile(r"opencode/[A-Za-z0-9][A-Za-z0-9._-]{0,113}-free")
+_MODEL_UNAVAILABLE = re.compile(
+    r"ProviderModelNotFoundError|ModelNotFoundError|ProviderAuthError|\bmodel\b[^\n]{0,160}"
+    r"(?:not found|unavailable|no longer free|requires payment|is a paid model)|\bpayment[ _]required\b",
+    re.IGNORECASE,
+)
+_MODEL_FAILURES = {ErrorKind.QUOTA_EXHAUSTED, ErrorKind.AUTH_REQUIRED, ErrorKind.PAID_API}
 _SESSION_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MODELS_PROBE_TIMEOUT_SECONDS = 30
 _CONFIG_FILES = ("opencode.json", "opencode.jsonc")
@@ -101,6 +107,8 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
         completed = False
         step_text_start = 0
         session_id = None
+        work_started = False
+        terminal_error = None
         metadata: dict[str, Any] = {}
         for event in events:
             kind = event.get("type")
@@ -111,7 +119,9 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
             subtype = event.get("subtype", "success")
             if (kind == "error" or event.get("is_error") is True
                     or (isinstance(subtype, str) and (subtype == "error" or subtype.startswith("error_")))):
-                return False, self._event_error(event)
+                if terminal_error is None:
+                    terminal_error = self._event_error(event)
+                continue
 
             if kind == "result" or (kind is None and isinstance(event.get("result"), str)):
                 if subtype not in ("success", "completed", "ok") or event.get("is_error", False) is not False:
@@ -136,6 +146,7 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 final_text = None
                 step_text_start = len(text_parts)
             elif kind == "tool_use" or (isinstance(part, dict) and part.get("type") == "tool"):
+                work_started = True
                 completed = False
                 final_text = None
                 step_text_start = len(text_parts)
@@ -146,6 +157,7 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 else:
                     value = event.get("text") if kind == "text" and part is None else None
                 if isinstance(value, str) and value:
+                    work_started = True
                     completed = False
                     final_text = None
                     text_parts.append(value)
@@ -153,6 +165,10 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 # Preserve evidence even if a later event fails the run.
                 self._output = JsonTerminalOutput("", None, {"result_produced": True})
 
+        if terminal_error is not None:
+            if not work_started and self._output is None:
+                self._output = JsonTerminalOutput("", None, {"opencode_early_error": True})
+            return False, terminal_error
         if not completed or final_text is None:
             return False, None
         self._output = JsonTerminalOutput(redact_secrets(final_text), session_id, metadata)
@@ -169,7 +185,9 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
             if isinstance(value, str):
                 messages.append(value)
             elif isinstance(value, dict):
-                messages.extend(str(value[key]) for key in ("code", "statusCode", "message", "type")
+                if type(value.get("statusCode")) is int:
+                    messages.append(f"HTTP {value['statusCode']}")
+                messages.extend(str(value[key]) for key in ("name", "code", "message", "type")
                                 if type(value.get(key)) in (int, str))
         fallback = event.get("result") or event.get("text")
         message = " ".join(messages).strip() or (fallback if isinstance(fallback, str) else "")
@@ -186,6 +204,15 @@ class OpenCodeAccess:
     account_id: str | None = None
     version: str | None = None
     active_model: str | None = None
+
+
+@dataclass(frozen=True)
+class OpenCodeModelSelection:
+    pin: str = "default"
+    history: tuple[Mapping[str, Any], ...] = ()
+    category: str = "analysis:analysis"
+    role: str = "director"
+    previous_model: str | None = None
 
 
 @dataclass(frozen=True)
@@ -206,7 +233,6 @@ class OpenCodeAdapter(BaseAdapter):
     binary_name = "opencode"
     provider_name = "opencode"
     adapter_version = "0.5.9"
-    explicit_dispatch_only = True
     quota_model = QuotaModelType.UNKNOWN
 
     def __init__(
@@ -215,6 +241,10 @@ class OpenCodeAdapter(BaseAdapter):
         access_probe: Callable[[str, Path, Mapping[str, str]], OpenCodeAccess | None] | None = None,
     ) -> None:
         self._access_probe = access_probe
+
+    @property
+    def explicit_dispatch_only(self) -> bool:
+        return not self.uses_free_model_catalog
 
     @property
     def uses_free_model_catalog(self) -> bool:
@@ -231,9 +261,9 @@ class OpenCodeAdapter(BaseAdapter):
     def is_installed(self) -> bool:
         return self._find_binary() is not None
 
-    def discover_free_models(self) -> tuple[str, ...]:
+    def discover_free_models(self, *, timeout: float = _MODELS_PROBE_TIMEOUT_SECONDS) -> tuple[str, ...]:
         binary = self._find_binary()
-        return self._free_models(binary) if binary else ()
+        return self._free_models(binary, timeout=timeout) if binary else ()
 
     @staticmethod
     def _free_models(binary: str, *, timeout: float = _MODELS_PROBE_TIMEOUT_SECONDS) -> tuple[str, ...]:
@@ -249,7 +279,7 @@ class OpenCodeAdapter(BaseAdapter):
         if code != 0:
             return ()
         lines = output.splitlines()
-        return tuple(sorted({line for line in lines if _FREE_MODEL.fullmatch(line)}))
+        return tuple(sorted({line for line in lines if is_free_model(line)}))
 
     def validate_model_selection(self, model: str | None, effort: str | None, *, probe: bool = True) -> None:
         if model in (None, "default") or self._access_probe is not None or effort is not None:
@@ -267,6 +297,8 @@ class OpenCodeAdapter(BaseAdapter):
             file_editing=CapabilitySupport.SUPPORTED,
             workspace_isolation=CapabilitySupport.SUPPORTED,
             worker_capable=CapabilitySupport.SUPPORTED,
+            director_capable=(CapabilitySupport.SUPPORTED if self.uses_free_model_catalog
+                              else CapabilitySupport.UNSUPPORTED),
             readonly_sandbox=CapabilitySupport.PARTIAL,
         )
 
@@ -391,7 +423,7 @@ class OpenCodeAdapter(BaseAdapter):
                     or not request.working_dir.resolve().is_relative_to(request.isolated_worktree.resolve())
                     or (request.project_root and request.isolated_worktree.resolve() == request.project_root.resolve())):
                 raise ValueError("OpenCode writes require an isolated worktree")
-            if not isinstance(request.model, str) or not _FREE_MODEL.fullmatch(request.model):
+            if not is_free_model(request.model):
                 raise ValueError("OpenCode writes require an explicitly free model")
         if (
             request.permission_scope not in (PermissionScope.READ_ONLY, PermissionScope.CHAT_ONLY, PermissionScope.WORKSPACE_WRITE)
@@ -414,7 +446,8 @@ class OpenCodeAdapter(BaseAdapter):
         ]
         if request.model not in (None, "default"):
             validate_option_operand(request.model, "model")
-            if not isinstance(request.model, str) or not _MODEL_PATTERN.fullmatch(request.model):
+            if (not isinstance(request.model, str) or not _MODEL_PATTERN.fullmatch(request.model)
+                    or self.uses_free_model_catalog and not is_free_model(request.model)):
                 raise ValueError("Invalid OpenCode model identifier")
             argv.extend(["--model", request.model])
         argv.extend(["--", request.prompt])
@@ -429,8 +462,15 @@ class OpenCodeAdapter(BaseAdapter):
         )
         if not result.ok:
             produced = result.raw_metadata.get("result_produced") is True or bool(result.output_text.strip())
-            return replace(result, output_text="", provider_session_id=None,
-                           raw_metadata={"result_produced": True} if produced else {})
+            metadata = {"result_produced": True} if produced else {}
+            model_failure = result.error_kind in _MODEL_FAILURES or (
+                result.error_kind == ErrorKind.PROCESS_ERROR
+                and _MODEL_UNAVAILABLE.search(result.error_message or "")
+            )
+            if (model_failure and not proc.output_incomplete and not produced
+                    and result.raw_metadata.get("opencode_early_error")):
+                metadata["opencode_retryable_model_error"] = True
+            return replace(result, output_text="", provider_session_id=None, raw_metadata=metadata)
         return replace(
             result,
             output_text=redact_secrets(result.output_text),
@@ -446,6 +486,7 @@ class OpenCodeAdapter(BaseAdapter):
         cancel_event=None,
         is_canceled_fn=None,
         on_output_chunk=None,
+        model_selection: OpenCodeModelSelection | None = None,
     ) -> RunResult:
         def deny(kind: ErrorKind, reason: str, phase: str | None = "billing", code: str = "billing_denied") -> RunResult:
             return RunResult(
@@ -510,10 +551,22 @@ class OpenCodeAdapter(BaseAdapter):
         except _LaunchDenied as exc:
             kind = ErrorKind.PAID_API if discovery.billing.mode == "paid_api" else ErrorKind.AUTH_REQUIRED
             return deny(kind, str(exc))
+        selection = model_selection or OpenCodeModelSelection()
+        explicit = request.model not in (None, "default")
+        fallback_from = None
         if discovery.free_models:
-            model = discovery.free_models[0] if request.model in (None, "default") else request.model
-            if model not in discovery.free_models:
-                return deny(ErrorKind.PAID_API, "OpenCode requires a listed free model")
+            if explicit:
+                model = request.model
+                if not is_free_model(model) or model not in discovery.free_models:
+                    return deny(ErrorKind.PAID_API, "OpenCode requires a listed free model")
+            else:
+                ranked = rank_free_models(discovery.free_models, selection.history, selection.category, selection.role)
+                ranked = tuple(model for model in ranked if model != selection.previous_model)
+                if not ranked:
+                    return deny(ErrorKind.AUTH_REQUIRED, "OpenCode has no eligible alternate free model")
+                model = selection.pin if selection.pin in ranked else ranked[0]
+                fallback_from = selection.previous_model or (selection.pin if selection.pin not in ("default", model)
+                                                             else None)
             request = replace(request, model=model)
         try:
             argv = self.build_command(replace(request, binary_path=discovery.binary_path))
@@ -562,6 +615,13 @@ class OpenCodeAdapter(BaseAdapter):
         except _LaunchDenied as exc:
             return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
         result = self.parse_output(proc, stderr_diagnostic=stderr)
+        if discovery.free_models:
+            metadata = {**result.raw_metadata, "opencode_model": request.model}
+            if fallback_from is not None:
+                metadata["opencode_fallback_from"] = fallback_from
+            if explicit or selection.previous_model is not None or len(discovery.free_models) < 2:
+                metadata.pop("opencode_retryable_model_error", None)
+            result = replace(result, raw_metadata=metadata)
         if result.ok and on_output_chunk is not None and result.output_text:
             on_output_chunk("stdout", result.output_text)
         return result

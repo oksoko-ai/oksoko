@@ -234,6 +234,25 @@ export function agentReason(reason, fallback = "") {
   return reason && hasTranslation(key) ? t(key) : fallback;
 }
 
+function opencodeModelControl(ctx, status, error) {
+  const models = status.free_models;
+  const select = h("select", null, h("option", {value: "default"}, t("opencodeAutoModel")),
+    status.pin !== "default" && !status.pin_available
+      && h("option", {value: status.pin, disabled: true}, status.pin),
+    models.map(model => h("option", {value: model}, model)));
+  select.value = status.pin;
+  const save = button(t("opencodeSaveModel"), () => void run(save, error, async () => {
+    await post("/api/agents/opencode/models", {model: select.value});
+    await ctx.refresh();
+  }), {disabled: true});
+  select.addEventListener("change", () => { save.disabled = select.value === status.pin; });
+  return h("div", null,
+    h("div", {class: "row"}, h("label", null, t("opencodeFreeModel"), " ", select), save),
+    !status.free_available && h("p", {class: "muted"}, t("opencodeNoFreeModels")),
+    status.pin !== "default" && !status.pin_available
+      && h("p", {class: "muted"}, t("opencodePinUnavailable")));
+}
+
 function agentCard(ctx, agent, verificationMessages) {
   const [status, tone] = agentStatus(agent);
   const error = errorBox();
@@ -380,6 +399,8 @@ function agentCard(ctx, agent, verificationMessages) {
         locale.mode === "expert" && agent.reason && h("small", {class: "muted wrap"}, agent.reason)),
       hasQuota && quotaRing(remaining, ringTone, t(lastReading ? "quotaLastReading" : "quota"))),
     extra,
+    agent.opencode_models && (status !== "missing" || agent.opencode_models.pin !== "default")
+      && opencodeModelControl(ctx, agent.opencode_models, error),
     verification, error,
     h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"},
       action, reverify, configure, paused && toggle,

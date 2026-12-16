@@ -19,6 +19,7 @@ from oksoko.auth_profiles import AuthProfileError, parse_auth_profiles
 from oksoko.fleets import parse_fleet_members, parse_fleets, validate_fleet_name
 from oksoko.free_tier import free_tier_endpoint, protect_credential_env
 from oksoko.models import MAX_SQLITE_INTEGER, RoutingPolicy, validate_worker_limit
+from oksoko.opencode_models import validate_model_pin
 from oksoko.platform import PlatformAdapter, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_secrets, validate_option_operand
 from oksoko.state_ownership import ensure_roots, inspect_roots, runtime_guard
@@ -255,8 +256,10 @@ class GlobalConfig:
     registered_plugins: dict[str, dict[str, Any]] = field(default_factory=dict)
     hard_quota_threshold_pct: float | None = None
     fleets: dict[str, list[str]] = field(default_factory=dict)
+    opencode_model: str = "default"
 
     def __post_init__(self) -> None:
+        validate_model_pin(self.opencode_model)
         threshold = self.hard_quota_threshold_pct
         if threshold is not None:
             if type(threshold) not in (int, float) or not 0 <= threshold <= 100:
@@ -469,6 +472,7 @@ class GlobalConfig:
                 data, "route_named_accounts", defaults.route_named_accounts
             ),
             agy_model=agy_model,
+            opencode_model=data.get("opencode_model", defaults.opencode_model),
             max_parallel_workers=data.get("max_parallel_workers", defaults.max_parallel_workers),
             max_parallel_workers_per_pool=data.get(
                 "max_parallel_workers_per_pool", defaults.max_parallel_workers_per_pool

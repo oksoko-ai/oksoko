@@ -33,7 +33,7 @@ class InstallPlanTests(unittest.TestCase):
             "provider": "opencode", "method": "homebrew", "package": "opencode", "publisher": "Anomaly",
             "command": "brew install opencode", "url": INSTALL_PAGES["opencode"],
         })
-        self.assertEqual(install_plan("opencode", platform="linux", brew_available=True)["method"], "manual")
+        self.assertEqual(install_plan("opencode", platform="linux", npm_available=False)["method"], "manual")
 
     def test_npm_and_uv_plans_use_platform_executable_names(self):
         for host, npm, uv in (("linux", "npm", "uv"), ("win32", "npm.cmd", "uv.exe")):
@@ -74,6 +74,7 @@ class ProviderInstallerTests(unittest.TestCase):
             ("qwen", "win32", "npm", r"C:\test path\npm.cmd", ["install", "-g", "@qwen-code/qwen-code"]),
             ("aider", "win32", "uv", r"C:\test path\uv.exe", ["tool", "install", "--force", "aider-chat"]),
             ("opencode", "darwin", "brew", "/test path/brew", ["install", "opencode"]),
+            ("opencode", "linux", "npm", "/test path/npm", ["install", "-g", "opencode-ai"]),
         ):
             with self.subTest(provider=provider):
                 runner = Mock(return_value=subprocess.CompletedProcess([], 0, "token=fixture-secret\nDone", ""))
