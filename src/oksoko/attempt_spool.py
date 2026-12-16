@@ -231,6 +231,8 @@ def inspect_attempt_spool(
     if not isinstance(receipt, dict):
         return SpoolInspection("invalid", reason="exit_receipt_not_object")
 
+    if "write_failed" in receipt and receipt.get("write_failed") is not False:
+        return SpoolInspection("invalid", reason="spool_write_failed")
     if receipt.get("oversized") is True:
         return SpoolInspection("oversized", reason="spool_marked_oversized")
     if receipt.get("attempt_id") != attempt_id:

@@ -218,6 +218,38 @@ class DurableSpoolRunnerTests(unittest.TestCase):
                     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                     self.assertIs(receipt["write_failed"], True)
 
+    def test_invalid_receipt_flags_or_missing_digest_mark_output_incomplete(self) -> None:
+        receipt = {
+            "oversized": False,
+            "stdout_oversized": False,
+            "stderr_oversized": False,
+            "write_failed": False,
+            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+        with_stdout_digest = {**receipt, "stdout_sha256": hashlib.sha256(b"output").hexdigest()}
+        cases = {
+            "null_oversized": {**with_stdout_digest, "oversized": None},
+            "zero_write_failed": {**with_stdout_digest, "write_failed": 0},
+            "missing_stdout_sha256": receipt,
+        }
+        for case, invalid_receipt in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                spool = prepare_attempt_spool(root, "att-invalid-1", "tsk-invalid-1", fencing_token=5)
+                runner = ProcessRunner(root / "logs", create=True)
+                with mock.patch(
+                    "oksoko.runner._read_private_bounded",
+                    return_value=(json.dumps(invalid_receipt).encode("utf-8"), None),
+                ):
+                    res = runner.run(
+                        [sys.executable, "-c", "print('output', end='')"],
+                        cwd=root,
+                        timeout_seconds=30,
+                        spool=spool,
+                    )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIs(res.output_incomplete, True)
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "real Linux <boot_id>:<starttime> test")
     def test_real_start_gate_receipt_matches_linux_process_start_id_in_reconcile(self) -> None:
         """Round 1 P1 #1 & P1 #2: real _START_GATE receipt matches store process_start_id and survives until commit."""
@@ -382,6 +414,25 @@ class OrphanSpoolReconciliationTests(unittest.TestCase):
             updated_task = store.get_task(task.task_id)
             assert updated_task is not None
             self.assertEqual(updated_task.status, TaskStatus.NEEDS_REVIEW)
+
+    def test_inspect_rejects_non_false_write_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, lease, task, att_id, spool = self._setup_orphaned_attempt(
+                root, attempt_id="att-write-failed-1", secret_stdout="output",
+            )
+            receipt_path = spool.spool_dir / "exit.json"
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            for write_failed in (True, 0):
+                with self.subTest(write_failed=write_failed):
+                    receipt["write_failed"] = write_failed
+                    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+                    insp = inspect_attempt_spool(
+                        root, att_id, expected_task_id=task.task_id,
+                        expected_fencing_token=lease.fencing_token, expected_pgid=424242,
+                    )
+                    self.assertEqual(insp.status, "invalid")
+                    self.assertEqual(insp.reason, "spool_write_failed")
 
     @unittest.skipUnless(os.name == "posix", "symlink test requires POSIX")
     def test_inspect_rejects_symlink_spool_file(self) -> None:

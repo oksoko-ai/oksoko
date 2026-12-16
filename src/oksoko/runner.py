@@ -260,6 +260,8 @@ os.close(ack)
 rc = agent.wait()
 for pt in pump_threads:
     pt.join(timeout=15)
+if any(pt.is_alive() for pt in pump_threads):
+    write_failed_flag[0] = True
 if spool_cfg and spool_cfg.get("spool_dir"):
     try:
         out_len, out_sha = pump_results.get("stdout", (0, None))
@@ -1103,9 +1105,18 @@ class ProcessRunner:
                     receipt, error = _read_private_bounded(active_spool.spool_dir / "exit.json", MAX_RECEIPT_BYTES)
                     if error is None and receipt is not None:
                         rec_data = json.loads(receipt.decode("utf-8"))
-                        if isinstance(rec_data, dict) and not any(
-                            rec_data.get(flag, True)
-                            for flag in ("oversized", "stdout_oversized", "stderr_oversized", "write_failed")
+                        if (
+                            isinstance(rec_data, dict)
+                            and all(
+                                rec_data.get(flag) is False
+                                for flag in ("oversized", "stdout_oversized", "stderr_oversized", "write_failed")
+                            )
+                            and all(
+                                isinstance(digest, str)
+                                and len(digest) == 64
+                                and all(c in "0123456789abcdef" for c in digest)
+                                for digest in (rec_data.get("stdout_sha256"), rec_data.get("stderr_sha256"))
+                            )
                         ):
                             spool_incomplete = False
                 except (OSError, ValueError, RecursionError):

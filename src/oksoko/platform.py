@@ -192,11 +192,11 @@ if spool_cfg and spool_cfg.get("spool_dir"):
             try:
                 os.fsync(file_fd)
             except OSError:
-                pass
+                write_failed_flag[0] = True
             try:
                 os.close(file_fd)
             except OSError:
-                pass
+                write_failed_flag[0] = True
             pump_results[key] = (total, None if oversized_by_stream[key] else h.hexdigest())
 
     t_o = threading.Thread(target=_pump, args=(out_r, out_fd, "stdout"), daemon=True)
@@ -290,6 +290,8 @@ while group_has_members():
 
 for pt in pump_threads:
     pt.join(timeout=15)
+if any(pt.is_alive() for pt in pump_threads):
+    write_failed_flag[0] = True
 
 exit_code = rc if rc >= 0 else 128 - rc
 if spool_cfg and spool_cfg.get("spool_dir"):
