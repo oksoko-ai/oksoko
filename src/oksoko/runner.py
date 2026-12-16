@@ -451,12 +451,18 @@ class ProcessRunner:
     def __init__(
         self, logs_dir: Path, max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES, *, create: bool = True,
         os_readonly_sandbox: bool = False,
+        sandbox_writable_tmpfs: bool = False,
+        sandbox_unshare_net: bool = False,
+        sandbox_tmpfs_bytes: int = 256 * 1024 * 1024,
     ) -> None:
         self.logs_dir = logs_dir
         if create:
             self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.max_output_bytes = max_output_bytes
         self.os_readonly_sandbox = os_readonly_sandbox
+        self.sandbox_writable_tmpfs = sandbox_writable_tmpfs
+        self.sandbox_unshare_net = sandbox_unshare_net
+        self.sandbox_tmpfs_bytes = max(16 * 1024 * 1024, int(sandbox_tmpfs_bytes))
 
     @staticmethod
     def verify_readonly_sandbox() -> str:
@@ -515,11 +521,23 @@ class ProcessRunner:
         if self.os_readonly_sandbox:
             if pass_fds:
                 raise PlatformUnsupportedError("OS read-only sandbox cannot inherit adapter file descriptors")
-            safe_argv = [
+            bwrap_argv = [
                 self.verify_readonly_sandbox(), "--die-with-parent", "--unshare-user", "--unshare-pid",
                 "--cap-drop", "ALL", "--ro-bind", "/", "/", "--proc", "/proc", "--dev", "/dev",
-                "--chdir", str(cwd.resolve(strict=True)), "--", *safe_argv,
             ]
+            if self.sandbox_unshare_net:
+                bwrap_argv.append("--unshare-net")
+            resolved_cwd = cwd.resolve(strict=True)
+            if self.sandbox_writable_tmpfs:
+                bwrap_argv.extend([
+                    "--perms", "0700", "--size", str(self.sandbox_tmpfs_bytes),
+                    "--tmpfs", "/tmp", "--setenv", "TMPDIR", "/tmp",
+                ])
+                env["TMPDIR"] = "/tmp"
+                if resolved_cwd != Path("/tmp") and Path("/tmp") in resolved_cwd.parents:
+                    bwrap_argv.extend(["--ro-bind", str(resolved_cwd), str(resolved_cwd)])
+            bwrap_argv.extend(["--chdir", str(resolved_cwd), "--", *safe_argv])
+            safe_argv = bwrap_argv
         windows = isinstance(plat, WindowsPlatform)
         if windows:
             if pass_fds:

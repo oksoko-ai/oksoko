@@ -1,6 +1,6 @@
 # Oksoko Usage Guide
 
-## Checking results in v0.7.2
+## Checking results in v0.7.3
 
 ```bash
 oksoko task-status TASK_ID
@@ -8,11 +8,28 @@ oksoko council status COUNCIL_ID --strict --json
 oksoko council show COUNCIL_ID
 oksoko council retry COUNCIL_ID
 oksoko quota history COUNCIL_ID
+oksoko verify-readonly --check-tempdir --provider codex --json
+oksoko verify-readonly --path . --pythonpath src:tests --receipt /tmp/verify.json -- python3 -B -m unittest discover -s tests -v
 ```
 
 Use the actual `tsk-…` identifier or the original idempotency key in the registered project. For a council, inspect `outcome` to distinguish execution, requested and reporting members, evidence delivery, decisions and audit. Default command exit codes still describe execution. For example, a completed run with unresolved decisions returns 0, a stopped run returns 1, and `--strict` on an otherwise successful but incomplete result returns 3. A fix awaiting review still needs owner approval. A retry can leave synthesis stale.
 
 Large frozen reports travel in indexed, digest-bound parts. A reviewer must evaluate the supplied part. Missing evaluation, changed input or an uncertain launch can require manual review. Treat dissent and changed opinions as review records. Only a valid source-qualified chair disposition can authorize inclusion in a proposed fix. For a changed project directory, confirm the original path and restore the expected folder or separately register a new reviewed copy. Global diagnostics do not rebind it.
+
+### Round 2 `DISSENT` and `CHANGED` JSON format
+
+During Round 2 cross-review, state disagreements or revised conclusions as single-line JSON objects referencing **Round 1 report IDs** (such as `"r1-2"` from the frozen Round 1 index, not inner finding IDs like `"r1-2:F-01"`):
+
+```json
+{"type":"DISSENT","sources":["r1-2"],"rationale":"The retry path already preserves completed Round 2 evaluations when --retry-held is not passed."}
+{"type":"CHANGED","sources":["r1-1","r1-3"],"rationale":"Verified the race condition in runner.py; upgrading my initial severity assessment from P2 to P1."}
+```
+
+When a frozen Round 1 report is delivered in byte-bounded parts, include the required `ROUND_2_EVALUATION` JSON line matching the exact `part` and `sha256` from the prompt with your substantive `rationale`. Legacy single-line `DISSENT r1-2: explanation` and `CHANGED r1-2: explanation` records remain supported for unpartitioned Round 2 packets.
+
+### Isolated read-only verification for independent audits (`TD-02`)
+
+Because provider read-only sandboxes (`claude --permission-mode plan`, `codex -s read-only`) independently block writing to temporary directories during `unittest` runs, use `oksoko verify-readonly` instead of loosening provider permissions. On Linux, Oksoko runs the command under `bwrap` with `--ro-bind / /`, `--unshare-net`, and a private `0700` RAM-backed `--tmpfs /tmp`; on other platforms it uses a private `0700` `TMPDIR` and fails closed if pre/post source tree SHA-256 digests differ. Pass `--check-tempdir` to pre-check temporary-directory capability before starting an audit.
 
 ## 1. Diagnostics & Discovery
 

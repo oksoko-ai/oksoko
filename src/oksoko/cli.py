@@ -298,6 +298,20 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_restore_backups.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_doctor = sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
     p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_verify_ro = sub.add_parser(
+        "verify-readonly",
+        help="Run an offline verification command read-only with an isolated 0700 temp dir and JSON receipt",
+    )
+    p_verify_ro.add_argument("--path", type=Path, default=Path("."), help="Target repository directory (default: .)")
+    p_verify_ro.add_argument("--timeout", type=float, default=600.0, help="Command timeout in seconds (default: 600)")
+    p_verify_ro.add_argument("--receipt", type=Path, default=None, help="Optional path to save the tamper-evident JSON receipt")
+    p_verify_ro.add_argument("--allow-network", action="store_true", default=False, help="Disable --unshare-net on Linux bwrap")
+    p_verify_ro.add_argument("--pythonpath", default=None, help="Optional PYTHONPATH value (e.g. src:tests) to pass into the sanitized test environment")
+    p_verify_ro.add_argument("--check-tempdir", action="store_true", default=False, help="Run the representative tempfile.TemporaryDirectory() auditor capability pre-check")
+    p_verify_ro.add_argument("--provider", default=None, help="Optional provider profile name to include sandbox policy guidance in --check-tempdir")
+    p_verify_ro.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    p_verify_ro.add_argument("verify_argv", nargs=argparse.REMAINDER, help="Command to run after '--'")
     p_setup = sub.add_parser("setup", help="Inspect local setup")
     setup = p_setup.add_subparsers(dest="setup_action", required=True)
     setup.add_parser("check", help="Check the host and discover local provider clients offline")
@@ -997,6 +1011,53 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return _worker_report_command(args, engine.paths if engine is not None else resolve_paths())
         if has_managed_worker_marker():
             raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "verify-readonly":
+            from oksoko.verify_readonly import check_auditor_tempdir_capability, run_readonly_verification
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            if args.check_tempdir:
+                probe = check_auditor_tempdir_capability(
+                    cwd=args.path,
+                    logs_dir=paths.logs_dir,
+                    allow_network=args.allow_network,
+                    timeout_seconds=min(args.timeout, 60.0),
+                    provider=args.provider,
+                )
+                if args.json:
+                    print(json.dumps(probe, indent=2, ensure_ascii=False))
+                else:
+                    print(f"direct_tempdir_tests={probe['direct_tempdir_tests']} isolation={probe['isolation_mode']} tmp_parent_mode={probe['tmp_parent_mode']}")
+                    print(probe["detail"])
+                    if "provider_policy" in probe:
+                        pp = probe["provider_policy"]
+                        print(f"provider={pp['provider']} policy={pp['direct_tempdir_tests']} recommended={pp['recommended_mechanism']}")
+                return 0 if probe["ok"] else 1
+            cmd_argv = list(args.verify_argv or [])
+            if cmd_argv and cmd_argv[0] == "--":
+                cmd_argv = cmd_argv[1:]
+            if not cmd_argv:
+                parser.error("verify-readonly requires --check-tempdir or a command after '--'")
+            env_overrides = {"PYTHONPATH": args.pythonpath} if args.pythonpath else None
+            receipt = run_readonly_verification(
+                repo_path=args.path,
+                argv=cmd_argv,
+                logs_dir=paths.logs_dir,
+                timeout_seconds=args.timeout,
+                allow_network=args.allow_network,
+                receipt_path=args.receipt,
+                env_overrides=env_overrides,
+            )
+            if args.json:
+                print(json.dumps(receipt, indent=2, ensure_ascii=False))
+            else:
+                print(
+                    f"verify-readonly ok={receipt['ok']} exit={receipt['exit_code']} "
+                    f"isolation={receipt['isolation_mode']} integrity={receipt['source_integrity_ok']} "
+                    f"receipt_sha256={receipt['receipt_sha256']}"
+                )
+            if not receipt["source_integrity_ok"]:
+                return 2
+            return 0 if receipt["ok"] else (receipt["exit_code"] or 1)
         if args.command == "try":
             from oksoko.demo import DEMO_NOTICE, DemoError, demo_error, run_demo
 

@@ -2,7 +2,7 @@
 
 > Bu sayfa [İngilizce aslının](../../../docs/USAGE.md) çevirisidir. Fark olursa İngilizcesi geçerlidir.
 
-## v0.7.2 sonuç denetimi
+## v0.7.3 sonuç denetimi
 
 ```bash
 oksoko task-status TASK_ID
@@ -10,11 +10,28 @@ oksoko council status COUNCIL_ID --strict --json
 oksoko council show COUNCIL_ID
 oksoko council retry COUNCIL_ID
 oksoko quota history COUNCIL_ID
+oksoko verify-readonly --check-tempdir --provider codex --json
+oksoko verify-readonly --path . --pythonpath src:tests --receipt /tmp/verify.json -- python3 -B -m unittest discover -s tests -v
 ```
 
 Kayıtlı projede gerçek `tsk-…` kimliğini veya ilk isteğin tekrarsızlık anahtarını kullanın. Konsülde `outcome` alanı çalışmayı, istenen ve rapor veren üyeleri, kanıt teslimini, kararları ve denetimi ayrı gösterir. Varsayılan çıkış kodları komutun çalışmasını bildirir. Örneğin çözülmemiş kararlarla tamamlanan koşu 0, duran koşu 1 döner. `--strict` diğer koşullarda başarılı sayılan eksik sonuç için 3 döner. İncelemedeki düzeltme hâlâ sahibinin onayını gerektirir. Tekrar denemesi sentezi geçersiz kılabilir.
 
 Büyük raporlar dondurulup dizin ve içerik özetiyle parçalara ayrılır. İncelemeci kendisine verilen parçayı değerlendirmelidir. Eksik değerlendirme, değişen girdi veya belirsiz başlatma elle inceleme gerektirebilir. İtirazlar ve görüş değişiklikleri inceleme kayıtlarıdır. Önerilen düzeltmeye dahil etmek için kaynağa bağlı geçerli bir başkan kararı gerekir. Dizin kimliği değişirse özgün yolu doğrulayıp beklenen klasörü geri getirin veya incelenmiş yeni kopyayı ayrı kaydedin. Global tanılama kaydı yeniden bağlamaz.
+
+### 2. Tur `DISSENT` ve `CHANGED` JSON biçimi
+
+2. tur çapraz incelemesinde itirazlarınızı veya değişen görüşlerinizi tek satırlık JSON nesneleri olarak yazın. `sources` listesinde iç bulgu kimliği (`"r1-2:F-01"`) değil, dondurulmuş 1. tur dizinindeki **rapor kimliğini** (`"r1-2"`) kullanın:
+
+```json
+{"type":"DISSENT","sources":["r1-2"],"rationale":"--retry-held verilmediğinde tamamlanmış 2. tur değerlendirmeleri zaten korunuyor."}
+{"type":"CHANGED","sources":["r1-1","r1-3"],"rationale":"runner.py yarış koşulu doğrulandı; başlangıç önceliğimi P2'den P1'e yükseltiyorum."}
+```
+
+Dondurulmuş 1. tur raporu parçalı teslim edildiğinde, istemdeki tam `part` ve `sha256` değerlerini koruyup kendi gerekçenizle `ROUND_2_EVALUATION` JSON satırını ekleyin. Parçalanmamış 2. tur paketlerinde eski `DISSENT r1-2: açıklama` ve `CHANGED r1-2: açıklama` satırları da desteklenmeye devam eder.
+
+### Bağımsız denetimler için izole salt-okunur doğrulama (`TD-02`)
+
+Sağlayıcıların salt-okunur kum havuzları (`claude --permission-mode plan`, `codex -s read-only`) `unittest` sırasında geçici dizin yazımını kendi politikalarıyla engellediği için sağlayıcı izinlerini gevşetmek yerine `oksoko verify-readonly` kullanın. Linux'ta Oksoko komutu `bwrap` içinde `--ro-bind / /`, `--unshare-net` ve özel `0700` RAM-tabanlı `--tmpfs /tmp` ile çalıştırır; diğer platformlarda özel `0700` `TMPDIR` kullanır ve çalışma öncesi/sonrası kaynak ağaç SHA-256 özeti değişirse fail-closed hata verir. Denetim öncesinde geçici dizin yeteneğini sınamak için `--check-tempdir` kullanın.
 
 ## 1. Tanılama ve keşif
 
