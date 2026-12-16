@@ -118,6 +118,8 @@ class DurableSpoolRunnerTests(unittest.TestCase):
                 preserve_spool=True,
             )
             self.assertEqual(res.returncode, 0)
+            # Live bounded disk write: stdout.log on disk must never exceed max_spool_bytes.
+            self.assertLessEqual((spool.spool_dir / "stdout.log").stat().st_size, 256)
             receipt = json.loads((spool.spool_dir / "exit.json").read_text(encoding="utf-8"))
             self.assertTrue(receipt["oversized"])
             self.assertIsNone(receipt["stdout_sha256"])
@@ -130,6 +132,7 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             self.assertIsNone(insp.recovered)
 
             # Even if exit.json claims oversized=False, fstat cap rejects oversized stdout.log before hashing.
+            (spool.spool_dir / "stdout.log").write_bytes(b"B" * 512)
             receipt["oversized"] = False
             receipt["stdout_sha256"] = "0" * 64
             receipt["stderr_sha256"] = hashlib.sha256(b"").hexdigest()
@@ -140,6 +143,70 @@ class DurableSpoolRunnerTests(unittest.TestCase):
             )
             self.assertEqual(insp2.status, "oversized")
             self.assertIsNone(insp2.recovered)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "real Linux <boot_id>:<starttime> test")
+    def test_real_start_gate_receipt_matches_linux_process_start_id_in_reconcile(self) -> None:
+        """Round 1 P1 #1 & P1 #2: real _START_GATE receipt matches store process_start_id and survives until commit."""
+        from oksoko.platform import get_platform
+        from oksoko.runner import attempt_spool_context
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            store = StateStore(root / "oksoko.db")
+            proj_dir = root / "proj"
+            proj_dir.mkdir()
+            project = store.register_project(proj_dir, allowed_providers=["claude"])
+            session = store.create_director_session(project.project_id, "claude", Mode.SOLO, pid=999999)
+            lease = store.get_lease(project.project_id)
+            assert lease is not None
+            task, _ = store.create_task(
+                project_id=project.project_id,
+                session_id=lease.session_id,
+                director_provider="claude",
+                assigned_provider="claude",
+                role=Role.DIRECTOR,
+                mode=Mode.SOLO,
+                description="real gate test",
+                permission_scope=PermissionScope.READ_ONLY,
+                working_dir=str(proj_dir),
+            )
+            with store.transaction() as tx:
+                tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (task.task_id,))
+            att_id = store.record_attempt_start(task.task_id, lease.session_id, "claude", 1, None)
+            spool = prepare_attempt_spool(root, att_id, task.task_id, lease.fencing_token)
+            runner = ProcessRunner(root / "logs", create=True)
+
+            def on_start(pid: int):
+                store.update_attempt_pid(att_id, pid, pgid=pid)
+                start_id = get_platform().process_start_id(pid)
+                with store.transaction() as tx:
+                    tx.execute(
+                        "UPDATE attempts SET launch_authorized = 1, launch_acknowledged = 1, "
+                        "process_start_id = ? WHERE attempt_id = ?",
+                        (start_id, att_id),
+                    )
+                return None
+
+            with attempt_spool_context(spool, preserve_spool=True):
+                res = runner.run(
+                    [sys.executable, "-c", "import sys; sys.stdout.write('real_gate_output_ok')"],
+                    cwd=root,
+                    timeout_seconds=30,
+                    on_start=on_start,
+                )
+            self.assertEqual(res.returncode, 0)
+            # Spool MUST still exist after runner.run() returns (before record_attempt_finish commits).
+            self.assertTrue((spool.spool_dir / "exit.json").exists())
+
+            # Simulate supervisor crash before record_attempt_finish(): reconcile must recover using real start_id!
+            recovered = store.reconcile_stale_leases(pid_alive_fn=lambda _pid: False, project_id=project.project_id)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0].get("recovered_attempts"), [att_id])
+            updated = store.get_task(task.task_id)
+            assert updated is not None
+            self.assertEqual(updated.status, TaskStatus.NEEDS_REVIEW)
+            self.assertIn("real_gate_output_ok", updated.result_summary or "")
 
 
 class OrphanSpoolReconciliationTests(unittest.TestCase):
@@ -323,6 +390,13 @@ class V073FieldFixesTests(unittest.TestCase):
             with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(2, "", "")) as m:
                 rc, data = AgyAdapter._probe(ctx, "usage")
                 self.assertEqual(rc, 2)
+                self.assertEqual(data, {})
+                self.assertEqual(m.call_count, 1)
+
+            # 5) Unknown non-zero failure (not in transient allowlist) -> 0 retries, fail-closed.
+            with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(1, "", "unexpected permanent error")) as m:
+                rc, data = AgyAdapter._probe(ctx, "usage")
+                self.assertEqual(rc, 1)
                 self.assertEqual(data, {})
                 self.assertEqual(m.call_count, 1)
 

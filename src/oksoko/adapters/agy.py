@@ -115,16 +115,23 @@ class AgyAdapter(BaseAdapter):
     _EXPLICIT_AUTH_ERROR_RE = re.compile(
         r"(?i)\b(?:not signed in|sign in|login required|unauthenticated|auth_required|invalid_grant|unauthorized|401|403)\b"
     )
+    _TRANSIENT_ERROR_RE = re.compile(
+        r"(?i)(?:timed?\s*out|connection\s+(?:reset|refused|aborted)|temporarily\s+unavailable|broken\s+pipe|econnreset|epipe|try\s+again)"
+    )
 
     @classmethod
     def _is_transient_probe_failure(cls, rc: int, stdout: str, stderr: str) -> bool:
-        """True only for transient IPC/timeout/parse hiccups; never masks paid_api (rc=2) or explicit auth failures."""
+        """Allowlist strictly transient probe/IPC failures; never retry paid_api (rc=2), auth errors, or unknown failures."""
         if rc == 2:
             return False
         combined = f"{stdout}\n{stderr}"
         if cls._EXPLICIT_AUTH_ERROR_RE.search(combined):
             return False
-        return True
+        if rc == -1:
+            return True
+        if rc == 0 and not stdout.strip():
+            return True
+        return cls._TRANSIENT_ERROR_RE.search(combined) is not None
 
     @classmethod
     def _probe(cls, context: NativeContext, command: str) -> tuple[int, dict[str, Any]]:

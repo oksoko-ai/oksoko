@@ -28,13 +28,13 @@ OUTPUT_TRUNCATION_MARKER = "\n...[output truncated by Oksoko]\n"
 
 _terminal_report: ContextVar[dict[str, Any] | None] = ContextVar("terminal_report", default=None)
 _process_evidence: ContextVar[list[ProcessResult] | None] = ContextVar("process_evidence", default=None)
-_attempt_spool: ContextVar[Any | None] = ContextVar("attempt_spool", default=None)
+_attempt_spool: ContextVar[tuple[Any, bool] | None] = ContextVar("attempt_spool", default=None)
 
 
 @contextmanager
-def attempt_spool_context(spool):
+def attempt_spool_context(spool, *, preserve_spool: bool = True):
     """Bind a per-attempt SpoolConfig to ProcessRunner.run without replacing engine.runner."""
-    token = _attempt_spool.set(spool)
+    token = _attempt_spool.set((spool, preserve_spool) if spool is not None else None)
     try:
         yield
     finally:
@@ -188,6 +188,7 @@ import msvcrt
 import os
 import subprocess
 import sys
+import threading
 
 gate = msvcrt.open_osfhandle(int(sys.argv[1]), os.O_RDONLY | os.O_BINARY)
 ack = msvcrt.open_osfhandle(int(sys.argv[2]), os.O_WRONLY | os.O_BINARY)
@@ -202,55 +203,57 @@ cmd_args = sys.argv[3:]
 if len(cmd_args) >= 2 and cmd_args[0] == "--spool-json":
     spool_cfg = json.loads(cmd_args[1])
     cmd_args = cmd_args[2:]
-out_fh = err_fh = None
-stdout_path = stderr_path = None
 popen_kwargs = {"shell": False}
+pump_threads = []
+pump_results = {}
+oversized_flag = [False]
 if spool_cfg and spool_cfg.get("spool_dir"):
-    stdout_path = os.path.join(spool_cfg["spool_dir"], "stdout.log")
-    stderr_path = os.path.join(spool_cfg["spool_dir"], "stderr.log")
-    out_fh = open(stdout_path, "wb")
-    err_fh = open(stderr_path, "wb")
-    popen_kwargs["stdout"] = out_fh
-    popen_kwargs["stderr"] = err_fh
-try:
-    agent = subprocess.Popen(cmd_args, **popen_kwargs)
-except BaseException:
-    if out_fh is not None:
-        out_fh.close()
-    if err_fh is not None:
-        err_fh.close()
-    raise
+    popen_kwargs["stdout"] = subprocess.PIPE
+    popen_kwargs["stderr"] = subprocess.PIPE
+agent = subprocess.Popen(cmd_args, **popen_kwargs)
+if spool_cfg and spool_cfg.get("spool_dir"):
+    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
+    spool_dir = spool_cfg["spool_dir"]
+    def _pump(pipe, fpath, key):
+        h = hashlib.sha256()
+        total = 0
+        try:
+            with open(fpath, "wb") as out_fh:
+                while True:
+                    blk = pipe.read(65536)
+                    if not blk:
+                        break
+                    total += len(blk)
+                    if not oversized_flag[0]:
+                        if total > max_bytes:
+                            oversized_flag[0] = True
+                        else:
+                            h.update(blk)
+                            out_fh.write(blk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        except OSError:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+            pump_results[key] = (total, None if oversized_flag[0] else h.hexdigest())
+    t_o = threading.Thread(target=_pump, args=(agent.stdout, os.path.join(spool_dir, "stdout.log"), "stdout"), daemon=True)
+    t_e = threading.Thread(target=_pump, args=(agent.stderr, os.path.join(spool_dir, "stderr.log"), "stderr"), daemon=True)
+    t_o.start()
+    t_e.start()
+    pump_threads.extend((t_o, t_e))
 os.write(ack, b"1")
 os.close(ack)
 rc = agent.wait()
-if out_fh is not None:
-    out_fh.close()
-if err_fh is not None:
-    err_fh.close()
-if spool_cfg and stdout_path and stderr_path:
-    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
-    oversized_flag = [False]
-    def _hash_file(fpath):
-        st = os.stat(fpath)
-        if st.st_size > max_bytes:
-            oversized_flag[0] = True
-            return st.st_size, None
-        h = hashlib.sha256()
-        total = 0
-        with open(fpath, "rb") as fh:
-            while True:
-                blk = fh.read(65536)
-                if not blk:
-                    break
-                total += len(blk)
-                if total > max_bytes:
-                    oversized_flag[0] = True
-                    return total, None
-                h.update(blk)
-        return total, h.hexdigest()
+for pt in pump_threads:
+    pt.join(timeout=5)
+if spool_cfg and spool_cfg.get("spool_dir"):
     try:
-        out_len, out_sha = _hash_file(stdout_path)
-        err_len, err_sha = _hash_file(stderr_path)
+        out_len, out_sha = pump_results.get("stdout", (0, None))
+        err_len, err_sha = pump_results.get("stderr", (0, None))
         oversized = oversized_flag[0]
         leader = os.getpid()
         receipt = {
@@ -537,48 +540,77 @@ class _StartupTimeout(TimeoutError):
 
 
 class _SpoolTailStream:
-    """File-like tail reader that drains completely to EOF after done_event is set."""
+    """Thread-safe file-like tail reader that drains completely to EOF after done_event is set."""
 
     def __init__(self, path: Path, done_event: threading.Event, poll_seconds: float = 0.02) -> None:
         self._path = path
         self._done = done_event
         self._poll = poll_seconds
+        self._lock = threading.Lock()
         self._fh = None
         self._closed = False
 
     def _ensure_open(self) -> bool:
-        if self._fh is not None:
-            return True
-        if self._closed:
-            return False
-        try:
-            self._fh = open(self._path, "rb")
-            return True
-        except FileNotFoundError:
-            return False
+        with self._lock:
+            if self._fh is not None:
+                return True
+            if self._closed:
+                return False
+            flags = os.O_RDONLY
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            if hasattr(os, "O_NONBLOCK"):
+                flags |= os.O_NONBLOCK
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            try:
+                fd = os.open(self._path, flags)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return False
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    os.close(fd)
+                    return False
+                self._fh = os.fdopen(fd, "rb", closefd=True)
+                return True
+            except OSError:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                return False
 
     def read1(self, size: int = 8192) -> bytes:
-        while not self._closed:
+        while True:
+            with self._lock:
+                if self._closed:
+                    return b""
             if self._ensure_open():
-                data = self._fh.read(size)
+                with self._lock:
+                    if self._closed or self._fh is None:
+                        return b""
+                    data = self._fh.read(size)
                 if data:
                     return data
                 if self._done.is_set():
-                    # Process and gate have exited; perform one more read to guarantee final EOF drain.
-                    tail = self._fh.read(size)
-                    return tail
+                    with self._lock:
+                        if self._closed or self._fh is None:
+                            return b""
+                        return self._fh.read(size)
             elif self._done.is_set():
-                # Gate exited; try one final open in case the file appeared just before exit.
                 if self._ensure_open():
                     continue
                 return b""
             time.sleep(self._poll)
-        return b""
 
     def close(self) -> None:
-        self._closed = True
-        fh = self._fh
-        self._fh = None
+        with self._lock:
+            self._closed = True
+            fh = self._fh
+            self._fh = None
         if fh is not None:
             try:
                 fh.close()
@@ -712,7 +744,19 @@ class ProcessRunner:
                 evidence[:] = [result]
             return result
         gate_read = gate_write = ack_read = ack_write = None
-        active_spool = spool if spool is not None else (self.spool if self.spool is not None else _attempt_spool.get())
+        ctx_spool = _attempt_spool.get()
+        if spool is not None:
+            active_spool = spool
+            effective_preserve_spool = preserve_spool
+        elif self.spool is not None:
+            active_spool = self.spool
+            effective_preserve_spool = preserve_spool
+        elif ctx_spool is not None:
+            active_spool, ctx_preserve = ctx_spool
+            effective_preserve_spool = preserve_spool or ctx_preserve
+        else:
+            active_spool = None
+            effective_preserve_spool = preserve_spool
         spool_done = threading.Event() if active_spool is not None else None
         out_tail_stream = err_tail_stream = None
         command = safe_argv
@@ -777,7 +821,14 @@ class ProcessRunner:
                 _read_bounded(stream, limit, sink, name, callback, observe, stats, **kwargs)
             except Exception:
                 stats["read_failed"] = True
-                stream.close()
+            finally:
+                if isinstance(stream, _SpoolTailStream):
+                    stream.close()
+                elif stats.get("read_failed"):
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
 
         destination = _terminal_report.get()
         report = _TerminalReport(stdout_observer) if destination is not None and stdout_observer is not None else None
@@ -974,7 +1025,8 @@ class ProcessRunner:
                 spool_done.set()
             for reader in (t_out, t_err):
                 if reader.ident is not None:
-                    reader.join(timeout=5)
+                    reader.join(timeout=15)
+            readers_stopped = not any(r.is_alive() for r in (t_out, t_err))
             if out_tail_stream is not None:
                 out_tail_stream.close()
             if err_tail_stream is not None:
@@ -996,7 +1048,7 @@ class ProcessRunner:
                     proc.stdin.close()
                 except OSError:
                     pass
-            if active_spool is not None and completed_normally and not preserve_spool:
+            if active_spool is not None and completed_normally and not effective_preserve_spool and readers_stopped:
                 from oksoko.attempt_spool import cleanup_attempt_spool
 
                 cleanup_attempt_spool(active_spool.spool_dir)

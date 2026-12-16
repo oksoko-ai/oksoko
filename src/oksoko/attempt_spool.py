@@ -75,7 +75,9 @@ def _verify_private_dir(path: Path) -> None:
     info = plat.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
         raise ValueError(f"Unsafe spool directory: {path}")
-    if not isinstance(plat, WindowsPlatform):
+    if isinstance(plat, WindowsPlatform):
+        plat.verified_acl(path)
+    else:
         if not plat.is_owned_by_current_user(info) or (info.st_mode & 0o077):
             raise ValueError(f"Spool directory must be owner-only (0700): {path}")
 
@@ -94,21 +96,24 @@ def prepare_attempt_spool(
     if max_spool_bytes <= 0:
         raise ValueError("max_spool_bytes must be positive")
     root = base_dir / _SPOOLS_DIRNAME
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(root, 0o700)
-        except OSError:
-            pass
+    if not root.exists():
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Verify non-symlink directory BEFORE any chmod (never chmod a symlink).
+    info = get_platform().lstat(root)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"Unsafe spool root: {root}")
+    if os.name != "nt" and (info.st_mode & 0o077):
+        os.chmod(root, 0o700)
     _verify_private_dir(root)
 
     spool_dir = root / attempt_id
-    spool_dir.mkdir(mode=0o700, exist_ok=True)
-    if os.name != "nt":
-        try:
-            os.chmod(spool_dir, 0o700)
-        except OSError:
-            pass
+    if not spool_dir.exists():
+        spool_dir.mkdir(mode=0o700, exist_ok=True)
+    sinfo = get_platform().lstat(spool_dir)
+    if not stat.S_ISDIR(sinfo.st_mode) or stat.S_ISLNK(sinfo.st_mode):
+        raise ValueError(f"Unsafe spool directory: {spool_dir}")
+    if os.name != "nt" and (sinfo.st_mode & 0o077):
+        os.chmod(spool_dir, 0o700)
     _verify_private_dir(spool_dir)
     return SpoolConfig(
         spool_dir=spool_dir,
@@ -122,9 +127,24 @@ def prepare_attempt_spool(
 def _read_private_bounded(path: Path, max_bytes: int) -> tuple[bytes | None, str | None]:
     """Read a regular owner-only non-symlink file enforcing a hard byte cap before hashing."""
     plat = get_platform()
+    if isinstance(plat, WindowsPlatform):
+        try:
+            linfo = plat.lstat(path)
+        except FileNotFoundError:
+            return None, "missing"
+        except OSError:
+            return None, "invalid"
+        if not stat.S_ISREG(linfo.st_mode) or stat.S_ISLNK(linfo.st_mode):
+            return None, "invalid"
+        try:
+            plat.verified_acl(path)
+        except Exception:
+            return None, "invalid"
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
     try:
@@ -225,13 +245,9 @@ def inspect_attempt_spool(
     if type(rc) is not int:
         return SpoolInspection("invalid", reason="invalid_returncode")
     rec_start = receipt.get("process_start_id")
-    if (
-        expected_process_start_id
-        and isinstance(rec_start, str)
-        and rec_start
-        and rec_start != expected_process_start_id
-    ):
-        return SpoolInspection("invalid", reason="process_start_id_mismatch")
+    if expected_process_start_id:
+        if not isinstance(rec_start, str) or rec_start != expected_process_start_id:
+            return SpoolInspection("invalid", reason="process_start_id_mismatch")
 
     expected_stdout_sha = receipt.get("stdout_sha256")
     expected_stderr_sha = receipt.get("stderr_sha256")

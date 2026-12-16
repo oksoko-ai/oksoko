@@ -820,6 +820,8 @@ class StateStore:
                 conn.execute(_WORKER_REPORTS_SQL)
                 conn.execute(_QUOTA_HISTORY_SQL)
                 conn.execute(_QUOTA_HISTORY_INDEX_SQL)
+                self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
+                self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -2775,8 +2777,23 @@ class StateStore:
             finally:
                 conn.close()
             try:
+                from oksoko.attempt_spool import inspect_attempt_spool
+
                 for att in stray_atts:
                     self._stop_attempt_group(att, 0.5)
+                stray_recovered: dict[str, Any] = {}
+                for att in stray_atts:
+                    if att["launch_authorized"]:
+                        insp = inspect_attempt_spool(
+                            self.db_path.parent,
+                            att["attempt_id"],
+                            expected_task_id=att["task_id"],
+                            expected_fencing_token=None,
+                            expected_pgid=att["pgid"],
+                            expected_process_start_id=att["process_start_id"],
+                        )
+                        if insp.status == "recovered" and insp.recovered is not None:
+                            stray_recovered[att["attempt_id"]] = insp.recovered
                 with self.transaction() as tx:
                     row = tx.execute(
                         """
@@ -2790,19 +2807,67 @@ class StateStore:
                     if not row:
                         continue
                     self._stop_session_attempts_tx(tx, [row["session_id"]], verify_only=True)
-                    unstarted = self._unstarted_solo_write_tx(tx, row) and not tx.execute(
-                        "SELECT 1 FROM leases WHERE session_id = ? AND child_pid IS NOT NULL",
-                        (row["session_id"],),
-                    ).fetchone()
-                    is_risky = self._orphan_requires_review_tx(tx, row, unstarted)
-                    new_status = (TaskStatus.CANCELED.value if row["cancel_requested"] else
-                                  TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
-                    tx.execute(
-                        "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
-                        (new_status,
-                         "No agent started. This job is ready to resume." if unstarted and not row["cancel_requested"]
-                         else "Recovered orphaned task from closed session", now, row["task_id"]),
-                    )
+                    matched_rec = None
+                    if stray_recovered:
+                        for att in stray_atts:
+                            rec = stray_recovered.get(att["attempt_id"])
+                            if rec is not None and att["task_id"] == row["task_id"]:
+                                tx.execute(
+                                    "UPDATE attempts SET status = 'recovered', error_kind = 'process_error', "
+                                    "error_message = ?, finished_at = ?, exit_receipt_sha256 = ?, recovered_output = ? "
+                                    "WHERE attempt_id = ? AND status = 'running'",
+                                    (
+                                        f"Recovered orphaned attempt output (exit={rec.returncode}) from closed session",
+                                        rec.finished_at or now,
+                                        rec.receipt_sha256,
+                                        rec.redacted_stdout,
+                                        att["attempt_id"],
+                                    ),
+                                )
+                                matched_rec = rec
+                                self.append_event(
+                                    "recovery.orphan_output_recovered",
+                                    "oksoko.core",
+                                    {
+                                        "attempt_id": att["attempt_id"],
+                                        "task_id": row["task_id"],
+                                        "returncode": rec.returncode,
+                                        "receipt_sha256": rec.receipt_sha256,
+                                        "stdout_bytes": rec.stdout_bytes,
+                                        "stderr_bytes": rec.stderr_bytes,
+                                    },
+                                    project_id=row["project_id"],
+                                    session_id=row["session_id"],
+                                    task_id=row["task_id"],
+                                    conn=tx,
+                                )
+                    if matched_rec is not None and not row["cancel_requested"]:
+                        tx.execute(
+                            "UPDATE tasks SET status = ?, error_kind = 'process_error', "
+                            "error_message = ?, result_summary = COALESCE(NULLIF(result_summary, ''), ?), updated_at = ? "
+                            "WHERE task_id = ?",
+                            (
+                                TaskStatus.NEEDS_REVIEW.value,
+                                f"Recovered orphaned attempt output (exit={matched_rec.returncode}); operator review required.",
+                                matched_rec.redacted_stdout,
+                                now,
+                                row["task_id"],
+                            ),
+                        )
+                    else:
+                        unstarted = self._unstarted_solo_write_tx(tx, row) and not tx.execute(
+                            "SELECT 1 FROM leases WHERE session_id = ? AND child_pid IS NOT NULL",
+                            (row["session_id"],),
+                        ).fetchone()
+                        is_risky = self._orphan_requires_review_tx(tx, row, unstarted)
+                        new_status = (TaskStatus.CANCELED.value if row["cancel_requested"] else
+                                      TaskStatus.NEEDS_REVIEW.value if is_risky else TaskStatus.PENDING.value)
+                        tx.execute(
+                            "UPDATE tasks SET status = ?, error_kind = 'process_error', error_message = ?, updated_at = ? WHERE task_id = ?",
+                            (new_status,
+                             "No agent started. This job is ready to resume." if unstarted and not row["cancel_requested"]
+                             else "Recovered orphaned task from closed session", now, row["task_id"]),
+                        )
                     tx.execute(
                         "UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
                         "error_kind = 'process_error', error_message = 'process_error', finished_at = ? "
@@ -2815,6 +2880,7 @@ class StateStore:
                             "session_id": row["session_id"],
                             "reason": "orphaned_task_closed_session",
                             "orphaned_tasks": [row["task_id"]],
+                            **({"recovered_attempts": sorted(stray_recovered)} if stray_recovered else {}),
                         }
                     )
             except LeaseConflictError as exc:
@@ -4443,7 +4509,13 @@ class StateStore:
                     "UPDATE attempt_attribution SET after_quota = ?, report = ? WHERE attempt_id = ?",
                     (self._quota_evidence(quota, attempt["model"]), json.dumps(reported), attempt_id),
                 )
-            return bool(attempt["launch_authorized"])
+            launched_result = bool(attempt["launch_authorized"])
+        # Clean up per-attempt spool ONLY after SQLite transaction has committed.
+        from oksoko.attempt_spool import cleanup_attempt_spool, valid_attempt_id
+
+        if valid_attempt_id(attempt_id):
+            cleanup_attempt_spool(self.db_path.parent / "attempts" / attempt_id)
+        return launched_result
 
     @staticmethod
     def _quota_evidence(snapshot: QuotaSnapshot | None, model: str | None) -> str | None:

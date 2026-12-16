@@ -94,6 +94,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 gate = int(sys.argv[1])
@@ -122,30 +123,77 @@ if env_arg.startswith("{"):
 else:
     env_mode = env_arg
 
-stdout_path = stderr_path = None
-out_fd = err_fd = None
+pump_threads = []
+pump_results = {}
+oversized_flag = [False]
+devnull_fd = None
 if spool_cfg and spool_cfg.get("spool_dir"):
     spool_dir = spool_cfg["spool_dir"]
-    stdout_path = os.path.join(spool_dir, "stdout.log")
-    stderr_path = os.path.join(spool_dir, "stderr.log")
+    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         open_flags |= os.O_NOFOLLOW
+    out_fd = err_fd = out_r = out_w = err_r = err_w = None
     try:
-        out_fd = os.open(stdout_path, open_flags, 0o600)
-        err_fd = os.open(stderr_path, open_flags, 0o600)
-        os.dup2(out_fd, 1)
-        os.dup2(err_fd, 2)
-        os.close(out_fd)
-        os.close(err_fd)
-        out_fd = err_fd = None
+        out_fd = os.open(os.path.join(spool_dir, "stdout.log"), open_flags, 0o600)
+        err_fd = os.open(os.path.join(spool_dir, "stderr.log"), open_flags, 0o600)
+        out_r, out_w = os.pipe()
+        err_r, err_w = os.pipe()
+        os.dup2(out_w, 1)
+        os.dup2(err_w, 2)
+        os.close(out_w)
+        os.close(err_w)
+        out_w = err_w = None
     except OSError as exc:
-        if out_fd is not None:
-            os.close(out_fd)
-        if err_fd is not None:
-            os.close(err_fd)
+        for fd in (out_fd, err_fd, out_r, out_w, err_r, err_w):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         print(exc, file=sys.stderr)
         sys.exit(127)
+
+    def _pump(read_fd, file_fd, key):
+        h = hashlib.sha256()
+        total = 0
+        try:
+            while True:
+                blk = os.read(read_fd, 65536)
+                if not blk:
+                    break
+                total += len(blk)
+                if not oversized_flag[0]:
+                    if total > max_bytes:
+                        oversized_flag[0] = True
+                    else:
+                        h.update(blk)
+                        view = memoryview(blk)
+                        written = 0
+                        while written < len(view):
+                            written += os.write(file_fd, view[written:])
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+            try:
+                os.fsync(file_fd)
+            except OSError:
+                pass
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+            pump_results[key] = (total, None if oversized_flag[0] else h.hexdigest())
+
+    t_o = threading.Thread(target=_pump, args=(out_r, out_fd, "stdout"), daemon=True)
+    t_e = threading.Thread(target=_pump, args=(err_r, err_fd, "stderr"), daemon=True)
+    t_o.start()
+    t_e.start()
+    pump_threads.extend((t_o, t_e))
 
 try:
     pass_fds = tuple(map(int, sys.argv[3].split(","))) if sys.argv[3] else ()
@@ -154,6 +202,15 @@ try:
 except OSError as exc:
     print(exc, file=sys.stderr)
     sys.exit(127)
+if pump_threads:
+    # Detach gate's own FD 1/2 from the pipe write ends so EOF arrives when the child group exits.
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 1)
+        os.dup2(devnull_fd, 2)
+        os.close(devnull_fd)
+    except OSError:
+        pass
 try:
     os.write(ack, b"1")
 except BrokenPipeError:
@@ -221,31 +278,14 @@ while group_has_members():
             os.killpg(leader, signal.SIGKILL)
     time.sleep(0.05)
 
+for pt in pump_threads:
+    pt.join(timeout=5)
+
 exit_code = rc if rc >= 0 else 128 - rc
-if spool_cfg and stdout_path and stderr_path:
-    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
-    oversized_flag = [False]
-    def _hash_file(fpath):
-        st = os.stat(fpath)
-        if st.st_size > max_bytes:
-            oversized_flag[0] = True
-            return st.st_size, None
-        h = hashlib.sha256()
-        total = 0
-        with open(fpath, "rb") as fh:
-            while True:
-                blk = fh.read(65536)
-                if not blk:
-                    break
-                total += len(blk)
-                if total > max_bytes:
-                    oversized_flag[0] = True
-                    return total, None
-                h.update(blk)
-        return total, h.hexdigest()
+if spool_cfg and spool_cfg.get("spool_dir"):
     try:
-        out_len, out_sha = _hash_file(stdout_path)
-        err_len, err_sha = _hash_file(stderr_path)
+        out_len, out_sha = pump_results.get("stdout", (0, None))
+        err_len, err_sha = pump_results.get("stderr", (0, None))
         oversized = oversized_flag[0]
         start_id = None
         if sys.platform.startswith("linux"):
@@ -253,7 +293,14 @@ if spool_cfg and stdout_path and stderr_path:
                 with open("/proc/" + str(leader) + "/stat", "rb") as sf:
                     fields = sf.read().rsplit(b")", 1)[1].split()
                 if len(fields) > 19:
-                    start_id = "linux-ticks:" + fields[19].decode("ascii")
+                    starttime = fields[19].decode("ascii")
+                    boot_id = "linux"
+                    try:
+                        with open("/proc/sys/kernel/random/boot_id", "r", encoding="ascii") as bf:
+                            boot_id = bf.read().strip() or "linux"
+                    except OSError:
+                        pass
+                    start_id = boot_id + ":" + starttime
             except OSError:
                 pass
         receipt = {
