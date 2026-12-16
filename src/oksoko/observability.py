@@ -62,6 +62,7 @@ EVENT_CATALOG = {
     "recovery.recipe_review": "A recovered task needs its execution recipe reviewed.",
     "recovery.source_protected": "Recovery skipped a protected source checkout.",
     "recovery.stale_lease_reconciled": "Recovery reconciled a stale lease and its sessions.",
+    "recovery.orphan_output_recovered": "Recovery verified and redacted durable spool output from an orphaned attempt.",
     "recovery.stale_lease_skipped": "Recovery skipped a stale lease it could not safely reconcile.",
     "recovery.task_blocked": "A task was blocked during recovery.",
     "recovery.team_review": "A recovered team task requires manual review.",

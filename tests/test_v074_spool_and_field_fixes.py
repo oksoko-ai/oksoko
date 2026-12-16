@@ -1,0 +1,340 @@
+"""Deterministic regression tests for v0.7.4 (TD-05 durable spool + v0.7.3 field fixes)."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from oksoko import cli
+from oksoko.adapters.agy import AgyAdapter
+from oksoko.adapters.context import NativeContext
+from oksoko.attempt_spool import (
+    SpoolConfig,
+    inspect_attempt_spool,
+    prepare_attempt_spool,
+)
+from oksoko.config import resolve_paths
+from oksoko.core import OksokoEngine
+from oksoko.models import Mode, PermissionScope, Role, TaskStatus, utc_now_iso
+from oksoko.platform import _START_GATE, PlatformUnsupportedError
+from oksoko.runner import ProcessRunner
+from oksoko.store import StateStore
+
+
+class DurableSpoolRunnerTests(unittest.TestCase):
+    def test_fast_json_command_final_tail_drain_and_cleanup(self) -> None:
+        """Constraint 2 & 4: fast exiting JSON command drains trailing bytes and cleans spool after closing handles."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = prepare_attempt_spool(root, "att-fast-1", "tsk-fast-1", fencing_token=7)
+            runner = ProcessRunner(root / "logs", create=True)
+            payload = {"status": "ok", "items": ["x" * 200 for _ in range(50)], "tail": "FINAL_MARKER_999"}
+            code = f"import json, sys; sys.stdout.write(json.dumps({payload!r})); sys.stdout.flush()"
+            res = runner.run(
+                [sys.executable, "-c", code],
+                cwd=root,
+                timeout_seconds=30,
+                spool=spool,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = json.loads(res.stdout)
+            self.assertEqual(parsed["tail"], "FINAL_MARKER_999")
+            self.assertEqual(len(parsed["items"]), 50)
+            # Spool directory was cleaned up after all tail handles closed.
+            self.assertFalse(spool.spool_dir.exists())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "bwrap is Linux-only")
+    def test_bwrap_ro_bind_writes_via_inherited_fds_while_gate_writes_receipt_outside(self) -> None:
+        """Constraint 1: _START_GATE opens spool and writes exit.json outside bwrap; child inside bwrap only uses inherited FDs."""
+        try:
+            ProcessRunner.verify_readonly_sandbox()
+        except PlatformUnsupportedError:
+            self.skipTest("trusted bwrap binary not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.chmod(root, 0o700)
+            spool = prepare_attempt_spool(root, "att-bwrap-1", "tsk-bwrap-1", fencing_token=11)
+            runner = ProcessRunner(root / "logs", create=True, os_readonly_sandbox=True)
+            # Child tries to write to spool_dir directly (must fail with EROFS) and writes JSON to stdout FD.
+            child_code = (
+                "import errno, json, sys\n"
+                f"target = {str(spool.spool_dir / 'illegal.txt')!r}\n"
+                "try:\n"
+                "    open(target, 'w').write('x')\n"
+                "    ro_ok = False\n"
+                "except OSError as exc:\n"
+                "    ro_ok = exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM)\n"
+                "sys.stdout.write(json.dumps({'ro_enforced': ro_ok, 'marker': 'bwrap_fd_ok'}))\n"
+                "sys.stderr.write('bwrap_err_ok')\n"
+            )
+            res = runner.run(
+                [sys.executable, "-c", child_code],
+                cwd=root,
+                timeout_seconds=30,
+                read_only=True,
+                spool=spool,
+                preserve_spool=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            parsed = json.loads(res.stdout)
+            self.assertTrue(parsed["ro_enforced"], "Child inside bwrap should not be able to write to spool_dir")
+            self.assertEqual(parsed["marker"], "bwrap_fd_ok")
+            self.assertIn("bwrap_err_ok", res.stderr)
+            # Gate wrote verified exit.json outside bwrap.
+            inspection = inspect_attempt_spool(
+                root,
+                "att-bwrap-1",
+                expected_task_id="tsk-bwrap-1",
+                expected_fencing_token=11,
+                expected_pgid=None,
+            )
+            self.assertEqual(inspection.status, "recovered", inspection.reason)
+            assert inspection.recovered is not None
+            self.assertEqual(inspection.recovered.returncode, 0)
+            self.assertIn("bwrap_fd_ok", inspection.recovered.redacted_stdout)
+
+    def test_oversized_spool_fails_closed_before_hashing(self) -> None:
+        """Constraint 3: spools exceeding max_spool_bytes fail closed both in gate and during inspection."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spool = prepare_attempt_spool(root, "att-big-1", "tsk-big-1", fencing_token=3, max_spool_bytes=256)
+            runner = ProcessRunner(root / "logs", create=True)
+            res = runner.run(
+                [sys.executable, "-c", "import sys; sys.stdout.write('A' * 1024)"],
+                cwd=root,
+                timeout_seconds=30,
+                spool=spool,
+                preserve_spool=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            receipt = json.loads((spool.spool_dir / "exit.json").read_text(encoding="utf-8"))
+            self.assertTrue(receipt["oversized"])
+            self.assertIsNone(receipt["stdout_sha256"])
+
+            insp = inspect_attempt_spool(
+                root, "att-big-1", expected_task_id="tsk-big-1", expected_fencing_token=3,
+                expected_pgid=None, max_spool_bytes=256,
+            )
+            self.assertEqual(insp.status, "oversized")
+            self.assertIsNone(insp.recovered)
+
+            # Even if exit.json claims oversized=False, fstat cap rejects oversized stdout.log before hashing.
+            receipt["oversized"] = False
+            receipt["stdout_sha256"] = "0" * 64
+            receipt["stderr_sha256"] = hashlib.sha256(b"").hexdigest()
+            (spool.spool_dir / "exit.json").write_text(json.dumps(receipt), encoding="utf-8")
+            insp2 = inspect_attempt_spool(
+                root, "att-big-1", expected_task_id="tsk-big-1", expected_fencing_token=3,
+                expected_pgid=None, max_spool_bytes=256,
+            )
+            self.assertEqual(insp2.status, "oversized")
+            self.assertIsNone(insp2.recovered)
+
+
+class OrphanSpoolReconciliationTests(unittest.TestCase):
+    def _setup_orphaned_attempt(self, root: Path, *, attempt_id: str, secret_stdout: str):
+        store = StateStore(root / "oksoko.db")
+        proj_dir = root / "proj"
+        proj_dir.mkdir()
+        project = store.register_project(proj_dir, allowed_providers=["claude", "codex"])
+        session = store.create_director_session(project.project_id, "codex", Mode.SOLO, pid=999999)
+        lease = store.get_lease(project.project_id)
+        assert lease is not None
+        task, _ = store.create_task(
+            project_id=project.project_id,
+            session_id=lease.session_id,
+            director_provider="codex",
+            assigned_provider="claude",
+            role=Role.DIRECTOR,
+            mode=Mode.SOLO,
+            description="audit repo",
+            permission_scope=PermissionScope.READ_ONLY,
+            working_dir=str(proj_dir),
+        )
+        with store.transaction() as tx:
+            tx.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (task.task_id,))
+        att_id = store.record_attempt_start(
+            task.task_id, lease.session_id, "claude", 1, 424242, pgid=424242,
+        )
+        with store.transaction() as tx:
+            tx.execute(
+                "UPDATE attempts SET launch_authorized = 1, launch_acknowledged = 1, "
+                "process_start_id = 'linux-ticks:12345' WHERE attempt_id = ?",
+                (att_id,),
+            )
+        spool = prepare_attempt_spool(root, att_id, task.task_id, lease.fencing_token)
+        out_bytes = secret_stdout.encode("utf-8")
+        err_bytes = b""
+        (spool.spool_dir / "stdout.log").write_bytes(out_bytes)
+        (spool.spool_dir / "stderr.log").write_bytes(err_bytes)
+        if os.name != "nt":
+            os.chmod(spool.spool_dir / "stdout.log", 0o600)
+            os.chmod(spool.spool_dir / "stderr.log", 0o600)
+        receipt = {
+            "attempt_id": att_id,
+            "task_id": task.task_id,
+            "fencing_token": lease.fencing_token,
+            "pgid": 424242,
+            "process_start_id": "linux-ticks:12345",
+            "returncode": 0,
+            "finished_at": utc_now_iso(),
+            "stdout_bytes": len(out_bytes),
+            "stderr_bytes": 0,
+            "stdout_sha256": hashlib.sha256(out_bytes).hexdigest(),
+            "stderr_sha256": hashlib.sha256(err_bytes).hexdigest(),
+            "oversized": False,
+        }
+        (spool.spool_dir / "exit.json").write_text(json.dumps(receipt), encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(spool.spool_dir / "exit.json", 0o600)
+        return store, project, lease, task, att_id, spool
+
+    def test_reconcile_recovers_verified_orphan_output_redacted_into_needs_review(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = "sk-ant-api03-SECRETTOKENVALUE1234567890"
+            store, project, lease, task, att_id, _ = self._setup_orphaned_attempt(
+                root, attempt_id="att-rec-1", secret_stdout=f"Result ok token={secret}",
+            )
+            recovered = store.reconcile_stale_leases(pid_alive_fn=lambda _pid: False, project_id=project.project_id)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0]["recovered_attempts"], [att_id])
+
+            updated_task = store.get_task(task.task_id)
+            assert updated_task is not None
+            # Fail-closed: never silently promoted to SUCCEEDED.
+            self.assertEqual(updated_task.status, TaskStatus.NEEDS_REVIEW)
+            self.assertIn("Result ok", updated_task.result_summary or "")
+            self.assertNotIn(secret, updated_task.result_summary or "")
+
+            attempts = store.list_attempts(task.task_id)
+            self.assertEqual(attempts[-1]["status"], "recovered")
+            self.assertTrue(attempts[-1]["exit_receipt_sha256"])
+            self.assertNotIn(secret, attempts[-1]["recovered_output"] or "")
+
+    def test_reconcile_fails_closed_on_tampered_digest_or_fence_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store, project, _lease, task, att_id, spool = self._setup_orphaned_attempt(
+                root, attempt_id="att-bad-1", secret_stdout="original",
+            )
+            # Tamper stdout after receipt was written.
+            (spool.spool_dir / "stdout.log").write_bytes(b"tampered")
+            recovered = store.reconcile_stale_leases(pid_alive_fn=lambda _pid: False, project_id=project.project_id)
+            self.assertEqual(len(recovered), 1)
+            self.assertNotIn("recovered_attempts", recovered[0])
+            self.assertIn(att_id, recovered[0].get("spool_diagnostics", {}))
+            attempts = store.list_attempts(task.task_id)
+            self.assertEqual(attempts[-1]["status"], "launch_uncertain")
+            self.assertIsNone(attempts[-1]["recovered_output"])
+            updated_task = store.get_task(task.task_id)
+            assert updated_task is not None
+            self.assertEqual(updated_task.status, TaskStatus.NEEDS_REVIEW)
+
+    @unittest.skipUnless(os.name == "posix", "symlink test requires POSIX")
+    def test_inspect_rejects_symlink_spool_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store, project, lease, task, att_id, spool = self._setup_orphaned_attempt(
+                root, attempt_id="att-sym-1", secret_stdout="hello",
+            )
+            decoy = root / "decoy.txt"
+            decoy.write_text("hello", encoding="utf-8")
+            (spool.spool_dir / "stdout.log").unlink()
+            (spool.spool_dir / "stdout.log").symlink_to(decoy)
+            insp = inspect_attempt_spool(
+                root, att_id, expected_task_id=task.task_id,
+                expected_fencing_token=lease.fencing_token, expected_pgid=424242,
+            )
+            self.assertEqual(insp.status, "invalid")
+
+
+class V073FieldFixesTests(unittest.TestCase):
+    def test_quota_history_changed_project_inode_falls_back_global_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / "myproj"
+            proj_dir.mkdir()
+            eng = OksokoEngine(paths=resolve_paths(root / "oksoko-home"))
+            eng.init_project(proj_dir)
+            eng.store.record_quota_measurement(
+                "att-qh-1", task_id="tsk-qh-1", parent_task_id=None,
+                profile_id="codex-5", provider="codex", quota_pool="codex:codex-5",
+                before=None, started_at=utc_now_iso(),
+            )
+            # Replace directory via rename to guarantee a different inode.
+            moved = root / "myproj-old"
+            proj_dir.rename(moved)
+            proj_dir.mkdir()
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--project", str(proj_dir), "quota", "history", "--json"], engine=eng)
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["scope"], "global")
+            self.assertTrue(payload["warnings"])
+            self.assertEqual(payload["measurement_count"], 1)
+
+    def test_agy_probe_retries_once_on_transient_error_and_never_on_auth_or_paid(self) -> None:
+        ctx = mock.MagicMock(spec=NativeContext)
+        ctx.binary = "/usr/bin/agy"
+        ctx.verify = mock.MagicMock()
+
+        ok_json = json.dumps({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}})
+
+        with mock.patch.object(AgyAdapter, "_TRANSIENT_PROBE_BACKOFF_SECONDS", 0.0):
+            # 1) Transient timeout then success -> retried once (2 calls total).
+            with mock.patch("oksoko.adapters.agy.run_probe_cmd", side_effect=[(-1, "", ""), (0, ok_json, "")]) as m:
+                rc, data = AgyAdapter._probe(ctx, "usage")
+                self.assertEqual(rc, 0)
+                self.assertEqual(data, {"groups": []})
+                self.assertEqual(m.call_count, 2)
+                self.assertEqual(ctx.verify.call_count, 1)
+
+            # 2) Persistent transient error -> max 1 retry (2 calls total), fails closed.
+            ctx.verify.reset_mock()
+            with mock.patch("oksoko.adapters.agy.run_probe_cmd", side_effect=[(-1, "", ""), (-1, "", "")]) as m:
+                rc, data = AgyAdapter._probe(ctx, "usage")
+                self.assertEqual(rc, -1)
+                self.assertEqual(data, {})
+                self.assertEqual(m.call_count, 2)
+
+            # 3) Explicit auth failure -> 0 retries (1 call total), fail-closed.
+            ctx.verify.reset_mock()
+            with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(1, "", "User is not signed in")) as m:
+                rc, data = AgyAdapter._probe(ctx, "usage")
+                self.assertEqual(rc, 1)
+                self.assertEqual(data, {})
+                self.assertEqual(m.call_count, 1)
+
+            # 4) Paid API rc=2 -> 0 retries (1 call total), fail-closed.
+            with mock.patch("oksoko.adapters.agy.run_probe_cmd", return_value=(2, "", "")) as m:
+                rc, data = AgyAdapter._probe(ctx, "usage")
+                self.assertEqual(rc, 2)
+                self.assertEqual(data, {})
+                self.assertEqual(m.call_count, 1)
+
+    def test_known_limitations_en_and_tr_document_linux_bwrap_fallback(self) -> None:
+        repo = Path(__file__).resolve().parent.parent
+        en_text = (repo / "KNOWN_LIMITATIONS.md").read_text(encoding="utf-8")
+        tr_text = (repo / "docs" / "tr" / "KNOWN_LIMITATIONS.md").read_text(encoding="utf-8")
+        self.assertIn("network_isolated=false", en_text)
+        self.assertIn("including on Linux fallback hosts", en_text)
+        self.assertIn("network_isolated=false", tr_text)
+        self.assertIn("Linux yedek ortamları", tr_text)
+
+
+if __name__ == "__main__":
+    unittest.main()

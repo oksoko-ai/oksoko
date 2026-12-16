@@ -330,7 +330,9 @@ CREATE TABLE IF NOT EXISTS attempts (
     started_at TEXT NOT NULL,
     finished_at TEXT,
     model TEXT,
-    effort TEXT
+    effort TEXT,
+    exit_receipt_sha256 TEXT,
+    recovered_output TEXT
 );
 
 CREATE TABLE IF NOT EXISTS team_key_claims (
@@ -735,6 +737,8 @@ class StateStore:
                 if not self._read_only:
                     conn.execute(_QUOTA_HISTORY_SQL)
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
+                    self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
+                    self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                 return
             # The preceding schema has all the required read fields except the opt-in, which defaults off.
             if self._immutable and version == 6:
@@ -758,6 +762,8 @@ class StateStore:
                     conn.execute(_WORKER_REPORTS_SQL)
                     conn.execute(_QUOTA_HISTORY_SQL)
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
+                    self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
+                    self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -1129,6 +1135,44 @@ class StateStore:
             if pid not in recorded_groups and get_platform().is_process_group_alive(pid):
                 raise LeaseConflictError(f"Cannot verify ownership of legacy process group {pid}")
 
+    def _inspect_orphan_spools(
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        director_session_id: str,
+        fencing_token: int | None,
+    ) -> tuple[dict[str, Any], dict[str, str]]:
+        """Inspect durable spool receipts outside the SQLite write lock (TD-05)."""
+        from oksoko.attempt_spool import inspect_attempt_spool
+
+        sess_rows = conn.execute(
+            "SELECT session_id FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
+            (project_id, director_session_id, director_session_id),
+        ).fetchall()
+        session_ids = [r["session_id"] for r in sess_rows] or [director_session_id]
+        placeholders = ",".join("?" for _ in session_ids)
+        rows = conn.execute(
+            f"SELECT attempt_id, task_id, pgid, process_start_id FROM attempts "
+            f"WHERE session_id IN ({placeholders}) AND status = 'running' AND launch_authorized = 1",
+            tuple(session_ids),
+        ).fetchall()
+        recovered: dict[str, Any] = {}
+        diagnostics: dict[str, str] = {}
+        for row in rows:
+            inspection = inspect_attempt_spool(
+                self.db_path.parent,
+                row["attempt_id"],
+                expected_task_id=row["task_id"],
+                expected_fencing_token=fencing_token,
+                expected_pgid=row["pgid"],
+                expected_process_start_id=row["process_start_id"],
+            )
+            if inspection.status == "recovered" and inspection.recovered is not None:
+                recovered[row["attempt_id"]] = inspection.recovered
+            elif inspection.status != "missing":
+                diagnostics[row["attempt_id"]] = f"{inspection.status}:{inspection.reason or ''}"
+        return recovered, diagnostics
+
     def _reclaim_session_orphans_tx(
         self,
         tx: sqlite3.Connection,
@@ -1138,6 +1182,7 @@ class StateStore:
         reason: str,
         *,
         verify_only: bool = False,
+        recovered_spools: dict[str, Any] | None = None,
     ) -> list[str]:
         """Atomically close dead director + child worker sessions, open attempts, and running tasks."""
         # Collect director session + any child worker sessions
@@ -1169,7 +1214,49 @@ class StateStore:
             (now, *session_ids),
         )
 
-        # Close any still-running attempts belonging to those sessions
+        # Apply any verified durable spool recoveries (fail-closed: tasks still enter NEEDS_REVIEW).
+        recovered_by_task: dict[str, Any] = {}
+        if recovered_spools:
+            running_attempts = tx.execute(
+                f"SELECT attempt_id, task_id FROM attempts "
+                f"WHERE session_id IN ({placeholders}) AND status = 'running' AND launch_authorized = 1",
+                tuple(session_ids),
+            ).fetchall()
+            for att in running_attempts:
+                rec = recovered_spools.get(att["attempt_id"])
+                if rec is None:
+                    continue
+                tx.execute(
+                    "UPDATE attempts SET status = 'recovered', error_kind = 'process_error', "
+                    "error_message = ?, finished_at = ?, exit_receipt_sha256 = ?, recovered_output = ? "
+                    "WHERE attempt_id = ? AND status = 'running'",
+                    (
+                        f"Recovered orphaned attempt output (exit={rec.returncode}) after stale lease ({reason})",
+                        rec.finished_at or now,
+                        rec.receipt_sha256,
+                        rec.redacted_stdout,
+                        att["attempt_id"],
+                    ),
+                )
+                recovered_by_task[att["task_id"]] = rec
+                self.append_event(
+                    "recovery.orphan_output_recovered",
+                    "oksoko.core",
+                    {
+                        "attempt_id": att["attempt_id"],
+                        "task_id": att["task_id"],
+                        "returncode": rec.returncode,
+                        "receipt_sha256": rec.receipt_sha256,
+                        "stdout_bytes": rec.stdout_bytes,
+                        "stderr_bytes": rec.stderr_bytes,
+                    },
+                    project_id=project_id,
+                    session_id=director_session_id,
+                    task_id=att["task_id"],
+                    conn=tx,
+                )
+
+        # Close any remaining still-running attempts belonging to those sessions
         tx.execute(
             f"UPDATE attempts SET status = CASE WHEN launch_authorized = 1 THEN 'launch_uncertain' ELSE 'failed' END, "
             f"error_kind = 'process_error', "
@@ -1180,6 +1267,22 @@ class StateStore:
 
         orphaned_ids: list[str] = []
         for task in orphaned:
+            rec = recovered_by_task.get(task["task_id"])
+            if rec is not None and not task["cancel_requested"]:
+                tx.execute(
+                    "UPDATE tasks SET status = ?, error_kind = 'process_error', "
+                    "error_message = ?, result_summary = COALESCE(NULLIF(result_summary, ''), ?), updated_at = ? "
+                    "WHERE task_id = ?",
+                    (
+                        TaskStatus.NEEDS_REVIEW.value,
+                        f"Recovered orphaned attempt output (exit={rec.returncode}); operator review required.",
+                        rec.redacted_stdout,
+                        now,
+                        task["task_id"],
+                    ),
+                )
+                orphaned_ids.append(task["task_id"])
+                continue
             unstarted = self._unstarted_solo_write_tx(tx, task) and not (lease and lease["child_pid"])
             is_risky = self._orphan_requires_review_tx(tx, task, unstarted)
             new_status = (TaskStatus.CANCELED.value if task["cancel_requested"] else
@@ -2577,10 +2680,16 @@ class StateStore:
             session_id = lease["session_id"]
             try:
                 # Verify shutdown again in the transaction, without signaling under the writer lock.
+                recovered_spools: dict[str, Any] = {}
+                spool_diagnostics: dict[str, str] = {}
                 conn = self._connect()
                 try:
                     if not self._stop_stale_director_groups(conn, lease, pid_alive_fn, allow_live_siblings=True):
                         continue
+                    if lease["provider"] != SHARED_READ_DIRECTOR:
+                        recovered_spools, spool_diagnostics = self._inspect_orphan_spools(
+                            conn, project_id, session_id, lease["fencing_token"],
+                        )
                 finally:
                     conn.close()
                 with self.transaction() as tx:
@@ -2614,7 +2723,12 @@ class StateStore:
                             continue
                         orphans = self._reclaim_session_orphans_tx(
                             tx, project_id, session_id, now, reason, verify_only=True,
+                            recovered_spools=recovered_spools,
                         )
+                        if recovered_spools:
+                            info["recovered_attempts"] = sorted(recovered_spools)
+                        if spool_diagnostics:
+                            info["spool_diagnostics"] = spool_diagnostics
                         tx.execute("UPDATE leases SET active = 0, child_pid = NULL WHERE project_id = ?", (project_id,))
                     info.update(reason=reason, orphaned_tasks=orphans)
                     recovered.append(info)
@@ -4146,6 +4260,11 @@ class StateStore:
                 (project_id, task_id),
             )
             return [dict(row, advisory_only=row["kind"] == "done") for row in rows]
+
+    def get_attempt_task_id(self, attempt_id: str) -> str | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT task_id FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
+            return str(row["task_id"]) if row else None
 
     def update_attempt_pid(self, attempt_id: str, pid: int, pgid: int | None = None) -> None:
         eff_pgid = pgid if pgid is not None else pid

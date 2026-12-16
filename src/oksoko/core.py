@@ -2730,6 +2730,19 @@ class OksokoEngine:
                                      returncode=-1, raw_metadata={"admission_denied": True})
                 runner = ProcessRunner(runner.logs_dir, runner.max_output_bytes, create=False, os_readonly_sandbox=True)
             in_process = role == Role.WORKER and self.registry.is_in_process_openai(provider)
+            spool_cfg = None
+            if not in_process and isinstance(runner, ProcessRunner):
+                from oksoko.attempt_spool import prepare_attempt_spool
+
+                cur_lease = self.store.get_lease(project.project_id)
+                att_task_id = self.store.get_attempt_task_id(attempt_id)
+                if att_task_id is not None:
+                    spool_cfg = prepare_attempt_spool(
+                        self.store.db_path.parent,
+                        attempt_id,
+                        att_task_id,
+                        cur_lease.fencing_token if cur_lease is not None else None,
+                    )
             authorize = partial(
                 self._authorize_launch, attempt_id, provider=provider, priority=priority, model=req.model,
                 effort=req.effort,
@@ -2819,8 +2832,10 @@ class OksokoEngine:
                 )
             except Exception as exc:
                 _LOG.debug("Runtime quota start persistence failed (%s)", type(exc).__name__)
+            from oksoko.runner import attempt_spool_context
+
             measurement_outcome = "exception"
-            with capture_terminal_report(capture_report) as report:
+            with capture_terminal_report(capture_report) as report, attempt_spool_context(spool_cfg):
                 try:
                     result = adapter.execute(
                         replace(

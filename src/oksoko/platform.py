@@ -87,6 +87,9 @@ def compare_process_identity(recorded: str | None, current: str | None) -> Proce
 # The gate runs as a separate `python -I -c` interpreter: it must stay self-contained and
 # never reference names from this module (tests/test_start_gate_script.py checks this).
 _START_GATE = """
+import datetime
+import hashlib
+import json
 import os
 import signal
 import subprocess
@@ -110,9 +113,43 @@ os.close(gate)
 signal.signal(signal.SIGTERM, _on_term)
 if authorized != b"1" or term_received:
     sys.exit(125)
+
+spool_cfg = None
+env_arg = sys.argv[4]
+if env_arg.startswith("{"):
+    spool_cfg = json.loads(env_arg)
+    env_mode = spool_cfg.get("env", "inherit")
+else:
+    env_mode = env_arg
+
+stdout_path = stderr_path = None
+out_fd = err_fd = None
+if spool_cfg and spool_cfg.get("spool_dir"):
+    spool_dir = spool_cfg["spool_dir"]
+    stdout_path = os.path.join(spool_dir, "stdout.log")
+    stderr_path = os.path.join(spool_dir, "stderr.log")
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        open_flags |= os.O_NOFOLLOW
+    try:
+        out_fd = os.open(stdout_path, open_flags, 0o600)
+        err_fd = os.open(stderr_path, open_flags, 0o600)
+        os.dup2(out_fd, 1)
+        os.dup2(err_fd, 2)
+        os.close(out_fd)
+        os.close(err_fd)
+        out_fd = err_fd = None
+    except OSError as exc:
+        if out_fd is not None:
+            os.close(out_fd)
+        if err_fd is not None:
+            os.close(err_fd)
+        print(exc, file=sys.stderr)
+        sys.exit(127)
+
 try:
     pass_fds = tuple(map(int, sys.argv[3].split(","))) if sys.argv[3] else ()
-    env = None if sys.argv[4] == "inherit" else {}
+    env = None if env_mode == "inherit" else {}
     agent = subprocess.Popen(sys.argv[5:], pass_fds=pass_fds, env=env)
 except OSError as exc:
     print(exc, file=sys.stderr)
@@ -183,7 +220,77 @@ while group_has_members():
         elif time.monotonic() >= stop_at:
             os.killpg(leader, signal.SIGKILL)
     time.sleep(0.05)
-sys.exit(rc if rc >= 0 else 128 - rc)
+
+exit_code = rc if rc >= 0 else 128 - rc
+if spool_cfg and stdout_path and stderr_path:
+    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
+    oversized_flag = [False]
+    def _hash_file(fpath):
+        st = os.stat(fpath)
+        if st.st_size > max_bytes:
+            oversized_flag[0] = True
+            return st.st_size, None
+        h = hashlib.sha256()
+        total = 0
+        with open(fpath, "rb") as fh:
+            while True:
+                blk = fh.read(65536)
+                if not blk:
+                    break
+                total += len(blk)
+                if total > max_bytes:
+                    oversized_flag[0] = True
+                    return total, None
+                h.update(blk)
+        return total, h.hexdigest()
+    try:
+        out_len, out_sha = _hash_file(stdout_path)
+        err_len, err_sha = _hash_file(stderr_path)
+        oversized = oversized_flag[0]
+        start_id = None
+        if sys.platform.startswith("linux"):
+            try:
+                with open("/proc/" + str(leader) + "/stat", "rb") as sf:
+                    fields = sf.read().rsplit(b")", 1)[1].split()
+                if len(fields) > 19:
+                    start_id = "linux-ticks:" + fields[19].decode("ascii")
+            except OSError:
+                pass
+        receipt = {
+            "attempt_id": spool_cfg.get("attempt_id"),
+            "task_id": spool_cfg.get("task_id"),
+            "fencing_token": spool_cfg.get("fencing_token"),
+            "pgid": leader,
+            "process_start_id": start_id,
+            "returncode": exit_code,
+            "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "stdout_bytes": out_len,
+            "stderr_bytes": err_len,
+            "stdout_sha256": None if oversized else out_sha,
+            "stderr_sha256": None if oversized else err_sha,
+            "oversized": oversized,
+        }
+        tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
+        dst_path = os.path.join(spool_cfg["spool_dir"], "exit.json")
+        rflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            rflags |= os.O_NOFOLLOW
+        rfd = os.open(tmp_path, rflags, 0o600)
+        try:
+            with os.fdopen(rfd, "wb", closefd=True) as rf:
+                rf.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))
+                rf.flush()
+                os.fsync(rf.fileno())
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp_path, dst_path)
+    except OSError:
+        pass
+sys.exit(exit_code)
 """
 
 

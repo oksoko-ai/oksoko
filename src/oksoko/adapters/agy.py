@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -110,20 +111,42 @@ class AgyAdapter(BaseAdapter):
               if self.config_root is not None else ()),
         )
 
-    @staticmethod
-    def _probe(context: NativeContext, command: str) -> tuple[int, dict[str, Any]]:
-        rc, stdout, _ = run_probe_cmd(
-            [context.binary, "--output-format", "json", f"-p=/{command}"], context=context,
-        )
-        if rc == 0:
-            try:
-                result = json.loads(stdout, object_pairs_hook=unique_provider_json)
-                if result["status"] == "SUCCESS" and result["command"]["name"] == command:
-                    data = result["command"]["data"]
-                    if isinstance(data, dict):
-                        return rc, data
-            except (ValueError, KeyError, TypeError, RecursionError):
-                pass
+    _TRANSIENT_PROBE_BACKOFF_SECONDS = 0.5
+    _EXPLICIT_AUTH_ERROR_RE = re.compile(
+        r"(?i)\b(?:not signed in|sign in|login required|unauthenticated|auth_required|invalid_grant|unauthorized|401|403)\b"
+    )
+
+    @classmethod
+    def _is_transient_probe_failure(cls, rc: int, stdout: str, stderr: str) -> bool:
+        """True only for transient IPC/timeout/parse hiccups; never masks paid_api (rc=2) or explicit auth failures."""
+        if rc == 2:
+            return False
+        combined = f"{stdout}\n{stderr}"
+        if cls._EXPLICIT_AUTH_ERROR_RE.search(combined):
+            return False
+        return True
+
+    @classmethod
+    def _probe(cls, context: NativeContext, command: str) -> tuple[int, dict[str, Any]]:
+        for attempt in range(2):
+            rc, stdout, stderr = run_probe_cmd(
+                [context.binary, "--output-format", "json", f"-p=/{command}"], context=context,
+            )
+            if rc == 0:
+                try:
+                    result = json.loads(stdout, object_pairs_hook=unique_provider_json)
+                    if result["status"] == "SUCCESS" and result["command"]["name"] == command:
+                        data = result["command"]["data"]
+                        if isinstance(data, dict):
+                            return rc, data
+                except (ValueError, KeyError, TypeError, RecursionError):
+                    pass
+            if attempt == 0 and cls._is_transient_probe_failure(rc, stdout, stderr):
+                context.verify()
+                if cls._TRANSIENT_PROBE_BACKOFF_SECONDS > 0:
+                    time.sleep(cls._TRANSIENT_PROBE_BACKOFF_SECONDS)
+                continue
+            return rc, {}
         return rc, {}
 
     def _catalog(self, context: NativeContext) -> tuple[tuple[str, str], ...]:

@@ -1525,11 +1525,16 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
         if args.command == "quota":
             if args.action == "history":
-                from oksoko.quota_reporting import display_history, project_history
+                from oksoko.quota_reporting import display_history, global_history, project_history
 
                 if len(args.spec) > 1:
                     raise ValueError("Usage: oksoko quota history [TASK_ID|COUNCIL_ID]")
-                history = project_history(eng, project_path, args.spec[0] if args.spec else None)
+                run_id = args.spec[0] if args.spec else None
+                try:
+                    history = project_history(eng, project_path, run_id)
+                except ProjectDirectoryChangedError:
+                    history = global_history(eng.store, run_id)
+                    _warn_global_only(history, args.json)
                 _print_output(history, args.json, display_history)
                 return 0
             if args.action == "reserve":

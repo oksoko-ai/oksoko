@@ -59,6 +59,15 @@ def work_history(service, job_id):
     return report(job_id, rows)
 
 
+def global_history(store, run_id=None):
+    """Read-only global fallback when the cwd project directory identity changed."""
+    if run_id is None:
+        return report(None, store.list_quota_measurements(limit=100))
+    if run_id.startswith("tsk-"):
+        return report(run_id, store.list_quota_measurements(root_task_id=run_id, limit=10000))
+    raise ValueError("Council quota history requires a valid registered project directory.")
+
+
 def project_history(engine, project_path, run_id=None):
     from oksoko.council import Council
 

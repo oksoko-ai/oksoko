@@ -28,6 +28,17 @@ OUTPUT_TRUNCATION_MARKER = "\n...[output truncated by Oksoko]\n"
 
 _terminal_report: ContextVar[dict[str, Any] | None] = ContextVar("terminal_report", default=None)
 _process_evidence: ContextVar[list[ProcessResult] | None] = ContextVar("process_evidence", default=None)
+_attempt_spool: ContextVar[Any | None] = ContextVar("attempt_spool", default=None)
+
+
+@contextmanager
+def attempt_spool_context(spool):
+    """Bind a per-attempt SpoolConfig to ProcessRunner.run without replacing engine.runner."""
+    token = _attempt_spool.set(spool)
+    try:
+        yield
+    finally:
+        _attempt_spool.reset(token)
 
 
 @contextmanager
@@ -170,6 +181,9 @@ _WINDOWS_ENV_KEYS = frozenset({
 })
 
 _WINDOWS_START_GATE = """
+import datetime
+import hashlib
+import json
 import msvcrt
 import os
 import subprocess
@@ -183,23 +197,100 @@ authorized = os.read(gate, 1)
 os.close(gate)
 if authorized != b"1":
     raise SystemExit(125)
-agent = subprocess.Popen(sys.argv[3:], shell=False)
+spool_cfg = None
+cmd_args = sys.argv[3:]
+if len(cmd_args) >= 2 and cmd_args[0] == "--spool-json":
+    spool_cfg = json.loads(cmd_args[1])
+    cmd_args = cmd_args[2:]
+out_fh = err_fh = None
+stdout_path = stderr_path = None
+popen_kwargs = {"shell": False}
+if spool_cfg and spool_cfg.get("spool_dir"):
+    stdout_path = os.path.join(spool_cfg["spool_dir"], "stdout.log")
+    stderr_path = os.path.join(spool_cfg["spool_dir"], "stderr.log")
+    out_fh = open(stdout_path, "wb")
+    err_fh = open(stderr_path, "wb")
+    popen_kwargs["stdout"] = out_fh
+    popen_kwargs["stderr"] = err_fh
+try:
+    agent = subprocess.Popen(cmd_args, **popen_kwargs)
+except BaseException:
+    if out_fh is not None:
+        out_fh.close()
+    if err_fh is not None:
+        err_fh.close()
+    raise
 os.write(ack, b"1")
 os.close(ack)
-raise SystemExit(agent.wait())
+rc = agent.wait()
+if out_fh is not None:
+    out_fh.close()
+if err_fh is not None:
+    err_fh.close()
+if spool_cfg and stdout_path and stderr_path:
+    max_bytes = int(spool_cfg.get("max_spool_bytes") or (16 * 1024 * 1024))
+    oversized_flag = [False]
+    def _hash_file(fpath):
+        st = os.stat(fpath)
+        if st.st_size > max_bytes:
+            oversized_flag[0] = True
+            return st.st_size, None
+        h = hashlib.sha256()
+        total = 0
+        with open(fpath, "rb") as fh:
+            while True:
+                blk = fh.read(65536)
+                if not blk:
+                    break
+                total += len(blk)
+                if total > max_bytes:
+                    oversized_flag[0] = True
+                    return total, None
+                h.update(blk)
+        return total, h.hexdigest()
+    try:
+        out_len, out_sha = _hash_file(stdout_path)
+        err_len, err_sha = _hash_file(stderr_path)
+        oversized = oversized_flag[0]
+        leader = os.getpid()
+        receipt = {
+            "attempt_id": spool_cfg.get("attempt_id"),
+            "task_id": spool_cfg.get("task_id"),
+            "fencing_token": spool_cfg.get("fencing_token"),
+            "pgid": leader,
+            "process_start_id": None,
+            "returncode": rc,
+            "finished_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "stdout_bytes": out_len,
+            "stderr_bytes": err_len,
+            "stdout_sha256": None if oversized else out_sha,
+            "stderr_sha256": None if oversized else err_sha,
+            "oversized": oversized,
+        }
+        tmp_path = os.path.join(spool_cfg["spool_dir"], "exit.json.tmp." + str(leader))
+        dst_path = os.path.join(spool_cfg["spool_dir"], "exit.json")
+        with open(tmp_path, "wb") as rf:
+            rf.write(json.dumps(receipt, sort_keys=True).encode("utf-8"))
+            rf.flush()
+            os.fsync(rf.fileno())
+        os.replace(tmp_path, dst_path)
+    except OSError:
+        pass
+raise SystemExit(rc)
 """
 
 
-def _spawn_windows_gate(platform, argv, gate_read, ack_write, **kwargs):
+def _spawn_windows_gate(platform, argv, gate_read, ack_write, *, spool_json: str | None = None, **kwargs):
     import msvcrt
 
     handles = [msvcrt.get_osfhandle(fd) for fd in (gate_read, ack_write)]
     startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
+    gate_args = ["--spool-json", spool_json, *argv] if spool_json is not None else list(argv)
     try:
         for handle in handles:
             os.set_handle_inheritable(handle, True)
         proc = subprocess.Popen(
-            [sys.executable, "-I", "-c", _WINDOWS_START_GATE, *map(str, handles), *argv],
+            [sys.executable, "-I", "-c", _WINDOWS_START_GATE, *map(str, handles), *gate_args],
             creationflags=platform.creation_flags, startupinfo=startup, close_fds=True, **kwargs,
         )
     finally:
@@ -445,6 +536,56 @@ class _StartupTimeout(TimeoutError):
     pass
 
 
+class _SpoolTailStream:
+    """File-like tail reader that drains completely to EOF after done_event is set."""
+
+    def __init__(self, path: Path, done_event: threading.Event, poll_seconds: float = 0.02) -> None:
+        self._path = path
+        self._done = done_event
+        self._poll = poll_seconds
+        self._fh = None
+        self._closed = False
+
+    def _ensure_open(self) -> bool:
+        if self._fh is not None:
+            return True
+        if self._closed:
+            return False
+        try:
+            self._fh = open(self._path, "rb")
+            return True
+        except FileNotFoundError:
+            return False
+
+    def read1(self, size: int = 8192) -> bytes:
+        while not self._closed:
+            if self._ensure_open():
+                data = self._fh.read(size)
+                if data:
+                    return data
+                if self._done.is_set():
+                    # Process and gate have exited; perform one more read to guarantee final EOF drain.
+                    tail = self._fh.read(size)
+                    return tail
+            elif self._done.is_set():
+                # Gate exited; try one final open in case the file appeared just before exit.
+                if self._ensure_open():
+                    continue
+                return b""
+            time.sleep(self._poll)
+        return b""
+
+    def close(self) -> None:
+        self._closed = True
+        fh = self._fh
+        self._fh = None
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 class ProcessRunner:
     """Executes CLI commands safely without a shell and verifies whole process-group shutdown."""
 
@@ -454,6 +595,7 @@ class ProcessRunner:
         sandbox_writable_tmpfs: bool = False,
         sandbox_unshare_net: bool = False,
         sandbox_tmpfs_bytes: int = 256 * 1024 * 1024,
+        spool=None,
     ) -> None:
         self.logs_dir = logs_dir
         if create:
@@ -463,6 +605,7 @@ class ProcessRunner:
         self.sandbox_writable_tmpfs = sandbox_writable_tmpfs
         self.sandbox_unshare_net = sandbox_unshare_net
         self.sandbox_tmpfs_bytes = max(16 * 1024 * 1024, int(sandbox_tmpfs_bytes))
+        self.spool = spool
 
     @staticmethod
     def verify_readonly_sandbox() -> str:
@@ -496,6 +639,8 @@ class ProcessRunner:
         capture_limit_bytes: int | None = None,
         retain_raw_output: bool = True,
         pass_fds: tuple[int, ...] = (),
+        spool=None,
+        preserve_spool: bool = False,
     ) -> ProcessResult:
         if not argv:
             raise ValueError("argv must not be empty")
@@ -567,10 +712,13 @@ class ProcessRunner:
                 evidence[:] = [result]
             return result
         gate_read = gate_write = ack_read = ack_write = None
+        active_spool = spool if spool is not None else (self.spool if self.spool is not None else _attempt_spool.get())
+        spool_done = threading.Event() if active_spool is not None else None
+        out_tail_stream = err_tail_stream = None
         command = safe_argv
         if launch_check is not None:
             launch_check()
-        if on_start is not None or windows:
+        if on_start is not None or windows or active_spool is not None:
             gate_read, gate_write = os.pipe()
             try:
                 ack_read, ack_write = os.pipe()
@@ -578,21 +726,30 @@ class ProcessRunner:
                 os.close(gate_read)
                 os.close(gate_write)
                 raise
+            env_spec = (
+                json.dumps(active_spool.to_gate_payload("inherit" if env else "empty"))
+                if active_spool is not None
+                else ("inherit" if env else "empty")
+            )
             command = [
                 sys.executable, "-I", "-c", _START_GATE, str(gate_read), str(ack_write),
-                ",".join(map(str, pass_fds)), "inherit" if env else "empty", *safe_argv,
+                ",".join(map(str, pass_fds)), env_spec, *safe_argv,
             ]
         try:
             options = dict(
                 cwd=str(cwd),
                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL if active_spool is not None else subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
                 shell=False,
             )
             if windows:
-                proc = _spawn_windows_gate(plat, safe_argv, gate_read, ack_write, **options)
+                if active_spool is not None:
+                    spool_json = json.dumps(active_spool.to_gate_payload("inherit" if env else "empty"))
+                    proc = _spawn_windows_gate(plat, safe_argv, gate_read, ack_write, spool_json=spool_json, **options)
+                else:
+                    proc = _spawn_windows_gate(plat, safe_argv, gate_read, ack_write, **options)
             else:
                 proc = subprocess.Popen(
                     command, start_new_session=True, **options,
@@ -634,16 +791,22 @@ class ProcessRunner:
             if isinstance(progress, ProcessProgress) and stopped_at is None:
                 last_progress = time.monotonic(), progress
 
+        if active_spool is not None and spool_done is not None:
+            out_tail_stream = _SpoolTailStream(active_spool.spool_dir / "stdout.log", spool_done)
+            err_tail_stream = _SpoolTailStream(active_spool.spool_dir / "stderr.log", spool_done)
+
         t_out = threading.Thread(
             target=read_output,
-            args=(proc.stdout, raw_capture_limit, out_chunks, "stdout", on_output_chunk,
+            args=(out_tail_stream if out_tail_stream is not None else proc.stdout,
+                  raw_capture_limit, out_chunks, "stdout", on_output_chunk,
                   observe_stdout if observer else None, out_stats),
             kwargs={"line_oriented": getattr(observer, "line_oriented", True)},
             daemon=True,
         )
         t_err = threading.Thread(
             target=read_output,
-            args=(proc.stderr, raw_capture_limit, err_chunks, "stderr",
+            args=(err_tail_stream if err_tail_stream is not None else proc.stderr,
+                  raw_capture_limit, err_chunks, "stderr",
                   on_output_chunk if retain_raw_output else None,
                   None if retain_raw_output else stderr_classifier.feed, err_stats),
             kwargs={"truncate_long_records": True},
@@ -807,9 +970,15 @@ class ProcessRunner:
                     proc.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     pass
+            if spool_done is not None:
+                spool_done.set()
             for reader in (t_out, t_err):
                 if reader.ident is not None:
-                    reader.join(timeout=2)
+                    reader.join(timeout=5)
+            if out_tail_stream is not None:
+                out_tail_stream.close()
+            if err_tail_stream is not None:
+                err_tail_stream.close()
             if input_writer is not None:
                 input_writer.join(timeout=2)
             if proc.stdout is not None:
@@ -827,6 +996,10 @@ class ProcessRunner:
                     proc.stdin.close()
                 except OSError:
                     pass
+            if active_spool is not None and completed_normally and not preserve_spool:
+                from oksoko.attempt_spool import cleanup_attempt_spool
+
+                cleanup_attempt_spool(active_spool.spool_dir)
 
         stdout = b"".join(out_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""
         stderr = b"".join(err_chunks).decode("utf-8", errors="replace") if retain_raw_output else ""

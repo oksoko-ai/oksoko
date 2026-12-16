@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.4]
+
+Durable per-attempt output spooling and orphaned process reconciliation (`TD-05` / `HANDOVER-02/07`), plus `v0.7.3` live field fixes.
+
+- **Durable per-attempt spool & orphan recovery (`TD-05` / `HANDOVER-02/07`).** Added `src/oksoko/attempt_spool.py` and extended `_START_GATE`, `_WINDOWS_START_GATE`, `ProcessRunner`, and `StateStore.reconcile_stale_leases()` so managed subprocess attempts write `stdout.log` and `stderr.log` directly to a private `0700` per-attempt spool directory opened outside `bwrap` and emit an atomic `exit.json` receipt (`fsync` + `os.replace`) on process-group drain. `ProcessRunner` tails spool files with guaranteed final EOF drain on normal completion and closes all reader handles before spool cleanup. On supervisor crash, `reconcile_stale_leases()` verifies receipt fencing/identity and bounded digests outside the SQLite write lock, redacts secrets before bounding output, and transitions recovered tasks fail-closed to `needs_review` (`oversized` or tampered spools fail closed to `launch_uncertain`).
+- **`oksoko quota history` changed-inode global fallback (`BUG-V070-05` parity).** `oksoko quota history` now catches `ProjectDirectoryChangedError` and falls back to read-only global history with `_warn_global_only()`, matching `oksoko quota` and `oksoko doctor`.
+- **Bounded transient `agy` auth-probe retry.** `AgyAdapter._probe()` performs at most one bounded retry (with `context.verify()`) strictly for transient IPC/timeout/parse failures, never retrying `paid_api` (`rc=2`) or explicit sign-in/auth errors and preserving fail-closed behavior.
+- **Documentation.** Updated `KNOWN_LIMITATIONS.md` (EN/TR) to clarify that `verify-readonly` falls back to `end_state_tree_hash_only` with `network_isolated=false` whenever trusted Linux `bwrap` is unavailable or OS sandbox is not used.
+
 ## [0.7.3]
 
 Read-only independent audit isolation (`TD-02`), auditor temp-dir pre-checks, and Round 2 `DISSENT`/`CHANGED` JSON documentation (`DOC-V072-01`).
