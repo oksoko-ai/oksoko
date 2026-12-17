@@ -41,6 +41,8 @@ Unsupported capabilities never crash Core; they are enforced during routing and 
 
 Codex uses a nonempty structured terminal error as the primary failure diagnosis. Explicit policy refusal codes on stderr can still stop failover. For a structured failure with an empty reason, stderr supplies the quota, authentication, or network diagnosis.
 
+Claude Code uses `--output-format json` by default. Setting `OKSOKO_CLAUDE_STREAM_JSON_PILOT=1` opts managed runs into `--output-format stream-json --verbose`; a bounded observer extracts the terminal result and records passive `rate_limit_event` observations into the same private status-line snapshot for the matching profile. It does not read OAuth or Keychain data, call usage endpoints, or invent consumption for reset-only events. Mid-turn quota warnings are advisory; a hard threshold crossing is recorded with `stopped: false` and does not terminate the active provider turn.
+
 ## OpenCode CLI adapter
 
 Oksoko registers the stock `opencode` adapter when it finds the CLI on PATH or in its installation directories, including `~/.opencode/bin`, and invokes the discovered binary directly even when its directory is not on PATH. The stock adapter runs `opencode models` in an empty temporary directory and accepts only model IDs from the `opencode` provider that end in `-free`. A blocked API-key environment, failed probe, or missing free model prevents execution. Each execution attempt probes the catalog once, for up to 30 seconds within the attempt timeout. The launch gate verifies the executable, configuration and billing evidence against that attempt's discovery. If the evidence changes, Oksoko refuses launch and a new attempt must discover the catalog again.
