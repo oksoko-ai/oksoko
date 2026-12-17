@@ -38,6 +38,7 @@ EVENT_CATALOG = {
     "checkpoint.recovered": "Recovery published a staged completion checkpoint.",
     "checkpoint.review_required": "A staged checkpoint requires manual review.",
     "checkpoint.saved": "A checkpoint was published.",
+    "deliverable.discarded": "Operator discarded a captured deliverable.",
     "deliverable.applied": "Operator applied a captured deliverable.",
     "external_job.canceled": "An external job receipt was canceled.",
     "external_job.claimed": "A runner claimed an external job receipt.",
@@ -53,6 +54,8 @@ EVENT_CATALOG = {
     "opencode.model_attempt": "An OpenCode free-model attempt finished with its verified outcome.",
     "project.config_updated": "Registered project settings changed.",
     "project.paused": "Automatic task resumption was disabled.",
+    "project.forgotten": "Operator archived a project registration.",
+    "project.restored": "Operator registered a previously forgotten directory again.",
     "project.registered": "A project was registered.",
     "queue.auto_resume_skipped": "The automatic queue resume was skipped.",
     "quota.acceptance_buffer_warning": "Advisory acceptance-margin warning before a write or high-effort launch.",
@@ -87,6 +90,7 @@ EVENT_CATALOG = {
     "worktree.cleanup_fingerprint": "Recorded a worktree fingerprint for a safe cleanup retry.",
     "worktree.cleanup_pending": "A completed task has a worktree pending cleanup.",
     "worktree.created": "An isolated worker worktree was created.",
+    "team.worker_skipped": "A worker was skipped because a prerequisite did not succeed.",
 }
 
 REPLAY_RISKS = ("has_external_side_effects", "non_idempotent", "prompt_blocked", "uncertain_launch")

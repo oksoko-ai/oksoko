@@ -19,7 +19,7 @@ from oksoko.git_utils import sensitive_deliverable_path
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import contains_private_key_content, redact_secrets
-from oksoko.store import StateStore
+from oksoko.store import StateStore, StoreError
 
 _ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
 _EXCLUDES = [
@@ -168,18 +168,99 @@ class WorkFolders:
                     folders.append({"path": path, "name": entry.name})
         return {"parent": parent, "folders": sorted(folders, key=lambda item: item["name"].casefold())}
 
-    def bind(self, path: str) -> dict[str, str]:
+    def _bind_at(self, path: str, root: Path) -> tuple[Path, str]:
         if not path:
             raise FolderError("Bir proje klasörü seçin.")
-        with self._open(path) as (directory, info):
-            selected = directory if isinstance(directory, Path) else self.root.resolve() / path
+        with self._open(path, root=root) as (directory, info):
+            selected = directory if isinstance(directory, Path) else root / path
             if self._overlaps_state(selected):
                 raise FolderError("Oksoko veri klasörü iş bağlamı olarak kullanılamaz.")
-            return {"path": path, "identity": self._identity(info)}
+            return selected, self._identity(info)
+
+    def _project_binding(self, selected: Path) -> tuple[str, bool]:
+        if self.store is None:
+            return "", False
+        projects = {path: (project_id, True) for project_id, path, _ in self.store.list_project_directories()}
+        for project_id, path, _ in reversed(self.store.archived_project_directories()):
+            projects.setdefault(path, (project_id, False))
+        root = project_root_for_folder(selected, projects)
+        return projects[root] if root is not None else ("", True)
+
+    def bind(self, path: str) -> dict[str, str]:
+        if not self.root.is_absolute():
+            raise FolderError("The workflow folder root must be absolute.")
+        root = self.root.resolve()
+        selected, identity = self._bind_at(path, root)
+        return {"path": path, "identity": identity, "root": str(root), "canonical_path": str(selected),
+                "project_id": self._project_binding(selected)[0]}
+
+    def history_binding_status(self, binding: dict[str, str]) -> str:
+        """Resolve stored work independently of the current picker root."""
+        try:
+            root = Path(binding["root"])
+            selected, identity = self._bind_at(binding["path"], root)
+            if (str(selected) != binding["canonical_path"] or root.resolve() != root
+                    or identity != binding["identity"]):
+                return "unresolved"
+            project_id = binding["project_id"]
+            current_id, active = self._project_binding(selected)
+            if project_id and self.store and self.store.get_project(project_id) is None:
+                return "forgotten"
+            if current_id != project_id or not active:
+                return "unresolved"
+            if project_id and self.store:
+                project = self.store.get_project(project_id)
+                origin = Path(project.canonical_path)
+                recorded = self.store.recorded_project_directory_identity(project_id, origin)
+                if recorded is None or StateStore._directory_identity(origin) != recorded:
+                    return "unresolved"
+            return "verified"
+        except (FolderError, StoreError, OSError, RuntimeError, KeyError, TypeError, ValueError):
+            return "unresolved"
+
+    def backfill_binding(self, binding: dict[str, str], origin_project: str | None) -> dict[str, str] | None:
+        """Backfill only an original root or a directory proved by the recorded project and folder identity."""
+        if self.store is None or "project_id" in binding:
+            return None
+        candidates: set[Path] = set()
+        if binding.get("root"):
+            candidates.add(Path(binding["root"]))
+        archived = self.store.archived_project_directories()
+        if origin_project is not None:
+            records = [*self.store.list_project_directories(), *archived]
+            relative = Path(binding["path"])
+            for project_id, original, recorded in records:
+                if project_id != origin_project or recorded is None or StateStore._directory_identity(original) != recorded:
+                    continue
+                # The original project can be the selected directory or any ancestor of it.
+                for index in range(len(relative.parts) + 1):
+                    prefix = relative.parts[:index]
+                    root = original
+                    for _ in prefix:
+                        root = root.parent
+                    if root.joinpath(*prefix) == original:
+                        candidates.add(root)
+        verified = []
+        for root in candidates:
+            try:
+                selected, identity = self._bind_at(binding["path"], root)
+            except FolderError:
+                continue
+            if identity != binding["identity"] or root.resolve() != root:
+                continue
+            # A root and inode can survive forget and re-registration. Without a
+            # saved project ID they cannot prove which registration owned the report.
+            if origin_project is None and any(selected.is_relative_to(path) or identity == recorded
+                                              for _, path, recorded in archived):
+                continue
+            project_id, _ = self._project_binding(selected)
+            if origin_project is None or project_id == origin_project:
+                verified.append({**binding, "root": str(root), "canonical_path": str(selected), "project_id": project_id})
+        return verified[0] if len(verified) == 1 else None
 
     def check(self, binding: dict[str, str]) -> None:
-        if self.bind(binding["path"]) != binding:
-            raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlatın.")
+        if binding.get("root") != str(self.root.resolve()) or self.history_binding_status(binding) != "verified":
+            raise FolderError("The workflow folder binding changed or could not be verified. Start a new workflow.")
 
     def _snapshot_filters(self, selected: Path) -> _SnapshotFilters:
         if self.store is None:
@@ -189,7 +270,10 @@ class WorkFolders:
         identities: dict[str, set[str]] = {}
         user_projects = []
         state_roots = tuple(root.resolve() for root in self.state_roots)
-        for project_id, path, recorded in self.store.list_project_directories():
+        active = self.store.list_project_directories()
+        active_paths = {path for _, path, _ in active}
+        archived = [record for record in self.store.archived_project_directories() if record[1] not in active_paths]
+        for project_id, path, recorded in (*archived, *active):
             current = StateStore._directory_identity(path)
             projects[path] = (project_id, recorded or current)
             for identity in {recorded, current} - {None}:
@@ -319,6 +403,7 @@ class WorkFolders:
         self, binding: dict[str, str], destination: Path, *, project_id: str | None = None,
         reuse_only: bool = False,
     ) -> None:
+        self.check(binding)
         with self._open(binding["path"]) as (source, info):
             selected = source if isinstance(source, Path) else self.root.resolve() / binding["path"]
             if self._identity(info) != binding["identity"] or self._overlaps_state(selected):

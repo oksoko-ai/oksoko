@@ -1,0 +1,406 @@
+"""Offline regression coverage for project archival and digest-bound approvals."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import threading
+import time
+import unittest
+from contextlib import closing, redirect_stderr, redirect_stdout
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.adapters.registry import AdapterRegistry
+from oksoko.cli import main
+from oksoko.config import GlobalConfig, resolve_paths
+from oksoko.conversation import ConversationError, ConversationService
+from oksoko.core import OksokoEngine, PolicyViolationError
+from oksoko.models import Mode, Role, TaskStatus
+from oksoko.observability import EVENT_CATALOG
+from oksoko.platform import get_platform
+from oksoko.store import StateStore, StoreError
+from oksoko.web import PanelJobs
+from oksoko.work import WorkService
+
+import test_telegram_bot as telegram
+
+
+class ForgetTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.paths = resolve_paths(self.root / "oksoko")
+        self.project = self.root / "checkouts" / "demo"
+        self.project.mkdir(parents=True)
+        self.file = self.project / "project.txt"
+        self.file.write_text("Keep this file.", encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_HOME": str(self.root / "oksoko"),
+                                                "OKSOKO_WEB_PROJECT_ROOT": str(self.project.parent)}))
+        self.adapter = FakeAdapter("fixture", dynamic_handler=lambda *_: FakeScriptStep(stdout="fixture reply"))
+        self.engine = OksokoEngine(paths=self.paths, registry=AdapterRegistry([self.adapter]),
+                                   config=GlobalConfig(allowed_providers=["fixture"], max_retries=0))
+        self.store = self.engine.store
+        self.project_id = self.engine.init_project(self.project).project_id
+
+    def forget(self, **kwargs):
+        return self.engine.forget_project(self.project_id, confirm=True, **kwargs)
+
+    def task(self, session, project_id=None, *, source_id=None):
+        project_id = project_id or self.project_id
+        task, _ = self.store.create_task(
+            project_id=project_id, session_id=session.session_id, director_provider="fixture",
+            assigned_provider="fixture", role=Role.DIRECTOR, mode=Mode.SOLO, description="Fixture task",
+            working_dir=str(self.project), execution_spec={"source_project_id": source_id} if source_id else None,
+        )
+        return task
+
+    def reserve(self, request_id):
+        return self.store.reserve_external_job(project_id=self.project_id, owner_fingerprint="owner",
+                                               request_id=request_id, worker_profile="fixture",
+                                               request_sha256="a" * 64)["job_id"]
+
+    def work(self):
+        service = ConversationService(self.engine)
+        return WorkService(service, start=False)
+
+    def submit_subfolder(self, work):
+        folder = self.project / "docs"
+        folder.mkdir(exist_ok=True)
+        return work.submit(None, {"text": "Summarize this subject", "mode": "analysis",
+                                  "request_id": "folder-work", "folder": "demo/docs"})
+
+    def report(self, work, job, *, legacy):
+        # Seed an earlier completed job as well as a turn derived from its report.
+        with work.conversations._database() as db:
+            row = db.execute("SELECT folder FROM panel_work WHERE id = ?", (job["id"],)).fetchone()
+            binding = json.loads(row["folder"])
+            if legacy:
+                binding = {key: binding[key] for key in ("path", "identity")}
+            db.execute("UPDATE panel_work SET folder = ?, status = 'succeeded' WHERE id = ?",
+                       (json.dumps(binding), job["id"]))
+            db.execute("INSERT INTO work_context (chat_id,work_id,request,result) VALUES (?,?,?,?)",
+                       (job["chat_id"], job["id"], "previous work request", "private report marker"))
+            db.execute("""INSERT INTO turns (chat_id, request_key, user_text, assistant_text, state)
+                          VALUES (?, 'old-key', 'derived question marker', 'derived answer marker', 'completed')""",
+                       (job["chat_id"],))
+            return binding
+
+    def test_cli_archives_registration_and_restores_with_fresh_binding(self):
+        def cli(*args):
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
+                rc = main(["forget", *args, "--json"], engine=self.engine)
+            return rc, stdout.getvalue()
+
+        self.assertEqual(cli(str(self.project))[0], 1)
+        self.assertIsNotNone(self.store.get_project(self.project_id))
+        rc, stdout = cli(self.project_id, "--confirm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stdout)["status"], "forgotten")
+        self.assertEqual(self.store.list_projects(), [])
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "Keep this file.")
+        self.assertEqual(self.forget()["status"], "forgotten")
+        self.assertEqual(len(self.store.list_events(event_type="project.forgotten")), 1)
+        restored = self.engine.init_project(self.project)
+        self.assertNotEqual(restored.project_id, self.project_id)
+        self.assertEqual(self.store.list_projects(), [restored])
+        self.assertEqual(self.store.list_events(event_type="project.restored")[0]["project_id"], restored.project_id)
+        self.assertEqual(self.store.list_tasks(project_id=restored.project_id), [])
+        rc, stdout = cli(str(self.project), "--confirm")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stdout)["project_id"], restored.project_id)
+
+    def test_active_lease_task_and_reservation_each_block(self):
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        self.assertIn("lease", self.forget()["blockers"])
+        task = self.task(session)
+        with self.store.transaction() as db:
+            db.execute("UPDATE leases SET active = 0 WHERE project_id = ?", (self.project_id,))
+        self.assertEqual(self.forget()["blockers"], ["queued_task"])
+        with self.store.transaction() as db:
+            db.execute("UPDATE tasks SET status = 'canceled' WHERE task_id = ?", (task.task_id,))
+        self.reserve("reserved")
+        self.assertEqual(self.forget()["blockers"], ["external_job"])
+
+    def test_core_lease_inherited_from_a_chat_workspace_blocks(self):
+        private = self.root / "scratch"
+        private.mkdir()
+        project = self.engine.init_project(private)
+        session = self.store.create_director_session(project.project_id, "fixture", Mode.SOLO)
+        task = self.task(session, project.project_id, source_id=self.project_id)
+        with self.store.transaction() as db:
+            db.execute("UPDATE tasks SET status = 'needs_review' WHERE task_id = ?", (task.task_id,))
+        self.assertEqual(self.forget()["blockers"], ["lease"])
+
+    def test_stale_claims_settle_and_unverifiable_claim_blocks(self):
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        task = self.task(session)
+        self.store.transition_task(task.task_id, TaskStatus.CANCELED, expected_session_id=session.session_id,
+                                   expected_fencing_token=session.fencing_token)
+        self.store.release_session(session.session_id)
+        canceled, dead, replaced, unknown = (self.reserve(name) for name in ("canceled", "dead", "replaced", "unknown"))
+        with self.store.transaction() as db:
+            db.executemany(
+                "UPDATE external_job_receipts SET status = 'claimed', runner_pid = ?, runner_start_id = ?, task_id = ? "
+                "WHERE job_id = ?",
+                [(11, "boot:1", task.task_id, canceled), (12, "boot:1", None, dead),
+                 (13, "boot:1", None, replaced), (None, None, None, unknown)],
+            )
+
+        platform = get_platform()
+        with patch.object(type(platform), "is_pid_alive", side_effect=lambda pid: pid != 12), patch.object(
+            type(platform), "process_start_id", return_value="boot:2",
+        ):
+            self.assertEqual(self.forget()["blockers"], ["external_job"])
+        with self.store.transaction() as db:
+            statuses = dict(db.execute("SELECT job_id, status FROM external_job_receipts"))
+            self.assertEqual(statuses, {canceled: "canceled", dead: "needs_review",
+                                        replaced: "needs_review", unknown: "claimed"})
+            db.execute("UPDATE external_job_receipts SET status = 'canceled' WHERE job_id = ?", (unknown,))
+        self.assertEqual(self.forget()["status"], "forgotten")
+        with self.assertRaises(StoreError):
+            self.reserve("post-forget")
+
+    def test_digestless_and_pending_deliverables_and_exact_discard(self):
+        delivery = self.paths.delivery_location(self.project_id, "worker")
+        delivery.mkdir(parents=True)
+        self.assertEqual(self.forget(discard_deliverables=True)["blockers"], ["unverified_deliverable"])
+        manifest = delivery / "manifest.json"
+        original = b'{"task_id":"worker","files":[]}'
+        digest = hashlib.sha256(original).hexdigest()
+        manifest.write_bytes(original)
+        self.store.append_event("deliverable.applied", "test", {}, project_id=self.project_id, task_id="worker")
+        self.assertEqual(self.forget()["blockers"], ["deliverable"])
+        discarded = self.forget(discard_deliverables=True)
+        self.assertEqual(discarded["discarded_deliverables"], [{"task_id": "worker", "manifest_sha256": digest}])
+        self.engine.init_project(self.project)
+        self.assertTrue(self.engine.inspect_deliverable(self.project, "worker")["discarded"])
+        self.assertEqual(self.engine.list_deliverables(self.project), [])
+        with self.assertRaises((PolicyViolationError, StoreError)):
+            self.engine.apply_deliverable(self.project, "worker", confirm=True, expected_manifest_sha256=digest)
+        manifest.write_bytes(original + b"\n")
+        with self.assertRaises(StoreError):
+            self.engine.inspect_deliverable(self.project, "worker")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "Keep this file.")
+
+    def test_legacy_subfolder_and_derived_turns_stay_out_after_root_change(self):
+        work = self.work()
+        job = self.submit_subfolder(work)
+        self.report(work, job, legacy=True)
+        self.assertEqual(self.forget()["status"], "forgotten")
+        alternate = self.root / "different-root"
+        (alternate / "demo" / "docs").mkdir(parents=True)
+        with patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(alternate)}):
+            service = ConversationService(self.engine)
+            with self.assertRaises(ConversationError) as raised:
+                service.send(job["chat_id"], "Explain earlier results", "blocked")
+            self.assertEqual(raised.exception.code, "work_binding_unresolved")
+            self.assertEqual(self.adapter.calls, [])
+            service.send(job["chat_id"], "Fresh question", "clean", clean_context=True)
+            service.send(job["chat_id"], "Follow up on the fresh question", "followup")
+            prompt = self.adapter.calls[-1].prompt
+            self.assertIn("Fresh question", prompt)
+            for marker in ("private report marker", "derived question marker", "derived answer marker"):
+                self.assertNotIn(marker, prompt)
+            resumed = WorkService(service, start=False).submit(
+                job["chat_id"], {"text": "Analyze the fresh question", "mode": "analysis", "request_id": "new-work"},
+            )
+            with service._database() as db:
+                context = db.execute("SELECT context FROM panel_work WHERE id = ?", (resumed["id"],)).fetchone()[0]
+            self.assertIn("Fresh question", context)
+            self.assertNotIn("private report marker", context)
+
+    def test_new_and_provable_legacy_bindings_persist_and_expire_on_forget(self):
+        work = self.work()
+        job = self.submit_subfolder(work)
+        binding = self.report(work, job, legacy=False)
+        self.assertEqual(binding["canonical_path"], str(self.project / "docs"))
+        self.assertEqual(binding["project_id"], self.project_id)
+        # A legacy scoped job carries the originating project along with its folder identity.
+        with work.conversations._database() as db:
+            legacy = {key: binding[key] for key in ("path", "identity")}
+            db.execute("UPDATE panel_work SET folder = ?, owner_project_id = ? WHERE id = ?",
+                       (json.dumps(legacy), self.project_id, job["id"]))
+        work.conversations.send(job["chat_id"], "Explain the verified report", "verified")
+        self.assertIn("private report marker", self.adapter.calls[-1].prompt)
+        with work.conversations._database() as db:
+            saved = json.loads(db.execute("SELECT folder FROM panel_work WHERE id = ?", (job["id"],)).fetchone()[0])
+        self.assertEqual(saved, binding)
+        self.assertEqual(self.forget()["status"], "forgotten")
+        self.engine.init_project(self.project)
+        with self.assertRaises(ConversationError) as raised:
+            work.conversations.send(job["chat_id"], "Explain it again", "forgotten")
+        self.assertEqual(raised.exception.code, "work_project_forgotten")
+
+    def test_legacy_root_and_inode_cannot_prove_a_restored_registration(self):
+        work = self.work()
+        job = self.submit_subfolder(work)
+        binding = self.report(work, job, legacy=False)
+        legacy = {key: binding[key] for key in ("root", "path", "identity")}
+        with work.conversations._database() as db:
+            db.execute("UPDATE panel_work SET folder = ? WHERE id = ?", (json.dumps(legacy), job["id"]))
+        self.assertEqual(self.forget()["status"], "forgotten")
+        self.engine.init_project(self.project)
+        with self.assertRaises(ConversationError) as raised:
+            work.conversations.send(job["chat_id"], "Continue the old report", "after-restore")
+        self.assertEqual(raised.exception.code, "work_binding_unresolved")
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_pending_work_and_telegram_jobs_block(self):
+        work = self.work()
+        job = self.submit_subfolder(work)
+        self.assertIn("work_job", self.forget()["blockers"])
+        work.cancel(job["id"])
+        with closing(telegram.tb.BotStore(self.paths.state_dir / "telegram" / "bot.db")) as bot:
+            job_id = bot.add_job(telegram.OWNER, str(self.project), "demo", "Request", 1.0)
+            self.assertIn("telegram_job", self.forget()["blockers"])
+            bot.update_job(job_id, status="canceled")
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_invalid_legacy_queue_entry_does_not_stop_later_work(self):
+        work = self.work()
+        job = self.submit_subfolder(work)
+        with work.conversations._database() as db:
+            folder = json.loads(db.execute("SELECT folder FROM panel_work WHERE id = ?", (job["id"],)).fetchone()[0])
+            legacy = {key: folder[key] for key in ("path", "identity")}
+            db.execute("UPDATE panel_work SET folder = ? WHERE id = ?", (json.dumps(legacy), job["id"]))
+        valid = work.submit(None, {"text": "Compare these ideas", "mode": "analysis", "request_id": "valid"})
+        self.assertEqual(work._claim()["id"], valid["id"])
+        self.assertEqual(work.get(job["id"])["status"], "needs_review")
+
+    def test_schema_8_preserves_active_state_on_migration(self):
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        task = self.task(session)
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE projects DROP COLUMN archived_path")
+            db.execute("DROP TABLE project_activities")
+            db.execute("PRAGMA user_version = 8")
+        self.assertEqual(StateStore(self.paths.db_file, read_only=True).list_projects()[0].project_id, self.project_id)
+        migrated = StateStore(self.paths.db_file)
+        self.assertEqual(migrated.get_project(self.project_id).canonical_path, str(self.project))
+        self.assertEqual(migrated.get_task(task.task_id), task)
+        self.assertEqual(migrated.get_lease(self.project_id).session_id, session.session_id)
+        self.assertTrue(migrated.list_events(event_type="task.created", task_id=task.task_id))
+        with migrated.read_transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_schema_8_migrates_preserving_legacy_tombstones_and_refuses_downgrade(self):
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE projects DROP COLUMN archived_path")
+            db.execute("ALTER TABLE projects ADD COLUMN forgotten_at TEXT")
+            db.execute("UPDATE projects SET forgotten_at = 'legacy'")
+            db.execute("PRAGMA user_version = 8")
+        migrated = StateStore(self.paths.db_file)
+        self.assertEqual(migrated.list_projects(), [])
+        self.assertEqual(migrated.archived_project_directories()[0][1], self.project)
+        with migrated.read_transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with patch("oksoko.store.SCHEMA_VERSION", 8):
+            for read_only in (False, True):
+                with self.subTest(read_only=read_only), self.assertRaisesRegex(StoreError, "newer version"):
+                    StateStore(self.paths.db_file, read_only=read_only)
+
+    def test_panel_cleanup_retries_per_activity_and_shutdown_is_bounded(self):
+        panel = PanelJobs(self.engine)
+        self.addCleanup(panel.join)
+        self.addCleanup(panel.stop_accepting)
+        project = self.store.get_project(self.project_id)
+        first_started, release_first, second_finished = threading.Event(), threading.Event(), threading.Event()
+        injected, cleanup_attempted = threading.Event(), threading.Event()
+        self.addCleanup(release_first.set)
+
+        def dispatch(job):
+            if job.prompt == "first":
+                first_started.set()
+                self.assertTrue(release_first.wait(5))
+            else:
+                second_finished.set()
+
+        real_finish = self.store.finish_project_activity
+
+        def finish(activity_id):
+            if not injected.is_set():
+                injected.set()
+                raise StoreError("Injected sidecar validation failure")
+            cleanup_attempted.set()
+            real_finish(activity_id)
+
+        with patch.object(panel, "_dispatch", side_effect=dispatch), patch.object(
+            self.store, "finish_project_activity", side_effect=finish,
+        ):
+            panel.submit(project, "first")
+            self.assertTrue(first_started.wait(2))
+            panel.submit(project, "second")
+            self.assertIn("panel_job", self.forget()["blockers"])
+            with self.store.transaction():
+                release_first.set()
+                self.assertTrue(second_finished.wait(2))
+                self.assertTrue(injected.wait(2))
+                self.assertTrue(cleanup_attempted.wait(2))
+                panel.stop_accepting()
+                started = time.monotonic()
+                panel.join()
+                self.assertLess(time.monotonic() - started, 1.5)
+                self.assertTrue(panel.cleanup_worker.is_alive())
+            panel.cleanup_worker.join(3)
+        self.assertFalse(panel.cleanup_worker.is_alive())
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_catalog_covers_forget_events(self):
+        self.assertTrue({"project.forgotten", "project.restored", "deliverable.discarded"} <= EVENT_CATALOG.keys())
+
+
+class TelegramForgetTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = telegram.TelegramBotTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.tearDown)
+
+    def test_reject_verifies_digest_and_replacement_remains_actionable(self):
+        bot = self.fixture
+        _, stale_apply, stale_reject = bot.finished_write()
+        info = bot.deliveries["worker"]
+        digest_a = info["manifest_sha256"]
+        info["manifest_sha256"] = "b" * 64
+        bot.deliver(telegram.press(stale_reject))
+        self.assertEqual(bot.api.texts()[-1], telegram.tb.msg("delivery_changed"))
+        self.assertFalse(bot.store.delivery_rejected(1, "worker", digest_a))
+        info["manifest_sha256"] = digest_a
+        bot.bot._send_delivery_card(bot.store.job(1), "worker", info["manifest"], digest_a)
+        reject = bot.api.buttons()[-1]["callback_data"]
+        bot.deliver(telegram.press(reject, update_id=3))
+        self.assertTrue(bot.store.delivery_rejected(1, "worker", digest_a))
+        info["manifest_sha256"] = "b" * 64
+        bot.bot._send_deliveries(bot.store.job(1))
+        _, apply, _ = (button["callback_data"] for button in bot.api.buttons())
+        bot.deliver(telegram.press(stale_apply, update_id=4), telegram.press(apply, update_id=5))
+        apply_calls = [call for call in bot.cli_calls if "apply" in call]
+        self.assertEqual(len(apply_calls), 1)
+        self.assertEqual(apply_calls[0][-1], "b" * 64)
+
+    def test_legacy_reject_needs_a_fresh_card_and_discard_is_explained(self):
+        bot = self.fixture
+        bot.finished_write()
+        old = bot.deliveries["worker"]
+        digest = old["manifest_sha256"]
+        payload = {"job": 1, "task": "worker", "digest": digest}
+        bot.store.conn.execute("INSERT INTO rejected_deliverables VALUES (1, 'worker')")
+        bot.store.conn.execute("DELETE FROM fresh_delivery_cards")
+        bot.store.conn.execute("INSERT INTO notified_deliverables VALUES (1, 'worker', ?)", (digest,))
+        self.assertFalse(bot.store.delivery_notified(1, "worker", digest))
+        bot.bot._on_delivery(telegram.OWNER, "apply", payload)
+        self.assertIn(telegram.tb.msg("delivery_reconfirm"), bot.api.texts())
+        self.assertFalse(any("apply" in call for call in bot.cli_calls))
+        bot.deliveries["worker"] = {"task_id": "worker", "discarded": True, "manifest_sha256": digest}
+        bot.bot._on_delivery(telegram.OWNER, "apply", payload)
+        self.assertEqual(bot.api.texts()[-1], telegram.tb.msg("delivery_discarded"))
+        count = len(bot.api.texts())
+        bot.bot._send_deliveries(bot.store.job(1))
+        self.assertEqual(len(bot.api.texts()), count)

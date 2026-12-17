@@ -215,6 +215,16 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         command.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     # init
+    p_forget = sub.add_parser(
+        "forget", help="Archive an idle project registration",
+        epilog="The first writable open migrates state from schema 8 to 9. Stop older Oksoko services before "
+               "upgrading. Older versions refuse schema 9. To roll back, restore a pre-upgrade state backup.",
+    )
+    p_forget.add_argument("project_id_or_path")
+    p_forget.add_argument("--confirm", action="store_true", help="Confirm removal of the registration")
+    p_forget.add_argument("--discard-deliverables", action="store_true", help="Discard pending verified packages")
+    p_forget.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+
     p_init = sub.add_parser("init", help="Register the current project safely with Oksoko")
     p_init.add_argument("--allow", help="Comma-separated provider allowlist (e.g. claude,codex)")
     p_init.add_argument("--auto-failover", choices=["on", "off"], default=None)
@@ -1040,7 +1050,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         argv.insert(0, "--json")
     parser = build_parser(json_run_errors=bool(json_positions))
     args, extras = parser.parse_known_args(argv)
-    json_run = args.command in ("run", "council", "campaign") and args.json
+    json_run = args.command in ("run", "council", "campaign", "forget") and args.json
     if extras:
         parser.json_failure = json_run
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -1335,6 +1345,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 if is_managed_worker_readonly(paths.db_file):
                     raise PolicyViolationError("Managed workers cannot reserve external jobs")
                 external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
+        if args.command == "forget" and not args.confirm:
+            raise PolicyViolationError("Forgetting a project requires explicit confirmation (--confirm).")
         read_only_observability = (
             args.command == "trace"
             or (args.command == "quota" and args.action == "history")
@@ -1616,6 +1628,19 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             _print_output(data, args.json, lambda d: _print_quota(d))
             return 0
 
+        if args.command == "forget":
+            result = eng.forget_project(args.project_id_or_path, confirm=args.confirm,
+                                        discard_deliverables=args.discard_deliverables)
+            status = result["status"]
+            if args.json:
+                _print_output(result, True)
+            elif status == "forgotten":
+                print(f"Forgot project {result['project_id']}.")
+            elif status == "blocked":
+                print("Project removal blocked by " + ", ".join(result["blockers"]) + ".")
+            else:
+                print("Project is not registered.")
+            return int(status != "forgotten")
         if args.command == "init":
             allowed = [x.strip() for x in args.allow.split(",") if x.strip()] if args.allow else None
             proj = eng.init_project(

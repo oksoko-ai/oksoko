@@ -218,6 +218,8 @@ MESSAGES_TR: dict[str, str] = {
         "#{job} uygulanamadı: {path} bu iş bittikten sonra projede değişti. Hiçbir dosya değişmedi. "
         "İsteği projenin güncel hâli üzerinde yeniden çalıştırabilirsiniz."
     ),
+    "delivery_discarded": "Bu değişiklik paketi Oksoko’da atıldı.",
+    "delivery_reconfirm": "Önceki ret bu pakete doğrulanabilir biçimde bağlı değil. Yeni karttan karar verin.",
     "delivery_rejected": "#{job} için değişiklik paketi reddedildi.",
     "diff_empty": "Dosya içeriklerinde gösterilecek metin farkı yok.",
     "diff_skipped": "{path}: dosya büyük, ikili veya güvenli olarak okunamadı.",
@@ -274,6 +276,8 @@ MESSAGES_TR: dict[str, str] = {
     "thread_no_jobs": "Bu panel sohbetinde iş yok.",
     "thread_canceled": "Panel sohbetinde {count} iş durduruldu.",
     "thread_nothing_to_cancel": "Bu panel sohbetinde durdurulacak iş yok.",
+    "thread_forgotten": "Bu rapor unutulmuş bir projeye ait. Yeni bir sohbet başlatın.",
+    "thread_unresolved": "Bu raporun proje bağlantısı doğrulanamadı. Yeni bir sohbet başlatın.",
     "thread_unavailable": "Bu panel sohbetine şu an ulaşılamadı. Yeni iş başlatılmadı.",
     "thread_text_only": "Panel sohbetine yalnızca yazılı yanıt ekleyebilirim.",
     "btn_thread_status": "Durumu yenile",
@@ -815,6 +819,12 @@ class BotStore:
                 PRIMARY KEY (chat_id, message_id));
             CREATE TABLE IF NOT EXISTS rejected_deliverables (
                 job_id INTEGER NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY (job_id, task_id));
+            CREATE TABLE IF NOT EXISTS rejected_delivery_digests (
+                job_id INTEGER NOT NULL, task_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+                PRIMARY KEY (job_id, task_id, manifest_digest));
+            CREATE TABLE IF NOT EXISTS fresh_delivery_cards (
+                job_id INTEGER NOT NULL, task_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
+                PRIMARY KEY (job_id, task_id, manifest_digest));
             CREATE TABLE IF NOT EXISTS notified_deliverables (
                 job_id INTEGER NOT NULL, task_id TEXT NOT NULL, manifest_digest TEXT NOT NULL,
                 PRIMARY KEY (job_id, task_id, manifest_digest));
@@ -838,6 +848,8 @@ class BotStore:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN pid_start_id TEXT")
         if "fresh_from_job" not in columns:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN fresh_from_job INTEGER")
+        if "project_id" not in columns:
+            self.conn.execute("ALTER TABLE jobs ADD COLUMN project_id TEXT")
         if "quota_binding" not in columns:
             self.conn.execute("ALTER TABLE jobs ADD COLUMN quota_binding TEXT")
         # Failure reason shown to the owner (never an "answer" to continue from) and result delivery retries.
@@ -913,14 +925,14 @@ class BotStore:
                 *, scope: str = "read_only", agent: str | None = None,
                 attachment: str | None = None, parent_job: int | None = None,
                 status: str = "queued", fresh_from_job: int | None = None,
-                quota_binding: str | None = None) -> int:
+                quota_binding: str | None = None, project_id: str | None = None) -> int:
         key = f"telegram-{secrets.token_hex(8)}"
         cur = self.conn.execute(
             "INSERT INTO jobs(chat_id, project_path, project_name, text, idempotency_key, status, "
-            "created_at, scope, agent, attachment, parent_job, fresh_from_job, quota_binding) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "created_at, scope, agent, attachment, parent_job, fresh_from_job, quota_binding, project_id) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (chat_id, project_path, project_name, text, key, status, now, scope, agent, attachment, parent_job,
-             fresh_from_job, quota_binding))
+             fresh_from_job, quota_binding, project_id))
         return int(cur.lastrowid)
 
     def fresh_job(self, original_id: int) -> sqlite3.Row | None:
@@ -952,22 +964,33 @@ class BotStore:
         ).fetchall()
         return [row["attachment"] for row in rows]
 
-    def reject_delivery(self, job_id: int, task_id: str) -> None:
-        self.conn.execute("INSERT OR IGNORE INTO rejected_deliverables VALUES (?, ?)", (job_id, task_id))
+    def reject_delivery(self, job_id: int, task_id: str, digest: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO rejected_delivery_digests VALUES (?, ?, ?)",
+                          (job_id, task_id, digest))
 
-    def delivery_rejected(self, job_id: int, task_id: str) -> bool:
-        return self.conn.execute(
-            "SELECT 1 FROM rejected_deliverables WHERE job_id=? AND task_id=?", (job_id, task_id)
-        ).fetchone() is not None
+    def legacy_delivery_rejected(self, job_id: int, task_id: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM rejected_deliverables WHERE job_id=? AND task_id=?",
+                                 (job_id, task_id)).fetchone() is not None
+
+    def delivery_rejected(self, job_id: int, task_id: str, digest: str | None = None) -> bool:
+        query = "SELECT 1 FROM rejected_delivery_digests WHERE job_id=? AND task_id=?"
+        if digest is None:
+            return (self.legacy_delivery_rejected(job_id, task_id)
+                    or self.conn.execute(query, (job_id, task_id)).fetchone() is not None)
+        return self.conn.execute(query + " AND manifest_digest=?", (job_id, task_id, digest)).fetchone() is not None
 
     def delivery_notified(self, job_id: int, task_id: str, digest: str) -> bool:
-        return self.conn.execute(
-            "SELECT 1 FROM notified_deliverables WHERE job_id=? AND task_id=? AND manifest_digest=?",
-            (job_id, task_id, digest),
+        params = (job_id, task_id, digest)
+        if self.conn.execute(
+            "SELECT 1 FROM fresh_delivery_cards WHERE job_id=? AND task_id=? AND manifest_digest=?", params,
+        ).fetchone() is not None:
+            return True
+        return not self.legacy_delivery_rejected(job_id, task_id) and self.conn.execute(
+            "SELECT 1 FROM notified_deliverables WHERE job_id=? AND task_id=? AND manifest_digest=?", params,
         ).fetchone() is not None
 
     def mark_delivery_notified(self, job_id: int, task_id: str, digest: str) -> None:
-        self.conn.execute("INSERT OR IGNORE INTO notified_deliverables VALUES (?, ?, ?)", (job_id, task_id, digest))
+        self.conn.execute("INSERT OR IGNORE INTO fresh_delivery_cards VALUES (?, ?, ?)", (job_id, task_id, digest))
 
     def job(self, job_id: int) -> sqlite3.Row | None:
         return self.conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -1197,6 +1220,11 @@ def registered_project_identity(paths: OksokoPaths, project: Path) -> str | None
         return None
 
 
+@dataclass(frozen=True)
+class _DiscardedDelivery:
+    digest: str
+
+
 # --------------------------------------------------------------------------- the bot
 
 class Bot:
@@ -1219,6 +1247,8 @@ class Bot:
         threads: ThreadRouter | None = None,
         pairing_hook: Callable[..., dict | None] | None = None,
         refresh_config: Callable[[], BotConfig] | None = None,
+        project_admission: Callable = nullcontext,
+        project_registration: Callable[[Path], str | None] | None = None,
     ) -> None:
         self.api, self.config, self.store, self.work_dir = api, config, store, work_dir
         self.threads = threads
@@ -1226,6 +1256,8 @@ class Bot:
         self.refresh_config = refresh_config
         self.projects, self.launcher, self.clock, self.log = projects, launcher, clock, log
         self.project_identity = project_identity
+        self.project_admission = project_admission
+        self.project_registration = project_registration
         self.sensitive_excludes = sensitive_excludes
         self.cli = cli or default_cli
         self.max_concurrent = max(1, int(max_concurrent))
@@ -1365,6 +1397,13 @@ class Bot:
         try:
             return getattr(self.threads, method)(bot_binding=bot_binding(self.config.token), **params)
         except Exception as exc:  # noqa: BLE001 - storage, provider and validation errors all fail closed
+            from oksoko.conversation import ConversationError
+
+            if method == "telegram_follow_up" and isinstance(exc, ConversationError):
+                if exc.code == "work_project_forgotten":
+                    return {"history_error": "thread_forgotten"}
+                if exc.code == "work_binding_unresolved":
+                    return {"history_error": "thread_unresolved"}
             self.log(f"panel thread {method} failed: {type(exc).__name__}")
             return None
 
@@ -1407,6 +1446,8 @@ class Bot:
             result = self._thread_call("telegram_follow_up", text=text, **common)
             if result is None:
                 self.send(chat_id, msg("thread_unavailable"))
+            elif result.get("history_error"):
+                self.send(chat_id, msg(result["history_error"]))
             elif not result.get("duplicate"):
                 output = safe_text(str(result.get("reply") or msg("no_output")), scrub=(self.config.token,))
                 reply_id = self.send(chat_id, msg("thread_reply", output=output))
@@ -1567,6 +1608,8 @@ class Bot:
         card = self._new_card()
         payload: dict[str, Any] = {"name": project.name, "path": project.path, "text": text}
         body = msg("card", project=project.name, text=text)
+        if self.project_registration is not None:
+            payload["project_id"] = self.project_registration(Path(project.path))
         if parent is not None:
             payload["parent"] = parent
             body = msg("card_follow_up", parent=parent, project=project.name, text=text)
@@ -1591,15 +1634,24 @@ class Bot:
             return
         created: list[int] = []
         missing_attachment = False
+        project_changed = False
+
+        def current(path: str, project_id: str | None) -> bool:
+            return self.project_registration is None or (
+                project_id is not None and self.project_registration(Path(path)) == project_id
+            )
 
         def on_claim(action: str, payload: dict[str, Any]) -> None:
-            nonlocal missing_attachment
+            nonlocal missing_attachment, project_changed
             # The approval and the job row commit together: no window where one exists without the other.
             if action in ("start", "start_write"):
+                if not current(payload["path"], payload.get("project_id")):
+                    project_changed = True
+                    return
                 attachment = payload.get("attachment")
                 created.append(self.store.add_job(
                     chat_id, payload["path"], payload["name"], payload["text"], self.clock(),
-                    scope="workspace_write" if action == "start_write" else "read_only",
+                    project_id=payload.get("project_id"), scope="workspace_write" if action == "start_write" else "read_only",
                     parent_job=self._parent_id(payload, chat_id),
                     status="staging_attachment" if attachment is not None else "queued",
                     attachment=json.dumps(attachment) if attachment is not None else None,
@@ -1607,19 +1659,24 @@ class Bot:
             elif action == "rerun_confirm":
                 job = self.store.job(payload["job"])
                 if job is not None and job["chat_id"] == chat_id and job["retry_eligible"]:
+                    if not current(job["project_path"], job["project_id"]):
+                        project_changed = True
+                        return
                     attachment = _parse_attachment(job["attachment"])
                     if job["attachment"] is not None and not self._attachment_file_present(attachment):
                         missing_attachment = True
                         return
                     created.append(self.store.add_job(chat_id, job["project_path"], job["project_name"],
                                                       job["text"], self.clock(), scope=job["scope"],
-                                                      attachment=job["attachment"], parent_job=job["parent_job"]))
-            elif action == "reject":
-                self.store.reject_delivery(payload["job"], payload["task"])
+                                                      attachment=job["attachment"], parent_job=job["parent_job"],
+                                                      project_id=job["project_id"]))
             elif action == "quota_fresh":
                 job = self.store.job(payload["job"])
                 if (job is not None and job["chat_id"] == chat_id and job["status"] == "paused_quota"
                         and job["task_id"] == payload["task"] and self.store.fresh_job(job["id"]) is None):
+                    if not current(job["project_path"], job["project_id"]):
+                        project_changed = True
+                        return
                     attachment = _parse_attachment(job["attachment"])
                     if job["attachment"] is not None and not self._attachment_file_present(attachment):
                         missing_attachment = True
@@ -1627,6 +1684,7 @@ class Bot:
                     created.append(self.store.add_job(
                         chat_id, job["project_path"], job["project_name"], job["text"], self.clock(),
                         scope=job["scope"], agent=payload["agent"], attachment=job["attachment"],
+                        project_id=job["project_id"],
                         parent_job=job["parent_job"], fresh_from_job=job["id"], quota_binding=json.dumps(payload),
                     ))
 
@@ -1637,7 +1695,10 @@ class Bot:
             # Leave the button usable: nothing is known to be wrong yet.
             self._quietly("answerCallbackQuery", callback_query_id=query_id, text=msg("rerun_unknown"))
             return
-        claimed = self.store.consume_callback(callback_id, chat_id, self.clock(), on_claim)
+        admission = (self.project_admission() if pending and pending[0] in
+                     ("start", "start_write", "rerun_confirm", "quota_fresh") else nullcontext())
+        with admission:
+            claimed = self.store.consume_callback(callback_id, chat_id, self.clock(), on_claim)
         if claimed is not None and claimed[0] == "send_file":
             self._on_send_file(chat_id, query_id, claimed[1])
             return
@@ -1649,7 +1710,9 @@ class Bot:
         if action != "diff" and message.get("message_id"):
             self._quietly("editMessageReplyMarkup", chat_id=chat_id, message_id=message["message_id"],
                           reply_markup={"inline_keyboard": []})
-        if action == "dismiss":
+        if project_changed:
+            self.send(chat_id, msg("project_changed"))
+        elif action == "dismiss":
             self.send(chat_id, msg("dismissed"))
         elif action == "pick":
             self._send_card(chat_id, Project(payload["name"], payload["path"]), payload["text"],
@@ -1699,7 +1762,9 @@ class Bot:
         if type(parent) is not int:
             return None
         job = self.store.job(parent)
-        if job is None or job["chat_id"] != chat_id or job["project_path"] != payload.get("path"):
+        if (job is None or job["chat_id"] != chat_id or job["project_path"] != payload.get("path")
+                or (self.project_registration is not None and (
+                    job["project_id"] is None or job["project_id"] != payload.get("project_id")))):
             return None
         return parent
 
@@ -1710,7 +1775,9 @@ class Bot:
         parent_id = job["parent_job"]
         while type(parent_id) is int and parent_id not in seen and len(exchanges) < MAX_THREAD_DEPTH:
             parent = self.store.job(parent_id)
-            if parent is None or parent["project_path"] != job["project_path"]:
+            if (parent is None or parent["project_path"] != job["project_path"]
+                    or (self.project_registration is not None and (
+                        parent["project_id"] is None or parent["project_id"] != job["project_id"]))):
                 break
             seen.add(parent_id)
             exchanges.append((parent_id, parent["text"], parent["answer"] or "(no answer was recorded)"))
@@ -1973,14 +2040,19 @@ class Bot:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _inspect_delivery(self, job: sqlite3.Row, task_id: str) -> tuple[Path, dict[str, Any], str] | None:
+    def _inspect_delivery(
+        self, job: sqlite3.Row, task_id: str,
+    ) -> tuple[Path, dict[str, Any], str] | _DiscardedDelivery | None:
         info = self._cli_json(job, "deliverables", "inspect", task_id)
         manifest = info.get("manifest")
         directory = info.get("deliverable_dir")
         digest = info.get("manifest_sha256")
-        if (info.get("verified") is not True or info.get("task_id") != task_id
-                or not isinstance(manifest, dict) or not isinstance(directory, str)
-                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+        if (info.get("task_id") != task_id or not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+            return None
+        if info.get("discarded") is True:
+            return _DiscardedDelivery(digest)
+        if info.get("verified") is not True or not isinstance(manifest, dict) or not isinstance(directory, str):
             return None
         return Path(directory), manifest, digest
 
@@ -1991,51 +2063,66 @@ class Bot:
             raise BotError("Delivery lookup unavailable")
         workers = {child["task_id"] for child in task.get("children", [])
                    if child.get("role") == "worker" and child.get("status") == "succeeded"
-                   and child.get("retained_delivery") is not False
-                   and not self.store.delivery_rejected(job["id"], child["task_id"])}
+                   and child.get("retained_delivery") is not False}
         inspection_failed = False
         for task_id in sorted(workers):
             info = self._inspect_delivery(job, task_id)
             if info is None:
                 inspection_failed = True
                 continue
-            _, manifest, digest = info
-            if self.store.delivery_notified(job["id"], task_id, digest):
+            if isinstance(info, _DiscardedDelivery):
                 continue
-            files = [str(relative) for _, relative in _delivery_paths(manifest)]
-            card = self._new_card()
-            payload = {"job": job["id"], "task": task_id, "digest": digest}
-            card_id = self.send(chat_id, msg("delivery_card", job=job["id"], count=len(files), files="\n".join(files)), [[
-                self._button(card, msg("btn_diff"), "diff", payload, chat_id),
-                self._button(card, msg("btn_apply"), "apply", payload, chat_id),
-                self._button(card, msg("btn_reject"), "reject", payload, chat_id),
-            ]])
-            if card_id is None:
-                raise BotError("Delivery message ID unavailable")
-            self.store.mark_delivery_notified(job["id"], task_id, digest)
-            if job["answer"]:
-                self.store.link_message(chat_id, card_id, job["id"])
+            _, manifest, digest = info
+            if (self.store.delivery_rejected(job["id"], task_id, digest)
+                    or self.store.delivery_notified(job["id"], task_id, digest)):
+                continue
+            self._send_delivery_card(job, task_id, manifest, digest)
         if inspection_failed:
             raise BotError("Delivery inspection unavailable")
         if not workers:
             self.send(chat_id, msg("delivery_none" if job["answer"] else "delivery_missing", job=job["id"]))
+
+    def _send_delivery_card(self, job: sqlite3.Row, task_id: str, manifest: dict[str, Any], digest: str) -> None:
+        chat_id = job["chat_id"]
+        files = [str(relative) for _, relative in _delivery_paths(manifest)]
+        card = self._new_card()
+        payload = {"job": job["id"], "task": task_id, "digest": digest, "fresh_confirmation": True}
+        card_id = self.send(chat_id, msg("delivery_card", job=job["id"], count=len(files), files="\n".join(files)), [[
+            self._button(card, msg("btn_diff"), "diff", payload, chat_id),
+            self._button(card, msg("btn_apply"), "apply", payload, chat_id),
+            self._button(card, msg("btn_reject"), "reject", payload, chat_id),
+        ]])
+        if card_id is None:
+            raise BotError("Delivery message ID unavailable")
+        self.store.mark_delivery_notified(job["id"], task_id, digest)
+        if job["answer"]:
+            self.store.link_message(chat_id, card_id, job["id"])
 
     def _on_delivery(self, chat_id: int, action: str, payload: dict[str, Any]) -> None:
         job_id, task_id = payload["job"], payload["task"]
         job = self.store.job(job_id)
         if not job or job["chat_id"] != chat_id:
             return
-        if action == "reject":
-            self.send(chat_id, msg("delivery_rejected", job=job_id))
-            return
-        if self.store.delivery_rejected(job_id, task_id):
-            self.send(chat_id, msg("delivery_rejected", job=job_id))
-            return
         info = self._inspect_delivery(job, task_id)
-        if not info or info[2] != payload["digest"]:
+        if isinstance(info, _DiscardedDelivery) and info.digest == payload.get("digest"):
+            self.send(chat_id, msg("delivery_discarded"))
+            return
+        if not isinstance(info, tuple) or info[2] != payload.get("digest"):
             self.send(chat_id, msg("delivery_changed"))
             return
         directory, manifest, digest = info
+        if self.store.delivery_rejected(job_id, task_id, digest):
+            self.send(chat_id, msg("delivery_rejected", job=job_id))
+            return
+        if (action != "diff" and not payload.get("fresh_confirmation")
+                and self.store.legacy_delivery_rejected(job_id, task_id)):
+            self.send(chat_id, msg("delivery_reconfirm"))
+            self._send_delivery_card(job, task_id, manifest, digest)
+            return
+        if action == "reject":
+            self.store.reject_delivery(job_id, task_id, digest)
+            self.send(chat_id, msg("delivery_rejected", job=job_id))
+            return
         if action == "diff":
             self.send(chat_id, self._preview_diff(Path(job["project_path"]), directory, manifest))
             return
@@ -2548,6 +2635,9 @@ class Bot:
             project_current = project_path.resolve() == project_path
         except (OSError, RuntimeError, ValueError):
             project_current = False
+        if self.project_registration is not None:
+            current_id = self.project_registration(project_path)
+            project_current = project_current and current_id is not None and current_id == job["project_id"]
         if not project_current:
             self.store.update_job(job["id"], status="failed", finished_at=self.clock())
             self.send(job["chat_id"], msg("failed", job=job["id"], project=job["project_name"],
@@ -2889,11 +2979,29 @@ def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., d
         threads = _panel_threads(paths, log)
         if threads is not None:
             resources.callback(threads.close)
+        from oksoko.store import StateStore, StoreError
+
+        def project_admission():
+            if not paths.db_file.exists():
+                return nullcontext()
+            return StateStore(paths.db_file, create=False).project_admission()
+
+        def project_registration(path: Path) -> str | None:
+            try:
+                if not paths.db_file.exists():
+                    return None
+                state_store = StateStore(paths.db_file, create=False, read_only=True)
+                project = state_store.get_project_by_path(path)
+                return project.project_id if project and project.canonical_path == str(path) else None
+            except (OSError, StoreError, sqlite3.Error):
+                return None
+
         bot = Bot(TelegramAPI(config.token), config, store, state / "jobs",
                   projects=lambda: registered_projects(paths),
                   project_identity=lambda project: registered_project_identity(paths, project),
                   sensitive_excludes=lambda: load_global_config(paths).sensitive_excludes, log=log,
-                  threads=threads, refresh_config=refresh_config,
+                  threads=threads, refresh_config=refresh_config, project_admission=project_admission,
+                  project_registration=project_registration,
                   pairing_hook=pairing_hook or (lambda *args: forward_pairing(paths, config.token, *args)))
         if config.miniapp_port is not None and config.allowed_user_id is not None:
             from oksoko.telegram_miniapp import make_state_provider, start_miniapp_server

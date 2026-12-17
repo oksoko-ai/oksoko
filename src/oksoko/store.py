@@ -161,7 +161,16 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
     return current
 
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
+_PROJECT_ACTIVITIES_SQL = """
+CREATE TABLE IF NOT EXISTS project_activities (
+    activity_id TEXT PRIMARY KEY,
+    project_id TEXT REFERENCES projects(project_id),
+    kind TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    process_start_id TEXT
+)
+"""
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
 # v0.7.5 (FIELD-V073-01): bounded retry of write-transaction acquisition
@@ -823,9 +832,11 @@ class StateStore:
                         with self.transaction() as tx:
                             ensure_campaign_schema(tx)
                 return
-            # Schema 7 remains readable before a writer installs the retry guards.
+            # Readers can inspect the pre-migration ledger. Schema 9 archives projects
+            # under a synthetic unique path to retain foreign keys and free the checkout.
+            # Stop older services before migration and use a pre-upgrade backup to roll back.
             # Immutable readers also support schema 6, where the opt-in defaults off.
-            if (self._read_only and version == 7) or (self._immutable and version == 6):
+            if (self._read_only and version in (7, 8)) or (self._immutable and version == 6):
                 return
             if version > SCHEMA_VERSION:
                 raise StoreError("State database was created by a newer version of Oksoko")
@@ -912,6 +923,12 @@ class StateStore:
                 conn.execute(_HEARTBEAT_RETRY_ATTEMPT_SQL)
                 conn.execute(_HEARTBEAT_RETRY_LAUNCH_SQL)
                 ensure_campaign_schema(conn)
+                self._ensure_column(conn, "projects", "archived_path", "TEXT")
+                conn.execute(_PROJECT_ACTIVITIES_SQL)
+                if any(row["name"] == "forgotten_at" for row in conn.execute("PRAGMA table_info(projects)")):
+                    # Preserve tombstones from v0.6.9's variant of schema 8.
+                    conn.execute("""UPDATE projects SET archived_path = canonical_path,
+                                 canonical_path = 'archived:' || project_id WHERE forgotten_at IS NOT NULL""")
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -961,7 +978,7 @@ class StateStore:
         """Read committed state through SQLite, including an existing WAL."""
         return cls(db_path, read_only=True)
 
-    def _acquire_write_transaction(self, busy_timeout_ms: int | None) -> sqlite3.Connection:
+    def _acquire_write_transaction(self, busy_timeout_ms: int | None, *, acquire_budget_ms: int | None = None) -> sqlite3.Connection:
         """Open a connection and BEGIN IMMEDIATE, retrying SQLite contention only.
 
         Returns a connection inside an open write transaction. Non-contention errors
@@ -974,7 +991,7 @@ class StateStore:
         else:
             budget_s = max(busy_timeout_ms, SQLITE_EXPLICIT_ACQUIRE_BUDGET_MS) / 1000
             per_attempt_ms = max(1, busy_timeout_ms)
-        deadline = time.monotonic() + budget_s
+        deadline = time.monotonic() + (budget_s if acquire_budget_ms is None else acquire_budget_ms / 1000)
         delay = SQLITE_RETRY_BACKOFF_BASE_S
         last_contention = None
         while True:
@@ -1010,8 +1027,9 @@ class StateStore:
             yield conn
 
     @contextmanager
-    def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
-        conn = self._acquire_write_transaction(busy_timeout_ms)
+    def transaction(self, *, busy_timeout_ms: int | None = None, acquire_budget_ms: int | None = None) -> Iterator[sqlite3.Connection]:
+        budget = {} if acquire_budget_ms is None else {"acquire_budget_ms": acquire_budget_ms}
+        conn = self._acquire_write_transaction(busy_timeout_ms, **budget)
         try:
             yield conn
             if conn.in_transaction:
@@ -1577,7 +1595,7 @@ class StateStore:
             SELECT 1 FROM tasks t WHERE t.task_id = events.task_id AND t.project_id = events.project_id
                 AND t.status IN ({placeholders})
         ) AND event_type NOT IN (
-            'deliverable.applied', 'checkpoint.review_required', 'worktree.cleanup_pending', 'worktree.cleanup_completed'
+            'deliverable.applied', 'deliverable.discarded', 'checkpoint.review_required', 'worktree.cleanup_pending', 'worktree.cleanup_completed'
         )
           AND NOT (event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0)
           AND NOT (event_type = 'worktree.cleanup_fingerprint' AND COALESCE((
@@ -1637,7 +1655,133 @@ class StateStore:
                 )
             return False
 
+    def delivery_discarded(self, project_id: str, task_id: str, manifest_sha256: str) -> bool:
+        with closing(self._connect()) as conn:
+            return any(
+                self._event_from_row(row)["payload"].get("manifest_sha256") == manifest_sha256
+                for row in conn.execute(
+                    """SELECT * FROM events WHERE project_id = ? AND task_id = ?
+                       AND event_type = 'deliverable.discarded'""", (project_id, task_id),
+                )
+            )
+
     # --- Projects ---
+
+    @staticmethod
+    def _is_forgotten(row: sqlite3.Row) -> bool:
+        if "archived_path" in row.keys():
+            return row["archived_path"] is not None
+        return "forgotten_at" in row.keys() and row["forgotten_at"] is not None
+
+    @classmethod
+    def _require_active_project_tx(cls, tx: sqlite3.Connection, project_id: str) -> sqlite3.Row:
+        row = tx.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+        if row is None or cls._is_forgotten(row):
+            raise StoreError("Project is no longer registered.")
+        return row
+
+    def project_admission(self) -> AbstractContextManager[None]:
+        """Acquire before history or bot writers, or the state writer used by forget.
+
+        Core launch can hold project startup locks before its state writer.
+        Neither launch nor activity cleanup acquires the admission lock.
+        """
+        return self._startup_lock("project-admission")
+
+    def start_project_activity(self, project_id: str | None, kind: str) -> str:
+        activity_id = uuid.uuid4().hex
+        pid = os.getpid()
+        with self.transaction() as tx:
+            if project_id is not None:
+                self._require_active_project_tx(tx, project_id)
+            tx.execute("INSERT INTO project_activities VALUES (?, ?, ?, ?, ?)",
+                       (activity_id, project_id, kind, pid, get_platform().process_start_id(pid)))
+        return activity_id
+
+    def finish_project_activity(self, activity_id: str, *, acquire_budget_ms: int | None = 100) -> None:
+        timeout_ms = 50 if acquire_budget_ms is not None else None
+        with self.transaction(busy_timeout_ms=timeout_ms, acquire_budget_ms=acquire_budget_ms) as tx:
+            tx.execute("DELETE FROM project_activities WHERE activity_id = ?", (activity_id,))
+
+    @contextmanager
+    def project_activity(self, project_id: str | None, kind: str) -> Iterator[None]:
+        activity_id = self.start_project_activity(project_id, kind)
+        try:
+            yield
+        finally:
+            self.finish_project_activity(activity_id, acquire_budget_ms=None)
+
+    def forget_project(
+        self, selector: str | Path, job_blockers: Callable[[str, Path], list[str]],
+        unresolved_deliveries: Callable[[sqlite3.Connection, str], list[dict[str, str | None]]],
+        *, discard_deliverables: bool = False,
+    ) -> dict[str, Any]:
+        path = Path(selector).expanduser()
+        named = path.absolute()
+        resolved = path.resolve()
+        with self.project_admission(), self.transaction() as tx:
+            row = tx.execute(
+                """SELECT * FROM projects WHERE project_id = ? OR canonical_path IN (?, ?)
+                   ORDER BY project_id = ? DESC, canonical_path = ? DESC LIMIT 1""",
+                (str(selector), str(named), str(resolved), str(selector), str(named)),
+            ).fetchone()
+            if row is None and (identity := self._directory_identity(resolved)) is not None:
+                row = self._single_project_alias(self._project_aliases(tx, resolved, identity))
+            if row is None:
+                row = tx.execute("SELECT * FROM projects WHERE archived_path IN (?, ?) "
+                                 "ORDER BY rowid DESC LIMIT 1", (str(named), str(resolved))).fetchone()
+            if row is None:
+                return {"status": "not_registered"}
+            project_id = row["project_id"]
+            path = Path(row["archived_path"] or row["canonical_path"])
+            result = {"project_id": project_id, "canonical_path": str(path)}
+            if self._is_forgotten(row):
+                return {"status": "forgotten", **result, "discarded_deliverables": []}
+            blockers = self._forget_activity_blockers(tx, project_id) + job_blockers(project_id, path)
+            if blockers:
+                return {"status": "blocked", **result, "blockers": blockers}
+            deliveries = unresolved_deliveries(tx, project_id)
+            if any(item["manifest_sha256"] is None for item in deliveries):
+                return {"status": "blocked", **result, "blockers": ["unverified_deliverable"],
+                        "unresolved_deliverables": deliveries}
+            if deliveries and not discard_deliverables:
+                return {"status": "blocked", **result, "blockers": ["deliverable"],
+                        "unresolved_deliverables": deliveries}
+            for item in deliveries:
+                self.append_event("deliverable.discarded", "oksoko.user",
+                                  {"manifest_sha256": item["manifest_sha256"]},
+                                  project_id=project_id, task_id=item["task_id"], conn=tx)
+            now = utc_now_iso()
+            tx.execute("UPDATE projects SET archived_path = canonical_path, canonical_path = ?, "
+                       "updated_at = ? WHERE project_id = ?",
+                       ("archived:" + project_id, now, project_id))
+            self.append_event("project.forgotten", "oksoko.user", {}, project_id=project_id, conn=tx)
+            return {"status": "forgotten", **result, "discarded_deliverables": deliveries}
+
+    def _forget_activity_blockers(self, tx: sqlite3.Connection, project_id: str) -> list[str]:
+        blockers = set()
+        lease_ids = {row[0] for row in tx.execute("SELECT project_id FROM leases WHERE active = 1")}
+        if project_id in lease_ids:
+            blockers.add("lease")
+        for task in tx.execute(
+            """SELECT * FROM tasks WHERE status IN ('pending', 'queued', 'leased', 'running')
+               OR project_id IN (SELECT project_id FROM leases WHERE active = 1)"""
+        ):
+            related = task["project_id"] == project_id or self._launch_source_project(tx, task) == project_id
+            if related:
+                if task["project_id"] in lease_ids:
+                    blockers.add("lease")
+                if task["status"] in {"pending", "queued", "leased", "running"}:
+                    blockers.add(("queued" if task["status"] == "pending" else task["status"]) + "_task")
+        if self._external_jobs_block_forget(tx, project_id):
+            blockers.add("external_job")
+        for activity in tx.execute("SELECT * FROM project_activities WHERE project_id IS NULL OR project_id = ?",
+                                   (project_id,)).fetchall():
+            if self._external_job_runner_gone(activity["pid"], activity["process_start_id"]):
+                tx.execute("DELETE FROM project_activities WHERE activity_id = ?", (activity["activity_id"],))
+            else:
+                blockers.add(activity["kind"])
+        return sorted(blockers)
 
     def _row_to_project(self, row: sqlite3.Row) -> ProjectRecord:
         wt_raw = row["workspace_type"] if "workspace_type" in row.keys() else "development"
@@ -1690,6 +1834,8 @@ class StateStore:
             """SELECT p.*, COALESCE(l.active, 0) AS lease_active FROM projects p
                LEFT JOIN leases l ON p.project_id = l.project_id"""
         ):
+            if self._is_forgotten(row):
+                continue
             path = Path(row["canonical_path"])
             if path == resolved:
                 aliases.append(row)
@@ -1711,9 +1857,7 @@ class StateStore:
     def _verify_project_identity_tx(
         self, tx: sqlite3.Connection, project_id: str, *, record: bool = True,
     ) -> tuple[Path, str]:
-        row = tx.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
-        if row is None:
-            raise StoreError("Project does not exist")
+        row = self._require_active_project_tx(tx, project_id)
         path, identity = self._identify_project(Path(row["canonical_path"]))
         alias = self._single_project_alias(self._project_aliases(tx, path, identity, for_dispatch=True))
         if alias is None or alias["project_id"] != project_id or (
@@ -1815,6 +1959,14 @@ class StateStore:
                     "SELECT * FROM projects WHERE project_id = ?", (existing["project_id"],)
                 ).fetchone()
             else:
+                archived = tx.execute(
+                    "SELECT project_id, directory_identity FROM projects WHERE archived_path = ? ORDER BY rowid DESC LIMIT 1",
+                    (str(resolved),),
+                ).fetchone()
+                if archived is not None or tx.execute("SELECT 1 FROM projects WHERE project_id = ?",
+                                                      (project_id,)).fetchone():
+                    project_id = f"{project_id}-{uuid.uuid4().hex[:16]}"
+                restored = archived is not None and archived["directory_identity"] == identity
                 tx.execute(
                     """
                     INSERT INTO projects(
@@ -1842,10 +1994,11 @@ class StateStore:
                     "SELECT * FROM projects WHERE project_id = ?", (project_id,)
                 ).fetchone()
                 self.append_event(
-                    "project.registered",
+                    "project.restored" if restored else "project.registered",
                     "oksoko.core",
                     {
                         "canonical_path": str(resolved),
+                        **({"archived_project_id": archived["project_id"]} if restored else {}),
                         "workspace_type": workspace_type.value,
                         "allowed_providers": allowed_providers,
                     },
@@ -1895,31 +2048,27 @@ class StateStore:
             conn.close()
 
     def get_project(self, project_id: str) -> ProjectRecord | None:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM projects WHERE project_id = ?", (project_id,)
-            ).fetchone()
-            return self._row_to_project(row) if row else None
-        finally:
-            conn.close()
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
+            return self._row_to_project(row) if row and not self._is_forgotten(row) else None
 
     def list_projects(self) -> list[ProjectRecord]:
-        conn = self._connect()
-        try:
-            rows = conn.execute("SELECT * FROM projects ORDER BY updated_at DESC").fetchall()
-            return [self._row_to_project(r) for r in rows]
-        finally:
-            conn.close()
+        with closing(self._connect()) as conn:
+            return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
+                    if not self._is_forgotten(row)]
 
     def list_project_directories(self) -> list[tuple[str, Path, str | None]]:
-        """Read registered paths and recorded identities together for context filtering."""
-        conn = self._connect()
-        try:
-            return [(row["project_id"], Path(row["canonical_path"]), row["directory_identity"]) for row in
-                    conn.execute("SELECT project_id, canonical_path, directory_identity FROM projects")]
-        finally:
-            conn.close()
+        """Read active paths and recorded identities together for context filtering."""
+        with closing(self._connect()) as conn:
+            return [(row["project_id"], Path(row["canonical_path"]), row["directory_identity"])
+                    for row in conn.execute("SELECT * FROM projects") if not self._is_forgotten(row)]
+
+    def archived_project_directories(self) -> list[tuple[str, Path, str | None]]:
+        """Retain origin metadata for stale context and exact-digest delivery receipts."""
+        with closing(self._connect()) as conn:
+            return [(row["project_id"], Path(row["archived_path"] if "archived_path" in row.keys()
+                                              else row["canonical_path"]), row["directory_identity"])
+                    for row in conn.execute("SELECT * FROM projects") if self._is_forgotten(row)]
 
     def update_project_settings(
         self,
@@ -1942,7 +2091,7 @@ class StateStore:
             row = tx.execute(
                 "SELECT * FROM projects WHERE project_id = ?", (project_id,)
             ).fetchone()
-            if not row:
+            if not row or self._is_forgotten(row):
                 raise StoreError(f"Project not found: {project_id}")
             proj = self._row_to_project(row)
             new_allowed = allowed_providers if allowed_providers is not None else proj.allowed_providers
@@ -4155,6 +4304,7 @@ class StateStore:
     ) -> dict[str, Any]:
         """Reserve one stable job ID and reject conflicting reuse before any dispatch."""
         with self.transaction() as tx:
+            self._require_active_project_tx(tx, project_id)
             row = tx.execute(
                 "SELECT job_id, worker_profile, request_sha256 FROM external_job_receipts "
                 "WHERE project_id = ? AND owner_fingerprint = ? AND request_id = ?",
@@ -4189,6 +4339,39 @@ class StateStore:
             conn.close()
 
     @staticmethod
+    def _external_job_runner_gone(pid: int | None, start_id: str | None) -> bool:
+        if type(pid) is not int or pid <= 0:
+            return False
+        platform = get_platform()
+        try:
+            return (not platform.is_pid_alive(pid)
+                    or compare_process_identity(start_id, platform.process_start_id(pid)) is ProcessIdentity.REUSED)
+        except (OSError, OverflowError, ValueError):
+            return False
+
+    def _external_jobs_block_forget(self, tx: sqlite3.Connection, project_id: str) -> bool:
+        blocking = False
+        rows = tx.execute(
+            """SELECT r.job_id, r.status, r.runner_pid, r.runner_start_id, t.status AS task_status
+               FROM external_job_receipts r
+               LEFT JOIN tasks t ON t.task_id = r.task_id AND t.project_id = r.project_id
+               WHERE r.project_id = ? AND r.status IN ('reserved', 'claimed')""", (project_id,)
+        ).fetchall()
+        for row in rows:
+            if row["status"] == "reserved":
+                blocking = True
+                continue
+            if row["task_status"] == TaskStatus.CANCELED.value:
+                status = "canceled"
+            elif self._external_job_runner_gone(row["runner_pid"], row["runner_start_id"]):
+                status = "needs_review"
+            else:
+                blocking = True
+                continue
+            tx.execute("UPDATE external_job_receipts SET status = ? WHERE job_id = ?", (status, row["job_id"]))
+        return blocking
+
+    @staticmethod
     def _external_job_view(conn: sqlite3.Connection, binding: tuple[str, str, str, str]) -> dict[str, Any] | None:
         row = conn.execute(
             """SELECT r.*, t.status AS task_status, t.cancel_requested,
@@ -4203,13 +4386,9 @@ class StateStore:
             return None
         status = row["status"]
         if status == "claimed":
-            platform = get_platform()
-            pid = row["runner_pid"]
             if row["task_status"] == TaskStatus.CANCELED.value:
                 status = "canceled"
-            elif (not pid or not platform.is_pid_alive(pid)
-                  or compare_process_identity(row["runner_start_id"], platform.process_start_id(pid))
-                  is ProcessIdentity.REUSED):
+            elif StateStore._external_job_runner_gone(row["runner_pid"], row["runner_start_id"]):
                 status = "needs_review"
             elif row["cancel_requested"]:
                 status = "canceling"
@@ -4232,6 +4411,7 @@ class StateStore:
         """Transfer a reservation to one supervisor, without replaying a previous claim."""
         binding = (project_id, owner_fingerprint, worker_profile, job_id)
         with self.transaction() as tx:
+            self._require_active_project_tx(tx, project_id)
             row = tx.execute(
                 "SELECT status, request_sha256 FROM external_job_receipts "
                 "WHERE project_id = ? AND owner_fingerprint = ? AND worker_profile = ? AND job_id = ?",
@@ -4677,6 +4857,12 @@ class StateStore:
                 raise FencingTokenError("Attempt has no parent task")
         return json.loads(recipe_task["execution_spec_json"] or "{}").get("source_project_id")
 
+    def task_source_project(self, project_id: str, idempotency_key: str) -> str | None:
+        with closing(self._connect()) as conn:
+            task = conn.execute("SELECT * FROM tasks WHERE project_id = ? AND idempotency_key = ?",
+                                (project_id, idempotency_key)).fetchone()
+            return self._launch_source_project(conn, task) if task is not None else None
+
     def authorize_attempt_launch(
         self, attempt_id: str, launch: Callable[[], None],
         admit: Callable[[dict[str, QuotaSnapshot], ProjectRecord], None],
@@ -4739,7 +4925,7 @@ class StateStore:
                 admit(snapshots, current)
                 if source_id is not None:
                     source = tx.execute("SELECT * FROM projects WHERE project_id = ?", (source_id,)).fetchone()
-                    if source is None or (current.auto_failover and not source["auto_failover"]):
+                    if source is None or self._is_forgotten(source) or (current.auto_failover and not source["auto_failover"]):
                         raise FencingTokenError("Source project authorization changed")
                     admit(snapshots, self._row_to_project(source))
                 if pre_commit_check is not None:

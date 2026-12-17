@@ -10,6 +10,7 @@ import random
 import re
 import shutil
 import sqlite3
+import stat
 import time
 import weakref
 import threading
@@ -17,7 +18,7 @@ import uuid
 from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -56,6 +57,7 @@ from oksoko.connectors import ConnectorRegistry, LocalEchoConnector
 from oksoko.context_bundle import FailureMemoryStore
 from oksoko.fleets import FleetMember, parse_fleet_members, validate_fleet_name
 from oksoko.git_utils import (
+    _MAX_DELIVERABLE_FILE_BYTES,
     DELIVERABLE_MANIFEST_CHANGED,
     DeliverableBundle,
     DeliverableManifestChanged,
@@ -399,6 +401,52 @@ def _defer_ack_cleanup():
         _DEFERRED_ACKS.reset(token)
         for paths, name, previous in pending:
             set_billing_ack(paths, name, None, expected=previous)
+
+
+def _manifest_digest(path: Path) -> str | None:
+    # Identify the package without opening payload or checkout files.
+    fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            return None
+        data = source.read(_MAX_DELIVERABLE_FILE_BYTES + 1)
+    return hashlib.sha256(data).hexdigest() if len(data) <= _MAX_DELIVERABLE_FILE_BYTES else None
+
+
+def _unresolved_deliveries(paths: OksokoPaths, tx: sqlite3.Connection, project_id: str) -> list[dict[str, str | None]]:
+    root = paths.delivery_location(project_id)
+    on_disk = {entry.name for entry in root.iterdir() if not entry.name.startswith(".")} if root.exists() else set()
+    recorded = {row[0] for row in tx.execute(
+        "SELECT task_id FROM tasks WHERE project_id = ? AND deliverable_path IS NOT NULL", (project_id,),
+    )}
+    unresolved = []
+    for task_id in sorted(on_disk | recorded):
+        capture = None
+        applied, discarded = set(), set()
+        for row in tx.execute(
+            """SELECT * FROM events WHERE project_id = ? AND task_id = ?
+               AND (event_type IN ('deliverable.applied', 'deliverable.discarded')
+                    OR (event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0))
+               ORDER BY event_id""", (project_id, task_id),
+        ):
+            digest = StateStore._event_from_row(row)["payload"].get("manifest_sha256")
+            digest = digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+            if row["event_type"] == "task.transitioned":
+                capture = digest
+            elif digest is not None:
+                (applied if row["event_type"] == "deliverable.applied" else discarded).add(digest)
+        digest = capture
+        if task_id in on_disk:
+            try:
+                digest = _manifest_digest(paths.delivery_location(project_id, task_id) / "manifest.json")
+            except (OSError, ValueError):
+                digest = None
+        if digest is None:
+            unresolved.append({"task_id": task_id, "manifest_sha256": None})
+        elif digest not in discarded and not (digest in applied and capture in (None, digest)):
+            unresolved.append({"task_id": task_id, "manifest_sha256": digest})
+    return unresolved
 
 
 class OksokoEngine:
@@ -1128,6 +1176,8 @@ class OksokoEngine:
                 continue
             try:
                 _, manifest, digest = self._verify_project_delivery(project, entry.name)
+                if self.store.delivery_discarded(project.project_id, entry.name, digest):
+                    continue
                 items.append({
                     "task_id": manifest.get("task_id", entry.name),
                     "deliverable_dir": str(entry),
@@ -1176,13 +1226,35 @@ class OksokoEngine:
         self, project_path: Path, task_id: str, *, expected_project_id: str | None = None,
     ) -> dict[str, Any]:
         """Verify and return detailed manifest metadata for one worker deliverable."""
-        project = self.require_project(project_path, expected_project_id=expected_project_id)
+        self.require_control_context()
         safe_task = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in task_id)
         if not safe_task or safe_task != task_id:
             raise PolicyViolationError("Invalid deliverable task ID")
-        target = self.paths.delivery_location(project.project_id, safe_task)
-        if not target.is_dir():
+        project = self.store.get_project_by_path(project_path)
+        if expected_project_id is not None and (project is None or project.project_id != expected_project_id):
+            raise PolicyViolationError("Project no longer matches the authorized project binding")
+        if project is not None:
+            target = self.paths.delivery_location(project.project_id, safe_task)
+            if target.is_dir():
+                return self._inspect_project_delivery(project, safe_task, target)
+        # An old Telegram card may refer to an archived capture, including after init.
+        if expected_project_id is not None:
             raise StoreError(f"Deliverable not found for task {task_id!r}")
+        resolved, identity = StateStore._identify_project(project_path)
+        for archived_id, original, recorded_identity in self.store.archived_project_directories():
+            if original != resolved or recorded_identity != identity:
+                continue
+            archived_target = self.paths.delivery_location(archived_id, safe_task)
+            try:
+                digest = _manifest_digest(archived_target / "manifest.json")
+            except FileNotFoundError:
+                continue
+            if digest and self.store.delivery_discarded(archived_id, safe_task, digest):
+                return {"project_id": archived_id, "task_id": safe_task, "manifest_sha256": digest,
+                        "discarded": True}
+        raise StoreError(f"Deliverable not found for task {task_id!r}")
+
+    def _inspect_project_delivery(self, project: ProjectRecord, safe_task: str, target: Path) -> dict[str, Any]:
         _, manifest, digest = self._verify_project_delivery(project, safe_task)
         return {
             "project_id": project.project_id,
@@ -1191,6 +1263,7 @@ class OksokoEngine:
             "verified": True,
             "manifest": manifest,
             "manifest_sha256": digest,
+            "discarded": self.store.delivery_discarded(project.project_id, safe_task, digest),
             "apply_blocker": self._delivery_apply_blocker(manifest),
             "proof": self._delivery_proof(project.project_id, safe_task, digest),
         }
@@ -1214,6 +1287,8 @@ class OksokoEngine:
     ) -> dict[str, Any]:
         """Return a bounded prefix of a verified deliverable patch, checked against the manifest's digest."""
         info = self.inspect_deliverable(project_path, task_id, expected_project_id=expected_project_id)
+        if info["discarded"]:
+            raise StoreError("This deliverable was discarded.")
         manifest = info["manifest"]
         head, size = read_verified_patch_preview(Path(info["deliverable_dir"]), manifest.get("patch_sha256"), limit)
         result = {
@@ -1322,6 +1397,8 @@ class OksokoEngine:
             )
             if not report.checks["manifest_digest"] or not report.checks.get("recorded_manifest_digest", True):
                 raise DeliverableManifestChanged()
+            if info["discarded"]:
+                raise PolicyViolationError("This deliverable was discarded.")
             if info["apply_blocker"]:
                 raise PolicyViolationError(
                     f"Deliverable {task_id!r} has excluded sensitive/ignored files; inspect manually before applying"
@@ -1378,6 +1455,58 @@ class OksokoEngine:
         return snapshot
 
     # --- Project Lifecycle ---
+
+    def forget_project(
+        self, project_id_or_path: str | Path, *, confirm: bool = False, discard_deliverables: bool = False,
+    ) -> dict[str, Any]:
+        """Archive a registration and its ledger without changing the checkout."""
+        if not confirm:
+            raise PolicyViolationError("Forgetting a project requires explicit confirmation (--confirm).")
+        self.require_control_context()
+        from oksoko.conversation import _validate_history_file, _validate_private_directory, work_job_blocks_forget
+        from oksoko.telegram_bot import _ACTIVE as telegram_active
+        from oksoko.work import PENDING as work_pending
+
+        def job_blockers(project_id: str, path: Path) -> list[str]:
+            if self.paths.is_conversation_workspace(path):
+                raise StoreError("Internal conversation workspaces cannot be forgotten.")
+            blockers = []
+            for database, table, statuses, label in (
+                (self.paths.data_dir / "conversations" / "history.db", "panel_work", work_pending, "work_job"),
+                (self.paths.state_dir / "telegram" / "bot.db", "jobs", telegram_active, "telegram_job"),
+            ):
+                try:
+                    _validate_private_directory(database.parent)
+                    _validate_history_file(database, get_platform().lstat(database))
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise StoreError(f"Cannot verify {label.replace('_', ' ')} state.") from exc
+                with closing(sqlite3.connect(database.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                                        (table,)).fetchone():
+                        continue
+                    placeholders = ", ".join("?" for _ in statuses)
+                    jobs = conn.execute(f"SELECT * FROM {table} WHERE status IN ({placeholders})", statuses)
+                    if table == "panel_work":
+                        blocked = any(work_job_blocks_forget(row, project_id, path) for row in jobs)
+                    else:
+                        identity = StateStore._directory_identity(path)
+                        blocked = any(
+                            dict(row).get("project_id") == project_id or Path(row["project_path"]).resolve() == path or (
+                                identity is not None and StateStore._directory_identity(Path(row["project_path"])) == identity
+                            ) for row in jobs
+                        )
+                    if blocked:
+                        blockers.append(label)
+            return blockers
+
+        return self.store.forget_project(
+            project_id_or_path, job_blockers,
+            lambda tx, project_id: _unresolved_deliveries(self.paths, tx, project_id),
+            discard_deliverables=discard_deliverables,
+        )
 
     def init_project(
         self,

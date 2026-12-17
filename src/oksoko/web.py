@@ -14,6 +14,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import socket
 import stat
 import subprocess
@@ -417,6 +418,7 @@ class Submission:
     model: str | None = None
     effort: str | None = None
     priority: TaskPriority = TaskPriority.NORMAL
+    activity_id: str | None = None
 
     @property
     def writes(self) -> bool:
@@ -650,6 +652,8 @@ class PanelJobs:
     Read-only jobs and write jobs wait in separate lanes, so a long write job never holds up a short read.
     """
 
+    CLEANUP_SHUTDOWN_SECONDS = 0.5
+
     def __init__(self, engine: OksokoEngine) -> None:
         self.engine = engine
         self.waiting: deque[Submission] = deque()
@@ -660,10 +664,14 @@ class PanelJobs:
         self.changed = threading.Condition()
         self.quota_refresh = threading.Lock()
         self.closing = False
+        self.cleanup_pending: deque[str] = deque()
+        self.cleanup_drained = False
+        self.cleanup_worker = threading.Thread(target=self._clean_activities, name="oksoko-web-cleanup", daemon=True)
         self.worker = threading.Thread(target=self._work, name="oksoko-web-jobs")
         self.write_worker = threading.Thread(target=self._work, args=(True,), name="oksoko-web-writes")
         self.worker.start()
         self.write_worker.start()
+        self.cleanup_worker.start()
 
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
                scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
@@ -673,13 +681,19 @@ class PanelJobs:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
                 raise RequestError(503, "error.queue_full")
-            lane.append(job)
+            try:
+                activity_id = self.engine.store.start_project_activity(project.project_id, "panel_job")
+            except (StoreError, OSError, sqlite3.Error) as exc:
+                raise RequestError(409, "error.project_busy") from exc
+            lane.append(replace(job, activity_id=activity_id))
             self.changed.notify_all()
             return job.key
 
     def stop_accepting(self) -> None:
         with self.changed:
             self.closing = True
+            self.cleanup_pending.extend(job.activity_id for lane in (self.waiting, self.write_waiting)
+                                        for job in lane if job.activity_id is not None)
             self.waiting.clear()
             self.write_waiting.clear()
             self.changed.notify_all()
@@ -687,6 +701,30 @@ class PanelJobs:
     def join(self) -> None:
         self.worker.join()
         self.write_worker.join()
+        with self.changed:
+            self.cleanup_drained = True
+            self.changed.notify_all()
+        # A daemon can retry the remaining deletions if the hosting process stays up.
+        self.cleanup_worker.join(self.CLEANUP_SHUTDOWN_SECONDS)
+
+    def _clean_activities(self) -> None:
+        while True:
+            with self.changed:
+                self.changed.wait_for(lambda: self.cleanup_pending or self.cleanup_drained)
+                if not self.cleanup_pending:
+                    return
+                activities = tuple(self.cleanup_pending)
+                self.cleanup_pending.clear()
+            failed = []
+            for activity_id in activities:
+                try:
+                    self.engine.store.finish_project_activity(activity_id)
+                except (StoreError, OSError, sqlite3.Error):
+                    failed.append(activity_id)
+            if failed:
+                with self.changed:
+                    self.cleanup_pending.extend(failed)
+                    self.changed.wait(timeout=0.1)
 
     def _dispatch(self, job: Submission) -> str | None:
         try:
@@ -743,14 +781,19 @@ class PanelJobs:
                     return
                 job = lane.popleft()
                 setattr(self, attribute, job)
-            error = self._dispatch(job)
-            with self.changed:
-                if error:
-                    failure = self._submission_payload(job, "failed")
-                    failure.update(requested_provider=_text(job.provider) or None, updated_at=utc_now_iso())
-                    self.failures.appendleft((job.project_id, failure, error))
-                setattr(self, attribute, None)
-                self.changed.notify_all()
+            error = None
+            try:
+                error = self._dispatch(job)
+            finally:
+                with self.changed:
+                    if error:
+                        failure = self._submission_payload(job, "failed")
+                        failure.update(requested_provider=_text(job.provider) or None, updated_at=utc_now_iso())
+                        self.failures.appendleft((job.project_id, failure, error))
+                    if job.activity_id is not None:
+                        self.cleanup_pending.append(job.activity_id)
+                    setattr(self, attribute, None)
+                    self.changed.notify_all()
 
     @staticmethod
     def _submission_payload(job: Submission, status: str) -> dict[str, Any]:
@@ -2217,13 +2260,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if self.command == "POST" and action == "/messages":
             data = self._read_json()
             # A project chat names its project; send() refuses a chat filed elsewhere.
-            if (not {"text", "request_id"} <= data.keys() <= {"text", "request_id", "workspace_id"}
-                    or not all(isinstance(value, str) for value in data.values())):
+            if (not {"text", "request_id"} <= data.keys() <= {"text", "request_id", "workspace_id", "clean_context"}
+                    or not all(isinstance(value, str) for key, value in data.items() if key != "clean_context")
+                    or type(data.get("clean_context", False)) is not bool):
                 raise RequestError(400, "error.message_request")
             if self.server.token in data["text"]:
                 raise RequestError(400, "error.key_in_message")
             return 200, {"chat": service.send(chat_id, data["text"], data["request_id"],
-                                              workspace_id=data.get("workspace_id"), lang=lang)}
+                                              workspace_id=data.get("workspace_id"), lang=lang,
+                                              clean_context=data.get("clean_context", False))}
         if self.command == "POST" and action == "/work":
             return self._submit_work(chat_id)
         raise RequestError(405, "error.method")
