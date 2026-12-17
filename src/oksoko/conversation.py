@@ -255,19 +255,22 @@ def _work_history(connection: sqlite3.Connection, chat_id: str, *, before: int |
     return unsafe
 
 
+def _turn_guard_filter(connection: sqlite3.Connection, guard: str) -> tuple[str, tuple[str, ...]]:
+    if connection.execute("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'context_guard'").fetchone():
+        return "AND COALESCE(context_guard, '') = ?", (guard,)
+    return ("AND 0" if guard else ""), ()
+
+
 def recent_context(
     connection: sqlite3.Connection, chat_id: str, *, has_work_context: bool = True,
     unsafe: dict[str, str] | None = None,
 ) -> str:
     if unsafe is None:
         unsafe = _work_history(connection, chat_id) if has_work_context else {}
-    guard = _guard(unsafe)
-    guarded_turns = connection.execute("SELECT 1 FROM pragma_table_info('turns') WHERE name = 'context_guard'").fetchone()
-    turn_filter = "AND COALESCE(context_guard, '') = ?" if guarded_turns else ("AND 0" if guard else "")
-    turn_params = (chat_id, guard, MAX_CONTEXT_TURNS) if guarded_turns else (chat_id, MAX_CONTEXT_TURNS)
+    turn_filter, guard_params = _turn_guard_filter(connection, _guard(unsafe))
     recent = connection.execute(
         f"""SELECT user_text, assistant_text FROM turns WHERE chat_id = ? AND assistant_text IS NOT NULL
-            {turn_filter} ORDER BY sequence DESC LIMIT ?""", turn_params,
+            {turn_filter} ORDER BY sequence DESC LIMIT ?""", (chat_id, *guard_params, MAX_CONTEXT_TURNS),
     ).fetchall()
     history = []
     remaining = MAX_CONTEXT_BYTES
@@ -567,11 +570,12 @@ class ConversationService:
         return self._chat_with_messages(connection, row)
 
     @staticmethod
-    def _chat_with_messages(connection: sqlite3.Connection, row: sqlite3.Row) -> Chat:
+    def _chat_with_messages(connection: sqlite3.Connection, row: sqlite3.Row, *, guard: str | None = None) -> Chat:
+        turn_filter, guard_params = _turn_guard_filter(connection, guard) if guard is not None else ("", ())
         turns = connection.execute(
-            """SELECT user_text, assistant_text FROM turns
-               WHERE chat_id = ? AND assistant_text IS NOT NULL ORDER BY sequence""",
-            (row["id"],),
+            f"""SELECT user_text, assistant_text FROM turns
+                WHERE chat_id = ? AND assistant_text IS NOT NULL {turn_filter} ORDER BY sequence""",
+            (row["id"], *guard_params),
         )
         return {**_summary(row), "messages": [message for turn in turns for message in _messages(turn)]}
 
@@ -597,8 +601,14 @@ class ConversationService:
             if chat_id is not None:
                 query += " AND id = ?"
             rows = connection.execute(query + " ORDER BY updated_at DESC, id", params)
-            return [{**self._chat_with_messages(connection, row),
-                     "context": recent_context(connection, row["id"], has_work_context=has_work)} for row in rows]
+            entries = []
+            for row in rows:
+                unsafe = _work_history(connection, row["id"]) if has_work else {}
+                entries.append({
+                    **self._chat_with_messages(connection, row, guard=_guard(unsafe)),
+                    "context": recent_context(connection, row["id"], has_work_context=has_work, unsafe=unsafe),
+                })
+            return entries
 
     def memory_scope(self, chat_id: str) -> str | None:
         """Resolve an operator-selected chat without loading its messages."""

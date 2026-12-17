@@ -196,12 +196,18 @@ class ForgetTests(unittest.TestCase):
         (alternate / "demo" / "docs").mkdir(parents=True)
         with patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(alternate)}):
             service = ConversationService(self.engine)
+            entry, = self.engine.export_memory("conversation")
+            for marker in ("private report marker", "derived question marker", "derived answer marker"):
+                self.assertNotIn(marker, str(entry))
             with self.assertRaises(ConversationError) as raised:
                 service.send(job["chat_id"], "Explain earlier results", "blocked")
             self.assertEqual(raised.exception.code, "work_binding_unresolved")
             self.assertEqual(self.adapter.calls, [])
             service.send(job["chat_id"], "Fresh question", "clean", clean_context=True)
             service.send(job["chat_id"], "Follow up on the fresh question", "followup")
+            entry, = self.engine.export_memory("conversation")
+            self.assertIn("Fresh question", entry["context"])
+            self.assertTrue(any(message["text"] == "Fresh question" for message in entry["messages"]))
             prompt = self.adapter.calls[-1].prompt
             self.assertIn("Fresh question", prompt)
             for marker in ("private report marker", "derived question marker", "derived answer marker"):

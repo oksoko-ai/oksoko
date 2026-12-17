@@ -179,6 +179,7 @@ PAIR_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 PAIR_CODE = re.compile(rf"[{PAIR_ALPHABET}]{{4}}-?[{PAIR_ALPHABET}]{{4}}")
 DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?")
 DELIVERABLE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/preview")
+DELIVERABLE_INCLUDE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/include-preview")
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
 FAVICON_PATH = Path(__file__).with_name("assets") / "favicon.ico"
@@ -1300,7 +1301,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                        or path in {UPDATE_APPLY_PATH, "/api/jobs", "/api/onboarding/complete", "/api/setup/workspace"}
                        or any(pattern.fullmatch(path) for pattern in (
                            TASK_CONTROL_PATH, PROJECT_OP_PATH, TASK_OP_PATH, ARTIFACT_PATH, FLEET_PATH,
-                           DELIVERABLE_APPLY_PATH, MEDIA_EXTRACT_PATH, PROJECT_ROUTE_PATH,
+                           DELIVERABLE_APPLY_PATH, DELIVERABLE_INCLUDE_PREVIEW_PATH, MEDIA_EXTRACT_PATH,
+                           PROJECT_ROUTE_PATH,
                        )))
         if new_control and (origins or self.command in {"POST", "DELETE"}) and origins != [self._origin]:
             self._json(403, {"error": translate(self._requested_language(), "error.origin")})
@@ -1503,9 +1505,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
     def _require_writable_control(self) -> None:
         engine = self.server.jobs.engine
-        engine.require_control_context()
         if engine.store._read_only:
             raise RequestError(403, "error.setup_read_only")
+        engine.require_control_context()
 
     @staticmethod
     def _maintenance_path(path: str) -> bool:
@@ -3091,9 +3093,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 project = self._project(unquote(apply[1]))
                 self._json(200, self._apply_delivery(project, unquote(apply[2])))
                 return
-            if preview := DELIVERABLE_PREVIEW_PATH.fullmatch(path):
-                if self.command not in {"GET", "POST"}:
-                    raise RequestError(405, "error.method")
+            include_preview = DELIVERABLE_INCLUDE_PREVIEW_PATH.fullmatch(path)
+            if preview := include_preview or DELIVERABLE_PREVIEW_PATH.fullmatch(path):
+                self._method("POST" if include_preview else "GET")
                 if self.path != path:
                     raise RequestError(400, "error.rejected")
                 project = self._project(unquote(preview[1]))
@@ -3113,6 +3115,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 return
             if project_route := PROJECT_ROUTE_PATH.fullmatch(path):
                 self._json(200, self._project_routes(project_route, path))
+                return
+            if self.command == "POST" and self.path == "/api/jobs":
+                self._require_writable_control()
+                project, prompt, options = self._read_submission()
+                key = self.server.jobs.submit(project, prompt, **options)
+                self._json(202, {"id": key, "status": "queued"})
                 return
             mode = self.headers.get("X-Oksoko-UI-Mode")
             if path not in {"/api/ui/preferences", "/api/ui/catalog"} and (
@@ -3152,11 +3160,6 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                             raise RequestError(400, "error.quota_project")
                         project = self._project(data["project_id"])
                 status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
-            elif self.command == "POST" and self.path == "/api/jobs":
-                self._require_writable_control()
-                project, prompt, options = self._read_submission()
-                key = self.server.jobs.submit(project, prompt, **options)
-                status, payload = 202, {"id": key, "status": "queued"}
             elif self.command == "GET" and self.path == "/api/projects":
                 projects = self.server.jobs.engine.store.list_projects()
                 status, payload = 200, {"projects": [

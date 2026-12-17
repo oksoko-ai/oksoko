@@ -158,10 +158,15 @@ class FourLayerMemoryTests(unittest.TestCase):
         chat = service.create_chat(workspace_id=self.beta.project_id)["id"]
         self.adapter.enqueue(FakeScriptStep(stdout="Old reply. password=fixture-chat-password"))
         service.send(chat, "Old conversation turn", "first", workspace_id=self.beta.project_id)
+        work = WorkService(service, start=False)
+        job = work.submit(chat, {"text": "Old work request", "mode": "analysis", "request_id": "old-work",
+                                 "workspace_id": self.beta.project_id})
         with service._database() as connection:
+            connection.execute("UPDATE panel_work SET status = 'succeeded', result = ? WHERE id = ?",
+                               ("Old derived result", job["id"]))
             connection.execute(
                 "INSERT INTO work_context(chat_id, work_id, request, result) VALUES (?, ?, ?, ?)",
-                (chat, "finished-work", "Old work request", "Old derived result"),
+                (chat, job["id"], "Old work request", "Old derived result"),
             )
         reopened = self.reopen()
         self.assertEqual(reopened.list_memory("conversation", project_path=self.a), [])
@@ -184,6 +189,10 @@ class FourLayerMemoryTests(unittest.TestCase):
         new_service.send(chat, "Start fresh", "second", workspace_id=self.beta.project_id)
         for deleted in ("Old conversation turn", "Old reply", "Old derived result"):
             self.assertNotIn(deleted, self.adapter.calls[-1].prompt)
+        general = new_service.create_chat()["id"]
+        new_service.send(general, "General conversation turn", "general")
+        general_export, = reopened.export_memory("conversation")
+        self.assertIn("General conversation turn", general_export["context"])
 
     def test_runtime_state_pending_work_and_manual_notes_survive_deletion(self) -> None:
         notes = self.a / "devam.md"

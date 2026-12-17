@@ -361,7 +361,9 @@ class IncludedDeliveryTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([row["path"] for row in detail["excluded_files"]], [first, second])
         selection = {"manifest_sha256": bundle.manifest_sha256, "include_excluded": [second, first]}
-        status, preview = request("POST", endpoint + "/preview", selection)
+        self.assertEqual(request("POST", endpoint + "/preview", selection)[0], 405)
+        self.assertEqual(request("GET", endpoint + "/include-preview")[0], 405)
+        status, preview = request("POST", endpoint + "/include-preview", selection)
         self.assertEqual(status, 200, preview)
         self.assertEqual(preview["approval_sha256"], self.preview(task, first, second)["approval_sha256"])
         apply = {**selection, "confirm": True, "approval_sha256": preview["approval_sha256"]}
@@ -470,10 +472,11 @@ globalThis.fetch = async (path, options) => {
   if (path === "/api/projects/p/deliverables") return json({deliverables: [delivery]});
   if (path === endpoint) {
     locations.push("detail");
-    return json({...delivery, excluded_files: paths.map(path => ({path, includable: true, reason: "safe_to_include"}))});
+    return json({...delivery, excluded_count: 3, excluded_paths: ["custom/output"],
+      excluded_files: paths.map(path => ({path, includable: true, reason: "safe_to_include"}))});
   }
   if (path === endpoint + "/preview" && options.method === "GET") return json(preview);
-  if (path === endpoint + "/preview") {
+  if (path === endpoint + "/include-preview") {
     locations.push("selection");
     assert.deepEqual(JSON.parse(options.body), selection);
     return json({...preview, approval_sha256: "server-generated",
@@ -493,6 +496,7 @@ await flush();
 click(stage, t("preview"));
 await flush();
 assert.deepEqual(locations, ["detail"]);
+assert.match(dialogs.textContent, /custom\/output/);
 const checkboxes = dialogs.querySelectorAll("input");
 assert.equal(checkboxes.length, 2);
 for (const checkbox of checkboxes) {

@@ -21,7 +21,7 @@ from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clea
 from oksoko.models import Mode, PermissionScope, Role, TaskStatus
 from oksoko.platform import get_platform
 from oksoko.runner import ProcessProgress, capture_process_evidence
-from oksoko.store import FencingTokenError, LeaseConflictError, StateStore, TaskAdmissionError
+from oksoko.store import SCHEMA_VERSION, FencingTokenError, LeaseConflictError, StateStore, TaskAdmissionError
 
 
 @skipUnless(os.name == "posix", "POSIX gate exit receipts")
@@ -263,7 +263,7 @@ class HeartbeatRecoveryTests(TestCase):
             self.assertEqual(StateStore.live_read(store.db_path).get_task(task.task_id), task)
             self.assertEqual(legacy.execute("PRAGMA user_version").fetchone(), (7,))
             upgraded = StateStore(store.db_path)
-            self.assertEqual(legacy.execute("PRAGMA user_version").fetchone(), (8,))
+            self.assertEqual(legacy.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,))
             self.assertEqual(upgraded.get_task(task.task_id), task)
             self.assertEqual(legacy.execute("SELECT * FROM heartbeat_retries").fetchone(), retry_row)
             self.assertEqual(legacy.execute("SELECT * FROM attempts WHERE attempt_id = ?", (interrupted_id,)).fetchone(),

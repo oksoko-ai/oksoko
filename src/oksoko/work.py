@@ -30,7 +30,7 @@ from oksoko.outcomes import OutcomeEvidence
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
-from oksoko.store import ProjectIdentityError, StateStore, safe_error_detail
+from oksoko.store import ProjectIdentityError, StateStore, StoreError, safe_error_detail
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     title TEXT NOT NULL,
     mode TEXT NOT NULL,
     context TEXT NOT NULL,
+    context_guard TEXT,
     attachment TEXT,
     attachment_name TEXT,
     folder TEXT,
@@ -1223,7 +1224,7 @@ class WorkService:
                 try:
                     waiting = self._recover()
                     break
-                except (ConversationError, sqlite3.Error):
+                except (ConversationError, StoreError, sqlite3.Error):
                     self._stop.wait(0.4)
             while not self._stop.is_set():
                 self._wake.clear()
@@ -1234,7 +1235,7 @@ class WorkService:
                     if job is not None:
                         self._run(job)
                         continue
-                except (ConversationError, sqlite3.Error):
+                except (ConversationError, StoreError, sqlite3.Error):
                     pass
                 self._wake.wait(0.4)
 

@@ -520,16 +520,25 @@ function deliveryPreview(ctx, project, item) {
   const endpoint = pathFor(project.id) + "/deliverables/" + encodeURIComponent(item.task_id);
   const content = h("div", {class: "stack"}, t("loading"));
   const dialog = showDialog(t("preview"), content);
+  const hasExclusions = delivery => delivery.excluded_count || delivery.excluded_files?.length
+    || delivery.excluded_paths?.length || delivery.skipped_sensitive_files?.length || delivery.ignored_files?.length;
   void get(endpoint + "/preview").then(async preview => {
     if (!dialog.open) return;
-    const reportsExclusions = item.excluded_count || item.skipped_sensitive_files?.length || item.ignored_files?.length;
-    const delivery = !reportsExclusions && item.manifest_sha256 === preview.manifest_sha256
+    const delivery = !hasExclusions(item) && item.manifest_sha256 === preview.manifest_sha256
       && Number.isInteger(item.file_count) ? item : await get(endpoint);
     if (!dialog.open) return;
     const sameManifest = delivery.verified && delivery.manifest_sha256 === preview.manifest_sha256;
-    const exclusions = sameManifest ? delivery.excluded_files ?? [] : [];
-    const excluded = sameManifest && (delivery.excluded_count || delivery.skipped_sensitive_files?.length
-      || delivery.ignored_files?.length);
+    const exclusions = sameManifest ? [...(delivery.excluded_files ?? [])] : [];
+    const excluded = sameManifest && hasExclusions(delivery);
+    if (excluded) {
+      const listed = new Set(exclusions.map(file => file.path));
+      const sensitive = new Set(delivery.skipped_sensitive_files ?? []);
+      for (const path of new Set([...sensitive, ...(delivery.ignored_files ?? []), ...(delivery.excluded_paths ?? [])])) {
+        if (!listed.has(path)) {
+          exclusions.push({path, includable: false, reason: sensitive.has(path) ? "sensitive_or_secret" : "protected_or_unavailable"});
+        }
+      }
+    }
     const canWrite = sameManifest && Number.isInteger(delivery.file_count) && !delivery.applied
       && preview.unrelated_changed_files !== null && project.writable !== false;
     const selected = new Set();
@@ -570,7 +579,7 @@ function deliveryPreview(ctx, project, item) {
       }
       const selection = Array.from(selected);
       await run(review, reviewError, async () => {
-        const approval = await post(endpoint + "/preview", {
+        const approval = await post(endpoint + "/include-preview", {
           manifest_sha256: preview.manifest_sha256, include_excluded: selection,
         });
         if (!dialog.open) return;
