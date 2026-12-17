@@ -4096,7 +4096,10 @@ class OksokoEngine:
                         opencode_previous_model = alternate_for
                         continue
                 if res.raw_metadata.get("retain_worktree"):
-                    reason = res.error_message or "The checkout was retained for review."
+                    if quota_after_result:
+                        reason = translate("en", "error.quota_after_result")
+                    else:
+                        reason = res.error_message or "The checkout was retained for review."
                     self.store.transition_task(
                         task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
                         error_kind=res.error_kind, error_message=reason,
@@ -4106,6 +4109,8 @@ class OksokoEngine:
                         "task_id": task_rec.task_id, "provider": current_provider,
                         "director_unchanged": parent_session.provider, "status": TaskStatus.NEEDS_REVIEW.value,
                         "mandatory": spec.mandatory, "output": "", "error_kind": res.error_kind.value,
+                        **({"replay_blocked_reason": ReplayBlockReason.QUOTA_AFTER_RESULT.value}
+                           if quota_after_result else {}),
                         "error_message": redact_secrets(reason), "failovers": failovers,
                         "worktree_preserved": str(worktree_handle.worktree_path) if worktree_handle else None,
                     }
@@ -6007,10 +6012,10 @@ class OksokoEngine:
                     TaskStatus.FAILED
                 )
                 reason = delivery_review or res.error_message
-                if retain_worktree:
-                    reason = res.error_message or "The checkout was retained for review."
-                elif quota_after_result:
+                if quota_after_result:
                     reason = translate("en", "error.quota_after_result")
+                elif retain_worktree:
+                    reason = res.error_message or "The checkout was retained for review."
                 if retain_worktree or quota_after_result:
                     checkpoint_error = reason
                 task_rec = self.store.transition_task(

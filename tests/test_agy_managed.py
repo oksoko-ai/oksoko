@@ -245,17 +245,20 @@ class AgyManagedTests(unittest.TestCase):
             subtasks=[SubtaskSpec("fixture worker", "agy")],
         )
         worker, = team.worker_results
-        self.assertEqual(worker["status"], "failed")
+        self.assertEqual(worker["status"], TaskStatus.NEEDS_REVIEW.value)
         self.assertIn("read-only worktree", worker["error_message"])
+        attempt, = self.eng.store.list_attempts(worker["task_id"])
+        self.assertEqual(self.eng.store.get_session(attempt["session_id"]).status, "needs_review")
         self.assertTrue((Path(worker["worktree_preserved"]) / "unexpected").is_dir())
         self.assertFalse((self.repo / "unexpected").exists())
         self.assertEqual(self.eng.list_deliverables(self.repo), [])
 
-    def test_read_only_pin_fails_on_changes(self):
+    def test_read_only_pin_requires_review_on_changes(self):
         self.configure(write="unexpected")
         result = self.run_pin()
-        self.assertEqual(result.task.status, TaskStatus.FAILED)
+        self.assertEqual(result.task.status, TaskStatus.NEEDS_REVIEW)
         self.assertIn("read-only worktree", result.needs_human_action)
+        self.assertEqual(self.eng.store.get_session(result.session.session_id).status, "needs_review")
         self.assertTrue((Path(result.task.worktree_path) / "unexpected").is_file())
         self.assertIsNone(result.task.deliverable_path)
         self.assertFalse((self.repo / "unexpected").exists())

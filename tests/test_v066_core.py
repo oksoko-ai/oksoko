@@ -240,12 +240,32 @@ class AdmissionTests(unittest.TestCase):
         self.worker.explicit_dispatch_only = True
         with patch("oksoko.core.worktree_contents", side_effect=[{}, GitTimeoutError("private Git detail")]):
             outcome = self.run_task(director_provider="fixture", mode=Mode.SOLO)
-        self.assertEqual(outcome.task.status, TaskStatus.FAILED)
+        self.assertEqual(outcome.task.status, TaskStatus.NEEDS_REVIEW)
         self.assertTrue(Path(outcome.task.worktree_path).is_dir())
         self.assertIn("Git timed out", outcome.task.error_message)
+        self.assertEqual(outcome.needs_human_action, outcome.task.error_message)
+        self.assertEqual(self.engine.store.get_session(outcome.session.session_id).status, "needs_review")
         attempt, = self.engine.store.list_attempts(outcome.task.task_id)
         self.assertEqual(attempt["error_message"], outcome.task.error_message)
         self.assertNotIn("changed", outcome.task.error_message)
+
+    def test_quota_after_result_takes_precedence_when_director_checkout_is_retained(self):
+        from oksoko.adapters.fake import FakeScriptStep
+
+        self.worker.explicit_dispatch_only = True
+        self.worker.enqueue(FakeScriptStep(
+            returncode=1, stdout="Partial result", stderr="429 quota exceeded",
+            write_file=("unexpected.txt", "unexpected write"),
+        ))
+        outcome = self.run_task(director_provider="fixture", mode=Mode.SOLO)
+        reason = translate("en", "error.quota_after_result")
+        self.assertEqual(outcome.task.status, TaskStatus.NEEDS_REVIEW)
+        self.assertEqual(outcome.task.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(outcome.task.error_message, reason)
+        self.assertEqual(outcome.needs_human_action, reason)
+        self.assertEqual(outcome.final_output, "")
+        self.assertEqual(self.engine.store.get_session(outcome.session.session_id).status, "needs_review")
+        self.assertEqual((Path(outcome.task.worktree_path) / "unexpected.txt").read_text(), "unexpected write")
 
 
 class RunnerTests(unittest.TestCase):

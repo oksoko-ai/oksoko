@@ -264,7 +264,7 @@ os._exit(73)
             blocker.execute("BEGIN EXCLUSIVE;")
             connections = []
 
-            def connect():
+            def connect(*, deadline=None, busy_timeout_ms=None):
                 conn = sqlite3.connect(str(self.paths.db_file), isolation_level=None)
                 connections.append(conn)
                 return conn
