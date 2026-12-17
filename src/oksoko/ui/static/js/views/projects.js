@@ -522,45 +522,87 @@ function deliveryPreview(ctx, project, item) {
   const dialog = showDialog(t("preview"), content);
   void get(endpoint + "/preview").then(async preview => {
     if (!dialog.open) return;
-    const delivery = item.manifest_sha256 === preview.manifest_sha256 && Number.isInteger(item.file_count)
-      ? item : await get(endpoint);
+    const reportsExclusions = item.excluded_count || item.skipped_sensitive_files?.length || item.ignored_files?.length;
+    const delivery = !reportsExclusions && item.manifest_sha256 === preview.manifest_sha256
+      && Number.isInteger(item.file_count) ? item : await get(endpoint);
     if (!dialog.open) return;
-    const apply = primary(t("apply"), () => {
+    const sameManifest = delivery.verified && delivery.manifest_sha256 === preview.manifest_sha256;
+    const exclusions = sameManifest ? delivery.excluded_files ?? [] : [];
+    const excluded = sameManifest && (delivery.excluded_count || delivery.skipped_sensitive_files?.length
+      || delivery.ignored_files?.length);
+    const canWrite = sameManifest && Number.isInteger(delivery.file_count) && !delivery.applied
+      && preview.unrelated_changed_files !== null && project.writable !== false;
+    const selected = new Set();
+    const reasons = {
+      safe_to_include: "deliveryEligible",
+      sensitive_or_secret: "deliverySensitivePaths",
+      protected_or_unavailable: "deliveryUnavailable",
+    };
+    const kinds = new Set(["add", "del", "meta", "hunk"]);
+    const renderDiff = data => data.binary ? h("p", null, t("binaryDiff"))
+      : h("pre", {class: "diff", tabindex: "0", "aria-label": t("preview")}, h("code", null,
+        data.lines.map(line => h("span", {class: kinds.has(line.kind) ? "diff-" + line.kind : ""},
+          line.text, line.clipped ? "…" : ""))));
+    const reviewError = errorBox();
+    const showConfirmation = (approval, selection) => {
       const confirmError = errorBox();
       const confirm = primary(t("apply"), () => void run(confirm, confirmError, async () => {
-        await post(endpoint + "/apply", {confirm: true, manifest_sha256: preview.manifest_sha256});
+        await post(endpoint + "/apply", {
+          confirm: true, manifest_sha256: approval.manifest_sha256,
+          ...(selection.length ? {include_excluded: selection, approval_sha256: approval.approval_sha256} : {}),
+        });
         confirmation.close();
         dialog.close();
         ctx.toast(t("applied"));
         await ctx.refresh();
       }));
       const confirmation = showDialog(t("apply"), h("div", {class: "stack"},
-        h("p", null, t("applyPromptCount", {count: delivery.file_count, project: project.name})), confirmError, confirm));
+        h("p", null, t("applyPromptCount", {count: approval.file_count ?? delivery.file_count, project: project.name})),
+        ...(selection.length ? [
+          h("ul", null, approval.included_files.map(file => h("li", {class: "wrap"}, file.path))),
+          renderDiff(approval), approval.truncated && h("p", {class: "muted"}, t("clippedDiff")),
+        ].filter(Boolean) : []), confirmError, confirm));
+    };
+    const review = primary(t(excluded ? "deliveryReviewSelection" : "apply"), async () => {
+      if (!excluded) {
+        showConfirmation(preview, []);
+        return;
+      }
+      const selection = Array.from(selected);
+      await run(review, reviewError, async () => {
+        const approval = await post(endpoint + "/preview", {
+          manifest_sha256: preview.manifest_sha256, include_excluded: selection,
+        });
+        if (!dialog.open) return;
+        if (approval.manifest_sha256 !== preview.manifest_sha256
+            || !approval.approval_sha256 || approval.unrelated_changed_files === null) {
+          throw new Error(t("deliveryCheckoutUnreadable"));
+        }
+        showConfirmation(approval, selection);
+      });
+      review.disabled = !selected.size;
     });
-    const kinds = new Set(["add", "del", "meta", "hunk"]);
-    const diff = h("pre", {class: "diff", tabindex: "0", "aria-label": t("preview")}, h("code", null,
-      preview.lines.map(line => h("span", {class: kinds.has(line.kind) ? "diff-" + line.kind : ""},
-        line.text, line.clipped ? "…" : ""))));
-    const sameManifest = delivery.verified && delivery.manifest_sha256 === preview.manifest_sha256;
-    const sensitive = sameManifest ? delivery.skipped_sensitive_files ?? [] : [];
-    const ignored = sameManifest ? delivery.ignored_files ?? [] : [];
-    const excluded = sensitive.length || ignored.length;
-    const exclusions = excluded ? h("section", {class: "stack tight"},
-      h("p", {class: "error"}, t("deliveryExclusionsRefusal")),
-      ...[[sensitive, "deliverySensitivePaths"], [ignored, "deliveryIgnoredPaths"]].map(([paths, label]) =>
-        paths.length ? h("details", {open: true}, h("summary", null, t(label)),
-          h("ul", null, paths.map(path => h("li", {class: "wrap"}, path)))) : null)) : null;
-    const canApply = sameManifest && Number.isInteger(delivery.file_count) && !delivery.applied
-      && !excluded && preview.unrelated_changed_files !== null && project.writable !== false;
+    review.disabled = Boolean(excluded);
+    const exclusionDetails = excluded ? h("section", {class: "stack tight"},
+      h("p", {class: canWrite && exclusions.some(file => file.includable) ? "muted" : "error"},
+        t(canWrite && exclusions.some(file => file.includable) ? "deliverySelectIgnored" : "deliveryExclusionsRefusal")),
+      h("ul", null, exclusions.map(file => h("li", {class: "wrap"},
+        canWrite && file.includable ? h("label", null, h("input", {type: "checkbox", onchange: event => {
+          if (event.currentTarget.checked) selected.add(file.path);
+          else selected.delete(file.path);
+          review.disabled = !selected.size;
+        }}), " ", file.path) : file.path,
+        " · ", t(reasons[file.reason] ?? "deliveryUnavailable"))))) : null;
     const unreadable = preview.unrelated_changed_files === null
       ? h("p", {class: "error"}, t("deliveryCheckoutUnreadable")) : null;
     const unrelated = preview.unrelated_changed_files?.length
       ? h("section", {class: "stack tight"}, h("h3", null, t("unrelatedLocalChanges")),
         h("ul", null, preview.unrelated_changed_files.map(path => h("li", {class: "wrap"}, path)))) : null;
-    content.replaceChildren(proofSummary(preview.proof), ...[exclusions, unreadable, unrelated].filter(Boolean),
-      preview.binary ? h("p", null, t("binaryDiff")) : diff,
+    content.replaceChildren(proofSummary(preview.proof), ...[exclusionDetails, unreadable, unrelated].filter(Boolean),
+      renderDiff(preview),
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
-        canApply && h("footer", {class: "delivery-actions"}, apply)].filter(Boolean));
+        canWrite && (!excluded || exclusions.some(file => file.includable))
+          && h("footer", {class: "delivery-actions stack"}, reviewError, review)].filter(Boolean));
   }).catch(problem => {
     if (dialog.open) content.textContent = problem.message;
   });

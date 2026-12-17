@@ -518,6 +518,35 @@ def is_sensitive_path(rel_path: str, excludes: list[str]) -> bool:
     return False
 
 
+PROVIDER_PATH_ENV = (
+    "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "KIMI_SHARE_DIR", "KIMI_CODE_HOME", "GOOGLE_APPLICATION_CREDENTIALS",
+)
+_PROVIDER_DIRS = {".codex", ".claude", ".gemini", ".opencode", ".kimi"}
+_PROVIDER_FILES = {
+    "opencode.json", "opencode.jsonc", "mcp.json", "managed-mcp.json", "mcp_config.json",
+    "config.toml", "managed_config.toml", "requirements.toml", "hooks.json",
+    "settings.json", "settings.local.json", "managed-settings.json", "system-defaults.json", "launch.json",
+    "auth.json", "oauth_creds.json", "token.json", "application_default_credentials.json",
+    "secrets", "credentials",
+}
+
+
+def is_provider_config_path(rel_path: str) -> bool:
+    """Protect provider settings and credential names wherever they occur in a checkout."""
+    parts = unicodedata.normalize("NFC", rel_path.replace("\\", "/")).casefold().split("/")
+    configured = {unicodedata.normalize("NFC", Path(value).name).casefold()
+                  for key in PROVIDER_PATH_ENV if (value := os.environ.get(key))}
+    return any(
+        part in _PROVIDER_DIRS or part in _PROVIDER_FILES or part in configured
+        or fnmatch.fnmatchcase(part, "kimi-code-env-*.json") or part.startswith("service-account")
+        or (part == "opencode" and parts[index + 1:index + 2] == ["config.json"])
+        or (part == ".config" and index + 1 < len(parts)
+            and parts[index + 1] in {"codex", "claude", "gemini", "opencode", "kimi"})
+        for index, part in enumerate(parts)
+    )
+
+
 def validate_argv_text(value: str, field_name: str = "argument") -> str:
     """Reject NUL bytes that could corrupt POSIX argv vectors."""
     if "\x00" in value:

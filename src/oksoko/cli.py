@@ -655,6 +655,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         help="Required for apply. Use the approved manifest SHA-256 (64 lowercase hexadecimal characters)",
     )
 
+    p_deliv.add_argument("--include-excluded", action="append", metavar="PATH",
+                         help="Select a Git-ignored file for preview or apply (repeat per path)")
+    p_deliv.add_argument("--expect-include-sha256", metavar="HEX",
+                         help="Confirm the inclusion approval SHA-256 returned by preview")
     roster = p_deliv.add_mutually_exclusive_group()
     roster.add_argument("--fleet", help="Saved fleet for compare")
     roster.add_argument("--candidate", action="append", metavar="SPEC",
@@ -2021,6 +2025,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "deliverables":
+            selected = args.include_excluded or ()
+            if selected and args.action not in {"preview", "apply"}:
+                raise ValueError("--include-excluded requires deliverables preview or apply")
+            if args.expect_include_sha256 is not None and (args.action != "apply" or not selected):
+                raise ValueError("--expect-include-sha256 requires deliverables apply with --include-excluded")
+            if selected and args.action == "apply" and not args.expect_include_sha256:
+                raise ValueError("Preview the selected files and approve their --expect-include-sha256 before applying")
             if args.action == "compare":
                 if args.task_id or args.confirm or args.expect_manifest_sha256 is not None:
                     raise ValueError("deliverables compare takes no task ID or apply arguments")
@@ -2052,6 +2063,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
                 item = eng.read_deliverable_patch(
                     project_path, args.task_id, limit=PREVIEW_BYTES, include_checkout_changes=True,
+                    **({"include_excluded": selected, "expected_manifest_sha256": args.expect_manifest_sha256}
+                       if selected else {}),
                 )
                 _print_output(deliverable_preview_payload(item), args.json)
                 return 0
@@ -2059,6 +2072,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 data = eng.apply_deliverable(
                     project_path, args.task_id, confirm=args.confirm,
                     expected_manifest_sha256=args.expect_manifest_sha256,
+                    **({"include_excluded": selected, "expected_include_sha256": args.expect_include_sha256}
+                       if selected else {}),
                 )
                 _print_output(data, args.json)
                 return 0

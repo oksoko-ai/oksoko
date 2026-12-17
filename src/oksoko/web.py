@@ -572,6 +572,7 @@ def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
         ]),
         "skipped_sensitive_files": redact_data(manifest.get("skipped_sensitive_files", [])),
         "ignored_files": redact_data(manifest.get("ignored_files", [])),
+        "excluded_count": len(set(manifest.get("skipped_sensitive_files", ())) | set(manifest.get("ignored_files", ()))),
         "diff_summary": {"added": counts["A"], "modified": counts["M"], "deleted": counts["D"]},
     })
     return payload
@@ -630,6 +631,7 @@ def deliverable_preview_payload(item: dict[str, Any]) -> dict[str, Any]:
         "size_bytes": item["size_bytes"], "limit_bytes": PREVIEW_BYTES, "limit_lines": PREVIEW_LINES,
         "proof": item["proof"],
         "unrelated_changed_files": [_text(path, 4096) for path in unrelated] if unrelated is not None else None,
+        **{key: item[key] for key in ("approval_sha256", "file_count", "included_files") if key in item},
         **_preview_lines(item["head"], item["size_bytes"]),
     }
 
@@ -641,7 +643,8 @@ def _delivery_applied(engine: OksokoEngine, project: ProjectRecord, item: dict[s
     for event in events:
         payload = event["payload"]
         previous = payload.get("manifest_sha256") if isinstance(payload, dict) else None
-        if previous is None or previous == item["manifest_sha256"]:
+        if (previous is None or previous == item["manifest_sha256"]
+                or payload.get("source_manifest_sha256") == item["manifest_sha256"]):
             return True
     return False
 
@@ -1400,14 +1403,25 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             payload["title"] = _text(task.description)
         if payload["verified"]:
             payload["applied"] = _delivery_applied(engine, project, payload)
+        if item.get("excluded_files"):
+            payload["excluded_files"] = redact_data(item["excluded_files"])
         return {"project_id": project.project_id, **payload, "proof": item["proof"]}
 
     def _preview_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
+        selection = {}
+        if self.command == "POST":
+            data = self._read_json()
+            if (set(data) != {"manifest_sha256", "include_excluded"}
+                    or not self._valid_delivery_digest(data.get("manifest_sha256"))
+                    or not self._valid_delivery_selection(data.get("include_excluded"))):
+                raise RequestError(400, "error.deliverable_confirmation")
+            selection = {"include_excluded": data["include_excluded"],
+                         "expected_manifest_sha256": data["manifest_sha256"]}
         engine = self.server.jobs.engine
         try:
             item = engine.read_deliverable_patch(
                 Path(project.canonical_path), task_id, limit=PREVIEW_BYTES, expected_project_id=project.project_id,
-                include_checkout_changes=True,
+                include_checkout_changes=True, **selection,
             )
         except (StoreError, PolicyViolationError) as exc:
             raise RequestError(404, "error.deliverable_missing") from exc
@@ -1415,12 +1429,27 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(409, "error.deliverable_unverified") from exc
         return deliverable_preview_payload(item)
 
+    @staticmethod
+    def _valid_delivery_digest(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    @staticmethod
+    def _valid_delivery_selection(value: object) -> bool:
+        return (isinstance(value, list) and 0 < len(value) <= 200
+                and all(isinstance(path, str) and path for path in value) and len(value) == len(set(value)))
+
     def _apply_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
         data = self._read_json()
         digest = data.get("manifest_sha256")
-        if (data.keys() != {"confirm", "manifest_sha256"} or data.get("confirm") is not True
-                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None):
+        basic = {"confirm", "manifest_sha256"}
+        include = data.keys() == basic | {"include_excluded", "approval_sha256"}
+        if ((data.keys() != basic and not include) or data.get("confirm") is not True
+                or not self._valid_delivery_digest(digest)
+                or (include and (not self._valid_delivery_selection(data.get("include_excluded"))
+                                 or not self._valid_delivery_digest(data.get("approval_sha256"))))):
             raise RequestError(400, "error.deliverable_confirmation")
+        selection = ({"include_excluded": data["include_excluded"],
+                      "expected_include_sha256": data["approval_sha256"]} if include else {})
         engine = self.server.jobs.engine
         task = engine.store.get_task(task_id)
         if task is not None and task.project_id != project.project_id:
@@ -1428,7 +1457,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         try:
             return engine.apply_deliverable(
                 Path(project.canonical_path), task_id, confirm=True, expected_manifest_sha256=digest,
-                expected_project_id=project.project_id,
+                expected_project_id=project.project_id, **selection,
             )
         except (LeaseConflictError, PolicyViolationError, GitError, OSError, ValueError) as exc:
             raise RequestError(409, "error.deliverable_unverified") from exc
@@ -3063,8 +3092,10 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 self._json(200, self._apply_delivery(project, unquote(apply[2])))
                 return
             if preview := DELIVERABLE_PREVIEW_PATH.fullmatch(path):
-                if self.command != "GET":
+                if self.command not in {"GET", "POST"}:
                     raise RequestError(405, "error.method")
+                if self.path != path:
+                    raise RequestError(400, "error.rejected")
                 project = self._project(unquote(preview[1]))
                 self._json(200, self._preview_delivery(project, unquote(preview[2])))
                 return

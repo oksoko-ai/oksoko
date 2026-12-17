@@ -17,6 +17,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import unicodedata
 import subprocess
 import uuid
 from collections import deque
@@ -29,9 +30,10 @@ from typing import Any, Callable
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.models import GitSnapshot, utc_now_iso
 from oksoko.free_tier import strip_free_tier_credentials
-from oksoko.platform import UnsafePathError, get_platform, is_reserved_windows_name
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, get_platform, is_reserved_windows_name
 from oksoko.security import (
     contains_private_key_content,
+    is_provider_config_path,
     is_sensitive_path,
     redact_secrets,
     validate_path_within,
@@ -73,7 +75,27 @@ class RestoreApplication:
     """Connect a managed restore to the fenced application receipts for its project."""
 
     project_id: str
-    check_or_record: Callable[[str, str, list[str] | None], bool]
+    check_or_record: Callable[[str, str, list[str] | None], bool] | None = None
+    write_receipt: Callable[[dict[str, Any], bool], bool] | None = None
+
+
+@dataclass(frozen=True)
+class ExcludedInclusion:
+    worktree: Path
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StagedInclusion:
+    manifest: dict[str, Any]
+    manifest_sha256: str
+    patch: bytes
+    approval_sha256: str
+
+
+def _include_approval(source_digest: str, staged_digest: str, paths: Iterable[str]) -> str:
+    data = json.dumps(["oksoko-include-v1", source_digest, staged_digest, sorted(paths)], ensure_ascii=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
 _RESTORE_STATE = ".oksoko-restore"
@@ -516,9 +538,73 @@ def _safe_entry(root: Path, name: str) -> Path:
     return root / relative
 
 
+def _read_regular_entry(fd: int, current: Callable[[], os.stat_result], before: os.stat_result,
+                        limit: int) -> bytes:
+    def identity(info: os.stat_result) -> tuple:
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    with os.fdopen(fd, "rb") as source:
+        opened = os.fstat(source.fileno())
+        if (not opened.st_ino or opened.st_nlink != 1 or not stat.S_ISREG(opened.st_mode)
+                or opened.st_size > limit or identity(opened) != identity(before)):
+            raise GitError("Unsafe or changed delivery file")
+        data = source.read(limit + 1)
+        if (len(data) != opened.st_size or identity(os.fstat(source.fileno())) != identity(opened)
+                or identity(current()) != identity(opened)):
+            raise GitError("Delivery file changed during reading")
+    return data
+
+
+def _read_windows_delivery_entry(platform: Any, path: Path, limit: int) -> tuple[os.stat_result, bytes]:
+    with platform.pin_directory(path.parent, private=False):
+        info = platform.lstat(path)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise GitError("Unsafe Windows delivery file")
+        fd = platform.open_nofollow(path, os.O_RDONLY, private=False)
+        return info, _read_regular_entry(fd, lambda: platform.lstat(path), info, limit)
+
+
+def _read_delivery_entry(root: Path, name: str, limit: int = _MAX_DELIVERABLE_FILE_BYTES,
+                         *, allow_link: bool = False) -> tuple[os.stat_result, bytes]:
+    """Read beneath pinned directories without following links or accepting hard links."""
+    relative = _relative_entry(name)
+    platform = get_platform()
+    try:
+        if platform.os_family == "windows":
+            return _read_windows_delivery_entry(platform, root / relative, limit)
+        with ExitStack() as descriptors:
+            parent = root.absolute()
+            fd = platform.open_directory(parent.anchor)
+            descriptors.callback(os.close, fd)
+            for part in (*parent.parts[1:], *relative.parts[:-1]):
+                fd = platform.open_directory(part, dir_fd=fd)
+                descriptors.callback(os.close, fd)
+
+            def current() -> os.stat_result:
+                return os.stat(relative.name, dir_fd=fd, follow_symlinks=False)
+
+            info = current()
+            if allow_link and stat.S_ISLNK(info.st_mode):
+                data = os.fsencode(os.readlink(relative.name, dir_fd=fd))
+                after = current()
+                if ((after.st_dev, after.st_ino, after.st_mtime_ns, after.st_ctime_ns)
+                        != (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+                        or len(data) > min(4096, limit)):
+                    raise GitError("Unsafe or changed delivery link")
+                return info, data
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+                raise GitError("Expected a singly linked regular delivery file within the size limit")
+            source = platform.open_nofollow(relative.name, os.O_RDONLY, dir_fd=fd, nonblocking=True)
+            return info, _read_regular_entry(source, current, info, limit)
+    except (UnsafePathError, PlatformUnsupportedError) as exc:
+        raise GitError("Unsafe delivery entry") from exc
+
+
 def _sensitive_entry(name: str, excludes: list[str]) -> bool:
     path = Path(name)
-    return any(is_sensitive_path(str(part), excludes) for part in (path, *path.parents) if part != Path("."))
+    return is_provider_config_path(name) or any(is_sensitive_path(str(part), excludes) for part in (path, *path.parents) if part != Path("."))
 
 
 def sensitive_deliverable_path(name: str, excludes: list[str] | None = None) -> bool:
@@ -615,6 +701,49 @@ def _tree_entries(data: bytes) -> dict[str, tuple[str, str]]:
             mode, _, oid = metadata.decode("ascii").split()
             entries[os.fsdecode(name)] = (mode, oid)
     return entries
+
+
+def _raw_blob_oid(data: bytes, algorithm: str) -> str:
+    return hashlib.new(algorithm, f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def _index_entries(root: Path, *, reject_unmerged: bool = False) -> Iterator[tuple[str, str, str, str]]:
+    for record in _capture_git(root, ["ls-files", "--stage", "-z"]).split(b"\0"):
+        if record:
+            metadata, name = record.split(b"\t", 1)
+            mode, oid, stage = metadata.decode("ascii").split()
+            if reject_unmerged and stage != "0":
+                raise GitError("Deliverable worktree has an unresolved Git index")
+            yield os.fsdecode(name), mode, oid, stage
+
+
+def _protected_blobs(root: Path, base_ref: str, excludes: list[str],
+                     limit: int = _MAX_DELIVERABLE_FILE_BYTES) -> set[str]:
+    """Collect raw and canonical protected identities from Git and the current checkout."""
+    entries = [_tree_entries(_capture_git(root, ["ls-tree", "-r", "-z", ref])) for ref in (base_ref, "HEAD")]
+    names = {name for tree in entries for name in tree if _sensitive_entry(name, excludes)}
+    oids = {oid for tree in entries for name, (_, oid) in tree.items() if name in names}
+    for name, _, oid, _ in _index_entries(root):
+        if _sensitive_entry(name, excludes):
+            names.add(name)
+            oids.add(oid)
+    for options in ([], ["--ignored"]):
+        names.update(name for name in _git_paths(_capture_git(
+            root, ["ls-files", "--others", *options, "--exclude-standard", "-z"],
+        )) if _sensitive_entry(name, excludes))
+    algorithm = "sha256" if len(base_ref) == 64 else "sha1"
+    for name in sorted(names):
+        try:
+            path = _safe_entry(root, name)
+            if stat.S_ISDIR(path.lstat().st_mode):
+                continue
+            info, data = _read_delivery_entry(root, name, limit, allow_link=True)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        oids.add(_raw_blob_oid(data, algorithm))
+        if stat.S_ISREG(info.st_mode):
+            oids.add(_canonical_blob(root, name, data))
+    return oids
 
 
 def _blob_id(path: Path, file_stat: os.stat_result, algorithm: str) -> str | None:
@@ -721,14 +850,7 @@ def capture_worktree_deliverable(
     algorithm = "sha256" if len(base) == 64 else "sha1"
     base_entries = _tree_entries(_capture_git(wt, ["ls-tree", "-r", "-z", base]))
     head_entries = _tree_entries(_capture_git(wt, ["ls-tree", "-r", "-z", "HEAD"]))
-    index_entries = {}
-    for record in _capture_git(wt, ["ls-files", "--stage", "-z"]).split(b"\0"):
-        if record:
-            metadata, name = record.split(b"\t", 1)
-            mode, oid, stage = metadata.decode("ascii").split()
-            if stage != "0":
-                raise GitError("Deliverable worktree has an unresolved Git index")
-            index_entries[os.fsdecode(name)] = (mode, oid)
+    index_entries = {name: (mode, oid) for name, mode, oid, _ in _index_entries(wt, reject_unmerged=True)}
 
     changed = paths("ls-files", "--others", "--exclude-standard", "-z")
     ignored = paths("ls-files", "--others", "--ignored", "--exclude-standard", "-z")
@@ -740,10 +862,9 @@ def capture_worktree_deliverable(
          if base_entries.get(name) != head_entries.get(name) or base_entries.get(name) != index_entries.get(name)),
         project,
     )
-    secret_blobs = {
-        oid for entries in (base_entries, head_entries, index_entries)
-        for name, (_, oid) in entries.items() if sensitive_name(name)
-    }
+    secret_blobs = _protected_blobs(wt, base, excludes, max_file_bytes)
+    if handle.repo_root != wt:
+        secret_blobs.update(_protected_blobs(handle.repo_root, base, excludes, max_file_bytes))
     for name in tracked | ignored | changed:
         if name not in tracked and not sensitive_name(name):
             continue
@@ -761,14 +882,21 @@ def capture_worktree_deliverable(
             elif old_entry:
                 changed.add(name)
             continue
-        oid = _blob_id(src, file_stat, algorithm)
-        if oid and sensitive_name(name):
-            secret_blobs.add(oid)
-            if stat.S_ISREG(file_stat.st_mode) and file_stat.st_size <= max_file_bytes:
-                oid = _canonical_blob(wt, name, _bounded_file(src, max_file_bytes))
-                secret_blobs.add(oid)
-        elif old_entry and oid and old_entry[1] != oid and stat.S_ISREG(file_stat.st_mode):
-            oid = _canonical_blob(wt, name, _bounded_file(src, max_file_bytes))
+        if sensitive_name(name) and name not in tracked:
+            changed.add(name)
+            continue
+        if stat.S_ISREG(file_stat.st_mode):
+            if file_stat.st_size > max_file_bytes:
+                if file_stat.st_nlink != 1:
+                    raise GitError("Unsafe multiply-linked delivery file")
+                oid = _blob_id(src, file_stat, algorithm)
+            else:
+                _, raw = _read_delivery_entry(wt, name, max_file_bytes)
+                oid = _raw_blob_oid(raw, algorithm)
+                if old_entry and old_entry[1] != oid:
+                    oid = _canonical_blob(wt, name, raw)
+        else:
+            oid = _blob_id(src, file_stat, algorithm)
         mode = _worktree_file_mode(file_stat, index_entries.get(name))
         if not oid or (mode, oid) != old_entry:
             changed.add(name)
@@ -842,7 +970,7 @@ def capture_worktree_deliverable(
                     data = os.fsencode(target)
                     mode = "120000"
                 elif stat.S_ISREG(file_stat.st_mode):
-                    data = _bounded_file(src, max_file_bytes)
+                    file_stat, data = _read_delivery_entry(wt, name, max_file_bytes)
                     mode = _worktree_file_mode(file_stat, index_entries.get(name))
                 else:
                     raise GitError(f"Unsupported deliverable file type: {name!r}")
@@ -854,7 +982,8 @@ def capture_worktree_deliverable(
                 else:
                     oid = _canonical_blob(wt, name, data, env=env)
                     canonical = _bounded_blob(wt, oid, max_file_bytes, env)
-                if oid in secret_blobs or contains_private_key_content(data) or contains_private_key_content(canonical):
+                if (oid in secret_blobs or _raw_blob_oid(data, algorithm) in secret_blobs
+                        or contains_private_key_content(data) or contains_private_key_content(canonical)):
                     secret_blobs.add(oid)
                     sensitive.add(name)
                     continue
@@ -979,6 +1108,7 @@ def verify_deliverable_with_digest(
     sensitive_excludes: list[str] | None = None, snapshot: DeliverySnapshot | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Verify a deliverable and hash the exact manifest bytes used for verification."""
+    deliverable_dir = get_platform().canonical_state_path(deliverable_dir)
     if os.name == "nt":
         platform = get_platform()
         for name in ("manifest.json", "manifest.sha256", "changes.patch", "files"):
@@ -1043,7 +1173,7 @@ def verify_deliverable_with_digest(
         if stored.is_symlink() or not stored.is_file():
             raise GitError(f"Deliverable file missing on disk: {name}")
         is_link = entry.get("mode") == "120000"
-        data = _bounded_file(stored, 4096 if is_link else _MAX_DELIVERABLE_FILE_BYTES)
+        _, data = _read_delivery_entry(files_dir, name, 4096 if is_link else _MAX_DELIVERABLE_FILE_BYTES)
         if len(data) != entry.get("size_bytes") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
             raise GitError(f"Deliverable SHA-256 mismatch for {name}")
         if is_link:
@@ -1132,10 +1262,10 @@ def _restore_identity(
     except FileNotFoundError:
         return None
     metadata = []
+    if permissions and stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
+        raise GitError("Cannot safely restore a multiply-linked file")
     if permissions and os.name == "nt":
         metadata = [hashlib.sha256(get_platform().verified_acl(path)).hexdigest(), str(stat.S_IMODE(info.st_mode))]
-        if stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-            raise GitError("Cannot safely replace a multiply-linked Windows file")
     elif permissions:
         acl = None if stat.S_ISLNK(info.st_mode) else _posix_access_acl(path)
         metadata = [str(stat.S_IMODE(info.st_mode)), str(info.st_uid), str(info.st_gid),
@@ -1151,7 +1281,8 @@ def _restore_identity(
         return result
     if git_root is not None and stat.S_ISREG(info.st_mode):
         name = path.relative_to(git_root).as_posix()
-        oid = _canonical_blob(git_root, name, _bounded_file(path, _MAX_DELIVERABLE_FILE_BYTES))
+        _, raw = _read_delivery_entry(git_root, name)
+        oid = _canonical_blob(git_root, name, raw)
     else:
         oid = _blob_id(path, info, algorithm)
     if oid is None:
@@ -1288,6 +1419,60 @@ def _retire_restore(journal: Path) -> None:
     _rmtree_readonly(garbage)
 
 
+def _restore_receipt(
+    application: RestoreApplication | None, receipt: object, *, committed: bool,
+) -> tuple[str, str, list[str], bool]:
+    """Validate and dispatch a receipt according to the interrupted restore's metadata."""
+    if (not isinstance(receipt, dict) or application is None
+            or receipt.get("project_id") != application.project_id):
+        raise GitError("Interrupted restore requires apply from its original project")
+    if set(receipt) not in (
+        {"project_id", "task_id", "manifest_sha256", "applied_files"},
+        {"project_id", "task_id", "manifest_sha256", "applied_files", "metadata"},
+    ):
+        raise GitError("Invalid restore receipt metadata")
+
+    def is_digest(value: object) -> bool:
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    def valid_paths(value: object) -> bool:
+        if not isinstance(value, list) or any(not isinstance(path, str) for path in value):
+            return False
+        for path in value:
+            _relative_entry(path)
+        return len(value) == len(set(value))
+
+    task, digest, paths = receipt["task_id"], receipt["manifest_sha256"], receipt["applied_files"]
+    if (not isinstance(task, str) or not task or any(not (ch.isalnum() or ch in "-_") for ch in task)
+            or not is_digest(digest) or not valid_paths(paths)):
+        raise GitError("Invalid restore receipt metadata")
+    approval = digest
+    if "metadata" in receipt:
+        metadata = receipt["metadata"]
+        if (not isinstance(metadata, dict) or set(metadata) != {
+                "source_manifest_sha256", "staged_manifest_sha256", "approval_sha256", "include_paths",
+            } or not is_digest(metadata["source_manifest_sha256"])
+                or metadata["staged_manifest_sha256"] != digest
+                or not valid_paths(metadata["include_paths"]) or not metadata["include_paths"]
+                or metadata["include_paths"] != sorted(metadata["include_paths"])
+                or not set(metadata["include_paths"]).issubset(paths)
+                or metadata["approval_sha256"] != _include_approval(
+                    metadata["source_manifest_sha256"], digest, metadata["include_paths"],
+                ) or application.write_receipt is None):
+            raise GitError("Invalid included restore receipt metadata")
+        approval = metadata["approval_sha256"]
+
+    if application.write_receipt is not None:
+        exists = application.write_receipt(receipt, committed)
+        if committed and not exists:
+            raise GitError("Committed restore receipt was not recorded or verified")
+    elif application.check_or_record is not None:
+        exists = application.check_or_record(task, digest, paths if committed else None)
+    else:
+        raise GitError("Restore receipt writer is unavailable")
+    return task, approval, paths, exists
+
+
 def _recover_restore(
     root: Path, state: Path, application: RestoreApplication | None,
 ) -> tuple[str, str, list[str]] | None:
@@ -1302,15 +1487,16 @@ def _recover_restore(
     if plan_path.exists():
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
         receipt = plan.get("application")
-        if receipt is not None and (application is None or receipt["project_id"] != application.project_id):
+        if "application" in plan and (application is None or not isinstance(receipt, dict)
+                                    or receipt.get("project_id") != application.project_id):
             raise GitError("Interrupted restore requires apply from its original project")
         if not (journal / "committed").exists():
             _rollback_restore(root, journal, plan)
         elif receipt is not None:
-            recovered = (receipt["task_id"], receipt["manifest_sha256"], receipt["applied_files"])
             # Establish durability even if the original commit marker sync failed.
             _sync_dir(journal)
-            application.check_or_record(*recovered)
+            task, approval, paths, _ = _restore_receipt(application, receipt, committed=True)
+            recovered = task, approval, paths
     _retire_restore(journal)
     return recovered
 
@@ -1329,7 +1515,7 @@ def _base_subtree(base: dict[str, tuple[str, str]], name: str) -> dict[str, list
 
 def _restore_attribute_view(
     bundle: Path, root: Path, journal: Path, rows: list[dict[str, Any]],
-    index: dict[str, tuple[str, str]], env: dict[str, str],
+    index: dict[str, tuple[str, str]], env: dict[str, str], included: dict[str, bytes],
 ) -> dict[str, str]:
     """Use the proposed native rules when a bundle updates .gitattributes."""
     attribute_edits = {entry["path"]: entry for entry in rows if Path(entry["path"]).name == ".gitattributes"}
@@ -1351,7 +1537,7 @@ def _restore_attribute_view(
                 continue
             if proposed["mode"] == "120000":
                 raise GitError("Symlink cannot supply projected Git attributes")
-            raw = _bounded_file(_safe_entry(bundle / "files", name), _MAX_DELIVERABLE_FILE_BYTES)
+            raw = included[name] if name in included else _read_delivery_entry(bundle / "files", name)[1]
             if hashlib.sha256(raw).hexdigest() != proposed["sha256"]:
                 raise GitError("Git attributes changed during restore staging")
         else:
@@ -1359,7 +1545,7 @@ def _restore_attribute_view(
             if existing.is_symlink():
                 raise GitError("Cannot project symlinked Git attributes")
             if existing.is_file():
-                raw = _bounded_file(existing, _MAX_DELIVERABLE_FILE_BYTES)
+                _, raw = _read_delivery_entry(root, name)
             elif name in index and index[name][0] in ("100644", "100755"):
                 raw = _bounded_blob(root, index[name][1], _MAX_DELIVERABLE_FILE_BYTES, env)
             else:
@@ -1370,25 +1556,155 @@ def _restore_attribute_view(
     return view_env
 
 
+def _include_source(root: Path, name: str, excludes: list[str], project: Path,
+                    protected: set[str], algorithm: str) -> tuple[str, bytes]:
+    _check_project_paths((name,), project)
+    if (_sensitive_entry(name, excludes) or _TOOL_CACHE_DIRS.intersection(Path(name).parts[:-1])
+            or _OKSOKO_PATHS.intersection(Path(name).parts)
+            or any(unicodedata.category(character) in {"Cc", "Cf", "Cs"} for character in name)
+            or redact_secrets(name) != name):
+        raise GitError("Excluded delivery path is protected")
+    info, raw = _read_delivery_entry(root, name, allow_link=True)
+    mode = _worktree_file_mode(info, None)
+    if mode == "120000":
+        _verify_link_target(name, os.fsdecode(raw), lambda path: _read_link(root, path), excludes, project)
+    _check_include_content(raw, protected, algorithm)
+    return mode, raw
+
+
+def _check_include_content(data: bytes, protected: set[str], algorithm: str) -> None:
+    decoded = data.decode("utf-8", errors="replace")
+    if (_raw_blob_oid(data, algorithm) in protected or contains_private_key_content(data)
+            or redact_secrets(decoded) != decoded):
+        raise GitError("Included delivery data violates sensitive-file policy")
+
+
+def _include_protected_blobs(root: Path, worktree: Path, base_ref: str, excludes: list[str]) -> set[str]:
+    if (not isinstance(base_ref, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_ref)
+            or root == worktree or worktree.resolve(strict=True) != worktree
+            or git_checkout_root(worktree) != worktree):
+        raise GitError("Retained worker worktree is unavailable")
+    admin = _restore_state_path(worktree).parent
+    destination = _restore_state_path(root).parent
+    if admin == worktree / ".git" or admin.parent != (
+        destination / "worktrees" if destination == root / ".git" else destination.parent
+    ):
+        raise GitError("Retained worker worktree does not belong to this repository")
+    return _protected_blobs(root, base_ref, excludes) | _protected_blobs(worktree, base_ref, excludes)
+
+
+def excluded_delivery_paths(root: Path, worktree: Path | None, manifest: dict[str, Any],
+                            sensitive_excludes: list[str]) -> list[dict[str, Any]]:
+    """Describe current inclusion eligibility without exposing excluded bytes."""
+    excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *sensitive_excludes]
+    base_ref = manifest.get("base_ref")
+    sensitive = set(manifest.get("skipped_sensitive_files", ()))
+    ignored = set(manifest.get("ignored_files", ()))
+    if not sensitive and not ignored:
+        return []
+    protected = None
+    if ignored - sensitive and worktree is not None and manifest.get("format_version") == 3:
+        try:
+            protected = _include_protected_blobs(root, worktree, base_ref, excludes)
+        except (GitError, OSError, ValueError):
+            pass
+    result = []
+    for name in sorted(sensitive | ignored):
+        reason = "sensitive_or_secret" if name in sensitive else "protected_or_unavailable"
+        if name not in sensitive and protected is not None:
+            try:
+                _include_source(worktree, name, excludes, _project_scope(manifest.get("project_rel_path", ".")),
+                                protected, "sha256" if len(base_ref) == 64 else "sha1")
+            except (GitError, OSError, ValueError):
+                pass
+            else:
+                reason = "safe_to_include"
+        result.append({"path": name, "reason": reason, "includable": reason == "safe_to_include"})
+    return result
+
+
+def _combined_inclusion(
+    root: Path, journal: Path, env: dict[str, str], manifest: dict[str, Any], rows: list[dict[str, Any]],
+    source_digest: str, selected: dict[str, bytes],
+) -> StagedInclusion:
+    """Verify the combined Git patch and bind the manifest to the staged checkout payloads."""
+    base = manifest["base_ref"]
+    env = {**env, "GIT_INDEX_FILE": str(journal / "combined.index")}
+    _capture_git(root, ["read-tree", base], env=env)
+    updates = []
+    for row in rows:
+        prefix = f'{row["mode"]} {row["canonical_oid"]}' if row["status"] != "D" else "0 " + "0" * len(base)
+        updates.append(prefix.encode("ascii") + b"\t" + os.fsencode(row["path"]) + b"\0")
+    _capture_git(root, ["update-index", "-z", "--index-info"], env=env, input_bytes=b"".join(updates))
+    args = ["diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv"]
+    fields = _capture_git(root, [*args, "--name-status", "-z", base], env=env).split(b"\0")[:-1]
+    actual = {("M" if status == b"T" else status.decode("ascii"), os.fsdecode(name))
+              for status, name in zip(fields[::2], fields[1::2])}
+    if len(fields) != 2 * len(rows) or actual != {(row["status"], row["path"]) for row in rows}:
+        raise GitError("Combined patch and deliverable manifest disagree")
+    patch = _capture_git(
+        root, [*args, "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", base], env=env,
+    )
+    combined_tree = _capture_git(root, ["write-tree"], env=env)
+    _capture_git(root, ["read-tree", base], env=env)
+    _capture_git(root, ["apply", "--cached", "--whitespace=nowarn", "-"], env=env, input_bytes=patch)
+    if _capture_git(root, ["write-tree"], env=env) != combined_tree:
+        raise GitError("Combined patch does not reproduce the verified Git tree")
+    (journal / "combined.index").unlink()
+    combined = {**manifest, "files": sorted(rows, key=lambda row: row["path"]),
+                "ignored_files": sorted(set(manifest["ignored_files"]) - selected.keys()),
+                "patch_sha256": hashlib.sha256(patch).hexdigest()}
+    digest = hashlib.sha256(json.dumps(combined, sort_keys=True, ensure_ascii=True).encode("ascii")).hexdigest()
+    return StagedInclusion(combined, digest, patch, _include_approval(source_digest, digest, selected))
+
+
+def preview_excluded_inclusion(
+    bundle: Path, root: Path, manifest: dict[str, Any], source_digest: str, include: ExcludedInclusion,
+    sensitive_excludes: list[str],
+) -> StagedInclusion:
+    """Stage checkout bytes for approval without changing the destination."""
+    with tempfile.TemporaryDirectory(prefix="oksoko-include-") as temp:
+        plan = _stage_restore(bundle, root, Path(temp).resolve(), manifest,
+                              [*DEFAULT_SENSITIVE_EXCLUDES, *sensitive_excludes],
+                              include=include, source_digest=source_digest, preview=True)
+        return plan["inclusion"]
+
+
 def _stage_restore(
     bundle: Path, root: Path, journal: Path, manifest: dict[str, Any], excludes: list[str],
+    *, include: ExcludedInclusion | None = None, source_digest: str = "", preview: bool = False,
 ) -> dict[str, Any]:
+    bundle = get_platform().canonical_state_path(bundle)
     project = _project_scope(manifest.get("project_rel_path", "."))
     base_ref = manifest.get("base_ref")
     if not isinstance(base_ref, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_ref):
         raise GitError("Invalid restore base object")
     base = _tree_entries(_capture_git(root, ["ls-tree", "-r", "-z", base_ref]))
-    index = {}
-    for record in _capture_git(root, ["ls-files", "--stage", "-z"]).split(b"\0"):
-        if record:
-            meta, name = record.split(b"\t", 1)
-            mode, oid, stage = meta.decode("ascii").split()
-            if stage == "0":
-                index[os.fsdecode(name)] = (mode, oid)
+    index = {name: (mode, oid) for name, mode, oid, stage in _index_entries(root) if stage == "0"}
     algorithm = "sha256" if len(base_ref) == 64 else "sha1"
+    identity_algorithm = "sha256" if include is not None else algorithm
     base_dirs = {parent.as_posix() for name in base for parent in Path(name).parents}
     groups: dict[str, list[dict[str, Any]]] = {}
-    rows = manifest["files"]
+    rows = list(manifest["files"])
+    included: dict[str, bytes] = {}
+    protected: set[str] = set()
+    if include is not None:
+        selected = set(include.paths)
+        existing = set(base) | {row["path"] for row in rows}
+        if (manifest.get("format_version") != 3 or not selected or len(selected) != len(include.paths)
+                or not selected.issubset(manifest.get("ignored_files", ()))
+                or selected.intersection(set(manifest.get("skipped_sensitive_files", ())) | existing)):
+            raise GitError("Only omitted Git-ignored additions can be included")
+        protected = _include_protected_blobs(root, include.worktree, base_ref, excludes)
+        total = 0
+        for name in sorted(selected):
+            mode, raw = _include_source(include.worktree, name, excludes, project, protected, algorithm)
+            total += len(raw)
+            if total > 2 * _MAX_DELIVERABLE_FILE_BYTES:
+                raise GitError("Included files exceed the combined size limit")
+            included[name] = raw
+            rows.append({"path": name, "status": "A", "mode": mode,
+                         "sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)})
     changed = {entry["path"] for entry in rows}
     _check_windows_entries(set(base) | set(index) | changed)
     for entry in rows:
@@ -1404,23 +1720,24 @@ def _stage_restore(
                 break
         groups.setdefault(name, []).append(entry)
 
-    if _check_new_ignored_entries(root, changed - set(base), base):
+    if _check_new_ignored_entries(root, changed - set(base), base) - included.keys():
         raise GitError("Deliverable would introduce ignored files")
-    plan = {"algorithm": algorithm, "permissions": True, "entries": []}
+    plan = {"algorithm": identity_algorithm, "permissions": True, "entries": []}
     objects = journal / "objects"
     env = _private_git_objects(root, objects) if manifest.get("format_version") == 3 else None
     if env is not None:
-        env = _restore_attribute_view(bundle, root, journal, rows, index, env)
+        env = _restore_attribute_view(bundle, root, journal, rows, index, env, included)
     conversion_root = Path(env["GIT_WORK_TREE"]) if env is not None and "GIT_WORK_TREE" in env else root
     links: dict[str, str] = {}
+    final_rows = []
     for number, (name, entries) in enumerate(sorted(groups.items())):
         target = _safe_entry(root, name)
         before = _base_subtree(base, name)
-        raw_before = _restore_identity(target, algorithm, permissions=True)
+        raw_before = _restore_identity(target, identity_algorithm, permissions=True)
         before_info = target.lstat() if raw_before is not None else None
         canonical = _restore_identity(target, algorithm, git_root=root, git_entries=index if os.name == "nt" else None)
         if (canonical != before or _base_subtree(index, name) != before
-                or _restore_identity(target, algorithm, permissions=True) != raw_before):
+                or _restore_identity(target, identity_algorithm, permissions=True) != raw_before):
             raise GitError(f"Restore conflict at {name!r}")
         if before is not None and before[""][0] == "dir":
             old_paths = {f"{name}/{path}" for path, identity in before.items() if identity[0] != "dir"}
@@ -1428,46 +1745,82 @@ def _stage_restore(
             if old_paths != deleted:
                 raise GitError(f"Incomplete directory replacement at {name!r}")
         staged = journal / f"new-{number}"
+        approved_stage = {}
         for entry in entries:
+            path = entry["path"]
             if entry["status"] == "D":
+                if include is not None and path in base and base[path][1] in protected:
+                    raise GitError("Combined patch deletes protected content")
+                final_rows.append(entry)
                 continue
-            rel = Path(entry["path"]).relative_to(name)
+            rel = Path(path).relative_to(name)
             destination = staged / rel
             _prepare_storage(destination.parent)
-            source = _safe_entry(bundle / "files", entry["path"])
-            if entry.get("mode") == "120000":
+            raw = included[path] if path in included else _read_delivery_entry(bundle / "files", path)[1]
+            if len(raw) != entry["size_bytes"] or hashlib.sha256(raw).hexdigest() != entry["sha256"]:
+                raise GitError("Restore payload changed during staging")
+            mode = entry.get("mode", "100644")
+            checkout = canonical = raw
+            oid = entry.get("canonical_oid")
+            if mode == "120000":
                 if os.name == "nt":
                     raise GitError("Windows restore cannot safely publish a Git symlink")
-                raw = source.read_bytes()
+                if env is not None and include is not None:
+                    computed = _capture_git(conversion_root, ["hash-object", "-w", "--stdin"],
+                                            env=env, input_bytes=raw).strip().decode("ascii")
+                    if path not in included and computed != oid:
+                        raise GitError(f"Restore canonical Git link differs at {path!r}")
+                    oid = computed
                 link = os.fsdecode(raw)
-                links[entry["path"]] = link
+                links[path] = link
                 destination.symlink_to(link)
-                digest = hashlib.sha256(raw).hexdigest()
             else:
-                _write_durable(destination, b"")
-                shutil.copyfile(source, destination)
-                raw = _bounded_file(destination, _MAX_DELIVERABLE_FILE_BYTES)
-                digest = hashlib.sha256(raw).hexdigest()
                 if contains_private_key_content(raw):
-                    raise GitError(f"Restore payload violates sensitive-file policy: {entry['path']!r}")
-                if env is not None and digest == entry["sha256"]:
-                    path = entry["path"]
-                    oid = _canonical_blob(conversion_root, path, raw, env=env)
-                    if oid != entry["canonical_oid"]:
+                    raise GitError(f"Restore payload violates sensitive-file policy: {path!r}")
+                if env is not None:
+                    computed = _canonical_blob(conversion_root, path, raw, env=env)
+                    if path not in included and computed != oid:
                         raise GitError(f"Restore Git attributes or encoding differ at {path!r}")
+                    oid = computed
                     canonical = _bounded_blob(conversion_root, oid, _MAX_DELIVERABLE_FILE_BYTES, env)
                     checkout = _capture_git(conversion_root, ["cat-file", "--filters", f"--path={path}", oid], env=env)
                     if (len(checkout) > _MAX_DELIVERABLE_FILE_BYTES or contains_private_key_content(canonical)
                             or contains_private_key_content(checkout)):
                         raise GitError(f"Restore checkout violates sensitive-file policy: {path!r}")
-                    if checkout != raw:
-                        destination.write_bytes(checkout)
+                    if include is not None and _canonical_blob(conversion_root, path, checkout, env=env) != oid:
+                        raise GitError(f"Restore checkout conversion does not round trip at {path!r}")
+                if include is None:
+                    # Preserve the plain restore's staged copy, fed only by verified bytes.
+                    payload = journal / "payload"
+                    _write_durable(payload, checkout)
+                    _write_durable(destination, b"")
+                    shutil.copyfile(payload, destination)
+                    payload.unlink()
+                else:
+                    _write_durable(destination, checkout)
                 old_path = "" if rel == Path(".") else rel.as_posix()
                 previous = raw_before.get(old_path) if raw_before is not None else None
-                _restore_file_mode(destination, previous, entry.get("mode") == "100755")
-            if digest != entry["sha256"]:
-                raise GitError("Restore payload changed during staging")
-        after = _restore_identity(staged, algorithm, permissions=True)
+                # Preview uses temporary storage with its own inherited Windows DACL.
+                # Publication still requires the original destination DACL to be preserved.
+                _restore_file_mode(destination, None if preview and os.name == "nt" else previous, mode == "100755")
+            if include is not None:
+                if path in included:
+                    for payload in (raw, canonical, checkout):
+                        _check_include_content(payload, protected, algorithm)
+                elif (oid in protected or _raw_blob_oid(raw, algorithm) in protected
+                      or _raw_blob_oid(checkout, algorithm) in protected
+                      or (path in base and base[path][1] in protected)):
+                    raise GitError("Combined delivery aliases protected content")
+                final_rows.append({**entry, "mode": mode, "canonical_oid": oid,
+                                   "size_bytes": len(checkout), "sha256": hashlib.sha256(checkout).hexdigest()})
+                disk_mode = "100644" if os.name == "nt" and mode == "100755" else mode
+                key = "" if rel == Path(".") else rel.as_posix()
+                approved_stage[key] = [disk_mode, _raw_blob_oid(checkout, identity_algorithm)]
+        after = _restore_identity(staged, identity_algorithm, permissions=True)
+        if include is not None:
+            actual_stage = {key: identity[:2] for key, identity in (after or {}).items() if identity[0] != "dir"}
+            if actual_stage != approved_stage:
+                raise GitError("Staged checkout bytes or modes differ from the approval records")
         info = staged.lstat() if after is not None else None
         plan["entries"].append({"path": name, "before": raw_before, "after": after,
                                 "new_inode": [info.st_dev, info.st_ino] if info else None,
@@ -1483,6 +1836,9 @@ def _stage_restore(
 
     for name, target in links.items():
         _verify_link_target(name, target, future_link, excludes, project)
+    if include is not None:
+        plan["inclusion"] = _combined_inclusion(conversion_root, journal, env, manifest, final_rows,
+                                                source_digest, included)
     if env is not None:
         _rmtree_readonly(objects)
         if conversion_root != root:
@@ -1677,12 +2033,19 @@ def _linked_restore_guard(marker: Path, state: Path) -> Iterator[None]:
 def restore_deliverable(
     deliverable_dir: Path, target_root: Path, *, project_rel_path: Path | None = None,
     sensitive_excludes: list[str] | None = None, expected_manifest_sha256: str | None = None,
-    application: RestoreApplication | None = None,
+    application: RestoreApplication | None = None, include: ExcludedInclusion | None = None,
+    expected_include_sha256: str | None = None,
+    accept_inclusion: Callable[[StagedInclusion], None] | None = None,
 ) -> list[str]:
     """Restore against Git base identities with durable, restartable rollback."""
     root = target_root.resolve(strict=True)
     if git_checkout_root(root) != root:
         raise GitError("Deliverable restore target must be the Git checkout root")
+    if include is not None and (application is None or application.write_receipt is None
+                                or not isinstance(expected_include_sha256, str)
+                                or re.fullmatch(r"[0-9a-f]{64}", expected_include_sha256) is None
+                                or accept_inclusion is None):
+        raise GitError("Included restore requires a confirmed approval and acceptance check")
     state = _restore_state_path(root)
     with ExitStack() as locks:
         locks.enter_context(_restore_state_lock(state))
@@ -1714,9 +2077,14 @@ def restore_deliverable(
         if project_rel_path is not None and manifest.get("project_rel_path") != project_rel_path.as_posix():
             raise GitError("Deliverable was captured for a different project path within the checkout")
         applied_files = [entry["path"] for entry in manifest["files"]]
+        receipt = None
+        already_applied = False
         if application is not None:
             task_id = manifest["task_id"]
-            already_applied = application.check_or_record(task_id, digest, None)
+            receipt = {"project_id": application.project_id, "task_id": task_id,
+                       "manifest_sha256": digest, "applied_files": applied_files}
+            if include is None:
+                *_, already_applied = _restore_receipt(application, receipt, committed=False)
         if expected_manifest_sha256 is not None:
             recovered = _recover_restore(root, state, application)
             if legacy_journal:
@@ -1724,9 +2092,9 @@ def restore_deliverable(
             if application is not None:
                 if already_applied:
                     raise GitError("Approved deliverable has already been applied")
-                if recovered is not None and recovered[:2] == (task_id, digest):
+                if recovered is not None and recovered[:2] == (task_id, expected_include_sha256 or digest):
                     return recovered[2]
-        restore_checkout_changes(root, applied_files, reject_conflicts=True)
+        restore_checkout_changes(root, [*applied_files, *(include.paths if include else ())], reject_conflicts=True)
         if linked and legacy_journal:
             # Keep using the compatible location when a legacy directory already exists.
             state = legacy
@@ -1737,12 +2105,23 @@ def restore_deliverable(
         try:
             plan = _stage_restore(
                 deliverable_dir, root, journal, manifest, [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])],
+                include=include, source_digest=digest,
             )
-            if application is not None:
-                plan["application"] = {
-                    "project_id": application.project_id, "task_id": task_id,
-                    "manifest_sha256": digest, "applied_files": applied_files,
-                }
+            if include is not None:
+                staged = plan.pop("inclusion")
+                if staged.approval_sha256 != expected_include_sha256:
+                    raise DeliverableManifestChanged()
+                accept_inclusion(staged)
+                applied_files = [entry["path"] for entry in staged.manifest["files"]]
+                receipt.update(manifest_sha256=staged.manifest_sha256, applied_files=applied_files, metadata={
+                    "source_manifest_sha256": digest, "staged_manifest_sha256": staged.manifest_sha256,
+                    "approval_sha256": staged.approval_sha256, "include_paths": sorted(include.paths),
+                })
+                *_, already_applied = _restore_receipt(application, receipt, committed=False)
+                if already_applied:
+                    raise GitError("Approved deliverable has already been applied")
+            if receipt is not None:
+                plan["application"] = receipt
             _write_durable(journal / "plan.tmp", json.dumps(plan).encode())
             _publish_move(journal / "plan.tmp", journal / "plan.json")
             for directory, _, _ in os.walk(journal, topdown=False):
@@ -1758,7 +2137,18 @@ def restore_deliverable(
                             or _restore_identity(backup, plan["algorithm"], permissions=True) != entry["before"]):
                         raise GitError(f"Restore conflict at {entry['path']!r}")
                 if entry["after"] is not None:
-                    _restore_move(move_root, journal / f"new-{number}", target)
+                    staged_path = journal / f"new-{number}"
+                    if include is not None:
+                        info = staged_path.lstat()
+                        if ([info.st_dev, info.st_ino] != entry["new_inode"]
+                                or _restore_identity(staged_path, plan["algorithm"], permissions=True) != entry["after"]):
+                            raise GitError("Approved staging changed before publication")
+                    _restore_move(move_root, staged_path, target)
+                    if include is not None:
+                        info = target.lstat()
+                        if ([info.st_dev, info.st_ino] != entry["new_inode"]
+                                or _restore_identity(target, plan["algorithm"], permissions=True) != entry["after"]):
+                            raise GitError("Approved staging changed during publication")
                 elif os.path.lexists(target):
                     raise GitError(f"Restore conflict at {entry['path']!r}")
             _write_durable(journal / "commit.tmp", b"")
@@ -1770,9 +2160,9 @@ def restore_deliverable(
                 raise
             _recover_restore(root, state, application)
             raise
-        if application is not None:
+        if receipt is not None:
             # Keep the committed journal until the fenced receipt is durable.
-            application.check_or_record(task_id, digest, applied_files)
+            _restore_receipt(application, receipt, committed=True)
         _retire_restore(journal)
     return applied_files
 

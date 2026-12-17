@@ -18,21 +18,15 @@ from oksoko.adapters.opencode import opencode_user_paths
 from oksoko.git_utils import sensitive_deliverable_path
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
-from oksoko.security import contains_private_key_content, redact_secrets
+from oksoko.security import PROVIDER_PATH_ENV, contains_private_key_content, redact_secrets
 from oksoko.store import StateStore, StoreError
 
 _ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
 _EXCLUDES = [
     "node_modules", "dist", "build", "coverage", "vendor", "__pycache__",
-    "firebase-export-*", "*-backups", "brag-output*", "secrets", "credentials", "service-account*",
+    "firebase-export-*", "*-backups", "brag-output*",
     "agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md", "gemini.local.md",
-    "opencode.json", "opencode.jsonc", "mcp.json", "managed-mcp.json", "mcp_config.json",
-    "config.toml", "managed_config.toml", "requirements.toml", "hooks.json",
-    "settings.json", "settings.local.json", "managed-settings.json", "system-defaults.json", "launch.json",
-    "auth.json", "oauth_creds.json", "token.json", "application_default_credentials.json", "kimi-code-env-*.json",
 ]
-_PROVIDER_PATH_ENV = ("OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-                      "KIMI_SHARE_DIR", "KIMI_CODE_HOME", "GOOGLE_APPLICATION_CREDENTIALS")
 _TEXT_SUFFIXES = {
     ".md", ".mdx", ".txt", ".rst", ".py", ".js", ".jsx", ".ts", ".tsx", ".json",
     ".toml", ".yaml", ".yml", ".ini", ".cfg", ".xml", ".html", ".css", ".scss",
@@ -75,8 +69,6 @@ class WorkFolders:
     ) -> None:
         self.root = Path(os.environ.get(_ROOT_ENV) or Path.home() / "projects")
         self.excludes = [*_EXCLUDES, *excludes]
-        self.provider_path_names = {Path(value).name.casefold() for key in _PROVIDER_PATH_ENV
-                                    if (value := os.environ.get(key))}
         self.state_roots = state_roots
         self.store = store
 
@@ -85,7 +77,6 @@ class WorkFolders:
         return (
             bool(name) and not name.startswith(".") and "\\" not in name
             and all(character.isprintable() for character in name)
-            and name.casefold() not in self.provider_path_names
             and redact_secrets(name) == name and not sensitive_deliverable_path(path, self.excludes)
         )
 
@@ -282,8 +273,8 @@ class WorkFolders:
             if not any(platform.path_is_within(path, root) for root in state_roots):
                 user_projects.append((project_id, str(path), recorded, current))
 
-        configured = [Path(value) for key in _PROVIDER_PATH_ENV if (value := os.environ.get(key))]
-        provider_names = self.provider_path_names | {path.name.casefold() for path in configured}
+        configured = [Path(value) for key in PROVIDER_PATH_ENV if (value := os.environ.get(key))]
+        provider_names = {path.name.casefold() for path in configured}
         source_key = _provider_path_key(selected)
         provider_paths = {
             candidate for path in (*configured, *opencode_user_paths(os.environ))

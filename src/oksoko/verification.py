@@ -28,6 +28,7 @@ def check_delivery_acceptance(
     recorded_manifest_sha256: str | None = None,
     expected_touched_paths: Collection[str] = (), test_verdict: bool | None = None,
     require_non_empty: bool = True,
+    approved_excluded_paths: Collection[str] = (),
 ) -> VerificationReport:
     """Check acceptance for a manifest and patch already integrity-checked by Git utilities."""
     checks = {
@@ -39,6 +40,13 @@ def check_delivery_acceptance(
         ),
         "no_excluded_files": not (manifest.get("skipped_sensitive_files") or manifest.get("ignored_files")),
     }
+    if approved_excluded_paths:
+        # The combined artifact retains omissions for review. A confirmed selection
+        # can proceed while those other paths stay outside the published artifact.
+        paths = {entry["path"] for entry in manifest["files"]}
+        omitted = set(manifest.get("skipped_sensitive_files", ())) | set(manifest.get("ignored_files", ()))
+        checks["no_excluded_files"] = paths.isdisjoint(omitted)
+        checks["included_paths"] = paths.issuperset(approved_excluded_paths)
     if require_non_empty:
         checks["non_empty_diff"] = bool(manifest["files"]) and manifest["patch_sha256"] != _EMPTY_PATCH_SHA256
     if recorded_manifest_sha256 is not None:

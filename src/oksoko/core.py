@@ -63,18 +63,22 @@ from oksoko.git_utils import (
     DeliverableManifestChanged,
     DeliverableScopeError,
     DeliverySnapshot,
+    ExcludedInclusion,
     GitError,
     GitTimeoutError,
     NoWorktreeChanges,
     RestoreApplication,
+    StagedInclusion,
     WorktreeHandle,
     capture_worktree_deliverable,
     create_isolated_worktree,
     discard_unstarted_worktree,
+    excluded_delivery_paths,
     git_checkout_root,
     read_verified_patch_preview,
     inspect_git,
     project_file_snapshot,
+    preview_excluded_inclusion,
     remove_isolated_worktree,
     restore_checkout_changes,
     restore_deliverable,
@@ -130,6 +134,7 @@ from oksoko.quota import (
 )
 from oksoko.runner import ProcessRunner, capture_process_evidence, capture_terminal_report
 from oksoko.security import (
+    MAX_PERSISTED_TEXT_CHARS,
     REDACTION_PREFIX,
     SecurityError,
     frame_untrusted_memory,
@@ -1256,6 +1261,12 @@ class OksokoEngine:
 
     def _inspect_project_delivery(self, project: ProjectRecord, safe_task: str, target: Path) -> dict[str, Any]:
         _, manifest, digest = self._verify_project_delivery(project, safe_task)
+        exclusions = []
+        if self._delivery_apply_blocker(manifest):
+            worktree = self._delivery_worktree(project, safe_task)
+            exclusions = excluded_delivery_paths(
+                git_checkout_root(Path(project.canonical_path)), worktree, manifest, self.config.sensitive_excludes,
+            )
         return {
             "project_id": project.project_id,
             "task_id": safe_task,
@@ -1265,8 +1276,65 @@ class OksokoEngine:
             "manifest_sha256": digest,
             "discarded": self.store.delivery_discarded(project.project_id, safe_task, digest),
             "apply_blocker": self._delivery_apply_blocker(manifest),
+            "excluded_files": exclusions,
             "proof": self._delivery_proof(project.project_id, safe_task, digest),
         }
+
+    def _delivery_worktree(self, project: ProjectRecord, task_id: str) -> Path | None:
+        task = self.store.get_task(task_id, project_id=project.project_id)
+        path = self.paths.worktrees_dir / project.project_id / task_id
+        if task is not None and task.worktree_path and Path(task.worktree_path) == path:
+            return path
+        return None
+
+    def _delivery_selection(self, project: ProjectRecord, task_id: str,
+                            paths: Collection[str]) -> ExcludedInclusion:
+        if (isinstance(paths, (str, bytes)) or not paths or len(paths) > 200
+                or any(not isinstance(path, str) or not path for path in paths)
+                or len(set(paths)) != len(paths)):
+            raise PolicyViolationError("Included paths must be a nonempty selection of unique paths")
+        worktree = self._delivery_worktree(project, task_id)
+        if worktree is None:
+            raise PolicyViolationError("Retained worker worktree is unavailable")
+        return ExcludedInclusion(worktree, tuple(sorted(paths)))
+
+    def _write_delivery_receipt(self, session: SessionRecord, receipt: dict[str, Any], committed: bool) -> bool:
+        metadata = receipt.get("metadata")
+        task_id = receipt["task_id"]
+        source_digest = metadata["source_manifest_sha256"] if metadata else receipt["manifest_sha256"]
+        payload = {"task_id": task_id, "manifest_sha256": receipt["manifest_sha256"],
+                   "applied_files": receipt["applied_files"]}
+        if metadata:
+            payload.update(metadata, manifest_sha256=metadata["approval_sha256"])
+        safe_payload = redact_data(payload, text_limit=MAX_PERSISTED_TEXT_CHARS)
+        with self.store.transaction() as tx:
+            self.store._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
+                                          require_exclusive=True)
+            rows = tx.execute(
+                """SELECT payload_json FROM events
+                   WHERE project_id = ? AND task_id = ? AND event_type = 'deliverable.applied'""",
+                (session.project_id, task_id),
+            )
+            for row in rows:
+                try:
+                    previous = json.loads(row["payload_json"])
+                except json.JSONDecodeError:
+                    previous = {}
+                if previous == safe_payload:
+                    return True
+                previous = previous if isinstance(previous, dict) else {}
+                if (previous.get("manifest_sha256") in (None, payload["manifest_sha256"])
+                        or previous.get("source_manifest_sha256", previous.get("manifest_sha256")) == source_digest):
+                    if committed:
+                        raise GitError("An existing receipt conflicts with the interrupted restore")
+                    return True
+            if committed:
+                self.store.append_event(
+                    "deliverable.applied", "oksoko.user", payload, project_id=session.project_id,
+                    task_id=task_id, session_id=session.session_id, conn=tx,
+                )
+                return True
+        return False
 
     def _delivery_proof(self, project_id: str, task_id: str, digest: str) -> dict[str, Any]:
         event = self.store.recorded_delivery_event(project_id, task_id)
@@ -1283,18 +1351,44 @@ class OksokoEngine:
 
     def read_deliverable_patch(
         self, project_path: Path, task_id: str, *, limit: int, expected_project_id: str | None = None,
-        include_checkout_changes: bool = False,
+        include_checkout_changes: bool = False, include_excluded: Collection[str] = (),
+        expected_manifest_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Return a bounded prefix of a verified deliverable patch, checked against the manifest's digest."""
-        info = self.inspect_deliverable(project_path, task_id, expected_project_id=expected_project_id)
-        if info["discarded"]:
-            raise StoreError("This deliverable was discarded.")
-        manifest = info["manifest"]
-        head, size = read_verified_patch_preview(Path(info["deliverable_dir"]), manifest.get("patch_sha256"), limit)
+        if include_excluded:
+            project = self.require_project(project_path, expected_project_id=expected_project_id)
+            target, manifest, source_digest = self._verify_project_delivery(project, task_id)
+            if (self.store.recorded_delivery_digest(project.project_id, task_id) != source_digest
+                    or (expected_manifest_sha256 is not None and expected_manifest_sha256 != source_digest)):
+                raise DeliverableManifestChanged()
+            if self.store.delivery_discarded(project.project_id, task_id, source_digest):
+                raise StoreError("This deliverable was discarded.")
+            include = self._delivery_selection(project, task_id, include_excluded)
+            staged = preview_excluded_inclusion(
+                target, git_checkout_root(Path(project.canonical_path)), manifest, source_digest, include,
+                self.config.sensitive_excludes,
+            )
+            manifest = staged.manifest
+            head, size = staged.patch[:limit], len(staged.patch)
+            info = {"project_id": project.project_id, "task_id": task_id, "manifest_sha256": source_digest,
+                    "proof": self._delivery_proof(project.project_id, task_id, source_digest),
+                    "apply_blocker": self._delivery_apply_blocker(manifest)}
+            approval = {"approval_sha256": staged.approval_sha256, "file_count": len(manifest["files"]),
+                        "included_files": [
+                            {key: entry[key] for key in ("path", "mode", "sha256", "size_bytes")}
+                            for entry in manifest["files"] if entry["path"] in include.paths
+                        ]}
+        else:
+            info = self.inspect_deliverable(project_path, task_id, expected_project_id=expected_project_id)
+            if info["discarded"]:
+                raise StoreError("This deliverable was discarded.")
+            manifest = info["manifest"]
+            head, size = read_verified_patch_preview(Path(info["deliverable_dir"]), manifest.get("patch_sha256"), limit)
+            approval = {}
         result = {
             "project_id": info["project_id"], "task_id": info["task_id"], "manifest_sha256": info["manifest_sha256"],
             "patch_sha256": manifest["patch_sha256"], "size_bytes": size, "head": head, "proof": info["proof"],
-            "apply_blocker": info["apply_blocker"], "base_ref": manifest.get("base_ref"),
+            "apply_blocker": info["apply_blocker"], "base_ref": manifest.get("base_ref"), **approval,
         }
         if include_checkout_changes:
             paths = (item["path"] for item in manifest["files"])
@@ -1361,6 +1455,8 @@ class OksokoEngine:
         expected_touched_paths: Collection[str] = (),
         test_verdict: bool | None = None,
         expected_project_id: str | None = None,
+        include_excluded: Collection[str] = (),
+        expected_include_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Apply a verified worker deliverable transactionally only after explicit user confirmation."""
         self.require_control_context()
@@ -1385,36 +1481,59 @@ class OksokoEngine:
         session_status = "failed"
         try:
             try:
-                info = self.inspect_deliverable(project_path, task_id, expected_project_id=project.project_id)
+                if include_excluded:
+                    target, manifest, digest = self._verify_project_delivery(project, task_id)
+                else:
+                    info = self.inspect_deliverable(project_path, task_id, expected_project_id=project.project_id)
+                    target = Path(info["deliverable_dir"])
+                    manifest, digest = info["manifest"], info["manifest_sha256"]
             except (GitError, OSError, ValueError) as exc:
                 raise DeliverableManifestChanged() from exc
-            manifest = info["manifest"]
-            report = check_delivery_acceptance(
-                manifest, info["manifest_sha256"], expected_manifest_sha256=expected_manifest_sha256,
-                recorded_manifest_sha256=self.store.recorded_delivery_digest(project.project_id, task_id),
-                expected_touched_paths=expected_touched_paths, test_verdict=test_verdict,
-                require_non_empty=bool(expected_touched_paths or test_verdict is not None),
-            )
-            if not report.checks["manifest_digest"] or not report.checks.get("recorded_manifest_digest", True):
+            recorded = self.store.recorded_delivery_digest(project.project_id, task_id)
+            if digest != expected_manifest_sha256 or (recorded != digest and (recorded is not None or include_excluded)):
                 raise DeliverableManifestChanged()
-            if info["discarded"]:
+            if self.store.delivery_discarded(project.project_id, task_id, digest):
                 raise PolicyViolationError("This deliverable was discarded.")
-            if info["apply_blocker"]:
+            include = None
+            if include_excluded:
+                include = self._delivery_selection(project, task_id, include_excluded)
+            elif expected_include_sha256 is not None:
+                raise PolicyViolationError("An include approval requires selected excluded paths")
+            elif self._delivery_apply_blocker(manifest):
                 raise PolicyViolationError(
                     f"Deliverable {task_id!r} has excluded sensitive/ignored files; inspect manually before applying"
                 )
-            if not report.passed:
-                failures = ", ".join(name for name, passed in report.checks.items() if not passed)
-                raise PolicyViolationError(f"Deliverable acceptance checks failed ({failures})")
+
+            def check_acceptance(accepted_manifest: dict[str, Any], accepted_digest: str,
+                                 approved_paths: Collection[str] = ()) -> None:
+                report = check_delivery_acceptance(
+                    accepted_manifest, accepted_digest, expected_manifest_sha256=accepted_digest,
+                    expected_touched_paths=expected_touched_paths, test_verdict=test_verdict,
+                    require_non_empty=bool(approved_paths or expected_touched_paths or test_verdict is not None),
+                    approved_excluded_paths=approved_paths,
+                )
+                if not report.passed:
+                    failures = ", ".join(name for name, passed in report.checks.items() if not passed)
+                    raise PolicyViolationError(f"Deliverable acceptance checks failed ({failures})")
+
+            def accept_inclusion(staged: StagedInclusion) -> None:
+                check_acceptance(staged.manifest, staged.manifest_sha256, include.paths)
+
+            inclusion_options = {}
+            if include is None:
+                check_acceptance(manifest, digest)
+            else:
+                inclusion_options = {"include": include, "expected_include_sha256": expected_include_sha256,
+                                     "accept_inclusion": accept_inclusion}
             registered_path = Path(project.canonical_path)
             repo_root = git_checkout_root(registered_path)
             self._require_separate_checkout(registered_path)
             applied_paths = restore_deliverable(
-                Path(info["deliverable_dir"]), repo_root,
-                project_rel_path=registered_path.relative_to(repo_root),
+                target, repo_root, project_rel_path=registered_path.relative_to(repo_root),
                 sensitive_excludes=self.config.sensitive_excludes,
                 expected_manifest_sha256=expected_manifest_sha256,
-                application=RestoreApplication(project.project_id, partial(self.store.delivery_applied, session)),
+                application=RestoreApplication(project.project_id, write_receipt=partial(self._write_delivery_receipt, session)),
+                **inclusion_options,
             )
             session_status = "completed"
         except DeliverableManifestChanged as exc:
