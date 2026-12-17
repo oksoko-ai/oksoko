@@ -2693,20 +2693,37 @@ class OksokoEngine:
                 now = datetime.now(timezone.utc)
                 if snapshot is None or not snapshot.windows or not snapshot.is_fresh(now):
                     return
-                usable = min(window.remaining_pct for window in snapshot.windows
-                             if window.remaining_pct is not None)
-                thresholds = (
-                    ("hard", self.config.hard_quota_threshold_pct, "quota.mid_turn_threshold"),
-                    ("warn", self.config.proactive_warn_pct, "quota.mid_turn_warning"),
+                usable = min(
+                    (window.remaining_pct for window in snapshot.windows
+                     if window.remaining_pct is not None),
+                    default=None,
                 )
-                for key, threshold, event_type in thresholds:
-                    if threshold is None or usable > threshold or key in quota_events_seen:
-                        continue
-                    quota_events_seen.add(key)
+                if usable is None:
+                    return
+                payload = {"provider": provider, "usable_pct": usable,
+                           "attempt_id": attempt_id, "stopped": False}
+                hard = self.config.hard_quota_threshold_pct
+                soft_stop = self.config.proactive_soft_stop_pct
+                warn = self.config.proactive_warn_pct
+                if hard is not None and usable <= hard and "hard" not in quota_events_seen:
+                    quota_events_seen.add("hard")
                     self.store.append_event(
-                        event_type, "oksoko.core",
-                        {"provider": provider, "usable_pct": usable, "threshold_pct": threshold,
-                         "attempt_id": attempt_id, "stopped": False},
+                        "quota.mid_turn_threshold", "oksoko.core",
+                        {**payload, "threshold_pct": hard},
+                        project_id=project.project_id, session_id=session_id,
+                    )
+                if soft_stop is not None and usable <= soft_stop and "soft_stop" not in quota_events_seen:
+                    quota_events_seen.add("soft_stop")
+                    self.store.append_event(
+                        "quota.mid_turn_soft_stop", "oksoko.core",
+                        {**payload, "threshold_pct": soft_stop},
+                        project_id=project.project_id, session_id=session_id,
+                    )
+                if warn is not None and usable <= warn and "warn" not in quota_events_seen:
+                    quota_events_seen.add("warn")
+                    self.store.append_event(
+                        "quota.mid_turn_warning", "oksoko.core",
+                        {**payload, "threshold_pct": warn},
                         project_id=project.project_id, session_id=session_id,
                     )
             except Exception as exc:

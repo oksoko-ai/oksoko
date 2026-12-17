@@ -12,6 +12,7 @@ import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
@@ -258,17 +259,28 @@ os._exit(73)
     def test_p3_01_sqlite_lock_contention_raises_operational_error_not_rollback_error(self) -> None:
         store = StateStore(self.paths.db_file)
         blocker = sqlite3.connect(str(self.paths.db_file), isolation_level=None)
+        orig_connect = store._connect
         try:
             blocker.execute("BEGIN EXCLUSIVE;")
-            # Use a short timeout on a second connection to force lock contention cleanly
-            conn = sqlite3.connect(str(self.paths.db_file), timeout=0.1, isolation_level=None)
-            conn.execute("PRAGMA busy_timeout = 100;")
-            orig_connect = store._connect
-            store._connect = lambda: conn  # type: ignore[method-assign]
+            connections = []
+
+            def connect():
+                conn = sqlite3.connect(str(self.paths.db_file), isolation_level=None)
+                connections.append(conn)
+                return conn
+
+            store._connect = connect  # type: ignore[method-assign]
             try:
-                with self.assertRaises(sqlite3.OperationalError) as ctx:
-                    store.append_event("test.lock", "tester", {})
+                with patch("oksoko.store.SQLITE_ACQUIRE_BUDGET_MS", 120), \
+                        patch("oksoko.store.SQLITE_RETRY_BACKOFF_BASE_S", 0.005), \
+                        patch("oksoko.store.SQLITE_RETRY_BACKOFF_MAX_S", 0.01):
+                    with self.assertRaises(sqlite3.OperationalError) as ctx:
+                        store.append_event("test.lock", "tester", {})
                 self.assertNotIn("no transaction is active", str(ctx.exception))
+                self.assertGreaterEqual(len(connections), 1)
+                for conn in connections:
+                    with self.assertRaises(sqlite3.ProgrammingError):
+                        conn.execute("SELECT 1")
             finally:
                 store._connect = orig_connect  # type: ignore[method-assign]
         finally:

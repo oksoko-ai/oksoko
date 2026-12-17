@@ -140,8 +140,11 @@ class TestTd07RuntimeQuota(unittest.TestCase):
                 patch.object(engine.store, "get_quota_snapshot", side_effect=cached_quota):
             result = self.run_task(engine, idempotency_key="td07-mid-turn")
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
-        for event_type in ("quota.mid_turn_warning", "quota.mid_turn_threshold"):
-            self.assertEqual(len(engine.store.list_events(event_type=event_type)), 1)
+        for event_type in ("quota.mid_turn_warning", "quota.mid_turn_soft_stop",
+                           "quota.mid_turn_threshold"):
+            events = engine.store.list_events(event_type=event_type)
+            self.assertEqual(len(events), 1)
+            self.assertFalse(events[0]["payload"]["stopped"])
         self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
 
     def test_healthy_mid_turn_quota_emits_no_threshold_events(self):

@@ -26,7 +26,7 @@ class NarrowStabilizationTests(unittest.TestCase):
     engine = fixtures.RC5StabilizationTests.engine
     cli = fixtures.RC5StabilizationTests.cli
 
-    def test_relative_xdg_uses_defaults_and_is_not_pinned_in_mcp_proposal(self):
+    def test_relative_xdg_uses_defaults_and_pins_owner_xdg_in_mcp_proposal(self):
         home = self.root / 'home'
         home.mkdir()
         rel = {'XDG_CONFIG_HOME': './relative', 'XDG_STATE_HOME': 'state', 'XDG_DATA_HOME': '../data'}
@@ -48,7 +48,11 @@ class NarrowStabilizationTests(unittest.TestCase):
             os.environ['XDG_STATE_HOME'] = str(alias)
             preview = render_integration_dry_run(project_path=str(self.repo))
             entry = preview['claude_code (~/.claude.json or .mcp.json)']['mcpServers']['oksoko']
-            self.assertEqual(entry['env'], {'XDG_STATE_HOME': str(home.resolve())})
+            self.assertEqual(entry['env'], {
+                'XDG_CONFIG_HOME': str((home.resolve() / '.config')),
+                'XDG_DATA_HOME': str((home.resolve() / '.local/share')),
+                'XDG_STATE_HOME': str(home.resolve()),
+            })
         self.assertEqual(list(home.iterdir()), [])
 
     def test_new_secret_signatures_are_idempotent_and_preserve_near_misses(self):
