@@ -1,0 +1,328 @@
+"""Focused v0.7.5 tests for flexible Claude quota data and TD-07 signals."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat
+import tempfile
+import threading
+import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from test_rc5_stabilization import quota
+from oksoko.adapters.base import BoundedJsonObserver, RunRequest
+from oksoko.adapters.claude import ClaudeAdapter, ClaudeStreamObserver
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.claude_statusline import (
+    MAX_RATE_LIMIT_EVENTS,
+    RateLimitAccumulator,
+    _window,
+    parse_rate_limit_event,
+    read_quota,
+    write_rate_limit_observation,
+)
+from oksoko.models import TaskStatus
+from oksoko.runner import ProcessResult
+
+
+class TestFlexibleClaudeWindows(unittest.TestCase):
+    def test_utilization_fallback_and_used_percentage_precedence(self):
+        used, _, _ = _window({"used_percentage": 30, "utilization": 70, "resets_at": 1})
+        self.assertEqual(used, 30)
+        used, _, _ = _window({"used_percentage": "bad", "utilization": 70, "resets_at": 1})
+        self.assertEqual(used, 70)
+
+    def test_iso_resets_are_timezone_aware_and_normalized(self):
+        _, reset_z, dt_z = _window({"used_percentage": 4, "resets_at": "2026-12-19T12:00:00Z"})
+        _, reset_offset, dt_offset = _window({"utilization": 4, "resets_at": "2026-12-19T14:00:00+02:00"})
+        self.assertEqual(reset_z, reset_offset)
+        self.assertEqual(dt_z, dt_offset)
+        self.assertEqual(dt_z.tzinfo, timezone.utc)
+        for value in ("2026-12-19T12:00:00", "not-a-date", float("inf")):
+            with self.subTest(value=value), self.assertRaises((ValueError, OverflowError, OSError)):
+                _window({"used_percentage": 10, "resets_at": value})
+
+    def test_invalid_usage_never_accepts_nonfinite_or_bool(self):
+        for value in (True, "10", math.nan, math.inf, -1, 101):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                _window({"used_percentage": value, "utilization": value, "resets_at": 1})
+
+
+class TestPassiveRateLimitPilot(unittest.TestCase):
+    def test_known_statuses_and_normalized_windows(self):
+        for status in ("allowed", "allowed_warning", "rejected"):
+            self.assertEqual(parse_rate_limit_event({
+                "type": "rate_limit_event", "rate_limit_info": {
+                    "status": status, "rateLimitType": "five_hour",
+                    "resetsAt": "2026-12-19T12:00:00Z", "utilization": 22,
+                }, "private": "secret",
+            }), {
+                "window": "5h", "status": status, "used_percentage": 22,
+                "resets_at": int(datetime(2026, 12, 19, 12, tzinfo=timezone.utc).timestamp()),
+            })
+
+    def test_reset_only_does_not_invent_percentage(self):
+        result = parse_rate_limit_event({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "7d", "resets_at": 1800000000,
+        }})
+        self.assertEqual(set(result), {"window", "status", "resets_at"})
+
+    def test_malformed_oversized_and_unknown_events_are_ignored(self):
+        for value in (
+            None, {}, {"type": "message"}, {"type": "rate_limit_event", "rate_limit_info": []},
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "nope", "rateLimitType": "5h"}},
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "rateLimitType": "monthly"}},
+            b" " * (64 * 1024 + 1), b"{bad json",
+        ):
+            with self.subTest(value=repr(value)[:40]):
+                self.assertIsNone(parse_rate_limit_event(value))
+
+    def test_parser_redacts_untrusted_fields(self):
+        result = parse_rate_limit_event({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "rateLimitType": "five_hour", "token": "sensitive",
+            "email": "person@example.test", "utilization": 1,
+        }})
+        self.assertNotIn("token", json.dumps(result))
+        self.assertNotIn("email", json.dumps(result))
+
+
+class TestTd07RuntimeQuota(unittest.TestCase):
+    """Reuse the project's isolated engine fixtures for runtime execution checks."""
+
+    @staticmethod
+    def _fixture_type():
+        from test_rc5_stabilization import RC5StabilizationTests
+        return RC5StabilizationTests
+
+    def setUp(self):
+        self._fixture_type().setUp(self)
+
+    def git(self, *args):
+        return self._fixture_type().git(self, *args)
+
+    def engine(self, *args, **kwargs):
+        return self._fixture_type().engine(self, *args, **kwargs)
+
+    def run_task(self, *args, **kwargs):
+        return self._fixture_type().run_task(self, *args, **kwargs)
+
+    def test_acceptance_buffer_warns_without_blocking_launch(self):
+        snapshot = quota("d", 15)
+        adapter = FakeAdapter("d", quota_snapshot=snapshot)
+        engine = self.engine(adapter)
+        engine.config.proactive_warn_pct = 20
+        with patch.object(engine.registry, "safe_probe_quota", return_value=snapshot):
+            result = self.run_task(engine, idempotency_key="td07-buffer")
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
+        events = engine.store.list_events(event_type="quota.acceptance_buffer_warning")
+        self.assertEqual(len(events), 1)
+        self.assertGreaterEqual(events[0]["payload"]["threshold_pct"], 10)
+
+    def test_mid_turn_thresholds_emit_once_and_execution_succeeds(self):
+        active = {"value": False}
+        healthy = replace(quota("d", 80), observed_at=datetime.now(timezone.utc).isoformat())
+        low = replace(quota("d", 10), observed_at=datetime.now(timezone.utc).isoformat())
+        adapter = FakeAdapter("d", quota_snapshot=healthy)
+        engine = self.engine(adapter)
+        engine.config.hard_quota_threshold_pct = 20
+        def handler(_request, _call_number):
+            active["value"] = True
+            adapter.set_quota_snapshot(low)
+            return FakeScriptStep(sleep_seconds=0.15)
+        adapter._dynamic_handler = handler
+        def cached_quota(_provider):
+            return low if active["value"] else healthy
+        with patch("oksoko.core.LEASE_HEARTBEAT_SECONDS", 0.02), \
+                patch.object(engine.store, "get_quota_snapshot", side_effect=cached_quota):
+            result = self.run_task(engine, idempotency_key="td07-mid-turn")
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
+        for event_type in ("quota.mid_turn_warning", "quota.mid_turn_threshold"):
+            self.assertEqual(len(engine.store.list_events(event_type=event_type)), 1)
+        self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
+
+    def test_healthy_mid_turn_quota_emits_no_threshold_events(self):
+        adapter = FakeAdapter("d", script=[FakeScriptStep(sleep_seconds=0.1)])
+        engine = self.engine(adapter)
+        healthy = replace(quota("d", 80), observed_at=datetime.now(timezone.utc).isoformat())
+        with patch("oksoko.core.LEASE_HEARTBEAT_SECONDS", 0.02), \
+                patch.object(engine.store, "get_quota_snapshot", return_value=healthy):
+            result = self.run_task(engine, idempotency_key="td07-healthy")
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
+        self.assertFalse(engine.store.list_events(event_type="quota.mid_turn_warning"))
+        self.assertFalse(engine.store.list_events(event_type="quota.mid_turn_threshold"))
+        self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
+
+
+class TestPassiveRateLimitWiring(unittest.TestCase):
+    WRITTEN = "2026-12-17T00:00:00Z"
+    NOW = datetime(2026, 12, 17, tzinfo=timezone.utc)
+    RESET_5H = int(datetime(2026, 12, 17, 5, tzinfo=timezone.utc).timestamp())
+    RESET_7D = int(datetime(2026, 12, 24, tzinfo=timezone.utc).timestamp())
+
+    @staticmethod
+    def _event(window: str, status: str, *, used=None, reset=None) -> dict:
+        info = {"status": status, "rateLimitType": window}
+        if used is not None:
+            info["utilization"] = used
+        if reset is not None:
+            info["resetsAt"] = reset
+        return {"type": "rate_limit_event", "rate_limit_info": info}
+
+    def test_accumulator_is_bounded_and_drops_invalid_events(self):
+        accumulator = RateLimitAccumulator(limit=2)
+        self.assertFalse(accumulator.feed({"type": "rate_limit_event", "rate_limit_info": {}}))
+        self.assertTrue(accumulator.feed(self._event("five_hour", "allowed", used=10, reset=self.RESET_5H)))
+        self.assertTrue(accumulator.feed(self._event("five_hour", "allowed_warning", used=20, reset=self.RESET_5H)))
+        self.assertTrue(accumulator.feed(self._event("seven_day", "rejected", used=99, reset=self.RESET_7D)))
+        self.assertEqual(len(accumulator), 2)
+        events = accumulator.events
+        self.assertEqual([event["used_percentage"] for event in events], [20, 99])
+        events[0]["used_percentage"] = 0
+        self.assertEqual(accumulator.events[0]["used_percentage"], 20)
+        self.assertLessEqual(MAX_RATE_LIMIT_EVENTS, 64)
+
+    def test_writer_uses_private_snapshot_schema_and_profile_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            events = (
+                parse_rate_limit_event(self._event("five_hour", "allowed_warning", used=20, reset=self.RESET_5H)),
+                parse_rate_limit_event(self._event("seven_day", "rejected", used=50, reset=self.RESET_7D)),
+            )
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                self.assertTrue(write_rate_limit_observation(state, "default", events))
+            snapshot = state / "telemetry" / "claude" / "default.json"
+            self.assertEqual(stat.S_IMODE(snapshot.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(snapshot.parent.stat().st_mode), 0o700)
+            data = json.loads(snapshot.read_text(encoding="utf-8"))
+            self.assertEqual(data, {
+                "schema": 1, "source": "claude_statusline", "auth_profile": "default",
+                "written_at": self.WRITTEN, "claude_version": None,
+                "windows": {
+                    "five_hour": {"used_percentage": 20, "resets_at": self.RESET_5H},
+                    "seven_day": {"used_percentage": 50, "resets_at": self.RESET_7D},
+                },
+            })
+            default_profile = ClaudeAdapter().default_profile()
+            quota_snapshot = read_quota(state, default_profile, now=self.NOW)
+            self.assertEqual([(w.name, w.remaining_pct) for w in quota_snapshot.windows],
+                             [("5h", 80), ("7d", 50)])
+            self.assertEqual(quota_snapshot.auth_profile, "default")
+            named = replace(default_profile, profile_id="claude-2", auth_profile="claude-2",
+                            quota_pool="anthropic:claude-2")
+            self.assertFalse(read_quota(state, named, now=self.NOW).windows)
+            with self.assertRaises(ValueError):
+                write_rate_limit_observation(state, "../escape", events)
+            self.assertFalse((state / "telemetry" / "claude" / "..json").exists())
+
+    def test_writer_never_invents_usage_and_preserves_rejection_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reset_only = parse_rate_limit_event(self._event("seven_day", "rejected", reset=self.RESET_7D))
+            self.assertEqual(set(reset_only), {"window", "status", "resets_at"})
+            state = root / "reset-only"
+            self.assertFalse(write_rate_limit_observation(state, "default", (reset_only,)))
+            self.assertFalse(state.exists())
+            allowed = parse_rate_limit_event(self._event("seven_day", "allowed", used=10, reset=self.RESET_7D))
+            state = root / "rejected"
+            self.assertFalse(write_rate_limit_observation(state, "default", (allowed, reset_only)))
+            self.assertFalse(state.exists())
+            explicit = parse_rate_limit_event(self._event("five_hour", "rejected", used=100, reset=self.RESET_5H))
+            self.assertTrue(write_rate_limit_observation(state, "default", (explicit,)))
+            data = json.loads((state / "telemetry" / "claude" / "default.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["windows"], {"five_hour": {"used_percentage": 100, "resets_at": self.RESET_5H}})
+
+    def test_build_command_default_and_strict_pilot_opt_in(self):
+        adapter = ClaudeAdapter()
+        request = RunRequest(prompt="Inspect", working_dir=Path("/tmp"), binary_path="/fake/claude")
+        for value in ("", "0", "true", "yes", " 1"):
+            with self.subTest(pilot=value), patch.dict(os.environ, {"OKSOKO_CLAUDE_STREAM_JSON_PILOT": value}):
+                command = adapter.build_command(request)
+                self.assertEqual(command[:5], ["/fake/claude", "-p", "--output-format", "json", "--setting-sources"])
+                self.assertNotIn("--verbose", command)
+                self.assertNotIsInstance(adapter.stdout_observer(), ClaudeStreamObserver)
+        with patch.dict(os.environ, {"OKSOKO_CLAUDE_STREAM_JSON_PILOT": "1"}):
+            command = adapter.build_command(request)
+            self.assertEqual(command[:6], [
+                "/fake/claude", "-p", "--output-format", "stream-json", "--verbose", "--setting-sources",
+            ])
+            self.assertIsInstance(adapter.stdout_observer(), ClaudeStreamObserver)
+
+    def test_observation_profile_mapping_rejects_unsafe_profile_ids(self):
+        adapter = ClaudeAdapter()
+        roots = (Path("/c"), Path("/d"), Path("/s"))
+        request = RunRequest(prompt="Inspect", working_dir=Path("/tmp"), profile_id="claude",
+                             expected_state_roots=roots)
+        self.assertEqual(adapter._observation_target(request), (Path("/s"), "default"))
+        bound = ClaudeAdapter(config_root=Path("/bound"))
+        named = replace(request, profile_id="claude-2")
+        self.assertEqual(bound._observation_target(named), (Path("/s"), "claude-2"))
+        self.assertIsNone(bound._observation_target(replace(request, profile_id="../escape")))
+        self.assertIsNone(bound._observation_target(replace(request, profile_id=None)))
+
+    def test_stream_observer_extracts_result_and_writes_snapshot_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            lines = [
+                json.dumps({"type": "system", "subtype": "init", "session_id": "sess-1"}),
+                "not json",
+                json.dumps(self._event("five_hour", "allowed_warning", used=30, reset=self.RESET_5H)),
+                json.dumps(self._event("seven_day", "rejected", reset=self.RESET_7D)),
+                json.dumps({
+                    "type": "result", "subtype": "success", "is_error": False, "result": "Final answer",
+                    "session_id": "sess-1", "usage": {"input_tokens": 2, "output_tokens": 3},
+                }),
+            ]
+            observer = ClaudeStreamObserver(state, "default")
+            observer.feed("\n".join(lines).encode() + b"\n")
+            with patch("oksoko.adapters.claude.write_rate_limit_observation", wraps=write_rate_limit_observation) as writer, \
+                    patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                self.assertEqual(observer.result(), (True, None))
+                self.assertEqual(observer.result(), (True, None))
+                self.assertEqual(writer.call_count, 1)
+            summary = observer.output_summary(1024)
+            self.assertEqual(summary.text, "Final answer")
+            self.assertEqual(summary.session_id, "sess-1")
+            self.assertEqual(summary.metadata.get("usage_tokens"), 5)
+            self.assertEqual(len(observer.rate_limit_events), 2)
+            data = json.loads((state / "telemetry" / "claude" / "default.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["windows"], {
+                "five_hour": {"used_percentage": 30, "resets_at": self.RESET_5H},
+            })
+
+    def test_default_observer_still_rejects_stream_json_and_pilot_parses_direct_output(self):
+        raw = "\n".join([
+            json.dumps(self._event("five_hour", "allowed", used=5, reset=self.RESET_5H)),
+            json.dumps({
+                "type": "result", "subtype": "success", "is_error": False, "result": "Done",
+                "session_id": "sess-2", "usage": {"input_tokens": 1, "output_tokens": 1},
+            }),
+        ]).encode()
+        default_observer = BoundedJsonObserver("claude")
+        default_observer.feed(raw)
+        self.assertEqual(default_observer.result(), (False, None))
+
+        adapter = ClaudeAdapter()
+        proc = ProcessResult(returncode=0, stdout=raw.decode(), stderr="", timed_out=False,
+                             canceled=False, duration_seconds=0.0, pid=1)
+        with patch.dict(os.environ, {"OKSOKO_CLAUDE_STREAM_JSON_PILOT": "1"}):
+            result = adapter.parse_output(proc)
+        self.assertTrue(result.ok)
+        self.assertEqual(result.output_text, "Done")
+        self.assertEqual(result.provider_session_id, "sess-2")
+
+        reset_only = json.dumps(self._event("seven_day", "rejected", reset=self.RESET_7D)).encode()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            observer = ClaudeStreamObserver(state, "default")
+            observer.feed(reset_only)
+            self.assertEqual(observer.result(), (False, None))
+            self.assertFalse(state.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

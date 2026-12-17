@@ -23,6 +23,120 @@ MAX_BYTES = 64 * 1024
 _PROFILE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}")
 _WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+_EVENT_WINDOWS = {
+    "five_hour": "5h", "5h": "5h", "seven_day": "7d", "7d": "7d",
+}
+_EVENT_SNAPSHOT_WINDOWS = {"5h": "five_hour", "7d": "seven_day"}
+MAX_RATE_LIMIT_EVENTS = 32
+
+
+def parse_rate_limit_event(event: object) -> dict | None:
+    """Normalize a bounded Claude stream-json quota event without retaining its payload."""
+    try:
+        if isinstance(event, bytes):
+            if len(event) > MAX_BYTES:
+                return None
+            event = json.loads(event, parse_constant=_reject_constant)
+        elif isinstance(event, str):
+            if len(event.encode("utf-8")) > MAX_BYTES:
+                return None
+            event = json.loads(event, parse_constant=_reject_constant)
+        if not isinstance(event, dict) or event.get("type") != "rate_limit_event":
+            return None
+        info = event.get("rate_limit_info")
+        if not isinstance(info, dict):
+            return None
+        status = info.get("status")
+        if status not in {"allowed", "allowed_warning", "rejected"}:
+            return None
+        label = info.get("rateLimitType", info.get("window", info.get("rate_limit_type")))
+        if not isinstance(label, str) or label not in _EVENT_WINDOWS:
+            return None
+        result = {"window": _EVENT_WINDOWS[label], "status": status}
+        used = info.get("used_percentage", info.get("utilization"))
+        if type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 100:
+            result["used_percentage"] = used
+        reset_value = info.get("resetsAt", info.get("resets_at"))
+        if reset_value is not None:
+            _, reset, _ = _window({"used_percentage": 0, "resets_at": reset_value})
+            result["resets_at"] = reset
+        return result
+    except (ValueError, TypeError, OverflowError, OSError, UnicodeError, RecursionError):
+        return None
+
+
+class RateLimitAccumulator:
+    """Bounded passive collection of normalized Claude rate-limit events."""
+
+    def __init__(self, limit: int = MAX_RATE_LIMIT_EVENTS) -> None:
+        self._limit = max(1, min(int(limit), MAX_RATE_LIMIT_EVENTS))
+        self._events: list[dict] = []
+
+    def feed(self, event: object) -> bool:
+        normalized = parse_rate_limit_event(event)
+        if normalized is None:
+            return False
+        if len(self._events) >= self._limit:
+            del self._events[0]
+        self._events.append(normalized)
+        return True
+
+    @property
+    def events(self) -> tuple[dict, ...]:
+        return tuple(dict(event) for event in self._events)
+
+    def __bool__(self) -> bool:
+        return bool(self._events)
+
+    def __len__(self) -> int:
+        return len(self._events)
+
+
+def write_rate_limit_observation(state_dir: Path, profile: str, events: object) -> bool:
+    """Store explicit passive observations in the existing status-line snapshot schema.
+
+    Reset-only or malformed events never invent consumption. A reset-only rejection clears a
+    previously observed window from this batch rather than leaving a stale available reading.
+    """
+    name = _snapshot_name(profile)
+    try:
+        iterator = iter(events)  # type: ignore[arg-type]
+    except TypeError:
+        return False
+    windows: dict[str, dict] = {}
+    for index, event in enumerate(iterator):
+        if index >= MAX_RATE_LIMIT_EVENTS:
+            break
+        if not isinstance(event, dict):
+            continue
+        window = event.get("window")
+        status = event.get("status")
+        if window not in _EVENT_SNAPSHOT_WINDOWS or status not in {"allowed", "allowed_warning", "rejected"}:
+            continue
+        key = _EVENT_SNAPSHOT_WINDOWS[window]
+        used = event.get("used_percentage")
+        if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
+            if status == "rejected":
+                windows.pop(key, None)
+            continue
+        try:
+            _, reset, _ = _window({"used_percentage": used, "resets_at": event.get("resets_at")})
+        except (ValueError, OverflowError, OSError):
+            if status == "rejected":
+                windows.pop(key, None)
+            continue
+        windows[key] = {"used_percentage": used, "resets_at": reset}
+    if not windows:
+        return False
+    _atomic_write(state_dir, name, {
+        "schema": 1,
+        "source": SOURCE,
+        "auth_profile": profile,
+        "written_at": utc_now_iso(),
+        "claude_version": None,
+        "windows": windows,
+    })
+    return True
 
 
 def statusline_supported() -> bool:
@@ -118,11 +232,25 @@ def _window(data: object) -> tuple[int | float, int, datetime]:
     if not isinstance(data, dict):
         raise ValueError("Invalid quota window")
     used = data.get("used_percentage")
-    reset = data.get("resets_at")
-    # The range comparison also rejects NaN and infinities.
-    if type(used) not in (int, float) or not 0 <= used <= 100 or type(reset) is not int:
+    if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
+        used = data.get("utilization")
+    reset_value = data.get("resets_at")
+    if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
         raise ValueError("Invalid quota window fields")
-    return used, reset, datetime.fromtimestamp(reset, timezone.utc)
+    if type(reset_value) in (int, float) and math.isfinite(reset_value):
+        reset_dt = datetime.fromtimestamp(reset_value, timezone.utc)
+    elif isinstance(reset_value, str):
+        reset_dt = datetime.fromisoformat(
+            reset_value[:-1] + "+00:00" if reset_value.endswith("Z") else reset_value
+        )
+        if reset_dt.tzinfo is None or reset_dt.utcoffset() is None:
+            raise ValueError("Reset timestamp must include a timezone")
+        reset_dt = reset_dt.astimezone(timezone.utc)
+    else:
+        raise ValueError("Invalid reset timestamp")
+    # Keep the stored schema compatible with existing status-line snapshots.
+    reset = int(reset_dt.timestamp())
+    return used, reset, reset_dt
 
 
 def _atomic_write(state_dir: Path, name: str, snapshot: dict) -> None:
@@ -196,10 +324,12 @@ def write_statusline(profile: str, passthrough: bool, stdin: BinaryIO, stdout: B
         display = []
         for key, label in _WINDOWS.items():
             value = limits.get(key)
-            if value is None or (isinstance(value, dict) and
-                                 (value.get("used_percentage") is None or value.get("resets_at") is None)):
+            if value is None:
                 continue
-            used, reset, _ = _window(value)
+            try:
+                used, reset, _ = _window(value)
+            except (ValueError, OverflowError, OSError):
+                continue
             windows[key] = {"used_percentage": used, "resets_at": reset}
             display.append(f"{label} {int(used)}%")
         version = data.get("version")
@@ -327,14 +457,21 @@ def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
     if observed is None:
         return unknown("invalid")
     windows = []
+    invalid_window = False
     try:
         for key, value in data["windows"].items():
             if key not in _WINDOWS:
-                raise ValueError("Unknown quota window")
-            used, _, reset = _window(value)
+                continue
+            try:
+                used, _, reset = _window(value)
+            except (ValueError, OverflowError, OSError):
+                invalid_window = True
+                continue
             if reset > now:
                 windows.append(QuotaWindow(_WINDOWS[key], remaining_pct=100 - used, used=used,
                                            reset_at=reset.strftime("%Y-%m-%dT%H:%M:%SZ")))
+        if invalid_window and not windows:
+            return unknown("invalid")
     except (OSError, ValueError, OverflowError):
         return unknown("invalid")
 

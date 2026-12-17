@@ -2683,7 +2683,34 @@ class OksokoEngine:
             )
         done = threading.Event()
         lease_lost = threading.Event()
+        quota_events_seen: set[str] = set()
         deadline = time.monotonic() + req.timeout_seconds
+
+        def evaluate_mid_turn_quota() -> None:
+            """Read cached quota state only; never launch a provider probe from the monitor."""
+            try:
+                snapshot = self.store.get_quota_snapshot(provider)
+                now = datetime.now(timezone.utc)
+                if snapshot is None or not snapshot.windows or not snapshot.is_fresh(now):
+                    return
+                usable = min(window.remaining_pct for window in snapshot.windows
+                             if window.remaining_pct is not None)
+                thresholds = (
+                    ("hard", self.config.hard_quota_threshold_pct, "quota.mid_turn_threshold"),
+                    ("warn", self.config.proactive_warn_pct, "quota.mid_turn_warning"),
+                )
+                for key, threshold, event_type in thresholds:
+                    if threshold is None or usable > threshold or key in quota_events_seen:
+                        continue
+                    quota_events_seen.add(key)
+                    self.store.append_event(
+                        event_type, "oksoko.core",
+                        {"provider": provider, "usable_pct": usable, "threshold_pct": threshold,
+                         "attempt_id": attempt_id, "stopped": False},
+                        project_id=project.project_id, session_id=session_id,
+                    )
+            except Exception as exc:
+                _LOG.debug("Mid-turn quota observation unavailable (%s)", type(exc).__name__)
 
         def canceled() -> bool:
             return bool((cancel_event and cancel_event.is_set()) or (is_canceled_fn and is_canceled_fn()))
@@ -2743,6 +2770,7 @@ class OksokoEngine:
             while not done.wait(LEASE_HEARTBEAT_SECONDS):
                 if not renew():
                     return
+                evaluate_mid_turn_quota()
 
         heartbeat_thread = None
         try:
@@ -2869,6 +2897,26 @@ class OksokoEngine:
                 return None
 
             quota_before = runtime_quota_probe()
+            if quota_before is not None and quota_before.windows:
+                usable_pct = min((window.remaining_pct for window in quota_before.windows
+                                  if window.remaining_pct is not None), default=None)
+                effort_buffer = req.permission_scope == PermissionScope.WORKSPACE_WRITE or req.effort in {"high", "max"}
+                buffer_pct = max(
+                    self.config.hard_quota_threshold_pct or 0.0,
+                    min(100.0, self.config.proactive_warn_pct + (10.0 if effort_buffer else 0.0)),
+                )
+                if usable_pct is not None and usable_pct <= buffer_pct:
+                    try:
+                        self.store.append_event(
+                            "quota.acceptance_buffer_warning", "oksoko.core",
+                            {"provider": provider, "usable_pct": usable_pct, "threshold_pct": buffer_pct,
+                             "buffer_pct": 10.0 if effort_buffer else 0.0,
+                             "effort": req.effort, "scope": req.permission_scope.value,
+                             "attempt_id": attempt_id},
+                            project_id=project.project_id, session_id=session_id,
+                        )
+                    except Exception as exc:
+                        _LOG.debug("Acceptance buffer event unavailable (%s)", type(exc).__name__)
             try:
                 profile = self.registry.get_profile(provider)
                 self.store.record_quota_measurement(

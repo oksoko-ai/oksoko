@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from oksoko.adapters.base import (
     AdapterCapabilities,
@@ -20,10 +22,15 @@ from oksoko.adapters.base import (
 )
 from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import BillingEvidence, claude_billing
-from oksoko.claude_statusline import read_quota
+from oksoko.claude_statusline import (
+    RateLimitAccumulator,
+    read_quota,
+    valid_statusline_profile,
+    write_rate_limit_observation,
+)
 from oksoko.config import resolve_paths
 from oksoko.models import AgentProfile, Availability, CapabilitySupport, PermissionScope, QuotaSnapshot
-from oksoko.runner import ProcessResult
+from oksoko.runner import ProcessResult, ProcessRunner
 from oksoko.security import validate_option_operand
 
 # Load only user settings (project and local settings.json stay unread) and no MCP server
@@ -33,10 +40,87 @@ CLAUDE_ISOLATION_ARGS = (
     "--setting-sources", "user",
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
+_STREAM_JSON_PILOT_ENV = "OKSOKO_CLAUDE_STREAM_JSON_PILOT"
+_OBSERVATION_CONTEXT: ContextVar[tuple[Path, str] | None] = ContextVar(
+    "oksoko_claude_stream_observation", default=None,
+)
+
+
+def _stream_json_pilot_enabled() -> bool:
+    return os.environ.get(_STREAM_JSON_PILOT_ENV) == "1"
 
 
 def _probe_cwd() -> Path:
     return Path.home() if os.name == "nt" else Path("/")
+
+
+class ClaudeStreamObserver(BoundedJsonObserver):
+    """Extract the terminal result and passive quota signals from Claude JSON/JSONL output."""
+
+    def __init__(self, state_dir: Path | None = None, profile: str | None = None) -> None:
+        super().__init__("claude")
+        self._state_dir = state_dir
+        self._profile = profile
+        self._accumulator = RateLimitAccumulator()
+        self._recorded = False
+
+    @property
+    def rate_limit_events(self) -> tuple[dict, ...]:
+        return self._accumulator.events
+
+    def result(self) -> tuple[bool, str | None]:
+        self._accumulator = RateLimitAccumulator()
+        outcome = super().result()
+        self._record()
+        return outcome
+
+    def _record(self) -> None:
+        if self._recorded:
+            return
+        self._recorded = True
+        if self._state_dir is None or self._profile is None or not self._accumulator:
+            return
+        try:
+            write_rate_limit_observation(self._state_dir, self._profile, self._accumulator.events)
+        except (OSError, ValueError, OverflowError, RuntimeError):
+            pass
+
+    def _parse_output(self, raw: bytes) -> tuple[bool, str | None]:
+        try:
+            single = self._decode_object(raw)
+        except (ValueError, RecursionError):
+            return self._parse_stream(raw)
+        if single.get("type") == "rate_limit_event":
+            self._accumulator.feed(single)
+            self._output = None
+            return False, None
+        if single.get("type") == "result":
+            return super()._parse_output(raw)
+        self._output = None
+        return False, None
+
+    def _parse_stream(self, raw: bytes) -> tuple[bool, str | None]:
+        outcome: tuple[bool, str | None] = (False, None)
+        saw_result = False
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                event = self._decode_object(line)
+            except (ValueError, RecursionError):
+                continue
+            kind = event.get("type")
+            if kind == "rate_limit_event":
+                self._accumulator.feed(event)
+            elif kind == "result":
+                saw_result = True
+                try:
+                    outcome = super()._parse_output(line)
+                except (ValueError, RecursionError):
+                    outcome = (False, None)
+        if not saw_result:
+            self._output = None
+        return outcome
 
 
 class ClaudeAdapter(BaseAdapter):
@@ -209,13 +293,37 @@ class ClaudeAdapter(BaseAdapter):
             ModelOption("haiku"),
         )
 
+    def _observation_target(self, request: RunRequest) -> tuple[Path, str] | None:
+        state_dir = (
+            request.expected_state_roots[2]
+            if request.expected_state_roots is not None
+            else resolve_paths().state_dir
+        )
+        if self.config_root is None:
+            return state_dir, "default"
+        profile = request.profile_id
+        if isinstance(profile, str) and valid_statusline_profile(profile):
+            return state_dir, profile
+        return None
+
+    def execute(self, request: RunRequest, runner: ProcessRunner, **kwargs: Any) -> RunResult:
+        token = _OBSERVATION_CONTEXT.set(self._observation_target(request))
+        try:
+            return super().execute(request, runner, **kwargs)
+        finally:
+            _OBSERVATION_CONTEXT.reset(token)
+
     def build_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
         validate_option_operand(request.resume_session_id, "session ID")
         if request.effort is not None:
             self.validate_model_selection(request.model, request.effort)
         binary = request.binary_path or self._find_binary() or self.binary_name
-        argv = [binary, "-p", "--output-format", "json", *CLAUDE_ISOLATION_ARGS]
+        pilot = _stream_json_pilot_enabled()
+        argv = [binary, "-p", "--output-format", "stream-json" if pilot else "json"]
+        if pilot:
+            argv.append("--verbose")
+        argv.extend(CLAUDE_ISOLATION_ARGS)
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
             argv.extend(["--permission-mode", "plan"])
         else:
@@ -230,10 +338,13 @@ class ClaudeAdapter(BaseAdapter):
         return argv
 
     def stdout_observer(self) -> BoundedJsonObserver:
-        return BoundedJsonObserver("claude")
+        if not _stream_json_pilot_enabled():
+            return BoundedJsonObserver("claude")
+        target = _OBSERVATION_CONTEXT.get()
+        return ClaudeStreamObserver(*target) if target is not None else ClaudeStreamObserver()
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
-        return parse_json_terminal(proc, self.name)
+        return parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
 
 
 def _claude_quota_account(status: dict) -> tuple[str, str | None] | None:

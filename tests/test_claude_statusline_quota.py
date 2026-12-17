@@ -115,6 +115,26 @@ class TestClaudeStatuslineQuota(unittest.TestCase):
                 self.run_hook(limits)
                 self.assertEqual(json.loads(self.file.read_bytes())["windows"], expected)
 
+    def test_writer_keeps_valid_window_when_sibling_is_malformed(self) -> None:
+        five = {"utilization": 24.5, "resets_at": "2026-11-30T12:10:00Z"}
+        self.assertEqual(self.run_hook({"rate_limits": {
+            "five_hour": five,
+            "seven_day": {"used_percentage": 10, "resets_at": "2026-11-30T12:00:00"},
+            "unknown": {"used_percentage": 99, "resets_at": EPOCH},
+        }}).decode(), "5h 24%\n")
+        self.assertEqual(json.loads(self.file.read_bytes())["windows"], {
+            "five_hour": {"used_percentage": 24.5, "resets_at": EPOCH + 600},
+        })
+
+    def test_reader_keeps_valid_window_when_sibling_is_malformed(self) -> None:
+        self.write_fixture(windows={
+            "five_hour": {"utilization": 24.5, "resets_at": EPOCH + 600},
+            "seven_day": {"used_percentage": 10, "resets_at": "invalid"},
+            "unknown": {"used_percentage": 99, "resets_at": EPOCH + 600},
+        })
+        snap = claude_statusline.read_quota(self.paths.state_dir, self.adapter.default_profile(), now=NOW)
+        self.assertEqual([(window.name, window.remaining_pct) for window in snap.windows], [("5h", 75.5)])
+
     def test_03_writer_rejects_oversize_and_invalid_json(self) -> None:
         for raw in (b"{}" + b" " * (64 * 1024 - 1), b"{?", b"null", b"[]", b"\xff", b'{"unexpected": NaN}'):
             with self.subTest(length=len(raw)):
