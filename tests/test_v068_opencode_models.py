@@ -49,7 +49,7 @@ class OpenCodeV068ModelTests(unittest.TestCase):
             self.assertEqual(models, tuple(sorted(model for model in MODELS if model.endswith("-free"))))
             self.assertEqual(probe.call_count, 1)
             args, kwargs = probe.call_args
-            self.assertEqual(args[0], [str(binary), "models"])
+            self.assertEqual(args[0], [str(binary.resolve()), "models"])
             # The preflight and the catalog read share one deadline.
             self.assertLessEqual(kwargs["timeout"], _MODELS_PROBE_TIMEOUT_SECONDS)
             self.assertGreaterEqual(kwargs["timeout"], 20)

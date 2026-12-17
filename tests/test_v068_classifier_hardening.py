@@ -255,7 +255,8 @@ class OpenCodeManagedLaunchTests(unittest.TestCase):
         now = [0.0]
 
         def identity(binary):
-            now[0] = 1.0
+            # Rechecking identity after the catalog must not rewind the clock.
+            now[0] = max(now[0], 1.0)
             return (binary,)
 
         def catalog(*args, **kwargs):
