@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.7]
+
+- **Kayıtlı proje temizliği (`oksoko forget`).** Diskteki proje dosyalarına dokunmadan kayıtlı projeyi arşivleyin (`oksoko forget <proje_kimligi_veya_yolu> --confirm`, isteğe bağlı `--discard-deliverables`). Aktif görevler, kiralamalar, rezervasyonlar, doğrulanamayan talepler ve özetsiz paketler işlemi engeller. Yeniden kayıt temiz bağlamla başlar; unutulan veya çözümlenemeyen eski çalışma geçmişi `OKSOKO_WEB_PROJECT_ROOT` değişse bile yeni istemlere sızmaz. Panel temizliği hatalı etkinlik silmelerini yeniden dener ve kapanışta sınırlı süre bekler. Telegram ret ve vazgeçme kararları tam teslimat özetine bağlanır.
+- **Onaylı hariç tutulan dosyaları dahil etme.** Son hazırlanmış baytlara ve kiplere bağlı sunucu üretimi onay özeti, tek tip günlük tabanlı geri yükleme makbuzları, her iki çalışma ağacında ortak korumalı blob ve kimlik bilgisi/sağlayıcı yol denetimleri, birleşik teslimat kabul kontrolleri ve Windows güvenli okuyucu desteğiyle CLI ve Panel üzerinden kontrollü dahil etme akışı.
+- **TEAM DAG bağımlılıkları (`SubtaskSpec.depends_on`).** TEAM alt görevleri için başlatma öncesi döngü-denetimli bağımlılık grafiği, hazır dalların sınırlı paralel yürütülmesi ve üst görev başarısızlığı, iptali veya `needs_review` durumunda alt görevlerin otomatik engellenmesi.
+- **Codex JSONL gözlemci sertleştirmesi.** Olay zarfı ve protokol açısından kritik alt ağaçlar için katı `duplicate_json_key` reddini korurken protokol dışı iç içe yüklerdeki zararsız yinelenen anahtarları değer veya gizli veri sızdırmayan güvenli yol tanılarıyla işler.
+- **Yükseltme.** Yükseltmeden önce durumu yedekleyin. İlk yazılabilir açılış şema 8'den şema 9'a geçer. Geri almadan önce eşleşen yedeği geri yükleyin.
+
 ## [0.7.6]
 
 - **Kurtarma ve devir.** Koordinatörler birden çok proje için kampanya kapsamını, kararları ve kontrol noktalarını kaydedebilir. Devirde sahiplik denetlenir. Oksoko, bağlantısı kesilen bir görevi yeniden denemeden önce kayıtlı sonuçları ve süreç durumunu kontrol eder. Belirsiz işler incelemeye bırakılır.

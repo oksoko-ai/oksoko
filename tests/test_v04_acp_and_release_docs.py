@@ -271,7 +271,7 @@ class ACPCLIAndReleaseDocsTests(unittest.TestCase):
         def read(name):
             return (ROOT / name).read_text(encoding="utf-8")
 
-        self.assertEqual(__version__, "0.7.6")
+        self.assertEqual(__version__, "0.7.7")
         self.assertEqual(tomllib.loads(read("pyproject.toml"))["project"]["version"], __version__)
         release_headings = [line for line in read("CHANGELOG.md").splitlines() if line.startswith("## [")]
         self.assertEqual(release_headings[0], f"## [{__version__}]")
@@ -286,7 +286,7 @@ class ACPCLIAndReleaseDocsTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertIn(f"oksoko {command}", usage)
-        for schema in ("schema 7", "schema 8"):
+        for schema in ("schema 7", "schema 8", "schema 9"):
             self.assertIn(schema, read("docs/INSTALLATION.md"))
         self.assertIn(f"## [{__version__}]", read("docs/tr/CHANGELOG.md"))
         limitations = read("KNOWN_LIMITATIONS.md").lower()

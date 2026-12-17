@@ -27,6 +27,12 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
+## v0.7.7 doğrulama kapsamı
+
+- **Şema 9 geçişi.** `oksoko forget` ilk yazılabilir açılışta SQLite durumunu şema 8'den şema 9'a geçirir; yükseltmeden önce `state.db` yedeği alın ve geri almadan önce eşleşen yedeği geri yükleyin.
+- **Onaylı hariç tutulan dosyaları dahil etme.** Yerel Windows tanıtıcı/junction testleri Windows CI üzerinde çalışır; Linux üzerinde sahte Windows okuyucu ve POSIX sabitlenmiş tanımlayıcı testleri çalıştırılır.
+- **DAG bağımlılıkları ve Codex gözlemcisi.** `SubtaskSpec.depends_on` ve Codex iç içe yinelenen anahtar toleransı deterministik çevrimdışı testlerle doğrulanmıştır.
+
 ## v0.7.6 doğrulama kapsamı
 
 OpenCode 2.5.1 işçileri Linux, güvenilir sistem Bubblewrap kurulumu, kullanıcı ad alanları ve yerel soketler gerektirir. Dosya sistemi yalıtımı ana makinenin ağını ve yerel servislerini kapsamaz. Yerel hizmetlerde kimlik doğrulaması kullanın. Gerçek CLI yerel test modeliyle okuma ve yazma görevlerinde doğrulandı. Sağlayıcı sınırı sonrası canlı ücretsiz model yanıtı henüz doğrulanmadı. Claude kotası ayrı bir etkileşimli oturumda ölçüldü. Yeni Claude koduyla tarayıcı giriş testi bekliyor. Şema 7 verilerini açmadan önce [yükseltme adımlarını](docs/INSTALLATION.md#v075-sürümünden-yükseltme) okuyun.

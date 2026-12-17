@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.7]
+
+- **Registered project cleanup (`oksoko forget`).** Archive a registered project without touching files on disk (`oksoko forget <project_id_or_path> --confirm`, with optional `--discard-deliverables`). Blocks active tasks, leases, reservations, unverifiable claims, and digestless packages. Re-registering starts a fresh binding; forgotten and unresolved legacy work history stays out of new prompts even if `OKSOKO_WEB_PROJECT_ROOT` changes. Panel cleanup retries failed activity deletions with a bounded shutdown wait. Telegram rejection and discard decisions bind to the exact deliverable digest.
+- **Approved excluded-file inclusion.** Opt-in CLI and Panel workflow to include approved excluded files in a deliverable using server-generated approval digests bound to the final staged bytes and modes, unified journal-driven restore receipts across plain and include modes, shared protected-blob and credential/provider path checks across both checkouts, combined delivery acceptance checks, and a pinned Windows safe reader.
+- **TEAM DAG dependencies (`SubtaskSpec.depends_on`).** Cycle-checked dependency graphs for TEAM subtasks with deterministic topological validation before launch, bounded parallel execution of ready branches, and automatic blocking of downstream dependents on upstream failure, cancellation, or `needs_review`.
+- **Codex JSONL observer hardening.** Tolerate benign duplicate JSON keys in non-protocol nested payloads while keeping strict fail-closed rejection (`duplicate_json_key`) for the event envelope and protocol-critical subtrees, with safe key-path diagnostics that never leak values or secrets.
+- **Upgrade.** Back up state before upgrading. The first writable open migrates schema 8 to schema 9. Restore the matching backup before rolling back.
+
 ## [0.7.6]
 
 - **Recovery and handover.** Coordinators can record campaign scope, decisions and checkpoints across projects. Ownership checks protect handover. After heartbeat loss, Oksoko checks saved results and process evidence before a bounded retry. Uncertain work stays available for review.

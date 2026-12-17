@@ -25,6 +25,12 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.7 verification scope
+
+- **Schema 9 migration.** `oksoko forget` migrates SQLite state from schema 8 to schema 9 on the first writable open; back up `state.db` before upgrading and restore the matching backup before rolling back.
+- **Approved excluded-file inclusion.** Windows native handle/junction checks run on hosted Windows CI; Linux runs mocked Windows reader coverage alongside POSIX pinned-descriptor tests.
+- **DAG dependencies & Codex observer.** `SubtaskSpec.depends_on` and Codex nested duplicate-key tolerance are verified offline with deterministic suites.
+
 ## v0.7.6 verification scope
 
 OpenCode 2.5.1 workers require Linux, trusted system Bubblewrap, usable user namespaces and local sockets. The filesystem sandbox shares the host network, including loopback. Protect local services with authentication. A local model fixture verified the real CLI in read-only and write modes. Live free inference after the provider limit remains unverified. Claude quota was measured in an isolated interactive session. Browser sign-in with a fresh Claude code still needs a field retest. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-from-v075) before opening schema 7 state.
