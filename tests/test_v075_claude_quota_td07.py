@@ -514,6 +514,41 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
         self.assertIsNone(bound._observation_target(replace(request, profile_id="../escape")))
         self.assertIsNone(bound._observation_target(replace(request, profile_id=None)))
 
+    def test_reverse_completion_preserves_newer_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            early = ClaudeStreamObserver(state, "default")
+            late = ClaudeStreamObserver(state, "default")
+            event = self._event("five_hour", "allowed", used=15, reset=self.RESET_5H)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                raw = json.dumps(event)
+                early.feed(raw[:20])
+                early.feed(raw[20:] + "\n")
+            later = self.NOW + timedelta(minutes=1)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=later.isoformat()):
+                late.feed(json.dumps(self._event("five_hour", "rejected", reset=self.RESET_5H)))
+                late.result()
+            end = later + timedelta(minutes=1)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=end.isoformat()):
+                early.result()
+            snapshot = read_quota(state, ClaudeAdapter().default_profile(), now=end)
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+
+    def test_default_shared_roots_merge_by_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local, shared = Path(tmp) / "local", Path(tmp) / "shared"
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                write_rate_limit_observation(local, "default", [
+                    {"window": "5h", "status": "rejected", "resets_at": self.RESET_5H}])
+            later = self.NOW + timedelta(minutes=5)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=later.isoformat()):
+                self._write_hook(shared, {"seven_day": {"used_percentage": 10, "resets_at": self.RESET_7D}})
+            with patch("oksoko.claude_statusline.shared_default_claude_statusline_state", return_value=shared):
+                snapshot = read_quota(local, ClaudeAdapter().default_profile(), now=later)
+                self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+                self.assertEqual({w.name for w in snapshot.windows}, {"5h", "7d"})
+                self.assertEqual([w.name for w in snapshot.statusline_at(later + timedelta(minutes=31)).windows], ["5h"])
+
     def test_stream_observer_extracts_result_and_writes_snapshot_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "state"
@@ -528,7 +563,8 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
                 }),
             ]
             observer = ClaudeStreamObserver(state, "default")
-            observer.feed("\n".join(lines).encode() + b"\n")
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                observer.feed("\n".join(lines).encode() + b"\n")
             with patch("oksoko.adapters.claude.write_rate_limit_observation", wraps=write_rate_limit_observation) as writer, \
                     patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
                 self.assertEqual(observer.result(), (True, None))

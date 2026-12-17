@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
+from oksoko.config import linux_state_dirs
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.security import redact_secrets
 
@@ -394,11 +395,13 @@ def _normalize_roots(roots: tuple[Path, Path, Path]) -> tuple[Path, Path, Path]:
     return (roots[0].resolve(strict=False), roots[1].resolve(strict=False), roots[2].resolve(strict=False))
 
 
-def _effective_oksoko_roots(env: dict[str, str]) -> tuple[Path, Path, Path]:
+def _effective_oksoko_roots(env: dict[str, str], *, wrapper: Path | None = None) -> tuple[Path, Path, Path]:
     override = env.get("OKSOKO_HOME")
-    if override:
+    if override and (os.name == "nt" or Path(override).is_absolute()):
         root = Path(override).expanduser().resolve(strict=False)
         return (root / "config", root / "data", root / "state")
+    if wrapper is not None and get_platform().os_family == "linux":
+        return _normalize_roots(linux_state_dirs(get_platform(), str(wrapper), env=env))
     home = Path(env.get("HOME") or str(Path.home())).resolve(strict=False)
     config_dir, data_dir, state_dir = get_platform().resolve_dirs(home, env)
     return _normalize_roots((config_dir, data_dir, state_dir))
@@ -597,7 +600,8 @@ def _verify_oksoko_mcp_entry(
     if "OKSOKO_HOME" in clean_entry_env and (set(clean_entry_env.keys()) - {"OKSOKO_HOME"}):
         deny("MCP server env cannot mix OKSOKO_HOME with other state paths"
              if os.name == "nt" else "MCP server env cannot mix OKSOKO_HOME with XDG variables")
-    if _effective_oksoko_roots(child_env) != _normalize_roots(expected_state_roots):
+    wrapper = cmd_path if len(args) == 4 else None
+    if _effective_oksoko_roots(child_env, wrapper=wrapper) != _normalize_roots(expected_state_roots):
         deny("MCP server state roots do not match the active Oksoko installation")
 
     if anchor_root is not None:

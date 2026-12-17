@@ -2572,6 +2572,17 @@ class OksokoEngine:
         except Exception as exc:
             _LOG.warning("Could not release session during exception handling (%s)", type(exc).__name__)
 
+    def _finalize_canceled_checkout(self, task_id: str, review: bool, **fence: Any) -> TaskRecord:
+        task = self.store.finalize_task_cancel(task_id)
+        if review and task.status == TaskStatus.CANCELED:
+            return self.store.transition_task(
+                task_id, TaskStatus.NEEDS_REVIEW, retained_checkout=True,
+                error_kind=ErrorKind.CANCELED,
+                error_message="Canceled after OpenCode wrote or could not verify the checkout. Retained for review.",
+                **fence,
+            )
+        return task
+
     def _opencode_model_selection(
         self, adapter: BaseAdapter, prompt: str, role: str, previous_model: str | None,
     ) -> OpenCodeModelSelection | None:
@@ -2691,7 +2702,7 @@ class OksokoEngine:
         before = None
 
         def guard_opencode_replay(result: RunResult) -> RunResult:
-            if not check_opencode_write or worktree is None or result.ok:
+            if not check_opencode_write or worktree is None:
                 return result
             try:
                 if before is not None and before == worktree_contents(worktree):
@@ -2699,6 +2710,11 @@ class OksokoEngine:
             except (GitError, OSError):
                 pass
             metadata = dict(result.raw_metadata)
+            if result.ok:
+                # A successful response can race cancellation until the fenced
+                # completion transaction commits. Keep the normal delivery path.
+                metadata["review_on_cancel"] = True
+                return replace(result, raw_metadata=metadata)
             metadata.pop("opencode_retryable_model_error", None)
             metadata["retain_worktree"] = True
             return replace(
@@ -3935,6 +3951,7 @@ class OksokoEngine:
         deliverable_bundle: DeliverableBundle | None = None
         delivery_digest: str | None = None
         safe_to_remove_worktree = False
+        review_on_cancel = False
 
         def request_canceled() -> bool:
             return request_cancel_event is not None and request_cancel_event.is_set()
@@ -4054,6 +4071,7 @@ class OksokoEngine:
                     stage_evidence=_council_evidence,
                     opencode_selection=opencode_selection,
                 )
+                review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 if _council_evidence is not None:
                     _council_evidence["result"] = res
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
@@ -4093,7 +4111,8 @@ class OksokoEngine:
                 denied_before_launch = denied_before_launch and not launched
                 run_attempts += int(launched)
 
-                if request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id):
+                retained = bool(res.raw_metadata.get("retain_worktree"))
+                if not retained and (request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id)):
                     raise TaskCanceledError(f"Worker {task_rec.task_id} is canceled")
                 if opencode_selection is not None:
                     self._record_opencode_model_outcome(
@@ -4106,14 +4125,14 @@ class OksokoEngine:
                             )) is not None):
                         opencode_previous_model = alternate_for
                         continue
-                if res.raw_metadata.get("retain_worktree"):
+                if retained:
                     if quota_after_result:
                         reason = translate("en", "error.quota_after_result")
                     else:
                         reason = res.error_message or "The checkout was retained for review."
                     self.store.transition_task(
                         task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
-                        error_kind=res.error_kind, error_message=reason,
+                        retained_checkout=True, error_kind=res.error_kind, error_message=reason,
                     )
                     self._release_session(worker_session.session_id, status="needs_review")
                     return {
@@ -4191,6 +4210,7 @@ class OksokoEngine:
                             delivery_proof={"claims": claims, "evidence": []},
                             **fence,
                         )
+                        self._release_session(worker_session.session_id, status="needs_review")
                         return {
                             "task_id": task_rec.task_id, "provider": current_provider,
                             "status": TaskStatus.NEEDS_REVIEW.value, "mandatory": spec.mandatory,
@@ -4477,14 +4497,15 @@ class OksokoEngine:
             try:
                 if request_canceled():
                     self.store.request_task_cancel(task_rec.task_id, project_id=project.project_id)
-                self.store.finalize_task_cancel(task_rec.task_id)
+                canceled_task = self._finalize_canceled_checkout(task_rec.task_id, review_on_cancel, **fence)
             except BaseException:
                 self._release_after_failure(worker_session.session_id, status="canceled")
                 raise
-            self._release_after_failure(worker_session.session_id, status="canceled")
+            status = "needs_review" if canceled_task.status == TaskStatus.NEEDS_REVIEW else "canceled"
+            self._release_after_failure(worker_session.session_id, status=status)
             return {
                 "task_id": task_rec.task_id, "provider": current_provider,
-                "status": TaskStatus.CANCELED.value, "mandatory": spec.mandatory,
+                "status": status, "mandatory": spec.mandatory,
                 "output": "", "failovers": failovers,
                 "worktree_preserved": str(worktree_handle.worktree_path) if worktree_handle else None,
             }
@@ -5252,6 +5273,7 @@ class OksokoEngine:
         handover_reason: str | None = None
         director_worktree: WorktreeHandle | None = None
         remove_director_worktree = False
+        review_on_cancel = False
         capacity = ExitStack()
 
         try:
@@ -5617,6 +5639,7 @@ class OksokoEngine:
                 )
                 director_delivery = None
                 delivery_review = None
+                review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 retain_worktree = bool(res.raw_metadata.get("retain_worktree"))
                 review_kind = ErrorKind.PROCESS_ERROR
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
@@ -5696,8 +5719,10 @@ class OksokoEngine:
                 run_attempts += int(launched)
 
                 # Handle cross-process cancel cleanly (another CLI may have already marked task CANCELED)
-                if ((res.error_kind == ErrorKind.CANCELED and not retain_worktree)
+                if not retain_worktree and (res.error_kind == ErrorKind.CANCELED
                         or self.store.is_task_cancel_requested(task_rec.task_id)):
+                    if review_on_cancel:
+                        raise TaskCanceledError("Cancellation raced OpenCode delivery")
                     latest = self.store.get_task(task_rec.task_id)
                     if latest is not None and latest.status != TaskStatus.CANCELED:
                         task_rec = self.store.transition_task(
@@ -6033,7 +6058,7 @@ class OksokoEngine:
                 task_rec = self.store.transition_task(
                     task_rec.task_id,
                     final_status,
-                    error_kind=res.error_kind,
+                    retained_checkout=retain_worktree, error_kind=res.error_kind,
                     error_message=reason,
                     deliverable_path=str(director_delivery.deliverable_dir) if director_delivery else None,
                     deliverable_manifest_sha256=director_delivery.manifest_sha256 if director_delivery else None,
@@ -6071,19 +6096,23 @@ class OksokoEngine:
                 )
         except TaskCanceledError:
             try:
-                task_rec = self.store.finalize_task_cancel(task_rec.task_id)
+                task_rec = self._finalize_canceled_checkout(
+                    task_rec.task_id, review_on_cancel, expected_session_id=current_session.session_id,
+                    expected_fencing_token=current_session.fencing_token,
+                )
             except BaseException:
                 self._release_after_failure(current_session.session_id, status="canceled")
                 raise
+            review = task_rec.status == TaskStatus.NEEDS_REVIEW
             try:
-                self._release_session(current_session.session_id, status="canceled")
+                self._release_session(current_session.session_id, status="needs_review" if review else "canceled")
             except BaseException:
                 self._release_after_failure(current_session.session_id, status="canceled")
                 raise
             return RunOutcome(
                 task=task_rec, session=current_session, director_provider=current_provider,
                 final_output="", worker_results=worker_results, failovers=failovers,
-                routing_decision=routing_decision, needs_human_action="Task canceled.",
+                routing_decision=routing_decision, needs_human_action=task_rec.error_message if review else "Task canceled.",
             )
         except BaseException:
             self._release_after_failure(current_session.session_id)

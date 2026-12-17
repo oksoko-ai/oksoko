@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, Callable
 from oksoko import __version__
 from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
-from oksoko.config import OksokoPaths, wrapper_owner_home
+from oksoko.config import OksokoPaths, linux_state_dirs
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
@@ -1102,16 +1102,15 @@ def render_integration_dry_run(
     elif os.name == "nt":
         env = {key: str(path) for key in ("APPDATA", "LOCALAPPDATA")
                if (path := configured_xdg_path(os.environ, key))}
+    elif get_platform().os_family == "linux":
+        roots = linux_state_dirs(get_platform(), oksoko_bin)
+        env = {key: str(root.parent.resolve()) for key, root in zip(
+            ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"), roots, strict=True
+        )}
     else:
         env = {key: str(path.resolve())
                for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
-        if get_platform().os_family == "linux":
-            # Pin the owner's absolute XDG roots so a client that changes or unsets HOME keeps the same state.
-            home = wrapper_owner_home(oksoko_bin) or Path.home().absolute()
-            for key, default in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
-                                 ("XDG_STATE_HOME", ".local/state")):
-                env.setdefault(key, str(home / default))
     if external_args and "--external-workflows" in external_args:
         if workflow_root := os.environ.get("OKSOKO_WEB_PROJECT_ROOT"):
             env["OKSOKO_WEB_PROJECT_ROOT"] = workflow_root

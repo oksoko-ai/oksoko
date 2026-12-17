@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from oksoko import config, mcp_server
+from oksoko.adapters.context import ProviderContextError, _verify_oksoko_mcp_entry
 from oksoko.platform import LinuxPlatformAdapter, MacOSPlatformAdapter, configured_xdg_path
 from oksoko.update_install import _wrapper_contents
 
@@ -126,7 +127,7 @@ class HelperTests(unittest.TestCase):
     def test_only_absolute_xdg_values_override_home(self):
         self.assertFalse(config.explicit_path_env(RELATIVE_XDG))
         self.assertTrue(config.explicit_path_env({**RELATIVE_XDG, "XDG_DATA_HOME": str(self.root)}))
-        self.assertTrue(config.explicit_path_env({**RELATIVE_XDG, "OKSOKO_HOME": "relative-oksoko"}))
+        self.assertFalse(config.explicit_path_env({**RELATIVE_XDG, "OKSOKO_HOME": "relative-oksoko"}))
 
     def test_passwd_fallback_is_opt_in(self):
         with mock.patch.object(config, "passwd_home", return_value=self.root):
@@ -223,6 +224,23 @@ class McpEnvTests(unittest.TestCase):
         self.assertEqual(env["XDG_CONFIG_HOME"], str(self.owner / ".config"))
         self.assertNotIn("sk-secret-value", json.dumps(rendered))
 
+    def test_partial_managed_entry_checks_owner_roots(self):
+        wrapper = self.owner / ".local/bin/oksoko"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(_wrapper_contents(PYTHON, SRC))
+        wrapper.chmod(0o755)
+        other = self.root / "changed"
+        custom = self.root / "custom-state"
+        entry = {"command": str(wrapper), "args": ["--project", str(self.project), "mcp-serve", "--read-only"],
+                 "env": {"XDG_STATE_HOME": str(custom)}}
+        options = dict(launch_env={"HOME": str(other)}, cwd=self.project, project_root=self.project, anchor_root=None)
+        with mock.patch("oksoko.adapters.context.get_platform", return_value=LinuxPlatformAdapter()):
+            _verify_oksoko_mcp_entry(entry, expected_state_roots=(
+                self.owner / ".config/oksoko", self.owner / ".local/share/oksoko", custom / "oksoko"), **options)
+            with self.assertRaises(ProviderContextError):
+                _verify_oksoko_mcp_entry(entry, expected_state_roots=(
+                    other / ".config/oksoko", other / ".local/share/oksoko", custom / "oksoko"), **options)
+
     def test_partial_xdg_uses_wrapper_owner_for_remaining_roots(self):
         wrapper = self.owner / ".local/bin/oksoko"
         wrapper.parent.mkdir(parents=True)
@@ -239,6 +257,14 @@ class McpEnvTests(unittest.TestCase):
                     "XDG_STATE_HOME": custom,
                 })
                 self.assertNotIn(other_home, json.dumps(rendered))
+                env = {"HOME": other_home, **relative, "XDG_STATE_HOME": custom, "OKSOKO_HOME": "relative"}
+                with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", [str(wrapper)]):
+                    paths = config.resolve_paths(platform_adapter=LinuxPlatformAdapter())
+                self.assertEqual(self.entry(self.render(env, str(wrapper)))["env"], {
+                    "XDG_CONFIG_HOME": str(paths.config_dir.parent),
+                    "XDG_DATA_HOME": str(paths.data_dir.parent),
+                    "XDG_STATE_HOME": str(paths.state_dir.parent),
+                })
 
 
 if __name__ == "__main__":

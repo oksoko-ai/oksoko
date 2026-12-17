@@ -77,12 +77,14 @@ class RateLimitAccumulator:
         self._limit = max(1, min(int(limit), MAX_RATE_LIMIT_EVENTS))
         self._events: list[dict] = []
 
-    def feed(self, event: object) -> bool:
+    def feed(self, event: object, *, observed_at: str | None = None) -> bool:
         normalized = parse_rate_limit_event(event)
         if normalized is None:
             return False
         if len(self._events) >= self._limit:
             del self._events[0]
+        if observed_at is not None:
+            normalized["observed_at"] = observed_at
         self._events.append(normalized)
         return True
 
@@ -105,6 +107,7 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
     except TypeError:
         return False
     updates: dict[str, dict] = {}
+    written_at = utc_now_iso()
     for index, event in enumerate(iterator):
         if index >= MAX_RATE_LIMIT_EVENTS:
             break
@@ -125,7 +128,17 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
             reset, _ = _reset_time(event.get("resets_at"))
         except (ValueError, OverflowError, OSError):
             continue
+        observed = parse_iso(event.get("observed_at", written_at))
+        if observed is None or observed > datetime.fromisoformat(written_at) + timedelta(seconds=60):
+            continue
+        if key in updates:
+            previous = updates[key]
+            prior = parse_iso(previous.get("observed_at", written_at))
+            if observed < prior or (observed == prior and previous.get("rejected")):
+                continue
         updates[key] = {"resets_at": reset}
+        if observed != parse_iso(written_at):
+            updates[key]["observed_at"] = observed.isoformat()
         if has_usage:
             updates[key]["used_percentage"] = used
         if status == "rejected":
@@ -136,7 +149,7 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
         "schema": 1,
         "source": SOURCE,
         "auth_profile": profile,
-        "written_at": utc_now_iso(),
+        "written_at": written_at,
         "claude_version": None,
         "windows": updates,
     }
@@ -319,7 +332,7 @@ def _merge_rate_limit_windows(state_dir: Path, name: str, snapshot: dict) -> Non
             now = previous_at
             snapshot["written_at"] = previous["written_at"]
             for update in updates.values():
-                update["observed_at"] = observed_at.isoformat()
+                update.setdefault("observed_at", observed_at.isoformat())
         for key, value in previous["windows"].items():
             if key not in _WINDOWS:
                 continue
@@ -334,7 +347,8 @@ def _merge_rate_limit_windows(state_dir: Path, name: str, snapshot: dict) -> Non
                 _, update_reset = _reset_time(update["resets_at"])
                 # An active rejection wins a timestamp tie against an allowed reading.
                 clears_rejection = rejected and not update.get("rejected")
-                newer = observed_at > observed or (observed_at == observed and not clears_rejection)
+                update_at = parse_iso(update.get("observed_at")) or observed_at
+                newer = update_at > observed or (update_at == observed and not clears_rejection)
                 if newer and update_reset > now:
                     continue
             updates[key] = {"resets_at": int(reset.timestamp()), "observed_at": observed.isoformat()}
@@ -505,23 +519,11 @@ def read_last_reading(
 
 def _read_profile(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
                   now: datetime, allow_stale: bool) -> QuotaSnapshot:
-    local = _read(state_dir, profile_id, account, quota_pool, now=now, allow_stale=allow_stale)
-    if (profile_id, account) != ("claude", "default"):
-        return local
-    shared_root = shared_default_claude_statusline_state()
-    if shared_root is None or shared_root == state_dir:
-        return local
-    shared = _read(shared_root, profile_id, account, quota_pool, now=now, allow_stale=allow_stale)
-    if shared.windows:
-        shared_at = parse_iso(shared.observed_at)
-        local_at = parse_iso(local.observed_at) if local.windows else None
-        if shared_at is not None and (local_at is None or shared_at > local_at):
-            return shared
-    return local
-
-
-def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
-          now: datetime, allow_stale: bool) -> QuotaSnapshot:
+    roots = [state_dir]
+    if (profile_id, account) == ("claude", "default"):
+        shared = shared_default_claude_statusline_state()
+        if shared is not None and shared != state_dir:
+            roots.append(shared)
     scope = {
         "quota_model": QuotaModelType.SUBSCRIPTION,
         "quota_pool": quota_pool,
@@ -533,46 +535,52 @@ def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
         return QuotaSnapshot(profile_id, Availability.UNKNOWN, source=f"{SOURCE}:{reason}",
                              confidence="unknown", observed_at=now.isoformat(), error_message=message, **scope)
 
-    try:
-        data = _read_snapshot(state_dir, _snapshot_name(account))
-    except (FileNotFoundError, json.JSONDecodeError, UnicodeError, RecursionError):
-        return unknown("missing")
-    except (OSError, ValueError):
-        return unknown("invalid")
-
-    try:
-        observed = _snapshot_time(data, account)
-    except ValueError:
-        return unknown("invalid")
-    written_at = data["written_at"]
-    age = (now - observed).total_seconds()
-    if age < -60:
-        return unknown("clock_skew", "Status-line observation is more than 60 seconds in the future")
     ttl = _ttl_seconds()
-    try:
-        deadline = observed + timedelta(seconds=ttl)
-    except OverflowError:
-        return unknown("invalid")
-    windows = []
+    selected: dict[str, tuple[datetime, bool, QuotaWindow]] = {}
     invalid_window = False
-    for key, value in data["windows"].items():
-        if key not in _WINDOWS:
-            continue
+    failure = None
+    latest = None
+    for root in roots:
         try:
-            used, reset, rejected, window_observed = _snapshot_window(value, observed)
-            if (window_observed - now).total_seconds() > 60:
-                raise ValueError("Status-line window is in the future")
-            fresh_until = reset if rejected else window_observed + timedelta(seconds=ttl)
-        except (ValueError, OverflowError, OSError):
-            invalid_window = True
+            data = _read_snapshot(root, _snapshot_name(account))
+            observed = _snapshot_time(data, account)
+            if (observed - now).total_seconds() > 60:
+                failure = failure or unknown("clock_skew", "Status-line observation is more than 60 seconds in the future")
+                continue
+        except (FileNotFoundError, json.JSONDecodeError, UnicodeError, RecursionError):
+            failure = failure or unknown("missing")
             continue
-        if reset > now:
-            windows.append(QuotaWindow(
+        except (OSError, ValueError):
+            failure = failure or unknown("invalid")
+            continue
+        for key, value in data["windows"].items():
+            if key not in _WINDOWS:
+                continue
+            try:
+                used, reset, rejected, at = _snapshot_window(value, observed)
+                if (at - now).total_seconds() > 60:
+                    raise ValueError("Status-line window is in the future")
+                fresh_until = reset if rejected else at + timedelta(seconds=ttl)
+            except (ValueError, OverflowError, OSError):
+                invalid_window = True
+                continue
+            if reset <= now or (key in selected and selected[key][:2] >= (at, rejected)):
+                continue
+            selected[key] = (at, rejected, QuotaWindow(
                 _WINDOWS[key], remaining_pct=100 - used if used is not None else None,
                 used=used, reset_at=reset.strftime("%Y-%m-%dT%H:%M:%SZ"),
                 rejected=rejected, fresh_until=fresh_until.isoformat(),
             ))
-            deadline = max(deadline, fresh_until)
+        if latest is None or observed > latest:
+            latest = observed
+            written_at = data["written_at"]
+    if latest is None:
+        return failure or unknown("missing")
+    windows = [entry[2] for entry in selected.values()]
+    try:
+        deadline = max([latest + timedelta(seconds=ttl)] + [parse_iso(w.fresh_until) for w in windows])
+    except OverflowError:
+        return unknown("invalid")
     if invalid_window and not windows:
         return unknown("invalid")
 

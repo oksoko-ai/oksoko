@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -251,6 +252,63 @@ class OpenCodeManagedTests(OpenCodeFixture):
         self.assertEqual(worker["provider"], "opencode")
         self.assertEqual([(row["model"], row["role"], row["ok"]) for row in self.history.read()],
                          [(A, "worker", False), (B, "worker", True)])
+
+    def _cancel_retained(self, worker, finalize_first, *, success=False):
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.pin(A)
+        if success:
+            self.binary.write_text(f"#!/bin/sh\necho partial > partial.txt\necho '{SUCCESS}'\n")
+        else:
+            self.fake_cli(QUOTA, write_before_error=True)
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        store = self.engine.store
+        execute = self.engine._safe_execute_adapter
+        canceled = []
+
+        def intercept(provider, *args, **kwargs):
+            result = execute(provider, *args, **kwargs)
+            if provider == "opencode":
+                self.assertEqual(result.ok, success)
+                task = store.get_attempt_task_id(kwargs["attempt_id"])
+                canceled.append(task)
+                code = ("import sys; from pathlib import Path; from oksoko.store import StateStore; "
+                        "db = StateStore(Path(sys.argv[1]), create=False); db.request_task_cancel(sys.argv[2])")
+                if finalize_first:
+                    code += "; db.finalize_task_cancel(sys.argv[2])"
+                subprocess.run([sys.executable, "-B", "-c", code, str(store.db_path), task], check=True)
+            return result
+
+        options = dict(director_provider="opencode", idempotent=True)
+        if worker:
+            options = dict(director_provider="fixture", mode=Mode.TEAM, subtasks=[
+                SubtaskSpec("Edit files", "opencode", PermissionScope.WORKSPACE_WRITE, idempotent=True)])
+        with patch.object(self.engine, "_safe_execute_adapter", side_effect=intercept):
+            self.run_task(permission_scope=PermissionScope.WORKSPACE_WRITE, **options)
+        (task_id,) = canceled
+        task = store.finalize_task_cancel(task_id)
+        self.assertTrue(task.cancel_requested)
+        self.assertEqual(task.status, TaskStatus.NEEDS_REVIEW)
+        self.assertTrue((Path(task.worktree_path) / "partial.txt").is_file())
+        (attempt,) = store.list_attempts(task_id)
+        self.assertEqual(store.get_session(attempt["session_id"]).status, "needs_review")
+
+    def test_worker_cancel_after_successful_write(self):
+        self._cancel_retained(worker=True, finalize_first=True, success=True)
+
+    def test_director_cancel_after_successful_write(self):
+        self._cancel_retained(worker=False, finalize_first=False, success=True)
+
+    def test_worker_cancel_before_retained_review(self):
+        self._cancel_retained(worker=True, finalize_first=True)
+
+    def test_director_cancel_after_retained_review(self):
+        self._cancel_retained(worker=False, finalize_first=False)
+
+    def test_worker_cancel_after_retained_review(self):
+        self._cancel_retained(worker=True, finalize_first=False)
+
+    def test_director_cancel_before_retained_review(self):
+        self._cancel_retained(worker=False, finalize_first=True)
 
     def test_changed_idempotent_worker_checkout_stops_all_replay(self):
         self.pin(A)

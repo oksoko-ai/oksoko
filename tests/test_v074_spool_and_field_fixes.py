@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
+import stat
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -33,6 +35,26 @@ from oksoko.store import StateStore
 
 
 class DurableSpoolRunnerTests(unittest.TestCase):
+    def test_windows_gate_publishes_short_events_before_eof(self):
+        # Exercise the embedded gate's pump on all platforms without launching a provider.
+        block = _WINDOWS_START_GATE.split("    def _pump(", 1)[1].split("    t_o =", 1)[0]
+        context = dict(os=os, stat=stat, hashlib=hashlib, max_bytes=65536,
+                       oversized_by_stream={"stdout": False}, write_failed_flag=[False], pump_results={})
+        exec(textwrap.dedent("    def _pump(" + block), context)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(os, "O_BINARY", getattr(os, "O_BINARY", 0), create=True):
+            path = Path(tmp) / "stdout.log"
+            event = b'{"type":"rate_limit_event"}\n'
+            pipe = mock.Mock(spec=io.BufferedReader)
+            def chunks():
+                yield event
+                self.assertEqual(path.read_bytes(), event)
+                yield b""
+            pipe.read1.side_effect = chunks()
+            pipe.read.side_effect = AssertionError("Buffered read can wait for EOF")
+            context["_pump"](pipe, str(path), "stdout")
+            self.assertFalse(context["write_failed_flag"][0])
+            self.assertEqual(context["pump_results"]["stdout"], (len(event), hashlib.sha256(event).hexdigest()))
+
     def test_fast_json_command_final_tail_drain_and_cleanup(self) -> None:
         """Constraint 2 & 4: fast exiting JSON command drains trailing bytes and cleans spool after closing handles."""
         with tempfile.TemporaryDirectory() as tmp:

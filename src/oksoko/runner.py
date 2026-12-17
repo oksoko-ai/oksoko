@@ -230,7 +230,8 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                 raise OSError("Non-regular spool file rejected")
             with os.fdopen(fd, "wb", closefd=True) as out_fh:
                 while True:
-                    blk = pipe.read(65536)
+                    # Forward short events before the provider exits.
+                    blk = pipe.read1(65536)
                     if not blk:
                         break
                     total += len(blk)
@@ -240,6 +241,7 @@ if spool_cfg and spool_cfg.get("spool_dir"):
                         else:
                             h.update(blk)
                             out_fh.write(blk)
+                            out_fh.flush()
                 out_fh.flush()
                 os.fsync(out_fh.fileno())
         except OSError:

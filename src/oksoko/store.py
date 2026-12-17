@@ -3488,6 +3488,7 @@ class StateStore:
         deliverable_path: str | None = None,
         deliverable_manifest_sha256: str | None = None,
         delivery_proof: dict[str, Any] | None = None,
+        retained_checkout: bool = False,
         expected_session_id: str | None = None,
         expected_fencing_token: int | None = None,
     ) -> TaskRecord:
@@ -3520,9 +3521,18 @@ class StateStore:
                     TaskStatus.PENDING, TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED,
                 ):
                     raise FencingTokenError("Task cannot be rebound from its current execution")
-            if new_status != TaskStatus.CANCELED:
-                self._check_task_not_canceled_tx(tx, row)
-            _validate_task_transition(row, new_status)
+            # A concurrent cancel may have finalized the attempt before the
+            # fenced executor could report that its checkout was changed.
+            retained_review = (
+                retained_checkout and new_status == TaskStatus.NEEDS_REVIEW
+                and row["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                and row["worktree_path"] and row["assigned_provider"] == "opencode"
+                and row["cancel_requested"] and current in (TaskStatus.RUNNING, TaskStatus.CANCELED)
+            )
+            if not retained_review:
+                if new_status != TaskStatus.CANCELED:
+                    self._check_task_not_canceled_tx(tx, row)
+                _validate_task_transition(row, new_status)
             if current == new_status and not VALID_TASK_TRANSITIONS[current]:
                 return self._row_to_task(row)
             if tx.execute(
@@ -3710,6 +3720,8 @@ class StateStore:
                    error_message = 'Canceled by user', updated_at = ?
                    WHERE (task_id = ? OR parent_task_id = ?)
                      AND cancel_requested = 1
+                     AND NOT (status = 'needs_review' AND assigned_provider IS 'opencode'
+                              AND permission_scope = 'workspace_write' AND worktree_path IS NOT NULL)
                      AND status IN ('pending', 'leased', 'running', 'paused_quota', 'blocked', 'needs_review')""",
                 (now, task_id, task_id),
             )

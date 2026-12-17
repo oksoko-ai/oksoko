@@ -176,7 +176,7 @@ class HomeMismatch:
 def explicit_path_env(env: Mapping[str, str] | None = None) -> bool:
     """Whether the caller explicitly chose Oksoko state locations (these always win)."""
     source = os.environ if env is None else env
-    return bool(source.get("OKSOKO_HOME")) or any(
+    return configured_xdg_path(source, "OKSOKO_HOME") is not None or any(
         configured_xdg_path(source, name) is not None for name in _XDG_PATH_ENV_NAMES
     )
 
@@ -259,6 +259,16 @@ def restore_install_owner_home() -> HomeMismatch | None:
     return mismatch
 
 
+def linux_state_dirs(
+    plat: PlatformAdapter, argv0: str | None = None, *, env: Mapping[str, str] | None = None,
+) -> tuple[Path, Path, Path]:
+    """Use the wrapper owner's defaults independently for each missing XDG directory."""
+    source = os.environ if env is None else env
+    owner = wrapper_owner_home(argv0)
+    home = owner or Path(source.get("HOME") or Path.home()).absolute()
+    return plat.resolve_dirs(home, source)
+
+
 def resolve_paths(
     base_dir: Path | None = None,
     *,
@@ -272,10 +282,12 @@ def resolve_paths(
 
     restore_install_owner_home()
     override = os.environ.get("OKSOKO_HOME")
-    if override and plat.os_family != "windows":
+    if override and plat.os_family != "windows" and Path(override).is_absolute():
         root = Path(override).expanduser().resolve()
         return OksokoPaths(root / "config", root / "data", root / "state", platform_adapter=plat)
 
+    if plat.os_family == "linux":
+        return OksokoPaths(*linux_state_dirs(plat), platform_adapter=plat)
     config_dir, data_dir, state_dir = plat.resolve_dirs(Path.home(), os.environ)
     return OksokoPaths(config_dir, data_dir, state_dir, platform_adapter=plat)
 

@@ -22,6 +22,7 @@ from oksoko.adapters.base import (
 )
 from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import BillingEvidence, claude_billing
+from oksoko import claude_statusline
 from oksoko.claude_statusline import (
     RateLimitAccumulator,
     read_quota,
@@ -63,13 +64,42 @@ class ClaudeStreamObserver(BoundedJsonObserver):
         self._profile = profile
         self._accumulator = RateLimitAccumulator()
         self._recorded = False
+        self._pending = bytearray()
+        self._received_at = None
+
+    def feed(self, chunk: bytes | str | None) -> None:
+        super().feed(chunk)
+        if self._overflow:
+            self._pending.clear()
+            self._accumulator = RateLimitAccumulator()
+            return
+        if not chunk:
+            return
+        self._received_at = claude_statusline.utc_now_iso()
+        parts = self._chunks[-1].split(b"\n")
+        for part in parts[:-1]:
+            self._pending.extend(part)
+            self._observe_line()
+        self._pending.extend(parts[-1])
+
+    def _observe_line(self) -> None:
+        line = bytes(self._pending)
+        self._pending.clear()
+        if b"rate_limit_event" not in line:
+            return
+        try:
+            event = self._decode_object(line)
+        except (ValueError, RecursionError):
+            return
+        self._accumulator.feed(event, observed_at=self._received_at)
 
     @property
     def rate_limit_events(self) -> tuple[dict, ...]:
         return self._accumulator.events
 
     def result(self) -> tuple[bool, str | None]:
-        self._accumulator = RateLimitAccumulator()
+        if self._pending:
+            self._observe_line()
         outcome = super().result()
         self._record()
         return outcome
@@ -91,7 +121,8 @@ class ClaudeStreamObserver(BoundedJsonObserver):
         except (ValueError, RecursionError):
             return self._parse_stream(raw)
         if single.get("type") == "rate_limit_event":
-            self._accumulator.feed(single)
+            if not self._accumulator:
+                self._accumulator.feed(single, observed_at=self._received_at)
             self._output = None
             return False, None
         if single.get("type") == "result":
@@ -110,9 +141,7 @@ class ClaudeStreamObserver(BoundedJsonObserver):
             except (ValueError, RecursionError):
                 continue
             kind = event.get("type")
-            if kind == "rate_limit_event":
-                self._accumulator.feed(event)
-            elif kind == "result":
+            if kind == "result":
                 saw_result = True
                 try:
                     outcome = super()._parse_output(line)
