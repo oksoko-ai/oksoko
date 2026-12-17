@@ -181,7 +181,9 @@ class AgentsPanelAssetsTests(unittest.TestCase):
         self.assertIsNotNone(_INPUT_CODE.fullmatch("4/0AanRRrv-sample_code+123="))
         self.assertIsNone(_INPUT_CODE.fullmatch("4/0A bad code"))
         self.assertIsNone(_INPUT_CODE.fullmatch("4/0A\ninject"))
-        self.assertIn('maxlength: "512"', self.agents)
+        code_input = next(line for line in self.agents.splitlines() if 'const code = h("input"' in line)
+        self.assertNotIn("maxlength", code_input)
+        self.assertIn('post(flowPath + "/code", {code: code.value.trim()})', self.agents)
 
     def test_issue18_signin_reverify_and_broker_pythonpath(self):
         self.assertIn('const reverify = status === "signInRequired" && oauthHosts[agent.kind] && agent.checkable ? verify : null;', self.agents)

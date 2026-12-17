@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from oksoko.adapters import OpenCodeAdapter, RunRequest
-from oksoko.adapters.opencode import OpenCodeModelSelection
+from oksoko.adapters.opencode import OpenCodeModelSelection, OpenCodeRunCapabilities
 from oksoko.config import GlobalConfig, load_global_config, update_global_config
 from oksoko.core import PolicyViolationError, SubtaskSpec
 from oksoko.council import Council
@@ -54,6 +54,9 @@ class OpenCodeFixture(LocalStateCase):
         self.engine.registry.register(self.adapter)
         self.enterContext(patch.object(self.engine.registry, "discover_optional_clis"))
         self.enterContext(patch.object(self.adapter, "_find_binary", return_value=str(self.binary)))
+        # The fixture models a 1.x CLI whose `run --help` lists --pure (v0.7.6 isolation preflight).
+        self.enterContext(patch("oksoko.adapters.opencode.probe_run_capabilities",
+                                return_value=OpenCodeRunCapabilities("compatible", "1.19.6")))
         self.catalog = self.enterContext(patch(PROBE, return_value=(0, "\n".join((B, A, PAID, "other/x-free")), "")))
         self.history = OpenCodeModelHistory(self.engine.paths.state_dir)
 

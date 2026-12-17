@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oksoko.adapters import AdapterRegistry, OpenCodeAccess, OpenCodeAdapter, RunRequest, default_registry
+from oksoko.adapters.opencode import OpenCodeRunCapabilities
 from oksoko.models import ErrorKind, PermissionScope
 from oksoko.runner import ProcessResult
 from oksoko.security import SecurityError
@@ -54,6 +55,9 @@ class OpenCodeAdapterTests(unittest.TestCase):
         self.binary = self.root / "opencode"
         self.binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         self.binary.chmod(0o700)
+        # The fixture models a 1.x CLI whose `run --help` lists --pure (v0.7.6 isolation preflight).
+        self.enterContext(patch("oksoko.adapters.opencode.probe_run_capabilities",
+                                return_value=OpenCodeRunCapabilities("compatible", "1.19.6")))
 
     def test_contract_and_default_registry_discovery(self) -> None:
         adapter = OpenCodeAdapter()

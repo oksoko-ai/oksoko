@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from oksoko.quota_history import aggregate_measurements
+from oksoko.quota_history import aggregate_measurements, breakdown_measurements
 
 
 def report(run_id: str | None, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -18,11 +18,13 @@ def report(run_id: str | None, rows: list[dict[str, Any]]) -> dict[str, Any]:
         "missing_end": [r["attempt_id"] for r in attempts if not r.get("after")],
         "attribution": "pool_observation_only",
         **aggregate_measurements(attempts),
+        "breakdowns": breakdown_measurements(attempts),
     }
 
 
 def task_rows(store, project_id, task_id):
-    return store.list_quota_measurements(project_id=project_id, root_task_id=task_id, limit=10000)
+    rows = store.list_quota_measurements(project_id=project_id, root_task_id=task_id, limit=10000)
+    return [dict(row, project_id=project_id) for row in rows]
 
 
 def council_history(store, summary):
@@ -74,7 +76,8 @@ def project_history(engine, project_path, run_id=None):
     project_id = engine.require_project(project_path).project_id
     store = engine.store
     if run_id is None:
-        return report(None, store.list_quota_measurements(project_id=project_id, limit=100))
+        rows = store.list_quota_measurements(project_id=project_id, limit=100)
+        return report(None, [dict(row, project_id=project_id) for row in rows])
     if run_id.startswith("tsk-"):
         if not store.get_task(run_id, project_id=project_id):
             raise ValueError("Task not found in this project.")
@@ -94,3 +97,12 @@ def display_history(history):
                   f"({change['delta_pp']:+g} pp)")
         if row["comparison"]["signals"]:
             print(" ", ", ".join(row["comparison"]["signals"]))
+    for dimension, entries in (history.get("breakdowns") or {}).items():
+        for entry in entries:
+            outcomes = ", ".join(f"{k}={v}" for k, v in entry["outcomes"].items()) or "none"
+            flags = []
+            if entry["missing_before"] or entry["missing_after"]:
+                flags.append(f"missing before/after={entry['missing_before']}/{entry['missing_after']}")
+            flags.extend(entry["signals"])
+            print(f"By {dimension}: {entry['key']}: {entry['attempt_count']} attempts ({outcomes})"
+                  + (f" [{'; '.join(flags)}]" if flags else ""))

@@ -560,6 +560,12 @@ class AdapterRegistry:
                 snap = adapter.probe_quota()
             return self.bind_quota_observation(name, snap)
         except Exception as exc:
+            # A settings refusal keeps the fault source and offline availability so admission stays
+            # refused and the next working probe replaces it; only the report names the refusal.
+            if isinstance(exc, ProviderSettingsOverrideError) and type(adapter) is ClaudeAdapter:
+                message = adapter.settings_refusal_message()
+            else:
+                message = f"Adapter quota probe error (isolated): {redact_secrets(str(exc))}"
             return QuotaSnapshot(
                 provider=name,
                 availability=Availability.OFFLINE,
@@ -568,7 +574,7 @@ class AdapterRegistry:
                 confidence="high",
                 quota_pool=pool,
                 quota_model=QuotaModelType.UNKNOWN,
-                error_message=f"Adapter quota probe error (isolated): {redact_secrets(str(exc))}",
+                error_message=message,
             )
 
     def describe_adapter(self, name: str) -> dict[str, Any]:

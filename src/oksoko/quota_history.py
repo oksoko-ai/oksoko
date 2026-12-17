@@ -129,3 +129,90 @@ def aggregate_measurements(rows):
         pools.append(dict(quota_pool=pool, attempt_count=len(events), changes=result["changes"],
                           signals=sorted(signals.union(result["signals"]))))
     return {"pools": pools}
+
+
+_DIMENSIONS = ("project", "provider", "profile", "model", "pool")
+_OUTCOMES = ("succeeded", "failed", "canceled", "exception", "interrupted", "running")
+
+
+def _text(value):
+    return _label(value) or "unknown" if isinstance(value, str) and value.strip() else "unknown"
+
+
+def _model(row):
+    # Snapshot scope describes the quota window, which may cover several models.
+    return _text(row.get("attempt_model"))
+
+
+def _dimension_key(row, dimension):
+    if dimension == "project":
+        return _text(row.get("project_id"))
+    if dimension == "provider":
+        return _text(row.get("provider"))
+    if dimension == "profile":
+        return _text(row.get("profile_id"))
+    if dimension == "pool":
+        return _text(row.get("quota_pool"))
+    return _model(row)
+
+
+def _compatible(rows):
+    """A group's outer interval is usable only when every observation shares one scope."""
+    scopes = set()
+    for row in rows:
+        for point in (row.get("before"), row.get("after")):
+            if not point:
+                continue
+            scopes.add(tuple(point.get(k) for k in ("provider", "pool", "profile", "model_scope", "binding")))
+    return len(scopes) <= 1
+
+
+def breakdown_measurements(rows):
+    """Summaries by project, provider, profile, model and pool.
+
+    Attempt IDs are unique inside each group and groups are never summed against each other, so a
+    shared pool observed through several dimensions is never double counted. Quota changes come only
+    from one outer interval per pool and fail closed (empty changes plus signals) when scope is
+    unknown, mixed, reset or incomplete.
+    """
+    unique = {row["attempt_id"]: row for row in rows}
+    result = {}
+    for dimension in _DIMENSIONS:
+        groups = {}
+        for row in unique.values():
+            groups.setdefault(_dimension_key(row, dimension), []).append(row)
+        entries = []
+        for key in sorted(groups):
+            group = groups[key]
+            outcomes = {name: 0 for name in _OUTCOMES}
+            for row in group:
+                name = row.get("outcome")
+                outcomes[name if name in outcomes else "unknown"] = outcomes.get(
+                    name if name in outcomes else "unknown", 0) + 1
+            signals = {"unknown_" + dimension} if key == "unknown" else set()
+            interval = {"pools": []}
+            by_pool = {}
+            for attempt in group:
+                by_pool.setdefault(attempt.get("quota_pool"), []).append(attempt)
+            for pool, members in by_pool.items():
+                if _compatible(members):
+                    interval["pools"].extend(aggregate_measurements(members)["pools"])
+                else:
+                    signals.add("incompatible_scope")
+                    interval["pools"].append(dict(quota_pool=pool, attempt_count=len(members),
+                                                  changes=[], signals=["incompatible_scope"]))
+            if dimension != "pool" and any(not r.get("quota_pool") for r in group):
+                signals.add("unknown_pool")
+            entries.append({
+                "key": key,
+                "attempt_count": len(group),
+                "attempt_ids": sorted(r["attempt_id"] for r in group),
+                "outcomes": {k: v for k, v in outcomes.items() if v},
+                "missing_before": sum(1 for r in group if not r.get("before")),
+                "missing_after": sum(1 for r in group if not r.get("after")),
+                "incomplete": sum(1 for r in group if r.get("outcome") in (None, "running", "interrupted")),
+                "signals": sorted(signals),
+                "intervals": interval["pools"],
+            })
+        result[dimension] = entries
+    return result

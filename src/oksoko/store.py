@@ -25,6 +25,8 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from oksoko.attempt_spool import RecoveredSpool
+from oksoko.campaign_schema import ensure_campaign_schema, has_campaign_schema
 from oksoko.models import (
     MAX_SQLITE_INTEGER,
     CheckpointRecord,
@@ -53,6 +55,7 @@ from oksoko.models import (
     validate_worker_limit,
 )
 from oksoko.auth_profiles import is_agy_provider_name
+from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
 from oksoko.platform import (
     PosixPlatformAdapter, ProcessIdentity, UnsafePathError, WindowsPlatform, compare_process_identity, get_platform,
 )
@@ -158,7 +161,7 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
     return current
 
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 SQLITE_BUSY_TIMEOUT_MS = 5000
 HEARTBEAT_BUSY_TIMEOUT_MS = 200
 # v0.7.5 (FIELD-V073-01): bounded retry of write-transaction acquisition
@@ -238,6 +241,54 @@ _QUOTA_HISTORY_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_quota_history_started ON quota_history(started_at DESC, attempt_id)
 """
 _QUOTA_HISTORY_RETENTION = 10000
+
+_HEARTBEAT_RETRIES_SQL = """
+CREATE TABLE IF NOT EXISTS heartbeat_retries (
+    task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+    interrupted_attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id),
+    checkout_signature TEXT NOT NULL,
+    retry_session_id TEXT REFERENCES sessions(session_id)
+)
+"""
+# A process initialized on schema 7 can still issue its original SQL after migration.
+_HEARTBEAT_RETRY_REBIND_SQL = """
+CREATE TRIGGER IF NOT EXISTS heartbeat_retry_rebind_requires_claim
+BEFORE UPDATE OF session_id ON tasks
+WHEN NEW.session_id IS NOT OLD.session_id AND EXISTS (
+    SELECT 1 FROM heartbeat_retries r WHERE r.task_id = NEW.task_id
+    AND r.retry_session_id IS NOT NEW.session_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Heartbeat retry rebind requires a session claim');
+END
+"""
+_HEARTBEAT_RETRY_ATTEMPT_SQL = """
+CREATE TRIGGER IF NOT EXISTS heartbeat_retry_attempt_requires_claim
+BEFORE INSERT ON attempts
+WHEN EXISTS (
+    SELECT 1 FROM heartbeat_retries r WHERE r.task_id = NEW.task_id
+    AND (r.retry_session_id IS NOT NEW.session_id OR EXISTS (
+        SELECT 1 FROM attempts a WHERE a.task_id = NEW.task_id AND a.session_id = NEW.session_id
+    ))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Heartbeat retry requires an unused session claim');
+END
+"""
+_HEARTBEAT_RETRY_LAUNCH_SQL = """
+CREATE TRIGGER IF NOT EXISTS heartbeat_retry_launch_requires_claim
+BEFORE UPDATE OF launch_authorized ON attempts
+WHEN NEW.launch_authorized = 1 AND OLD.launch_authorized = 0 AND EXISTS (
+    SELECT 1 FROM heartbeat_retries r WHERE r.task_id = NEW.task_id
+    AND (r.retry_session_id IS NOT NEW.session_id OR EXISTS (
+        SELECT 1 FROM attempts a WHERE a.task_id = NEW.task_id AND a.launch_authorized = 1
+        AND a.attempt_id NOT IN (r.interrupted_attempt_id, NEW.attempt_id)
+    ))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Heartbeat retry launch requires an unused session claim');
+END
+"""
 
 SCHEMA_SQL = """
 
@@ -756,7 +807,6 @@ class StateStore:
             if version == SCHEMA_VERSION:
                 if not self._read_only and not self._has_attempt_attribution(conn):
                     conn.execute(_ATTEMPT_ATTRIBUTION_SQL)
-                # Backward-compatible addition for databases already on schema 7.
                 if not self._read_only and not conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_continuity_receipts_key'"
                 ).fetchone():
@@ -769,9 +819,13 @@ class StateStore:
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
+                    if not has_campaign_schema(conn):
+                        with self.transaction() as tx:
+                            ensure_campaign_schema(tx)
                 return
-            # The preceding schema has all the required read fields except the opt-in, which defaults off.
-            if self._immutable and version == 6:
+            # Schema 7 remains readable before a writer installs the retry guards.
+            # Immutable readers also support schema 6, where the opt-in defaults off.
+            if (self._read_only and version == 7) or (self._immutable and version == 6):
                 return
             if version > SCHEMA_VERSION:
                 raise StoreError("State database was created by a newer version of Oksoko")
@@ -794,6 +848,7 @@ class StateStore:
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
+                    ensure_campaign_schema(conn)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -852,6 +907,11 @@ class StateStore:
                 conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                 self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                 self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
+                conn.execute(_HEARTBEAT_RETRIES_SQL)
+                conn.execute(_HEARTBEAT_RETRY_REBIND_SQL)
+                conn.execute(_HEARTBEAT_RETRY_ATTEMPT_SQL)
+                conn.execute(_HEARTBEAT_RETRY_LAUNCH_SQL)
+                ensure_campaign_schema(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -941,6 +1001,13 @@ class StateStore:
                 if time.monotonic() >= deadline:
                     raise
                 delay = min(delay * 2, SQLITE_RETRY_BACKOFF_MAX_S)
+
+    @contextmanager
+    def read_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Hold one consistent SQLite snapshot without acquiring a writer lock."""
+        with closing(self._connect()) as conn:
+            conn.execute("BEGIN")
+            yield conn
 
     @contextmanager
     def transaction(self, *, busy_timeout_ms: int | None = None) -> Iterator[sqlite3.Connection]:
@@ -1214,7 +1281,7 @@ class StateStore:
         project_id: str,
         director_session_id: str,
         fencing_token: int | None,
-    ) -> tuple[dict[str, Any], dict[str, str]]:
+    ) -> tuple[dict[str, RecoveredSpool], dict[str, str]]:
         """Inspect durable spool receipts outside the SQLite write lock (TD-05)."""
         from oksoko.attempt_spool import inspect_attempt_spool
 
@@ -1229,7 +1296,7 @@ class StateStore:
             f"WHERE session_id IN ({placeholders}) AND status = 'running' AND launch_authorized = 1",
             tuple(session_ids),
         ).fetchall()
-        recovered: dict[str, Any] = {}
+        recovered: dict[str, RecoveredSpool] = {}
         diagnostics: dict[str, str] = {}
         for row in rows:
             inspection = inspect_attempt_spool(
@@ -1246,6 +1313,28 @@ class StateStore:
                 diagnostics[row["attempt_id"]] = f"{inspection.status}:{inspection.reason or ''}"
         return recovered, diagnostics
 
+    def _record_recovered_spool_tx(
+        self, tx: sqlite3.Connection, project_id: str, session_id: str, task_id: str,
+        receipt: RecoveredSpool, now: str, reason: str, *, interrupted: bool = False,
+        result_output: str | None = None,
+    ) -> None:
+        tx.execute(
+            """UPDATE attempts SET status = ?, error_kind = 'process_error', error_message = ?,
+               finished_at = ?, exit_receipt_sha256 = ?, recovered_output = ?,
+               output_summary = COALESCE(?, output_summary)
+               WHERE attempt_id = ? AND status = 'running'""",
+            ("interrupted" if interrupted else "recovered",
+             f"Recovered orphaned attempt output (exit={receipt.returncode}) {reason}", receipt.finished_at or now,
+             receipt.receipt_sha256, receipt.redacted_stdout, result_output, receipt.attempt_id),
+        )
+        self.append_event(
+            "recovery.orphan_output_recovered", "oksoko.core",
+            {"attempt_id": receipt.attempt_id, "task_id": task_id, "returncode": receipt.returncode,
+             "receipt_sha256": receipt.receipt_sha256, "stdout_bytes": receipt.stdout_bytes,
+             "stderr_bytes": receipt.stderr_bytes},
+            project_id=project_id, session_id=session_id, task_id=task_id, conn=tx,
+        )
+
     def _reclaim_session_orphans_tx(
         self,
         tx: sqlite3.Connection,
@@ -1255,7 +1344,7 @@ class StateStore:
         reason: str,
         *,
         verify_only: bool = False,
-        recovered_spools: dict[str, Any] | None = None,
+        recovered_spools: dict[str, RecoveredSpool] | None = None,
     ) -> list[str]:
         """Atomically close dead director + child worker sessions, open attempts, and running tasks."""
         # Collect director session + any child worker sessions
@@ -1288,7 +1377,7 @@ class StateStore:
         )
 
         # Apply any verified durable spool recoveries (fail-closed: tasks still enter NEEDS_REVIEW).
-        recovered_by_task: dict[str, Any] = {}
+        recovered_by_task: dict[str, RecoveredSpool] = {}
         if recovered_spools:
             running_attempts = tx.execute(
                 f"SELECT attempt_id, task_id FROM attempts "
@@ -1299,35 +1388,9 @@ class StateStore:
                 rec = recovered_spools.get(att["attempt_id"])
                 if rec is None:
                     continue
-                tx.execute(
-                    "UPDATE attempts SET status = 'recovered', error_kind = 'process_error', "
-                    "error_message = ?, finished_at = ?, exit_receipt_sha256 = ?, recovered_output = ? "
-                    "WHERE attempt_id = ? AND status = 'running'",
-                    (
-                        f"Recovered orphaned attempt output (exit={rec.returncode}) after stale lease ({reason})",
-                        rec.finished_at or now,
-                        rec.receipt_sha256,
-                        rec.redacted_stdout,
-                        att["attempt_id"],
-                    ),
-                )
+                self._record_recovered_spool_tx(tx, project_id, director_session_id, att["task_id"], rec, now,
+                                                f"after stale lease ({reason})")
                 recovered_by_task[att["task_id"]] = rec
-                self.append_event(
-                    "recovery.orphan_output_recovered",
-                    "oksoko.core",
-                    {
-                        "attempt_id": att["attempt_id"],
-                        "task_id": att["task_id"],
-                        "returncode": rec.returncode,
-                        "receipt_sha256": rec.receipt_sha256,
-                        "stdout_bytes": rec.stdout_bytes,
-                        "stderr_bytes": rec.stderr_bytes,
-                    },
-                    project_id=project_id,
-                    session_id=director_session_id,
-                    task_id=att["task_id"],
-                    conn=tx,
-                )
 
         # Close any remaining still-running attempts belonging to those sessions
         tx.execute(
@@ -1406,6 +1469,7 @@ class StateStore:
                 "SELECT 1 FROM attempts WHERE task_id = ? AND launch_authorized = 1 AND status = 'running'",
                 (task["task_id"],),
             ).fetchone()
+            or tx.execute("SELECT 1 FROM heartbeat_retries WHERE task_id = ?", (task["task_id"],)).fetchone()
             or task["worktree_path"] is not None or task["has_external_side_effects"]
             or (task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value and not task["idempotent"])
             or self._quota_result_recorded_tx(tx, task["task_id"])
@@ -1644,7 +1708,9 @@ class StateStore:
                 raise LeaseConflictError("Cannot rule out an existing active lease for the project directory")
         return aliases
 
-    def _verify_project_identity_tx(self, tx: sqlite3.Connection, project_id: str, *, record: bool = True) -> None:
+    def _verify_project_identity_tx(
+        self, tx: sqlite3.Connection, project_id: str, *, record: bool = True,
+    ) -> tuple[Path, str]:
         row = tx.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
         if row is None:
             raise StoreError("Project does not exist")
@@ -1656,6 +1722,7 @@ class StateStore:
             raise ProjectIdentityError("Registered project directory identity has changed")
         if record and row["directory_identity"] is None:
             tx.execute("UPDATE projects SET directory_identity = ? WHERE project_id = ?", (identity, project_id))
+        return path, identity
 
     @staticmethod
     def _single_project_alias(rows: list[sqlite3.Row]) -> sqlite3.Row | None:
@@ -2449,6 +2516,8 @@ class StateStore:
                 ).fetchone()
                 if not t_row or t_row["session_id"] != old_session_id or t_row["role"] != Role.DIRECTOR.value:
                     raise FencingTokenError("Transfer requires a director task owned by the previous lease")
+                if tx.execute("SELECT 1 FROM heartbeat_retries WHERE task_id = ?", (rebind_task_id,)).fetchone():
+                    raise FencingTokenError("Heartbeat retry cannot transfer to another lease")
                 self._check_task_not_canceled_tx(tx, t_row)
                 _validate_task_transition(t_row, TaskStatus.PENDING)
                 new_retry = int(t_row["retry_count"]) + (1 if rebind_increment_retry else 0)
@@ -2506,11 +2575,15 @@ class StateStore:
         finally:
             conn.close()
 
-    def release_session(self, session_id: str, status: str = "completed") -> None:
+    def release_session(
+        self, session_id: str, status: str = "completed", *, heartbeat: HeartbeatInterruption | None = None,
+    ) -> None:
         session = self.get_session(session_id)
         if session is None or session.status != "active":
             return
         with self._startup_lock(session.project_id):
+            receipt = None
+            clean_checkout = False
             conn = self._connect()
             try:
                 # Fence-check the session before sending signals. The writer
@@ -2521,11 +2594,116 @@ class StateStore:
                 sess = self._verify_execution_session_tx(conn, session_id)
                 lease = self._project_lease_row(conn, sess["project_id"])
                 self._stop_session_groups(conn, session_id, workers_only=lease["provider"] == SHARED_READ_DIRECTOR)
+                if heartbeat is not None:
+                    spools, _ = self._inspect_orphan_spools(conn, session.project_id, session_id, sess["fencing_token"])
+                    receipt = spools.get(heartbeat.attempt_id)
+                    if (heartbeat.reason == HeartbeatLoss.CONTENTION_EXHAUSTED and heartbeat.checkout_signature
+                            and heartbeat.result_output is None
+                            and receipt is not None and receipt.interrupted_by_signal):
+                        root = conn.execute("SELECT canonical_path FROM projects WHERE project_id = ?",
+                                            (session.project_id,)).fetchone()[0]
+                        clean_checkout = clean_checkout_signature(Path(root)) == heartbeat.checkout_signature
             finally:
                 conn.close()
-            self._release_stopped_session(session_id, status)
+            self._release_stopped_session(session_id, status, heartbeat, receipt, clean_checkout)
 
-    def _release_stopped_session(self, session_id: str, status: str) -> None:
+    def _settle_heartbeat_loss_tx(
+        self, tx: sqlite3.Connection, session: sqlite3.Row, heartbeat: HeartbeatInterruption,
+        receipt: RecoveredSpool | None, clean_checkout: bool, now: str,
+    ) -> None:
+        attempt = tx.execute(
+            "SELECT * FROM attempts WHERE attempt_id = ? AND session_id = ?",
+            (heartbeat.attempt_id, session["session_id"]),
+        ).fetchone()
+        if not attempt:
+            return
+        task = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (attempt["task_id"],)).fetchone()
+        if (not task or task["session_id"] != session["session_id"] or task["status"] != TaskStatus.RUNNING.value
+                or attempt["provider"] != task["assigned_provider"]):
+            return
+
+        # A committed success is stronger evidence than an exit receipt. A plain
+        # process exit cannot establish provider-level completion or verify delivery.
+        if attempt["status"] == "succeeded" and self._verified_attempt_tx(tx, task["task_id"]):
+            if not task["cancel_requested"] and task["mode"] == Mode.SOLO.value and not task["worktree_path"]:
+                tx.execute(
+                    """UPDATE tasks SET status = 'succeeded', result_summary = ?, error_kind = 'none',
+                       error_message = NULL, updated_at = ? WHERE task_id = ?""",
+                    (attempt["output_summary"], now, task["task_id"]),
+                )
+            return
+        if attempt["status"] != "running":
+            return
+
+        result_output = sanitize_persisted_text(heartbeat.result_output)
+        spec = self._decode_execution_spec(task["execution_spec_json"])
+        retry = bool(
+            heartbeat.reason == HeartbeatLoss.CONTENTION_EXHAUSTED and heartbeat.adapter_interrupted
+            and result_output is None
+            and heartbeat.checkout_signature
+            and clean_checkout and receipt is not None and receipt.interrupted_by_signal
+            and attempt["launch_authorized"] == attempt["launch_acknowledged"] == 1
+            and attempt["pid"] and attempt["pgid"] == attempt["pid"] and attempt["process_start_id"]
+            and compare_process_identity(attempt["process_start_id"], attempt["process_start_id"])
+                is ProcessIdentity.MATCH
+            and not get_platform().is_process_group_alive(attempt["pgid"])
+            and task["role"] == Role.DIRECTOR.value and task["mode"] == Mode.SOLO.value
+            and not task["cancel_requested"] and not task["has_external_side_effects"]
+            and task["worktree_path"] is None and task["deliverable_path"] is None
+            and spec and type(spec.get("version")) is int and spec["version"] == 1
+            and spec.get("has_external_side_effects") is False and spec.get("subtasks") == []
+            and spec.get("working_dir") == task["working_dir"] and not spec.get("source_project_id")
+            and (task["permission_scope"] == PermissionScope.READ_ONLY.value
+                 or (task["permission_scope"] == PermissionScope.WORKSPACE_WRITE.value
+                     and task["idempotent"] == 1 and spec.get("idempotent") is True))
+            and not tx.execute("SELECT 1 FROM heartbeat_retries WHERE task_id = ?", (task["task_id"],)).fetchone()
+            and not tx.execute(
+                """SELECT 1 FROM attempts WHERE task_id = ? AND attempt_id != ?
+                   AND (launch_authorized = 1 OR status = 'canceled') LIMIT 1""",
+                (task["task_id"], attempt["attempt_id"]),
+            ).fetchone()
+        )
+        if receipt is not None and (result_output is not None or not task["cancel_requested"]):
+            self._record_recovered_spool_tx(
+                tx, task["project_id"], session["session_id"], task["task_id"], receipt, now,
+                "after heartbeat loss", interrupted=retry, result_output=result_output,
+            )
+        elif result_output is not None:
+            tx.execute(
+                """UPDATE attempts SET status = 'recovered', error_kind = 'process_error', error_message = ?,
+                   output_summary = ?, recovered_output = ?, finished_at = ? WHERE attempt_id = ?""",
+                ("Recovered provider output after heartbeat loss", result_output, result_output, now,
+                 attempt["attempt_id"]),
+            )
+        if retry:
+            self._verify_project_identity_tx(tx, task["project_id"])
+            tx.execute(
+                "INSERT INTO heartbeat_retries (task_id, interrupted_attempt_id, checkout_signature) VALUES (?, ?, ?)",
+                (task["task_id"], attempt["attempt_id"], heartbeat.checkout_signature),
+            )
+            tx.execute(
+                """UPDATE tasks SET status = 'pending', error_kind = 'process_error', error_message = ?,
+                   next_retry_at = NULL, updated_at = ? WHERE task_id = ?""",
+                ("Execution stopped after heartbeat loss. One retry is available on resume.", now, task["task_id"]),
+            )
+        elif (receipt is not None or result_output is not None) and not task["cancel_requested"]:
+            tx.execute(
+                """UPDATE tasks SET status = 'needs_review', error_kind = 'process_error', error_message = ?,
+                   result_summary = COALESCE(NULLIF(result_summary, ''), NULLIF(?, ''), ?),
+                   updated_at = ? WHERE task_id = ?""",
+                ("Recovered attempt output after heartbeat loss. Operator review required.",
+                 result_output, receipt.redacted_stdout if receipt else None, now, task["task_id"]),
+            )
+        self.append_event(
+            "recovery.heartbeat_loss", "oksoko.core",
+            {"attempt_id": attempt["attempt_id"], "reason": heartbeat.reason.value, "retry_queued": retry},
+            project_id=task["project_id"], session_id=session["session_id"], task_id=task["task_id"], conn=tx,
+        )
+
+    def _release_stopped_session(
+        self, session_id: str, status: str, heartbeat: HeartbeatInterruption | None = None,
+        receipt: RecoveredSpool | None = None, clean_checkout: bool = False,
+    ) -> None:
         now = utc_now_iso()
         with self.transaction() as tx:
             sess = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
@@ -2541,6 +2719,8 @@ class StateStore:
             ).fetchall()
             session_ids = [session_id, *(child["session_id"] for child in children)]
             self._stop_session_attempts_tx(tx, session_ids, verify_only=True)
+            if heartbeat is not None:
+                self._settle_heartbeat_loss_tx(tx, sess, heartbeat, receipt, clean_checkout, now)
             for active_id in session_ids:
                 if active_id != session_id:
                     tx.execute(
@@ -2568,6 +2748,8 @@ class StateStore:
                     self._uncertain_launch_tx(tx, open_task["task_id"])
                     or self._verified_attempt_tx(tx, open_task["task_id"])
                     or self._quota_result_recorded_tx(tx, open_task["task_id"])
+                    or tx.execute("SELECT 1 FROM heartbeat_retries WHERE task_id = ?",
+                                  (open_task["task_id"],)).fetchone() is not None
                     or open_task["worktree_path"] is not None
                     or (
                         had_attempt
@@ -3489,6 +3671,7 @@ class StateStore:
         deliverable_manifest_sha256: str | None = None,
         delivery_proof: dict[str, Any] | None = None,
         retained_checkout: bool = False,
+        heartbeat_checkout_signature: str | None = None,
         expected_session_id: str | None = None,
         expected_fencing_token: int | None = None,
     ) -> TaskRecord:
@@ -3515,12 +3698,41 @@ class StateStore:
                 raise FencingTokenError("Task transition targets another execution session")
             current = TaskStatus(row["status"])
             if session_id and session_id != row["session_id"]:
-                previous = tx.execute("SELECT status FROM sessions WHERE session_id = ?",
+                previous = tx.execute("SELECT status, fencing_token FROM sessions WHERE session_id = ?",
                                       (row["session_id"],)).fetchone()
                 if (previous and previous["status"] == "active") or current not in (
                     TaskStatus.PENDING, TaskStatus.PAUSED_QUOTA, TaskStatus.BLOCKED,
                 ):
                     raise FencingTokenError("Task cannot be rebound from its current execution")
+                recovery = tx.execute(
+                    "SELECT * FROM heartbeat_retries WHERE task_id = ?", (task_id,),
+                ).fetchone()
+                if recovery is not None:
+                    self._check_task_not_canceled_tx(tx, row)
+                    interrupted = tx.execute(
+                        "SELECT session_id, status FROM attempts WHERE attempt_id = ? AND task_id = ?",
+                        (recovery["interrupted_attempt_id"], task_id),
+                    ).fetchone()
+                    if (current != TaskStatus.PENDING or new_status != TaskStatus.PENDING
+                            or recovery["retry_session_id"] is not None or previous is None
+                            or execution["fencing_token"] <= previous["fencing_token"] or interrupted is None
+                            or interrupted["session_id"] != row["session_id"] or interrupted["status"] != "interrupted"):
+                        raise FencingTokenError("Heartbeat retry requires a fresh director lease")
+                    if heartbeat_checkout_signature != recovery["checkout_signature"]:
+                        tx.execute(
+                            """UPDATE tasks SET status = 'needs_review', error_kind = 'process_error',
+                               error_message = ?, updated_at = ? WHERE task_id = ?""",
+                            ("Checkout changed or could not be verified before heartbeat retry.", now, task_id),
+                        )
+                        reviewed = tx.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
+                        return self._row_to_task(reviewed)
+                    tx.execute("UPDATE heartbeat_retries SET retry_session_id = ? WHERE task_id = ?",
+                               (session_id, task_id))
+                    new_status = TaskStatus.RUNNING
+                    self.append_event(
+                        "recovery.heartbeat_retry_claimed", "oksoko.core", {"attempt_id": recovery["interrupted_attempt_id"]},
+                        project_id=row["project_id"], session_id=session_id, task_id=task_id, conn=tx,
+                    )
             # A concurrent cancel may have finalized the attempt before the
             # fenced executor could report that its checkout was changed.
             retained_review = (
@@ -4265,6 +4477,16 @@ class StateStore:
             after = rows[-1]["queue_position"]
             yield from (self._row_to_task(row) for row in rows)
 
+    def has_heartbeat_retry(self, task_id: str) -> bool:
+        with closing(self._connect()) as conn:
+            if self._read_only and conn.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'heartbeat_retries'",
+            ).fetchone() is None:
+                return False
+            return conn.execute(
+                "SELECT 1 FROM heartbeat_retries WHERE task_id = ?", (task_id,),
+            ).fetchone() is not None
+
     def count_active_tasks_by_provider(self) -> dict[str, int]:
         conn = self._connect()
         try:
@@ -4301,6 +4523,13 @@ class StateStore:
             self._check_task_not_canceled_tx(tx, task)
             if provider != task["assigned_provider"]:
                 raise FencingTokenError("Attempt provider does not match the assigned task")
+            recovery = tx.execute(
+                "SELECT retry_session_id FROM heartbeat_retries WHERE task_id = ?", (task_id,),
+            ).fetchone()
+            if recovery is not None and (recovery["retry_session_id"] != session_id or tx.execute(
+                "SELECT 1 FROM attempts WHERE task_id = ? AND session_id = ? LIMIT 1", (task_id, session_id),
+            ).fetchone()):
+                raise FencingTokenError("Heartbeat retry cannot dispatch more than once")
             if tx.execute(
                 "SELECT 1 FROM attempts WHERE session_id = ? AND status = 'running'", (session_id,),
             ).fetchone():
@@ -4454,6 +4683,7 @@ class StateStore:
         *, admission_lock: AbstractContextManager[None] | None = None,
         pre_commit_check: Callable[[], None] | None = None,
         in_process: bool = False,
+        hold_policy_through_launch: bool = False,
     ) -> None:
         """Durably admit a launch before invoking the callback that starts it."""
         with closing(self._connect()) as conn:
@@ -4473,6 +4703,11 @@ class StateStore:
             # Acquire all project locks before taking the global policy or SQLite writer lock.
             for locked_id in sorted(project_ids):
                 locks.enter_context(self._startup_lock(locked_id))
+            # A bound council registration must remain stable through the startup gate.
+            # Keep the project -> policy -> transaction order. Commit before gate release.
+            if hold_policy_through_launch and admission_lock is not None:
+                locks.enter_context(admission_lock)
+                admission_lock = None
             with (admission_lock if admission_lock is not None else nullcontext()), self.transaction() as tx:
                 attempt = tx.execute("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,)).fetchone()
                 if not attempt or attempt["status"] != "running" or attempt["launch_authorized"]:
@@ -4492,7 +4727,13 @@ class StateStore:
                     raise FencingTokenError("Source project authorization changed")
                 project = tx.execute("SELECT * FROM projects WHERE project_id = ?",
                                      (task["project_id"],)).fetchone()
-                self._verify_project_identity_tx(tx, task["project_id"])
+                checkout, _ = self._verify_project_identity_tx(tx, project_id)
+                recovery = tx.execute(
+                    "SELECT retry_session_id, checkout_signature FROM heartbeat_retries WHERE task_id = ?",
+                    (task["task_id"],),
+                ).fetchone()
+                if recovery is not None and recovery["retry_session_id"] != attempt["session_id"]:
+                    raise FencingTokenError("Heartbeat retry launch requires a session claim")
                 snapshots = self.list_quota_snapshots(conn=tx)
                 current = self._row_to_project(project)
                 admit(snapshots, current)
@@ -4503,6 +4744,8 @@ class StateStore:
                     admit(snapshots, self._row_to_project(source))
                 if pre_commit_check is not None:
                     pre_commit_check()
+                if recovery is not None and clean_checkout_signature(checkout) != recovery["checkout_signature"]:
+                    raise TaskAdmissionError("Checkout changed or could not be verified before heartbeat retry.")
                 tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
                 if task["mode"] == Mode.TEAM.value or task["parent_task_id"] is not None:
                     tx.execute(
@@ -4782,13 +5025,28 @@ class StateStore:
                     params.append(value)
             where = " WHERE " + " AND ".join(clauses) if clauses else ""
             rows = conn.execute(
-                "SELECT * FROM quota_history" + where + " ORDER BY started_at DESC, attempt_id LIMIT ?",
+                """SELECT q.*, t.project_id, a.model AS requested_model, attr.report AS attribution_json
+                   FROM (SELECT * FROM quota_history""" + where + """
+                         ORDER BY started_at DESC, attempt_id LIMIT ?) q
+                   LEFT JOIN tasks t ON t.task_id = q.task_id
+                   LEFT JOIN attempts a ON a.attempt_id = q.attempt_id AND a.task_id = q.task_id
+                   LEFT JOIN attempt_attribution attr ON attr.attempt_id = a.attempt_id
+                   ORDER BY q.started_at DESC, q.attempt_id""",
                 (*params, limit),
             ).fetchall()
         from oksoko.quota_history import compare_snapshots
         result = []
         for row in rows:
             item = dict(row)
+            raw_report = item.pop("attribution_json")
+            try:
+                attribution = json.loads(raw_report) if raw_report else {}
+            except (ValueError, TypeError):
+                attribution = {}
+            runtime = attribution.get("model") if isinstance(attribution, dict) else None
+            requested = item.pop("requested_model")
+            model = runtime if isinstance(runtime, str) and runtime.strip() else requested
+            item["attempt_model"] = sanitize_persisted_text(model, 240) if isinstance(model, str) else None
             for name in ("before_json", "after_json"):
                 raw = item.pop(name)
                 item[name.removesuffix("_json")] = json.loads(raw) if raw else None

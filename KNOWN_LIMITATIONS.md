@@ -25,6 +25,10 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.6 verification scope
+
+OpenCode 2.5.1 workers require Linux, trusted system Bubblewrap, usable user namespaces and local sockets. The filesystem sandbox shares the host network, including loopback. Protect local services with authentication. A local model fixture verified the real CLI in read-only and write modes. Live free inference after the provider limit remains unverified. Claude quota was measured in an isolated interactive session. Browser sign-in with a fresh Claude code still needs a field retest. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-from-v075) before opening schema 7 state.
+
 ## v0.7.5 verification scope
 
 - **Claude quota input.** `oksoko claude-statusline` accepts `utilization` as a fallback for `used_percentage`, timezone-aware ISO 8601 `resets_at` values, and independent window parsing. Naive timestamps, absurd timestamps, and malformed windows are ignored without discarding a valid sibling window.

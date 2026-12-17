@@ -126,19 +126,21 @@ function signIn(ctx, kind, profile, start = async () => profile, name = agentLab
   const error = errorBox();
   const status = h("p", {role: "status"}, t("signInWaiting"));
   const connection = h("div", {class: "stack tight"});
-  const code = h("input", {required: true, maxlength: "512", autocomplete: "off", spellcheck: "false"});
+  // Preserve long pastes so the server rejects them before consuming a one-shot code.
+  const code = h("input", {required: true, autocomplete: "off", spellcheck: "false"});
   let submitted = false;
+  const codeError = errorBox();
   const submit = copper(t("submitCode"), null, {type: "submit"});
   const form = h("form", {class: "stack tight", hidden: true, onsubmit: event => {
     event.preventDefault();
-    void run(submit, error, async () => {
+    void run(submit, codeError, async () => {
       const flow = await post(flowPath + "/code", {code: code.value.trim()});
       submitted = true;
       showFlow(flow);
       code.value = "";
       if (!pending) void ctx.refresh();
     });
-  }}, field(t("deviceCode"), code), submit);
+  }}, field(t("deviceCode"), code), submit, codeError);
   const cancel = button(t("cancel"), () => void run(cancel, error, async () => {
     if (flowPath && pending) await remove(flowPath);
     pending = false;

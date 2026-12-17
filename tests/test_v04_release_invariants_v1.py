@@ -23,7 +23,7 @@ from oksoko.conversation import ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.mcp_server import TOOLS_SPEC
 from oksoko.models import Availability, Mode, PermissionScope, QuotaSnapshot, QuotaWindow, TaskStatus
-from oksoko.store import StateStore, StoreError
+from oksoko.store import SCHEMA_VERSION, StateStore, StoreError
 from oksoko.work import WorkService
 
 
@@ -469,7 +469,7 @@ class SchemaReleaseInvariants(unittest.TestCase):
             db.commit()
         return path
 
-    def test_schema_2_5_and_6_migrate_to_7_preserving_existing_records(self):
+    def test_schema_2_5_and_6_migrate_preserving_existing_records(self):
         tables = ("projects", "tasks", "sessions", "attempts", "leases", "checkpoints", "events", "quota_snapshots")
         for version in (2, 5, 6):
             with self.subTest(version=version):
@@ -482,7 +482,7 @@ class SchemaReleaseInvariants(unittest.TestCase):
                         self.assertTrue(rows, table)
                         originals[table] = (fields, rows)
                     StateStore(path)
-                    self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+                    self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,))
                     self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
                     self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
                     for table, (fields, rows) in originals.items():
@@ -493,11 +493,11 @@ class SchemaReleaseInvariants(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT model, effort FROM attempts").fetchone(), expected)
                 self.assertEqual(len(StateStore(path, immutable=True).list_tasks()), 2)
 
-    def test_schema_8_is_refused_without_writing_or_downgrading(self):
+    def test_future_schema_is_refused_without_writing_or_downgrading(self):
         path = self.legacy_database(6)
         StateStore(path)
         with closing(sqlite3.connect(path)) as db:
-            db.execute("PRAGMA user_version = 8")
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         before = path.read_bytes()
         for options in ({}, {"read_only": True}, {"immutable": True}):
             with self.subTest(options=options):

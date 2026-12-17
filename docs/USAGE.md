@@ -1,6 +1,6 @@
 # Oksoko Usage Guide
 
-## Checking results in v0.7.5
+## Checking results in v0.7.6
 
 ```bash
 oksoko task-status TASK_ID
@@ -371,6 +371,134 @@ After manual handover, the next automatic dispatch uses the current quota policy
 | **Delivered to successor director prompt** | The right project/task/attempt checkpoint with checkpoint ID provenance and dedicated per-section budgets for all checkpoint fields, plus remaining budget for human notes (without duplicating `summary`). Manual `oksoko handover` does not shadow a richer working checkpoint. | Truncated sections are explicitly marked. Unrelated tasks, other projects, and intentionally deleted memory are excluded. |
 | **MCP `oksoko_read_memory`** | Full un-truncated memory for the bound project: merged `devam_md` + `sha256` for development workspaces, or structured `checkpoint` dict (+ empty `devam_md`) for non-development workspaces. | Read-only by default. Writable `oksoko_checkpoint` accepts optional `failed_attempts` and `open_issues`, but never accepts agent-claimed `test_evidence`. |
 
+### Multi-project campaign handover
+
+`oksoko campaign` records a shared work charter, a coordinator lease, and an
+append-only journal in local Oksoko state. Register the projects first and
+use their exact project IDs. The charter pins each registered directory's
+identity and records a full Git base SHA and branch for that project. Git pins
+are operator-supplied references with format validation. Campaign operations
+leave Git state untouched.
+
+Save a UTF-8 JSON charter with the following shape. Replace the example IDs,
+profiles, and Git references with your registered projects and intended pins.
+
+```json
+{
+  "goal": "Prepare the compatible application and documentation release",
+  "scope": "Coordinate and review the two projects",
+  "acceptance": ["Run the focused offline tests", "Record the independent audit"],
+  "authority": {
+    "coordinators": ["codex", "claude"],
+    "max_scope": "read_only",
+    "allow_quota_takeover": false
+  },
+  "projects": [
+    {"project_id": "app-0123456789ab", "base_sha": "1111111111111111111111111111111111111111", "branch": "development"},
+    {"project_id": "docs-0123456789ab", "base_sha": "2222222222222222222222222222222222222222", "branch": "development"}
+  ]
+}
+```
+
+The profiles must be allowed by every project at creation. The current and
+successor profiles are checked against current project settings before their
+respective writes. `max_scope` defaults to `read_only` and limits which
+existing tasks can be attached. Campaign ownership grants access to campaign
+records only. Existing Oksoko task admission and project leases govern work.
+The CLI is a trusted local operator interface. Coordinator IDs and fences are
+visible in campaign output. Owner writes also require the private proof file
+for the current holder. Keep proof files in a private directory outside
+working copies and give each incoming holder its own file. On POSIX the CLI
+creates files with mode `0600` in a directory owned by the current user with no
+group or other access. `--holder-file` takes the path. The CLI stores only a
+digest in the state database and keeps the proof out of its output. Managed
+workers cannot use the campaign control commands.
+
+```bash
+mkdir -m 700 "$HOME/.campaign-holders"
+holder_a="$HOME/.campaign-holders/release-a"
+holder_b="$HOME/.campaign-holders/release-b"
+oksoko campaign create release --charter charter.json --owner director-a --profile codex \
+  --holder-file "$holder_a"
+oksoko campaign show release
+oksoko campaign renew release --owner director-a --fence 1 --holder-file "$holder_a"
+oksoko campaign checkpoint release --owner director-a --fence 1 \
+  --holder-file "$holder_a" \
+  --kind worker --project-id app-0123456789ab --task-id "$task_id" --summary 'Review already assigned'
+oksoko campaign checkpoint release --owner director-a --fence 1 \
+  --holder-file "$holder_a" \
+  --kind test --project-id app-0123456789ab --summary 'Focused offline tests passed'
+oksoko campaign reconcile release --owner director-a --fence 1 --holder-file "$holder_a"
+```
+
+Use `decision`, `test`, and `audit` checkpoints to record rationale, test
+results, and review findings. A `candidate` checkpoint requires `--project-id`
+and `--candidate-sha`. Repeat `--evidence SEQUENCE` to reference relevant test
+or audit entries from the same charter version. A candidate is a proposal for
+review. Use `show --after SEQUENCE` to page through the journal. Global
+`--project PATH`, when supplied, requires that the selected registry entry
+belongs to the campaign.
+
+Reconciliation observes tasks explicitly attached through a `worker`
+checkpoint. It records task status, worker report references, launch and
+completion flags, and verified exit receipt metadata. Completion depends on
+verified task state in SQLite. A spool receipt alone supplies process exit
+evidence. Missing, mismatched, or unbound receipts are visible as diagnostics.
+Use existing task commands to review and act on execution state.
+
+For a manual transfer, the successor first creates a private proof file.
+They give its `successor_proof_digest` to the current holder over a trusted
+channel and retain the file for takeover. The current holder nominates the
+exact successor, profile, and digest. Use the returned journal `sequence` as
+the offer. The offer expires with the current lease. A later nomination,
+withdrawal, or charter revision also invalidates it. Reissue offers created
+before successor proof binding was introduced.
+
+```bash
+oksoko campaign prepare-holder --holder-file "$holder_b"
+oksoko campaign nominate release --owner director-a --fence 1 \
+  --holder-file "$holder_a" --successor-proof-digest "$digest" \
+  --target director-b --profile claude --mode manual --reason 'Shift handover' --confirm
+oksoko campaign check-takeover release --owner director-a --fence 1 \
+  --target director-b --profile claude --mode manual --offer "$offer"
+oksoko campaign takeover release --owner director-a --fence 1 \
+  --holder-file "$holder_b" \
+  --target director-b --profile claude --mode manual --offer "$offer" --reason 'Accepted' --confirm
+```
+
+Quota takeover uses the same flow with `--mode quota`. It requires charter
+opt-in, enabled quota failover across the campaign, an enabled target
+registration, and fresh observations bound to both current profiles. It
+requires quota pressure on the source and capacity above each project's
+thresholds on a distinct account and canonical quota pool. Claude readings
+must identify the provider account through a verified account ID. An active
+status-line exhaustion lasts until its window resets or the evidence expires.
+With file-backed named profiles, refresh the cached observations after changing
+the global configuration because the cached measurements carry no auth-root
+identity. Oksoko resolves file-backed registrations and quota policy from the
+same current configuration snapshot and rechecks them with cached evidence
+inside the takeover transaction. A removed profile is ineligible immediately.
+`check-takeover` previews eligibility without proof. A successful takeover verifies the prepared
+proof, advances the fence, binds the new holder and saves reconciliation
+evidence in one transaction. If task evidence changes while its spool is being
+read, retry to collect a fresh observation.
+
+After a crash, use `show` to recover the last committed owner and fence. Once
+the lease expires, an operator can check and confirm `--mode recovery` with
+those values and an allowed successor profile. Recovery can reuse the same
+logical coordinator ID. It takes no offer. The lease defaults to 15 minutes
+and can be renewed while live. Recovery clears any outstanding offer. Use
+recovery after expiry if the old proof file was lost or the campaign predates
+holder proofs. `create`, `prepare-holder`, and `takeover --mode recovery` each
+require a new proof file path. Manual and quota takeovers use the existing
+prepared file. If a command fails after creating its file, confirm ownership
+with `show` before removing an unused file or retrying with a fresh path. Use
+the new fence and holder file for subsequent writes.
+`revise --charter FILE --confirm` appends a new charter version and advances
+the fence for the current holder. Revisions keep project
+pins fixed and can narrow authority. Start a separate campaign for different
+project pins or broader authority.
+
 ### Project Guardian
 
 Enable local oversight for the current registered project with
@@ -721,3 +849,23 @@ hex characters. Create a new ACP session and pass the prior `jobId` for status
 or cancellation. For prompt replay across sessions, reuse the same explicit
 idempotency key, profile, and text. The local supervisor can finish an
 acknowledged job after the ACP connection closes.
+
+## OpenCode 2.5.1 workers on Linux
+
+Oksoko checks the exact CLI version and run flags before listing models. OpenCode
+1.19.6 uses `run --pure`. For 2.5.1 install the system Bubblewrap package and
+enable unprivileged user namespaces. The CLI must support a private server and
+the host must allow local listening sockets. Other releases without verified
+isolation, unsupported hosts and failed catalog probes block dispatch.
+
+Each 2.5.1 catalog query and worker starts its own `--standalone` server inside
+Bubblewrap. The server sees a temporary home, system runtime files and no
+inherited account or project configuration. Only the worker sees the isolated worktree (or the task
+directory when no worktree exists) at `/work`. Nested tasks start in the corresponding subdirectory. Read-only tasks use the plan agent and a
+read-only mount. Writes require an isolated worktree. The worker shares the host network, including loopback.
+Require authentication on local services. For untrusted tasks use a separate host
+or a VM with outbound network controls. Tools installed only in the user's home and Git
+metadata outside the task directory are unavailable.
+
+Only listed `opencode/*-free` models qualify. A successful catalog check gives
+no evidence of remaining quota. A provider limit can still stop the task.

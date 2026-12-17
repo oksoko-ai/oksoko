@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import random
@@ -17,6 +18,7 @@ from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -33,7 +35,7 @@ from oksoko.adapters.base import (
     RunResult, classified_error_message, curated_prelaunch_diagnostic, default_task_timeouts,
 )
 from oksoko.adapters.agy import AgyAdapter
-from oksoko.adapters.claude import ClaudeAdapter
+from oksoko.adapters.claude import ClaudeAdapter, claude_quota_diagnostic
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import NativeContext
 from oksoko.adapters.grok import GrokAdapter
@@ -122,7 +124,7 @@ from oksoko.quota import (
     history_quota_pool,
     stale_codex_seat_peers,
 )
-from oksoko.runner import ProcessRunner, capture_terminal_report
+from oksoko.runner import ProcessRunner, capture_process_evidence, capture_terminal_report
 from oksoko.security import (
     REDACTION_PREFIX,
     SecurityError,
@@ -145,6 +147,7 @@ from oksoko.store import (
     is_sqlite_contention, sanitize_execution_spec,
 )
 from oksoko.timeline import handoff_measurements, reset_timing
+from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
 from oksoko.verification import VerificationReport, check_delivery_acceptance
 from oksoko.workspace_workflows import build_workspace_workflow_prompt
 
@@ -161,6 +164,25 @@ _TEST_RESULT_PREFIX = "OKSOKO_TEST_RESULT="
 
 def _bounded_reason(message: str) -> str:
     return " ".join(redact_secrets(message).split())[:300]
+
+
+_PROBE_DIAGNOSTIC_MESSAGE_CHARS = 600
+
+
+def _report_probe_diagnostic(probed: QuotaSnapshot) -> dict[str, Any]:
+    """Sanitized report of one Claude quota probe, independent of any stored hold."""
+    diagnostic = claude_quota_diagnostic(probed)
+    message = diagnostic.get("message")
+    return {
+        "state": diagnostic["state"],
+        "isolated_profile": bool(diagnostic["isolated_profile"]),
+        "quota_known": bool(diagnostic["quota_known"]),
+        "message": (" ".join(redact_secrets(message).split())[:_PROBE_DIAGNOSTIC_MESSAGE_CHARS]
+                    if isinstance(message, str) and message else None),
+        "source": probed.source,
+        "availability": probed.availability.value,
+        "observed_at": probed.observed_at,
+    }
 
 
 def _sanitize_prelaunch_failure(result: RunResult) -> RunResult:
@@ -203,6 +225,17 @@ class PolicyViolationError(Exception):
     """Raised when an operation violates Oksoko security, provider, or billing policy."""
 
 
+class ExecutionHeartbeatLost(FencingTokenError):
+    def __init__(
+        self, attempt_id: str, reason: HeartbeatLoss, adapter_interrupted: bool, result_output: str | None,
+    ) -> None:
+        super().__init__("Lost execution heartbeat; stopped adapter")
+        self.attempt_id = attempt_id
+        self.reason = reason
+        self.adapter_interrupted = adapter_interrupted
+        self.result_output = result_output
+
+
 class QuotaAdmissionDenied(PolicyViolationError):
     """A dispatch was refused before the agent started."""
 
@@ -242,6 +275,9 @@ _NO_CHANGES = translate("en", "error.no_changes")
 _PROMPT_REVIEW = (
     "Stored prompt cannot be verified against its original. Manual review is required before any new execution."
 )
+# Opaque sentinel for a profile whose registration cannot be bound (missing alias or adapter).
+REGISTRATION_UNKNOWN = "UNKNOWN"
+_REGISTRATION_CHANGED = "The original council account registration is missing or has changed; owner review required."
 
 
 
@@ -331,6 +367,25 @@ def parse_mode_prefix(prompt: str, explicit_mode: Mode | None = None, has_subtas
     if explicit_mode is not None:
         return explicit_mode, stripped
     return (Mode.TEAM if has_subtasks else Mode.SOLO), stripped
+
+
+_DEFERRED_ACKS: ContextVar[list | None] = ContextVar("oksoko_deferred_billing_acks", default=None)
+
+
+@contextmanager
+def _defer_ack_cleanup():
+    """Avoid reacquiring the policy file lock during a launch-time billing check."""
+    if _DEFERRED_ACKS.get() is not None:
+        yield
+        return
+    pending = []
+    token = _DEFERRED_ACKS.set(pending)
+    try:
+        yield
+    finally:
+        _DEFERRED_ACKS.reset(token)
+        for paths, name, previous in pending:
+            set_billing_ack(paths, name, None, expected=previous)
 
 
 class OksokoEngine:
@@ -719,18 +774,27 @@ class OksokoEngine:
 
     def refresh_quotas(
         self, providers: list[str] | None = None, *, persist: bool = True, refresh_shared_seats: bool = False,
+        probe_diagnostics: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, QuotaSnapshot]:
-        """Probe enabled adapters fault-isolated without scraping unofficial endpoints."""
+        """Probe enabled adapters fault-isolated without scraping unofficial endpoints.
+
+        When ``probe_diagnostics`` is given, it receives the sanitized diagnostic of each Claude
+        probe as observed, before any merge with a stored quota hold. Admission still uses the
+        merged snapshot only.
+        """
         self.require_control_context()
         self.refresh_config()
         targets = self.registry.names() if providers is None else providers
         result: dict[str, QuotaSnapshot] = {}
         for name in targets:
-            if self.registry.get(name) is None:
+            adapter = self.registry.get(name)
+            if adapter is None:
                 continue
             before = self.store.get_quota_snapshot(name)
             probed = (self.registry.safe_probe_quota(name, model=self.config.agy_model)
                       if self.registry.is_native_agy(name) else self.registry.safe_probe_quota(name))
+            if probe_diagnostics is not None and isinstance(adapter, ClaudeAdapter):
+                probe_diagnostics[name] = _report_probe_diagnostic(probed)
             if probed.source == "registry" and probed.availability == Availability.OFFLINE:
                 # Administrative disablement affects eligibility without replacing quota evidence.
                 result[name] = probed
@@ -756,9 +820,14 @@ class OksokoEngine:
 
     def quota_summary(
         self, project_path: Path | None = None, *, project_id: str | None = None, persist: bool = True,
-        refresh: bool = True,
+        refresh: bool = True, include_probe_diagnostics: bool = False,
     ) -> dict[str, Any]:
-        """Return per-adapter snapshots alongside deduplicated shared quota pools."""
+        """Return per-adapter snapshots alongside deduplicated shared quota pools.
+
+        With ``include_probe_diagnostics``, each refreshed Claude entry also carries
+        ``probe_diagnostic``: the latest sanitized probe result, kept independent of any quota
+        hold that the merged snapshot preserves for admission.
+        """
         self.require_control_context()
         if project_id is not None:
             proj = self.store.get_project(project_id)
@@ -767,7 +836,8 @@ class OksokoEngine:
         else:
             proj = self.store.get_project_by_path(project_path) if project_path else None
         providers = proj.allowed_providers if proj else self.registry.names()
-        snaps = self.refresh_quotas(providers, persist=persist) if refresh else {}
+        diagnostics: dict[str, dict[str, Any]] | None = {} if include_probe_diagnostics and refresh else None
+        snaps = self.refresh_quotas(providers, persist=persist, probe_diagnostics=diagnostics) if refresh else {}
         reserves = (
             {name: value for name, value in proj.quota_reserves.items() if name in providers}
             if proj else self.config.quota_reserves
@@ -836,9 +906,11 @@ class OksokoEngine:
                         entry["availability"] = Availability.AVAILABLE.value
                     entry["fresh"] = True
         quotas = {name: snap.to_dict() for name, snap in snaps.items()}
-        for quota in quotas.values():
+        for name, quota in quotas.items():
             if quota["account_scope"].startswith(("codex:", "claude:", "agy:")):
                 quota["account_scope"] = "unknown"
+            if diagnostics and name in diagnostics:
+                quota["probe_diagnostic"] = dict(diagnostics[name])
         return {
             "clock_skew_suspected": clock_skew_suspected(
                 [observations[name] for name in pool_observers if name in observations]
@@ -1691,7 +1763,11 @@ class OksokoEngine:
             return
         ack = load_global_config(self.paths).billing_acks.get(provider)
         if ack and not valid_ack(evidence, self.registry.get_profile(provider), ack):
-            set_billing_ack(self.paths, provider, None, expected=ack)
+            pending = _DEFERRED_ACKS.get()
+            if pending is None:
+                set_billing_ack(self.paths, provider, None, expected=ack)
+            else:
+                pending.append((self.paths, provider, ack))
 
     def _discover_billing(
         self, provider: str, *, cwd: Path | None = None, project_root: Path | None = None
@@ -1755,6 +1831,28 @@ class OksokoEngine:
     def _require_managed_execution(self, provider: str) -> None:
         if reason := self.registry.managed_execution_block(provider):
             raise WorkerUnavailable(reason)
+
+    def registration_binding(self, name: str) -> str:
+        """Return an opaque binding to the current registration of a profile.
+
+        A named auth profile removed and re-added under the same alias with another
+        config root keeps its agent, pool and model, but gets a different binding.
+        """
+        profile, adapter = self.registry.get_profile(name), self.registry.get(name)
+        if profile is None or adapter is None:
+            return REGISTRATION_UNKNOWN
+        root = getattr(adapter, "config_root", None)
+        identity = [name, profile.agent, profile.provider, profile.auth_profile, profile.effective_quota_pool,
+                    f"{type(adapter).__module__}.{type(adapter).__qualname__}",
+                    None if root is None else os.fspath(root)]
+        return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+    def _require_registration(self, provider: str, expected: str | None) -> None:
+        """Refuse a launch whose profile no longer carries the saved registration binding."""
+        if expected is None:
+            return
+        if expected == REGISTRATION_UNKNOWN or self.registration_binding(provider) != expected:
+            raise WorkerUnavailable(_REGISTRATION_CHANGED)
 
     def _installed_adapter_names(
         self, allowed_providers: list[str], *, cwd: Path | None = None, project_root: Path | None = None,
@@ -2401,6 +2499,7 @@ class OksokoEngine:
         model: str | None = None,
         effort: str | None = None,
         unsandboxed_read: bool = False,
+        expected_registration: str | None = None,
     ) -> None:
         if model is not None or effort is not None:
             if (adapter.uses_native_context and adapter.uses_live_model_catalog
@@ -2426,6 +2525,8 @@ class OksokoEngine:
                             or load_global_config(self.paths).auth_profiles.get(provider) != registration[0]
                         ))):
                     raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
+                # A saved council binding must still name this registration after the refresh.
+                self._require_registration(provider, expected_registration)
                 if unsandboxed_read and config.os_readonly_sandbox:
                     raise WorkerUnavailable(translate("en", "error.admission_sandbox_changed"))
                 self._require_billing(provider)
@@ -2433,15 +2534,17 @@ class OksokoEngine:
                     self._require_separate_checkout(write_project)
                 yield
 
-        self.store.authorize_attempt_launch(
-            attempt_id, launch,
-            admit=lambda snapshots, current_project: self._admit_launch(
-                provider, current_project, priority, snapshots, model=model, model_validated=True,
-            ),
-            admission_lock=admission_policy(),
-            pre_commit_check=pre_commit_check,
-            in_process=in_process,
-        )
+        with _defer_ack_cleanup():
+            self.store.authorize_attempt_launch(
+                attempt_id, launch,
+                admit=lambda snapshots, current_project: self._admit_launch(
+                    provider, current_project, priority, snapshots, model=model, model_validated=True,
+                ),
+                admission_lock=admission_policy(),
+                **({"hold_policy_through_launch": True} if expected_registration is not None else {}),
+                pre_commit_check=pre_commit_check,
+                in_process=in_process,
+            )
 
     def _no_percentage_telemetry(self, provider: str) -> bool:
         adapter = self.registry.get(provider)
@@ -2554,11 +2657,16 @@ class OksokoEngine:
                 f"Adapter {provider!r} lacks required capabilities for {role.value}/{scope.value}: {', '.join(missing)}"
             )
 
-    def _release_session(self, session_id: str, status: str) -> None:
+    def _release_session(
+        self, session_id: str, status: str, *, heartbeat: HeartbeatInterruption | None = None,
+    ) -> None:
         backoff = 0.05
         for attempt in range(6):
             try:
-                self.store.release_session(session_id, status=status)
+                if heartbeat is None:
+                    self.store.release_session(session_id, status=status)
+                else:
+                    self.store.release_session(session_id, status=status, heartbeat=heartbeat)
                 return
             except Exception as exc:
                 if not is_sqlite_contention(exc) or attempt == 5:
@@ -2676,8 +2784,13 @@ class OksokoEngine:
         solo_read_worker_only: bool = False,
         stage_evidence: dict[str, Any] | None = None,
         opencode_selection: OpenCodeModelSelection | None = None,
+        expected_registration: str | None = None,
     ) -> RunResult:
-        """Execute an adapter with fault isolation so adapter crashes never bring down Core."""
+        """Execute an adapter with fault isolation so adapter crashes never bring down Core.
+
+        ``expected_registration`` carries a saved council registration binding. It is
+        verified after each config refresh and again inside the launch lock.
+        """
         adapter = self.registry.get(provider)
         if adapter is None:
             return RunResult(
@@ -2695,6 +2808,10 @@ class OksokoEngine:
             )
         done = threading.Event()
         lease_lost = threading.Event()
+        loss_reason: HeartbeatLoss | None = None
+        validated_success = False
+        adapter_interrupted = False
+        result_output = None
         quota_events_seen: set[str] = set()
         deadline = time.monotonic() + req.timeout_seconds
 
@@ -2766,6 +2883,7 @@ class OksokoEngine:
             return bool((cancel_event and cancel_event.is_set()) or (is_canceled_fn and is_canceled_fn()))
 
         def renew(*, before_launch: bool = False) -> bool:
+            nonlocal loss_reason
             started = time.monotonic()
             retries = 0
             backoff = 0.25
@@ -2776,6 +2894,8 @@ class OksokoEngine:
                     self.store.renew_execution_lease(session_id)
                 except Exception as exc:
                     if not is_sqlite_contention(exc):
+                        loss_reason = (HeartbeatLoss.FENCE_LOST if isinstance(exc, FencingTokenError)
+                                       else HeartbeatLoss.RENEWAL_FAILED)
                         lease_lost.set()
                         return False
                     retries += 1
@@ -2803,6 +2923,7 @@ class OksokoEngine:
                     and time.monotonic() >= deadline):
                 # Contention outlasted the renewal deadline: stop the adapter fail-closed
                 # instead of letting it keep running without a renewed lease.
+                loss_reason = HeartbeatLoss.CONTENTION_EXHAUSTED
                 lease_lost.set()
                 try:
                     with self.store.transaction(busy_timeout_ms=HEARTBEAT_BUSY_TIMEOUT_MS) as db:
@@ -2838,6 +2959,7 @@ class OksokoEngine:
             config = self.refresh_config()
             if self.registry.get(provider) is not adapter:
                 raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
+            self._require_registration(provider, expected_registration)
             self._require_managed_execution(provider)
             self._require_adapter_capabilities(
                 provider, role, req.permission_scope, solo_read_worker_only=solo_read_worker_only,
@@ -2875,7 +2997,7 @@ class OksokoEngine:
                 effort=req.effort,
                 write_project=write_project, in_process=in_process,
                 unsandboxed_read=read_only and not config.os_readonly_sandbox,
-                adapter=adapter,
+                adapter=adapter, expected_registration=expected_registration,
             )
 
             def record_pid(pid: int):
@@ -2984,7 +3106,11 @@ class OksokoEngine:
             from oksoko.runner import attempt_spool_context
 
             measurement_outcome = "exception"
-            with capture_terminal_report(capture_report) as report, attempt_spool_context(spool_cfg):
+            with (
+                capture_terminal_report(capture_report) as report,
+                attempt_spool_context(spool_cfg),
+                capture_process_evidence() as processes,
+            ):
                 try:
                     result = adapter.execute(
                         replace(
@@ -3001,12 +3127,32 @@ class OksokoEngine:
                         is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
                         **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
                     )
+                    adapter_interrupted = bool(
+                        spool_cfg is not None and processes and not processes[-1].output_incomplete
+                        and result.error_kind in (ErrorKind.CANCELED, ErrorKind.TIMEOUT)
+                        and result.returncode in (137, 143)
+                    )
+                    answer = result.raw_metadata.get("final_message")
+                    if isinstance(answer, str) and answer.strip():
+                        result_output = answer
+                    elif result.raw_metadata.get("result_produced") is True:
+                        result_output = result.output_text
                     measurement_outcome = ("succeeded" if result.ok else
                                            "canceled" if result.error_kind == ErrorKind.CANCELED else "failed")
                 except TaskCanceledError:
                     measurement_outcome = "canceled"
                     raise
                 finally:
+                    # The runner validates provider output independently of how
+                    # the CLI exits or how the adapter classifies that exit.
+                    if processes:
+                        process = processes[-1]
+                        summary = process.stdout_json
+                        answer = summary.metadata.get("final_message") if summary else None
+                        if isinstance(answer, str) and answer.strip():
+                            result_output = answer
+                        elif process.stdout_validation and process.stdout_validation[0]:
+                            result_output = (summary.text if summary else "") or result_output or ""
                     quota_after = runtime_quota_probe()
                     try:
                         self.store.finish_quota_measurement(
@@ -3071,6 +3217,7 @@ class OksokoEngine:
                     scope = (agy_snapshot if agy_snapshot.confidence != "unknown" else
                              replace(agy_snapshot, quota_pool=f"agy:{agy_snapshot.auth_profile}"))
                     self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message, scope=scope)
+            validated_success = result.ok
             return result
         except PlatformUnsupportedError as exc:
             result = RunResult(provider, False, "", ErrorKind.PROCESS_ERROR,
@@ -3084,7 +3231,7 @@ class OksokoEngine:
             key = "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
             result = RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, translate("en", key), returncode=-1,
                              raw_metadata={"admission_denied": True})
-        except WorkerUnavailable as exc:
+        except (WorkerUnavailable, TaskAdmissionError) as exc:
             result = RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
                              error_message=_bounded_reason(str(exc)) or ErrorKind.PROCESS_ERROR.value, returncode=-1,
                              raw_metadata={"admission_denied": True})
@@ -3109,8 +3256,8 @@ class OksokoEngine:
             done.set()
             if heartbeat_thread is not None:
                 heartbeat_thread.join()
-            if lease_lost.is_set():
-                raise FencingTokenError("Lost execution heartbeat; stopped adapter")
+            if loss_reason is not None and not (loss_reason == HeartbeatLoss.CONTENTION_EXHAUSTED and validated_success):
+                raise ExecutionHeartbeatLost(attempt_id, loss_reason, adapter_interrupted, result_output)
         return guard_opencode_replay(result)
 
     def _mark_provider_exhausted(
@@ -3648,8 +3795,17 @@ class OksokoEngine:
         _council_base_commit: str | None = None,
         _council_selection: FleetMember | None = None,
         _council_evidence: dict[str, Any] | None = None,
+        _council_attempt_limit: int | None = None,
+        _council_registration: str | None = None,
     ) -> dict[str, Any]:
-        """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR."""
+        """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR.
+
+        ``_council_attempt_limit`` caps the launched attempts of one council stage call,
+        including the OpenCode free-model fallback. A one-shot request passes ``1``.
+        ``_council_registration`` is the saved registration binding of the council
+        member; managed admission verifies it after every config refresh and under
+        the launch lock, so a replacement account under the same alias is refused.
+        """
         self.require_control_context()
         self.refresh_config()
         validate_task_timeout(spec.timeout_seconds)
@@ -3662,6 +3818,14 @@ class OksokoEngine:
             not _council_stage or _council_selection.profile != spec.provider or _patch_candidate is not None
         ):
             raise PolicyViolationError("Invalid council worker selection")
+        if _council_attempt_limit is not None and (
+            not _council_stage or type(_council_attempt_limit) is not int or _council_attempt_limit < 1
+        ):
+            raise PolicyViolationError("Invalid council attempt policy")
+        if _council_registration is not None:
+            if not _council_stage or not isinstance(_council_registration, str):
+                raise PolicyViolationError("Invalid council registration binding")
+            self._require_registration(spec.provider, _council_registration)
         council_write = _council_stage and spec.permission_scope == PermissionScope.WORKSPACE_WRITE
         if council_write:
             if not _council_base_commit:
@@ -4070,6 +4234,7 @@ class OksokoEngine:
                     report_attribution=task_rec.parent_task_id is not None or _council_stage,
                     stage_evidence=_council_evidence,
                     opencode_selection=opencode_selection,
+                    expected_registration=_council_registration,
                 )
                 review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 if _council_evidence is not None:
@@ -4120,6 +4285,7 @@ class OksokoEngine:
                         task_id=task_rec.task_id, attempt_id=att_id,
                     )
                     if (launched and opencode_previous_model is None and attempt_num < max_lifetime_attempts
+                            and (_council_attempt_limit is None or run_attempts < _council_attempt_limit)
                             and (alternate_for := self._opencode_fallback_model(
                                 res, task_rec, opencode_deadline,
                             )) is not None):
@@ -4341,6 +4507,7 @@ class OksokoEngine:
                         and (quota_denied or (project.auto_failover and _independent_failover is None))
                         and (not read_only_agy or worktree_handle is None)
                         and run_attempts < task_rec.retry_budget + 1
+                        and (_council_attempt_limit is None or run_attempts < _council_attempt_limit)
                         and self.store.count_attempts(task_rec.task_id) < max_lifetime_attempts
                     ):
                         installed = self._installed_adapter_names(
@@ -4841,6 +5008,7 @@ class OksokoEngine:
         _rerun_checkpoint: CheckpointRecord | None = None,
         _replay_acknowledgements: set[str] | None = None,
         _independent_workers: bool = False,
+        _resume_task_id: str | None = None,
     ) -> RunOutcome:
         """Execute a managed task with dynamic DIRECTOR leadership, checkpoints, and safe failover."""
         self.require_control_context()
@@ -5274,9 +5442,13 @@ class OksokoEngine:
         director_worktree: WorktreeHandle | None = None
         remove_director_worktree = False
         review_on_cancel = False
+        heartbeat_checkout = None
         capacity = ExitStack()
 
         try:
+            heartbeat_retry = self.store.has_heartbeat_retry(task_rec.task_id)
+            if heartbeat_retry and _resume_task_id != task_rec.task_id:
+                raise TaskAdmissionError("Use resume to claim the pending heartbeat retry")
             task_checkpoint = None if created_new else self.store.get_latest_task_checkpoint(
                 project.project_id, task_rec.task_id,
             )
@@ -5293,8 +5465,11 @@ class OksokoEngine:
                     task_rec.task_id, TaskStatus.PENDING, session_id=session.session_id,
                     director_provider=current_provider, assigned_provider=current_provider,
                     account_switch=self._quota_account_switch(task_rec, current_provider),
+                    heartbeat_checkout_signature=clean_checkout_signature(project_root) if heartbeat_retry else None,
                     expected_session_id=session.session_id, expected_fencing_token=session.fencing_token,
                 )
+                if task_rec.status == TaskStatus.NEEDS_REVIEW:
+                    return self._cached_director_outcome(task_rec)
             task_rec = self.store.transition_task(
                 task_rec.task_id, TaskStatus.RUNNING,
                 director_provider=current_provider, assigned_provider=current_provider,
@@ -5324,7 +5499,7 @@ class OksokoEngine:
                     session_id=current_session.session_id,
                     task_id=task_rec.task_id,
                 )
-            elif proactive.action in ("prepare_handover", "unavailable"):
+            elif not heartbeat_retry and proactive.action in ("prepare_handover", "unavailable"):
                 project = self.require_project(project_root)
                 alt = self._route(
                     project=project, prompt=clean_prompt,
@@ -5621,6 +5796,12 @@ class OksokoEngine:
                     if opencode_deadline is None:
                         opencode_deadline = time.monotonic() + req.timeout_seconds
                     req = replace(req, timeout_seconds=max(0, opencode_deadline - time.monotonic()))
+                if (not heartbeat_retry and resolved_mode == Mode.SOLO and director_worktree is None
+                        and not (internal or is_rerun or _source_project_id or has_external_side_effects
+                                 or include_personal_memory or conversation_work or input_image)
+                        and (director_scope == PermissionScope.READ_ONLY
+                             or (director_scope == PermissionScope.WORKSPACE_WRITE and idempotent))):
+                    heartbeat_checkout = clean_checkout_signature(project_root)
                 res = self._safe_execute_adapter(
                     current_provider,
                     req,
@@ -5752,7 +5933,8 @@ class OksokoEngine:
                         opencode_selection, res, launched=launched, project_id=project.project_id,
                         task_id=task_rec.task_id, attempt_id=att_id,
                     )
-                    if (launched and opencode_previous_model is None and attempt_num < max_lifetime_attempts
+                    if (not heartbeat_retry and launched and opencode_previous_model is None
+                            and attempt_num < max_lifetime_attempts
                             and (alternate_for := self._opencode_fallback_model(
                                 res, task_rec, opencode_deadline,
                             )) is not None):
@@ -5839,8 +6021,9 @@ class OksokoEngine:
 
                 # --- Failure Classification & Safe Failover ---
                 billing_denied = native_agy and res.raw_metadata.get("billing_denied") is True
-                if not retain_worktree and (quota_denied or denied_before_launch or billing_denied) and (
-                    director_worktree is None and not quota_after_result and res.error_kind != ErrorKind.POLICY_REFUSAL
+                if (not heartbeat_retry and not retain_worktree and (quota_denied or denied_before_launch or billing_denied)
+                        and director_worktree is None and not quota_after_result
+                        and res.error_kind != ErrorKind.POLICY_REFUSAL
                 ):
                     # P1-01: Do NOT blindly replay tasks with side effects or non-idempotent workspace writes!
                     if not denied_before_launch and self._is_ambiguous_replay_risk(task_rec):
@@ -6037,10 +6220,11 @@ class OksokoEngine:
                         and not self.registry.explicit_dispatch_only(current_provider)):
                     self._mark_provider_auth_required(current_provider, res.error_message)
 
+                prelaunch_status = TaskStatus.NEEDS_REVIEW if heartbeat_retry else TaskStatus.BLOCKED
                 final_status = (
                     TaskStatus.NEEDS_REVIEW if retain_worktree else
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
-                    TaskStatus.BLOCKED if denied_before_launch and director_worktree is None else
+                    prelaunch_status if denied_before_launch and director_worktree is None else
                     TaskStatus.NEEDS_REVIEW if (
                         quota_after_result or delivery_review
                         or (director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE)
@@ -6094,6 +6278,17 @@ class OksokoEngine:
                     routing_decision=routing_decision,
                     needs_human_action=redact_secrets(reason or res.error_kind.value),
                 )
+        except ExecutionHeartbeatLost as exc:
+            try:
+                self._release_session(
+                    current_session.session_id, "failed",
+                    heartbeat=HeartbeatInterruption(
+                        exc.attempt_id, exc.reason, heartbeat_checkout, exc.adapter_interrupted, exc.result_output,
+                    ),
+                )
+            except (StoreError, OSError, sqlite3.Error) as release_error:
+                _LOG.warning("Could not settle heartbeat loss (%s)", type(release_error).__name__)
+            raise
         except TaskCanceledError:
             try:
                 task_rec = self._finalize_canceled_checkout(
@@ -6544,6 +6739,7 @@ class OksokoEngine:
             ):
                 continue
 
+            recovering_heartbeat = self.store.has_heartbeat_retry(task.task_id)
             try:
                 outcome = self.run_managed_task(
                     project_path=project_root,
@@ -6566,7 +6762,17 @@ class OksokoEngine:
                     effort=spec.get("effort"),
                     allow_paid_api_fallback=bool(spec.get("allow_paid_api_fallback", False)),
                     allow_no_changes=spec.get("allow_no_changes") is True,
+                    _resume_task_id=task.task_id,
                 )
+            except ExecutionHeartbeatLost:
+                latest = self.store.get_task(task.task_id, project_id=project.project_id)
+                if latest is not None and latest.status in _CACHED_TASK_STATES:
+                    outcomes.append(self._cached_director_outcome(latest))
+                continue
+            except LeaseConflictError:
+                if not recovering_heartbeat:
+                    raise
+                continue
             except TaskAdmissionError as exc:
                 reviewed = self.store.quarantine_legacy_team(task.task_id, project.project_id, reason=str(exc))
                 if reviewed is not None:

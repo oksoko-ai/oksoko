@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from oksoko.adapters import OpenCodeAdapter, RunRequest
+from oksoko.adapters.opencode import OpenCodeRunCapabilities
 from oksoko.models import CapabilitySupport, ErrorKind, PermissionScope
 from oksoko.runner import ProcessResult
 
@@ -20,11 +21,14 @@ PROBE = "oksoko.adapters.opencode.run_probe_cmd"
 
 class OpenCodeLiveAdapterTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "PATH": str(self.root)}, clear=True))
         self.binary = self.root / ".opencode/bin" / ("opencode.exe" if os.name == "nt" else "opencode")
         self.binary.parent.mkdir(parents=True)
         self.binary.touch(mode=0o700)
+        # The fixture models a 1.x CLI whose `run --help` lists --pure (v0.7.6 isolation preflight).
+        self.enterContext(patch("oksoko.adapters.opencode.probe_run_capabilities",
+                                return_value=OpenCodeRunCapabilities("compatible", "1.19.6")))
         self.tree = self.root / "worktree"
         self.tree.mkdir()
         self.request = RunRequest(prompt="Review", working_dir=self.tree, isolated_worktree=self.tree)

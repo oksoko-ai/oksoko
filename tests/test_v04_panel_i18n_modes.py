@@ -24,14 +24,12 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
-from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
 from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler
-from oksoko.web_ui import PANEL_ASSETS
 from oksoko.work import WorkService
 
 
@@ -513,19 +511,27 @@ class PanelI18nModesTests(unittest.TestCase):
         _, payload, _ = self.request("POST", PREFERENCES, {"lang": "xx", "mode": "simple"}, lang="en")
         self.assertEqual(payload["error"], get_catalog("en")["error.invalid_language"])
 
-    def test_both_assets_have_preference_controls_and_expert_elements(self):
-        for path, legacy in (("/", CHAT_ASSETS), ("/projects", PANEL_ASSETS)):
-            with self.subTest(path=path):
-                status, page, _ = self.request("GET", path, auth=False, lang="tr")
+    def test_both_panel_routes_serve_the_localized_modular_shell(self):
+        for path, lang in product(("/", "/projects"), ("en", "tr")):
+            with self.subTest(path=path, lang=lang):
+                status, page, headers = self.request("GET", path, auth=False, lang=lang)
                 self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], "text/html; charset=utf-8")
                 markup = AssetMarkup(page).elements
-                self.assertIn({"lang": "tr"}, markup)
+                self.assertIn({"lang": lang}, markup)
                 self.assertIn({"type": "module", "src": "/app/js/app.js"}, markup)
+                self.assertIn({"id": "app"}, markup)
                 self.assertNotIn(b"{{", page)
-                legacy_markup = AssetMarkup(legacy["/"][0]).elements
-                self.assertIn({"src": "/panel-i18n.js", "defer": None}, legacy_markup)
-                self.assertTrue({"panel-language", "panel-mode"} <= {attrs.get("id") for attrs in legacy_markup})
-                self.assertTrue(any("data-expert" in attrs and "hidden" in attrs for attrs in legacy_markup))
+
+    def test_modular_settings_expose_and_save_view_preferences(self):
+        status, app, _ = self.request("GET", "/app/js/app.js", auth=False)
+        self.assertEqual(status, 200)
+        self.assertIn(b'from "./views/settings.js"', app)
+        self.assertIn(b'post("/api/ui/preferences", values)', app)
         status, settings, _ = self.request("GET", "/app/js/views/settings.js", auth=False)
         self.assertEqual(status, 200)
+        self.assertIn(b'field(t("language"), lang), field(t("mode"), mode)', settings)
+        for value in (b"en", b"tr", b"simple", b"expert"):
+            self.assertIn(b'h("option", {value: "' + value + b'"', settings)
         self.assertIn(b"ctx.preferences({lang: lang.value, mode: mode.value})", settings)
+        self.assertIn(b'locale.mode === "expert" ? tabNames : common', settings)

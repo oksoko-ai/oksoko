@@ -1,0 +1,91 @@
+"""Offline tests for per-pool interval aggregation of quota measurements."""
+
+import unittest
+from datetime import datetime, timezone
+
+from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
+from oksoko.quota_history import aggregate_measurements, compare_snapshots, quota_evidence
+
+RESET = "2026-12-15T12:00:00+00:00"
+
+
+def snap(remaining, observed, pool="p1", reset=RESET):
+    windows = () if remaining is None and reset is None else (QuotaWindow("day", remaining_pct=remaining, reset_at=reset),)
+    return QuotaSnapshot(
+        provider="fixture", availability=Availability.AVAILABLE, observed_at=observed,
+        source="official", auth_profile="work", quota_pool=pool, windows=windows,
+    )
+
+
+def row(attempt, pool, start, end, before, after):
+    started = datetime.fromisoformat(start)
+    finished = datetime.fromisoformat(end)
+    return {
+        "attempt_id": attempt, "quota_pool": pool, "started_at": start, "finished_at": end,
+        "before": quota_evidence(before), "after": quota_evidence(after),
+        "comparison": compare_snapshots(before, after, started=started, now=finished),
+    }
+
+
+def interval(attempt, pool, start_min, end_min, before_pct, after_pct):
+    """Attempt on 2026-12-15 between 10:<start_min> and 10:<end_min> UTC."""
+    s, e = f"2026-12-15T10:{start_min:02d}:00+00:00", f"2026-12-15T10:{end_min:02d}:00+00:00"
+    return row(attempt, pool, s, e,
+               snap(before_pct, f"2026-12-15T10:{start_min:02d}:00+00:00", pool),
+               snap(after_pct, f"2026-12-15T10:{end_min:02d}:00+00:00", pool))
+
+
+class QuotaPoolIntervalTests(unittest.TestCase):
+    def test_overlapping_attempts_use_one_outer_interval(self):
+        rows = [interval("a1", "p1", 0, 10, 90, 80), interval("a2", "p1", 5, 20, 85, 70)]
+        pool, = aggregate_measurements(rows)["pools"]
+        self.assertEqual(pool["attempt_count"], 2)
+        change, = pool["changes"]
+        # Outer interval is 90 -> 70, not 10 + 15 summed deltas.
+        self.assertEqual((change["before_pct"], change["after_pct"]), (90, 70))
+        self.assertEqual(change["delta_pp"], -20)
+        self.assertEqual(change["decrease_pp"], 20)
+        self.assertEqual(pool["signals"], ["external_or_shared_pool_change"])
+
+    def test_duplicate_attempt_id_is_counted_once(self):
+        first = interval("a1", "p1", 0, 10, 90, 80)
+        rows = [first, dict(first), interval("a2", "p1", 12, 20, 80, 75)]
+        pool, = aggregate_measurements(rows)["pools"]
+        self.assertEqual(pool["attempt_count"], 2)
+        self.assertEqual(pool["changes"][0]["decrease_pp"], 15)
+        only, = aggregate_measurements([first, dict(first)])["pools"]
+        self.assertEqual(only["attempt_count"], 1)
+        self.assertEqual(only["changes"][0]["delta_pp"], -10)
+
+    def test_separate_pools_stay_separate(self):
+        rows = [interval("a1", "p1", 0, 10, 90, 80), interval("a2", "p2", 2, 12, 50, 45),
+                interval("a3", "p1", 11, 20, 80, 78)]
+        pools = {p["quota_pool"]: p for p in aggregate_measurements(rows)["pools"]}
+        self.assertEqual(set(pools), {"p1", "p2"})
+        self.assertEqual(pools["p1"]["attempt_count"], 2)
+        self.assertEqual(pools["p1"]["changes"][0]["delta_pp"], -12)
+        self.assertEqual(pools["p2"]["attempt_count"], 1)
+        self.assertEqual(pools["p2"]["changes"][0]["delta_pp"], -5)
+
+    def test_reset_suppresses_comparison(self):
+        # The outer endpoints alone look like ordinary consumption.
+        rows = [interval("a1", "p1", 0, 10, 90, 80), interval("a2", "p1", 12, 20, 80, 100),
+                interval("a3", "p1", 21, 30, 100, 70)]
+        pool, = aggregate_measurements(rows)["pools"]
+        self.assertEqual(pool["changes"], [])
+        self.assertEqual(pool["signals"], ["external_or_shared_pool_change", "reset"])
+
+    def test_missing_measurements_remain_unknown(self):
+        missing = row("a1", "p1", "2026-12-15T10:00:00+00:00", "2026-12-15T10:10:00+00:00",
+                      snap(90, "2026-12-15T10:00:00+00:00"), None)
+        pool, = aggregate_measurements([missing])["pools"]
+        self.assertEqual(pool["changes"], [])
+        self.assertEqual(pool["signals"], ["missing"])
+        unknown_pct = interval("a2", "p2", 0, 10, None, 80)
+        pool2, = aggregate_measurements([unknown_pct])["pools"]
+        self.assertEqual(pool2["changes"], [])
+        self.assertIn("percentage_missing", pool2["signals"])
+
+
+if __name__ == "__main__":
+    unittest.main()

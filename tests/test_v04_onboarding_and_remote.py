@@ -23,7 +23,6 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
-from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.cli import build_parser, main as cli_main
 from oksoko.config import GlobalConfig, load_global_config, resolve_paths, save_global_config
 from oksoko.core import OksokoEngine
@@ -108,6 +107,12 @@ class PanelHarness(unittest.TestCase):
             "folder": sorted(str(item.relative_to(self.projects)) for item in self.projects.rglob("*")),
             "engine_config": (list(self.engine.config.allowed_providers), self.engine.config.routing_policy),
         }
+
+    def browser_script(self, path):
+        status, body, headers = self.request("GET", path, auth=False)
+        self.assertEqual(status, 200, path)
+        self.assertEqual(headers["Content-Type"], "text/javascript; charset=utf-8")
+        return body.decode()
 
 
 class OnboardingTests(PanelHarness):
@@ -615,8 +620,8 @@ class DefaultOriginTests(PanelHarness):
         self.assertEqual(self.request("POST", PLAN, {"providers": ["fixture"]}, origin=REMOTE)[0], 403)
 
 
-class CatalogParityTests(unittest.TestCase):
-    def test_turkish_and_english_catalogs_cover_onboarding_and_panel_markup(self):
+class CatalogParityTests(PanelHarness):
+    def test_turkish_and_english_catalogs_cover_onboarding(self):
         tr, en = get_catalog("tr"), get_catalog("en")
         self.assertTrue(check_catalogs())
         self.assertEqual(tr.keys(), en.keys())
@@ -629,15 +634,21 @@ class CatalogParityTests(unittest.TestCase):
         for reason in ("unknown_profile", "disabled", "discovery_only", "paid_session", "billing_unverified",
                        "routing_policy", "protected_source"):
             self.assertIn("onboarding.reason." + reason, tr)
-        markup = CHAT_ASSETS["/"][0].decode()
-        keys = set(re.findall(r'data-i18n(?:-[a-z-]+)?="([\w.-]+)"', markup))
-        self.assertIn("onboarding.title", keys)
-        self.assertLessEqual(keys, tr.keys())
-        script = CHAT_ASSETS["/chat.js"][0].decode()
-        script_keys = {key for key in re.findall(r"t\('(onboarding\.[\w.]+)'", script) if not key.endswith(".")}
-        self.assertIn("onboarding.checking", script_keys)
-        self.assertLessEqual(script_keys, tr.keys())
         self.assertIn("onboarding.completed", EVENT_CATALOG)
+
+    def test_served_first_run_dialog_uses_localized_setup_steps(self):
+        app = self.browser_script("/app/js/app.js")
+        self.assertIn('from "./components/setup-modal.js"', app)
+        self.assertIn('get("/api/setup/status")', app)
+        self.assertIn("showSetup({refresh, toast}, setup)", app)
+        dialog = self.browser_script("/app/js/components/setup-modal.js")
+        self.assertIn('showDialog(t("setup"), content)', dialog)
+        self.assertIn("t(steps[step])", dialog)
+        catalog = self.browser_script("/app/js/i18n.js")
+        for key in ("setup", "setupSystem", "setupProviders", "setupWorkspace", "setupOptionalProviders"):
+            with self.subTest(key=key):
+                self.assertIn(f'"{key}"', dialog)
+                self.assertRegex(catalog, rf'(?m)^  {key}: \["[^"]+", "[^"]+"\]')
 
 
 class MacCheckScriptTests(unittest.TestCase):

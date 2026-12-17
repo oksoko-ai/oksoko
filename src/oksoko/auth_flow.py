@@ -47,6 +47,8 @@ PROFILE_PROVIDERS = frozenset({"claude", "codex", "agy"})
 FLOW_ID = re.compile(r"[0-9a-f]{32}")
 _DEVICE_CODE = re.compile(r"[A-Z0-9]{4}-[A-Z0-9]{4,5}")
 _INPUT_CODE = re.compile(r"[A-Za-z0-9._/+=-]{4,512}")
+# Claude's browser callback page shows "code#state"; only Claude accepts one separator.
+_CLAUDE_INPUT_CODE = re.compile(r"[A-Za-z0-9._/+=-]+#[A-Za-z0-9._/+=-]+")
 _TOKEN_END = re.compile(rb"""[\s"'<>]""")
 _OUTPUT_LIMIT = 65_536
 _HISTORY_LIMIT = 64
@@ -625,10 +627,16 @@ class AuthFlowService:
                                                       else "signin_failed")}
 
     def submit_code(self, flow_id: str, code: str) -> dict[str, Any]:
-        if not isinstance(code, str) or not _INPUT_CODE.fullmatch(code):
+        # Validate shape before touching flow state. Never include the submitted value in errors.
+        if not isinstance(code, str) or not 4 <= len(code) <= 512:
+            raise AuthFlowError("Invalid sign-in code")
+        separated = _CLAUDE_INPUT_CODE.fullmatch(code) is not None
+        if not separated and not _INPUT_CODE.fullmatch(code):
             raise AuthFlowError("Invalid sign-in code")
         with self._lock:
             flow = self._get(flow_id)
+            if separated and flow.provider != "claude":
+                raise AuthFlowError("Invalid sign-in code")
             if flow.state != "pending" or flow.submitted or flow.input_fd is None or flow.proc.poll() is not None:
                 raise AuthFlowError("This flow cannot accept another code", 409)
             flow.submitted = True

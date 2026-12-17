@@ -470,6 +470,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         '  oksoko council run "Review retry behavior" --members codex@gpt-5.4:highest,claude@sonnet:high --rounds 2\n'
         "  oksoko council retry COUNCIL_ID\n"
         "  oksoko council resolve COUNCIL_ID FINDING_ID --action accept\n"
+        "  oksoko council clarify COUNCIL_ID FINDING_ID\n"
+        "  oksoko council split COUNCIL_ID FINDING_ID --span 0:120 --span 121:240\n"
         "\nUse profile@model:highest to request the highest supported effort."
         "\nOther effort values request an exact match."
     )
@@ -477,8 +479,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                              formatter_class=argparse.RawDescriptionHelpFormatter)
     council.json_failure = json_run_errors
     council_actions = council.add_subparsers(dest="action", required=True)
-    action_help = {"retry": "Retry failed or skipped reviewers", "resolve": "Close an unresolved finding"}
-    for action in ("run", "status", "show", "retry", "resolve"):
+    action_help = {"retry": "Retry failed or skipped reviewers", "resolve": "Close an unresolved finding",
+                   "clarify": "Ask the original member once, read-only, to clarify an unresolved finding",
+                   "split": "Split an unresolved finding into child claims with exact source spans"}
+    for action in ("run", "status", "show", "retry", "resolve", "clarify", "split"):
         command = council_actions.add_parser(
             action, help=action_help[action] if action in action_help else _council_text(action),
             description=("Retry failed or skipped reviews using the original brief, Git commit and round. "
@@ -514,6 +518,13 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                                      choices=("accept", "reject", "merge"))
                 command.add_argument("--target", metavar="FINDING_ID", help="Target finding in the same council")
                 command.add_argument("--rationale", help="Reason for the decision (required for rejection)")
+            elif action == "clarify":
+                command.add_argument("finding_id", metavar="FINDING_ID")
+            elif action == "split":
+                command.add_argument("finding_id", metavar="FINDING_ID")
+                command.add_argument("--span", dest="spans", action="append", required=True, metavar="START:END",
+                                     help="Child claim character span in the source report; repeat for each claim")
+                command.add_argument("--rationale", help="Reason for the split")
 
     # run
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
@@ -561,6 +572,9 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     )
 
     # handover / resume / pause / cancel / logs
+    from oksoko.campaign_cli import add_campaign_parser
+
+    add_campaign_parser(sub)
     p_ho = sub.add_parser("handover", help="Safely transfer director leadership to another agent")
     p_ho.add_argument("--to", help="Target provider (required for transfer)")
     p_ho.add_argument("--plan", action="store_true", help="List eligible handover targets without writing state")
@@ -849,6 +863,10 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
     elif args.action == "resolve":
         data = council.resolve(args.id, args.finding_id, args.resolution_action,
                                target=args.target, rationale=args.rationale)
+    elif args.action == "clarify":
+        data = council.clarify(args.id, args.finding_id)
+    elif args.action == "split":
+        data = council.split(args.id, args.finding_id, args.spans, rationale=args.rationale)
     else:
         data = council.read(args.id, show=args.action == "show")
 
@@ -873,6 +891,16 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
         if args.action == "resolve":
             resolution = summary["operator_resolutions"][-1]
             print("Finding", resolution["id"], resolution["disposition"], f"(complete={outcome['complete']})")
+        elif args.action == "split":
+            item = summary["finding_tracking"][args.finding_id]
+            print("Finding", args.finding_id, "split into", ", ".join(item["children"]),
+                  f"(complete={outcome['complete']})")
+        elif args.action == "clarify":
+            record = summary["clarifications"][args.finding_id]
+            print("Clarification", args.finding_id, record["status"], record["provider"], record.get("task_id") or "—")
+        for finding_id, record in summary.get("clarifications", {}).items():
+            if args.action != "clarify":
+                print("Clarification", finding_id, record.get("status"), record.get("provider"))
         if not outcome["complete"]:
             print("INCOMPLETE", " ".join(f"{key}={value}" for key, value in outcome.items()
                                          if key.endswith("_complete")))
@@ -903,6 +931,9 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             print(_council_text("review"), item["provider"], item["task_id"])
         for item in (*summary.get("reports", []), *summary.get("second_round_reports", [])):
             print(f"\n{item['provider']}\n{item['report']}")
+        for item in summary.get("clarification_reports", []):
+            print(f"\nClarification {item['id']} ({item['provider']})")
+            print("Saved clarification has changed." if item["stale"] else item["report"])
         for key in ("findings", "audit"):
             if key in summary:
                 print(f"\n{_council_text(key)}\n{summary[key]}")
@@ -911,7 +942,8 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
 
     _print_output(data, args.json, display)
     if ((args.action == "retry" and data["retry_status"] not in ("completed", "noop"))
-            or (args.action == "run" and data["status"] == "stopped")):
+            or (args.action == "run" and data["status"] == "stopped")
+            or (args.action == "clarify" and data["clarifications"][args.finding_id]["status"] != "answered")):
         return 1
     return 3 if args.strict and not outcome["complete"] else 0
 
@@ -1008,7 +1040,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         argv.insert(0, "--json")
     parser = build_parser(json_run_errors=bool(json_positions))
     args, extras = parser.parse_known_args(argv)
-    json_run = args.command in ("run", "council") and args.json
+    json_run = args.command in ("run", "council", "campaign") and args.json
     if extras:
         parser.json_failure = json_run
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -1025,6 +1057,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return _worker_report_command(args, engine.paths if engine is not None else resolve_paths())
         if has_managed_worker_marker():
             raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
+        if args.command == "campaign":
+            from oksoko.campaign_cli import run_campaign_command
+
+            paths = engine.paths if engine is not None else resolve_paths()
+            config = engine.config if engine is not None else None
+            _print_output(run_campaign_command(args, paths, config), args.json)
+            return 0
         if args.command == "verify-readonly":
             from oksoko.verify_readonly import check_auditor_tempdir_capability, run_readonly_verification
 
@@ -1569,9 +1608,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 _print_output(data, args.json)
                 return 0
             try:
-                data = eng.quota_summary(project_path)
+                data = eng.quota_summary(project_path, include_probe_diagnostics=True)
             except ProjectDirectoryChangedError:
-                data = eng.quota_summary(persist=False)
+                data = eng.quota_summary(persist=False, include_probe_diagnostics=True)
                 _warn_global_only(data, args.json)
             _add_stale_quota_readings(data["quotas"], eng.paths.state_dir)
             _print_output(data, args.json, lambda d: _print_quota(d))
@@ -2304,6 +2343,11 @@ def _print_quota(data: dict[str, Any]) -> None:
             f"availability={snap['availability']:13s} confidence={snap['confidence']:8s} "
             f"windows=[{win_str}] source={snap['source']}"
         )
+        diagnostic = snap.get("probe_diagnostic")
+        if isinstance(diagnostic, dict) and diagnostic.get("state") != "measured":
+            # The latest probe result, shown even when a stored hold sets the line above.
+            message = diagnostic.get("message")
+            print(f"      probe: {diagnostic.get('state', 'other')}" + (f" - {message}" if message else ""))
     pools = data.get("quota_pools") or {}
     if pools:
         print("  Deduplicated Quota Pools:")

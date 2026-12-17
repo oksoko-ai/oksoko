@@ -2,6 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.6]
+
+- **Recovery and handover.** Coordinators can record campaign scope, decisions and checkpoints across projects. Ownership checks protect handover. After heartbeat loss, Oksoko checks saved results and process evidence before a bounded retry. Uncertain work stays available for review.
+- **Councils.** Split a finding into traceable claims or request one targeted clarification from its original reviewer. Decisions retain their revision history.
+- **Quota and Panel.** Inspect missing measurements, shared pools and breakdowns by project, profile, provider and model. [Project APIs](docs/PANEL_API_V076.md) expose quota history, council decisions, campaign state and verification receipts.
+- **Claude.** The Panel accepts Claude’s `code#state` input and keeps submission errors visible. [Quota diagnostics](docs/CLAUDE_DIAGNOSTICS.md) distinguish refused settings from missing measurements.
+- **OpenCode.** Linux workers can run 2.5.1 with trusted Bubblewrap and a private server. The 1.19.6 path keeps `--pure`. Both require verified isolation and a listed free model for free routing.
+- **Upgrade.** [Back up state before upgrading](docs/INSTALLATION.md#upgrade-from-v075). The first writable open migrates schema 7 to schema 8. Restore the matching backup before rolling back.
+
 ## [0.7.5]
 
 Council operator closure, field reliability fixes, Claude quota compatibility and TD-07 signals, and built-in OpenCode free-model routing.

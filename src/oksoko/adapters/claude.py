@@ -42,6 +42,23 @@ CLAUDE_ISOLATION_ARGS = (
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
 _STREAM_JSON_PILOT_ENV = "OKSOKO_CLAUDE_STREAM_JSON_PILOT"
+
+# Quota reporting text. Messages name no path, setting key value, account or credential.
+CLAUDE_SETTINGS_REFUSAL_PREFIX = "Provider settings refused (isolated):"
+CLAUDE_DEFAULT_SETTINGS_REFUSAL_MESSAGE = (
+    f"{CLAUDE_SETTINGS_REFUSAL_PREFIX} the default Claude settings contain active hooks or another command"
+    " or billing override, so managed Claude refuses to start. Claude is installed; this is not an outage."
+    " Quota stays unknown. Oksoko never edits Claude settings; review them yourself or use an isolated"
+    " auth profile."
+)
+CLAUDE_ISOLATED_SETTINGS_REFUSAL_MESSAGE = (
+    f"{CLAUDE_SETTINGS_REFUSAL_PREFIX} this isolated Claude auth profile's settings contain active hooks"
+    " or another command or billing override, so managed Claude refuses to start. Claude is installed;"
+    " this is not an outage. Quota stays unknown. Oksoko never edits Claude settings."
+)
+CLAUDE_OFFLINE_MESSAGE = "Claude CLI not found; quota stays unknown."
+CLAUDE_AUTH_MESSAGE = "Claude is not logged in with a verified subscription account; quota stays unknown."
+CLAUDE_PAID_API_MESSAGE = "Claude uses paid API billing; subscription quota is not measured and stays unknown."
 _OBSERVATION_CONTEXT: ContextVar[tuple[Path, str] | None] = ContextVar(
     "oksoko_claude_stream_observation", default=None,
 )
@@ -298,13 +315,16 @@ class ClaudeAdapter(BaseAdapter):
             else self.discover_for(_probe_cwd(), expected_state_roots=expected_state_roots)
         )
         if not discovery.installed or discovery.authenticated is not True or discovery.billing.mode == "paid_api":
-            availability = (
-                Availability.AUTH_REQUIRED if discovery.installed else Availability.OFFLINE
-            )
+            if not discovery.installed:
+                availability, message = Availability.OFFLINE, CLAUDE_OFFLINE_MESSAGE
+            elif discovery.billing.mode == "paid_api":
+                availability, message = Availability.AUTH_REQUIRED, CLAUDE_PAID_API_MESSAGE
+            else:
+                availability, message = Availability.AUTH_REQUIRED, CLAUDE_AUTH_MESSAGE
             return QuotaSnapshot(
                 profile.profile_id, availability, source="discovery", confidence="unknown",
                 quota_pool=profile.effective_quota_pool, auth_profile=profile.auth_profile,
-                account_scope=profile.auth_profile,
+                account_scope=profile.auth_profile, error_message=message,
             )
         state_dir = expected_state_roots[2] if expected_state_roots is not None else resolve_paths().state_dir
         snapshot = read_quota(state_dir, profile)
@@ -312,6 +332,12 @@ class ClaudeAdapter(BaseAdapter):
             account, seat = discovery.quota_account
             snapshot = replace(snapshot, account_scope=account, seat_scope=seat)
         return snapshot
+
+    def settings_refusal_message(self) -> str:
+        """Describe a settings-override refusal for this profile without naming paths or values."""
+        if self.config_root is None:
+            return CLAUDE_DEFAULT_SETTINGS_REFUSAL_MESSAGE
+        return CLAUDE_ISOLATED_SETTINGS_REFUSAL_MESSAGE
 
     def model_catalog(self) -> tuple[ModelOption, ...]:
         efforts = ("low", "medium", "high")
@@ -374,6 +400,51 @@ class ClaudeAdapter(BaseAdapter):
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
         return parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
+
+
+_STATUSLINE_STATES = {
+    claude_statusline.SOURCE: "measured",
+    claude_statusline.STALE_SOURCE: "statusline_stale",
+    f"{claude_statusline.SOURCE}:invalid": "statusline_invalid",
+    f"{claude_statusline.SOURCE}:clock_skew": "statusline_invalid",
+}
+
+
+def claude_quota_diagnostic(snapshot: QuotaSnapshot) -> dict[str, Any]:
+    """Classify a Claude quota snapshot for reporting.
+
+    The result separates a settings refusal from an offline CLI and from a missing status-line
+    measurement. It carries only a state label, whether the profile is an isolated auth profile,
+    whether a fresh measured window exists, and the snapshot's own sanitized message. It never
+    changes availability, routing or settings.
+    """
+    source = snapshot.source
+    isolated = (snapshot.auth_profile not in (None, "default")
+                or snapshot.error_message == CLAUDE_ISOLATED_SETTINGS_REFUSAL_MESSAGE)
+    if source == "adapter_fault_isolated":
+        message = snapshot.error_message or ""
+        state = "settings_refused" if message.startswith(CLAUDE_SETTINGS_REFUSAL_PREFIX) else "probe_fault"
+    elif source == "registry":
+        state = "disabled"
+    elif source == "discovery":
+        if snapshot.availability == Availability.OFFLINE:
+            state = "offline"
+        elif snapshot.error_message == CLAUDE_PAID_API_MESSAGE:
+            state = "paid_api"
+        else:
+            state = "auth_required"
+    elif source == f"{claude_statusline.SOURCE}:missing":
+        state = "statusline_missing" if claude_statusline.statusline_supported() else "statusline_unsupported"
+    elif source == "scope_mismatch":
+        state = "scope_mismatch"
+    else:
+        state = _STATUSLINE_STATES.get(source, "other")
+    return {
+        "state": state,
+        "isolated_profile": isolated,
+        "quota_known": state == "measured" and any(w.remaining_pct is not None for w in snapshot.windows),
+        "message": snapshot.error_message,
+    }
 
 
 def _claude_quota_account(status: dict) -> tuple[str, str | None] | None:

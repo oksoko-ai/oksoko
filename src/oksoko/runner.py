@@ -44,13 +44,15 @@ def attempt_spool_context(spool, *, preserve_spool: bool = True):
 
 @contextmanager
 def capture_process_evidence():
-    """Expose process results to the calling managed stage before adapter parsing."""
+    """Expose process results before adapter parsing, including to enclosing captures."""
     results: list[ProcessResult] = []
     token = _process_evidence.set(results)
     try:
         yield results
     finally:
         _process_evidence.reset(token)
+        if results and (parent := _process_evidence.get()) is not None:
+            parent[:] = results
 
 
 @contextmanager

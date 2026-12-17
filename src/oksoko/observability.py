@@ -44,6 +44,8 @@ EVENT_CATALOG = {
     "external_job.reserved": "An external job receipt was reserved.",
     "failover.worker_subtask": "A worker subtask switched providers while retaining its director.",
     "lease.heartbeat_delayed": "The director lease heartbeat was delayed.",
+    "recovery.heartbeat_loss": "A stopped attempt was evaluated for bounded heartbeat recovery.",
+    "recovery.heartbeat_retry_claimed": "A fresh lease claimed the single permitted heartbeat retry.",
     "lease.heartbeat_exhausted": "The director lease heartbeat exhausted its contention deadline and stopped the adapter.",
     "lease.stale_reclaimed": "A stale director lease was reclaimed.",
     "lease.transferred": "The director lease was transferred, including any rebound task.",

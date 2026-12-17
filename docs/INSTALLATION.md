@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v075-verification-scope) tracks open verification for v0.7.5. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v076-verification-scope) tracks open verification for v0.7.6. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -218,6 +218,15 @@ Inspect the exact configuration snippet without modifying any CLI files:
 oksoko integrate --dry-run
 ```
 
+## Upgrade from v0.7.5
+
+Stop services and let active tasks finish. Back up the roots listed by `oksoko paths`,
+including consistent SQLite backups of state and memory. Keep the previous release.
+The first writable open migrates schema 7 to schema 8 for campaign records.
+Check database integrity, project and task counts, and service health before resuming work.
+To roll back, stop services, preserve the upgraded state separately, restore the
+matching schema 7 backup and reinstall v0.7.5. Older builds reject schema 8.
+
 ## Upgrade and rollback from v0.3.x
 
 1. Stop panel, bot, queue, MCP and ACP processes and let managed jobs settle.
@@ -225,16 +234,16 @@ oksoko integrate --dry-run
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.7.5 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.7.5`. The first writable state open migrates
-   the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 7.
+2. Install v0.7.6 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.7.6`. The first writable state open migrates
+   the main database from schema 2 (v0.3.0) or schema 5 (v0.3.1) to schema 8.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.7.5 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.7.6 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version
-   needs the matching pre-upgrade state because it refuses schema 7.
+   needs the matching pre-upgrade state because it refuses schema 8.
 
 ## Upgrade and rollback from v0.3.0
 

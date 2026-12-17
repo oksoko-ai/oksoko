@@ -137,6 +137,11 @@ class QuotaHistoryTests(unittest.TestCase):
         self.assertIsNotNone(rows[0]["before"])
         self.assertIsNotNone(rows[0]["after"])
         self.assertEqual(rows[0]["outcome"], "succeeded")
+        with engine.store.transaction() as tx:
+            tx.execute("UPDATE attempts SET model = ? WHERE attempt_id = ?", ("selected", rows[0]["attempt_id"]))
+        global_row, = engine.store.list_quota_measurements()
+        self.assertEqual(global_row["project_id"], outcome.task.project_id)
+        self.assertEqual(global_row["attempt_model"], "selected")
 
 
 if __name__ == "__main__":

@@ -68,7 +68,7 @@ uses managed cancellation after task binding. The latter verifies process-group
 exit before reporting cancellation. The same owner can open a new connection
 to retrieve the result or cancel the job.
 
-The current database uses schema 7. Rehearse with disposable state or a
+The current database uses schema 8. Rehearse with disposable state or a
 copy of existing state. Follow the [upgrade and rollback guide](../INSTALLATION.md#upgrade-and-rollback-from-v03x).
 
 ## Linux pilot results

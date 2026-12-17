@@ -53,7 +53,7 @@ from oksoko.core import (
     WorkerUnavailable, parse_mode_prefix,
 )
 from oksoko.demo import DEMO_STREAM, DemoError, demo_error, run_demo
-from oksoko.git_utils import GitError
+from oksoko.git_utils import GitError, inspect_git
 from oksoko.media_pipeline import MediaExtractor, MediaLimits, MediaPipelineError, discover_media_tools
 from oksoko.memory import MemoryConflictError
 from oksoko.memory_layers import MEMORY_LAYERS, redact_memory_entries, redact_memory_value
@@ -64,6 +64,10 @@ from oksoko.models import (
 from oksoko.observability import TaskTimelineNotFoundError, redacted_journal_event
 from oksoko.opencode_models import OpenCodeModelHistory, validate_model_pin
 from oksoko.onboarding import OnboardingError, OnboardingFolderError, OnboardingService
+from oksoko.panel_campaign_routes import campaign_action, list_campaigns, show_campaign
+from oksoko.panel_council_routes import decide_finding, list_councils, show_council
+from oksoko.panel_receipt_routes import MAX_RECEIPT_BODY, summarize_receipt
+from oksoko.panel_route_support import PROJECT_ROUTE_PATH, PanelRouteError, project_roots, scrub, segments
 from oksoko.panel_i18n import (
     BROWSER_I18N, DEFAULT_LANGUAGE, DEFAULT_UI_MODE, LANGUAGES, UI_MODES, get_catalog,
     normalize_language, normalize_ui_mode, translate, translate_service_text, translate_telegram_service,
@@ -1250,7 +1254,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                        or path in {UPDATE_APPLY_PATH, "/api/jobs", "/api/onboarding/complete", "/api/setup/workspace"}
                        or any(pattern.fullmatch(path) for pattern in (
                            TASK_CONTROL_PATH, PROJECT_OP_PATH, TASK_OP_PATH, ARTIFACT_PATH, FLEET_PATH,
-                           DELIVERABLE_APPLY_PATH, MEDIA_EXTRACT_PATH,
+                           DELIVERABLE_APPLY_PATH, MEDIA_EXTRACT_PATH, PROJECT_ROUTE_PATH,
                        )))
         if new_control and (origins or self.command in {"POST", "DELETE"}) and origins != [self._origin]:
             self._json(403, {"error": translate(self._requested_language(), "error.origin")})
@@ -1864,16 +1868,28 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if adapter is None:
             adapter = OpenCodeAdapter()
         if isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog:
-            now = time.monotonic()
+            deadline = time.monotonic() + (12.0 if fresh else 2.0)
+            # The cache is keyed to the executable identity (resolved path and file stamp), so an
+            # upgraded or replaced CLI is never reported with a catalog verified for another one.
+            identity = adapter.executable_identity()
             cached = getattr(adapter, "_panel_free_models_cache", None)
-            if not fresh and cached is not None and cached[0] > now:
-                models = cached[1]
+            now = time.monotonic()
+            if now >= deadline:
+                models = ()
+            elif (not fresh and identity is not None and isinstance(cached, tuple) and len(cached) == 3
+                    and cached[0] > now and cached[1] == identity):
+                models = cached[2]
             else:
                 # The card status endpoint must stay responsive even when a fresh
                 # OpenCode install has to fetch its catalog slowly. The dedicated
                 # model endpoint (fresh=True) can wait longer for a live probe.
-                models = adapter.discover_free_models(timeout=(12.0 if fresh else 2.0))
-                adapter._panel_free_models_cache = (now + 30.0, models)
+                # Models are listed only after the same `run` isolation preflight as execution.
+                verified, models = adapter.verified_free_models(timeout=deadline - now)
+                finished = time.monotonic()
+                if finished >= deadline:
+                    models = ()
+                else:
+                    adapter._panel_free_models_cache = (finished + 30.0, verified or identity, models)
         else:
             models = ()
         return {
@@ -2682,6 +2698,99 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         engine.save_fleet(data["name"], data["members"])
         return {"fleet": data["name"], "members": data["members"]}
 
+    def _bound_project(self, project_id: str) -> ProjectRecord:
+        """Resolve the route project and re-verify its registered directory binding on every request."""
+        project = self._project(project_id)
+        engine = self.server.jobs.engine
+        engine.require_control_context()
+        try:
+            bound = engine.require_project(Path(project.canonical_path), expected_project_id=project.project_id)
+        except (StoreError, OSError, PolicyViolationError) as exc:
+            raise PanelRouteError(409, "error.invalid_project", "project_binding_changed") from exc
+        if bound.project_id != project.project_id:
+            raise PanelRouteError(409, "error.invalid_project", "project_binding_changed")
+        return bound
+
+    def _route_query(self, path: str, *allowed: str) -> dict[str, str]:
+        if self.path == path:
+            return {}
+        if not allowed:
+            raise RequestError(400, "error.rejected")
+        try:
+            return self._query(*allowed)
+        except ValueError:
+            raise RequestError(400, "error.json") from None
+
+    def _route_body(self, limit: int = MAX_BODY) -> dict[str, Any]:
+        data = self._read_json(limit)
+        if self.server.token in json.dumps(data):
+            raise RequestError(400, "error.json")
+        return data
+
+    def _project_routes(self, match: re.Match[str], path: str) -> dict[str, Any]:
+        """Project-bound quota history, council, campaign and receipt routes (v0.7.6)."""
+        engine = self.server.jobs.engine
+        project = self._bound_project(unquote(match[1]))
+        area, parts = match[2], segments(match[3])
+        if area == "quota-history":
+            self._method("GET")
+            if parts:
+                raise RequestError(404, "error.page_missing")
+            run_id = self._route_query(path, "run_id").get("run_id")
+            if run_id is not None and not re.fullmatch(r"tsk-[0-9a-f]{12}|[0-9a-f]{32}", run_id):
+                raise PanelRouteError(400, "error.rejected", "invalid_run_id")
+            from oksoko.quota_reporting import project_history
+
+            try:
+                history = project_history(engine, Path(project.canonical_path), run_id)
+            except (ValueError, StoreError, SecurityError) as exc:
+                raise PanelRouteError(404, "error.page_missing", "run_missing") from exc
+            return scrub({"project_id": project.project_id, **history},
+                         roots=project_roots(project, engine.paths.state_dir))
+        if area == "councils":
+            if not parts:
+                self._method("GET")
+                self._route_query(path)
+                return list_councils(engine, project)
+            if len(parts) == 1:
+                self._method("GET")
+                self._route_query(path)
+                return show_council(engine, project, parts[0])
+            if len(parts) == 4 and parts[1] == "findings":
+                self._method("POST")
+                self._route_query(path)
+                self._require_writable_control()
+                return decide_finding(engine, project, parts[0], parts[2], parts[3], self._route_body())
+            raise RequestError(404, "error.page_missing")
+        if area == "campaigns":
+            if not parts:
+                self._method("GET")
+                self._route_query(path)
+                return list_campaigns(engine, project)
+            if len(parts) == 1:
+                self._method("GET")
+                return show_campaign(engine, project, parts[0], self._route_query(path, "after", "limit"))
+            if len(parts) == 2:
+                self._method("POST")
+                self._route_query(path)
+                if parts[1] != "check-takeover":
+                    self._require_writable_control()
+                return campaign_action(engine, project, parts[0], parts[1], self._route_body())
+            raise RequestError(404, "error.page_missing")
+        if parts != ["verify-readonly"]:
+            raise RequestError(404, "error.page_missing")
+        self._method("POST")
+        self._route_query(path)
+
+        def current_head() -> str | None:
+            try:
+                snapshot = inspect_git(Path(project.canonical_path), local_only=True)
+            except (GitError, OSError):
+                return None
+            return snapshot.head_sha if snapshot.is_git_repo else None
+
+        return summarize_receipt(project, self._route_body(MAX_RECEIPT_BODY), current_head=current_head)
+
     def _present_jobs(self, payload: dict[str, Any], lang: str) -> None:
         jobs = payload.get("jobs", [])
         if "job" in payload:
@@ -2926,6 +3035,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 timeline = self.server.jobs.engine.get_task_timeline(project.project_id, unquote(trace[2]))
                 self._json(200, timeline)
                 return
+            if project_route := PROJECT_ROUTE_PATH.fullmatch(path):
+                self._json(200, self._project_routes(project_route, path))
+                return
             mode = self.headers.get("X-Oksoko-UI-Mode")
             if path not in {"/api/ui/preferences", "/api/ui/catalog"} and (
                 self.headers.get("Accept-Language") not in LANGUAGES or mode not in UI_MODES
@@ -3001,6 +3113,10 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if exc.status == 429 and str(exc) == "error.pair_limited":
                 self._retry_after = PAIR_TTL
             status, payload = exc.status, {"error": translate(lang, str(exc), **exc.values)}
+        except PanelRouteError as exc:
+            status, payload = exc.status, {"error": translate(lang, exc.key), "code": exc.code}
+            if exc.detail:
+                payload["detail"] = exc.detail
         except AuthFlowError as exc:
             messages = {
                 "This profile already has an active sign-in": "signin.busy",
@@ -3011,7 +3127,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             }
             key = messages.get(str(exc), "signin.cli_missing" if exc.status == 503 else "signin.signin_failed")
             code = key.removeprefix("signin.")
-            message = translate(lang, key)
+            message = translate(lang, "signin.invalid_format" if str(exc) == "Invalid sign-in code" else key)
             status, payload = exc.status, {"error": message, "code": code, "message": message,
                                            "signed_in": False, "admitted": False}
         except PolicyViolationError:

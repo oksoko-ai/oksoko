@@ -27,7 +27,7 @@ Operatör, ilgili proje ve profil için yürütmeyi yetkilendirmek üzere yerel 
 
 `oksoko_external_job_receipt` durumu, iş kimliğini, varsa bağlantılı görevi ve yetkili başlatma sayısını, tamamlandığında da boyutu sınırlanmış sonucu döndürür. `oksoko_external_job_cancel`, çalışan ajan oluşturulmadan önce ayrılan işi iptal eder. Görev bağlandıktan sonra ise yönetilen iptali kullanır. Bu durumda iptali bildirmeden önce süreç grubunun çıktığını doğrular. Aynı sahip, sonucu almak veya işi iptal etmek için yeni bir bağlantı açabilir.
 
-Güncel veritabanı şema 7 kullanır. Provayı geçici durumla veya mevcut durumun bir kopyasıyla yapın. [Yükseltme ve geri alma kılavuzunu](../INSTALLATION.md#v03x-sürümünden-yükseltme-ve-geri-alma) izleyin.
+Güncel veritabanı şema 8 kullanır. Provayı geçici durumla veya mevcut durumun bir kopyasıyla yapın. [Yükseltme ve geri alma kılavuzunu](../INSTALLATION.md#v03x-sürümünden-yükseltme-ve-geri-alma) izleyin.
 
 ## Linux pilotunun sonuçları
 

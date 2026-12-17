@@ -286,6 +286,63 @@ class TestAuthFlowService(LocalStateCase):
                 finally:
                     service.shutdown()
 
+    def test_claude_accepts_one_code_state_separator_for_named_profile(self):
+        profile = create_clean_profile(self.engine, "claude", name="claude-hash")["name"]
+        for submitted in ("a#bc", "aB._/+=-#0123456789xyz", "c" * 255 + "#" + "s" * 256):
+            with self.subTest(length=len(submitted)):
+                received = self.root / "received"
+                received.unlink(missing_ok=True)
+                cli = FakeCLI(DEVICE_CODE,
+                              f"from pathlib import Path\nPath({str(received)!r}).write_text(sys.stdin.readline())\n"
+                              + HOLD)
+                service = self.service(cli)
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    flow_id = service.start("claude", profile)["flow_id"]
+                    try:
+                        self.assertEqual(cli.calls[0][0][:3], ["claude", "auth", "login"])
+                        self.assertIn("CLAUDE_CONFIG_DIR", cli.calls[0][1]["env"])
+                        self.wait_for_flow(lambda: service.status(flow_id), lambda flow: flow["code"])
+                        errors = []
+                        for invalid in ("a#b", "#abcd", "abcd#", "#", "####", "ab##cd", "ab#cd#ef",
+                                        "ab #cd", "ab# cd", "ab#cd ", "ab\t#cd", "ab#cd\n", "ab\n#cd",
+                                        "ab#c\rd", "ab#cé", "ab!#cd", "ab#c%d", "c" * 256 + "#" + "s" * 256,
+                                        "x" * 513, "abc", ""):
+                            with self.assertRaises(AuthFlowError) as raised:
+                                service.submit_code(flow_id, invalid)
+                            self.assertEqual(raised.exception.status, 400)
+                            self.assertEqual(str(raised.exception), "Invalid sign-in code")
+                            errors.append(str(raised.exception))
+                        self.assertFalse(received.exists())
+                        visible = self.wait_for_flow(lambda: service.status(flow_id), lambda flow: flow["code"])
+                        self.assert_flow(visible, "pending", code=DEVICE_CODE)
+                        payload = service.submit_code(flow_id, submitted)
+                        self.wait_for(lambda: received.exists() and received.stat().st_size > 0)
+                        self.assertEqual(received.read_text(), submitted + "\n")
+                        self.assert_flow_error(409, service.submit_code, flow_id, "next#code")
+                        self.assert_flow_error(409, service.submit_code, flow_id, submitted)
+                        public = json.dumps([payload, service.status(flow_id), errors])
+                        self.assertNotIn(submitted, public)
+                        self.assertNotIn("#", public)
+                    finally:
+                        service.shutdown()
+                self.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
+
+    def test_code_state_separator_is_rejected_for_other_providers(self):
+        received = self.root / "received"
+        cli = FakeCLI(DEVICE_CODE,
+                      f"from pathlib import Path\nPath({str(received)!r}).write_text(sys.stdin.readline())\n" + HOLD)
+        service = self.service(cli)
+        flow_id = service.start("codex")["flow_id"]
+        with self.assertRaises(AuthFlowError) as raised:
+            service.submit_code(flow_id, "abcd#efgh")
+        self.assertEqual((raised.exception.status, str(raised.exception)), (400, "Invalid sign-in code"))
+        self.assertFalse(received.exists())
+        # The rejected separator form does not consume the one-shot submission.
+        service.submit_code(flow_id, "plain-code")
+        self.wait_for(lambda: received.exists() and received.stat().st_size > 0)
+        self.assertEqual(received.read_text(), "plain-code\n")
+        self.assert_flow_error(409, service.submit_code, flow_id, "second-plain-code")
+
     def test_completion_requires_zero_exit_and_successful_probe(self):
         for returncode, verified, expected in ((0, True, "completed"), (0, False, "failed"),
                                                 (3, True, "failed")):
@@ -643,6 +700,46 @@ class TestPanelControlAPI(LocalStateCase):
         self.assert_flow(self.request("DELETE", path)[0], "canceled", api=True)
         self.assert_flow(flow_status(), "canceled", api=True)
         self.request("GET", SIGNIN + "/" + "0" * 32, 404)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX PTYs for the fake sign-in CLI")
+    def test_panel_claude_signin_accepts_code_state_after_invalid_attempts(self):
+        name = "claude-web"
+        received = self.root / "received"
+        cli = FakeCLI("https://claude.ai/oauth/authorize?fixture=1",
+                      f"from pathlib import Path\nPath({str(received)!r}).write_text(sys.stdin.readline())\n"
+                      + "sys.exit(0)\n")
+        verifier = Mock(return_value=True)
+        self.server.auth_flows = AuthFlowService(self.engine, spawner=cli, verifier=verifier)
+        self.addCleanup(self.server.auth_flows.shutdown)
+        create = {"provider": "claude", "name": name, "label": "Panel Claude fixture"}
+        self.assertEqual(self.request("POST", CREATE_PROFILE, 201, data=create)[0], create)
+        start, _ = self.request("POST", SIGNIN, 202, data={"provider": "claude", "profile": name})
+        path = f"{SIGNIN}/{start['flow_id']}"
+        self.wait_for_flow(lambda: self.request("GET", path)[0], lambda flow: flow["url"])
+        submitted = "Fixture-Auth_Code.0123#fixture-state-4567"
+        responses = []
+        for invalid in ("x" * 255 + "#" + "y" * 257, "ab##cd", "ab#cd#ef", "#abcd", "abcd#", "ab #cd", "ab#cd\n", "ab#cé"):
+            rejected, _ = self.request("POST", path + "/code", 400, data={"code": invalid})
+            self.assertEqual((rejected["code"], rejected["signed_in"], rejected["admitted"]),
+                             ("code_rejected", False, False))
+            self.assertIn("#", rejected["message"])
+            self.assertNotIn(invalid, json.dumps(rejected))
+            responses.append(rejected)
+        self.assertFalse(received.exists())
+        accepted, _ = self.request("POST", path + "/code", data={"code": submitted})
+        responses.append(accepted)
+        self.wait_for(lambda: received.exists() and received.stat().st_size > 0)
+        self.assertEqual(received.read_text(), submitted + "\n")
+        completed = self.wait_for_flow(lambda: self.request("GET", path)[0],
+                                       lambda flow: flow["state"] != "pending")
+        self.assert_flow(completed, "completed", api=True)
+        verifier.assert_called_once_with("claude", name)
+        responses.append(completed)
+        responses.append(self.request("POST", path + "/code", 409, data={"code": submitted})[0])
+        public = json.dumps(responses)
+        self.assertNotIn(submitted, public)
+        for part in submitted.split("#"):
+            self.assertNotIn(part, public)
 
     def test_task_cancel_and_resume_are_idempotent_and_project_scoped(self):
         project_path, other_path = self.root / "project", self.root / "other"

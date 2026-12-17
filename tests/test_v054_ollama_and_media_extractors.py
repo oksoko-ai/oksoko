@@ -22,7 +22,8 @@ from oksoko.core import OksokoEngine
 from oksoko.media_pipeline import MediaExtractor, MediaLimits, MediaPipelineError
 from oksoko.panel_i18n import get_catalog
 from oksoko.web import OLLAMA_MODELS_PATH, _PanelHandler
-from oksoko.web_ui import HTML, PANEL_ASSETS
+
+from tests.test_v04_onboarding_and_remote import PanelHarness
 
 GIB = 1024**3
 
@@ -128,7 +129,7 @@ class OllamaDiscoveryTests(unittest.TestCase):
                 OpenAICompatLocalAdapter("local-test", base_url="http://127.0.0.1:11434/v1", model=model)
 
 
-class OllamaPanelTests(unittest.TestCase):
+class OllamaPanelTests(PanelHarness):
     def test_authenticated_read_only_endpoint_and_model_choices(self):
         with tempfile.TemporaryDirectory() as temp:
             engine = OksokoEngine(paths=resolve_paths(Path(temp) / "state"))
@@ -179,15 +180,20 @@ class OllamaPanelTests(unittest.TestCase):
                     self.assertEqual(request(lang=lang),
                                      (503, {"error": get_catalog(lang)["setup.ollama_unavailable"]}))
 
-    def test_picker_assets_and_translations(self):
+    def test_ollama_catalog_translations(self):
         for key in ("discover", "model", "select", "loading", "empty", "unavailable", "unconfigured",
                     "over_budget", "fit_unknown", "memory"):
             key = f"setup.ollama_{key}"
             self.assertTrue(get_catalog("en")[key])
             self.assertNotEqual(get_catalog("en")[key], get_catalog("tr")[key])
-        self.assertIn(b'id="ollama-model"', HTML)
-        self.assertIn(OLLAMA_MODELS_PATH.encode(), PANEL_ASSETS["/panel.js"][0])
-        self.assertIn(b'provider.value = ollamaModel.value', PANEL_ASSETS["/panel.js"][0])
+
+    def test_served_agents_view_renders_ollama_discovery_results(self):
+        agents = self.browser_script("/app/js/views/agents.js")
+        self.assertIn('id: "agent-ollama"', agents)
+        self.assertIn(f'get("{OLLAMA_MODELS_PATH}")', agents)
+        self.assertIn("run(discover, error, findModels)", agents)
+        self.assertIn('models.map(model => h("li", null, model.name', agents)
+        self.assertIn('t("noModels")', agents)
 
 
 class MediaExtractionTests(unittest.TestCase):

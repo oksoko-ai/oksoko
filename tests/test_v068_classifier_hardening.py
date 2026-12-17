@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from oksoko.adapters import CodexAdapter, OpenCodeAdapter, RunRequest
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.adapters.opencode import OpenCodeRunCapabilities
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine, SubtaskSpec
@@ -182,6 +183,9 @@ class OpenCodeManagedLaunchTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.binary.chmod(0o700)
+        # The fixture models a 1.x CLI whose `run --help` lists --pure (v0.7.6 isolation preflight).
+        self.enterContext(patch("oksoko.adapters.opencode.probe_run_capabilities",
+                                return_value=OpenCodeRunCapabilities("compatible", "1.19.6")))
 
     def test_slow_catalog_uses_one_probe_through_managed_model_admission(self):
         for args in (("init", "-q"), ("commit", "--allow-empty", "-qm", "fixture")):
@@ -211,7 +215,7 @@ class OpenCodeManagedLaunchTests(unittest.TestCase):
                 return execute(*args, **kwargs)
 
         with patch(PROBE, probe), patch.object(adapter, "execute", side_effect=execute_with_slow_probe), \
-                patch("oksoko.adapters.opencode.time", clock, create=True), patch("oksoko.runner.time", clock), \
+                patch("oksoko.adapters.opencode._monotonic", clock.monotonic), patch("oksoko.runner.time", clock), \
                 patch.object(engine.runner, "run", wraps=engine.runner.run) as run:
             outcome = engine.run_managed_task(
                 project_path=self.project, prompt="Read the fixture", mode=Mode.SOLO, director_provider="opencode",
@@ -248,11 +252,19 @@ class OpenCodeManagedLaunchTests(unittest.TestCase):
         adapter = OpenCodeAdapter()
         request = RunRequest(prompt="Read the fixture", working_dir=self.project, timeout_seconds=5)
         runner = Mock()
-        clock = Mock()
-        clock.monotonic.side_effect = (0, 1, 5)
+        now = [0.0]
 
-        with patch(PROBE, return_value=(0, FREE_MODEL, "")) as probe, \
-                patch("oksoko.adapters.opencode.time", clock):
+        def identity(binary):
+            now[0] = 1.0
+            return (binary,)
+
+        def catalog(*args, **kwargs):
+            now[0] = 5.0
+            return 0, FREE_MODEL, ""
+
+        with patch(PROBE, side_effect=catalog) as probe, \
+                patch("oksoko.adapters.opencode._monotonic", side_effect=lambda: now[0]), \
+                patch.object(adapter, "_binary_identity", side_effect=identity):
             result = adapter.execute(request, runner)
         self.assertEqual(probe.call_args.kwargs["timeout"], 4)
         self.assertEqual(result.error_kind, ErrorKind.TIMEOUT)

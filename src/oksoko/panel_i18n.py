@@ -61,6 +61,7 @@ _TRANSLATIONS = {
     'signin.verification_timeout': ('Doğrulama zaman aşımına uğradı. Biraz sonra tekrar deneyin.', 'Verification timed out. Try again in a moment.'),
     'signin.signin_failed': ('Oturum açılamadı. Resmî uygulamada tekrar deneyin.', 'Sign-in failed. Try again in the official application.'),
     'signin.busy': ('Bu profil için zaten bir giriş işlemi sürüyor. Bitince tekrar deneyin.', 'A sign-in is already running for this profile. Try again when it finishes.'),
+    'signin.invalid_format': ('Kod biçimi geçersiz. Kodu boşluksuz girin. Claude kodunda # varsa iki kısmı da kopyalayın.', 'Invalid code format. Remove spaces. If Claude shows a #, copy both parts including the separator.'),
     'signin.code_rejected': ('Kod kabul edilmedi veya bu akış artık kod alamıyor. Yeni giriş başlatın.', 'The code was rejected or this flow can no longer accept a code. Start a new sign-in.'),
     'signin.cli_missing': ('Resmî giriş aracı başlatılamadı. Kurulumu kontrol edin.', 'The official sign-in CLI could not start. Check its installation.'),
     'signin.flow_expired': ('Giriş süresi doldu. Yeni bir giriş başlatın.', 'The sign-in flow expired. Start a new sign-in.'),

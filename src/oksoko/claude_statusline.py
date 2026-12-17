@@ -188,6 +188,32 @@ def valid_statusline_profile(profile: str) -> bool:
     return _PROFILE.fullmatch(profile) is not None
 
 
+# Reporting text for a profile without a status-line reading. It names no path, profile
+# value or setting content, and never suggests that Oksoko edits Claude settings itself.
+MISSING_UNSUPPORTED = (
+    "Claude status-line measurement is unsupported on this platform; quota stays unknown."
+    " Do not add a statusLine to Claude settings, managed Claude refuses it."
+)
+MISSING_DEFAULT = (
+    "No Claude status-line reading for the default profile; quota stays unknown."
+    " To measure it, add the statusLine shown by `oksoko doctor` to your Claude user settings yourself"
+    " and use Claude interactively."
+)
+MISSING_ISOLATED = (
+    "No Claude status-line reading for this isolated auth profile; quota stays unknown."
+    " Readings from the default Claude profile are never used for it. To measure it, add the statusLine"
+    " shown by `oksoko doctor` for this profile to the isolated profile's own settings yourself"
+    " and use Claude interactively with that configuration."
+)
+
+
+def missing_statusline_message(account: str) -> str:
+    """Explain a missing reading without exposing paths, values or settings."""
+    if not statusline_supported():
+        return MISSING_UNSUPPORTED
+    return MISSING_DEFAULT if account == "default" else MISSING_ISOLATED
+
+
 def _snapshot_name(profile: str) -> str:
     if not valid_statusline_profile(profile):
         raise ValueError("Invalid status-line profile")
@@ -548,7 +574,7 @@ def _read_profile(state_dir: Path, profile_id: str, account: str, quota_pool: st
                 failure = failure or unknown("clock_skew", "Status-line observation is more than 60 seconds in the future")
                 continue
         except (FileNotFoundError, json.JSONDecodeError, UnicodeError, RecursionError):
-            failure = failure or unknown("missing")
+            failure = failure or unknown("missing", missing_statusline_message(account))
             continue
         except (OSError, ValueError):
             failure = failure or unknown("invalid")
@@ -575,7 +601,7 @@ def _read_profile(state_dir: Path, profile_id: str, account: str, quota_pool: st
             latest = observed
             written_at = data["written_at"]
     if latest is None:
-        return failure or unknown("missing")
+        return failure or unknown("missing", missing_statusline_message(account))
     windows = [entry[2] for entry in selected.values()]
     try:
         deadline = max([latest + timedelta(seconds=ttl)] + [parse_iso(w.fresh_until) for w in windows])

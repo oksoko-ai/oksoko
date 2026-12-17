@@ -27,6 +27,10 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
+## v0.7.6 doğrulama kapsamı
+
+OpenCode 2.5.1 işçileri Linux, güvenilir sistem Bubblewrap kurulumu, kullanıcı ad alanları ve yerel soketler gerektirir. Dosya sistemi yalıtımı ana makinenin ağını ve yerel servislerini kapsamaz. Yerel hizmetlerde kimlik doğrulaması kullanın. Gerçek CLI yerel test modeliyle okuma ve yazma görevlerinde doğrulandı. Sağlayıcı sınırı sonrası canlı ücretsiz model yanıtı henüz doğrulanmadı. Claude kotası ayrı bir etkileşimli oturumda ölçüldü. Yeni Claude koduyla tarayıcı giriş testi bekliyor. Şema 7 verilerini açmadan önce [yükseltme adımlarını](docs/INSTALLATION.md#v075-sürümünden-yükseltme) okuyun.
+
 ## v0.7.5 doğrulama kapsamı
 
 - **Claude kota girdisi.** `oksoko claude-statusline`, `used_percentage` için yedek olarak `utilization` alanını, saat dilimi içeren ISO 8601 `resets_at` değerlerini ve pencerelerin bağımsız ayrıştırılmasını kabul eder. Saat dilimsiz veya aşırı zaman damgaları ile bozuk pencereler yok sayılır; geçerli kardeş pencere kaybolmaz.

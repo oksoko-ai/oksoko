@@ -56,6 +56,11 @@ class RecoveredSpool:
     stdout_bytes: int
     stderr_bytes: int
 
+    @property
+    def interrupted_by_signal(self) -> bool:
+        # The POSIX gate maps a signal exit to 128 + signum in the receipt.
+        return self.returncode in (137, 143)
+
 
 @dataclass(frozen=True)
 class SpoolInspection:
@@ -226,7 +231,7 @@ def inspect_attempt_spool(
 
     try:
         receipt = json.loads(receipt_raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
+    except (ValueError, RecursionError):
         return SpoolInspection("invalid", reason="exit_receipt_malformed_json")
     if not isinstance(receipt, dict):
         return SpoolInspection("invalid", reason="exit_receipt_not_object")
@@ -246,9 +251,11 @@ def inspect_attempt_spool(
         return SpoolInspection("invalid", reason="attempt_id_mismatch")
     if receipt.get("task_id") != expected_task_id:
         return SpoolInspection("invalid", reason="task_id_mismatch")
-    if expected_fencing_token is not None and receipt.get("fencing_token") != expected_fencing_token:
+    if expected_fencing_token is not None and (
+        type(receipt.get("fencing_token")) is not int or receipt["fencing_token"] != expected_fencing_token
+    ):
         return SpoolInspection("invalid", reason="fencing_token_mismatch")
-    if expected_pgid is not None and receipt.get("pgid") != expected_pgid:
+    if expected_pgid is not None and (type(receipt.get("pgid")) is not int or receipt["pgid"] != expected_pgid):
         return SpoolInspection("invalid", reason="pgid_mismatch")
     rc = receipt.get("returncode")
     if type(rc) is not int:

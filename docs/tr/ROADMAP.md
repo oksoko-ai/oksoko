@@ -37,6 +37,7 @@
 - Panel, Telegram botu, CLI, yerel MCP ve yerel ACP kendi iş akışlarını destekler. Linux, macOS ve Windows’ta kullanıcıya özel kurulum ve yapılandırma kullanılabilir.
 - Bağdaştırıcı kataloğu, SDK uyumluluk kitleri, kapsamı belirlenmiş bağlayıcılar ve medyadan içerik çıkarma, platform ve kabul sınırları çerçevesinde kullanılabilir.
 - Panelde kota devir kartları, Yapılan kontroller bölümü ve teslimat incelemesi, çalışan ajan raporları, bellekte arama ve çakışma incelemesi, kayıtlı filolar ve yama karşılaştırması bulunur. Çevrimdışı tanıtım ve salt okunur, hazır oturumlu Codex pilotu da kullanılabilir.
+- v0.7.6 kampanya devri, sınırlı kurtarma, konsül iddia takibi, kota kırılımları ve Linux üzerinde yalıtılmış OpenCode 2.5.1 işçileri ekledi.
 - v0.7.5 konsül operatör çözümü, SQLite çekişme yeniden denemeleri, yönetilen sarmalayıcı sahibi `HOME` çözümü, esnek Claude durum satırı kota ayrıştırması ve pasif `rate_limit_event` pilotu, TD-07 bilgilendirme kota sinyalleri ile yerleşik OpenCode canlı ücretsiz model yönlendirmesi, sabitleme ve panel durumunu ekledi.
 
 Sürüm ayrıntıları için [değişiklik günlüğüne](CHANGELOG.md) bakın.

@@ -4,6 +4,15 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.6]
+
+- **Kurtarma ve devir.** Koordinatörler birden çok proje için kampanya kapsamını, kararları ve kontrol noktalarını kaydedebilir. Devirde sahiplik denetlenir. Oksoko, bağlantısı kesilen bir görevi yeniden denemeden önce kayıtlı sonuçları ve süreç durumunu kontrol eder. Belirsiz işler incelemeye bırakılır.
+- **Konsül.** Bir bulguyu izlenebilir alt iddialara ayırabilir veya ilk inceleyenden tek seferlik ek açıklama isteyebilirsiniz. Karar geçmişi korunur.
+- **Kota ve panel.** Eksik ölçümleri, ortak havuzları ve proje, profil, sağlayıcı ve model kırılımlarını inceleyebilirsiniz. [Proje API’leri](../PANEL_API_V076.md) kota geçmişini, konsül kararlarını, kampanya durumunu ve doğrulama kayıtlarını sunar.
+- **Claude.** Panel Claude için `kod#durum` biçimini kabul eder ve gönderim hatalarını görünür tutar. [Kota tanılaması](../CLAUDE_DIAGNOSTICS.md) reddedilen ayarlarla eksik ölçümleri ayırır.
+- **OpenCode.** Linux işçileri 2.5.1 sürümünde güvenilir Bubblewrap ve özel sunucu kullanır. 1.19.6 sürümünde `--pure` korunur. Ücretsiz yönlendirme için doğrulanmış yalıtım ve katalogda listelenen ücretsiz bir model gerekir.
+- **Yükseltme.** [Önce durumu yedekleyin](docs/INSTALLATION.md#v075-sürümünden-yükseltme). İlk yazılabilir açılışta şema 7’den 8’e geçilir. Geri dönüşte önceki sürümle eşleşen yedeği geri yükleyin.
+
 ## [0.7.5]
 
 Konsül operatör kapanışı, saha güvenilirlik düzeltmeleri, Claude kota uyumluluğu ve TD-07 sinyalleri ile yerleşik OpenCode ücretsiz model yönlendirmesi.

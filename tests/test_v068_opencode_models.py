@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from oksoko.adapters import OpenCodeAdapter
-from oksoko.adapters.opencode import _MODELS_PROBE_TIMEOUT_SECONDS
+from oksoko.adapters.opencode import _MODELS_PROBE_TIMEOUT_SECONDS, OpenCodeRunCapabilities
 from oksoko.runner import ProcessResult
 
 
@@ -37,7 +37,10 @@ class OpenCodeV068ModelTests(unittest.TestCase):
             binary.touch(mode=0o700)
             adapter = OpenCodeAdapter()
             output = "\n".join((*MODELS, "other/provider-free", "opencode/paid-model", "noise-opencode/model-free"))
+            # The fixture models a 1.x CLI whose `run --help` lists --pure (v0.7.6 isolation preflight).
             with patch.dict(os.environ, {"HOME": str(home), "PATH": ""}, clear=True), \
+                    patch("oksoko.adapters.opencode.probe_run_capabilities",
+                          return_value=OpenCodeRunCapabilities("compatible", "1.19.6")), \
                     patch("oksoko.adapters.opencode.run_probe_cmd", return_value=(0, output, "")) as probe:
                 found = adapter._find_binary()
                 self.assertEqual(found, str(binary))
@@ -47,7 +50,8 @@ class OpenCodeV068ModelTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 1)
             args, kwargs = probe.call_args
             self.assertEqual(args[0], [str(binary), "models"])
-            self.assertEqual(kwargs["timeout"], _MODELS_PROBE_TIMEOUT_SECONDS)
+            # The preflight and the catalog read share one deadline.
+            self.assertLessEqual(kwargs["timeout"], _MODELS_PROBE_TIMEOUT_SECONDS)
             self.assertGreaterEqual(kwargs["timeout"], 20)
             self.assertNotEqual(kwargs["cwd"], home)
 

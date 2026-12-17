@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import combinations
@@ -18,6 +18,10 @@ from uuid import uuid4
 from oksoko.adapters import OpenCodeAdapter
 from oksoko.conversation import _private_directory, _validate_private_directory
 from oksoko.core import OksokoEngine, PolicyViolationError, QuotaAdmissionDenied, SubtaskSpec
+from oksoko.council_claims import (
+    CLARIFICATION_BYTES, ancestors, build_children, clarification_prompt, descendants, dissent_refs,
+    excerpt_issue, lineage_root, parse_spans, split_fingerprint, split_issues, split_source_issues,
+)
 from oksoko.council_round2 import RoundTwoBudgetError, round_two_packets
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, inspect_git
@@ -39,6 +43,9 @@ _PATCH_BYTES = 64 * 1024
 _ROUND_CONTEXT_BYTES = 64 * 1024
 _REPORT_VERSION = 1
 _UNKNOWN = "UNKNOWN"
+# Transient read-time proof that every split was verified against its saved source report.
+# It is derived on each read and never persisted.
+_SPLIT_VERIFIED = "split_sources_verified"
 _DIAGNOSTIC_CHARS = 512
 _MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS = 2
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -601,13 +608,35 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
                  and not summary.get("decision_reviews")
                  and summary.get("unresolved_loss") is False
                  and not any(missing.values())
-                 and all(row.get("disposition") in ("accepted", "merged", "rejected")
+                 and all(row.get("disposition") in ("accepted", "merged", "rejected", "split")
                          for row in records.values())
+                 and not split_issues(records)
+                 # Split decisions count only after their evidence was verified against the saved sources.
+                 and summary.get(_SPLIT_VERIFIED) == split_fingerprint(records)
                  and not _merge_issues(records, set(summary.get("synthesis_targets", ()))))
     audit = not summary.get("fix") or summary.get("audit_status") == "valid"
     return dict(execution_complete=execution, rounds=rounds, participation_complete=participation,
                 coverage_complete=delivered, decisions_complete=decisions, audit_complete=audit,
                 complete=execution and participation and decisions and audit)
+
+
+class StaleRevisionError(ValueError):
+    """An operator decision was prepared against an older resolution revision."""
+
+    def __init__(self, current: int, expected: int) -> None:
+        super().__init__(f"The council changed since revision {expected}; review revision {current} first.")
+        self.current, self.expected = current, expected
+
+
+def _require_revision(summary: dict[str, Any], expected_revision: int | None) -> None:
+    """Compare the reviewed revision with the summary read under the operator lock."""
+    if expected_revision is None:
+        return
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("Expected revision must be a non-negative integer.")
+    current = summary.get("resolution_revision", 0)
+    if current != expected_revision:
+        raise StaleRevisionError(current, expected_revision)
 
 
 class Council:
@@ -632,6 +661,7 @@ class Council:
             raise ValueError(translate(self.lang, "council.not_found")) from None
         except OSError:
             raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
+        summary.pop(_SPLIT_VERIFIED, None)  # Never trust a stored proof; derive it below.
         findings = None
         if summary.get("synthesis_status") in ("valid", "incomplete"):
             targets = set()
@@ -650,6 +680,13 @@ class Council:
                 summary["synthesis_targets"] = sorted(targets)
             tracking = summary.get("finding_tracking", {})
             issues = _merge_issues(tracking, targets)
+            # A damaged split lineage must never count as a decision.
+            lineage = split_issues(tracking)
+            # A split that lost evidence against its saved source must never count as a decision.
+            lineage = {**self._split_source_issues(directory, summary, tracking, skip=lineage), **lineage}
+            if lineage:
+                summary["split_issues"] = lineage
+                issues = {**issues, **lineage}
             if issues:
                 for key, issue in issues.items():
                     tracking[key].update(disposition="unresolved", decision_issue=issue)
@@ -659,6 +696,9 @@ class Council:
                 summary["unresolved_loss"] = True
                 if summary["synthesis_status"] == "valid":
                     summary["synthesis_status"] = "incomplete"
+            proof = None if lineage else split_fingerprint(tracking)
+            if proof is not None:
+                summary[_SPLIT_VERIFIED] = proof
         if show:
             if "round_reports" in summary:
                 summary["reports"] = [
@@ -680,7 +720,29 @@ class Council:
                     {**entry, "report": self._read_report(directory, entry)}
                     for entry in summary["round_reports"]["2"]
                 ]
+            clarifications = []
+            for finding_id, record in summary.get("clarifications", {}).items():
+                if record.get("file"):
+                    try:
+                        report = self._read_clarification(directory, record)
+                    except (FileNotFoundError, UnicodeDecodeError, ValueError):
+                        report = None
+                    clarifications.append(dict(id=finding_id, provider=record.get("provider"),
+                                               task_id=record.get("task_id"), report=report,
+                                               stale=report is None))
+            if clarifications:
+                summary["clarification_reports"] = clarifications
         return summary
+
+    @staticmethod
+    def _read_clarification(directory, record) -> str:
+        name = record["file"]
+        if not isinstance(name, str) or not re.fullmatch(r"clarification-[1-9][0-9]*\.md", name):
+            raise SecurityError("Invalid council clarification path")
+        text = _load(directory / name)
+        if _digest(text) != record.get("sha256"):
+            raise ValueError("A saved council clarification has changed.")
+        return text
 
     def unresolved_findings(self, council_id: str) -> dict[str, Any]:
         """Return unresolved finding records and their decision issues for operator review."""
@@ -688,8 +750,13 @@ class Council:
                 if item.get("disposition") == "unresolved"}
 
     def resolve(self, council_id: str, finding_id: str, action: str, *,
-                target: str | None = None, rationale: str | None = None) -> dict[str, Any]:
-        """Close an unresolved decision and append an operator audit record."""
+                target: str | None = None, rationale: str | None = None,
+                expected_revision: int | None = None) -> dict[str, Any]:
+        """Close an unresolved decision and append an operator audit record.
+
+        With ``expected_revision``, the decision commits only when the summary read
+        under the operator lock still carries that resolution revision.
+        """
         self.engine.require_control_context()
         dispositions = {"accept": "accepted", "reject": "rejected", "merge": "merged"}
         if not isinstance(action, str) or action not in dispositions:
@@ -701,59 +768,21 @@ class Council:
             raise ValueError("Rejecting a finding requires a rationale.")
         if action != "merge" and target is not None:
             raise ValueError("A target is only valid for a merge.")
-        self.read(council_id)  # Validate the private directory before locking it.
-        directory = self.state / council_id
-        with ExitStack() as lock:
-            try:
-                lock.enter_context(get_platform().directory_lock(directory))
-            except BlockingIOError:
-                raise ValueError("This council is already running.") from None
-            except OSError:
-                raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
+        with self._operator_lock(council_id) as directory:
             summary = self.read(council_id)
-            if summary.get("id") != council_id or summary.get("project_id") != self.project.project_id:
-                raise SecurityError(translate(self.lang, "council.unsafe_state"))
-            if summary.get("status") in ("running", "active", "locked"):
-                raise ValueError("This council is already running or active.")
-            if summary.get("status") not in ("completed", "needs_review", "stopped"):
-                raise ValueError("Resolution requires a finished or stopped council.")
-            if summary.get("synthesis_status") not in ("valid", "incomplete") or not summary.get("findings_task_id"):
-                raise ValueError("Resolution requires a current saved chair synthesis.")
-            if "findings_sha256" not in summary:
-                try:
-                    _load(directory / "findings.md")
-                except (OSError, UnicodeDecodeError):
-                    raise ValueError("Resolution requires a current saved chair synthesis.") from None
-            tracking = summary.get("finding_tracking", {})
-            if not isinstance(finding_id, str) or finding_id not in tracking:
-                raise ValueError("Finding ID was not found in this council.")
-            item = tracking[finding_id]
-            if item.get("disposition") != "unresolved":
-                raise ValueError("Only unresolved findings can be closed.")
-            for entries in summary.get("round_reports", {}).values():
-                for entry in entries:
-                    try:
-                        self._read_report(directory, entry)
-                    except (FileNotFoundError, UnicodeDecodeError):
-                        raise ValueError("A saved council report is missing or unreadable.") from None
-                    except (OSError, UnsafePathError):
-                        raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
-            missing = summary.setdefault("missing_findings", {})
+            _require_revision(summary, expected_revision)
+            tracking, item, _ = self._open_finding(directory, summary, finding_id, "closed")
             history = summary.setdefault("finding_decision_history", [])
-            index_packets = {call["packet"] for call in summary.get("synthesis_calls", ()) if call.get("index_only")}
-            evidence_packets = set(item.get("packets", ())) - index_packets
-            addressed = {entry.get("packet") for entry in history
-                         if entry.get("reason") not in ("unknown_id", "unexpected_id")
-                         and (entry.get("id") == finding_id or finding_id in entry.get("ids", ()))}
-            if (not item.get("delivered") or not evidence_packets or not evidence_packets <= addressed
-                    or any(finding_id in missing.get(key, ()) for key in ("not_delivered", "unaddressed"))):
-                raise ValueError("Resolution requires delivered evidence and a chair decision for every evidence packet.")
+            if item.get("dissent") and not rationale:
+                raise ValueError("This claim carries recorded Round 2 dissent; give a rationale for the decision.")
             replacement = {"disposition": dispositions[action]}
             if action == "merge":
                 if not isinstance(target, str) or target not in tracking:
                     raise ValueError("Merge requires a target finding ID in this council.")
                 if target == finding_id:
                     raise ValueError("A finding cannot merge into itself.")
+                if target in ancestors(tracking, finding_id) or target in descendants(tracking, finding_id):
+                    raise ValueError("A claim cannot merge into its own split lineage.")
                 replacement["target"] = target
                 proposed = {**tracking, finding_id: item | replacement}
                 if finding_id in _merge_issues(proposed, set(summary.get("synthesis_targets", ()))):
@@ -767,35 +796,323 @@ class Council:
                           timestamp=utc_now_iso())
             if "decision_issue" in item:
                 record["old_decision_issue"] = item["decision_issue"]
-            for key in ("target", "rationale"):
+            for key in ("target", "rationale", "parent", "dissent"):
                 if key in replacement:
                     record[key] = replacement[key]
+                elif key in ("parent", "dissent") and key in item:
+                    record[key] = item[key]
             for key in ("decision_issue", "target", "rationale"):
                 item.pop(key, None)
             item.update(replacement)
             history.append(record)
             summary.setdefault("operator_resolutions", []).append(record)
-            # Preserve omissions for partially addressed findings as well as
-            # any older records whose disposition carries the coverage gap.
-            for key, row in tracking.items():
-                if not row.get("delivered"):
-                    ids = missing.setdefault("not_delivered", [])
-                elif row.get("disposition") == "unaddressed":
-                    ids = missing.setdefault("unaddressed", [])
-                else:
-                    continue
-                if key not in ids:
-                    ids.append(key)
-            missing["unresolved"] = [key for key, row in tracking.items() if row.get("disposition") == "unresolved"]
             summary["resolution_revision"] = revision
-            summary["unresolved_loss"] = bool(any(missing.values()) or summary.get("incomplete_reports")
-                                              or not summary.get("round_2_complete", True)
-                                              or summary.get("stop_code"))
-            summary["synthesis_status"] = "incomplete" if summary["unresolved_loss"] else "valid"
-            if summary.get("fix") and summary.get("audit_status") == "valid":
-                summary["audit_status"] = "stale"
+            self._refresh_decisions(summary)
             self._save_summary(directory, summary)
         return summary
+
+    @contextmanager
+    def _operator_lock(self, council_id: str):
+        self.read(council_id)  # Validate the private directory before locking it.
+        directory = self.state / council_id
+        with ExitStack() as lock:
+            try:
+                lock.enter_context(get_platform().directory_lock(directory))
+            except BlockingIOError:
+                raise ValueError("This council is already running.") from None
+            except OSError:
+                raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
+            yield directory
+
+    def _open_finding(self, directory, summary, finding_id, verb):
+        """Require a finished council, a current synthesis and a fully addressed unresolved finding."""
+        if summary.get("id") != directory.name or summary.get("project_id") != self.project.project_id:
+            raise SecurityError(translate(self.lang, "council.unsafe_state"))
+        if summary.get("status") in ("running", "active", "locked"):
+            raise ValueError("This council is already running or active.")
+        if summary.get("status") not in ("completed", "needs_review", "stopped"):
+            raise ValueError("Resolution requires a finished or stopped council.")
+        if summary.get("synthesis_status") not in ("valid", "incomplete") or not summary.get("findings_task_id"):
+            raise ValueError("Resolution requires a current saved chair synthesis.")
+        if "findings_sha256" not in summary:
+            try:
+                _load(directory / "findings.md")
+            except (OSError, UnicodeDecodeError):
+                raise ValueError("Resolution requires a current saved chair synthesis.") from None
+        tracking = summary.get("finding_tracking", {})
+        if not isinstance(finding_id, str) or finding_id not in tracking:
+            raise ValueError("Finding ID was not found in this council.")
+        if summary.get("split_issues"):
+            raise ValueError("The saved split lineage is invalid; owner review required.")
+        item = tracking[finding_id]
+        if item.get("disposition") != "unresolved":
+            raise ValueError(f"Only unresolved findings can be {verb}.")
+        texts = {}
+        for entries in summary.get("round_reports", {}).values():
+            for entry in entries:
+                try:
+                    texts[entry["file"]] = self._read_report(directory, entry)
+                except (FileNotFoundError, UnicodeDecodeError):
+                    raise ValueError("A saved council report is missing or unreadable.") from None
+                except (OSError, UnsafePathError):
+                    raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
+        missing = summary.setdefault("missing_findings", {})
+        history = summary.get("finding_decision_history", ())
+        # Child claims inherit the chair decisions recorded for their original finding.
+        root = lineage_root(item, finding_id)
+        index_packets = {call["packet"] for call in summary.get("synthesis_calls", ()) if call.get("index_only")}
+        evidence_packets = set(item.get("packets", ())) - index_packets
+        addressed = {entry.get("packet") for entry in history
+                     if entry.get("reason") not in ("unknown_id", "unexpected_id")
+                     and (entry.get("id") == root or root in entry.get("ids", ()))}
+        if (not item.get("delivered") or not evidence_packets or not evidence_packets <= addressed
+                or any(finding_id in missing.get(key, ()) for key in ("not_delivered", "unaddressed"))):
+            raise ValueError("Resolution requires delivered evidence and a chair decision for every evidence packet.")
+        if "parent" in item:
+            entry = self._source_entry(summary, item.get("source"))
+            if entry is None or excerpt_issue(item, texts[entry["file"]]):
+                raise ValueError("A saved council report has changed.")
+        return tracking, item, texts
+
+    @staticmethod
+    def _source_entry(summary, source):
+        """Return the saved report entry that synthesis indexed as ``source``."""
+        reports = summary.get("round_reports", {})
+        if summary.get("rounds") == 2:
+            matches = [entry for entries in reports.values() for entry in entries if entry.get("report_id") == source]
+        else:
+            matches = [entry for entry in reports.get("1", ()) if entry.get("provider") == source]
+        return matches[0] if len(matches) == 1 else None
+
+    def _split_source_issues(self, directory, summary, tracking, *, skip=()):
+        """Verify recorded splits against their saved, hash-checked source reports."""
+        texts, cache = {}, {}
+        for key, item in tracking.items():
+            if not isinstance(item, dict) or item.get("disposition") != "split" or key in skip:
+                continue
+            entry = self._source_entry(summary, item.get("source"))
+            name = entry.get("file") if isinstance(entry, dict) else None
+            if isinstance(name, str) and name not in cache:
+                try:
+                    cache[name] = self._read_report(directory, entry)
+                except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, SecurityError, UnsafePathError):
+                    cache[name] = None
+            texts[key] = cache.get(name) if isinstance(name, str) else None
+        return split_source_issues(tracking, texts)
+
+    @staticmethod
+    def _refresh_decisions(summary):
+        tracking = summary["finding_tracking"]
+        missing = summary.setdefault("missing_findings", {})
+        # Preserve omissions for partially addressed findings as well as
+        # any older records whose disposition carries the coverage gap.
+        for key, row in tracking.items():
+            if not row.get("delivered"):
+                ids = missing.setdefault("not_delivered", [])
+            elif row.get("disposition") == "unaddressed":
+                ids = missing.setdefault("unaddressed", [])
+            else:
+                continue
+            if key not in ids:
+                ids.append(key)
+        missing["unresolved"] = [key for key, row in tracking.items() if row.get("disposition") == "unresolved"]
+        summary["unresolved_loss"] = bool(any(missing.values()) or summary.get("incomplete_reports")
+                                          or not summary.get("round_2_complete", True)
+                                          or summary.get("stop_code"))
+        summary["synthesis_status"] = "incomplete" if summary["unresolved_loss"] else "valid"
+        if summary.get("fix") and summary.get("audit_status") == "valid":
+            summary["audit_status"] = "stale"
+
+    def split(self, council_id: str, finding_id: str, spans, *, rationale: str | None = None,
+              expected_revision: int | None = None) -> dict[str, Any]:
+        """Split an unresolved finding into child claims that partition its exact source span.
+
+        With ``expected_revision``, the split commits only when the summary read
+        under the operator lock still carries that resolution revision.
+        """
+        self.engine.require_control_context()
+        spans = parse_spans(spans)
+        if rationale is not None and not isinstance(rationale, str):
+            raise ValueError("Enter a text rationale.")
+        rationale = _diagnostic(rationale.strip()) if rationale else None
+        with self._operator_lock(council_id) as directory:
+            summary = self.read(council_id)
+            _require_revision(summary, expected_revision)
+            tracking = summary.get("finding_tracking", {})
+            item = tracking.get(finding_id) if isinstance(finding_id, str) else None
+            if (item and item.get("disposition") == "split" and not summary.get("split_issues")
+                    and summary.get("synthesis_status") in ("valid", "incomplete")
+                    and [tuple(tracking.get(child, {}).get("span") or ())
+                         for child in item.get("children") or ()] == spans):
+                return summary  # A repeated request after a restart finds its split already recorded.
+            tracking, item, texts = self._open_finding(directory, summary, finding_id, "split")
+            entry = self._source_entry(summary, item.get("source"))
+            if entry is None:
+                raise ValueError("The source report of this finding was not found in this council.")
+            dissent = dissent_refs(summary.get("decisions"), [entry["report_id"]])
+            children = build_children(tracking, finding_id, spans, texts[entry["file"]], dissent=dissent)
+
+            revision = summary.get("resolution_revision", 0) + 1
+            record = dict(id=finding_id, actor="operator", action="split", old_disposition="unresolved",
+                          disposition="split", children=list(children), spans=[list(span) for span in spans],
+                          revision=revision, timestamp=utc_now_iso())
+            if "decision_issue" in item:
+                record["old_decision_issue"] = item["decision_issue"]
+            for key, value in (("rationale", rationale), ("parent", item.get("parent")), ("dissent", dissent)):
+                if value:
+                    record[key] = value
+            for key in ("decision_issue", "target", "rationale"):
+                item.pop(key, None)
+            item.update(disposition="split", children=list(children))
+            ordered = {}
+            for key, row in tracking.items():
+                ordered[key] = row
+                if key == finding_id:
+                    ordered.update(children)
+            summary["finding_tracking"] = ordered
+            summary.setdefault("finding_decision_history", []).append(record)
+            summary.setdefault("operator_resolutions", []).append(record)
+            summary["resolution_revision"] = revision
+            self._refresh_decisions(summary)
+            self._save_summary(directory, summary)
+            # Re-verify the saved lineage so the returned summary carries a current proof.
+            summary.pop(_SPLIT_VERIFIED, None)
+            if not split_issues(ordered) and not self._split_source_issues(directory, summary, ordered):
+                summary[_SPLIT_VERIFIED] = split_fingerprint(ordered)
+        return summary
+
+    def clarify(self, council_id: str, finding_id: str, *, cancel_event: Event | None = None) -> dict[str, Any]:
+        """Ask the original member once, read-only, to clarify an unresolved finding.
+
+        The answer is saved as evidence only. It never changes a disposition, the
+        synthesis or the audit, and no other member or role is contacted.
+        """
+        self.engine.require_control_context()
+        with self._operator_lock(council_id) as directory:
+            summary = self.read(council_id)
+
+            def save(**updates):
+                summary.update(updates)
+                self._save_summary(directory, summary)
+
+            clarifications = summary.get("clarifications", {})
+            record = clarifications.get(finding_id) if isinstance(finding_id, str) else None
+            if record is not None:
+                if record.get("status") == "requested":
+                    self._recover_clarification(directory, summary, record, save)
+                    return summary
+                raise ValueError("A clarification was already requested for this finding; only one is allowed.")
+            base = summary.get("base_commit")
+            if summary.get("report_version") != _REPORT_VERSION or not summary.get("pinned_checkout") or not base:
+                raise ValueError("Clarification requires a versioned run pinned to a clean Git commit.")
+            if _digest(summary.get("brief", "")) != summary.get("brief_sha256"):
+                raise ValueError("The saved council brief has changed.")
+            tracking, item, texts = self._open_finding(directory, summary, finding_id, "clarified")
+            earlier = next((key for key in ancestors(tracking, finding_id) if key in clarifications), None)
+            if earlier is not None:
+                raise ValueError(f"A clarification was already requested for {earlier}; only one is allowed per claim.")
+            entry = self._source_entry(summary, item.get("source"))
+            originals = [member for members in summary.get("round_members", {}).values() for member in members
+                         if entry and member.get("report_id") == entry["report_id"]
+                         and member.get("provider") == entry["provider"]]
+            if len(originals) != 1:
+                raise ValueError("The original council member of this finding was not found.")
+            original = originals[0]
+            name = original["provider"]
+            current = self._member(FleetMember(name))
+            if any(current[key] != original.get(key) for key in ("agent", "effective_quota_pool", "configured_model")):
+                raise ValueError("The original council profile has changed.")
+            if self._profile_changed(current, original, require_binding=True):
+                raise ValueError("The original council account registration is missing or has changed; "
+                                 "owner review required.")
+            member = self._copy_plan(original)
+            # Keep the original binding so the launch itself verifies the same registration.
+            member.update(report_id=original["report_id"], clarification=finding_id,
+                          registration_sha256=original["registration_sha256"])
+            self._plan_selection(member, retry=True)
+            # Only the original member may answer; an unavailable member is never replaced.
+            roster, denied = self._eligible([name], explicit=summary["explicit_members"],
+                                            models={name: member["model"]["planned"]})
+            if name not in roster:
+                raise ValueError(denied[name][1])
+            checkout = inspect_git(self.root, local_only=True)
+            if checkout.head_sha != base or checkout.is_dirty:
+                raise ValueError("The checkout has changed since the council was run.")
+            start, end = item["span"]
+            text = texts[entry["file"]]
+            if end > len(text):
+                raise ValueError("A saved council report has changed.")
+            dissent = [
+                {key: decision[key] for key in ("type", "sources", "rationale", "report", "line") if key in decision}
+                for decision in summary.get("decisions", ())
+                if decision.get("type") == "dissent" and entry["report_id"] in decision.get("sources", ())
+            ]
+            prompt = clarification_prompt(summary["brief"], finding_id, item, text[start:end],
+                                          summary.get("finding_decision_history", ()), dissent)
+            rendered = self.engine._worker_prompt(name, SubtaskSpec(prompt, provider=name, permission_scope=_READ))
+            size = len(rendered.encode("utf-8"))
+            if size > CLARIFICATION_BYTES:
+                raise ValueError("The clarification request exceeds the worker byte budget; "
+                                 "split the finding into smaller claims first.")
+
+            session = self.engine.store.create_director_session(
+                self.project.project_id, "council", Mode.TEAM, permission_scope=_READ,
+            )
+            phase = summary["phase"]
+            # Persist the one-shot guard before dispatch so a restart can never send a second request.
+            record = dict(id=finding_id, status="requested", provider=name, report_id=entry["report_id"],
+                          source=item["source"], span=[start, end], excerpt_sha256=_digest(text[start:end]),
+                          prompt_sha256=_digest(redact_secrets(prompt)), prompt_bytes=size,
+                          sequence=len(clarifications) + 1, lineage_root=lineage_root(item, finding_id),
+                          disposition_at_request=item["disposition"], previous_phase=phase,
+                          requested_at=utc_now_iso(), member=member)
+            summary.setdefault("clarifications", {})[finding_id] = record
+            session_status = "failed"
+            try:
+                save(phase="clarification")
+                # One request, one launched attempt: no free-model fallback or failover may resend it.
+                review = self._report(summary, session, member, prompt, save, cancel_event,
+                                      attempt_limit=1, clarification=record)
+                if review:
+                    self._store_clarification(directory, record, *review)
+                else:
+                    record.update(status="failed", task_id=member.get("task_id"), code=member.get("code"))
+                    if member.get("diagnostic"):
+                        record["diagnostic"] = member["diagnostic"]
+                session_status = "completed"
+            except TaskCanceledError:
+                record.update(status="cancelled", task_id=member.get("task_id"), code="cancelled")
+            finally:
+                summary["phase"] = phase
+                self._save_summary(directory, summary)
+                self.engine._release_session(session.session_id, session_status)
+        return summary
+
+    @staticmethod
+    def _store_clarification(directory, record, task_id, response):
+        name = f"clarification-{int(record['sequence'])}.md"
+        _save(directory / name, response)
+        record.update(status="answered", task_id=task_id, file=name, sha256=_digest(response),
+                      answered_at=utc_now_iso())
+
+    def _recover_clarification(self, directory, summary, record, save):
+        """Finish an interrupted clarification from its saved task without sending another request."""
+        store = self.engine.store
+        key = (record.get("member") or {}).get("task_key")
+        previous = store.find_task_by_idempotency_key(self.project.project_id, key) if isinstance(key, str) else None
+        if (previous is not None and previous.status == TaskStatus.SUCCEEDED
+                and previous.assigned_provider == record.get("provider")
+                and _digest(previous.description or "") == record.get("prompt_sha256")
+                and store.completion_verified(previous.task_id)):
+            cached = (previous.result_summary or "").strip()
+            if cached and "[truncated by Oksoko" not in cached and OUTPUT_TRUNCATION_MARKER.strip() not in cached:
+                self._store_clarification(directory, record, previous.task_id, redact_secrets(cached))
+                record["recovered"] = True
+        if record["status"] == "requested":
+            record.update(status="interrupted", task_id=previous.task_id if previous else None)
+        if summary.get("phase") == "clarification":
+            summary["phase"] = record.get("previous_phase", summary["phase"])
+        save()
 
     def _eligible(self, names: list[str], *, explicit: bool, models=None) -> tuple[list[str], dict[str, tuple[str, str]]]:
         engine = self.engine
@@ -867,6 +1184,25 @@ class Council:
     def _quorum(self, roster) -> bool:
         return any(self._independent(a, b) for a, b in combinations(roster, 2))
 
+    def _registration(self, name: str) -> str:
+        """Return an opaque binding to the current registration of a profile.
+
+        A named auth profile removed and re-added under the same alias with another
+        config root keeps its agent, pool and model, but gets a different binding.
+        Core computes the same binding again under the launch lock.
+        """
+        return self.engine.registration_binding(name)
+
+    @staticmethod
+    def _profile_changed(current, original, *, require_binding=False) -> bool:
+        """Compare a current profile with the one that produced a member's evidence."""
+        if any(current[key] != original.get(key) for key in ("agent", "effective_quota_pool", "configured_model")):
+            return True
+        binding = original.get("registration_sha256")
+        if binding is None:
+            return require_binding  # Older councils carry no binding; evidence transfer needs one.
+        return binding == _UNKNOWN or current.get("registration_sha256") != binding
+
     def _member(self, spec: FleetMember) -> dict[str, Any]:
         profile = self.engine.registry.get_profile(spec.profile)
         return {
@@ -874,6 +1210,7 @@ class Council:
             "agent": profile.agent if profile else _UNKNOWN,
             "effective_quota_pool": profile.effective_quota_pool if profile else _UNKNOWN,
             "configured_model": profile.model if profile else _UNKNOWN,
+            "registration_sha256": self._registration(spec.profile),
             "model": {"requested": spec.model, "planned": None, "sent": None, "verified": _UNKNOWN},
             "effort": {"requested": spec.effort, "planned": None, "sent": None, "verified": _UNKNOWN,
                        "mode": "highest" if spec.effort == "highest" else "exact" if spec.effort else "default"},
@@ -974,7 +1311,7 @@ class Council:
         member.update(status=status, code=code, diagnostic=entry["diagnostic"])
         summary["skipped"].append(entry)
 
-    def _stage(self, summary, session, member, prompt, save, cancel_event, scope=_READ):
+    def _stage(self, summary, session, member, prompt, save, cancel_event, scope=_READ, attempt_limit=None):
         name = member["provider"]
         model, effort = (member[key]["planned"] for key in ("model", "effort"))
         selection = FleetMember(name, model, effort) if model is not None or effort is not None else None
@@ -994,6 +1331,15 @@ class Council:
             try:
                 if cancel_event is not None and cancel_event.is_set():
                     raise TaskCanceledError("Council cancelled before worker admission.")
+                binding = member.get("registration_sha256")
+                if (binding is not None or member.get("clarification") is not None) and (
+                    binding in (None, _UNKNOWN) or self._registration(name) != binding
+                ):
+                    raise PolicyViolationError("The original council account registration is missing or has "
+                                               "changed; owner review required.")
+                # Carry the saved binding into managed admission: core verifies it again
+                # after its config refresh and under the launch lock.
+                registration = {"_council_registration": binding} if binding is not None else {}
                 result = self.engine.delegate_subtask(
                     project_path=self.root, parent_session_id=session.session_id,
                     parent_fencing_token=session.fencing_token, parent_task_id=None,
@@ -1002,6 +1348,8 @@ class Council:
                     request_cancel_event=cancel_event, _council_stage=True,
                     _council_base_commit=summary["base_commit"] if summary["pinned_checkout"] else None,
                     _council_selection=selection, _council_evidence=evidence,
+                    **({"_council_attempt_limit": attempt_limit} if attempt_limit is not None else {}),
+                    **registration,
                 )
             except TaskCanceledError as exc:
                 result = {"status": TaskStatus.CANCELED.value, "error_message": str(exc)}
@@ -1044,8 +1392,10 @@ class Council:
         result["launched"] = bool(attempt and attempt["launch_acknowledged"])
         return result
 
-    def _report(self, summary, session, member, prompt, save, cancel_event, receipt=None):
-        result = self._stage(summary, session, member, prompt, save, cancel_event)
+    def _report(self, summary, session, member, prompt, save, cancel_event, receipt=None, *,
+                attempt_limit=None, clarification=None):
+        options = {"attempt_limit": attempt_limit} if attempt_limit is not None else {}
+        result = self._stage(summary, session, member, prompt, save, cancel_event, **options)
         code = result["code"]
         if receipt and (result["status"] == TaskStatus.SUCCEEDED.value
                         or result.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value):
@@ -1058,9 +1408,14 @@ class Council:
                 raw_text = raw_text.strip()
             return result["task_id"], redact_secrets(raw_text)
         if code == "truncated_output":
-            incomplete = summary.setdefault("incomplete_reports", [])
-            if member["provider"] not in incomplete:
-                incomplete.append(member["provider"])
+            if clarification is not None:
+                # A clarification is extra evidence: its truncation never affects the
+                # coverage of the original reports.
+                clarification["truncated"] = True
+            else:
+                incomplete = summary.setdefault("incomplete_reports", [])
+                if member["provider"] not in incomplete:
+                    incomplete.append(member["provider"])
         kind = result.get("error_kind")
         replay_block = result.get("replay_blocked_reason")
         reason = result.get("error_message") or code
@@ -1361,7 +1716,8 @@ class Council:
         return {entry["provider"]: self._read_report(directory, entry) for entry in entries}
 
     def _save_summary(self, directory, summary):
-        _save(directory / "summary.json", json.dumps(redact_data(summary), ensure_ascii=False, indent=2))
+        stored = {key: value for key, value in summary.items() if key != _SPLIT_VERIFIED}
+        _save(directory / "summary.json", json.dumps(redact_data(stored), ensure_ascii=False, indent=2))
 
     @staticmethod
     def _review_binding(summary) -> str:
@@ -1464,7 +1820,7 @@ class Council:
                 if member.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value:
                     continue
                 current = self._member(FleetMember(member["provider"]))
-                if any(current[key] != member[key] for key in ("agent", "effective_quota_pool", "configured_model")):
+                if self._profile_changed(current, member):
                     self._skip(summary, member, "eligibility_denied", "The original council profile has changed.")
                     continue
                 try:
@@ -1514,7 +1870,7 @@ class Council:
         }
         name = member["provider"]
         current = self._member(FleetMember(name))
-        if any(current[key] != member[key] for key in ("agent", "effective_quota_pool", "configured_model")):
+        if self._profile_changed(current, member):
             raise ValueError("The original council profile has changed.")
         self._plan_selection(member, retry=True)
         roster, denied = self._eligible([name], explicit=summary["explicit_members"],

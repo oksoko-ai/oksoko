@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import stat
 import tempfile
 import threading
@@ -19,7 +18,6 @@ from oksoko.setup_wizard import (
     MASKED_TOKEN, TELEGRAM_TIMEOUT, SetupError, TelegramSetupWizard, _telegram_get_me, evaluate_setup,
 )
 from oksoko.telegram_bot import Bot, BotConfig, BotStore, config_path, load_config, save_config
-from oksoko.web_ui import PANEL_ASSETS
 
 from test_telegram_bot import FakeApi
 from test_v04_onboarding_and_remote import PanelHarness
@@ -254,19 +252,24 @@ class SetupPanelTests(PanelHarness):
             self.assertEqual(response["configured"], path != CHECK)
 
 
-class SetupLocalizationTests(unittest.TestCase):
+class SetupLocalizationTests(PanelHarness):
     def test_setup_headers_statuses_and_errors_have_english_and_turkish_keys(self):
         self.assertTrue(check_catalogs())
         tr, en = get_catalog("tr"), get_catalog("en")
         en_setup = {key for key in en if key.startswith(("setup.", "error.setup_"))}
         self.assertEqual(en_setup, {key for key in tr if key.startswith(("setup.", "error.setup_"))})
         self.assertTrue(all(tr[key] and en[key] for key in en_setup))
-        markup = PANEL_ASSETS["/"][0].decode()
-        script = PANEL_ASSETS["/panel.js"][0].decode()
-        used = set(re.findall(r"""['"](setup\.[\w.]+|error\.setup_[\w]+)['"]""", markup + script))
-        self.assertLessEqual({key for key in used if not key.endswith(".")}, en_setup)
         for state in ("missing", "unconfigured", "unchecked", "sign_in", "blocked", "ready"):
             self.assertIn(f"setup.status.{state}", en_setup)
-        self.assertIn("setup.title", used)
-        self.assertIn("setup.telegram_title", used)
         self.assertIn("uçtan uca şifrelenmez", tr["setup.telegram_notice"])
+
+    def test_served_telegram_settings_expose_localized_connection_and_pairing(self):
+        settings = self.browser_script("/app/js/views/settings.js")
+        self.assertIn('post("/api/telegram/token", {token: token.value.trim()})', settings)
+        self.assertIn('post("/api/telegram/pairings", {})', settings)
+        self.assertIn('type: "password"', settings)
+        catalog = self.browser_script("/app/js/i18n.js")
+        for key in ("telegramConnect", "telegramPairStep", "telegramNotice"):
+            with self.subTest(key=key):
+                self.assertIn(f't("{key}")', settings)
+                self.assertRegex(catalog, rf'(?m)^  {key}: \["[^"]+", "[^"]+"\]')
