@@ -355,7 +355,9 @@ class ManagedTimeoutTests(unittest.TestCase):
                     self.assertEqual(result["status"], TaskStatus.SUCCEEDED.value, result)
                     self.assertEqual(result["output"], "1")
                 else:
+                    self.assertEqual(result["status"], TaskStatus.NEEDS_REVIEW.value, result)
                     self.assertIn("read-only worktree changed", result["error_message"], result)
+                    self.assertTrue((Path(result["worktree_preserved"]) / path).is_file())
         self.assertEqual(self.git("status", "--porcelain", "--ignored"), "")
 
 

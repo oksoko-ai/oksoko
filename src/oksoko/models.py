@@ -285,6 +285,8 @@ class QuotaWindow:
     limit: float | None = None
     unit: str = "percent"
     reset_at: str | None = None
+    rejected: bool = False
+    fresh_until: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -294,6 +296,8 @@ class QuotaWindow:
             "limit": self.limit,
             "unit": self.unit,
             "reset_at": self.reset_at,
+            **({"rejected": True} if self.rejected else {}),
+            **({"fresh_until": self.fresh_until} if self.fresh_until is not None else {}),
         }
 
     @classmethod
@@ -307,6 +311,10 @@ class QuotaWindow:
                 raise ValueError("Invalid quota window value")
         if data.get("reset_at") is not None and parse_iso(data["reset_at"]) is None:
             raise ValueError("Invalid quota window reset")
+        if type(data.get("rejected", False)) is not bool:
+            raise ValueError("Invalid quota window rejection")
+        if data.get("fresh_until") is not None and parse_iso(data["fresh_until"]) is None:
+            raise ValueError("Invalid quota window freshness deadline")
         return cls(
             name=str(data["name"]),
             remaining_pct=data.get("remaining_pct"),
@@ -314,6 +322,8 @@ class QuotaWindow:
             limit=data.get("limit"),
             unit=str(data.get("unit", "percent")),
             reset_at=data.get("reset_at"),
+            rejected=data.get("rejected", False),
+            fresh_until=data.get("fresh_until"),
         )
 
 
@@ -369,8 +379,10 @@ class QuotaSnapshot:
             return replace(self, availability=Availability.UNKNOWN, confidence="unknown",
                            windows=(), retry_after_seconds=None)
         active = [(window, reset) for window in self.windows
-                  if (reset := parse_iso(window.reset_at)) is not None and reset > now]
-        exhausted_until = max((reset for window, reset in active if window.remaining_pct == 0), default=None)
+                  if (reset := parse_iso(window.reset_at)) is not None and reset > now
+                  and (window.fresh_until is None or (until := parse_iso(window.fresh_until)) is not None and now <= until)]
+        exhausted_until = max((reset for window, reset in active if window.rejected or window.remaining_pct == 0),
+                              default=None)
         availability = Availability.AVAILABLE if active else Availability.UNKNOWN
         retry = None
         if exhausted_until is not None:

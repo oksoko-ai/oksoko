@@ -2611,6 +2611,7 @@ class OksokoEngine:
     def _opencode_fallback_model(self, result: RunResult, task: TaskRecord, deadline: float) -> str | None:
         model = result.raw_metadata.get("opencode_model")
         if (not task.has_external_side_effects and not result.ok
+                and not result.raw_metadata.get("retain_worktree")
                 and result.raw_metadata.get("opencode_retryable_model_error") is True
                 and is_free_model(model) and time.monotonic() < deadline
                 and not self.store.has_uncertain_launch(task.task_id)):
@@ -2705,27 +2706,27 @@ class OksokoEngine:
                 hard = self.config.hard_quota_threshold_pct
                 soft_stop = self.config.proactive_soft_stop_pct
                 warn = self.config.proactive_warn_pct
-                if hard is not None and usable <= hard and "hard" not in quota_events_seen:
-                    quota_events_seen.add("hard")
-                    self.store.append_event(
-                        "quota.mid_turn_threshold", "oksoko.core",
-                        {**payload, "threshold_pct": hard},
-                        project_id=project.project_id, session_id=session_id,
-                    )
-                if soft_stop is not None and usable <= soft_stop and "soft_stop" not in quota_events_seen:
-                    quota_events_seen.add("soft_stop")
-                    self.store.append_event(
-                        "quota.mid_turn_soft_stop", "oksoko.core",
-                        {**payload, "threshold_pct": soft_stop},
-                        project_id=project.project_id, session_id=session_id,
-                    )
-                if warn is not None and usable <= warn and "warn" not in quota_events_seen:
-                    quota_events_seen.add("warn")
-                    self.store.append_event(
-                        "quota.mid_turn_warning", "oksoko.core",
-                        {**payload, "threshold_pct": warn},
-                        project_id=project.project_id, session_id=session_id,
-                    )
+                crossed = {key for key, threshold in (("hard", hard), ("soft_stop", soft_stop), ("warn", warn))
+                           if threshold is not None and usable <= threshold and key not in quota_events_seen}
+                if not crossed:
+                    return
+                with self.store.transaction(busy_timeout_ms=HEARTBEAT_BUSY_TIMEOUT_MS) as db:
+                    if "hard" in crossed:
+                        self.store.append_event(
+                            "quota.mid_turn_threshold", "oksoko.core", {**payload, "threshold_pct": hard},
+                            project_id=project.project_id, session_id=session_id, conn=db,
+                        )
+                    if "soft_stop" in crossed:
+                        self.store.append_event(
+                            "quota.mid_turn_soft_stop", "oksoko.core", {**payload, "threshold_pct": soft_stop},
+                            project_id=project.project_id, session_id=session_id, conn=db,
+                        )
+                    if "warn" in crossed:
+                        self.store.append_event(
+                            "quota.mid_turn_warning", "oksoko.core", {**payload, "threshold_pct": warn},
+                            project_id=project.project_id, session_id=session_id, conn=db,
+                        )
+                quota_events_seen.update(crossed)
             except Exception as exc:
                 _LOG.debug("Mid-turn quota observation unavailable (%s)", type(exc).__name__)
 
@@ -3003,7 +3004,10 @@ class OksokoEngine:
                     metadata = dict(result.raw_metadata)
                     metadata.pop("opencode_retryable_model_error")
                     metadata["retain_worktree"] = True
-                    result = replace(result, raw_metadata=metadata)
+                    result = replace(
+                        result, raw_metadata=metadata,
+                        error_message="OpenCode worktree could not be verified unchanged. The checkout was retained for review.",
+                    )
             if check_readonly and before is not None:
                 worktree_error = None
                 try:
@@ -4091,6 +4095,20 @@ class OksokoEngine:
                             )) is not None):
                         opencode_previous_model = alternate_for
                         continue
+                if res.raw_metadata.get("retain_worktree"):
+                    reason = res.error_message or "The checkout was retained for review."
+                    self.store.transition_task(
+                        task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
+                        error_kind=res.error_kind, error_message=reason,
+                    )
+                    self._release_session(worker_session.session_id, status="needs_review")
+                    return {
+                        "task_id": task_rec.task_id, "provider": current_provider,
+                        "director_unchanged": parent_session.provider, "status": TaskStatus.NEEDS_REVIEW.value,
+                        "mandatory": spec.mandatory, "output": "", "error_kind": res.error_kind.value,
+                        "error_message": redact_secrets(reason), "failovers": failovers,
+                        "worktree_preserved": str(worktree_handle.worktree_path) if worktree_handle else None,
+                    }
                 if res.ok:
                     if worktree_handle is not None and spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
                         try:
@@ -4275,7 +4293,7 @@ class OksokoEngine:
                         }
                     read_only_agy = native_agy and spec.permission_scope != PermissionScope.WORKSPACE_WRITE
                     if (read_only_agy
-                            and worktree_handle is not None and not res.raw_metadata.get("retain_worktree")
+                            and worktree_handle is not None
                             and discard_unstarted_worktree(worktree_handle)):
                         self.store.transition_task(task_rec.task_id, TaskStatus.RUNNING, **fence, clear_worktree=True)
                         worktree_handle = None
@@ -5583,6 +5601,7 @@ class OksokoEngine:
                 )
                 director_delivery = None
                 delivery_review = None
+                retain_worktree = bool(res.raw_metadata.get("retain_worktree"))
                 review_kind = ErrorKind.PROCESS_ERROR
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
                         and not self.store.is_task_cancel_requested(task_rec.task_id)):
@@ -5766,7 +5785,7 @@ class OksokoEngine:
                     )
 
                 # A retained checkout must be reviewed before replaying the task elsewhere.
-                if (director_worktree is not None and not res.raw_metadata.get("retain_worktree")
+                if (director_worktree is not None and not retain_worktree
                         and delivery_review is None and discard_unstarted_worktree(director_worktree)):
                     director_worktree = None
                     if native_agy:
@@ -5778,7 +5797,7 @@ class OksokoEngine:
 
                 # --- Failure Classification & Safe Failover ---
                 billing_denied = native_agy and res.raw_metadata.get("billing_denied") is True
-                if (quota_denied or denied_before_launch or billing_denied) and (
+                if not retain_worktree and (quota_denied or denied_before_launch or billing_denied) and (
                     director_worktree is None and not quota_after_result and res.error_kind != ErrorKind.POLICY_REFUSAL
                 ):
                     # P1-01: Do NOT blindly replay tasks with side effects or non-idempotent workspace writes!
@@ -5977,6 +5996,7 @@ class OksokoEngine:
                     self._mark_provider_auth_required(current_provider, res.error_message)
 
                 final_status = (
+                    TaskStatus.NEEDS_REVIEW if retain_worktree else
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
                     TaskStatus.BLOCKED if denied_before_launch and director_worktree is None else
                     TaskStatus.NEEDS_REVIEW if (
@@ -5986,9 +6006,12 @@ class OksokoEngine:
                     ) else
                     TaskStatus.FAILED
                 )
-                reason = (translate("en", "error.quota_after_result") if quota_after_result
-                          else delivery_review or res.error_message)
-                if quota_after_result:
+                reason = delivery_review or res.error_message
+                if retain_worktree:
+                    reason = res.error_message or "The checkout was retained for review."
+                elif quota_after_result:
+                    reason = translate("en", "error.quota_after_result")
+                if retain_worktree or quota_after_result:
                     checkpoint_error = reason
                 task_rec = self.store.transition_task(
                     task_rec.task_id,
@@ -6014,7 +6037,7 @@ class OksokoEngine:
                     failed_attempts=[f"{current_provider}: {res.error_kind.value}" if private_memory_context else
                                      f"{current_provider}: {res.error_kind.value} - {checkpoint_error}"],
                     open_issues=[redact_secrets(checkpoint_error or res.error_kind.value)],
-                    next_step=reason if quota_after_result else "Resolve error and re-run or resume.",
+                    next_step=reason if retain_worktree or quota_after_result else "Resolve error and re-run or resume.",
                     fencing_token=current_session.fencing_token,
                 )
                 self._release_session(current_session.session_id, status=final_status.value)

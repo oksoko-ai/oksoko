@@ -25,7 +25,7 @@ from oksoko.models import (
     validate_task_timeout,
 )
 from oksoko.panel_i18n import translate, translate_service_text
-from oksoko.platform import get_platform
+from oksoko.platform import UnsafePathError, get_platform
 from oksoko.runner import OUTPUT_TRUNCATION_MARKER, capture_process_evidence, open_private_text
 from oksoko.security import (
     SecurityError, _frame_redacted_output, frame_untrusted_output, redact_data, redact_secrets, validate_argv_text,
@@ -729,6 +729,14 @@ class Council:
             item = tracking[finding_id]
             if item.get("disposition") != "unresolved":
                 raise ValueError("Only unresolved findings can be closed.")
+            for entries in summary.get("round_reports", {}).values():
+                for entry in entries:
+                    try:
+                        self._read_report(directory, entry)
+                    except (FileNotFoundError, UnicodeDecodeError):
+                        raise ValueError("A saved council report is missing or unreadable.") from None
+                    except (OSError, UnsafePathError):
+                        raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
             missing = summary.setdefault("missing_findings", {})
             history = summary.setdefault("finding_decision_history", [])
             index_packets = {call["packet"] for call in summary.get("synthesis_calls", ()) if call.get("index_only")}

@@ -155,7 +155,7 @@ class OksokoPaths:
 
 
 _WRAPPER_MARKER = "# OKSOKO-MANAGED-WRAPPER"
-_PATH_ENV_NAMES = ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+_XDG_PATH_ENV_NAMES = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
 _home_warning_emitted = False
 
 
@@ -176,7 +176,9 @@ class HomeMismatch:
 def explicit_path_env(env: Mapping[str, str] | None = None) -> bool:
     """Whether the caller explicitly chose Oksoko state locations (these always win)."""
     source = os.environ if env is None else env
-    return any(source.get(name) for name in _PATH_ENV_NAMES)
+    return bool(source.get("OKSOKO_HOME")) or any(
+        configured_xdg_path(source, name) is not None for name in _XDG_PATH_ENV_NAMES
+    )
 
 
 def wrapper_owner_home(argv0: str | None = None) -> Path | None:

@@ -4,12 +4,15 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import stat
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,8 +28,9 @@ from oksoko.claude_statusline import (
     read_quota,
     write_rate_limit_observation,
 )
-from oksoko.models import TaskStatus
+from oksoko.models import Availability, QuotaSnapshot, TaskStatus
 from oksoko.runner import ProcessResult
+from oksoko.store import HEARTBEAT_BUSY_TIMEOUT_MS
 
 
 class TestFlexibleClaudeWindows(unittest.TestCase):
@@ -159,6 +163,60 @@ class TestTd07RuntimeQuota(unittest.TestCase):
         self.assertFalse(engine.store.list_events(event_type="quota.mid_turn_threshold"))
         self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
 
+    def test_mid_turn_thresholds_retry_as_one_short_transaction_after_rollback(self):
+        low = replace(quota("d", 10), observed_at=datetime.now(timezone.utc).isoformat())
+        healthy = replace(quota("d", 80), observed_at=low.observed_at)
+        adapter = FakeAdapter("d", quota_snapshot=healthy)
+        engine = self.engine(adapter)
+        engine.config.hard_quota_threshold_pct = 20
+        active = threading.Event()
+        committed = threading.Event()
+        batches = []
+        transaction = engine.store.transaction
+        append_event = engine.store.append_event
+        active_batches = {}
+
+        @contextmanager
+        def record_transaction(*, busy_timeout_ms=None):
+            events = []
+            with transaction(busy_timeout_ms=busy_timeout_ms) as db:
+                active_batches[db] = events
+                try:
+                    yield db
+                finally:
+                    del active_batches[db]
+                if events:
+                    batches.append((busy_timeout_ms, events))
+                    if len(batches) == 1:
+                        raise sqlite3.OperationalError("database is locked")
+            if events:
+                committed.set()
+
+        def record_event(event_type, *args, **kwargs):
+            if event_type.startswith("quota.mid_turn_"):
+                active_batches[kwargs["conn"]].append(event_type)
+            return append_event(event_type, *args, **kwargs)
+
+        def handler(_request, _call_number):
+            active.set()
+            self.assertTrue(committed.wait(5))
+            return FakeScriptStep(sleep_seconds=0.06)
+
+        adapter._dynamic_handler = handler
+        with patch("oksoko.core.LEASE_HEARTBEAT_SECONDS", 0.02), \
+                patch.object(engine.store, "get_quota_snapshot", side_effect=lambda _: low if active.is_set() else healthy), \
+                patch.object(engine.store, "transaction", side_effect=record_transaction), \
+                patch.object(engine.store, "append_event", side_effect=record_event):
+            result = self.run_task(engine, idempotency_key="td07-mid-turn-retry")
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.task.error_message)
+        expected = ["quota.mid_turn_threshold", "quota.mid_turn_soft_stop", "quota.mid_turn_warning"]
+        self.assertEqual(batches, [(HEARTBEAT_BUSY_TIMEOUT_MS, expected)] * 2)
+        for event in expected:
+            (row,) = engine.store.list_events(event_type=event)
+            self.assertFalse(row["payload"]["stopped"])
+            self.assertIn("threshold_pct", row["payload"])
+        self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
+
 
 class TestPassiveRateLimitWiring(unittest.TestCase):
     WRITTEN = "2026-12-17T00:00:00Z"
@@ -207,13 +265,14 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
                 "written_at": self.WRITTEN, "claude_version": None,
                 "windows": {
                     "five_hour": {"used_percentage": 20, "resets_at": self.RESET_5H},
-                    "seven_day": {"used_percentage": 50, "resets_at": self.RESET_7D},
+                    "seven_day": {"used_percentage": 50, "resets_at": self.RESET_7D, "rejected": True},
                 },
             })
             default_profile = ClaudeAdapter().default_profile()
             quota_snapshot = read_quota(state, default_profile, now=self.NOW)
             self.assertEqual([(w.name, w.remaining_pct) for w in quota_snapshot.windows],
                              [("5h", 80), ("7d", 50)])
+            self.assertEqual(quota_snapshot.availability, Availability.EXHAUSTED)
             self.assertEqual(quota_snapshot.auth_profile, "default")
             named = replace(default_profile, profile_id="claude-2", auth_profile="claude-2",
                             quota_pool="anthropic:claude-2")
@@ -223,21 +282,77 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
             self.assertFalse((state / "telemetry" / "claude" / "..json").exists())
 
     def test_writer_never_invents_usage_and_preserves_rejection_semantics(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            reset_only = parse_rate_limit_event(self._event("seven_day", "rejected", reset=self.RESET_7D))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+            state = Path(tmp) / "state"
+            reset_only = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
             self.assertEqual(set(reset_only), {"window", "status", "resets_at"})
-            state = root / "reset-only"
-            self.assertFalse(write_rate_limit_observation(state, "default", (reset_only,)))
-            self.assertFalse(state.exists())
-            allowed = parse_rate_limit_event(self._event("seven_day", "allowed", used=10, reset=self.RESET_7D))
-            state = root / "rejected"
-            self.assertFalse(write_rate_limit_observation(state, "default", (allowed, reset_only)))
-            self.assertFalse(state.exists())
-            explicit = parse_rate_limit_event(self._event("five_hour", "rejected", used=100, reset=self.RESET_5H))
-            self.assertTrue(write_rate_limit_observation(state, "default", (explicit,)))
+            allowed = parse_rate_limit_event(self._event("five_hour", "allowed", used=10, reset=self.RESET_5H))
+            profile = ClaudeAdapter().default_profile()
+            self.assertTrue(write_rate_limit_observation(state, "default", (allowed,)))
+            self.assertEqual(read_quota(state, profile, now=self.NOW).availability, Availability.AVAILABLE)
+            self.assertTrue(write_rate_limit_observation(state, "default", (reset_only,)))
             data = json.loads((state / "telemetry" / "claude" / "default.json").read_text(encoding="utf-8"))
-            self.assertEqual(data["windows"], {"five_hour": {"used_percentage": 100, "resets_at": self.RESET_5H}})
+            self.assertEqual(data["windows"], {"five_hour": {"rejected": True, "resets_at": self.RESET_5H}})
+            snapshot = read_quota(state, profile, now=self.NOW)
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+            self.assertIsNone(snapshot.windows[0].used)
+            self.assertIsNone(snapshot.windows[0].remaining_pct)
+            self.assertEqual(snapshot.retry_after_seconds, self.RESET_5H - int(self.NOW.timestamp()))
+
+    def test_reset_only_rejection_can_create_snapshot_and_expires_at_reset(self):
+        reset_only = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
+        profile = ClaudeAdapter().default_profile()
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+            state = Path(tmp) / "new-state"
+            self.assertTrue(write_rate_limit_observation(state, "default", (reset_only,)))
+            after_ttl = self.NOW + timedelta(hours=1)
+            snapshot = read_quota(state, profile, now=after_ttl)
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+            self.assertTrue(snapshot.is_fresh(after_ttl))
+            reset = datetime.fromtimestamp(self.RESET_5H, timezone.utc)
+            for expired in (read_quota(state, profile, now=reset),
+                            QuotaSnapshot.from_dict(snapshot.to_dict()).statusline_at(reset)):
+                self.assertEqual(expired.availability, Availability.UNKNOWN)
+                self.assertFalse(expired.windows)
+                self.assertIsNone(expired.retry_after_seconds)
+
+    def test_reset_only_rejection_preserves_other_window_and_its_freshness(self):
+        allowed = parse_rate_limit_event(self._event("seven_day", "allowed", used=10, reset=self.RESET_7D))
+        reset_only = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
+        profile = ClaudeAdapter().default_profile()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                self.assertTrue(write_rate_limit_observation(state, "default", (allowed,)))
+            later = self.NOW + timedelta(minutes=20)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=later.isoformat()):
+                self.assertTrue(write_rate_limit_observation(state, "default", (reset_only,)))
+            snapshot = read_quota(state, profile, now=later)
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+            self.assertEqual({w.name: w.remaining_pct for w in snapshot.windows}, {"7d": 90, "5h": None})
+            fresh = snapshot.statusline_at(self.NOW + timedelta(minutes=31))
+            self.assertEqual([w.name for w in fresh.windows], ["5h"])
+
+    def test_concurrent_passive_observers_preserve_both_windows(self):
+        events = [
+            parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H)),
+            parse_rate_limit_event(self._event("seven_day", "allowed", used=10, reset=self.RESET_7D)),
+        ]
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+            state = Path(tmp)
+            ready = threading.Barrier(2, timeout=5)
+
+            def write(event):
+                ready.wait()
+                return write_rate_limit_observation(state, "default", [event])
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                self.assertEqual(list(pool.map(write, events)), [True, True])
+            snapshot = read_quota(state, ClaudeAdapter().default_profile(), now=self.NOW)
+            self.assertEqual({w.name: w.remaining_pct for w in snapshot.windows}, {"5h": None, "7d": 90})
 
     def test_build_command_default_and_strict_pilot_opt_in(self):
         adapter = ClaudeAdapter()
@@ -295,6 +410,7 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
             data = json.loads((state / "telemetry" / "claude" / "default.json").read_text(encoding="utf-8"))
             self.assertEqual(data["windows"], {
                 "five_hour": {"used_percentage": 30, "resets_at": self.RESET_5H},
+                "seven_day": {"rejected": True, "resets_at": self.RESET_7D},
             })
 
     def test_default_observer_still_rejects_stream_json_and_pilot_parses_direct_output(self):
@@ -319,12 +435,15 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
         self.assertEqual(result.provider_session_id, "sess-2")
 
         reset_only = json.dumps(self._event("seven_day", "rejected", reset=self.RESET_7D)).encode()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
             state = Path(tmp) / "state"
             observer = ClaudeStreamObserver(state, "default")
             observer.feed(reset_only)
             self.assertEqual(observer.result(), (False, None))
-            self.assertFalse(state.exists())
+            snapshot = read_quota(state, adapter.default_profile(), now=self.NOW)
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+            self.assertEqual([window.name for window in snapshot.windows], ["7d"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from http.cookies import SimpleCookie
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from oksoko.adapters import OpenCodeAdapter, RunRequest
@@ -156,6 +157,14 @@ class OpenCodeModelTests(OpenCodeFixture):
                 result = self.adapter.parse_output(ProcessResult(1, output, "", False, False, 0, 1))
                 self.assertNotIn("opencode_retryable_model_error", result.raw_metadata)
 
+    def test_stderr_is_not_structured_replay_evidence(self):
+        for stderr in ("HTTP 429: rate limit exceeded", "HTTP 401: unauthorized"):
+            with self.subTest(stderr=stderr):
+                proc = ProcessResult(1, '{"type":"error","error":{}}', stderr, False, False, 0, 1)
+                result = self.adapter.parse_output(proc)
+                self.assertIn(result.error_kind.value, {"quota_exhausted", "auth_required"})
+                self.assertNotIn("opencode_retryable_model_error", result.raw_metadata)
+
     def test_linux_install_plan_uses_official_npm_package(self):
         plan = install_plan("opencode", platform="linux", npm_available=True)
         self.assertEqual((plan["method"], plan["package"], plan["publisher"]), ("npm", "opencode-ai", "Anomaly"))
@@ -173,12 +182,14 @@ class OpenCodeManagedTests(OpenCodeFixture):
             subprocess.run(["git", *argv], cwd=self.project, check=True, capture_output=True)
         self.engine.init_project(self.project, allowed_providers=["opencode"], routing_policy=RoutingPolicy.AUTO)
 
-    def fake_cli(self, failure, *, prefix="", write=False):
+    def fake_cli(self, failure, *, prefix="", write=False, write_before_error=False, stderr=""):
         self.binary.write_text(
             "#!/bin/sh\n"
             'while [ "$1" != "--model" ]; do [ "$#" -gt 0 ] || exit 2; shift; done\n'
             f'if [ "$2" = "{A}" ]; then\n'
             + (f"printf '%s\\n' '{prefix}'\n" if prefix else "")
+            + ("printf 'partial\\n' > partial.txt\n" if write_before_error else "")
+            + (f"printf '%s\\n' '{stderr}' >&2\n" if stderr else "")
             + f"printf '%s\\n' '{failure}'\nexit 1\nfi\n"
             + ("printf 'written\\n' > output.txt\n" if write else "")
             + f"printf '%s\\n' '{SUCCESS}'\n"
@@ -215,6 +226,14 @@ class OpenCodeManagedTests(OpenCodeFixture):
         self.assertEqual(len(self.engine.store.list_attempts(started.task.task_id)), 1)
         self.assertNotEqual(started.task.status, TaskStatus.SUCCEEDED)
 
+    def test_empty_error_with_quota_stderr_does_not_replay_a_model(self):
+        self.pin(A)
+        self.fake_cli('{"type":"error","error":{}}', stderr="HTTP 429: rate limit exceeded")
+        result = self.run_task()
+        self.assertEqual(result.task.error_kind.value, "quota_exhausted")
+        self.assertEqual(len(self.engine.store.list_attempts(result.task.task_id)), 1)
+        self.assertEqual([row["model"] for row in self.history.read()], [A])
+
     def test_team_worker_retries_model_unavailability_in_isolated_checkout(self):
         self.pin(A)
         self.fake_cli(UNAVAILABLE, write=True)
@@ -230,6 +249,43 @@ class OpenCodeManagedTests(OpenCodeFixture):
         self.assertEqual(worker["provider"], "opencode")
         self.assertEqual([(row["model"], row["role"], row["ok"]) for row in self.history.read()],
                          [(A, "worker", False), (B, "worker", True)])
+
+    def test_changed_idempotent_worker_checkout_stops_all_replay(self):
+        self.pin(A)
+        self.fake_cli(QUOTA, write_before_error=True)
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        result = self.run_task(
+            director_provider="fixture", mode=Mode.TEAM, permission_scope=PermissionScope.WORKSPACE_WRITE,
+            subtasks=[SubtaskSpec("Edit files", "opencode", PermissionScope.WORKSPACE_WRITE, idempotent=True)],
+        )
+        (worker,) = result.worker_results
+        self.assertEqual(worker["status"], "needs_review")
+        self.assertEqual(worker["failovers"], [])
+        self.assertEqual(self.worker.calls, [])
+        self.assertEqual([(row["role"], row["model"]) for row in self.history.read()], [("worker", A)])
+        saved = self.engine.store.get_task(worker["task_id"])
+        self.assertEqual(saved.status, TaskStatus.NEEDS_REVIEW)
+        self.assertEqual(worker["worktree_preserved"], saved.worktree_path)
+        self.assertEqual((Path(saved.worktree_path) / "partial.txt").read_text(), "partial\n")
+        (attempt,) = self.engine.store.list_attempts(saved.task_id)
+        self.assertEqual(self.engine.store.get_session(attempt["session_id"]).status, "needs_review")
+
+    def test_changed_idempotent_director_checkout_stops_all_replay(self):
+        self.pin(A)
+        self.fake_cli(QUOTA, write_before_error=True)
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        result = self.run_task(
+            director_provider="opencode", permission_scope=PermissionScope.WORKSPACE_WRITE, idempotent=True,
+        )
+        self.assertEqual(result.task.status, TaskStatus.NEEDS_REVIEW)
+        self.assertEqual(result.failovers, [])
+        self.assertEqual(self.worker.calls, [])
+        self.assertEqual([(row["role"], row["model"]) for row in self.history.read()], [("director", A)])
+        self.assertEqual((Path(result.task.worktree_path) / "partial.txt").read_text(), "partial\n")
+        self.assertIn("retained for review", result.needs_human_action)
+        self.assertEqual(self.engine.store.get_session(result.session.session_id).status, "needs_review")
 
     def test_explicit_council_member_uses_free_models_and_records_council_outcome(self):
         self.pin(B)
@@ -302,6 +358,30 @@ class OpenCodePanelTests(OpenCodeFixture):
         self.assertEqual(status["pin"], B)
         self.request("POST", model="default")
         self.assertEqual(load_global_config(self.engine.paths).opencode_model, "default")
+
+    def test_post_revalidates_the_catalog_even_when_get_cached_an_older_list(self):
+        status, _ = self.request("GET")
+        self.assertEqual(status["free_models"], [A, B])
+        self.catalog.return_value = (0, "\n".join(("opencode/alpha", C)), "")
+        self.request("POST", expected=400, model=A)
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, "default")
+        payload, _ = self.request("GET", "/api/agents/status")
+        card = next(row for row in payload["agents"] if row["id"] == "opencode")
+        self.assertEqual(card["opencode_models"]["free_models"], [C])
+        status, _ = self.request("POST", model=C)
+        self.assertTrue(status["pin_available"])
+        self.assertEqual(load_global_config(self.engine.paths).opencode_model, C)
+
+    def test_agent_card_has_labeled_live_catalog_refresh(self):
+        static = Path(__file__).resolve().parents[1] / "src/oksoko/ui/static/js"
+        control = (static / "views/agents.js").read_text(encoding="utf-8").split(
+            "function opencodeModelControl", 1)[1].split("function agentCard", 1)[0]
+        self.assertIn('button(t("opencodeRefreshModels")', control)
+        self.assertIn("run(refresh, error", control)
+        self.assertIn('await get("/api/agents/opencode/models");\n    await ctx.refresh();', control)
+        self.assertIn("select), save, refresh)", control)
+        self.assertIn('opencodeRefreshModels: ["Refresh models", "Modelleri yenile"]',
+                      (static / "i18n.js").read_text(encoding="utf-8"))
 
     def test_model_pin_requires_auth_csrf_control_context_and_writable_store(self):
         self.request("GET", expected=401, bearer=False)

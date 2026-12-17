@@ -428,6 +428,17 @@ def sqlite_error_message(exc: sqlite3.DatabaseError) -> str:
     return "State database is unavailable. Check its location, ownership and integrity."
 
 
+class _SqliteAcquireDeadline(sqlite3.OperationalError):
+    """The write acquisition budget expired between SQLite operations."""
+
+
+def _remaining_busy_timeout_ms(deadline: float, limit_ms: int) -> int:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _SqliteAcquireDeadline("database is locked: write acquisition deadline expired")
+    return min(limit_ms, int(remaining * 1000))
+
+
 def default_pid_alive(pid: int | None) -> bool:
     return get_platform().is_pid_alive(pid)
 
@@ -648,7 +659,10 @@ class StateStore:
             raise StoreError("Unsafe state database path")
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(
+        self, *, deadline: float | None = None, busy_timeout_ms: int | None = None,
+    ) -> sqlite3.Connection:
+        timeout_ms = SQLITE_BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
         platform = get_platform()
         use_immutable = False
         if self._read_only:
@@ -703,21 +717,26 @@ class StateStore:
                         # SQLite unlinks -wal/-shm on checkpoint (st_nlink == 0 VFS race)
                         # or briefly opens 0666 before fchmod 0600 under umask 0002.
                         if attempt < 9:
-                            time.sleep(0.025)
+                            pause_ms = 25 if deadline is None else _remaining_busy_timeout_ms(deadline, 25)
+                            time.sleep(pause_ms / 1000)
                             continue
                         if info.st_nlink == 0 and not os.path.lexists(path):
                             break
                         raise StoreError(f"Unsafe state database sidecar: {path}")
                     break
-        conn = sqlite3.connect(database, uri=use_uri,
-                               timeout=SQLITE_BUSY_TIMEOUT_MS / 1000, isolation_level=None)
+        initial_ms = timeout_ms if deadline is None else _remaining_busy_timeout_ms(deadline, timeout_ms)
+        conn = sqlite3.connect(database, uri=use_uri, timeout=initial_ms / 1000, isolation_level=None)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            if self._read_only:
-                conn.execute("PRAGMA query_only = ON")
-            else:
-                conn.execute("PRAGMA synchronous = FULL")
+            settings = ("PRAGMA foreign_keys = ON",
+                        "PRAGMA query_only = ON" if self._read_only else "PRAGMA synchronous = FULL")
+            for pragma in settings:
+                if deadline is not None:
+                    remaining_ms = _remaining_busy_timeout_ms(deadline, timeout_ms)
+                    if remaining_ms != initial_ms:
+                        conn.execute(f"PRAGMA busy_timeout = {remaining_ms:d}")
+                        initial_ms = remaining_ms
+                conn.execute(pragma)
             return conn
         except BaseException:
             conn.close()
@@ -894,17 +913,16 @@ class StateStore:
             per_attempt_ms = SQLITE_BUSY_TIMEOUT_MS
         else:
             budget_s = max(busy_timeout_ms, SQLITE_EXPLICIT_ACQUIRE_BUDGET_MS) / 1000
-            per_attempt_ms = busy_timeout_ms
+            per_attempt_ms = max(1, busy_timeout_ms)
         deadline = time.monotonic() + budget_s
         delay = SQLITE_RETRY_BACKOFF_BASE_S
+        last_contention = None
         while True:
             conn: sqlite3.Connection | None = None
             try:
-                conn = self._connect()
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                attempt_ms = max(1, min(per_attempt_ms, remaining_ms))
-                if busy_timeout_ms is not None or attempt_ms < SQLITE_BUSY_TIMEOUT_MS:
-                    conn.execute(f"PRAGMA busy_timeout = {attempt_ms:d}")
+                conn = self._connect(deadline=deadline, busy_timeout_ms=per_attempt_ms)
+                attempt_ms = _remaining_busy_timeout_ms(deadline, per_attempt_ms)
+                conn.execute(f"PRAGMA busy_timeout = {attempt_ms:d}")
                 conn.execute("BEGIN IMMEDIATE;")
                 return conn
             except BaseException as exc:
@@ -913,10 +931,15 @@ class StateStore:
                         conn.close()
                     except sqlite3.Error:
                         pass
+                if isinstance(exc, _SqliteAcquireDeadline) and last_contention is not None:
+                    raise last_contention from None
                 remaining = deadline - time.monotonic()
                 if not is_sqlite_contention(exc) or remaining <= 0:
                     raise
+                last_contention = exc
                 time.sleep(min(random.uniform(delay / 2, delay), remaining))
+                if time.monotonic() >= deadline:
+                    raise
                 delay = min(delay * 2, SQLITE_RETRY_BACKOFF_MAX_S)
 
     @contextmanager

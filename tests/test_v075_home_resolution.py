@@ -18,6 +18,7 @@ SRC = Path(__file__).resolve().parents[1] / "src"
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts/install.sh"
 PYTHON = Path(sys.executable).resolve(strict=True)
 CLEAN = {"PATH": "/usr/bin:/bin"}
+RELATIVE_XDG = {"XDG_CONFIG_HOME": "rel-config", "XDG_DATA_HOME": "rel-data", "XDG_STATE_HOME": "rel-state"}
 
 
 class WrapperHomeTests(unittest.TestCase):
@@ -52,6 +53,12 @@ class WrapperHomeTests(unittest.TestCase):
         payload, err = self.paths({})
         self.assertTrue(all(root.is_relative_to(self.home) for root in self.state_roots(payload)))
         self.assertIn("HOME is unset", err)
+
+    def test_relative_xdg_values_restore_owner_home(self):
+        payload, err = self.paths({"HOME": str(self.fake), **RELATIVE_XDG})
+        self.assertTrue(all(root.is_relative_to(self.home) for root in self.state_roots(payload)), payload)
+        self.assertIn("HOME differs", err)
+        self.assertNotIn(str(self.fake), json.dumps(payload))
 
     def test_matching_home_is_silent(self):
         payload, err = self.paths({"HOME": str(self.home)})
@@ -116,6 +123,11 @@ class HelperTests(unittest.TestCase):
         self.assertIn("unset", unset.message())
         self.assertIsNone(config.detect_home_mismatch({"HOME": "/x"}))  # no recorded owner, no passwd lookup
 
+    def test_only_absolute_xdg_values_override_home(self):
+        self.assertFalse(config.explicit_path_env(RELATIVE_XDG))
+        self.assertTrue(config.explicit_path_env({**RELATIVE_XDG, "XDG_DATA_HOME": str(self.root)}))
+        self.assertTrue(config.explicit_path_env({**RELATIVE_XDG, "OKSOKO_HOME": "relative-oksoko"}))
+
     def test_passwd_fallback_is_opt_in(self):
         with mock.patch.object(config, "passwd_home", return_value=self.root):
             self.assertIsNone(config.detect_home_mismatch({"HOME": "/x"}, argv0="/nonexistent/oksoko"))
@@ -153,10 +165,10 @@ class McpEnvTests(unittest.TestCase):
         self.project = self.root / "project"
         self.project.mkdir()
 
-    def render(self, env):
+    def render(self, env, executable="/nonexistent/oksoko"):
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(mcp_server, "get_platform", return_value=LinuxPlatformAdapter()):
-            return mcp_server.render_integration_dry_run("/nonexistent/oksoko", str(self.project))
+            return mcp_server.render_integration_dry_run(executable, str(self.project))
 
     def entry(self, rendered):
         return rendered["claude_code (~/.claude.json or .mcp.json)"]["mcpServers"]["oksoko"]
@@ -182,6 +194,20 @@ class McpEnvTests(unittest.TestCase):
                 paths = config.resolve_paths(platform_adapter=LinuxPlatformAdapter())
             self.assertEqual(paths.state_dir, self.owner / ".local/state/oksoko")
             self.assertEqual(paths.config_dir, self.owner / ".config/oksoko")
+
+    def test_relative_xdg_values_pin_wrapper_owner_defaults(self):
+        wrapper = self.owner / ".local/bin/oksoko"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(_wrapper_contents(PYTHON, SRC))
+        wrapper.chmod(0o755)
+        other_home = str(self.root / "changed-home")
+        rendered = self.render({"HOME": other_home, **RELATIVE_XDG}, str(wrapper))
+        self.assertEqual(self.entry(rendered)["env"], {
+            "XDG_CONFIG_HOME": str(self.owner / ".config"),
+            "XDG_DATA_HOME": str(self.owner / ".local/share"),
+            "XDG_STATE_HOME": str(self.owner / ".local/state"),
+        })
+        self.assertNotIn(other_home, json.dumps(rendered))
 
     def test_explicit_overrides_are_respected_and_no_secrets_leak(self):
         explicit = self.root / "explicit"

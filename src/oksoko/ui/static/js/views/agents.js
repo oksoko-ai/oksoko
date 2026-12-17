@@ -245,9 +245,13 @@ function opencodeModelControl(ctx, status, error) {
     await post("/api/agents/opencode/models", {model: select.value});
     await ctx.refresh();
   }), {disabled: true});
+  const refresh = button(t("opencodeRefreshModels"), () => void run(refresh, error, async () => {
+    await get("/api/agents/opencode/models");
+    await ctx.refresh();
+  }));
   select.addEventListener("change", () => { save.disabled = select.value === status.pin; });
   return h("div", null,
-    h("div", {class: "row"}, h("label", null, t("opencodeFreeModel"), " ", select), save),
+    h("div", {class: "row"}, h("label", null, t("opencodeFreeModel"), " ", select), save, refresh),
     !status.free_available && h("p", {class: "muted"}, t("opencodeNoFreeModels")),
     status.pin !== "default" && !status.pin_available
       && h("p", {class: "muted"}, t("opencodePinUnavailable")));

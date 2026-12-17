@@ -54,6 +54,12 @@ _MODELS_PROBE_TIMEOUT_SECONDS = 30
 _CONFIG_FILES = ("opencode.json", "opencode.jsonc")
 
 
+def _is_model_failure(kind: ErrorKind, message: str) -> bool:
+    return kind in _MODEL_FAILURES or (
+        kind == ErrorKind.PROCESS_ERROR and _MODEL_UNAVAILABLE.search(message) is not None
+    )
+
+
 def opencode_user_paths(env: Mapping[str, str]) -> tuple[Path, ...]:
     """Resolve user settings and credential paths without opening them."""
     home = Path(env["HOME"]) if env.get("HOME") else Path.home()
@@ -109,6 +115,7 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
         session_id = None
         work_started = False
         terminal_error = None
+        structured_model_failure = False
         metadata: dict[str, Any] = {}
         for event in events:
             kind = event.get("type")
@@ -121,6 +128,13 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                     or (isinstance(subtype, str) and (subtype == "error" or subtype.startswith("error_")))):
                 if terminal_error is None:
                     terminal_error = self._event_error(event)
+                    structured_model_failure = _is_model_failure(
+                        TerminalDiagnostic.classify(terminal_error).kind, terminal_error,
+                    )
+                    if not terminal_error:
+                        fallback = event.get("result") or event.get("text")
+                        if isinstance(fallback, str):
+                            terminal_error = redact_secrets(fallback)[:4096]
                 continue
 
             if kind == "result" or (kind is None and isinstance(event.get("result"), str)):
@@ -166,8 +180,8 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 self._output = JsonTerminalOutput("", None, {"result_produced": True})
 
         if terminal_error is not None:
-            if not work_started and self._output is None:
-                self._output = JsonTerminalOutput("", None, {"opencode_early_error": True})
+            if structured_model_failure and not work_started and self._output is None:
+                self._output = JsonTerminalOutput("", None, {"opencode_early_model_failure": True})
             return False, terminal_error
         if not completed or final_text is None:
             return False, None
@@ -189,9 +203,7 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                     messages.append(f"HTTP {value['statusCode']}")
                 messages.extend(str(value[key]) for key in ("name", "code", "message", "type")
                                 if type(value.get(key)) in (int, str))
-        fallback = event.get("result") or event.get("text")
-        message = " ".join(messages).strip() or (fallback if isinstance(fallback, str) else "")
-        return redact_secrets(message)[:4096]
+        return redact_secrets(" ".join(messages).strip())[:4096]
 
 
 @dataclass(frozen=True)
@@ -463,12 +475,9 @@ class OpenCodeAdapter(BaseAdapter):
         if not result.ok:
             produced = result.raw_metadata.get("result_produced") is True or bool(result.output_text.strip())
             metadata = {"result_produced": True} if produced else {}
-            model_failure = result.error_kind in _MODEL_FAILURES or (
-                result.error_kind == ErrorKind.PROCESS_ERROR
-                and _MODEL_UNAVAILABLE.search(result.error_message or "")
-            )
-            if (model_failure and not proc.output_incomplete and not produced
-                    and result.raw_metadata.get("opencode_early_error")):
+            if (result.raw_metadata.get("opencode_early_model_failure") is True
+                    and not (proc.output_incomplete or proc.canceled or proc.timed_out or produced)
+                    and _is_model_failure(result.error_kind, result.error_message or "")):
                 metadata["opencode_retryable_model_error"] = True
             return replace(result, output_text="", provider_session_id=None, raw_metadata=metadata)
         return replace(

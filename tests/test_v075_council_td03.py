@@ -210,6 +210,23 @@ class OperatorResolutionTests(CouncilCommandCase):
         self.assertIn(beta, closed["missing_findings"]["not_delivered"])
         self.assertFalse(council_outcome(closed)["coverage_complete"])
 
+    def test_resolution_rejects_missing_or_changed_source_report_without_saving(self):
+        alpha, beta, gamma = ("alpha:F-01", "beta:F-01", "gamma:F-01")
+        for damage in ("changed", "missing"):
+            with self.subTest(damage=damage):
+                council = self.saved_council(decision(alpha, "unresolved"), decision(beta), decision(gamma))
+                directory = Path(council["directory"])
+                summary = directory / "summary.json"
+                before = summary.read_bytes()
+                report = directory / "review-2.md"
+                if damage == "changed":
+                    report.write_text(finding("Changed source report"), encoding="utf-8")
+                else:
+                    report.unlink()
+                with self.assertRaisesRegex(ValueError, f"report .*{damage}"):
+                    self.service.resolve(council["id"], alpha, "accept")
+                self.assertEqual(summary.read_bytes(), before)
+
     def test_closing_a_finding_preserves_unaddressed_findings_and_fix_audit_requirement(self):
         alpha, beta, gamma = ("alpha:F-01", "beta:F-01", "gamma:F-01")
         result = self.saved_council(decision(alpha, "unresolved"), decision(beta))

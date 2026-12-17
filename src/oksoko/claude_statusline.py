@@ -54,11 +54,11 @@ def parse_rate_limit_event(event: object) -> dict | None:
             return None
         result = {"window": _EVENT_WINDOWS[label], "status": status}
         used = info.get("used_percentage", info.get("utilization"))
-        if type(used) in (int, float) and math.isfinite(used) and 0 <= used <= 100:
+        if type(used) in (int, float) and 0 <= used <= 100:
             result["used_percentage"] = used
         reset_value = info.get("resetsAt", info.get("resets_at"))
         if reset_value is not None:
-            _, reset, _ = _window({"used_percentage": 0, "resets_at": reset_value})
+            reset, _ = _reset_time(reset_value)
             result["resets_at"] = reset
         return result
     except (ValueError, TypeError, OverflowError, OSError, UnicodeError, RecursionError):
@@ -93,17 +93,13 @@ class RateLimitAccumulator:
 
 
 def write_rate_limit_observation(state_dir: Path, profile: str, events: object) -> bool:
-    """Store explicit passive observations in the existing status-line snapshot schema.
-
-    Reset-only or malformed events never invent consumption. A reset-only rejection clears a
-    previously observed window from this batch rather than leaving a stale available reading.
-    """
+    """Update the observed windows, preserving explicit rejections without inventing usage."""
     name = _snapshot_name(profile)
     try:
         iterator = iter(events)  # type: ignore[arg-type]
     except TypeError:
         return False
-    windows: dict[str, dict] = {}
+    updates: dict[str, dict] = {}
     for index, event in enumerate(iterator):
         if index >= MAX_RATE_LIMIT_EVENTS:
             break
@@ -111,31 +107,54 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
             continue
         window = event.get("window")
         status = event.get("status")
-        if window not in _EVENT_SNAPSHOT_WINDOWS or status not in {"allowed", "allowed_warning", "rejected"}:
+        if not isinstance(window, str) or window not in _EVENT_SNAPSHOT_WINDOWS:
+            continue
+        if status not in ("allowed", "allowed_warning", "rejected"):
             continue
         key = _EVENT_SNAPSHOT_WINDOWS[window]
         used = event.get("used_percentage")
-        if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
-            if status == "rejected":
-                windows.pop(key, None)
+        has_usage = type(used) in (int, float) and 0 <= used <= 100
+        if not has_usage and status != "rejected":
             continue
         try:
-            _, reset, _ = _window({"used_percentage": used, "resets_at": event.get("resets_at")})
+            reset, _ = _reset_time(event.get("resets_at"))
         except (ValueError, OverflowError, OSError):
-            if status == "rejected":
-                windows.pop(key, None)
             continue
-        windows[key] = {"used_percentage": used, "resets_at": reset}
-    if not windows:
+        updates[key] = {"resets_at": reset}
+        if has_usage:
+            updates[key]["used_percentage"] = used
+        if status == "rejected":
+            updates[key]["rejected"] = True
+    if not updates:
         return False
-    _atomic_write(state_dir, name, {
+    snapshot = {
         "schema": 1,
         "source": SOURCE,
         "auth_profile": profile,
         "written_at": utc_now_iso(),
         "claude_version": None,
-        "windows": windows,
-    })
+        "windows": updates,
+    }
+    platform = get_platform()
+    # Serialize passive read-modify-write updates, including when another project
+    # using the same Claude profile observes a different window.
+    if isinstance(platform, WindowsPlatform):
+        with _windows_directory(platform, state_dir, create=True) as directory:
+            lock_path = directory / ".rate-limit.lock"
+            fd = platform.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT)
+            with os.fdopen(fd, "r+b") as lock:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Unsafe telemetry lock")
+                platform.lock_file(lock)
+                try:
+                    _merge_rate_limit_windows(state_dir, name, snapshot)
+                finally:
+                    platform.unlock_file(lock)
+    else:
+        with _posix_directory(platform, state_dir, create=True) as (_, dir_fd):
+            platform.lock_directory(dir_fd, exclusive=True)
+            _merge_rate_limit_windows(state_dir, name, snapshot)
     return True
 
 
@@ -232,11 +251,15 @@ def _window(data: object) -> tuple[int | float, int, datetime]:
     if not isinstance(data, dict):
         raise ValueError("Invalid quota window")
     used = data.get("used_percentage")
-    if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
+    if type(used) not in (int, float) or not 0 <= used <= 100:
         used = data.get("utilization")
-    reset_value = data.get("resets_at")
-    if type(used) not in (int, float) or not math.isfinite(used) or not 0 <= used <= 100:
+    if type(used) not in (int, float) or not 0 <= used <= 100:
         raise ValueError("Invalid quota window fields")
+    reset, reset_dt = _reset_time(data.get("resets_at"))
+    return used, reset, reset_dt
+
+
+def _reset_time(reset_value: object) -> tuple[int, datetime]:
     if type(reset_value) in (int, float) and math.isfinite(reset_value):
         reset_dt = datetime.fromtimestamp(reset_value, timezone.utc)
     elif isinstance(reset_value, str):
@@ -249,8 +272,54 @@ def _window(data: object) -> tuple[int | float, int, datetime]:
     else:
         raise ValueError("Invalid reset timestamp")
     # Keep the stored schema compatible with existing status-line snapshots.
-    reset = int(reset_dt.timestamp())
-    return used, reset, reset_dt
+    return int(reset_dt.timestamp()), reset_dt
+
+
+def _snapshot_time(data: object, account: str) -> datetime:
+    if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1
+            or data.get("source") != SOURCE or data.get("auth_profile") != account
+            or not isinstance(data.get("windows"), dict)
+            or (observed := parse_iso(data.get("written_at"))) is None):
+        raise ValueError("Invalid status-line snapshot")
+    return observed
+
+
+def _snapshot_window(value: object, written_at: datetime) -> tuple[int | float | None, datetime, bool, datetime]:
+    if not isinstance(value, dict) or type(rejected := value.get("rejected", False)) is not bool:
+        raise ValueError("Invalid status-line window")
+    observed = parse_iso(value["observed_at"]) if "observed_at" in value else written_at
+    if observed is None:
+        raise ValueError("Invalid status-line window timestamp")
+    if rejected and not ({"used_percentage", "utilization"} & value.keys()):
+        _, reset = _reset_time(value.get("resets_at"))
+        return None, reset, True, observed
+    used, _, reset = _window(value)
+    return used, reset, rejected, observed
+
+
+def _merge_rate_limit_windows(state_dir: Path, name: str, snapshot: dict) -> None:
+    now = datetime.fromisoformat(snapshot["written_at"])
+    updates = snapshot["windows"]
+    try:
+        previous = _read_snapshot(state_dir, name)
+        previous_at = _snapshot_time(previous, snapshot["auth_profile"])
+    except (OSError, ValueError, RecursionError):
+        pass
+    else:
+        for key, value in previous["windows"].items():
+            if key not in _WINDOWS or key in updates:
+                continue
+            try:
+                used, reset, rejected, observed = _snapshot_window(value, previous_at)
+            except (ValueError, OverflowError, OSError):
+                continue
+            if reset > now and (observed - now).total_seconds() <= 60:
+                updates[key] = {"resets_at": int(reset.timestamp()), "observed_at": observed.isoformat()}
+                if used is not None:
+                    updates[key]["used_percentage"] = used
+                if rejected:
+                    updates[key]["rejected"] = True
+    _atomic_write(state_dir, name, snapshot)
 
 
 def _atomic_write(state_dir: Path, name: str, snapshot: dict) -> None:
@@ -448,48 +517,53 @@ def _read(state_dir: Path, profile_id: str, account: str, quota_pool: str, *,
     except (OSError, ValueError):
         return unknown("invalid")
 
-    if (not isinstance(data, dict) or type(data.get("schema")) is not int or data["schema"] != 1
-            or data.get("source") != SOURCE or data.get("auth_profile") != account
-            or not isinstance(data.get("windows"), dict)):
-        return unknown("invalid")
-    written_at = data.get("written_at")
-    observed = parse_iso(written_at)
-    if observed is None:
-        return unknown("invalid")
-    windows = []
-    invalid_window = False
     try:
-        for key, value in data["windows"].items():
-            if key not in _WINDOWS:
-                continue
-            try:
-                used, _, reset = _window(value)
-            except (ValueError, OverflowError, OSError):
-                invalid_window = True
-                continue
-            if reset > now:
-                windows.append(QuotaWindow(_WINDOWS[key], remaining_pct=100 - used, used=used,
-                                           reset_at=reset.strftime("%Y-%m-%dT%H:%M:%SZ")))
-        if invalid_window and not windows:
-            return unknown("invalid")
-    except (OSError, ValueError, OverflowError):
+        observed = _snapshot_time(data, account)
+    except ValueError:
         return unknown("invalid")
-
+    written_at = data["written_at"]
     age = (now - observed).total_seconds()
     if age < -60:
         return unknown("clock_skew", "Status-line observation is more than 60 seconds in the future")
     ttl = _ttl_seconds()
-    if age > ttl:
+    try:
+        deadline = observed + timedelta(seconds=ttl)
+    except OverflowError:
+        return unknown("invalid")
+    windows = []
+    invalid_window = False
+    for key, value in data["windows"].items():
+        if key not in _WINDOWS:
+            continue
+        try:
+            used, reset, rejected, window_observed = _snapshot_window(value, observed)
+            if (window_observed - now).total_seconds() > 60:
+                raise ValueError("Status-line window is in the future")
+            fresh_until = reset if rejected else window_observed + timedelta(seconds=ttl)
+        except (ValueError, OverflowError, OSError):
+            invalid_window = True
+            continue
+        if reset > now:
+            windows.append(QuotaWindow(
+                _WINDOWS[key], remaining_pct=100 - used if used is not None else None,
+                used=used, reset_at=reset.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                rejected=rejected, fresh_until=fresh_until.isoformat(),
+            ))
+            deadline = max(deadline, fresh_until)
+    if invalid_window and not windows:
+        return unknown("invalid")
+
+    if now > deadline:
         if not allow_stale:
             return unknown("stale")
         return QuotaSnapshot(
             profile_id, Availability.AVAILABLE if windows else Availability.UNKNOWN, observed_at=written_at,
-            ttl_seconds=0, fresh_until=(observed + timedelta(seconds=ttl)).isoformat(),
+            ttl_seconds=0, fresh_until=deadline.isoformat(),
             source=STALE_SOURCE, confidence="low", windows=tuple(windows), **scope,
         )
     snapshot = QuotaSnapshot(
         profile_id, Availability.UNKNOWN, observed_at=written_at,
-        ttl_seconds=math.ceil(ttl - age), fresh_until=(observed + timedelta(seconds=ttl)).isoformat(),
+        ttl_seconds=math.ceil((deadline - now).total_seconds()), fresh_until=deadline.isoformat(),
         source=SOURCE, confidence="unknown", windows=tuple(windows), **scope,
     )
     return snapshot.statusline_at(now)

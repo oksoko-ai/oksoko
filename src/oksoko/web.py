@@ -1896,7 +1896,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 validate_model_pin(model)
             except ValueError as exc:
                 raise RequestError(400, "error.opencode_model") from exc
-            status = self._opencode_model_status(engine, model)
+            status = self._opencode_model_status(engine, model, fresh=True)
             if model != "default" and not status["pin_available"]:
                 raise RequestError(400, "error.opencode_model")
             update_global_config(engine.paths, lambda config: replace(config, opencode_model=model))

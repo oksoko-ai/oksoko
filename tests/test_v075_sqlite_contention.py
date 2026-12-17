@@ -104,7 +104,7 @@ class SqliteContentionTests(unittest.TestCase):
     def test_non_contention_connect_error_not_retried(self) -> None:
         calls = []
 
-        def boom() -> sqlite3.Connection:
+        def boom(**_options) -> sqlite3.Connection:
             calls.append(1)
             raise sqlite3.OperationalError("disk I/O error")
 
@@ -129,7 +129,7 @@ class SqliteContentionTests(unittest.TestCase):
             def close(self) -> None:
                 closed.append(1)
 
-        with mock.patch.object(self.store, "_connect", lambda: FakeConn()):
+        with mock.patch.object(self.store, "_connect", return_value=FakeConn()):
             with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
                 with self.store.transaction():
                     pass
@@ -141,8 +141,8 @@ class SqliteContentionTests(unittest.TestCase):
         real_connect = self.store._connect
         fail_first = [3]
 
-        def flaky() -> sqlite3.Connection:
-            conn = real_connect()
+        def flaky(**options) -> sqlite3.Connection:
+            conn = real_connect(**options)
             if fail_first[0] > 0:
                 fail_first[0] -= 1
 
@@ -163,6 +163,66 @@ class SqliteContentionTests(unittest.TestCase):
             self.store.append_event("flaky", "test")
         self.assertEqual(len(closed), 3)
         self.assertEqual(self.count_events("flaky"), 1)
+
+    def test_connection_setup_uses_remaining_budget_and_never_begins_after_deadline(self) -> None:
+        for phase in ("connect", "PRAGMA foreign_keys = ON", "PRAGMA synchronous = FULL"):
+            with self.subTest(phase=phase):
+                clock = [0.0]
+                first_error = sqlite3.OperationalError("database is locked: original contention")
+                conn = mock.Mock()
+                timeouts = []
+
+                def execute(sql):
+                    if sql == phase:
+                        clock[0] = 0.250
+
+                def connect(*_args, timeout, **_options):
+                    timeouts.append(timeout)
+                    if len(timeouts) == 1:
+                        clock[0] = 0.150
+                        raise first_error
+                    if phase == "connect":
+                        clock[0] = 0.250
+                    return conn
+
+                conn.execute.side_effect = execute
+                def sleep(delay):
+                    clock[0] += delay
+
+                with mock.patch.object(store_module, "SQLITE_ACQUIRE_BUDGET_MS", 200), \
+                        mock.patch.object(store_module.time, "monotonic", side_effect=lambda: clock[0]), \
+                        mock.patch.object(store_module.time, "sleep", side_effect=sleep), \
+                        mock.patch.object(store_module.sqlite3, "connect", side_effect=connect):
+                    with self.assertRaises(sqlite3.OperationalError) as caught, self.store.transaction():
+                        self.fail("An expired acquisition must never enter the transaction body")
+                self.assertIs(caught.exception, first_error)
+                initial, retry = timeouts
+                self.assertAlmostEqual(initial, 0.2)
+                self.assertGreater(retry, 0)
+                self.assertLess(retry, 0.05)
+                if phase == "connect":
+                    conn.execute.assert_not_called()
+                else:
+                    conn.execute.assert_any_call(phase)
+                self.assertNotIn(mock.call("BEGIN IMMEDIATE;"), conn.execute.call_args_list)
+                conn.close.assert_called_once_with()
+
+    def test_backoff_exhaustion_does_not_open_another_connection(self) -> None:
+        error = sqlite3.OperationalError("database is locked: contention before backoff")
+        clock = [0.0]
+
+        def sleep(delay):
+            self.assertAlmostEqual(delay, 0.001)
+            clock[0] += delay
+
+        with mock.patch.object(store_module, "SQLITE_ACQUIRE_BUDGET_MS", 1), \
+                mock.patch.object(store_module.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(store_module.time, "sleep", side_effect=sleep), \
+                mock.patch.object(self.store, "_connect", side_effect=error) as connect:
+            with self.assertRaises(sqlite3.OperationalError) as caught, self.store.transaction():
+                self.fail("A contended transaction must never enter the body")
+        self.assertIs(caught.exception, error)
+        connect.assert_called_once()
 
     def test_body_exception_rolls_back_and_runs_once(self) -> None:
         runs = []

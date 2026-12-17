@@ -531,6 +531,7 @@ const copy = {
   opencodeFreeModel: ["Free model", "Ücretsiz model"],
   opencodeAutoModel: ["Automatic", "Otomatik"],
   opencodeSaveModel: ["Save model", "Modeli kaydet"],
+  opencodeRefreshModels: ["Refresh models", "Modelleri yenile"],
   opencodeNoFreeModels: ["No verified free models are available.", "Doğrulanmış ücretsiz model bulunamadı."],
   opencodePinUnavailable: ["The pinned model is unavailable. OpenCode can use another verified free model.",
     "Sabitlenen model kullanılamıyor. OpenCode doğrulanmış başka bir ücretsiz model kullanabilir."],
