@@ -26,7 +26,11 @@ from oksoko.store import FencingTokenError, LeaseConflictError, StateStore, Task
 
 @skipUnless(os.name == "posix", "POSIX gate exit receipts")
 class HeartbeatRecoveryTests(TestCase):
-    setUp = fixtures.RC5StabilizationTests.setUp
+    def setUp(self):
+        fixtures.RC5StabilizationTests.setUp(self)
+        # Match the registered project root even when macOS TMPDIR uses /var -> /private/var.
+        self.repo = self.repo.resolve(strict=True)
+
     git = fixtures.RC5StabilizationTests.git
     engine = fixtures.RC5StabilizationTests.engine
     run_task = fixtures.RC5StabilizationTests.run_task
