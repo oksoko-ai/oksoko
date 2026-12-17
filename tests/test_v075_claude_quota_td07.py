@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,8 +28,9 @@ from oksoko.claude_statusline import (
     parse_rate_limit_event,
     read_quota,
     write_rate_limit_observation,
+    write_statusline,
 )
-from oksoko.models import Availability, QuotaSnapshot, TaskStatus
+from oksoko.models import Availability, QuotaSnapshot, QuotaWindow, TaskStatus
 from oksoko.runner import ProcessResult
 from oksoko.store import HEARTBEAT_BUSY_TIMEOUT_MS
 
@@ -163,6 +165,54 @@ class TestTd07RuntimeQuota(unittest.TestCase):
         self.assertFalse(engine.store.list_events(event_type="quota.mid_turn_threshold"))
         self.assertFalse(any(t.name == "oksoko-lease-heartbeat" for t in threading.enumerate()))
 
+    def test_mid_turn_thresholds_ignore_expired_statusline_windows(self):
+        now = datetime.now(timezone.utc)
+        healthy = replace(quota("d", 80), observed_at=now.isoformat())
+        adapter = FakeAdapter("d", quota_snapshot=healthy)
+        engine = self.engine(adapter)
+        engine.config.hard_quota_threshold_pct = 20
+        reset = (now + timedelta(hours=5)).isoformat()
+        future = (now + timedelta(hours=1)).isoformat()
+        expired = QuotaWindow("7d", remaining_pct=1, reset_at=future,
+                              fresh_until=(now - timedelta(minutes=1)).isoformat())
+        rejected = QuotaWindow("5h", reset_at=reset, rejected=True, fresh_until=reset)
+        stale_pct = replace(healthy, source="claude_statusline", availability=Availability.EXHAUSTED,
+                            fresh_until=reset, windows=(rejected, expired))
+        active_pct = replace(stale_pct, windows=(rejected, replace(expired, remaining_pct=10, fresh_until=future)))
+        running = threading.Event()
+        published = threading.Event()
+        sampled = threading.Event()
+        append_event = engine.store.append_event
+
+        def handler(_request, _call_number):
+            running.set()
+            self.assertTrue(published.wait(5))
+            return FakeScriptStep()
+
+        def cached_quota(_provider):
+            if threading.current_thread().name != "oksoko-lease-heartbeat" or not running.is_set():
+                return healthy
+            if sampled.is_set():
+                return active_pct
+            sampled.set()
+            return stale_pct
+
+        def record_event(event_type, *args, **kwargs):
+            result = append_event(event_type, *args, **kwargs)
+            if event_type == "quota.mid_turn_warning":
+                published.set()
+            return result
+
+        adapter._dynamic_handler = handler
+        with patch("oksoko.core.LEASE_HEARTBEAT_SECONDS", 0.02), \
+                patch.object(engine.store, "get_quota_snapshot", side_effect=cached_quota), \
+                patch.object(engine.store, "append_event", side_effect=record_event):
+            result = self.run_task(engine, idempotency_key="td07-statusline-window-freshness")
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED)
+        for event_type in ("quota.mid_turn_threshold", "quota.mid_turn_soft_stop", "quota.mid_turn_warning"):
+            (row,) = engine.store.list_events(event_type=event_type)
+            self.assertEqual(row["payload"]["usable_pct"], 10)
+
     def test_mid_turn_thresholds_retry_as_one_short_transaction_after_rollback(self):
         low = replace(quota("d", 10), observed_at=datetime.now(timezone.utc).isoformat())
         healthy = replace(quota("d", 80), observed_at=low.observed_at)
@@ -232,6 +282,13 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
         if reset is not None:
             info["resetsAt"] = reset
         return {"type": "rate_limit_event", "rate_limit_info": info}
+
+    def _write_hook(self, state, windows):
+        data = BytesIO(json.dumps({"rate_limits": windows, "version": "2.1.42"}).encode())
+        output = BytesIO()
+        with patch("oksoko.claude_statusline.resolve_paths", **{"return_value.state_dir": state}):
+            self.assertEqual(write_statusline("default", False, data, output), 0)
+        return output.getvalue()
 
     def test_accumulator_is_bounded_and_drops_invalid_events(self):
         accumulator = RateLimitAccumulator(limit=2)
@@ -353,6 +410,81 @@ class TestPassiveRateLimitWiring(unittest.TestCase):
                 self.assertEqual(list(pool.map(write, events)), [True, True])
             snapshot = read_quota(state, ClaudeAdapter().default_profile(), now=self.NOW)
             self.assertEqual({w.name: w.remaining_pct for w in snapshot.windows}, {"5h": None, "7d": 90})
+
+    def test_statusline_keeps_missing_rejection_until_reset_without_refreshing_other_windows(self):
+        rejected = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
+        profile = ClaudeAdapter().default_profile()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                self.assertTrue(write_rate_limit_observation(state, "default", [rejected]))
+            hook_time = self.NOW + timedelta(minutes=5)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=hook_time.isoformat()):
+                self.assertEqual(self._write_hook(state, {
+                    "seven_day": {"used_percentage": 10, "resets_at": self.RESET_7D},
+                }), "7d 10%\n".encode())
+            later = hook_time + timedelta(minutes=20)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=later.isoformat()):
+                self._write_hook(state, {})
+            snapshot = read_quota(state, profile, now=later)
+            windows = {window.name: window for window in snapshot.windows}
+            self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+            self.assertTrue(windows["5h"].rejected)
+            self.assertIsNone(windows["5h"].remaining_pct)
+            self.assertEqual(windows["7d"].fresh_until, (hook_time + timedelta(minutes=30)).isoformat())
+            self.assertEqual([window.name for window in snapshot.statusline_at(later + timedelta(minutes=11)).windows],
+                             ["5h"])
+            reset = datetime.fromtimestamp(self.RESET_5H, timezone.utc)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=reset.isoformat()):
+                self._write_hook(state, {})
+            data = json.loads((state / "telemetry" / "claude" / "default.json").read_text())
+            self.assertNotIn("five_hour", data["windows"])
+            self.assertEqual(read_quota(state, profile, now=reset).availability, Availability.UNKNOWN)
+
+    def test_only_newer_live_statusline_observation_clears_rejection(self):
+        rejected = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
+        profile = ClaudeAdapter().default_profile()
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            with patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+                self.assertTrue(write_rate_limit_observation(state, "default", [rejected]))
+            earlier = self.NOW - timedelta(seconds=1)
+            later = self.NOW + timedelta(seconds=1)
+            for observed, reset, availability in (
+                (earlier, self.RESET_5H, Availability.EXHAUSTED),
+                (later, int(self.NOW.timestamp()), Availability.EXHAUSTED),
+                (later, self.RESET_5H, Availability.AVAILABLE),
+            ):
+                with self.subTest(observed=observed, reset=reset), \
+                        patch("oksoko.claude_statusline.utc_now_iso", return_value=observed.isoformat()):
+                    self._write_hook(state, {"five_hour": {"used_percentage": 10, "resets_at": reset}})
+                    snapshot = read_quota(state, profile, now=later)
+                    self.assertEqual(snapshot.availability, availability)
+                    self.assertEqual(snapshot.windows[0].remaining_pct,
+                                     90 if availability is Availability.AVAILABLE else None)
+
+    def test_concurrent_statusline_and_passive_writes_merge(self):
+        rejected = parse_rate_limit_event(self._event("five_hour", "rejected", reset=self.RESET_5H))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch("oksoko.claude_statusline.utc_now_iso", return_value=self.WRITTEN):
+            state = Path(tmp)
+            ready = threading.Barrier(2, timeout=5)
+
+            def write_passive():
+                ready.wait()
+                return write_rate_limit_observation(state, "default", [rejected])
+
+            def write_hook():
+                ready.wait()
+                return self._write_hook(state, {"seven_day": {"used_percentage": 10, "resets_at": self.RESET_7D}})
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                passive = pool.submit(write_passive)
+                hook = pool.submit(write_hook)
+                self.assertTrue(passive.result())
+                self.assertEqual(hook.result(), b"7d 10%\n")
+            snapshot = read_quota(state, ClaudeAdapter().default_profile(), now=self.NOW)
+            self.assertEqual({window.name: window.remaining_pct for window in snapshot.windows}, {"5h": None, "7d": 90})
 
     def test_build_command_default_and_strict_pilot_opt_in(self):
         adapter = ClaudeAdapter()

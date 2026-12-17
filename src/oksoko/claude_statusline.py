@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterator
 
 from oksoko.config import resolve_paths, shared_default_claude_statusline_state
-from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, QuotaWindow, parse_iso, utc_now_iso
+from oksoko.models import AgentProfile, Availability, QuotaModelType, QuotaSnapshot, QuotaWindow, parse_iso
 from oksoko.platform import PlatformAdapter, WindowsPlatform, get_platform
 
 SOURCE = "claude_statusline"
@@ -28,6 +28,11 @@ _EVENT_WINDOWS = {
 }
 _EVENT_SNAPSHOT_WINDOWS = {"5h": "five_hour", "7d": "seven_day"}
 MAX_RATE_LIMIT_EVENTS = 32
+
+
+def utc_now_iso() -> str:
+    # Distinguish observations made by both writers within the same second.
+    return datetime.now(timezone.utc).isoformat()
 
 
 def parse_rate_limit_event(event: object) -> dict | None:
@@ -135,9 +140,13 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
         "claude_version": None,
         "windows": updates,
     }
+    _write_snapshot(state_dir, name, snapshot)
+    return True
+
+
+def _write_snapshot(state_dir: Path, name: str, snapshot: dict) -> None:
     platform = get_platform()
-    # Serialize passive read-modify-write updates, including when another project
-    # using the same Claude profile observes a different window.
+    # Both observation sources update the same profile snapshot.
     if isinstance(platform, WindowsPlatform):
         with _windows_directory(platform, state_dir, create=True) as directory:
             lock_path = directory / ".rate-limit.lock"
@@ -155,7 +164,6 @@ def write_rate_limit_observation(state_dir: Path, profile: str, events: object) 
         with _posix_directory(platform, state_dir, create=True) as (_, dir_fd):
             platform.lock_directory(dir_fd, exclusive=True)
             _merge_rate_limit_windows(state_dir, name, snapshot)
-    return True
 
 
 def statusline_supported() -> bool:
@@ -298,7 +306,7 @@ def _snapshot_window(value: object, written_at: datetime) -> tuple[int | float |
 
 
 def _merge_rate_limit_windows(state_dir: Path, name: str, snapshot: dict) -> None:
-    now = datetime.fromisoformat(snapshot["written_at"])
+    observed_at = datetime.fromisoformat(snapshot["written_at"])
     updates = snapshot["windows"]
     try:
         previous = _read_snapshot(state_dir, name)
@@ -306,19 +314,34 @@ def _merge_rate_limit_windows(state_dir: Path, name: str, snapshot: dict) -> Non
     except (OSError, ValueError, RecursionError):
         pass
     else:
+        now = observed_at
+        if observed_at < previous_at <= observed_at + timedelta(seconds=60):
+            now = previous_at
+            snapshot["written_at"] = previous["written_at"]
+            for update in updates.values():
+                update["observed_at"] = observed_at.isoformat()
         for key, value in previous["windows"].items():
-            if key not in _WINDOWS or key in updates:
+            if key not in _WINDOWS:
                 continue
             try:
                 used, reset, rejected, observed = _snapshot_window(value, previous_at)
             except (ValueError, OverflowError, OSError):
                 continue
-            if reset > now and (observed - now).total_seconds() <= 60:
-                updates[key] = {"resets_at": int(reset.timestamp()), "observed_at": observed.isoformat()}
-                if used is not None:
-                    updates[key]["used_percentage"] = used
-                if rejected:
-                    updates[key]["rejected"] = True
+            if reset <= now or (observed - now).total_seconds() > 60:
+                continue
+            update = updates.get(key)
+            if update is not None:
+                _, update_reset = _reset_time(update["resets_at"])
+                # An active rejection wins a timestamp tie against an allowed reading.
+                clears_rejection = rejected and not update.get("rejected")
+                newer = observed_at > observed or (observed_at == observed and not clears_rejection)
+                if newer and update_reset > now:
+                    continue
+            updates[key] = {"resets_at": int(reset.timestamp()), "observed_at": observed.isoformat()}
+            if used is not None:
+                updates[key]["used_percentage"] = used
+            if rejected:
+                updates[key]["rejected"] = True
     _atomic_write(state_dir, name, snapshot)
 
 
@@ -402,7 +425,7 @@ def write_statusline(profile: str, passthrough: bool, stdin: BinaryIO, stdout: B
             windows[key] = {"used_percentage": used, "resets_at": reset}
             display.append(f"{label} {int(used)}%")
         version = data.get("version")
-        _atomic_write(resolve_paths().state_dir, name, {
+        _write_snapshot(resolve_paths().state_dir, name, {
             "schema": 1,
             "source": SOURCE,
             "auth_profile": profile,

@@ -15,6 +15,7 @@ from threading import Event
 from typing import Any
 from uuid import uuid4
 
+from oksoko.adapters import OpenCodeAdapter
 from oksoko.conversation import _private_directory, _validate_private_directory
 from oksoko.core import OksokoEngine, PolicyViolationError, QuotaAdmissionDenied, SubtaskSpec
 from oksoko.council_round2 import RoundTwoBudgetError, round_two_packets
@@ -805,6 +806,7 @@ class Council:
         policy = RoutingPolicy(project.routing_policy)
         models = models or {}
         available = set()
+        verified_free_opencode = set()
         denials = {}
         for name in allowed:
             if (name not in enabled or engine.registry.managed_execution_block(name)
@@ -817,6 +819,10 @@ class Council:
                 denials[name] = ("auth_required", translate(self.lang, "agent.reason.signin"))
             elif discovery.installed and discovery.healthy:
                 available.add(name)
+                adapter = engine.registry.get(name)
+                if (isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog
+                        and discovery.auth_method == "free_model"):
+                    verified_free_opencode.add(name)
         engine.refresh_quotas(sorted(name for name in available
                                      if not engine._billing_denial(name, engine.config.billing_acks)
                                      and policy.allows_billing_class(engine._provider_billing_class(name, models.get(name)))))
@@ -847,7 +853,7 @@ class Council:
                                     threshold=engine.config.hard_quota_threshold_pct) if key else item["note"])
                 code = "quota_wait" if item["status"] in _QUOTA_STATUSES else "eligibility_denied"
                 skipped[item["provider"]] = code, reason
-            elif not explicit and item["usable_pct"] is None:
+            elif not explicit and item["usable_pct"] is None and item["provider"] not in verified_free_opencode:
                 skipped[item["provider"]] = "eligibility_denied", translate(self.lang, "agent.reason.quota_unknown")
             else:
                 del skipped[item["provider"]]

@@ -2687,18 +2687,34 @@ class OksokoEngine:
         quota_events_seen: set[str] = set()
         deadline = time.monotonic() + req.timeout_seconds
 
+        check_opencode_write = False
+        before = None
+
+        def guard_opencode_replay(result: RunResult) -> RunResult:
+            if not check_opencode_write or worktree is None or result.ok:
+                return result
+            try:
+                if before is not None and before == worktree_contents(worktree):
+                    return result
+            except (GitError, OSError):
+                pass
+            metadata = dict(result.raw_metadata)
+            metadata.pop("opencode_retryable_model_error", None)
+            metadata["retain_worktree"] = True
+            return replace(
+                result, raw_metadata=metadata,
+                error_message="OpenCode worktree could not be verified unchanged. The checkout was retained for review.",
+            )
+
         def evaluate_mid_turn_quota() -> None:
             """Read cached quota state only; never launch a provider probe from the monitor."""
             try:
                 snapshot = self.store.get_quota_snapshot(provider)
                 now = datetime.now(timezone.utc)
-                if snapshot is None or not snapshot.windows or not snapshot.is_fresh(now):
+                if snapshot is None or not snapshot.is_fresh(now):
                     return
-                usable = min(
-                    (window.remaining_pct for window in snapshot.windows
-                     if window.remaining_pct is not None),
-                    default=None,
-                )
+                snapshot = snapshot.statusline_at(now)
+                usable = snapshot.bottleneck_remaining_pct()
                 if usable is None:
                     return
                 payload = {"provider": provider, "usable_pct": usable,
@@ -2888,8 +2904,9 @@ class OksokoEngine:
                 )
 
             check_readonly = worktree is not None and req.permission_scope != PermissionScope.WORKSPACE_WRITE
-            check_opencode_replay = worktree is not None and not read_only and opencode_selection is not None
-            before = worktree_contents(worktree) if check_readonly or check_opencode_replay else None
+            check_opencode_write = worktree is not None and not read_only and isinstance(adapter, OpenCodeAdapter)
+            if worktree is not None and (check_readonly or check_opencode_write):
+                before = worktree_contents(worktree)
             capture_report = report_attribution and isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
             # Runtime quota history is advisory telemetry. Probe and persistence failures
             # must never gate or fail the actual adapter call.
@@ -2995,19 +3012,6 @@ class OksokoEngine:
                 result = replace(result, error_message=reason)
             if report:
                 result = replace(result, raw_metadata={**result.raw_metadata, **report})
-            if check_opencode_replay and result.raw_metadata.get("opencode_retryable_model_error"):
-                try:
-                    unchanged = before == worktree_contents(worktree)
-                except (GitError, OSError):
-                    unchanged = False
-                if not unchanged:
-                    metadata = dict(result.raw_metadata)
-                    metadata.pop("opencode_retryable_model_error")
-                    metadata["retain_worktree"] = True
-                    result = replace(
-                        result, raw_metadata=metadata,
-                        error_message="OpenCode worktree could not be verified unchanged. The checkout was retained for review.",
-                    )
             if check_readonly and before is not None:
                 worktree_error = None
                 try:
@@ -3033,6 +3037,7 @@ class OksokoEngine:
             if result.ok and (result.returncode != 0 or result.error_kind != ErrorKind.NONE):
                 result = replace(result, ok=False, error_kind=ErrorKind.PROCESS_ERROR,
                                  error_message="Adapter reported inconsistent completion evidence")
+            result = guard_opencode_replay(result)
             if self.registry.is_free_tier(provider):
                 if result.error_kind == ErrorKind.PAID_API:
                     set_adapter_enabled(self.paths, provider, False)
@@ -3052,22 +3057,27 @@ class OksokoEngine:
                     self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message, scope=scope)
             return result
         except PlatformUnsupportedError as exc:
-            return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR,
+            result = RunResult(provider, False, "", ErrorKind.PROCESS_ERROR,
                              _bounded_reason(str(exc)) or ErrorKind.PROCESS_ERROR.value,
                              returncode=-1, raw_metadata={"admission_denied": True})
         except QuotaAdmissionDenied as exc:
-            return RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.QUOTA_EXHAUSTED,
+            result = RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.QUOTA_EXHAUSTED,
                              error_message=_bounded_reason(str(exc)) or ErrorKind.QUOTA_EXHAUSTED.value, returncode=-1,
                              raw_metadata={"admission_denied": True})
         except BillingAdmissionDenied as exc:
             key = "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
-            return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, translate("en", key), returncode=-1,
+            result = RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, translate("en", key), returncode=-1,
                              raw_metadata={"admission_denied": True})
         except WorkerUnavailable as exc:
-            return RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
+            result = RunResult(provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
                              error_message=_bounded_reason(str(exc)) or ErrorKind.PROCESS_ERROR.value, returncode=-1,
                              raw_metadata={"admission_denied": True})
-        except (TaskCanceledError, FencingTokenError):
+        except TaskCanceledError:
+            result = guard_opencode_replay(RunResult(provider, False, "", ErrorKind.CANCELED, returncode=-1))
+            if result.raw_metadata.get("retain_worktree"):
+                return result
+            raise
+        except FencingTokenError:
             raise
         except Exception as exc:
             msg = f"Adapter execution fault (isolated): {type(exc).__name__}"
@@ -3075,7 +3085,7 @@ class OksokoEngine:
                 stage_evidence["execution_error"] = "timeout" if isinstance(exc, TimeoutError) else "spawn_error"
             self.store.append_event("adapter.fault_isolated", "oksoko.core",
                                     {"provider": provider, "error": msg})
-            return RunResult(
+            result = RunResult(
                 provider=provider, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR,
                 error_message=ErrorKind.PROCESS_ERROR.value, returncode=-1,
             )
@@ -3085,6 +3095,7 @@ class OksokoEngine:
                 heartbeat_thread.join()
             if lease_lost.is_set():
                 raise FencingTokenError("Lost execution heartbeat; stopped adapter")
+        return guard_opencode_replay(result)
 
     def _mark_provider_exhausted(
         self, provider: str, retry_after_seconds: int | None, message: str | None,
@@ -5685,7 +5696,8 @@ class OksokoEngine:
                 run_attempts += int(launched)
 
                 # Handle cross-process cancel cleanly (another CLI may have already marked task CANCELED)
-                if res.error_kind == ErrorKind.CANCELED or self.store.is_task_cancel_requested(task_rec.task_id):
+                if ((res.error_kind == ErrorKind.CANCELED and not retain_worktree)
+                        or self.store.is_task_cancel_requested(task_rec.task_id)):
                     latest = self.store.get_task(task_rec.task_id)
                     if latest is not None and latest.status != TaskStatus.CANCELED:
                         task_rec = self.store.transition_task(

@@ -223,6 +223,23 @@ class McpEnvTests(unittest.TestCase):
         self.assertEqual(env["XDG_CONFIG_HOME"], str(self.owner / ".config"))
         self.assertNotIn("sk-secret-value", json.dumps(rendered))
 
+    def test_partial_xdg_uses_wrapper_owner_for_remaining_roots(self):
+        wrapper = self.owner / ".local/bin/oksoko"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(_wrapper_contents(PYTHON, SRC))
+        wrapper.chmod(0o755)
+        other_home = str(self.root / "changed-home")
+        custom = str(self.root / "custom-state")
+        for relative in ({}, RELATIVE_XDG):
+            with self.subTest(relative=relative):
+                rendered = self.render({"HOME": other_home, **relative, "XDG_STATE_HOME": custom}, str(wrapper))
+                self.assertEqual(self.entry(rendered)["env"], {
+                    "XDG_CONFIG_HOME": str(self.owner / ".config"),
+                    "XDG_DATA_HOME": str(self.owner / ".local/share"),
+                    "XDG_STATE_HOME": custom,
+                })
+                self.assertNotIn(other_home, json.dumps(rendered))
+
 
 if __name__ == "__main__":
     unittest.main()

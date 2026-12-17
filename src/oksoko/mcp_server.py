@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, Callable
 from oksoko import __version__
 from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
-from oksoko.config import OksokoPaths, detect_home_mismatch
+from oksoko.config import OksokoPaths, wrapper_owner_home
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
@@ -1097,17 +1097,22 @@ def render_integration_dry_run(
     args = [*prefix, "--project", str(Path(project_path).resolve()), "mcp-serve", *(external_args or ["--read-only"])]
     if override := os.environ.get("OKSOKO_HOME"):
         root = Path(override).expanduser()
-        env = {"OKSOKO_HOME": str(root.absolute() if os.name == "nt" else root.resolve())}
+        if os.name == "nt":
+            root = root.absolute()
+        elif get_platform().os_family != "linux" or not root.is_absolute():
+            root = root.resolve()
+        env = {"OKSOKO_HOME": str(root)}
     elif os.name == "nt":
         env = {key: str(path) for key in ("APPDATA", "LOCALAPPDATA")
                if (path := configured_xdg_path(os.environ, key))}
     else:
-        env = {key: str(path.resolve()) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+        linux = get_platform().os_family == "linux"
+        env = {key: str(path if linux else path.resolve())
+               for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
-        if get_platform().os_family == "linux":
+        if linux:
             # Pin the owner's absolute XDG roots so a client that changes or unsets HOME keeps the same state.
-            mismatch = detect_home_mismatch(argv0=oksoko_bin)
-            home = mismatch.owner_home if mismatch else Path.home().absolute()
+            home = wrapper_owner_home(oksoko_bin) or Path.home().absolute()
             for key, default in (("XDG_CONFIG_HOME", ".config"), ("XDG_DATA_HOME", ".local/share"),
                                  ("XDG_STATE_HOME", ".local/state")):
                 env.setdefault(key, str(home / default))

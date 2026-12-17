@@ -18,8 +18,10 @@ from oksoko.adapters.opencode import OpenCodeModelSelection
 from oksoko.config import GlobalConfig, load_global_config, update_global_config
 from oksoko.core import PolicyViolationError, SubtaskSpec
 from oksoko.council import Council
-from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskStatus
+from oksoko.git_utils import GitTimeoutError, worktree_contents
+from oksoko.models import Availability, Mode, PermissionScope, RoutingPolicy, TaskStatus
 from oksoko.opencode_models import OpenCodeModelHistory, rank_free_models
+from oksoko.panel_i18n import translate
 from oksoko.provider_install import install_plan
 from oksoko.runner import ProcessResult
 from oksoko.web import PanelServer
@@ -287,6 +289,53 @@ class OpenCodeManagedTests(OpenCodeFixture):
         self.assertIn("retained for review", result.needs_human_action)
         self.assertEqual(self.engine.store.get_session(result.session.session_id).status, "needs_review")
 
+    def test_changed_worker_checkout_stops_provider_failover_on_stderr_quota(self):
+        self.pin(A)
+        self.fake_cli('{"type":"error","error":{}}', write_before_error=True,
+                      stderr="HTTP 429: rate limit exceeded")
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        result = self.run_task(
+            director_provider="fixture", mode=Mode.TEAM, permission_scope=PermissionScope.WORKSPACE_WRITE,
+            subtasks=[SubtaskSpec("Edit files", "opencode", PermissionScope.WORKSPACE_WRITE, idempotent=True)],
+        )
+        (worker,) = result.worker_results
+        self.assertEqual((worker["provider"], worker["status"], worker["error_kind"]),
+                         ("opencode", "needs_review", "quota_exhausted"))
+        self.assertEqual(worker["failovers"], [])
+        self.assertEqual(self.worker.calls, [])
+        saved = self.engine.store.get_task(worker["task_id"])
+        self.assertEqual(saved.status, TaskStatus.NEEDS_REVIEW)
+        self.assertEqual(worker["worktree_preserved"], saved.worktree_path)
+        self.assertEqual((Path(saved.worktree_path) / "partial.txt").read_text(), "partial\n")
+        (attempt,) = self.engine.store.list_attempts(saved.task_id)
+        self.assertEqual(self.engine.store.get_session(attempt["session_id"]).status, "needs_review")
+
+    def test_worker_verification_timeout_preserves_quota_after_result(self):
+        self.pin(A)
+        self.fake_cli(QUOTA, prefix=SUCCESS, write_before_error=True)
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+
+        def fingerprint(worktree):
+            if (worktree.worktree_path / "partial.txt").exists():
+                raise GitTimeoutError("Git timed out")
+            return worktree_contents(worktree)
+
+        with patch("oksoko.core.worktree_contents", side_effect=fingerprint) as comparison:
+            result = self.run_task(
+                director_provider="fixture", mode=Mode.TEAM, permission_scope=PermissionScope.WORKSPACE_WRITE,
+                subtasks=[SubtaskSpec("Edit files", "opencode", PermissionScope.WORKSPACE_WRITE, idempotent=True)],
+            )
+        self.assertEqual(comparison.call_count, 2)
+        (worker,) = result.worker_results
+        self.assertEqual(worker["status"], "needs_review")
+        self.assertEqual(worker["error_kind"], "quota_exhausted")
+        self.assertEqual(worker["replay_blocked_reason"], "quota_after_result")
+        self.assertEqual(worker["error_message"], translate("en", "error.quota_after_result"))
+        self.assertTrue((Path(worker["worktree_preserved"]) / "partial.txt").is_file())
+        self.assertEqual(self.worker.calls, [])
+
     def test_explicit_council_member_uses_free_models_and_records_council_outcome(self):
         self.pin(B)
         self.fake_cli(UNAVAILABLE)
@@ -297,6 +346,32 @@ class OpenCodeManagedTests(OpenCodeFixture):
         self.assertIn("opencode", {member["provider"] for member in result["reviewers"]})
         self.assertTrue(any(row["role"] == "council" and row["model"] == B and row["ok"]
                             for row in self.history.read()))
+
+    def test_default_council_runs_opencode_with_verified_catalog_and_unknown_quota(self):
+        self.pin(B)
+        self.fake_cli(UNAVAILABLE)
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        self.assertEqual(self.adapter.probe_quota().availability, Availability.UNKNOWN)
+        result = Council(self.engine, self.project).run("Compare options", chair="fixture", timeout=10)
+        self.assertIn("opencode", {member["provider"] for member in result["reviewers"]})
+        self.assertTrue(any(row["role"] == "council" and row["model"] == B and row["ok"]
+                            for row in self.history.read()))
+
+    def test_default_council_excludes_opencode_with_quota_hold_or_no_free_models(self):
+        self.worker.set_quota_snapshot(self.quota(90))
+        self.engine.init_project(self.project, allowed_providers=["fixture", "opencode"], routing_policy=RoutingPolicy.AUTO)
+        council = Council(self.engine, self.project)
+        exhausted = replace(self.adapter.probe_quota(), availability=Availability.EXHAUSTED,
+                            confidence="high", retry_after_seconds=300)
+        with patch.object(self.adapter, "probe_quota", return_value=exhausted):
+            eligible, skipped = council._eligible(["fixture", "opencode"], explicit=False)
+        self.assertEqual(eligible, ["fixture"])
+        self.assertEqual(skipped["opencode"][0], "quota_wait")
+        self.catalog.return_value = (0, PAID, "")
+        eligible, skipped = Council(self.engine, self.project)._eligible(["fixture", "opencode"], explicit=False)
+        self.assertEqual(eligible, ["fixture"])
+        self.assertEqual(skipped["opencode"][0], "eligibility_denied")
 
     def test_routing_excludes_missing_unverified_paid_and_disallowed(self):
         for policy in (RoutingPolicy.AUTO, RoutingPolicy.MAX_QUOTA):
