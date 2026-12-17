@@ -90,9 +90,15 @@ class PanelHandlerTests(unittest.TestCase):
     def test_project_query_threshold_telemetry_and_doctor(self):
         with patch("oksoko.web.load_global_config", return_value=GlobalConfig()), \
              patch("oksoko.web.is_conversation_project", return_value=False), \
+             patch("oksoko.web.OpenCodeAdapter.discover_free_models", return_value=("opencode/fixture-free",)) as models, \
              patch("oksoko.web.find_executable_on_path", return_value=None):
             status, payload, _ = self.request("GET", "/api/agents/status?project_id=sample", language="tr")
             doctor, diagnostics, _ = self.request("GET", "/api/system/doctor?project_id=sample", language="tr")
+            models.return_value = ()
+            unavailable, empty, _ = self.request("GET", "/api/agents/status?project_id=sample", language="tr")
+            self.assertEqual(unavailable, 200)
+            self.assertFalse(empty["agents"][1]["routable"])
+            self.assertEqual(empty["agents"][1]["blockers"][0]["code"], "provider_unavailable")
             for suffix in ("?other=sample", "?project_id=sample&project_id=sample", "?project_id="):
                 self.assertEqual(self.request("GET", "/api/agents/status" + suffix)[0], 400)
             self.assertEqual(self.request("POST", "/api/projects/sample/media/extract?project_id=sample")[0], 400)
