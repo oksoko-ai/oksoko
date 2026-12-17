@@ -529,6 +529,41 @@ class WindowsExecutionTests(unittest.TestCase):
                 ProcessRunner(self.root, create=False).run(command, cwd=self.root, on_start=register)
         self.assertFalse(marker.exists())
 
+    def test_native_spool_delivers_short_event_before_child_exit(self) -> None:
+        from oksoko.attempt_spool import prepare_attempt_spool
+
+        if os.name == "nt":
+            self.make_private(self.root)
+        spool = prepare_attempt_spool(self.root, "att-live-1", "tsk-live-1", fencing_token=1)
+        seen = self.root / "observed"
+        event = '{"type":"rate_limit_event"}'
+
+        class Observer:
+            def feed(self, chunk):
+                if chunk and chunk.strip() == event.encode():
+                    seen.touch()
+
+            def result(self):
+                return seen.exists(), None
+
+        # EOF cannot release a buffered event in time to satisfy this handshake.
+        child = """
+import pathlib, sys, time
+print(sys.argv[1], flush=True)
+deadline = time.monotonic() + 10
+while not pathlib.Path(sys.argv[2]).exists():
+    if time.monotonic() >= deadline:
+        sys.exit(42)
+    time.sleep(0.02)
+"""
+        result = ProcessRunner(self.root, create=False).run(
+            [sys.executable, "-c", child, event, str(seen)], cwd=self.root,
+            timeout_seconds=30, spool=spool, stdout_observer=Observer(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(seen.exists())
+        self.assertFalse(result.output_incomplete)
+
     @unittest.skipUnless(os.name == "nt", "requires Windows Job Objects and anonymous pipes")
     def test_native_gate_stdin_and_descendant_cleanup(self) -> None:
         runner = ProcessRunner(self.root, create=False)
