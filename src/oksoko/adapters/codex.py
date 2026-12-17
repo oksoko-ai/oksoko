@@ -358,6 +358,88 @@ def _safe_unexpected_event_reason(kind: str) -> str:
     return f"unexpected_event_type:{prefix}"[:_MAX_INVALID_REASON_CHARS]
 
 
+# Duplicate JSON keys fail closed wherever the observer derives protocol meaning: the event
+# envelope, the ``item`` object, and these subtrees. Other nested payloads (tool arguments,
+# results, metadata) are never interpreted, so a duplicate there is recorded but tolerated.
+_PROTECTED_EVENT_SUBTREES = frozenset({
+    "type", "thread_id", "session_id", "usage", "error", "code", "message", "status", "exit_code", "command",
+})
+_PROTECTED_ITEM_SUBTREES = frozenset({
+    "type", "id", "text", "status", "exit_code", "command", "error", "changes", "server", "tool",
+})
+_SAFE_KEY_SEGMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
+_MAX_KEY_PATH_CHARS = 128
+_MAX_DUPLICATE_DIAGNOSTICS = 16
+
+
+def _duplicate_key_protected(path: tuple[str | int, ...]) -> bool:
+    if not path:
+        return True
+    if path[0] in _PROTECTED_EVENT_SUBTREES:
+        return True
+    return path[0] == "item" and (len(path) == 1 or path[1] in _PROTECTED_ITEM_SUBTREES)
+
+
+def _safe_key_segment(segment: str | int) -> str:
+    if isinstance(segment, int):
+        return f"[{segment}]"
+    if _SAFE_KEY_SEGMENT_RE.fullmatch(segment) and redact_secrets(segment) == segment:
+        return f".{segment}"
+    return ".<key>"  # Provider-controlled names may carry user content or credentials.
+
+
+def safe_json_key_path(path: tuple[str | int, ...]) -> str:
+    """Format a JSON key path for logs without retaining unsafe key names or any values."""
+    text = "$" + "".join(_safe_key_segment(segment) for segment in path)
+    if len(text) > _MAX_KEY_PATH_CHARS:
+        text = text[:_MAX_KEY_PATH_CHARS - 3] + "..."
+    return text
+
+
+def _loads_tracking_duplicates(
+    line: bytes | str,
+) -> tuple[object, list[tuple[tuple[str | int, ...], str]]]:
+    """Parse one JSONL record and locate every duplicate key as (container path, key)."""
+    duplicates: dict[int, tuple[dict[str, object], list[str]]] = {}
+    shadowed: dict[int, list[tuple[str, object]]] = {}
+
+    def hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        repeated: list[str] = []
+        overwritten: list[tuple[str, object]] = []
+        for name, value in pairs:
+            if name in obj:
+                if name not in repeated:
+                    repeated.append(name)
+                if isinstance(obj[name], (dict, list)):
+                    overwritten.append((name, obj[name]))
+            obj[name] = value
+        if repeated:
+            duplicates[id(obj)] = (obj, repeated)
+        if overwritten:
+            shadowed[id(obj)] = overwritten
+        return obj
+
+    value = json.loads(line, object_pairs_hook=hook)
+    if not duplicates:
+        return value, []
+    found: list[tuple[tuple[str | int, ...], str]] = []
+    remaining = len(duplicates)
+    stack: list[tuple[object, tuple[str | int, ...]]] = [(value, ())]
+    while stack and remaining:  # Iterative: records nested to the parser limit must not recurse here.
+        node, path = stack.pop()
+        if isinstance(node, dict):
+            if (entry := duplicates.get(id(node))) is not None and entry[0] is node:
+                remaining -= 1
+                found.extend((path, name) for name in entry[1])
+            stack.extend((child, (*path, name)) for name, child in reversed(node.items()))
+            if (extra := shadowed.get(id(node))) is not None:
+                stack.extend((child, (*path, name)) for name, child in reversed(extra))
+        elif isinstance(node, list):
+            stack.extend((child, (*path, index)) for index, child in reversed(list(enumerate(node))))
+    return value, found
+
+
 class CodexTurnEvidence:
     """Track one complete JSONL turn without retaining the transcript."""
 
@@ -375,6 +457,10 @@ class CodexTurnEvidence:
         self._dropped_messages = False
         self._progress_items: set[bytes] = set()
         self._turn_failed = False
+        # Safe key paths only (never values): the first protected duplicate and tolerated ones.
+        self.duplicate_key_path: str | None = None
+        self.tolerated_duplicate_keys: list[dict[str, str]] = []
+        self.tolerated_duplicate_key_count = 0
 
     def _invalidate(self, reason: str) -> None:
         self.valid = False
@@ -413,12 +499,11 @@ class CodexTurnEvidence:
         if not line.strip():
             return
         try:
-            event = json.loads(line, object_pairs_hook=unique_provider_json)
-        except (ValueError, RecursionError) as exc:
-            if isinstance(exc, ValueError) and str(exc) == "Duplicate provider JSON key":
-                self._invalidate("duplicate_json_key")
-            else:
-                self._invalidate("invalid_json")
+            event, duplicates = _loads_tracking_duplicates(line)
+        except (ValueError, RecursionError):
+            self._invalidate("invalid_json")
+            return
+        if duplicates and not self._accept_duplicate_keys(event, duplicates):
             return
         if not isinstance(event, dict):
             self._invalidate("non_object_json")
@@ -466,6 +551,27 @@ class CodexTurnEvidence:
         elif kind in ("turn.failed", "error") or kind.startswith("error."):
             self._turn_failed = self._turn_failed or kind == "turn.failed"
             self._record_error(event, transient_allowed=(kind == "error"))
+
+    def _accept_duplicate_keys(
+        self, event: object, duplicates: list[tuple[tuple[str | int, ...], str]],
+    ) -> bool:
+        """Fail closed on protocol-level duplicates; record benign nested ones by safe path only."""
+        for path, name in duplicates:
+            if _duplicate_key_protected(path):
+                if self.invalid_reason is None:
+                    self.duplicate_key_path = safe_json_key_path((*path, name))
+                self._invalidate("duplicate_json_key")
+                return False
+        kind = event.get("type") if isinstance(event, dict) else None
+        event_type = "unknown"
+        if isinstance(kind, str) and (match := _SAFE_EVENT_TOKEN_RE.match(redact_secrets(kind).strip())):
+            event_type = match.group(0)[:48]
+        for path, name in duplicates:
+            self.tolerated_duplicate_key_count += 1
+            if len(self.tolerated_duplicate_keys) < _MAX_DUPLICATE_DIAGNOSTICS:
+                self.tolerated_duplicate_keys.append(
+                    {"event_type": event_type, "path": safe_json_key_path((*path, name))})
+        return True
 
     def _item_progress(self, item: dict[str, Any]) -> ProcessProgress | None:
         item_id = item.get("id")
@@ -537,6 +643,11 @@ class CodexTurnEvidence:
             metadata["check_commands"] = list(self._check_commands)
         if not ok and self.invalid_reason is not None:
             metadata["invalid_reason"] = self.invalid_reason
+            if self.invalid_reason == "duplicate_json_key" and self.duplicate_key_path:
+                metadata["duplicate_key_path"] = self.duplicate_key_path
+        if self.tolerated_duplicate_key_count:
+            metadata["tolerated_duplicate_keys"] = [dict(entry) for entry in self.tolerated_duplicate_keys]
+            metadata["tolerated_duplicate_key_count"] = self.tolerated_duplicate_key_count
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
@@ -835,7 +946,12 @@ class CodexAdapter(BaseAdapter):
                     detail = "truncated_stream"
                 else:
                     detail = None
-            if detail:
+            location = summary.metadata.get("duplicate_key_path") if detail == "duplicate_json_key" else None
+            if detail and isinstance(location, str) and location:
+                metadata["parse_error_detail"] = detail
+                metadata["parse_error_location"] = location
+                metadata["parse_error"] = f"Missing or invalid Codex turn completion ({detail} at {location})"
+            elif detail:
                 metadata["parse_error_detail"] = detail
                 metadata["parse_error"] = f"Missing or invalid Codex turn completion ({detail})"
             else:
@@ -843,6 +959,9 @@ class CodexAdapter(BaseAdapter):
 
         if (tokens := summary.metadata.get("usage_tokens")) is not None:
             metadata["usage_tokens"] = tokens
+        if isinstance(tolerated := summary.metadata.get("tolerated_duplicate_keys"), list) and tolerated:
+            metadata["tolerated_duplicate_keys"] = tolerated
+            metadata["tolerated_duplicate_key_count"] = summary.metadata.get("tolerated_duplicate_key_count")
         output_text = summary.text or proc.stdout.strip()
         stderr_fallback = terminal_error is not None and not terminal_error.strip()
         primary = proc.stderr if stderr_fallback else terminal_error
