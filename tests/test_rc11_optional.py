@@ -46,13 +46,25 @@ class NarrowStabilizationTests(unittest.TestCase):
             alias = self.root / 'abs-alias'
             alias.symlink_to(home, target_is_directory=True)
             os.environ['XDG_STATE_HOME'] = str(alias)
-            preview = render_integration_dry_run(project_path=str(self.repo))
-            entry = preview['claude_code (~/.claude.json or .mcp.json)']['mcpServers']['oksoko']
-            self.assertEqual(entry['env'], {
-                'XDG_CONFIG_HOME': str((home.resolve() / '.config')),
-                'XDG_DATA_HOME': str((home.resolve() / '.local/share')),
-                'XDG_STATE_HOME': str(home.resolve()),
-            })
+            # Linux pins all three roots. macOS keeps its native Application
+            # Support defaults unless the caller supplies absolute overrides.
+            state = {'XDG_STATE_HOME': str(home.resolve())}
+            for platform, expected in (
+                (LinuxPlatformAdapter(), {
+                    **state,
+                    'XDG_CONFIG_HOME': str(home.resolve() / '.config'),
+                    'XDG_DATA_HOME': str(home.resolve() / '.local/share'),
+                }),
+                (MacOSPlatformAdapter(), state),
+            ):
+                with self.subTest(platform=platform.os_family), patch(
+                    'oksoko.mcp_server.get_platform', return_value=platform
+                ):
+                    preview = render_integration_dry_run(project_path=str(self.repo))
+                    entry = preview['claude_code (~/.claude.json or .mcp.json)']['mcpServers']['oksoko']
+                    self.assertEqual(entry['env'], expected)
+                    self.assertEqual(platform.resolve_dirs(home.resolve(), entry['env']),
+                                     platform.resolve_dirs(home.resolve(), state))
         self.assertEqual(list(home.iterdir()), [])
 
     def test_new_secret_signatures_are_idempotent_and_preserve_near_misses(self):
