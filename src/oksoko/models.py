@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 
@@ -160,6 +162,53 @@ def team_worker_key(task_id: str, index: int, explicit: str | None) -> str:
     return explicit or f"{task_id}:sub:{index}"
 
 
+def normalize_subtask_dependencies(value: object) -> tuple[str, ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        raise ValueError("depends_on must be a sequence of subtask IDs")
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        raise ValueError("depends_on IDs must be non-blank strings")
+    if len(set(value)) != len(value):
+        raise ValueError("depends_on contains duplicate dependency IDs")
+    return tuple(value)
+
+
+def team_dependencies(plan: list[dict[str, Any]]) -> dict[int, tuple[int, ...]]:
+    """Resolve recipe-local IDs to indices and return the DAG in topological order."""
+    references = [normalize_subtask_dependencies(item.get("depends_on", ())) for item in plan]
+    has_dependencies = any(references)
+    named = {}
+    for index, item in enumerate(plan):
+        name = item.get("subtask_id")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ValueError("subtask_id must be a non-blank string")
+        if name is None and has_dependencies:
+            name = item.get("idempotency_key")
+            if not isinstance(name, str) or not name.strip():
+                continue
+        if name is not None:
+            if name in named:
+                raise ValueError(f"Duplicate TEAM subtask ID {name!r}")
+            named[name] = index
+    if not has_dependencies:
+        return {}
+
+    dependencies = {}
+    for index, names in enumerate(references):
+        for name in names:
+            if name not in named:
+                raise ValueError(f"Unknown dependency ID {name!r} for TEAM subtask at index {index}")
+            if named[name] == index:
+                raise ValueError(f"TEAM subtask {name!r} cannot depend on itself ({name} -> {name})")
+        dependencies[index] = tuple(named[name] for name in names)
+    # The sorter visits successors in insertion order and reports an actual cycle.
+    try:
+        return {index: dependencies[index] for index in TopologicalSorter(dependencies).static_order()}
+    except CycleError as exc:
+        labels = {index: name for name, index in named.items()}
+        cycle = " -> ".join(labels[index] for index in reversed(exc.args[1]))
+        raise ValueError(f"TEAM dependency cycle: {cycle}") from None
+
+
 def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
     """Accept v1 and complete pre-version recipes. Missing policy is ambiguous."""
     if not isinstance(spec, dict) or spec.get("version", 1) != 1:
@@ -179,6 +228,10 @@ def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                 or (item.get("timeout_seconds") is not None
                     and (type(item["timeout_seconds"]) is not int or not 0 < item["timeout_seconds"] <= MAX_SQLITE_INTEGER))):
             return None
+    try:
+        team_dependencies(plan)
+    except ValueError:
+        return None
     return plan
 
 

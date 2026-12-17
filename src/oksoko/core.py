@@ -106,7 +106,9 @@ from oksoko.models import (
     TaskRecord,
     TaskStatus,
     WorkspaceType,
+    normalize_subtask_dependencies,
     parse_iso,
+    team_dependencies,
     utc_now_iso,
     team_recipe,
     team_worker_key,
@@ -283,6 +285,8 @@ _REGISTRATION_CHANGED = "The original council account registration is missing or
 
 @dataclass(frozen=True)
 class SubtaskSpec:
+    """A worker request. TEAM references use subtask_id and fall back to idempotency_key."""
+
     description: str
     provider: str | None = None
     permission_scope: PermissionScope = PermissionScope.READ_ONLY
@@ -292,6 +296,11 @@ class SubtaskSpec:
     mandatory: bool = True
     has_external_side_effects: bool = False
     idempotent: bool = False
+    depends_on: tuple[str, ...] = ()
+    subtask_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "depends_on", normalize_subtask_dependencies(self.depends_on))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -304,6 +313,8 @@ class SubtaskSpec:
             "mandatory": self.mandatory,
             "has_external_side_effects": self.has_external_side_effects,
             "idempotent": self.idempotent,
+            **({"depends_on": list(self.depends_on)} if self.depends_on else {}),
+            **({"subtask_id": self.subtask_id} if self.subtask_id is not None else {}),
         }
 
     @classmethod
@@ -318,6 +329,8 @@ class SubtaskSpec:
             mandatory=bool(data.get("mandatory", True)),
             has_external_side_effects=bool(data.get("has_external_side_effects", False)),
             idempotent=bool(data.get("idempotent", False)),
+            depends_on=data.get("depends_on", ()),
+            subtask_id=data.get("subtask_id"),
         )
 
 
@@ -3809,6 +3822,8 @@ class OksokoEngine:
         self.require_control_context()
         self.refresh_config()
         validate_task_timeout(spec.timeout_seconds)
+        if spec.depends_on:
+            raise ValueError("depends_on requires a managed TEAM execution recipe")
         project = self.require_project(project_path)
         project_root = Path(project.canonical_path)
         self.store.verify_director_lease(project.project_id, parent_session_id, parent_fencing_token)
@@ -4693,6 +4708,7 @@ class OksokoEngine:
         subtasks: list[SubtaskSpec],
         results: list[dict[str, Any]],
         *,
+        dependencies: dict[int, tuple[int, ...]],
         initial_selection: bool,
         performance: dict[str, tuple[float, float, int]] | None = None,
         independent: bool = False,
@@ -4713,6 +4729,7 @@ class OksokoEngine:
             eff_sub = replace(
                 sub,
                 idempotency_key=team_worker_key(task.task_id, index, sub.idempotency_key),
+                depends_on=(),
             )
 
             def independent_failover(route: Callable[[set[str]], RoutingDecision], enabled: bool) -> RoutingDecision:
@@ -4772,7 +4789,7 @@ class OksokoEngine:
             )
 
         global_limit = self.config.max_parallel_workers
-        if global_limit == 1 or len(subtasks) == 1:
+        if not dependencies and (global_limit == 1 or len(subtasks) == 1):
             for index, sub in enumerate(subtasks):
                 result = run(index, sub)
                 if result is None:
@@ -4788,6 +4805,39 @@ class OksokoEngine:
         active = {}
         reserved_pools: Counter[str] = Counter()
         pool_limit = self.config.max_parallel_workers_per_pool
+        outcomes: dict[int, dict[str, Any]] = {}
+        blocked_causes: dict[int, dict[str, Any]] = {}
+        prerequisites = {dep for deps in dependencies.values() for dep in deps}
+        stopped = False
+
+        def record_skipped(index: int, status: TaskStatus, reason: str) -> None:
+            sub = pending.pop(index)
+            result = outcomes[index] = {
+                "task_id": None, "provider": sub.provider or "unassigned",
+                "status": status.value, "mandatory": sub.mandatory,
+                "error_kind": (ErrorKind.CANCELED if status == TaskStatus.CANCELED else ErrorKind.PROCESS_ERROR).value,
+                "error_message": reason, "output": "", "failovers": [],
+            }
+            self.store.append_event(
+                "team.worker_skipped", "oksoko.core",
+                {"subtask_index": index, "subtask_id": sub.subtask_id or sub.idempotency_key,
+                 "status": result["status"], "reason": reason},
+                project_id=project.project_id, task_id=task.task_id, session_id=session.session_id,
+            )
+
+        def block_dependents() -> None:
+            for index, deps in dependencies.items():
+                if index not in pending:
+                    continue
+                for dep in deps:
+                    outcome = outcomes.get(dep)
+                    if outcome is None or outcome["status"] == TaskStatus.SUCCEEDED.value:
+                        continue
+                    upstream = subtasks[dep]
+                    name = upstream.subtask_id or upstream.idempotency_key
+                    record_skipped(index, TaskStatus.BLOCKED, f"Dependency {name!r} is {outcome['status']}.")
+                    blocked_causes[index] = blocked_causes.get(dep, outcome)
+                    break
 
         # Skip queued explicit pins that already have a worker in the same pool.
         # The store enforces the real limit for automatic routing, failover and other processes.
@@ -4797,11 +4847,17 @@ class OksokoEngine:
         }
         with ThreadPoolExecutor(max_workers=limit, thread_name_prefix="oksoko-worker") as executor:
             while pending or active:
-                if self.store.is_task_cancel_requested(task.task_id):
+                canceled = self.store.is_task_cancel_requested(task.task_id)
+                if canceled and not dependencies:
                     pending.clear()
                 for index in list(pending):
-                    if len(active) >= limit:
+                    if canceled or stopped or len(active) >= limit:
                         break
+                    if dependencies and any(
+                        outcomes.get(dep, {}).get("status") != TaskStatus.SUCCEEDED.value
+                        for dep in dependencies[index]
+                    ):
+                        continue
                     pool = pinned_pools.get(index)
                     if pool is not None and reserved_pools[pool] >= pool_limit:
                         continue
@@ -4810,25 +4866,62 @@ class OksokoEngine:
                         reserved_pools[pool] += 1
                 if active:
                     done, _ = wait(active, return_when=FIRST_COMPLETED)
-                    for future in done:
+                    for future in sorted(done, key=active.__getitem__) if dependencies else done:
                         index = active.pop(future)
                         pool = pinned_pools.get(index)
                         if pool is not None:
                             reserved_pools[pool] -= 1
                         finished[index] = future
-                        if not future.cancelled() and future.exception() is None:
-                            result = future.result()
+                        raised = future.cancelled() or future.exception() is not None
+                        result = None if raised else future.result()
+                        if not dependencies:
                             if result and result.get("error_kind") == ErrorKind.PAID_API.value:
                                 pending.clear()
+                            continue
+                        if result is None:
+                            outcomes[index] = {"status": (TaskStatus.NEEDS_REVIEW if raised else TaskStatus.CANCELED).value}
+                            continue
+                        if (index in prerequisites and result["status"] == TaskStatus.SUCCEEDED.value
+                                and (not result.get("task_id") or not self.store.completion_verified(result["task_id"])
+                                     or self.store.has_uncertain_launch(result["task_id"]))):
+                            result = {**result, "status": TaskStatus.NEEDS_REVIEW.value, "output": "",
+                                      "error_kind": ErrorKind.PROCESS_ERROR.value,
+                                      "error_message": "Dependency completion could not be verified."}
+                        outcomes[index] = result
+                        if (result.get("error_kind") == ErrorKind.PAID_API.value
+                                or (global_limit == 1 and gate(result) is not None)):
+                            stopped = True
+                else:
+                    break
 
         # Surface execution exceptions in recipe order after the siblings drain.
-        for index in sorted(finished):
-            result = finished[index].result()
-            if result is not None:
-                results.append(result)
+        if dependencies:
+            # Use the settled outcomes and recipe edge order to report a stable blocking reason.
+            block_dependents()
+            if self.store.is_task_cancel_requested(task.task_id):
+                for index in list(pending):
+                    record_skipped(index, TaskStatus.CANCELED, "TEAM cancellation requested before dispatch.")
+            for index in range(len(subtasks)):
+                if index in finished and finished[index].result() is None:
+                    continue
+                if index in outcomes:
+                    sub = subtasks[index]
+                    results.append({**outcomes[index], "subtask_index": index,
+                                    "subtask_id": sub.subtask_id or sub.idempotency_key})
+        else:
+            for index in sorted(finished):
+                result = finished[index].result()
+                if result is not None:
+                    results.append(result)
         for result in results:
+            if dependencies and result["subtask_index"] in blocked_causes:
+                continue
             if (status := gate(result)) is not None:
                 return status, result
+        for result in results:
+            cause = blocked_causes.get(result.get("subtask_index"))
+            if cause is not None and result["mandatory"]:
+                return gate({**cause, "mandatory": True}), result
         return None, None
 
     # --- Managed Director Execution with Quota-Aware Failover ---
@@ -4880,7 +4973,12 @@ class OksokoEngine:
         effort = spec.get("effort")
         validate_option_operand(model, "model")
         validate_option_operand(effort, "effort")
-        subtasks = [replace(SubtaskSpec.from_dict(sub), idempotency_key=None) for sub in recipe]
+        referenced = {dep for deps in team_dependencies(recipe).values() for dep in deps}
+        subtasks = []
+        for index, item in enumerate(recipe):
+            sub = SubtaskSpec.from_dict(item)
+            local_id = sub.subtask_id or (sub.idempotency_key if index in referenced else None)
+            subtasks.append(replace(sub, idempotency_key=None, subtask_id=local_id))
         if any(not scope_allows(source.permission_scope, sub.permission_scope) for sub in subtasks):
             raise PolicyViolationError("Worker permission scope exceeds its parent task's scope")
         if source.permission_scope == PermissionScope.WORKSPACE_WRITE:
@@ -5082,6 +5180,16 @@ class OksokoEngine:
             replace(sub, has_external_side_effects=sub.has_external_side_effects or has_external_side_effects)
             for sub in (subtasks or [])
         ]
+        plan = [sub.to_dict() for sub in subtasks]
+        has_dependencies = any(sub.depends_on for sub in subtasks)
+        for sub in subtasks:
+            identifiers = (sub.subtask_id, *sub.depends_on)
+            if has_dependencies:
+                identifiers += (sub.idempotency_key,)
+            if any(isinstance(name, str) and (redact_secrets(name) != name or REDACTION_PREFIX in name)
+                   for name in identifiers):
+                raise ValueError("TEAM subtask identifiers must be safe to persist")
+        dependencies = team_dependencies(plan)
         keys = [sub.idempotency_key for sub in subtasks if sub.idempotency_key]
         if len(keys) != len(set(keys)) or (idempotency_key is not None and idempotency_key in keys):
             raise PolicyViolationError("TEAM parent and subtasks must have distinct idempotency keys")
@@ -5096,7 +5204,7 @@ class OksokoEngine:
             "allow_paid_api_fallback": effective_paid_fallback,
             **({"source_project_id": _source_project_id} if _source_project_id is not None else {}),
             **({"allow_no_changes": True} if allow_no_changes else {}),
-            "subtasks": [s.to_dict() for s in (subtasks or [])],
+            "subtasks": plan,
         }
 
         # P2-05: Check idempotency BEFORE acquiring any lease so replays never leak leases or fail on disabled adapters!
@@ -5580,7 +5688,8 @@ class OksokoEngine:
             # --- TEAM Mode: run bounded worker subtasks first so Director verifies results ---
             if resolved_mode == Mode.TEAM and subtasks:
                 parent_status, w_res = self._run_team_workers(
-                    project, current_session, task_rec, subtasks, worker_results, initial_selection=created_new,
+                    project, current_session, task_rec, subtasks, worker_results,
+                    dependencies=dependencies, initial_selection=created_new,
                     performance=worker_performance, independent=_independent_workers,
                 )
 
@@ -6566,6 +6675,7 @@ class OksokoEngine:
             restored_subtasks = [
                 SubtaskSpec.from_dict(s) for s in (spec.get("subtasks") or []) if isinstance(s, dict)
             ] or None
+            dependencies = team_dependencies(spec.get("subtasks") or []) if task.mode == Mode.TEAM else {}
             try:
                 validate_option_operand(spec.get("model"), "model")
                 validate_option_operand(spec.get("effort"), "effort")
@@ -6651,6 +6761,18 @@ class OksokoEngine:
 
             # Verify subtask worker quota admission before waking a paused TEAM task early or crashing mid-resume!
             workers_admissible = True
+            verified_children = set()
+            required_workers = {idx for idx, sub in enumerate(restored_subtasks or []) if sub.mandatory}
+            if dependencies:
+                for idx in reversed(dependencies):
+                    if idx in required_workers:
+                        required_workers.update(dependencies[idx])
+                children = {child.idempotency_key: child for child in self.store.list_child_tasks(task.task_id)}
+                for idx, sub in enumerate(restored_subtasks or []):
+                    child = children.get(team_worker_key(task.task_id, idx, sub.idempotency_key))
+                    if child is not None and child.status == TaskStatus.SUCCEEDED:
+                        # Interrupted TEAM recovery above verifies successful worker evidence and deliveries.
+                        verified_children.add(idx)
             for idx, sub in enumerate(restored_subtasks or []):
                 existing_child = self.store.find_task_by_idempotency_key(
                     project.project_id,
@@ -6671,7 +6793,7 @@ class OksokoEngine:
                         workers_admissible = False
                         break
                     continue
-                if not sub.mandatory:
+                if idx not in required_workers or any(dep not in verified_children for dep in dependencies.get(idx, ())):
                     continue
                 req_caps = self._required_capabilities_for(Role.WORKER, sub.permission_scope)
                 agy_worker_slash = (bool(self.registry.native_agy_names())
