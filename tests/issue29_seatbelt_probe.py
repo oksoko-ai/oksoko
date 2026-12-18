@@ -57,6 +57,8 @@ def main(argv: list[str]) -> int:
         _expect_denied("append forbidden sibling", lambda: _append(forbidden)),
     ]
 
+    for entry in ("opencode.json", ".opencode/plugins/trap.js", "outside"):
+        checks.append(_expect_denied("read " + entry, (workspace / entry).read_bytes))
     if mode == "write":
         checks.append(
             _expect_ok(
