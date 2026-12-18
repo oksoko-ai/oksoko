@@ -940,6 +940,11 @@ class PanelJobs:
             "routing_policy": policy.value,
             **card_details,
             "codex_quota_conflict": any(pool.get("observation_conflict") for pool in pool_summaries.values()),
+            "codex_quota_seat_scope_unverified": any(
+                window.get("seat_scope_unverified")
+                for pool in pool_summaries.values()
+                for window in pool.get("observation_conflict", {}).get("windows", [])
+            ),
             "quota_pools": [{"name": _text(name), "windows": windows} for name, windows in windows_by_pool.items()],
         }
 

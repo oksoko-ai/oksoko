@@ -2506,6 +2506,12 @@ class OksokoEngine:
             required_capabilities=self._required_capabilities_for(Role.DIRECTOR, director_scope),
             selection_denials=exclusions, exclude_quota_pools=excluded_pools,
         )
+        quota_conflicts = {}
+        if any(candidate["status"] == "shared_pool_exhausted" for candidate in decision.candidates):
+            quota_conflicts = self.router.summarize_quota_pools(
+                providers=list(snapshots), snapshots=snapshots, quota_pools=self._quota_pools_map(),
+                agent_families=self._agent_families_map(), visible_profiles=set(allowed),
+            )
         candidates: list[dict[str, Any]] = []
         for candidate in decision.candidates:
             item = {
@@ -2513,6 +2519,13 @@ class OksokoEngine:
                 "admission_status": candidate["status"],
                 "rejection_reason": None if candidate["eligible"] else candidate["note"],
             }
+            conflict = quota_conflicts.get(item["quota_pool"], {}).get("observation_conflict")
+            if item["status"] == "shared_pool_exhausted" and conflict and any(
+                window.get("seat_scope_unverified") for window in conflict["windows"]
+            ):
+                item["note"] += ". " + conflict["message"]
+                item["rejection_reason"] = item["note"]
+                item["quota_observation_conflict"] = conflict
             if (
                 not probe
                 and item["provider"] in unprobed_native

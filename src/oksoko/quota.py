@@ -87,6 +87,23 @@ def _independent_seat_windows(left: QuotaSnapshot, right: QuotaSnapshot, now: da
 
     a, b = active_resets(left), active_resets(right)
     independent = {name for name in a.keys() & b.keys() if abs(a[name] - b[name]) > timedelta(minutes=1)}
+    # Business included usage belongs to each member. Explicit provider permission
+    # for included usage and a material difference in fresh weekly readings can
+    # identify separate allowances even when their reset times nearly coincide.
+    # This evidence cannot isolate a workspace or provider denial.
+    if "7d" in a.keys() & b.keys() and all(
+        snap.source == "codex_app_server:account/rateLimits/read"
+        and snap.confidence == "high"
+        and snap.subscription_plan in ("team", "business")
+        and snap.ordinary_usage_allowed is True
+        and not snap.has_provider_denial
+        for snap in (left, right)
+    ):
+        left_time, right_time = parse_iso(left.observed_at), parse_iso(right.observed_at)
+        if left_time is not None and right_time is not None and abs(left_time - right_time) <= timedelta(minutes=1):
+            weekly = [next(w.remaining_pct for w in snap.windows if w.name == "7d") for snap in (left, right)]
+            if abs(weekly[0] - weekly[1]) >= 5.0:
+                independent.add("7d")
     # A denial with no attributable exhausted window is ambiguous. A distinct weekly
     # reset also cannot isolate an exhaustion in a potentially shared five-hour window.
     for snapshot in (left, right):
@@ -208,7 +225,11 @@ def _codex_conflict_windows(
             for profile, window in readings if profile in visible_profiles
         ]
         if evidence:
-            conflicts.append({"name": name, "observations": evidence})
+            conflict = {"name": name, "observations": evidence}
+            seats = {snapshots[profile].seat_scope for profile, _ in readings}
+            if len(seats - {None, ""}) > 1:
+                conflict["seat_scope_unverified"] = True
+            conflicts.append(conflict)
     return conflicts
 
 
@@ -533,8 +554,13 @@ class QuotaRouter:
             if pool_id in codex_observations:
                 conflicts = _codex_conflict_windows(codex_observations[pool_id], ref_now, visible_profiles)
                 if conflicts:
+                    seat_scope_unverified = any(window.get("seat_scope_unverified") for window in conflicts)
                     entry["observation_conflict"] = {
                         "message": (
+                            "Codex quota observation conflict across distinct seats. "
+                            "Separate quota pools could not be verified. "
+                            "Routing groups the readings and applies reserves and quota holds."
+                            if seat_scope_unverified else
                             "Codex quota observation conflict for the same observed account. "
                             "Routing uses the lowest shared reading, subject to reserves and quota holds."
                         ),

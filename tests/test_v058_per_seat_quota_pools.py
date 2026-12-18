@@ -173,6 +173,30 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
                 self.assertIsNone(self.route(denied, right).selected_provider)
         self.assertIsNone(self.route(left, replace(right, quota_pool=left.quota_pool)).selected_provider)
 
+    def test_business_included_weekly_allowances_can_reset_together(self):
+        left = replace(self.reading("codex", 3, "first-user", 0, 1), ordinary_usage_allowed=True)
+        right = replace(self.reading("codex", 5, "second-user", 64, 1), ordinary_usage_allowed=True)
+        right = replace(right, windows=(replace(
+            right.windows[0], reset_at=(NOW + timedelta(days=1, seconds=12)).isoformat(),
+        ),))
+        self.assertEqual(
+            [pool["bottleneck_remaining_pct"] for pool in self.pools(left, right).values()], [0, 64],
+        )
+        self.assertEqual(self.route(left, right).selected_provider, right.provider)
+        self.assertIsNone(self.route(left, right, allowed=[left.provider]).selected_provider)
+
+        for name, first, second in (
+            ("unknown permission", left, replace(right, ordinary_usage_allowed=None)),
+            ("workspace denial", replace(left, ordinary_usage_allowed=False, provider_denied=True), right),
+            ("not contemporaneous", replace(left, observed_at=(NOW - timedelta(seconds=61)).isoformat()), right),
+            ("same seat", left, replace(right, seat_scope=left.seat_scope)),
+            ("other plan", left, replace(right, subscription_plan="enterprise")),
+            ("explicit shared pool", left, replace(right, quota_pool=left.quota_pool)),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(len(self.pools(first, second)), 1)
+                self.assertIsNone(self.route(first, second).selected_provider)
+
     def test_codex_member_denial_stays_with_the_exhausted_seat(self):
         right = self.reading("codex", 4, "second-user", 76, 2)
         for reason in ("workspace_member_usage_limit_reached", "workspace_owner_credits_depleted"):

@@ -484,15 +484,19 @@ class PanelI18nModesTests(unittest.TestCase):
 
     def test_expert_quota_surfaces_the_codex_conflict_without_an_extra_probe(self):
         self.assertEqual(self.request("POST", PREFERENCES, {"lang": "en", "mode": "expert"})[0], 200)
-        summary = {"codex:shared": {"observation_conflict": {"windows": [{"name": "7d"}]}}}
+        summary = {"codex:shared": {"observation_conflict": {
+            "windows": [{"name": "7d", "seat_scope_unverified": True}],
+        }}}
         with patch.object(self.engine.router, "summarize_quota_pools", return_value=summary), patch.object(
             self.engine, "refresh_quotas", side_effect=AssertionError("Unexpected quota probe"),
         ):
             status, payload, _ = self.request("GET", "/api/quota")
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload["expert"]["codex_quota_conflict"])
+        self.assertTrue(payload["expert"]["codex_quota_seat_scope_unverified"])
         for lang in ("en", "tr"):
             self.assertIn("panel.codex_quota_conflict", get_catalog(lang))
+            self.assertIn("panel.codex_quota_seat_scope_unverified", get_catalog(lang))
 
     def test_security_guards_apply_to_preferences_and_catalog(self):
         update = {"lang": "en", "mode": "expert"}

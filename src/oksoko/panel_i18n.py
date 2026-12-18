@@ -313,6 +313,12 @@ _TRANSLATIONS = {
         'Aynı Codex hesabında kota ölçümleri farklı. Ajan seçiminde ortak havuzun düşük değeri esas alınır.',
         'Quota readings disagree for the same Codex account. Routing uses the lower shared-pool reading.',
     ),
+    'panel.codex_quota_seat_scope_unverified': (
+        'Farklı Codex koltuklarının kota ölçümleri çelişiyor. Ayrı kota havuzları doğrulanamadığı için '
+        'yönlendirme bu ölçümleri birlikte değerlendirir ve kota engellerini uygular.',
+        'Quota readings disagree across distinct Codex seats. Separate quota pools could not be verified, '
+        'so routing groups the readings and enforces quota holds.',
+    ),
     'panel.queue_counts': ('{running} çalışıyor · {queued} bekliyor veya engellendi', '{running} running · {queued} waiting or blocked'),
     'panel.project_empty': ('Bu projede henüz iş yok.', 'No jobs in this project yet.'),
     'panel.select_project': ('Proje işlerini görmek için bir proje seçin.', 'Select a project to see its jobs.'),

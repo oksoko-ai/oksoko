@@ -530,7 +530,11 @@ function renderQuotas(state) {
   }
   if (!state.quotas.length) quotas.append(node('li', t('panel.no_agents')));
   const status = [t(state.clock_skew_suspected ? 'panel.clock_skew' : 'panel.last_observations')];
-  if (state.expert?.codex_quota_conflict) status.push(t('panel.codex_quota_conflict'));
+  if (state.expert?.codex_quota_seat_scope_unverified) {
+    status.push(t('panel.codex_quota_seat_scope_unverified'));
+  } else if (state.expert?.codex_quota_conflict) {
+    status.push(t('panel.codex_quota_conflict'));
+  }
   element('quota-status').textContent = status.join(' ');
   panelLocale.renderExpert(element('project-expert'), state.expert);
 }

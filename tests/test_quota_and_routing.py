@@ -404,6 +404,43 @@ class TestCodexQuotaConflicts(unittest.TestCase):
                 }
                 self.assertIn("observation_conflict", self.summarize(snapshots)["openai:codex"])
 
+    def test_close_resets_on_distinct_seats_explain_exhaustion_without_exposing_hidden_profile(self):
+        now = datetime.now(timezone.utc)
+        snapshots = {}
+        registry = AdapterRegistry([])
+        for name, remaining, offset, seat in (("codex-3", 0, 12, "a"), ("codex-5", 64, 0, "b")):
+            reading = self.reading(name, "fixture-shared", remaining, timedelta(days=1, seconds=offset))
+            windows = (replace(reading.windows[0], reset_at=(now + timedelta(days=1, seconds=offset)).isoformat()),)
+            snapshot = replace(reading, observed_at=now.isoformat(), seat_scope=seat * 64, windows=windows)
+            snapshots[name] = snapshot
+            registry.register(FakeAdapter(name, quota_snapshot=snapshot), profile=AgentProfile(
+                name, "codex", "openai", auth_profile=name, quota_pool=snapshot.effective_quota_pool,
+            ))
+        pool, = self.router.summarize_quota_pools(
+            providers=list(snapshots), snapshots=snapshots, now=now,
+        ).values()
+        self.assertEqual(pool["bottleneck_remaining_pct"], 0)
+        conflict = pool["observation_conflict"]
+        self.assertTrue(conflict["windows"][0]["seat_scope_unverified"])
+        self.assertEqual([row["remaining_pct"] for row in conflict["windows"][0]["observations"]], [0, 64])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            project = root / "project"
+            project.mkdir()
+            engine = OksokoEngine(paths=resolve_paths(root / "state"), registry=registry, config=GlobalConfig())
+            engine.init_project(project, allowed_providers=["codex-5"])
+            for snapshot in snapshots.values():
+                engine.store.save_quota_snapshot(snapshot)
+            route = engine.explain_route(project)
+        self.assertIsNone(route["selected_provider"])
+        candidate, = route["candidates"]
+        self.assertEqual(candidate["admission_status"], "shared_pool_exhausted")
+        self.assertIn("Separate quota pools could not be verified", candidate["rejection_reason"])
+        evidence = candidate["quota_observation_conflict"]["windows"][0]["observations"]
+        self.assertEqual([row["profile"] for row in evidence], ["codex-5"])
+        self.assertNotIn("a" * 64, json.dumps(route))
+        self.assertNotIn("b" * 64, json.dumps(route))
+
     def test_conflict_keeps_reserve_and_quota_holds(self):
         snapshots = self.snapshots.copy()
         route = dict(allowed_providers=["codex-4"], available_adapters={"codex-4"},
