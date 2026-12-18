@@ -68,6 +68,20 @@ with tempfile.TemporaryDirectory() as directory:
             with patch.object(opencode_macos, 'command', local_command):
                 result = adapter.execute(request, runner)
             print('local model', scope.value, result.ok, result.error_kind, Endpoint.calls - before, flush=True)
+            if not result.ok and not (Endpoint.calls - before):
+                # Reproduce against only the same local fixture. Do not print CLI output.
+                diagnostic_home = root / "diagnostic"
+                diagnostic_home.mkdir(mode=0o700)
+                args = ["run", "--standalone", "--agent", "plan", "--format", "json",
+                        "--print-logs", "--model", "local/fixture", "--", "Say LOCAL_OK"]
+                argv = command(cli, args, diagnostic_home, work, False)
+                argv.insert(2, 'OPENCODE_CONFIG_CONTENT=' + config)
+                p = subprocess.run(argv, cwd=work, capture_output=True, text=True, timeout=65)
+                print("fixture diagnostic", p.returncode, Endpoint.calls - before,
+                      [key for key in ("EPERM", "EACCES", "ENOENT", "denied", "not permitted",
+                                       "network", "connect", "GitError", "ConfigError", "plugin",
+                                       "timeout", "invalid", "listen", "ECONNREFUSED", "fetch", "spawn")
+                       if key.lower() in p.stderr.lower()], flush=True)
             assert result.ok and 'LOCAL_OK' in result.output_text and Endpoint.calls > before, result.error_message
             assert all(not path.exists() for path in homes)
         assert len(homes) == 4 and len(set(homes)) == 4
