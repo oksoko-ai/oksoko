@@ -1948,13 +1948,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
     @staticmethod
     def _opencode_model_status(engine: OksokoEngine, pin: str, *, fresh: bool = False) -> dict[str, Any]:
-        config = load_global_config(engine.paths)
         adapter = engine.registry.get("opencode")
         if adapter is None:
-            adapter = OpenCodeAdapter()
-            adapter.binary_override = config.opencode_binary
-        if ("opencode" not in config.disabled_adapters and isinstance(adapter, OpenCodeAdapter)
-                and adapter.uses_free_model_catalog):
+            config = load_global_config(engine.paths)
+            if "opencode" not in config.disabled_adapters:
+                adapter = OpenCodeAdapter()
+                adapter.binary_override = config.opencode_binary
+        elif not engine.registry.is_enabled("opencode"):
+            adapter = None
+        if isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog:
             deadline = time.monotonic() + (12.0 if fresh else 2.0)
             # The cache is keyed to the executable identity (resolved path and file stamp), so an
             # upgraded or replaced CLI is never reported with a catalog verified for another one.
