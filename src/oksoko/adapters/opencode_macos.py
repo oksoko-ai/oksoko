@@ -10,10 +10,13 @@ _PROFILE = r"""
 (allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
+; dyld needs the root directory itself. This literal grants nothing beneath it.
+(allow file-read-data (literal "/"))
 (allow file-read* file-map-executable
   (subpath "/System") (subpath "/usr/lib") (subpath "/usr/bin")
   (subpath "/usr/share") (subpath "/bin") (subpath "/sbin")
-  (subpath "/private/etc") (subpath "/private/var/db/timezone")
+  (literal "/private/etc/hosts") (literal "/private/etc/resolv.conf")
+  (subpath "/private/etc/ssl") (subpath "/private/var/db/timezone")
   (literal "/dev/random") (literal "/dev/urandom") (literal "/dev/zero")
   (literal (param "CLI")))
 (allow file-read* file-write* (literal "/dev/null") (subpath (param "PRIVATE")))

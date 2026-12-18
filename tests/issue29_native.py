@@ -9,14 +9,6 @@ from oksoko.adapters.opencode_macos import command
 cli = str(Path(sys.argv[1]).resolve(strict=True))
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory).resolve()
-    # Determine whether a stock executable can start before testing the CLI.
-    for name, profile in [
-        ("system", '(version 1)(deny default)(allow process-exec sysctl-read file-read-metadata)(allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (literal "/usr/bin/true"))'),
-        ("runtime", '(version 1)(deny default)(allow process-exec sysctl-read file-read-metadata)(allow process-info* (target self))(allow file-read* file-map-executable (subpath "/System") (subpath "/usr/lib") (literal "/usr/bin/true") (literal "/dev/null") (literal "/dev/urandom"))'),
-    ]:
-        r = subprocess.run(['/usr/bin/sandbox-exec', '-p', profile, '/usr/bin/true'],
-                           cwd=root, env={"PATH": "/usr/bin:/bin"}, timeout=10)
-        print('system executable', name, r.returncode, flush=True)
     work = root / 'workspace'
     work.mkdir()
     (work / 'public.txt').write_text('hello')
