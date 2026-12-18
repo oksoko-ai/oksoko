@@ -15,6 +15,7 @@ from unittest.mock import patch
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
+from oksoko.auth_flow import AuthFlowService
 from oksoko.cli import main as cli_main
 from oksoko.config import load_global_config, set_billing_ack
 from oksoko.core import REGISTRATION_UNKNOWN, OksokoEngine, PolicyViolationError
@@ -222,3 +223,11 @@ class NamedProfileLifecycleTests(unittest.TestCase):
             verdict = self.onboarding.verify_signin("codex", "codex-b")
         self.assertEqual(verdict, {"signed_in": False, "admitted": False, "code": "unknown_profile"})
         self.assertIsNone(self.engine.registry.get("codex-b"))
+
+    def test_cli_signin_verification_refreshes_a_recreated_named_profile(self):
+        service = AuthFlowService(self.engine)
+        self.remove_b()
+        self.add_profile("codex-b", self.replacement)
+
+        self.assertTrue(service._verify_native("codex", "codex-b"))
+        self.assertEqual(self.engine.registry.get("codex-b").config_root, self.replacement)

@@ -313,6 +313,7 @@ class AuthFlowService:
         if profile is not None:
             # Revalidate persistent configuration before verifying a named account.
             self._env(provider, profile)
+            self.engine.refresh_config()
             if self.engine.registry.get_profile(profile) is None:
                 config = load_global_config(self.engine.paths)
                 self.engine._register_auth_profiles({profile: config.auth_profiles[profile]}, read_only=True,
