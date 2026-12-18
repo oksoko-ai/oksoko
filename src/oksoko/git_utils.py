@@ -77,6 +77,8 @@ class RestoreApplication:
     project_id: str
     check_or_record: Callable[[str, str, list[str] | None], bool] | None = None
     write_receipt: Callable[[dict[str, Any], bool], bool] | None = None
+    pending_id: Callable[[], str | None] | None = None
+    set_pending_id: Callable[[str | None, str | None], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1405,18 +1407,37 @@ def _rollback_restore(root: Path, journal: Path, plan: dict[str, Any]) -> None:
     _sync_dir(journal)
 
 
-def _retire_restore(journal: Path) -> None:
+def _retire_restore(journal: Path, restore_id: str | None = None) -> Path | None:
     if (journal / "committed").exists() and any(journal.glob("old-*")):
         # An editor may still hold an open descriptor to an original inode.
         # Keep those inodes recoverable even after a successful publish.
-        archive = journal.with_name(f"committed-{uuid.uuid4().hex}")
+        archive = journal.with_name(f"committed-{restore_id or uuid.uuid4().hex}")
         _publish_move(journal, archive)
         _sync_dir(journal.parent)
-        return
-    garbage = journal.with_name("cleanup")
+        return None
+    garbage = journal.with_name(f"retired-{restore_id}" if restore_id is not None else "cleanup")
     _publish_move(journal, garbage)
     _sync_dir(journal.parent)
+    if restore_id is not None:
+        # Keep the retired plan until the database acknowledges retirement.
+        return garbage
     _rmtree_readonly(garbage)
+    return None
+
+
+def _finish_restore(
+    journal: Path, application: RestoreApplication | None, restore_id: str | None, *, retired: bool = False,
+) -> None:
+    if retired:
+        # The previous process may have stopped before syncing the retirement rename.
+        _sync_dir(journal.parent)
+        garbage = journal if journal.name.startswith("retired-") else None
+    else:
+        garbage = _retire_restore(journal, restore_id)
+    if restore_id is not None:
+        application.set_pending_id(restore_id, None)
+    if garbage is not None:
+        _rmtree_readonly(garbage)
 
 
 def _restore_receipt(
@@ -1476,28 +1497,60 @@ def _restore_receipt(
 def _recover_restore(
     root: Path, state: Path, application: RestoreApplication | None,
 ) -> tuple[str, str, list[str]] | None:
+    pending_id = application.pending_id() if application is not None and application.pending_id else None
     garbage = state / "cleanup"
-    if garbage.exists():
+    if pending_id is None and garbage.exists():
         _rmtree_readonly(garbage)
     journal = state / "active"
-    if not journal.exists():
-        return None
+    retired = not os.path.lexists(journal)
+    if retired:
+        if pending_id is None:
+            return None
+        if re.fullmatch(r"[0-9a-f]{32}", pending_id) is None:
+            raise GitError("Invalid pending restore identifier")
+        archive = state / f"committed-{pending_id}"
+        journal = archive if os.path.lexists(archive) else state / f"retired-{pending_id}"
+        if not os.path.lexists(journal):
+            return None
+    if not stat.S_ISDIR(journal.lstat().st_mode):
+        raise GitError("Unsafe restore journal directory")
+    try:
+        marker = (journal / "committed").lstat()
+    except FileNotFoundError:
+        committed = False
+    else:
+        if not stat.S_ISREG(marker.st_mode) or marker.st_size:
+            raise GitError("Invalid restore commit marker")
+        committed = True
     plan_path = journal / "plan.json"
-    recovered = None
-    if plan_path.exists():
+    try:
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
-        receipt = plan.get("application")
-        if "application" in plan and (application is None or not isinstance(receipt, dict)
-                                    or receipt.get("project_id") != application.project_id):
-            raise GitError("Interrupted restore requires apply from its original project")
-        if not (journal / "committed").exists():
-            _rollback_restore(root, journal, plan)
-        elif receipt is not None:
-            # Establish durability even if the original commit marker sync failed.
-            _sync_dir(journal)
-            task, approval, paths, _ = _restore_receipt(application, receipt, committed=True)
-            recovered = task, approval, paths
-    _retire_restore(journal)
+    except FileNotFoundError:
+        if not retired and pending_id is None and not committed:
+            _retire_restore(journal)
+            return None
+        raise GitError("Cannot verify the restore journal plan")
+    if not isinstance(plan, dict):
+        raise GitError("Invalid restore journal plan")
+    restore_id = plan.get("restore_id")
+    if ((pending_id is not None and restore_id != pending_id)
+            or (committed and restore_id is not None and restore_id != pending_id)
+            or (retired and journal.name.startswith("committed-") and not committed)):
+        raise GitError("Cannot verify the pending restore journal")
+    receipt = plan.get("application")
+    if ("application" in plan or pending_id is not None) and (
+        application is None or not isinstance(receipt, dict) or receipt.get("project_id") != application.project_id
+    ):
+        raise GitError("Interrupted restore requires apply from its original project")
+    recovered = None
+    if not committed and not retired:
+        _rollback_restore(root, journal, plan)
+    elif committed and receipt is not None:
+        # Establish durability even if the original commit marker sync failed.
+        _sync_dir(journal)
+        task, approval, paths, _ = _restore_receipt(application, receipt, committed=True)
+        recovered = task, approval, paths
+    _finish_restore(journal, application, pending_id, retired=retired)
     return recovered
 
 
@@ -2016,14 +2069,15 @@ def has_pending_restore(project_path: Path) -> bool:
     lstat = get_platform().lstat
     for directory in (project_path, *project_path.parents):
         try:
-            lstat(directory / ".git")
+            git_entry = lstat(directory / ".git")
         except (FileNotFoundError, NotADirectoryError):
             continue
         top = _run_git(["rev-parse", "--show-toplevel"], directory, text=False)
         if top.returncode == 0:
             root = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
             state = _restore_state_path(root)
-        elif top.stderr.strip() == b"fatal: not a git repository (or any of the parent directories): .git":
+        elif (stat.S_ISDIR(git_entry.st_mode)
+              and top.stderr.strip() == b"fatal: not a git repository (or any of the parent directories): .git"):
             # An empty .git directory can be a sandbox placeholder. Check for a journal
             # at the standard paths even if Git cannot recognize the administrative directory.
             root = directory
@@ -2087,6 +2141,8 @@ def restore_deliverable(
                                 or re.fullmatch(r"[0-9a-f]{64}", expected_include_sha256) is None
                                 or accept_inclusion is None):
         raise GitError("Included restore requires a confirmed approval and acceptance check")
+    if application is not None and bool(application.pending_id) != bool(application.set_pending_id):
+        raise GitError("Restore tracking requires both read and update access")
     state = _restore_state_path(root)
     with ExitStack() as locks:
         locks.enter_context(_restore_state_lock(state))
@@ -2131,16 +2187,19 @@ def restore_deliverable(
             if legacy_journal:
                 recovered = _recover_restore(root, legacy, application) or recovered
             if application is not None:
-                if already_applied:
-                    raise GitError("Approved deliverable has already been applied")
+                if application.pending_id is not None and application.pending_id() is not None:
+                    raise GitError("Pending restore journal is unavailable. Recover it from the original checkout.")
                 if recovered is not None and recovered[:2] == (task_id, expected_include_sha256 or digest):
                     return recovered[2]
+                if already_applied:
+                    raise GitError("Approved deliverable has already been applied")
         restore_checkout_changes(root, [*applied_files, *(include.paths if include else ())], reject_conflicts=True)
         if linked and legacy_journal:
             # Keep using the compatible location when a legacy directory already exists.
             state = legacy
         move_root = Path(os.path.commonpath((root, state)))
         journal = state / "active"
+        restore_id = uuid.uuid4().hex if application is not None and application.set_pending_id else None
         _mkdir_private(journal)
         _sync_dir(state)
         try:
@@ -2163,11 +2222,15 @@ def restore_deliverable(
                     raise GitError("Approved deliverable has already been applied")
             if receipt is not None:
                 plan["application"] = receipt
+            if restore_id is not None:
+                plan["restore_id"] = restore_id
             _write_durable(journal / "plan.tmp", json.dumps(plan).encode())
             _publish_move(journal / "plan.tmp", journal / "plan.json")
             for directory, _, _ in os.walk(journal, topdown=False):
                 _sync_dir(Path(directory))
             restore_checkout_changes(root, (entry["path"] for entry in plan["entries"]), reject_conflicts=True)
+            if restore_id is not None:
+                application.set_pending_id(None, restore_id)
             for number, entry in enumerate(plan["entries"]):
                 target = _safe_entry(root, entry["path"])
                 backup = journal / f"old-{number}"
@@ -2204,7 +2267,7 @@ def restore_deliverable(
         if receipt is not None:
             # Keep the committed journal until the fenced receipt is durable.
             _restore_receipt(application, receipt, committed=True)
-        _retire_restore(journal)
+        _finish_restore(journal, application, restore_id)
     return applied_files
 
 

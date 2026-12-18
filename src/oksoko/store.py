@@ -841,9 +841,12 @@ class StateStore:
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
-                    if not has_campaign_schema(conn):
+                    if (not has_campaign_schema(conn)
+                            or not any(row["name"] == "pending_restore_id"
+                                       for row in conn.execute("PRAGMA table_info(projects)"))):
                         with self.transaction() as tx:
                             ensure_campaign_schema(tx)
+                            self._ensure_column(tx, "projects", "pending_restore_id", "TEXT")
                 return
             # Readers can inspect the pre-migration ledger. Schema 9 archives projects
             # under a synthetic unique path to retain foreign keys and free the checkout.
@@ -873,6 +876,7 @@ class StateStore:
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     ensure_campaign_schema(conn)
+                    self._ensure_column(conn, "projects", "pending_restore_id", "TEXT")
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -937,6 +941,7 @@ class StateStore:
                 conn.execute(_HEARTBEAT_RETRY_LAUNCH_SQL)
                 ensure_campaign_schema(conn)
                 self._ensure_column(conn, "projects", "archived_path", "TEXT")
+                self._ensure_column(conn, "projects", "pending_restore_id", "TEXT")
                 conn.execute(_PROJECT_ACTIVITIES_SQL)
                 if any(row["name"] == "forgotten_at" for row in conn.execute("PRAGMA table_info(projects)")):
                     # Preserve tombstones from v0.6.9's variant of schema 8.
@@ -1668,6 +1673,23 @@ class StateStore:
                 )
             return False
 
+    def pending_restore_id(self, project_id: str) -> str | None:
+        with closing(self._connect()) as conn:
+            return self._require_active_project_tx(conn, project_id)["pending_restore_id"]
+
+    def set_pending_restore(
+        self, session: SessionRecord, expected: str | None, restore_id: str | None,
+    ) -> None:
+        with self.transaction() as tx:
+            self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
+                                    require_exclusive=True)
+            updated = tx.execute(
+                "UPDATE projects SET pending_restore_id = ? WHERE project_id = ? AND pending_restore_id IS ?",
+                (restore_id, session.project_id, expected),
+            )
+            if updated.rowcount != 1:
+                raise StoreError("Project has an unresolved restore journal. Recover it from the original checkout.")
+
     def delivery_discarded(self, project_id: str, task_id: str, manifest_sha256: str) -> bool:
         with closing(self._connect()) as conn:
             return any(
@@ -1750,6 +1772,9 @@ class StateStore:
             result = {"project_id": project_id, "canonical_path": str(path)}
             if self._is_forgotten(row):
                 return {"status": "forgotten", **result, "discarded_deliverables": []}
+            if row["pending_restore_id"] is not None:
+                raise StoreError("An interrupted restore is pending. Complete it with deliverables apply "
+                                 "from the original project before forgetting it.")
             blockers = self._forget_activity_blockers(tx, project_id) + external_blockers(project_id, path)
             if blockers:
                 return {"status": "blocked", **result, "blockers": blockers}

@@ -1534,7 +1534,12 @@ class OksokoEngine:
                 target, repo_root, project_rel_path=registered_path.relative_to(repo_root),
                 sensitive_excludes=self.config.sensitive_excludes,
                 expected_manifest_sha256=expected_manifest_sha256,
-                application=RestoreApplication(project.project_id, write_receipt=partial(self._write_delivery_receipt, session)),
+                application=RestoreApplication(
+                    project.project_id,
+                    write_receipt=partial(self._write_delivery_receipt, session),
+                    pending_id=partial(self.store.pending_restore_id, project.project_id),
+                    set_pending_id=partial(self.store.set_pending_restore, session),
+                ),
                 **inclusion_options,
             )
             session_status = "completed"
