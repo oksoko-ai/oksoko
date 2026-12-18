@@ -18,10 +18,9 @@ def native_arm64(target: Path) -> bool:
 _PROFILE = r"""
 (version 1)
 (deny default)
-(allow process-fork)
-; Child images also need the file-map-executable grant below.
-(allow process-exec (literal (param "CLI")) (subpath "/usr/bin") (subpath "/bin")
-  (subpath "/System") (subpath "/usr/lib") (subpath (param "PRIVATE")))
+; File reads and executable mapping stay restricted to the approved paths below.
+(allow process-fork process-exec)
+(deny process-exec (subpath (param "PRIVATE")))
 (allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
@@ -48,6 +47,7 @@ _PROFILE = r"""
 _WORK = '(allow file-read* (subpath (param "WORK")))'
 _WRITE = '(allow file-write* (subpath (param "WORK")))'
 _EXCLUDE = r"""
+(deny process-exec (subpath (param "WORK")))
 (deny file-read-data file-write* (require-all (subpath (param "WORK"))
   (regex #"^/.*/([.][Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]|[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee][.][Jj][Ss][Oo][Nn][Cc]?|[.][Gg][Ii][Tt])(/.*)?$")))
 """
