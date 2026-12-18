@@ -1,80 +1,32 @@
-name: CI
-
+name: macOS Python 3.13 release verification
 on:
   push:
-    branches: [main, "release/**"]
-  pull_request:
-    branches: [main, "release/**"]
-  workflow_dispatch:
-
+    branches: [validation/v0.7.8-macos313-b4bb3f2]
 permissions:
   contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 env:
   GIT_AUTHOR_NAME: oksoko-ci
   GIT_AUTHOR_EMAIL: ci@example.invalid
   GIT_COMMITTER_NAME: oksoko-ci
   GIT_COMMITTER_EMAIL: ci@example.invalid
-
 jobs:
-  linux:
-    name: linux / py${{ matrix.python-version }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Environment
-        run: python --version && git --version && uname -m
-      - name: Run deterministic test suite (no live credentials)
-        run: PYTHONPATH=src python -B -W default -m unittest discover -s tests -v
-
-  windows:
-    name: windows / py3.12 (offline setup and runtime)
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      # Excludes POSIX state ownership/purge (test_rc9_state_ownership)
-      # and managed process-group lifecycle suites (test_process_adapter, test_remediation_p1_lifecycle).
-      - name: Run offline Windows test slice
-        env:
-          PYTHONPATH: src;tests
-        run: python -B -W default -m unittest -v test_v04_windows_execution test_v04_windows_platform test_setup_check test_v0410_windows_installer test_v053_windows_claude_quota test_v053_windows_codex_quota test_v054_windows_services_and_packaging test_v055_windows_runtime test_v055_windows_recovery_and_wal test_v056_windows_hardening test_v057_windows_issue16 test_windows_panel_fixes
-
-  macos:
-    name: macos / py${{ matrix.python-version }}
-    runs-on: macos-latest
+  candidate:
+    name: macOS 15 ARM64 / Python 3.13
+    runs-on: macos-15
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
         with:
+          ref: b4bb3f23bf12b6be9a6c14212c251607be7d5a04
           persist-credentials: false
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Environment
-        run: python --version && git --version && uname -m && sw_vers
-      - name: Run deterministic test suite (no live credentials)
+          python-version: "3.13"
+      - name: Verify candidate and environment
+        run: |
+          test "$(git rev-parse HEAD)" = b4bb3f23bf12b6be9a6c14212c251607be7d5a04
+          test "$(uname -m)" = arm64
+          python --version
+          sw_vers
+      - name: Run deterministic test suite
         run: PYTHONPATH=src python -B -W default -m unittest discover -s tests -v
