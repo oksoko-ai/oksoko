@@ -42,7 +42,7 @@ _PROFILE = r"""
   (global-name "com.apple.system.opendirectoryd.libinfo")
   (global-name "com.apple.dnssd.service"))
 ; Provider HTTPS and local communication with the private server.
-(allow network-outbound (remote tcp "*:443") (remote tcp "127.0.0.1:*") (remote tcp "localhost:*") (remote udp "*:53"))
+(allow network-outbound (remote tcp "*:443") (remote tcp "localhost:*") (remote udp "*:53"))
 (allow network-bind network-inbound (local ip "localhost:*"))
 """
 _WORK = '(allow file-read* (subpath (param "WORK")))'
