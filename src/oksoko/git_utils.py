@@ -542,19 +542,27 @@ def _safe_entry(root: Path, name: str) -> Path:
 
 
 def _read_regular_entry(fd: int, current: Callable[[], os.stat_result], before: os.stat_result,
-                        limit: int) -> bytes:
-    def identity(info: os.stat_result) -> tuple:
-        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
-                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                        limit: int, *, windows: bool = False) -> bytes:
+    def identity(info: os.stat_result, *, cross_check: bool = False) -> tuple:
+        # Windows path stat can infer execute bits from the suffix and report
+        # creation time as ctime. Compare each full snapshot against its own API.
+        mode = info.st_mode
+        change_time = info.st_ctime_ns
+        if windows and cross_check:
+            mode &= ~0o111
+            change_time = getattr(info, "st_birthtime_ns", None)
+        return (info.st_dev, info.st_ino, mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, change_time)
 
     with os.fdopen(fd, "rb") as source:
         opened = os.fstat(source.fileno())
         if (not opened.st_ino or opened.st_nlink != 1 or not stat.S_ISREG(opened.st_mode)
-                or opened.st_size > limit or identity(opened) != identity(before)):
+                or opened.st_size > limit
+                or identity(opened, cross_check=True) != identity(before, cross_check=True)):
             raise GitError("Unsafe or changed delivery file")
         data = source.read(limit + 1)
         if (len(data) != opened.st_size or identity(os.fstat(source.fileno())) != identity(opened)
-                or identity(current()) != identity(opened)):
+                or identity(current()) != identity(before)):
             raise GitError("Delivery file changed during reading")
     return data
 
@@ -566,7 +574,7 @@ def _read_windows_delivery_entry(platform: Any, path: Path, limit: int) -> tuple
                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
             raise GitError("Unsafe Windows delivery file")
         fd = platform.open_nofollow(path, os.O_RDONLY, private=False)
-        return info, _read_regular_entry(fd, lambda: platform.lstat(path), info, limit)
+        return info, _read_regular_entry(fd, lambda: platform.lstat(path), info, limit, windows=True)
 
 
 def _read_delivery_entry(root: Path, name: str, limit: int = _MAX_DELIVERABLE_FILE_BYTES,

@@ -417,6 +417,25 @@ class WindowsSafeReaderTests(unittest.TestCase):
         self.path = self.root / "entry.txt"
         self.path.write_bytes(b"fixture")
 
+    def test_windows_path_and_handle_metadata_are_stable_independently(self):
+        info = self.path.lstat()
+        fields = {key: getattr(info, key) for key in (
+            "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns",
+        )}
+        fields["st_birthtime_ns"] = getattr(info, "st_birthtime_ns", None)
+        fields["st_ctime_ns"] += 1
+        fields["st_mode"] |= 0o111
+        before = SimpleNamespace(**fields)
+
+        def read(after):
+            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+            return git_utils._read_regular_entry(fd, lambda: after, before, 100, windows=True)
+
+        self.assertEqual(read(before), b"fixture")
+        fields["st_ctime_ns"] += 1
+        with self.assertRaisesRegex(git_utils.GitError, "changed during reading"):
+            read(SimpleNamespace(**fields))
+
     def test_windows_reader_pins_before_open_and_rejects_redirects(self):
         pinned = []
 
