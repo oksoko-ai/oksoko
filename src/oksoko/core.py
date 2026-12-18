@@ -2624,6 +2624,26 @@ class OksokoEngine:
     def _agent_families_map(self) -> dict[str, str]:
         return {name: profile.agent for name, profile in self.registry.profiles_map().items()}
 
+    def _restricted_named_accounts(
+        self, profiles: dict[str, AgentProfile], *, explicit_provider: bool = False, initial_selection: bool = False,
+    ) -> dict[str, str] | None:
+        """Return restricted profile-to-agent bindings, or None when account routing is unrestricted."""
+        if (explicit_provider or self.config.cross_account_failover
+                or (initial_selection and self.config.route_named_accounts)):
+            return None
+        # Compare by agent: default profiles can record a different vendor ("openai").
+        return {
+            name: profile.agent for name, profile in profiles.items()
+            if profile.provider in AUTH_PROFILE_PROVIDERS
+            and name != profile.provider and profile.auth_profile != "default"
+        }
+
+    def team_workers_excluded_by_account_policy(self, project: ProjectRecord) -> bool:
+        """Check the account restriction for a new TEAM's unpinned workers using registration data only."""
+        self.refresh_config()
+        restricted = self._restricted_named_accounts(self.registry.profiles_map(), initial_selection=True)
+        return bool(restricted and project.allowed_providers and set(project.allowed_providers).issubset(restricted))
+
     def _route(
         self, *, snapshots=None, apply_billing: bool = True, explicit_provider: bool = False,
         initial_selection: bool = False, previous_task: TaskRecord | None = None,
@@ -2651,16 +2671,11 @@ class OksokoEngine:
             self._routing_snapshots([name for name in options["allowed_providers"] if name not in incompatible], model)
             if snapshots is None else snapshots
         )
-        if not (explicit_provider or self.config.cross_account_failover
-                or (initial_selection and self.config.route_named_accounts)):
-            profiles = self.registry.profiles_map()
-            # Compare by agent: the default profile's provider is the vendor ("openai")
-            # while named profiles record the agent ("codex").
-            named_profiles = {
-                name: profile.agent for name, profile in profiles.items()
-                if profile.provider in AUTH_PROFILE_PROVIDERS
-                and name != profile.provider and profile.auth_profile != "default"
-            }
+        profiles = self.registry.profiles_map()
+        named_profiles = self._restricted_named_accounts(
+            profiles, explicit_provider=explicit_provider, initial_selection=initial_selection,
+        )
+        if named_profiles is not None:
             previous = set(previous_providers or ())
             if previous_task is not None:
                 previous.add(previous_task.assigned_provider)

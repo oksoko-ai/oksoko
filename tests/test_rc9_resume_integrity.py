@@ -11,7 +11,7 @@ from oksoko.adapters.fake import FakeAdapter
 from oksoko.cli import main
 from oksoko.core import PolicyViolationError, SubtaskSpec, requires_original_prompt
 from oksoko.mcp_server import OksokoMCPServer
-from oksoko.models import TaskStatus
+from oksoko.models import ErrorKind, TaskStatus
 from oksoko.security import redact_secrets
 
 
@@ -97,6 +97,50 @@ class PromptReplayTests(TestCase):
         self.assertEqual(engine.resume_project(self.repo, force=True), [])
         self.assertEqual(engine.store.get_task(child.task_id), child)
         self.assertEqual((len(director.calls), len(worker.calls)), (1, 1))
+
+    def test_completed_write_delivery_survives_coordinator_quota_restart(self):
+        director = FakeAdapter("d", quota_snapshot=fixtures.quota("d", 90), script=[
+            fixtures.FakeScriptStep(returncode=1, stderr="429 rate limit exceeded"),
+        ])
+        worker = FakeAdapter("w", quota_snapshot=fixtures.quota("w", 90), script=[
+            fixtures.FakeScriptStep(write_file=("delivered.txt", "verified worker output")),
+        ])
+        engine = self.engine(director, worker)
+        request = {
+            "project_path": self.repo,
+            "prompt": "Coordinate a workspace edit",
+            "director_provider": "d",
+            "idempotency_key": "delivery-restart",
+            "permission_scope": fixtures.PermissionScope.WORKSPACE_WRITE,
+            "subtasks": [SubtaskSpec(
+                "Write the requested file", "w", permission_scope=fixtures.PermissionScope.WORKSPACE_WRITE,
+            )],
+        }
+        outcome = engine.run_managed_task(**request)
+        child, = engine.store.list_child_tasks(outcome.task.task_id)
+        self.assertEqual((outcome.task.status, child.status),
+                         (TaskStatus.NEEDS_REVIEW, TaskStatus.SUCCEEDED))
+        self.assertEqual(outcome.task.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual((len(director.calls), len(worker.calls)), (1, 1))
+        capture = engine.inspect_deliverable(self.repo, child.task_id)
+        self.assertTrue(capture["verified"])
+        self.assertFalse((self.repo / "delivered.txt").exists())
+        self.assertEqual(engine.store.count_attempts(child.task_id), 1)
+
+        new_director = FakeAdapter("d", quota_snapshot=fixtures.quota("d", 90))
+        new_worker = FakeAdapter("w", quota_snapshot=fixtures.quota("w", 90))
+        restarted = self.engine(new_director, new_worker, register=False)
+        self.assertEqual(restarted.resume_project(self.repo, force=True), [])
+        replay = restarted.run_managed_task(**request)
+        self.assertEqual((replay.task.task_id, replay.task.status),
+                         (outcome.task.task_id, TaskStatus.NEEDS_REVIEW))
+        self.assertEqual(restarted.store.get_task(child.task_id), child)
+        same_capture = restarted.inspect_deliverable(self.repo, child.task_id)
+        self.assertTrue(same_capture["verified"])
+        self.assertEqual(same_capture["manifest_sha256"], capture["manifest_sha256"])
+        self.assertEqual(restarted.store.count_attempts(child.task_id), 1)
+        self.assertEqual((new_director.calls, new_worker.calls), ([], []))
+        self.assertFalse((self.repo / "delivered.txt").exists())
 
     def test_legacy_raw_header_and_altered_team_child_stop_before_dispatch(self):
         adapter = FakeAdapter("d", quota_snapshot=fixtures.quota("d", 0))

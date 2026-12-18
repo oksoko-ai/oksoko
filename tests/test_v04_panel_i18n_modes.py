@@ -21,13 +21,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from oksoko.adapters.codex import CodexAdapter
-from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
-from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
+from oksoko.git_utils import _run_git
+from oksoko.models import AgentProfile, Availability, PermissionScope, QuotaSnapshot, QuotaWindow
 from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler
 from oksoko.work import WorkService
@@ -149,6 +150,51 @@ class PanelI18nModesTests(unittest.TestCase):
                 "error_detail": None,
             }])
         self.assertEqual(self.adapter.calls, [])
+
+    def test_write_submission_refuses_named_only_worker_routing(self):
+        adapter = FakeAdapter("codex")
+        name = "codex-2"
+        self.engine.registry.register(adapter, profile=AgentProfile(name, "codex", "codex", auth_profile=name))
+        project = self.project("named-only", allowed_providers=[name])
+        body = {"project_id": project.project_id, "prompt": "Edit a file", "scope": "workspace_write"}
+        with (
+            patch.object(adapter, "discover", wraps=adapter.discover) as discover,
+            patch.object(adapter, "probe_quota", wraps=adapter.probe_quota) as probe,
+            patch.object(self.engine.store, "start_project_activity", wraps=self.engine.store.start_project_activity) as activity,
+        ):
+            for lang, provider in product(("en", "tr"), ({}, {"provider": name})):
+                status, payload, _ = self.request("POST", "/api/jobs", body | provider, lang=lang)
+                self.assertEqual(status, 409, payload)
+                self.assertEqual(payload, {"error": get_catalog(lang)["error.project_worker_accounts_excluded"]})
+            discover.assert_not_called()
+            probe.assert_not_called()
+            activity.assert_not_called()
+        self.assertEqual(adapter.calls, [])
+
+    def test_write_submission_dispatches_with_unknown_worker_quota(self):
+        project = self.project("write-project")
+        root = Path(project.canonical_path)
+        self.assertEqual(_run_git(["init", "--template=", "-q"], root, isolated_config=True).returncode, 0)
+        self.assertEqual(_run_git(
+            ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+             "commit", "--allow-empty", "--no-gpg-sign", "-qm", "Fixture"],
+            root, isolated_config=True,
+        ).returncode, 0)
+        self.assertEqual(self.engine.store.list_quota_snapshots(), {})
+        self.adapter.enqueue(FakeScriptStep(write_file=("result.txt", "Worker edit\n")))
+        status, queued, _ = self.request("POST", "/api/jobs", {
+            "project_id": project.project_id, "prompt": "Add result.txt", "scope": "workspace_write",
+        }, lang="en")
+        self.assertEqual(status, 202, queued)
+        jobs = self.server.jobs
+        with jobs.changed:
+            self.assertTrue(jobs.changed.wait_for(lambda: not jobs.write_active and not jobs.write_waiting, timeout=20))
+        task = self.engine.store.find_task_by_idempotency_key(project.project_id, queued["id"])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.status.value, "succeeded", task.error_message)
+        self.assertEqual([req.permission_scope for req in self.adapter.calls],
+                         [PermissionScope.WORKSPACE_WRITE, PermissionScope.READ_ONLY])
+        self.assertFalse((root / "result.txt").exists())
 
     def test_project_panel_distinguishes_paid_and_unverified_sign_in(self):
         for mode, key in (("paid_api", "error.project_paid_session"),

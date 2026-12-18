@@ -493,6 +493,7 @@ _TRANSLATIONS = {
     'error.project_paid_session': ('Ajan ücretli kullanım bildirdi. Aboneliğe bağlı profili seçip tekrar deneyin.', 'The agent reported paid usage. Select your subscription profile and try again.'),
     'error.project_billing_unverified': ('Ajanın aboneliği doğrulanamadı. Resmî uygulamadaki oturumu kontrol edin.', 'The agent’s subscription could not be verified. Check sign-in in its official app.'),
     'error.project_no_eligible_provider': ('Ajan uygunluk denetimi nedeniyle iş başlatılamadı. Ajan ve proje yönlendirme ayarlarını kontrol edin.', 'No eligible agent could start the job. Check agent and project routing settings.'),
+    'error.project_worker_accounts_excluded': ('Dosya değişikliği yapacak ajanın otomatik seçilmesi gerekir. Hesap yönlendirme ayarları bu projede izin verilen tüm profilleri otomatik seçimin dışında bırakıyor. Yönetici seçimi yalnızca koordinatörü belirler.', 'Write jobs require an automatically selected worker. Account routing settings exclude every profile allowed for this project from automatic selection. The director selection applies only to the coordinator.'),
     'error.quota_busy': ('Kotalar zaten güncelleniyor.', 'Quota refresh is already running.'),
     'error.opencode_model': ('Listelenen ücretsiz bir OpenCode modeli seçin veya otomatik seçime dönün.',
                              'Choose a listed free OpenCode model or reset to automatic selection.'),

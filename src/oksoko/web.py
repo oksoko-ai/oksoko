@@ -3132,6 +3132,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "POST" and self.path == "/api/jobs":
                 self._require_writable_control()
                 project, prompt, options = self._read_submission()
+                if (options.get("scope") == PermissionScope.WORKSPACE_WRITE.value
+                        and self.server.jobs.engine.team_workers_excluded_by_account_policy(project)):
+                    raise RequestError(409, "error.project_worker_accounts_excluded")
                 key = self.server.jobs.submit(project, prompt, **options)
                 self._json(202, {"id": key, "status": "queued"})
                 return
