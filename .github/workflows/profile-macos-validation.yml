@@ -1,0 +1,36 @@
+name: Profile lifecycle validation on macOS 15
+
+on:
+  push:
+    branches: [validation/v080-agent-profiles-a824174]
+    paths: [.github/workflows/profile-macos-validation.yml]
+
+permissions:
+  contents: read
+
+env:
+  GIT_AUTHOR_NAME: oksoko-ci
+  GIT_AUTHOR_EMAIL: ci@example.invalid
+  GIT_COMMITTER_NAME: oksoko-ci
+  GIT_COMMITTER_EMAIL: ci@example.invalid
+
+jobs:
+  macos-profile:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: f7eaa37d99a1421e7b43f0d1916b2806005218ae
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify candidate and run deterministic tests
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = f7eaa37d99a1421e7b43f0d1916b2806005218ae
+          python --version
+          uname -m
+          sw_vers
+          PYTHONPATH=src python -B -W default -m unittest discover -s tests -v
