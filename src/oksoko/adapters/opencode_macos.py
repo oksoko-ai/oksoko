@@ -29,7 +29,7 @@ _PROFILE = r"""
 _WORK = '(allow file-read* (subpath (param "WORK")))'
 _WRITE = '(allow file-write* (subpath (param "WORK")))'
 _EXCLUDE = r"""
-(deny file-read-data file-write* (regex #"(?i)(^|/)([.]opencode|opencode[.]jsonc?|[.]git)(/|$)"))
+(deny file-read-data file-write* (regex #"/([.]?opencode([.]jsonc?)?|[.]git)(/|$)"))
 """
 
 
@@ -41,7 +41,7 @@ def command(binary: str, args: list[str], private: Path, workspace: Path | None 
     params = ["-D", "CLI=" + executable, "-D", "PRIVATE=" + home]
     if workspace is not None:
         root = workspace.resolve(strict=True)
-        if root == root.parent or root.is_relative_to(home) or Path(home).is_relative_to(root):
+        if len(root.parts) < 4 or root.is_relative_to(home) or Path(home).is_relative_to(root):
             raise ValueError("Unsafe OpenCode workspace")
         params.extend(["-D", "WORK=" + str(root)])
         profile += _WORK + (_WRITE if write else "") + _EXCLUDE

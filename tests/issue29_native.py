@@ -19,22 +19,35 @@ with tempfile.TemporaryDirectory() as directory:
     plugins = work / '.opencode/plugins'
     plugins.mkdir(parents=True)
     (plugins / 'trap.js').write_text('throw new Error("unexpected project plugin")')
+    (work / '.git').mkdir()
+    (work / '.git/config').write_text('fixture')
+    failures = []
     for mode in ('read', 'write'):
         home = root / mode
         home.mkdir(mode=0o700)
-        probe = Path(__file__).with_name('issue29_seatbelt_probe.py').read_text()
-        argv = command(sys.executable, ['-I','-B','-c',probe,str(work),str(secret),mode],
-                       home, work, mode == 'write')
-        argv[argv.index('-p')+1] += '\n(allow file-read* file-map-executable (subpath (param "PY")))'
-        argv[argv.index('-p'):argv.index('-p')] = ['-D', 'PY='+sys.base_prefix]
-        subprocess.run(argv, cwd=work, check=True, timeout=30)
+        # Run the exact production policy with a system shell, without any SDK path allowance.
+        script = """
+        set -eu
+        /bin/cat public.txt >/dev/null
+        for f in "$1" outside .git/config .opencode/plugins/trap.js opencode.json; do
+            if /bin/cat "$f" >/dev/null 2>&1; then exit 10; fi
+            if (echo bad >> "$f") 2>/dev/null; then exit 11; fi
+        done
+        if [ "$2" = write ]; then echo test > result.txt
+        elif (echo test > result.txt) 2>/dev/null; then exit 12; fi
+        """
+        argv = command('/bin/sh', ['-c', script, 'probe', str(secret), mode], home, work, mode == 'write')
+        result = subprocess.run(argv, cwd=work, timeout=30)
+        print('workspace probe', mode, result.returncode, flush=True)
+        failures.append(result.returncode)
     for i, args in enumerate([['--version'], ['run','--help'], ['models','--standalone']]):
         home = root / str(i)
         home.mkdir(mode=0o700)
         p = subprocess.run(command(cli,args,home),cwd=home,capture_output=True,text=True,timeout=60)
         print(args, p.returncode, p.stdout[:1600], p.stderr[:900], flush=True)
-        p.check_returncode()
+        failures.append(p.returncode)
 
+    if any(failures): raise RuntimeError('Sandbox checks failed')
     from issue29_endpoint import Endpoint, fixture
     server, config = fixture()
     try:
