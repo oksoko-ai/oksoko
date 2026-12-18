@@ -1,0 +1,34 @@
+name: CLI sign-in profile lifecycle validation
+
+on:
+  push:
+    branches: [validation/v080-agent-profiles-a824174]
+    paths: [.github/workflows/profile-broker-validation.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  profile-lifecycle:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: e5d4ccdf476ec27191afb4c33188007f17ff4d48
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Verify candidate and run the profile lifecycle
+        shell: bash
+        env:
+          PYTHONPATH: src
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = e5d4ccdf476ec27191afb4c33188007f17ff4d48
+          python -B -W default -m unittest discover -s tests -p test_v080_named_profile_lifecycle.py -v
