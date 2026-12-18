@@ -1,6 +1,18 @@
 """Private macOS launch profile for OpenCode. No unsandboxed fallback."""
 
+import os
+import platform
+import sys
 from pathlib import Path
+
+
+def native_arm64(target: Path) -> bool:
+    """Only use the verified native CLI format, never a launcher script."""
+    if sys.platform != "darwin" or platform.machine() != "arm64" or not target.is_file():
+        return False
+    with target.open("rb") as source:
+        return source.read(8) == bytes.fromhex("cffaedfe0c000001")
+
 
 # Paths are parameters, never interpolated into Scheme expressions.
 _PROFILE = r"""
@@ -33,13 +45,17 @@ _WORK = '(allow file-read* (subpath (param "WORK")))'
 _WRITE = '(allow file-write* (subpath (param "WORK")))'
 _EXCLUDE = r"""
 (deny file-read-data file-write* (require-all (subpath (param "WORK"))
-  (regex #"/([.]opencode|opencode[.]jsonc?|[.]git)(/|$)")))
+  (regex #"/([.][Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]|[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee][.][Jj][Ss][Oo][Nn][Cc]?|[.][Gg][Ii][Tt])(/|$)")))
 """
 
 
 def command(binary: str, args: list[str], private: Path, workspace: Path | None = None,
             write: bool = False) -> list[str]:
+    if not os.access("/usr/bin/sandbox-exec", os.X_OK):
+        raise OSError("macOS sandbox-exec unavailable")
     home = str(private.resolve(strict=True))
+    if not private.is_dir() or private.stat().st_mode & 0o077:
+        raise ValueError("OpenCode requires a private directory")
     executable = str(Path(binary).resolve(strict=True))
     profile = _PROFILE
     params = ["-D", "CLI=" + executable, "-D", "PRIVATE=" + home]
@@ -48,6 +64,12 @@ def command(binary: str, args: list[str], private: Path, workspace: Path | None 
         if len(root.parts) < 4 or root.is_relative_to(home) or Path(home).is_relative_to(root):
             raise ValueError("Unsafe OpenCode workspace")
         params.extend(["-D", "WORK=" + str(root)])
+        user = Path.home().resolve()
+        if (user.is_relative_to(root) or Path(executable).is_relative_to(root)
+                or any(root.is_relative_to(user / name) for name in (
+                    ".opencode", ".config/opencode", ".local/share/opencode",
+                ))):
+            raise ValueError("OpenCode workspace overlaps private state")
         profile += _WORK + (_WRITE if write else "") + _EXCLUDE
     elif write:
         raise ValueError("Missing OpenCode workspace")

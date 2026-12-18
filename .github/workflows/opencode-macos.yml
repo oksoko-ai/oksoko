@@ -39,3 +39,5 @@ jobs:
           chmod 700 opencode
           cd "$GITHUB_WORKSPACE"
           python -B tests/issue29_native.py "$RUNNER_TEMP/opencode"
+      - name: Run adapter regression tests
+        run: PYTHONPATH=src:tests python -B -m unittest test_v076_opencode_capabilities test_v075_opencode_feat03

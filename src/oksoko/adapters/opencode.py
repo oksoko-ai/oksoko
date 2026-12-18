@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import hashlib
 import io
 import os
@@ -14,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from oksoko.adapters import opencode_macos
 from oksoko.adapters.base import (
     MANAGED_WORKER_ENV_KEYS,
     AdapterCapabilities,
@@ -256,7 +258,7 @@ class _OpenCodeDiscovery(AdapterDiscovery):
 class OpenCodeRunCapabilities:
     """Result of the neutral-directory `opencode --version` and `opencode run --help` preflight.
 
-    Compatibility requires either native --pure or the verified Linux 2.5.1 sandbox.
+    Compatibility requires either native --pure or a verified platform sandbox.
     A private server alone does not isolate plugins or settings.
     ``incompatible`` is a definitive answer from readable help. ``unverified`` covers
     timeouts, launch errors, failed exits, and output that is not recognizable `run` help.
@@ -318,7 +320,8 @@ def _run_help_options(help_text: str) -> frozenset[str] | None:
     return frozenset(options)
 
 
-def _capabilities_from_help(version: str | None, code: int, help_text: str) -> OpenCodeRunCapabilities:
+def _capabilities_from_help(version: str | None, code: int, help_text: str,
+                            *, seatbelt: bool = False) -> OpenCodeRunCapabilities:
     if code != 0:
         return OpenCodeRunCapabilities(
             version=version, reason="OpenCode run isolation support could not be verified: `run --help` failed",
@@ -332,11 +335,15 @@ def _capabilities_from_help(version: str | None, code: int, help_text: str) -> O
     standalone = "--standalone" in options or "global:standalone" in options
     if (version and version.startswith("2.") and _ISOLATION_OPTION not in options
             and get_platform().os_family == "macos"):
+        if (seatbelt and version in ("2.4.6", "2.5.1") and _REQUIRED_RUN_OPTIONS <= options
+                and "global:standalone" in options and "--standalone" not in options):
+            return OpenCodeRunCapabilities("compatible", version,
+                                           f"OpenCode {version} with Seatbelt and a private server", True, True)
         return OpenCodeRunCapabilities(
             "incompatible", version,
-            f"OpenCode {version} lacks `opencode run --pure`. On macOS, OpenCode 2.x without --pure "
-            "is unsupported. The 2.5.1 sandbox requires Linux Bubblewrap. Set opencode_binary to the "
-            "absolute path of a separate CLI with --pure (verified: 1.19.6). "
+            f"OpenCode {version} lacks verified `opencode run --pure` isolation. macOS requires a "
+            "native ARM64 2.4.6 or 2.5.1 executable with verified Seatbelt support. Linux Bubblewrap "
+            "is unavailable. Set opencode_binary to a separate CLI with --pure (verified: 1.19.6). "
             "--standalone is not treated as an equivalent isolation option.", standalone,
         )
     if not _REQUIRED_RUN_OPTIONS <= options:
@@ -392,11 +399,18 @@ def probe_run_capabilities(
             target = Path(binary).resolve()
             binary = str(target)
             context = NativeContext(neutral, binary, env, {target: _stamp(target)}, {}, "opencode-probe")
+            seatbelt = get_platform().os_family == "macos" and opencode_macos.native_arm64(target)
+
+            def probe_argv(*args: str) -> list[str]:
+                if seatbelt:
+                    return opencode_macos.command(binary, list(args), neutral)
+                return [binary, *args]
+
             budget = min(_VERSION_PROBE_TIMEOUT_SECONDS, deadline - _monotonic())
             if budget <= 0:
                 raise TimeoutError
             code, output, _ = run_probe_cmd(
-                [binary, "--version"], timeout=budget, cwd=neutral, context=context,
+                probe_argv("--version"), timeout=budget, cwd=neutral, context=context,
                 max_output_bytes=4096, raise_on_timeout=True,
             )
             lines = output.strip().splitlines()
@@ -406,18 +420,18 @@ def probe_run_capabilities(
             if budget <= 0:
                 raise TimeoutError
             code, output, errors = run_probe_cmd(
-                [binary, "run", "--help"], timeout=budget, cwd=neutral, context=context,
+                probe_argv("run", "--help"), timeout=budget, cwd=neutral, context=context,
                 max_output_bytes=_CAPABILITY_HELP_MAX_BYTES, raise_on_timeout=True,
             )
     except TimeoutError:
         return OpenCodeRunCapabilities(
             version=version, reason="OpenCode run isolation support could not be verified: the probe timed out",
         )
-    except (OSError, RuntimeError, ProviderContextError):
+    except (OSError, RuntimeError, ValueError, ProviderContextError):
         return OpenCodeRunCapabilities(version=version)
     # yargs prints requested help on stdout. Stderr is read only when stdout is empty, so warnings on
     # one stream are never mixed into the help text of the other.
-    return _capabilities_from_help(version, code, output if output.strip() else errors)
+    return _capabilities_from_help(version, code, output if output.strip() else errors, seatbelt=seatbelt)
 
 
 def _sandbox_v2(binary: str, args: list[str], *, cwd: Path | None = None,
@@ -605,7 +619,13 @@ class OpenCodeAdapter(BaseAdapter):
                     timeout = min(timeout, deadline - _monotonic())
                     if timeout <= 0:
                         return ()
-                argv = _sandbox_v2(binary, ["models", "--standalone"]) if sandboxed_v2 else [binary, "models"]
+                argv = [binary, "models"]
+                if sandboxed_v2:
+                    args = ["models", "--standalone"]
+                    if get_platform().os_family == "macos":
+                        argv = opencode_macos.command(binary, args, Path(neutral_dir))
+                    else:
+                        argv = _sandbox_v2(binary, args)
                 code, output, _ = run_probe_cmd(argv, timeout=timeout, cwd=Path(neutral_dir))
         except (OSError, RuntimeError, ValueError):
             return ()
@@ -695,7 +715,7 @@ class OpenCodeAdapter(BaseAdapter):
             return replace(discovery, version=capabilities.version, notes=capabilities.reason,
                            run_capabilities=capabilities, prelaunch_diagnostic=diagnostic)
         if capabilities.sandboxed_v2 and self._access_probe is not None:
-            return replace(discovery, notes="OpenCode 2.5.1 supports only the isolated free catalog")
+            return replace(discovery, notes="Sandboxed OpenCode supports only the isolated free catalog")
         discovery = replace(discovery, binary_path=verified_binary, run_capabilities=capabilities)
         if self._access_probe is None or require_free:
             remaining = deadline - _monotonic()
@@ -784,7 +804,8 @@ class OpenCodeAdapter(BaseAdapter):
             quota_pool=self.default_profile().effective_quota_pool,
         )
 
-    def build_command(self, request: RunRequest, *, sandboxed_v2: bool = False) -> list[str]:
+    def build_command(self, request: RunRequest, *, sandboxed_v2: bool = False,
+                      private_home: Path | None = None) -> list[str]:
         write = request.permission_scope == PermissionScope.WORKSPACE_WRITE
         if write:
             if (request.isolated_worktree is None
@@ -824,7 +845,12 @@ class OpenCodeAdapter(BaseAdapter):
         argv.extend(["--", request.prompt])
         if sandboxed_v2:
             if not is_free_model(request.model) or not request.binary_path:
-                raise ValueError("OpenCode 2.5.1 requires a verified binary and a listed free model")
+                raise ValueError("Sandboxed OpenCode requires a verified binary and a listed free model")
+            if get_platform().os_family == "macos":
+                root = (request.isolated_worktree or request.working_dir).resolve(strict=True)
+                if private_home is None or not request.working_dir.resolve(strict=True).is_relative_to(root):
+                    raise ValueError("Missing private OpenCode home or invalid workspace")
+                return opencode_macos.command(argv[0], argv[1:], private_home, root, write)
             return _sandbox_v2(argv[0], argv[1:], cwd=request.working_dir,
                                worktree=request.isolated_worktree, write=write)
         return argv
@@ -946,58 +972,63 @@ class OpenCodeAdapter(BaseAdapter):
                 fallback_from = selection.previous_model or (selection.pin if selection.pin not in ("default", model)
                                                              else None)
             request = replace(request, model=model)
-        try:
-            argv = self.build_command(replace(request, binary_path=discovery.binary_path),
-                                      sandboxed_v2=bool(capabilities and capabilities.sandboxed_v2))
-        except (OSError, RuntimeError):
-            return deny(ErrorKind.PROCESS_ERROR, "OpenCode sandbox paths unavailable", "isolation", "isolation_required")
-        except ValueError as exc:
-            return deny(ErrorKind.PROCESS_ERROR, str(exc), phase=None)
-        if request.quota_check:
-            request.quota_check(self.probe_quota())
+        with ExitStack() as resources:
+            try:
+                sandboxed = bool(capabilities and capabilities.sandboxed_v2)
+                private_home = None
+                if sandboxed and get_platform().os_family == "macos":
+                    private_home = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="oksoko-oc-")))
+                argv = self.build_command(replace(request, binary_path=discovery.binary_path),
+                                          sandboxed_v2=sandboxed, private_home=private_home)
+            except (OSError, RuntimeError):
+                return deny(ErrorKind.PROCESS_ERROR, "OpenCode sandbox paths unavailable", "isolation", "isolation_required")
+            except ValueError as exc:
+                return deny(ErrorKind.PROCESS_ERROR, str(exc), phase=None)
+            if request.quota_check:
+                request.quota_check(self.probe_quota())
 
-        def verify_context() -> None:
-            remaining_time()
-            if (
-                any(_API_KEY_ENV.fullmatch(key) for key in os.environ)
-                or self._find_binary() != binary
-                or build_sanitized_env(env_overrides=overrides) != env
-                or current_evidence() != evidence
-            ):
-                raise _LaunchDenied("OpenCode executable, configuration, or billing evidence changed before launch")
-            remaining_time()
-
-        def verify_launch() -> None:
-            if self._access_probe is not None:
-                verify_context()
-                current = self._discover(binary, request.working_dir, env, require_free=write,
-                                         free_models=discovery.free_models, attempt_deadline=deadline,
-                                         probe_timeout=min(_MODELS_PROBE_TIMEOUT_SECONDS, remaining_time()))
+            def verify_context() -> None:
                 remaining_time()
-                if current != discovery:
-                    raise _LaunchDenied("OpenCode billing evidence changed before launch")
-            check_billing(discovery)
-            verify_context()
+                if (
+                    any(_API_KEY_ENV.fullmatch(key) for key in os.environ)
+                    or self._find_binary() != binary
+                    or build_sanitized_env(env_overrides=overrides) != env
+                    or current_evidence() != evidence
+                ):
+                    raise _LaunchDenied("OpenCode executable, configuration, or billing evidence changed before launch")
+                remaining_time()
 
-        try:
-            proc, stderr = run_bounded_json(
-                runner, argv,
-                cwd=request.working_dir,
-                timeout_seconds=remaining_time(),
-                read_only=not write,
-                prepared_env=env,
-                on_start=on_start,
-                cancel_event=cancel_event,
-                is_canceled_fn=is_canceled_fn,
-                log_name=request.log_name,
-                stdout_observer=self.stdout_observer(),
-                launch_check=verify_launch,
-                pre_commit_check=verify_context,
-            )
-        except _LaunchDeadlineExpired as exc:
-            return deny(ErrorKind.TIMEOUT, str(exc), phase=None)
-        except _LaunchDenied as exc:
-            return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
+            def verify_launch() -> None:
+                if self._access_probe is not None:
+                    verify_context()
+                    current = self._discover(binary, request.working_dir, env, require_free=write,
+                                             free_models=discovery.free_models, attempt_deadline=deadline,
+                                             probe_timeout=min(_MODELS_PROBE_TIMEOUT_SECONDS, remaining_time()))
+                    remaining_time()
+                    if current != discovery:
+                        raise _LaunchDenied("OpenCode billing evidence changed before launch")
+                check_billing(discovery)
+                verify_context()
+
+            try:
+                proc, stderr = run_bounded_json(
+                    runner, argv,
+                    cwd=request.working_dir,
+                    timeout_seconds=remaining_time(),
+                    read_only=not write,
+                    prepared_env=env,
+                    on_start=on_start,
+                    cancel_event=cancel_event,
+                    is_canceled_fn=is_canceled_fn,
+                    log_name=request.log_name,
+                    stdout_observer=self.stdout_observer(),
+                    launch_check=verify_launch,
+                    pre_commit_check=verify_context,
+                )
+            except _LaunchDeadlineExpired as exc:
+                return deny(ErrorKind.TIMEOUT, str(exc), phase=None)
+            except _LaunchDenied as exc:
+                return deny(ErrorKind.AUTH_REQUIRED, str(exc), "launch_billing")
         result = self.parse_output(proc, stderr_diagnostic=stderr)
         if discovery.free_models:
             metadata = {**result.raw_metadata, "opencode_model": request.model}
