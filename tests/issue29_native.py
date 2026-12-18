@@ -80,7 +80,10 @@ with tempfile.TemporaryDirectory() as directory:
                 print("fixture diagnostic", p.returncode, Endpoint.calls - before,
                       [key for key in ("EPERM", "EACCES", "ENOENT", "denied", "not permitted",
                                        "network", "connect", "GitError", "ConfigError", "plugin",
-                                       "timeout", "invalid", "listen", "ECONNREFUSED", "fetch", "spawn")
+                                       "timeout", "invalid", "listen", "ECONNREFUSED", "fetch", "spawn",
+                                       "spawn git", "spawn rg", "spawn bun", "spawn opencode",
+                                       "spawn /usr/bin", "spawn /bin/", "spawn /private", "spawn /opt",
+                                       "opencode-pty", "ripgrep", "xcrun", "posix_spawn")
                        if key.lower() in p.stderr.lower()], flush=True)
             assert result.ok and 'LOCAL_OK' in result.output_text and Endpoint.calls > before, result.error_message
             assert all(not path.exists() for path in homes)

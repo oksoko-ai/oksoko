@@ -21,7 +21,7 @@ _PROFILE = r"""
 (allow process-fork)
 ; Child images also need the file-map-executable grant below.
 (allow process-exec (literal (param "CLI")) (subpath "/usr/bin") (subpath "/bin")
-  (subpath "/System") (subpath "/usr/lib"))
+  (subpath "/System") (subpath "/usr/lib") (subpath (param "PRIVATE")))
 (allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
@@ -42,7 +42,7 @@ _PROFILE = r"""
   (global-name "com.apple.system.opendirectoryd.libinfo")
   (global-name "com.apple.dnssd.service"))
 ; Provider HTTPS and local communication with the private server.
-(allow network-outbound (remote tcp "*:443") (remote tcp "localhost:*") (remote udp "*:53"))
+(allow network-outbound (remote tcp "*:443") (remote ip "localhost:*"))
 (allow network-bind network-inbound (local ip "localhost:*"))
 """
 _WORK = '(allow file-read* (subpath (param "WORK")))'
