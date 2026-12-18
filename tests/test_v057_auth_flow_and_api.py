@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import http.client
 import json
 import os
@@ -68,7 +69,11 @@ class FakeCLI:
 
 class LocalStateCase(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        native_windows = os.name == "nt"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            dir=os.environ.get("LOCALAPPDATA") if native_windows else None,
+            ignore_cleanup_errors=native_windows,
+        ))).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
         self.enterContext(patch.dict(os.environ, {
@@ -78,8 +83,17 @@ class LocalStateCase(unittest.TestCase):
         }))
         (self.home / "AppData" / "Local").mkdir(parents=True)
         self.worker = FakeAdapter("fixture", quota_snapshot=self.quota(0))
-        paths = resolve_paths(self.root / "state")
+        state_base = self.root / "state"
+        if native_windows:
+            get_platform().ensure_private_directory(state_base)
+        paths = resolve_paths(state_base)
         self.engine = OksokoEngine(paths=paths, registry=AdapterRegistry([self.worker]))
+        if native_windows:
+            self.addCleanup(self.release_engine)
+
+    def release_engine(self):
+        self.engine = None
+        gc.collect()
 
     @staticmethod
     def quota(remaining):

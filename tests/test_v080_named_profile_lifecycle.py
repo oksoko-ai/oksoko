@@ -27,6 +27,7 @@ class NamedProfileLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory(
             dir=os.environ.get("LOCALAPPDATA") if os.name == "nt" else None,
+            ignore_cleanup_errors=os.name == "nt",
         ))).resolve()
         self.home = self.base / "home"
         self.home.mkdir()
@@ -86,6 +87,7 @@ class NamedProfileLifecycleTests(unittest.TestCase):
     def release_engines(self):
         # Engine runtime locks must be released before Windows can remove the state directory.
         self.onboarding = self.engine = None
+        self.fakes = {}
         gc.collect()
 
     def make_root(self, name):
