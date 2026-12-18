@@ -837,7 +837,8 @@ class StateStore:
             for column, definition in columns.items():
                 self._ensure_column(conn, table, column, definition)
 
-    def _backfill_pending_restores(self, conn: sqlite3.Connection) -> None:
+    def _find_pending_restores(self, conn: sqlite3.Connection) -> list[tuple[str, str]]:
+        found: list[tuple[str, str]] = []
         for row in conn.execute(
             """SELECT p.project_id, p.canonical_path, p.directory_identity, l.session_id,
                       l.owner_pid, l.owner_start_id
@@ -860,8 +861,13 @@ class StateStore:
                 # Forget checks the journal and restore history before discarding.
                 continue
             if restore_id is not None:
-                conn.execute("UPDATE projects SET pending_restore_id = ? WHERE project_id = ?",
-                             (restore_id, row["project_id"]))
+                found.append((restore_id, row["project_id"]))
+        return found
+
+    def _backfill_pending_restores(self, conn: sqlite3.Connection) -> None:
+        for restore_id, project_id in self._find_pending_restores(conn):
+            conn.execute("UPDATE projects SET pending_restore_id = ? WHERE project_id = ? AND pending_restore_id IS NULL",
+                         (restore_id, project_id))
 
     def _init_schema(self) -> None:
         conn = self._connect()
@@ -887,15 +893,15 @@ class StateStore:
                         columns.keys() - {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
                         for table, columns in _RESTORE_TRACKING_COLUMNS.items()
                     )
-                    if needs_campaign or needs_restore_tracking or conn.execute(
-                        "SELECT 1 FROM projects WHERE archived_path IS NULL AND pending_restore_id IS NULL LIMIT 1"
-                    ).fetchone():
+                    needs_pending_backfill = (not needs_restore_tracking) and bool(self._find_pending_restores(conn))
+                    if needs_campaign or needs_restore_tracking or needs_pending_backfill:
                         with self.transaction() as tx:
                             if needs_campaign:
                                 ensure_campaign_schema(tx)
                             if needs_restore_tracking:
                                 self._ensure_restore_tracking(tx)
-                            self._backfill_pending_restores(tx)
+                            if needs_restore_tracking or needs_pending_backfill:
+                                self._backfill_pending_restores(tx)
                 return
             # Readers can inspect the pre-migration ledger. Schema 9 archives projects
             # under a synthetic unique path to retain foreign keys and free the checkout.
