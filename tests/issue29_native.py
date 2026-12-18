@@ -26,28 +26,8 @@ with tempfile.TemporaryDirectory() as directory:
     (work / '.git/config').write_text('fixture')
     (work / 'nested').mkdir()
     (work / 'nested/OPENCODE.JSONC').write_text('invalid')
-    failures = []
-    for mode in ('read', 'write'):
-        home = root / mode
-        home.mkdir(mode=0o700)
-        # Run the exact production policy with a system shell, without any SDK path allowance.
-        script = """
-        set -eu
-        /bin/cat public.txt >/dev/null
-        for f in "$1" outside nested/OPENCODE.JSONC .git/config .opencode/plugins/trap.js opencode.json; do
-            if /bin/cat "$f" >/dev/null 2>&1; then exit 10; fi
-            if (echo bad >> "$f") 2>/dev/null; then exit 11; fi
-        done
-        if [ "$2" = write ]; then echo test > result.txt
-        elif (echo test > result.txt) 2>/dev/null; then exit 12; fi
-        """
-        argv = command('/bin/sh', ['-c', script, 'probe', str(secret), mode], home, work, mode == 'write')
-        result = subprocess.run(argv, cwd=work, timeout=30)
-        print('workspace probe', mode, result.returncode, flush=True)
-        failures.append(result.returncode)
-
-    if any(failures):
-        raise RuntimeError('Sandbox checks failed')
+    from issue29_seatbelt_probe import verify_files
+    verify_files(root, work, secret)
 
     from unittest.mock import patch
     from issue29_endpoint import Endpoint, fixture

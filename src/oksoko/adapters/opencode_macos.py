@@ -19,7 +19,9 @@ _PROFILE = r"""
 (version 1)
 (deny default)
 (allow process-fork)
-(allow process-exec (literal (param "CLI")) (subpath "/usr/bin") (subpath "/bin"))
+; Child images also need the file-map-executable grant below.
+(allow process-exec (literal (param "CLI")) (subpath "/usr/bin") (subpath "/bin")
+  (subpath "/System") (subpath "/usr/lib"))
 (allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
