@@ -376,9 +376,15 @@ class GlobalConfig:
     hard_quota_threshold_pct: float | None = None
     fleets: dict[str, list[str]] = field(default_factory=dict)
     opencode_model: str = "default"
+    opencode_binary: str | None = None
 
     def __post_init__(self) -> None:
         validate_model_pin(self.opencode_model)
+        if self.opencode_binary is not None and (
+            not isinstance(self.opencode_binary, str) or "\x00" in self.opencode_binary
+            or not Path(self.opencode_binary).is_absolute()
+        ):
+            raise ValueError("Config field 'opencode_binary' must be an absolute path or null")
         threshold = self.hard_quota_threshold_pct
         if threshold is not None:
             if type(threshold) not in (int, float) or not 0 <= threshold <= 100:
@@ -592,6 +598,7 @@ class GlobalConfig:
             ),
             agy_model=agy_model,
             opencode_model=data.get("opencode_model", defaults.opencode_model),
+            opencode_binary=data.get("opencode_binary", defaults.opencode_binary),
             max_parallel_workers=data.get("max_parallel_workers", defaults.max_parallel_workers),
             max_parallel_workers_per_pool=data.get(
                 "max_parallel_workers_per_pool", defaults.max_parallel_workers_per_pool

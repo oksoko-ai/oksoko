@@ -96,6 +96,7 @@ class AdapterRegistry:
         self._manifests: dict[str, AdapterManifest] = {}
         self._disabled: set[str] = set(disabled_names or set())
         self._operator_disabled: Callable[[], set[str]] = set
+        self._opencode_binary: str | None = None
         self._expected_state_roots: Callable[[], tuple[Path, Path, Path] | None] = lambda: None
         for adapter in adapters or []:
             self.register(adapter, opt_in_approved=opt_in_approved)
@@ -221,12 +222,24 @@ class AdapterRegistry:
         self._disabled.discard(name)
         return existed
 
+    def configure_opencode_binary(self, path: str | None) -> None:
+        self._opencode_binary = path
+        adapter = self.get("opencode")
+        if type(adapter) is OpenCodeAdapter:
+            adapter.binary_override = path
+        elif adapter is None and path is not None:
+            adapter = OpenCodeAdapter()
+            adapter.binary_override = path
+            self.register(adapter)
+
     def discover_optional_clis(self) -> None:
         """Register newly installed built-ins without replacing configured adapters."""
         for kind in OPTIONAL_CLI_ADAPTERS:
             if self.get(kind.name) is not None:
                 continue
             adapter = kind()
+            if kind is OpenCodeAdapter:
+                adapter.binary_override = self._opencode_binary
             if adapter.is_installed():
                 self.register(adapter)
 
@@ -614,6 +627,7 @@ class AdapterRegistry:
 
 def default_registry(
     disabled_names: set[str] | None = None, *, enable_offline_process_adapter: bool = False,
+    opencode_binary: str | None = None,
     local_adapter_configs: dict[str, dict[str, Any]] | None = None,
     free_tier_adapter_configs: dict[str, dict[str, Any]] | None = None,
     api_adapter_configs: dict[str, dict[str, str]] | None = None,
@@ -622,6 +636,7 @@ def default_registry(
         [ClaudeAdapter(), CodexAdapter(), AgyAdapter()],
         disabled_names=disabled_names,
     )
+    registry.configure_opencode_binary(opencode_binary)
     registry.discover_optional_clis()
     for name, kind in API_ADAPTERS.items():
         adapter = kind()

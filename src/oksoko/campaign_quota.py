@@ -56,6 +56,7 @@ def quota_registrations(
             local_adapter_configs=config.local_adapter_configs(),
             free_tier_adapter_configs=config.free_tier_adapter_configs(),
             api_adapter_configs=config.api_adapter_configs(),
+            opencode_binary=config.opencode_binary,
         )
         for descriptor in config.registered_plugins.values():
             registry.register_process_plugin(descriptor, approved=lambda: False)

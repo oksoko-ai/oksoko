@@ -1941,6 +1941,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         adapter = engine.registry.get("opencode")
         if adapter is None:
             adapter = OpenCodeAdapter()
+            adapter.binary_override = load_global_config(engine.paths).opencode_binary
         if isinstance(adapter, OpenCodeAdapter) and adapter.uses_free_model_catalog:
             deadline = time.monotonic() + (12.0 if fresh else 2.0)
             # The cache is keyed to the executable identity (resolved path and file stamp), so an
@@ -1969,11 +1970,13 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         return {
             "pin": pin,
             "pin_available": pin in models,
+            "macos": get_platform().os_family == "macos",
             "free_available": bool(models),
             "free_models": list(models),
         }
 
     def _opencode_models_api(self, engine: OksokoEngine) -> dict[str, Any]:
+        engine.refresh_config()
         if self.command == "GET":
             self._control_body({})
             config = load_global_config(engine.paths)

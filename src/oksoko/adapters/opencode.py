@@ -330,6 +330,15 @@ def _capabilities_from_help(version: str | None, code: int, help_text: str) -> O
             reason="OpenCode run isolation support could not be verified: the output is not `opencode run` help",
         )
     standalone = "--standalone" in options or "global:standalone" in options
+    if (version and version.startswith("2.") and _ISOLATION_OPTION not in options
+            and get_platform().os_family == "macos"):
+        return OpenCodeRunCapabilities(
+            "incompatible", version,
+            f"OpenCode {version} lacks `opencode run --pure`. On macOS, OpenCode 2.x without --pure "
+            "is unsupported. The 2.5.1 sandbox requires Linux Bubblewrap. Set opencode_binary to the "
+            "absolute path of a separate CLI with --pure (verified: 1.19.6). "
+            "--standalone is not treated as an equivalent isolation option.", standalone,
+        )
     if not _REQUIRED_RUN_OPTIONS <= options:
         return OpenCodeRunCapabilities(
             version=version, standalone_listed=standalone,
@@ -463,6 +472,7 @@ class OpenCodeAdapter(BaseAdapter):
         access_probe: Callable[[str, Path, Mapping[str, str]], OpenCodeAccess | None] | None = None,
     ) -> None:
         self._access_probe = access_probe
+        self.binary_override: str | None = None
         self._capability_cache: dict[tuple, tuple[float, OpenCodeRunCapabilities]] = {}
         self._capability_lock = threading.Lock()
 
@@ -530,6 +540,10 @@ class OpenCodeAdapter(BaseAdapter):
         return self._access_probe is None
 
     def _find_binary(self) -> str | None:
+        pinned = self.binary_override
+        if pinned is not None:
+            candidate = Path(pinned)
+            return pinned if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK) else None
         found = super()._find_binary()
         if found:
             return found
@@ -790,8 +804,11 @@ class OpenCodeAdapter(BaseAdapter):
             or "\x00" in request.prompt
         ):
             raise ValueError("Unsupported OpenCode request")
+        binary = request.binary_path or self._find_binary()
+        if not binary and self.binary_override is not None:
+            raise ValueError("Configured OpenCode executable is unavailable")
         argv = [
-            request.binary_path or self._find_binary() or self.binary_name,
+            binary or self.binary_name,
             "run",
             *([] if write else ["--agent", "plan"]),
             "--standalone" if sandboxed_v2 else "--pure",

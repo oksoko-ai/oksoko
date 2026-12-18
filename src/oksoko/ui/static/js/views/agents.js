@@ -405,6 +405,7 @@ function agentCard(ctx, agent, verificationMessages) {
         locale.mode === "expert" && agent.reason && h("small", {class: "muted wrap"}, agent.reason)),
       hasQuota && quotaRing(remaining, ringTone, t(lastReading ? "quotaLastReading" : "quota"))),
     extra,
+    agent.opencode_models?.macos && h("p", {class: "muted"}, t("opencodeMacIsolation")),
     agent.opencode_models && (status !== "missing" || agent.opencode_models.pin !== "default")
       && opencodeModelControl(ctx, agent.opencode_models, error),
     verification, error,

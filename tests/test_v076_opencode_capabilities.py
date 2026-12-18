@@ -73,6 +73,72 @@ def fake_cli(version: str, help_text: str, models: str = FREE + "\n" + OTHER + "
     return run, calls
 
 
+class OpenCodeBinaryTests(unittest.TestCase):
+    def test_macos_diagnostic_preserves_isolation(self):
+        with patch("oksoko.adapters.opencode.get_platform", return_value=Mock(os_family="macos")):
+            for version in ("2.4.6", "2.5.1"):
+                caps = _capabilities_from_help(version, 0, HELP_2X)
+                self.assertFalse(caps.compatible)
+                for label in ("macOS", "Linux Bubblewrap", "opencode_binary", "1.19.6"):
+                    self.assertIn(label, caps.reason)
+            self.assertTrue(_capabilities_from_help("1.19.6", 0, HELP_1X).compatible)
+
+    def test_absolute_pin_survives_config_reload_and_missing_binary(self):
+        from oksoko.config import GlobalConfig, resolve_paths, save_global_config
+        from oksoko.core import OksokoEngine
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        paths = resolve_paths(root / "state")
+        paths.ensure_all()
+        binary = root / "separate cli"
+        binary.touch(mode=0o700)
+        pin = GlobalConfig.from_dict({"opencode_binary": str(binary)})
+        save_global_config(paths, pin)
+        engine = OksokoEngine(paths=paths)
+        adapter = engine.registry.get("opencode")
+        self.assertEqual(adapter._find_binary(), str(binary))
+        with patch("oksoko.adapters.base.BaseAdapter._find_binary", return_value="other-cli"):
+            binary.unlink()
+            engine.registry.discover_optional_clis()
+            self.assertIsNone(adapter._find_binary())
+            with patch(PROBE) as probe:
+                self.assertFalse(adapter.discover().installed)
+                probe.assert_not_called()
+            save_global_config(paths, GlobalConfig())
+            engine.refresh_config()
+            self.assertEqual(adapter._find_binary(), "other-cli")
+            save_global_config(paths, pin)
+            engine.refresh_config()
+            self.assertIsNone(adapter._find_binary())
+
+    def test_panel_fallback_honors_missing_pin_and_reports_macos(self):
+        from oksoko.config import GlobalConfig
+        from oksoko.web import _PanelHandler
+
+        engine = Mock()
+        engine.registry.get.return_value = None
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        config = GlobalConfig(opencode_binary=str(root / "missing"))
+        with (
+            patch("oksoko.web.load_global_config", return_value=config),
+            patch("oksoko.web.get_platform", return_value=Mock(os_family="macos")),
+            patch("oksoko.adapters.base.BaseAdapter._find_binary") as search,
+            patch(PROBE) as probe,
+        ):
+            status = _PanelHandler._opencode_model_status(engine, "default")
+            self.assertTrue(status["macos"])
+            self.assertFalse(status["free_available"])
+            search.assert_not_called()
+            probe.assert_not_called()
+
+    def test_bad_configured_path_is_rejected(self):
+        from oksoko.config import GlobalConfig
+
+        for value in ("", False, 1, "relative/opencode", "/bin/x\x00y"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "opencode_binary"):
+                GlobalConfig.from_dict({"opencode_binary": value})
+
+
 class HelpParsingTests(unittest.TestCase):
     def test_real_25_flags_layout_is_diagnostic_only(self):
         help_text = """DESCRIPTION
@@ -342,7 +408,9 @@ GLOBAL FLAGS
         verify = "oksoko.adapters.opencode.ProcessRunner.verify_readonly_sandbox"
         with patch(verify, side_effect=ValueError("unavailable")):
             self.assertFalse(_capabilities_from_help("2.5.1", 0, help_text).compatible)
-        with patch(verify, return_value="/usr/bin/bwrap"):
+        with patch(verify, return_value="/usr/bin/bwrap"), patch(
+            "oksoko.adapters.opencode.get_platform", return_value=Mock(os_family="linux"),
+        ):
             for version, text in (("2.5.2", help_text), (None, help_text), ("2.5.1", help_text.replace(
                     "--standalone", "--standalone-other")), ("2.5.1", help_text.replace("--model", "--other"))):
                 self.assertFalse(_capabilities_from_help(version, 0, text).compatible)

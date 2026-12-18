@@ -35,6 +35,8 @@ Recommended independent verification evidence: run `oksoko verify-readonly --pat
 
 OpenCode 2.5.1 workers require Linux, trusted system Bubblewrap, usable user namespaces and local sockets. The filesystem sandbox shares the host network, including loopback. Protect local services with authentication. A local model fixture verified the real CLI in read-only and write modes. Live free inference after the provider limit remains unverified. Claude quota was measured in an isolated interactive session. Browser sign-in with a fresh Claude code still needs a field retest. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-from-v075) before opening schema 7 state.
 
+On macOS, Oksoko cannot launch OpenCode 2.x without `--pure`, including 2.4.6 and 2.5.1, because the required Linux Bubblewrap is not available there. Use [`opencode_binary`](docs/ADAPTERS.md) to select a separate OpenCode 1.19.6 executable with `run --pure`.
+
 ## v0.7.5 verification scope
 
 - **Claude quota input.** `oksoko claude-statusline` accepts `utilization` as a fallback for `used_percentage`, timezone-aware ISO 8601 `resets_at` values, and independent window parsing. Naive timestamps, absurd timestamps, and malformed windows are ignored without discarding a valid sibling window.

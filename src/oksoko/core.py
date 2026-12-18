@@ -503,6 +503,7 @@ class OksokoEngine:
             local_adapter_configs=self.config.local_adapter_configs(),
             free_tier_adapter_configs=self.config.free_tier_adapter_configs(),
             api_adapter_configs=self.config.api_adapter_configs(),
+            opencode_binary=self.config.opencode_binary,
         )
         self.registry.bind_operator_policy(lambda: set(load_global_config(self.paths).disabled_adapters))
         self.registry.bind_state_roots(self._expected_state_roots)
@@ -560,6 +561,8 @@ class OksokoEngine:
             if self._config_file_stamp() != self._config_stamp:
                 config, stamp = self._load_config_at_stamp()
                 if self._file_backed_config:
+                    if config.opencode_binary != self._loaded_config.opencode_binary:
+                        self.registry.configure_opencode_binary(config.opencode_binary)
                     if config.adapter_configs != self._loaded_config.adapter_configs:
                         self.registry.refresh_configured_adapters(self._loaded_config, config)
                     self._loaded_config = config
