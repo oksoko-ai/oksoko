@@ -75,7 +75,6 @@ from oksoko.git_utils import (
     discard_unstarted_worktree,
     excluded_delivery_paths,
     git_checkout_root,
-    has_pending_restore,
     read_verified_patch_preview,
     inspect_git,
     project_file_snapshot,
@@ -1308,12 +1307,16 @@ class OksokoEngine:
                    "applied_files": receipt["applied_files"]}
         if metadata:
             payload.update(metadata, manifest_sha256=metadata["approval_sha256"])
+        restore_id = receipt.get("restore_id")
+        legacy_payload = redact_data(payload, text_limit=MAX_PERSISTED_TEXT_CHARS)
+        if restore_id is not None:
+            payload["restore_id"] = restore_id
         safe_payload = redact_data(payload, text_limit=MAX_PERSISTED_TEXT_CHARS)
         with self.store.transaction() as tx:
             self.store._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
                                           require_exclusive=True)
             rows = tx.execute(
-                """SELECT payload_json FROM events
+                """SELECT event_id, payload_json FROM events
                    WHERE project_id = ? AND task_id = ? AND event_type = 'deliverable.applied'""",
                 (session.project_id, task_id),
             )
@@ -1323,6 +1326,11 @@ class OksokoEngine:
                 except json.JSONDecodeError:
                     previous = {}
                 if previous == safe_payload:
+                    return True
+                if committed and restore_id is not None and previous == legacy_payload:
+                    # The committed journal verifies the older receipt's exact restore ID.
+                    tx.execute("UPDATE events SET payload_json = ? WHERE event_id = ?",
+                               (json.dumps(safe_payload), row["event_id"]))
                     return True
                 previous = previous if isinstance(previous, dict) else {}
                 if (previous.get("manifest_sha256") in (None, payload["manifest_sha256"])
@@ -1539,6 +1547,7 @@ class OksokoEngine:
                     write_receipt=partial(self._write_delivery_receipt, session),
                     pending_id=partial(self.store.pending_restore_id, project.project_id),
                     set_pending_id=partial(self.store.set_pending_restore, session),
+                    verified_receipt=partial(self.store.verified_restore_receipt, project.project_id),
                 ),
                 **inclusion_options,
             )
@@ -1596,14 +1605,6 @@ class OksokoEngine:
         def external_blockers(project_id: str, path: Path) -> list[str]:
             if self.paths.is_conversation_workspace(path):
                 raise StoreError("Internal conversation workspaces cannot be forgotten.")
-            # Admission and the store transaction prevent a new managed apply from starting here.
-            try:
-                pending_restore = has_pending_restore(path)
-            except (GitError, OSError, UnsafePathError, RuntimeError) as exc:
-                raise StoreError("Cannot verify restore journal state before forgetting this project.") from exc
-            if pending_restore:
-                raise StoreError("An interrupted restore is pending. Complete it with deliverables apply "
-                                 "from the original project before forgetting it.")
             blockers = []
             for database, table, statuses, label in (
                 (self.paths.data_dir / "conversations" / "history.db", "panel_work", work_pending, "work_job"),

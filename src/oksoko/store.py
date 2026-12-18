@@ -27,6 +27,7 @@ from typing import Any, Callable, Iterator
 
 from oksoko.attempt_spool import RecoveredSpool
 from oksoko.campaign_schema import ensure_campaign_schema, has_campaign_schema
+from oksoko.git_utils import GitError, active_restore_id, inspect_restore_journals
 from oksoko.models import (
     MAX_SQLITE_INTEGER,
     CheckpointRecord,
@@ -822,6 +823,32 @@ class StateStore:
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
+    def _backfill_pending_restores(self, conn: sqlite3.Connection) -> None:
+        for row in conn.execute(
+            """SELECT p.project_id, p.canonical_path, p.directory_identity, l.session_id,
+                      l.owner_pid, l.owner_start_id
+               FROM projects p LEFT JOIN leases l ON l.project_id = p.project_id AND l.active = 1
+               WHERE p.archived_path IS NULL AND p.pending_restore_id IS NULL
+                 AND (l.project_id IS NULL OR l.provider = 'deliverable-restore')"""
+        ).fetchall():
+            if row["session_id"] is not None and not self._external_job_runner_gone(
+                row["owner_pid"], row["owner_start_id"],
+            ):
+                continue
+            path = Path(row["canonical_path"])
+            try:
+                identity = self._directory_identity(path)
+                if identity is None or row["directory_identity"] not in (None, identity):
+                    continue
+                restore_id = active_restore_id(path, row["project_id"])
+            except (GitError, OSError, UnsafePathError, RuntimeError):
+                # Keep startup available when a checkout cannot be inspected.
+                # Forget checks the journal and restore history before discarding.
+                continue
+            if restore_id is not None:
+                conn.execute("UPDATE projects SET pending_restore_id = ? WHERE project_id = ?",
+                             (restore_id, row["project_id"]))
+
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
@@ -841,12 +868,18 @@ class StateStore:
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
-                    if (not has_campaign_schema(conn)
-                            or not any(row["name"] == "pending_restore_id"
-                                       for row in conn.execute("PRAGMA table_info(projects)"))):
+                    needs_campaign = not has_campaign_schema(conn)
+                    needs_pending_column = not any(row["name"] == "pending_restore_id"
+                                                   for row in conn.execute("PRAGMA table_info(projects)"))
+                    if needs_campaign or needs_pending_column or conn.execute(
+                        "SELECT 1 FROM projects WHERE archived_path IS NULL AND pending_restore_id IS NULL LIMIT 1"
+                    ).fetchone():
                         with self.transaction() as tx:
-                            ensure_campaign_schema(tx)
-                            self._ensure_column(tx, "projects", "pending_restore_id", "TEXT")
+                            if needs_campaign:
+                                ensure_campaign_schema(tx)
+                            if needs_pending_column:
+                                self._ensure_column(tx, "projects", "pending_restore_id", "TEXT")
+                            self._backfill_pending_restores(tx)
                 return
             # Readers can inspect the pre-migration ledger. Schema 9 archives projects
             # under a synthetic unique path to retain foreign keys and free the checkout.
@@ -877,6 +910,7 @@ class StateStore:
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     ensure_campaign_schema(conn)
                     self._ensure_column(conn, "projects", "pending_restore_id", "TEXT")
+                    self._backfill_pending_restores(conn)
                     conn.commit()
                     return
                 for statement in SCHEMA_SQL.split(";"):
@@ -947,6 +981,7 @@ class StateStore:
                     # Preserve tombstones from v0.6.9's variant of schema 8.
                     conn.execute("""UPDATE projects SET archived_path = canonical_path,
                                  canonical_path = 'archived:' || project_id WHERE forgotten_at IS NOT NULL""")
+                self._backfill_pending_restores(conn)
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
                 conn.commit()
             except Exception:
@@ -1677,6 +1712,32 @@ class StateStore:
         with closing(self._connect()) as conn:
             return self._require_active_project_tx(conn, project_id)["pending_restore_id"]
 
+    def pending_restore_ids(self) -> set[str]:
+        with self.read_transaction() as conn:
+            if not any(row["name"] == "pending_restore_id" for row in conn.execute("PRAGMA table_info(projects)")):
+                return set()
+            return {row[0] for row in conn.execute(
+                "SELECT pending_restore_id FROM projects WHERE pending_restore_id IS NOT NULL"
+            )}
+
+    def verified_restore_receipt(self, project_id: str, restore_id: str) -> tuple[str, str, list[str]] | None:
+        with closing(self._connect()) as conn:
+            for row in conn.execute(
+                """SELECT e.* FROM events e JOIN sessions s
+                   ON s.session_id = e.session_id AND s.project_id = e.project_id
+                   WHERE e.project_id = ? AND e.event_type = 'deliverable.applied'
+                     AND e.actor = 'oksoko.user' AND s.provider = 'deliverable-restore'""", (project_id,),
+            ):
+                payload = self._event_from_row(row)["payload"]
+                if not isinstance(payload, dict) or payload.get("restore_id") != restore_id:
+                    continue
+                task_id, files = row["task_id"], payload.get("applied_files")
+                digest = delivery_manifest_digest(payload)
+                if (task_id and payload.get("task_id") == task_id and digest
+                        and isinstance(files, list) and all(isinstance(path, str) for path in files)):
+                    return task_id, digest, files
+        return None
+
     def set_pending_restore(
         self, session: SessionRecord, expected: str | None, restore_id: str | None,
     ) -> None:
@@ -1772,13 +1833,32 @@ class StateStore:
             result = {"project_id": project_id, "canonical_path": str(path)}
             if self._is_forgotten(row):
                 return {"status": "forgotten", **result, "discarded_deliverables": []}
+            pending_error = ("An interrupted restore is pending. Complete it with deliverables apply "
+                             "from the original project before forgetting it.")
             if row["pending_restore_id"] is not None:
-                raise StoreError("An interrupted restore is pending. Complete it with deliverables apply "
-                                 "from the original project before forgetting it.")
+                raise StoreError(pending_error)
+            # The state transaction excludes new managed Apply sessions while we inspect the checkout.
+            try:
+                checkout_verified, journals = inspect_restore_journals(path)
+                identity = self._directory_identity(path)
+                checkout_verified = checkout_verified and identity is not None and row["directory_identity"] in (
+                    None, identity,
+                )
+            except (GitError, OSError, UnsafePathError, RuntimeError) as exc:
+                raise StoreError("Cannot verify restore journal state before forgetting this project.") from exc
+            if journals:
+                raise StoreError(pending_error)
             blockers = self._forget_activity_blockers(tx, project_id) + external_blockers(project_id, path)
             if blockers:
                 return {"status": "blocked", **result, "blockers": blockers}
             deliveries = unresolved_deliveries(tx, project_id)
+            if discard_deliverables and deliveries and not checkout_verified and tx.execute(
+                """SELECT 1 FROM sessions WHERE project_id = ? AND provider = 'deliverable-restore'
+                   UNION ALL
+                   SELECT 1 FROM leases WHERE project_id = ? AND provider = 'deliverable-restore'
+                   LIMIT 1""", (project_id, project_id),
+            ).fetchone():
+                raise StoreError(pending_error)
             if any(item["manifest_sha256"] is None for item in deliveries):
                 return {"status": "blocked", **result, "blockers": ["unverified_deliverable"],
                         "unresolved_deliverables": deliveries}

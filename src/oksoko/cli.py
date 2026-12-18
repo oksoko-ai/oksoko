@@ -1241,7 +1241,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 raise ValueError("Removing restore backups requires --confirm")
             from oksoko.git_utils import restore_backups
 
-            backups = restore_backups(args.root, remove=args.remove)
+            def pending_ids() -> set[str]:
+                if engine is not None:
+                    return engine.store.pending_restore_ids()
+                db_path = resolve_paths().db_file
+                if not os.path.lexists(db_path):
+                    return set()
+                return StateStore(db_path, read_only=True).pending_restore_ids()
+
+            backups = restore_backups(args.root, remove=args.remove, pending_ids=pending_ids)
             _print_output({"backups": [{"name": name, "size_bytes": size}
                                         for name, size in backups.items()]}, args.json)
             return 0

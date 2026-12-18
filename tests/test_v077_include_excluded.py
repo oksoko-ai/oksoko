@@ -242,8 +242,10 @@ class IncludedDeliveryTests(unittest.TestCase):
         journal = self.interrupt_receipt(plain, bundle)
         self.apply(included, included_bundle, preview, "cache.ignored")
         self.assertFalse(journal.exists())
-        self.assertEqual(self.receipt(plain), {"task_id": plain, "manifest_sha256": bundle.manifest_sha256,
-                                               "applied_files": ["a.txt"]})
+        receipt = self.receipt(plain)
+        self.assertRegex(receipt.pop("restore_id"), r"^[0-9a-f]{32}$")
+        self.assertEqual(receipt, {"task_id": plain, "manifest_sha256": bundle.manifest_sha256,
+                                   "applied_files": ["a.txt"]})
         self.assertEqual(self.receipt(included)["approval_sha256"], preview["approval_sha256"])
 
     def test_recovery_verifies_existing_receipt_after_retirement_interruption(self):

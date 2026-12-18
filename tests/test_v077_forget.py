@@ -273,7 +273,45 @@ class ForgetTests(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue())["status"], "forgotten")
         self.assertEqual(self.store.list_events(event_type="deliverable.discarded"), [])
 
-    def test_retired_restore_blocks_forget_until_pending_record_is_cleared(self):
+    def test_legacy_interrupted_restore_blocks_cli_forget_when_moved_before_migration(self):
+        checkout, bundle, apply = self.restore_fixture()
+        self.interrupt_restore_receipt(apply)
+        plan_path = git_utils._restore_state_path(checkout) / "active" / "plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        del plan["restore_id"]
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE projects DROP COLUMN pending_restore_id")
+            db.execute("ALTER TABLE projects DROP COLUMN archived_path")
+            db.execute("DROP TABLE project_activities")
+            db.execute("PRAGMA user_version = 8")
+        moved = checkout.rename(checkout.with_name("moved-checkout"))
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+
+        args = ["forget", self.project_id, "--confirm", "--discard-deliverables", "--json"]
+        for recreate_path in (False, True):
+            with self.subTest(recreate_path=recreate_path):
+                if recreate_path:
+                    self.project.mkdir(parents=True)
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+                    self.assertEqual(main(args, engine=self.engine), 1)
+                self.assertIn("Complete it with deliverables apply", stderr.getvalue())
+        self.assertIsNotNone(self.store.get_project(self.project_id))
+        self.assertFalse(self.store.delivery_discarded(self.project_id, "worker", bundle.manifest_sha256))
+        self.project.rmdir()
+        checkout.rmdir()
+        moved.rename(checkout)
+
+        # Reopening an existing schema 9 backfills the reachable legacy journal.
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+        restore_id = self.store.pending_restore_id(self.project_id)
+        self.assertRegex(restore_id, r"^[0-9a-f]{32}$")
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_restore_is_cleared_before_a_backup_becomes_removable(self):
         checkout, _, apply = self.restore_fixture()
         set_pending = self.store.set_pending_restore
 
@@ -285,14 +323,62 @@ class ForgetTests(unittest.TestCase):
         with patch.object(self.store, "set_pending_restore", side_effect=interrupt_clear):
             with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted pending record clear"):
                 apply()
-        self.assertFalse(git_utils.has_pending_restore(checkout))
+        restore_id = self.store.pending_restore_id(self.project_id)
+        self.assertIsNotNone(restore_id)
+        self.assertTrue(git_utils.has_pending_restore(checkout))
+        self.assertEqual(git_utils.restore_backups(checkout), {})
         self.assertFalse(self.store.get_lease(self.project_id).active)
         self.assertEqual(len(self.store.list_events(event_type="deliverable.applied")), 1)
         with self.assertRaisesRegex(StoreError, "Complete it with deliverables apply"):
             self.forget(discard_deliverables=True)
         self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        backup = f"committed-{restore_id}"
+        self.assertIn(backup, git_utils.restore_backups(checkout))
+        args = ["restore-backups", "--root", str(checkout), "--remove", backup, "--confirm", "--json"]
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(args, engine=self.engine), 0, stderr.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())["backups"], [])
         self.assertEqual(len(self.store.list_events(event_type="deliverable.applied")), 1)
         self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_removed_backup_recovers_interrupted_retirement_from_verified_receipt(self):
+        checkout, bundle, apply = self.restore_fixture()
+
+        def interrupt_legacy_retirement(journal, application, pending_id, **kwargs):
+            git_utils._retire_restore(journal, pending_id)
+            raise sqlite3.OperationalError("interrupted after legacy retirement rename")
+
+        with patch.object(git_utils, "_finish_restore", side_effect=interrupt_legacy_retirement):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted after legacy retirement"):
+                apply()
+        restore_id = self.store.pending_restore_id(self.project_id)
+        backup = f"committed-{restore_id}"
+        self.assertIn(backup, git_utils.restore_backups(checkout))
+        args = ["restore-backups", "--root", str(checkout), "--remove", backup, "--confirm", "--json"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(args), 1, stderr.getvalue())
+        self.assertIn("Selected backup has a pending restore", stderr.getvalue())
+        self.assertIn(backup, git_utils.restore_backups(checkout))
+        # Simulate removal by the old command, before it consulted SQLite.
+        self.assertEqual(git_utils.restore_backups(checkout, remove=[backup]), {})
+
+        # A receipt for the same delivery cannot clear a different pending restore.
+        other_id = "0" * 32
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET pending_restore_id = ? WHERE project_id = ?", (other_id, self.project_id))
+        with self.assertRaisesRegex(git_utils.GitError, "Pending restore journal is unavailable"):
+            apply()
+        self.assertEqual(self.store.pending_restore_id(self.project_id), other_id)
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET pending_restore_id = ? WHERE project_id = ?", (restore_id, self.project_id))
+
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        event, = self.store.list_events(event_type="deliverable.applied")
+        self.assertEqual(event["payload"]["manifest_sha256"], bundle.manifest_sha256)
+        self.assertEqual(event["payload"]["restore_id"], restore_id)
+        self.assertEqual(self.forget(discard_deliverables=True)["status"], "forgotten")
 
     def test_legacy_subfolder_and_derived_turns_stay_out_after_root_change(self):
         work = self.work()

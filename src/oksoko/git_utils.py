@@ -79,6 +79,7 @@ class RestoreApplication:
     write_receipt: Callable[[dict[str, Any], bool], bool] | None = None
     pending_id: Callable[[], str | None] | None = None
     set_pending_id: Callable[[str | None, str | None], None] | None = None
+    verified_receipt: Callable[[str], tuple[str, str, list[str]] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -1426,22 +1427,26 @@ def _retire_restore(journal: Path, restore_id: str | None = None) -> Path | None
 
 
 def _finish_restore(
-    journal: Path, application: RestoreApplication | None, restore_id: str | None, *, retired: bool = False,
+    journal: Path, application: RestoreApplication | None, pending_id: str | None,
+    *, restore_id: str | None = None, committed: bool = False, retired: bool = False,
 ) -> None:
+    if committed and pending_id is not None:
+        # The receipt is durable. Clear the ledger before publishing a removable backup.
+        application.set_pending_id(pending_id, None)
     if retired:
         # The previous process may have stopped before syncing the retirement rename.
         _sync_dir(journal.parent)
         garbage = journal if journal.name.startswith("retired-") else None
     else:
-        garbage = _retire_restore(journal, restore_id)
-    if restore_id is not None:
-        application.set_pending_id(restore_id, None)
+        garbage = _retire_restore(journal, restore_id if committed else pending_id)
+    if not committed and pending_id is not None:
+        application.set_pending_id(pending_id, None)
     if garbage is not None:
         _rmtree_readonly(garbage)
 
 
 def _restore_receipt(
-    application: RestoreApplication | None, receipt: object, *, committed: bool,
+    application: RestoreApplication | None, receipt: object, *, committed: bool, restore_id: str | None = None,
 ) -> tuple[str, str, list[str], bool]:
     """Validate and dispatch a receipt according to the interrupted restore's metadata."""
     if (not isinstance(receipt, dict) or application is None
@@ -1484,7 +1489,7 @@ def _restore_receipt(
         approval = metadata["approval_sha256"]
 
     if application.write_receipt is not None:
-        exists = application.write_receipt(receipt, committed)
+        exists = application.write_receipt(dict(receipt, restore_id=restore_id) if restore_id else receipt, committed)
         if committed and not exists:
             raise GitError("Committed restore receipt was not recorded or verified")
     elif application.check_or_record is not None:
@@ -1492,6 +1497,26 @@ def _restore_receipt(
     else:
         raise GitError("Restore receipt writer is unavailable")
     return task, approval, paths, exists
+
+
+def _read_restore_plan(journal: Path) -> tuple[dict[str, Any], str]:
+    descriptor = get_platform().open_nofollow(journal / "plan.json", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(descriptor, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise GitError("Unsafe restore journal plan")
+        raw = source.read()
+    try:
+        plan = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise GitError("Invalid restore journal plan") from exc
+    if not isinstance(plan, dict):
+        raise GitError("Invalid restore journal plan")
+    # Legacy journals predate restore IDs. Their durable plan identifies the same
+    # transaction both at migration time and when Apply opens it again.
+    restore_id = plan["restore_id"] if "restore_id" in plan else hashlib.sha256(raw).hexdigest()[:32]
+    if not isinstance(restore_id, str) or re.fullmatch(r"[0-9a-f]{32}", restore_id) is None:
+        raise GitError("Invalid restore journal identifier")
+    return plan, restore_id
 
 
 def _recover_restore(
@@ -1522,19 +1547,14 @@ def _recover_restore(
         if not stat.S_ISREG(marker.st_mode) or marker.st_size:
             raise GitError("Invalid restore commit marker")
         committed = True
-    plan_path = journal / "plan.json"
     try:
-        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan, restore_id = _read_restore_plan(journal)
     except FileNotFoundError:
         if not retired and pending_id is None and not committed:
             _retire_restore(journal)
             return None
         raise GitError("Cannot verify the restore journal plan")
-    if not isinstance(plan, dict):
-        raise GitError("Invalid restore journal plan")
-    restore_id = plan.get("restore_id")
     if ((pending_id is not None and restore_id != pending_id)
-            or (committed and restore_id is not None and restore_id != pending_id)
             or (retired and journal.name.startswith("committed-") and not committed)):
         raise GitError("Cannot verify the pending restore journal")
     receipt = plan.get("application")
@@ -1548,9 +1568,10 @@ def _recover_restore(
     elif committed and receipt is not None:
         # Establish durability even if the original commit marker sync failed.
         _sync_dir(journal)
-        task, approval, paths, _ = _restore_receipt(application, receipt, committed=True)
+        task, approval, paths, _ = _restore_receipt(application, receipt, committed=True, restore_id=restore_id)
         recovered = task, approval, paths
-    _finish_restore(journal, application, pending_id, retired=retired)
+    _finish_restore(journal, application, pending_id, restore_id=restore_id if receipt is not None else None,
+                    committed=committed, retired=retired)
     return recovered
 
 
@@ -2012,7 +2033,10 @@ def _restore_state_lock(state: Path, *, create: bool = True) -> Iterator[None]:
         yield
 
 
-def restore_backups(target_root: Path, *, remove: Iterable[str] = ()) -> dict[str, int]:
+def restore_backups(
+    target_root: Path, *, remove: Iterable[str] = (),
+    pending_ids: Callable[[], set[str]] | None = None,
+) -> dict[str, int]:
     """List completed backup sizes and remove only explicitly selected archives."""
     root = target_root.resolve(strict=True)
     if git_checkout_root(root) != root:
@@ -2048,6 +2072,10 @@ def restore_backups(target_root: Path, *, remove: Iterable[str] = ()) -> dict[st
                         continue
         if selected - archives.keys():
             raise GitError("Selected restore backup is unavailable")
+        if selected and pending_ids is not None and any(
+            f"committed-{restore_id}" in selected for restore_id in pending_ids()
+        ):
+            raise GitError("Selected backup has a pending restore. Complete it with deliverables apply first.")
         for name in sorted(selected):
             path = archives.pop(name)
             _rmtree_readonly(path)
@@ -2064,8 +2092,8 @@ def _is_restore_downgrade_marker(path: Path) -> bool:
         return stat.S_ISREG(os.fstat(marker.fileno()).st_mode) and marker.read(info.st_size + 1) == _RESTORE_DOWNGRADE_MARKER
 
 
-def has_pending_restore(project_path: Path) -> bool:
-    """Check the checkout's restore locations without taking the restore lock or changing files."""
+def inspect_restore_journals(project_path: Path) -> tuple[bool, list[Path]]:
+    """Return whether the checkout is verifiable and list its active journal paths."""
     lstat = get_platform().lstat
     for directory in (project_path, *project_path.parents):
         try:
@@ -2086,8 +2114,9 @@ def has_pending_restore(project_path: Path) -> bool:
             raise GitError("Cannot verify the Git checkout")
         break
     else:
-        return False
+        return False, []
 
+    journals = []
     legacy = root / _RESTORE_STATE
     for location in (state, legacy):
         try:
@@ -2102,8 +2131,27 @@ def has_pending_restore(project_path: Path) -> bool:
             lstat(location / "active")
         except FileNotFoundError:
             continue
-        return True
-    return False
+        journals.append(location / "active")
+    return top.returncode == 0 and project_path.is_dir(), journals
+
+
+def has_pending_restore(project_path: Path) -> bool:
+    """Check for an active journal without taking the restore lock or changing files."""
+    return bool(inspect_restore_journals(project_path)[1])
+
+
+def active_restore_id(project_path: Path, project_id: str) -> str | None:
+    _, journals = inspect_restore_journals(project_path)
+    if len(journals) != 1:
+        return None
+    journal = journals[0]
+    if not stat.S_ISDIR(get_platform().lstat(journal).st_mode):
+        raise GitError("Unsafe restore journal directory")
+    plan, restore_id = _read_restore_plan(journal)
+    receipt = plan.get("application")
+    if isinstance(receipt, dict) and receipt.get("project_id") == project_id:
+        return restore_id
+    return None
 
 
 @contextmanager
@@ -2183,9 +2231,19 @@ def restore_deliverable(
             if include is None:
                 *_, already_applied = _restore_receipt(application, receipt, committed=False)
         if expected_manifest_sha256 is not None:
-            recovered = _recover_restore(root, state, application)
-            if legacy_journal:
-                recovered = _recover_restore(root, legacy, application) or recovered
+            recovered = None
+            if (application is not None and application.pending_id is not None
+                    and application.verified_receipt is not None
+                    and not os.path.lexists(state / "active")
+                    and not os.path.lexists(legacy / "active")
+                    and (pending_id := application.pending_id()) is not None):
+                recovered = application.verified_receipt(pending_id)
+                if recovered is not None:
+                    application.set_pending_id(pending_id, None)
+            if recovered is None:
+                recovered = _recover_restore(root, state, application)
+                if legacy_journal:
+                    recovered = _recover_restore(root, legacy, application) or recovered
             if application is not None:
                 if application.pending_id is not None and application.pending_id() is not None:
                     raise GitError("Pending restore journal is unavailable. Recover it from the original checkout.")
@@ -2266,8 +2324,8 @@ def restore_deliverable(
             raise
         if receipt is not None:
             # Keep the committed journal until the fenced receipt is durable.
-            _restore_receipt(application, receipt, committed=True)
-        _finish_restore(journal, application, restore_id)
+            _restore_receipt(application, receipt, committed=True, restore_id=restore_id)
+        _finish_restore(journal, application, restore_id, restore_id=restore_id, committed=True)
     return applied_files
 
 
