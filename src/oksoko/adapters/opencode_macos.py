@@ -7,7 +7,7 @@ _PROFILE = r"""
 (version 1)
 (deny default)
 (allow process-exec process-fork)
-(allow signal (target self))
+(allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
 (allow file-read* file-map-executable
@@ -29,7 +29,8 @@ _PROFILE = r"""
 _WORK = '(allow file-read* (subpath (param "WORK")))'
 _WRITE = '(allow file-write* (subpath (param "WORK")))'
 _EXCLUDE = r"""
-(deny file-read-data file-write* (regex #"/([.]?opencode([.]jsonc?)?|[.]git)(/|$)"))
+(deny file-read-data file-write* (require-all (subpath (param "WORK"))
+  (regex #"/([.]opencode|opencode[.]jsonc?|[.]git)(/|$)")))
 """
 
 
