@@ -196,9 +196,12 @@ class ForgetTests(unittest.TestCase):
                       "commit", "-qm", "Fixture"]):
             result = git_utils._run_git(args, checkout, isolated_config=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-        task_id = "worker"
+        bundle, apply = self.restore_delivery("worker", self.file.name)
+        return checkout, bundle, apply
+
+    def restore_delivery(self, task_id, filename):
         handle = git_utils.create_isolated_worktree(self.project, self.root / "workers", task_id)
-        (handle.effective_working_dir / self.file.name).write_text("Restored file.", encoding="utf-8")
+        (handle.effective_working_dir / filename).write_text("Restored file.", encoding="utf-8")
         bundle = git_utils.capture_worktree_deliverable(
             handle, self.paths.delivery_location(self.project_id), task_id,
         )
@@ -208,7 +211,7 @@ class ForgetTests(unittest.TestCase):
                 self.project, task_id, confirm=True, expected_manifest_sha256=bundle.manifest_sha256,
             )
 
-        return checkout, bundle, apply
+        return bundle, apply
 
     def interrupt_restore_receipt(self, apply):
         append = self.store.append_event
@@ -492,6 +495,48 @@ class ForgetTests(unittest.TestCase):
         self.assertIsNone(self.store.pending_restore_id(self.project_id))
         checkout.rename(checkout.with_name("moved-checkout"))
         self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_missing_journal_rejects_unrelated_legacy_receipt_without_pending_metadata(self):
+        checkout, _, apply_first = self.restore_fixture()
+        _, apply_second = self.restore_delivery("second-worker", "second.txt")
+        self.assertEqual(apply_first()["applied_files"], ["demo/project.txt"])
+        self.make_legacy_receipt()
+        self.interrupt_restore_receipt(apply_second)
+        restore_id = self.store.pending_restore_id(self.project_id)
+        self.assertIsNotNone(restore_id)
+        shutil.rmtree(git_utils._restore_state_path(checkout) / "active")
+        self.drop_restore_tracking_columns()
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+
+        original_receipt, = self.store.list_events(event_type="deliverable.applied")
+        self.assertEqual(original_receipt["task_id"], "worker")
+        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
+        self.assertFalse(git_utils.has_pending_restore(checkout))
+        with self.assertRaises(git_utils.GitError) as error:
+            apply_second()
+        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
+        self.assertIn("Pending restore journal is unavailable", str(error.exception))
+        self.assertEqual(self.store.list_events(event_type="deliverable.applied"), [original_receipt])
+
+    def test_forget_after_later_restore_retires_earlier_legacy_receipt(self):
+        checkout, _, apply_first = self.restore_fixture()
+        _, apply_second = self.restore_delivery("second-worker", "second.txt")
+        self.assertEqual(apply_first()["applied_files"], ["demo/project.txt"])
+        self.make_legacy_receipt()
+        self.drop_restore_tracking_columns()
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+
+        self.assertEqual(apply_second()["applied_files"], ["demo/second.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        self.assertFalse(git_utils.has_pending_restore(checkout))
+        checkout.rename(checkout.with_name("moved-checkout"))
+        self.assertEqual(self.forget()["status"], "forgotten")
+        with self.store.read_transaction() as db:
+            retired = dict(db.execute(
+                "SELECT task_id, restore_retired FROM events WHERE project_id = ? AND event_type = 'deliverable.applied'",
+                (self.project_id,),
+            ))
+        self.assertEqual(retired, {"worker": 1, "second-worker": 1})
 
     def test_removed_backup_recovers_interrupted_retirement_from_verified_receipt(self):
         checkout, bundle, apply = self.restore_fixture()

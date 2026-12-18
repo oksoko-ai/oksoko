@@ -79,7 +79,7 @@ class RestoreApplication:
     write_receipt: Callable[[dict[str, Any], bool], bool] | None = None
     pending_id: Callable[[], str | None] | None = None
     set_pending_id: Callable[..., None] | None = None
-    verified_receipt: Callable[[str], tuple[str, str, list[str]] | None] | None = None
+    verified_receipt: Callable[[str, tuple[str, str]], tuple[str, str, list[str]] | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -2244,9 +2244,13 @@ def restore_deliverable(
                     and not os.path.lexists(state / "active")
                     and not os.path.lexists(legacy / "active")
                     and (pending_id := application.pending_id()) is not None):
-                recovered = application.verified_receipt(pending_id)
+                expected_delivery = (task_id, expected_include_sha256 or digest)
+                recovered = application.verified_receipt(pending_id, expected_delivery)
                 if recovered is not None:
-                    application.set_pending_id(pending_id, None, committed=True, allow_legacy_receipt=True)
+                    application.set_pending_id(
+                        pending_id, None, committed=True, allow_legacy_receipt=True,
+                        expected_delivery=expected_delivery,
+                    )
             if application is not None:
                 if application.pending_id is not None and application.pending_id() is not None:
                     raise GitError("Pending restore journal is unavailable. Recover it from the original checkout.")

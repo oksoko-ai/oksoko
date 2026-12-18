@@ -1737,15 +1737,18 @@ class StateStore:
                 "SELECT pending_restore_id FROM projects WHERE pending_restore_id IS NOT NULL"
             )}
 
-    def verified_restore_receipt(self, session: SessionRecord, restore_id: str) -> tuple[str, str, list[str]] | None:
+    def verified_restore_receipt(
+        self, session: SessionRecord, restore_id: str, expected_delivery: tuple[str, str],
+    ) -> tuple[str, str, list[str]] | None:
         with closing(self._connect()) as conn:
-            match = self._verified_restore_receipt(conn, session, restore_id, allow_legacy=True)
-            return match[1] if match else None
+            return self._verified_restore_receipt(
+                conn, session, restore_id, allow_legacy=True, expected_delivery=expected_delivery,
+            )
 
     def _verified_restore_receipt(
         self, conn: sqlite3.Connection, session: SessionRecord, restore_id: str,
-        *, allow_legacy: bool,
-    ) -> tuple[sqlite3.Row, tuple[str, str, list[str]]] | None:
+        *, allow_legacy: bool, expected_delivery: tuple[str, str] | None,
+    ) -> tuple[str, str, list[str]] | None:
         project_id = session.project_id
         pending = self._require_active_project_tx(conn, project_id)
         if pending["pending_restore_id"] != restore_id:
@@ -1781,7 +1784,7 @@ class StateStore:
                 continue
             receipt_id = payload.get("restore_id")
             if receipt_id == restore_id:
-                return row, (task_id, digest, files)
+                return task_id, digest, files
             if not allow_legacy or receipt_id is not None or row["restore_retired"] or legacy is not None:
                 continue
             if has_pending_metadata:
@@ -1790,22 +1793,25 @@ class StateStore:
             else:
                 created_at = parse_iso(row["created_at"])
                 started_at = parse_iso(first_unretired["created_at"]) if first_unretired else None
-                matches = (created_at is not None and started_at is not None and created_at >= started_at
+                matches = ((task_id, digest) == expected_delivery
+                           and created_at is not None and started_at is not None and created_at >= started_at
                            and row["fencing_token"] >= first_unretired["fencing_token"])
             if matches:
-                legacy = row, (task_id, digest, files)
+                legacy = task_id, digest, files
         return legacy
 
     def set_pending_restore(
         self, session: SessionRecord, expected: str | None, restore_id: str | None,
         *, receipt: dict[str, Any] | None = None, committed: bool = False, allow_legacy_receipt: bool = False,
+        expected_delivery: tuple[str, str] | None = None,
     ) -> None:
         with self.transaction() as tx:
             self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
                                     require_exclusive=True)
-            match = None
             if committed and expected is not None:
-                match = self._verified_restore_receipt(tx, session, expected, allow_legacy=allow_legacy_receipt)
+                match = self._verified_restore_receipt(
+                    tx, session, expected, allow_legacy=allow_legacy_receipt, expected_delivery=expected_delivery,
+                )
                 if match is None:
                     raise StoreError("Cannot verify the committed restore receipt.")
             metadata = (receipt.get("metadata") or {}) if receipt else {}
@@ -1822,10 +1828,12 @@ class StateStore:
                 tx.execute("UPDATE sessions SET restore_id = ?, restore_retired = 0 WHERE session_id = ?",
                            (restore_id, session.session_id))
             else:
-                # The caller has synced retirement before entering this transaction.
-                if match:
-                    event, _ = match
-                    tx.execute("UPDATE events SET restore_retired = 1 WHERE event_id = ?", (event["event_id"],))
+                # The caller has synced retirement. The write transaction excludes new receipts.
+                tx.execute(
+                    """UPDATE events SET restore_retired = 1 WHERE project_id = ?
+                       AND event_type = 'deliverable.applied' AND restore_retired = 0""",
+                    (session.project_id,),
+                )
                 tx.execute(
                     """UPDATE sessions SET restore_retired = 1 WHERE project_id = ?
                        AND provider = 'deliverable-restore' AND restore_retired = 0 AND fencing_token <= ?""",
