@@ -122,10 +122,11 @@ class GuardianTests(unittest.TestCase):
             )
             conn.execute("UPDATE tasks SET status = 'succeeded', deliverable_path = ? WHERE task_id = ?",
                          (str(delivery), applied.task_id))
-        for task, digest in ((review, "new-digest"), (applied, "applied-digest")):
+        review_digest, applied_digest = "a" * 64, "b" * 64
+        for task, digest in ((review, review_digest), (applied, applied_digest)):
             self.store.append_event("task.transitioned", "codex", {"manifest_sha256": digest},
                                     project_id=self.project_id, task_id=task.task_id)
-            self.store.append_event("deliverable.applied", "oksoko.user", {"manifest_sha256": "applied-digest"},
+            self.store.append_event("deliverable.applied", "oksoko.user", {"manifest_sha256": applied_digest},
                                     project_id=self.project_id, task_id=task.task_id)
         with StateStore.checkpointed_read(self.store.db_path) as store:
             project = store.get_project(self.project_id)
@@ -133,7 +134,10 @@ class GuardianTests(unittest.TestCase):
             report = inspect_project(store, project, now=now)
             self.assertEqual(report, inspect_project(store, project, now=now))
         findings = {finding["kind"]: finding for finding in report["findings"]}
-        self.assertEqual(set(findings), {"paused_quota", "needs_review", "retained_worktree", "unapplied_deliverable"})
+        self.assertCountEqual(
+            [finding["kind"] for finding in report["findings"]],
+            ["paused_quota", "needs_review", "retained_worktree", "unapplied_deliverable"],
+        )
         self.assertEqual(findings["paused_quota"], {
             "kind": "paused_quota", "age_seconds": 300, "task_id": paused.task_id,
             "next_retry_at": "2026-12-04T10:15:00Z",
