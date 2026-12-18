@@ -405,6 +405,12 @@ FLAGS
 GLOBAL FLAGS
   --standalone      Run with a private server instead of the background service
 """
+        with patch("oksoko.adapters.opencode.get_platform", return_value=Mock(os_family="macos")):
+            for version in ("2.4.6", "2.5.1"):
+                self.assertTrue(_capabilities_from_help(version, 0, help_text, seatbelt=True).sandboxed_v2)
+                self.assertFalse(_capabilities_from_help(version, 0, help_text).compatible)
+                self.assertFalse(_capabilities_from_help(version, 0, HELP_2X, seatbelt=True).compatible)
+            self.assertFalse(_capabilities_from_help("2.5.2", 0, help_text, seatbelt=True).compatible)
         verify = "oksoko.adapters.opencode.ProcessRunner.verify_readonly_sandbox"
         with patch(verify, side_effect=ValueError("unavailable")):
             self.assertFalse(_capabilities_from_help("2.5.1", 0, help_text).compatible)
@@ -557,12 +563,42 @@ GLOBAL FLAGS
         subdir.mkdir(parents=True)
         request = replace(self.request, binary_path=str(self.binary), working_dir=subdir, model=FREE,
                           permission_scope=PermissionScope.WORKSPACE_WRITE)
-        with patch("oksoko.adapters.opencode.ProcessRunner.verify_readonly_sandbox", return_value="/usr/bin/bwrap"):
+        with (
+            patch("oksoko.adapters.opencode.get_platform", return_value=Mock(os_family="linux")),
+            patch("oksoko.adapters.opencode.ProcessRunner.verify_readonly_sandbox", return_value="/usr/bin/bwrap"),
+        ):
             argv = self.adapter.build_command(request, sandboxed_v2=True)
             self.assertEqual(argv[argv.index("--bind") + 1:argv.index("--bind") + 3], [str(self.tree), "/work"])
             self.assertEqual(argv[argv.index("--chdir") + 1], "/work/packages/app")
             with self.assertRaises(ValueError):
                 self.adapter.build_command(replace(request, working_dir=self.root), sandboxed_v2=True)
+
+    @unittest.skipUnless(os.name == "posix", "Requires POSIX directory modes")
+    def test_macos_launch_requires_private_home_and_pinned_workspace(self):
+        private = self.root / "private"
+        private.mkdir(mode=0o700)
+        subdir = self.tree / "nested"
+        subdir.mkdir()
+        request = replace(self.request, binary_path=str(self.binary), working_dir=subdir, model=FREE,
+                          permission_scope=PermissionScope.WORKSPACE_WRITE)
+        with patch("oksoko.adapters.opencode.get_platform", return_value=Mock(os_family="macos")):
+            with self.assertRaises(ValueError):
+                self.adapter.build_command(request, sandboxed_v2=True)
+            with patch("oksoko.adapters.opencode_macos.os.access", return_value=False), self.assertRaises(OSError):
+                self.adapter.build_command(request, sandboxed_v2=True, private_home=private)
+            with patch("oksoko.adapters.opencode_macos.os.access", return_value=True):
+                for unsafe in (self.tree, self.root):
+                    with self.assertRaises(ValueError):
+                        self.adapter.build_command(request, sandboxed_v2=True, private_home=unsafe)
+                argv = self.adapter.build_command(request, sandboxed_v2=True, private_home=private)
+                self.assertIn("WORK=" + str(self.tree), argv)
+                self.assertIn("HOME=" + str(private), argv)
+                self.assertIn("/usr/bin/sandbox-exec", argv)
+                self.assertIn("--standalone", argv)
+                self.assertNotIn("--pure", argv)
+                with self.assertRaises(ValueError):
+                    self.adapter.build_command(replace(request, working_dir=self.root), sandboxed_v2=True,
+                                               private_home=private)
 
     def test_replaced_executable_is_probed_again(self):
         run, calls = fake_cli("1.19.6", HELP_1X)

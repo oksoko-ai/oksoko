@@ -18,7 +18,8 @@ def native_arm64(target: Path) -> bool:
 _PROFILE = r"""
 (version 1)
 (deny default)
-(allow process-exec process-fork)
+(allow process-fork)
+(allow process-exec (literal (param "CLI")) (subpath "/usr/bin") (subpath "/bin"))
 (allow signal process-info* (target self))
 (allow sysctl-read)
 (allow file-read-metadata)
@@ -38,14 +39,15 @@ _PROFILE = r"""
   (global-name "com.apple.SystemConfiguration.configd")
   (global-name "com.apple.system.opendirectoryd.libinfo")
   (global-name "com.apple.dnssd.service"))
-(allow network-outbound (remote ip))
+; Provider HTTPS and local communication with the private server.
+(allow network-outbound (remote tcp "*:443") (remote ip "localhost:*"))
 (allow network-bind network-inbound (local ip "localhost:*"))
 """
 _WORK = '(allow file-read* (subpath (param "WORK")))'
 _WRITE = '(allow file-write* (subpath (param "WORK")))'
 _EXCLUDE = r"""
 (deny file-read-data file-write* (require-all (subpath (param "WORK"))
-  (regex #"/([.][Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]|[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee][.][Jj][Ss][Oo][Nn][Cc]?|[.][Gg][Ii][Tt])(/|$)")))
+  (regex #"^/.*/([.][Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee]|[Oo][Pp][Ee][Nn][Cc][Oo][Dd][Ee][.][Jj][Ss][Oo][Nn][Cc]?|[.][Gg][Ii][Tt])(/.*)?$")))
 """
 
 
@@ -54,7 +56,7 @@ def command(binary: str, args: list[str], private: Path, workspace: Path | None 
     if not os.access("/usr/bin/sandbox-exec", os.X_OK):
         raise OSError("macOS sandbox-exec unavailable")
     home = str(private.resolve(strict=True))
-    if not private.is_dir() or private.stat().st_mode & 0o077:
+    if not private.is_dir() or private.stat().st_uid != os.getuid() or private.stat().st_mode & 0o077:
         raise ValueError("OpenCode requires a private directory")
     executable = str(Path(binary).resolve(strict=True))
     profile = _PROFILE

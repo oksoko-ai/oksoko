@@ -536,7 +536,7 @@ const copy = {
   opencodeAutoModel: ["Automatic", "Otomatik"],
   opencodeSaveModel: ["Save model", "Modeli kaydet"],
   opencodeRefreshModels: ["Refresh models", "Modelleri yenile"],
-  opencodeMacIsolation: ["On macOS, OpenCode 2.x without --pure is unsupported. The 2.5.1 sandbox requires Linux. Set opencode_binary to the absolute path of a separate 1.19.6 executable.", "macOS’ta --pure seçeneği olmayan OpenCode 2.x desteklenmiyor. 2.5.1 için Linux gerekiyor. opencode_binary ayarına ayrı bir 1.19.6 kurulumunun tam dosya yolunu yazın."],
+  opencodeMacIsolation: ["Apple silicon supports native OpenCode 2.4.6 and 2.5.1 with Seatbelt. For other setups, use opencode_binary to select a separate CLI with --pure (1.19.6).", "Apple Silicon üzerinde yerel OpenCode 2.4.6 ve 2.5.1, Seatbelt ile desteklenir. Diğer kurulumlarda opencode_binary ile --pure destekleyen ayrı bir CLI (1.19.6) seçin."],
   opencodeNoFreeModels: ["No verified free models are available.", "Doğrulanmış ücretsiz model bulunamadı."],
   opencodePinUnavailable: ["The pinned model is unavailable. OpenCode can use another verified free model.",
     "Sabitlenen model kullanılamıyor. OpenCode doğrulanmış başka bir ücretsiz model kullanabilir."],
