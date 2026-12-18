@@ -918,10 +918,15 @@ class PanelJobs:
                                      for name, candidate in candidates.items()},
                 "hard_quota_threshold_pct": config.hard_quota_threshold_pct,
             }
+        visible_profiles = set(providers)
         pool_summaries = engine.router.summarize_quota_pools(
-            providers=providers, snapshots=snapshots, quota_pools=pools,
-            agent_families=families, now=now,
+            providers=list(dict.fromkeys([*providers, *snapshots])), snapshots=snapshots, quota_pools=pools,
+            agent_families=families, visible_profiles=visible_profiles, now=now,
         )
+        pool_summaries = {
+            name: pool for name, pool in pool_summaries.items()
+            if visible_profiles.intersection(pool["members"])
+        }
         aliases = quota_pool_aliases(snapshots, pools, now, families)
         windows_by_pool: dict[str, list[dict[str, Any]]] = {name: [] for name in pool_summaries}
         for name, snapshot in snapshots.items():

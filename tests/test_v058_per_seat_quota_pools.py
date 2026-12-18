@@ -33,7 +33,8 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.router = QuotaRouter(GlobalConfig())
 
-    def reading(self, family, number, user, remaining, days, *, personal=False, ambiguous=False, denial=None):
+    def reading(self, family, number, user, remaining, days, *, personal=False, ambiguous=False, denial=None,
+                included=False, limit_id="codex", model=None):
         name = f"{family}-{number}"
         profile = AgentProfile(name, family, family, auth_profile=name)
         reset = NOW + timedelta(days=days)
@@ -54,9 +55,13 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
                 semantic_files={auth: ("codex_auth_file", _auth_file_projection(auth, codex=True))},
             )
             adapter = CodexAdapter()
-            payload = {"rateLimits": {"planType": claims["chatgpt_plan_type"], "secondary": {
+            payload = {"rateLimits": {"limitId": limit_id, "planType": claims["chatgpt_plan_type"], "secondary": {
                 "usedPercent": 100 - remaining, "windowDurationMins": 10080, "resetsAt": reset.timestamp(),
             }}}
+            if included:
+                payload["ordinaryUsageAllowed"] = True
+            if model is not None:
+                payload["rateLimits"]["modelId"] = model
             if denial:
                 payload["ordinaryUsageAllowed"] = False
                 payload["rateLimits"]["rateLimitReachedType"] = denial
@@ -174,8 +179,11 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
         self.assertIsNone(self.route(left, replace(right, quota_pool=left.quota_pool)).selected_provider)
 
     def test_business_included_weekly_allowances_can_reset_together(self):
-        left = replace(self.reading("codex", 3, "first-user", 0, 1), ordinary_usage_allowed=True)
-        right = replace(self.reading("codex", 5, "second-user", 64, 1), ordinary_usage_allowed=True)
+        left = self.reading("codex", 3, "first-user", 0, 1, included=True)
+        right = self.reading("codex", 5, "second-user", 64, 1, included=True)
+        self.assertTrue(left.codex_included_meter and right.codex_included_meter)
+        self.assertNotIn("codex_included_meter", left.to_dict())
+        self.assertTrue(QuotaSnapshot.from_dict(left.to_dict(include_seat_scope=True)).codex_included_meter)
         right = replace(right, windows=(replace(
             right.windows[0], reset_at=(NOW + timedelta(days=1, seconds=12)).isoformat(),
         ),))
@@ -187,6 +195,11 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
 
         for name, first, second in (
             ("unknown permission", left, replace(right, ordinary_usage_allowed=None)),
+            ("different meter", left, self.reading("codex", 5, "second-user", 64, 1,
+                                                  included=True, limit_id="other")),
+            ("model-specific meter", left, self.reading("codex", 5, "second-user", 64, 1,
+                                                        included=True, model="fixture-specific-model")),
+            ("legacy stored reading", left, replace(right, codex_included_meter=False)),
             ("workspace denial", replace(left, ordinary_usage_allowed=False, provider_denied=True), right),
             ("not contemporaneous", replace(left, observed_at=(NOW - timedelta(seconds=61)).isoformat()), right),
             ("same seat", left, replace(right, seat_scope=left.seat_scope)),
@@ -196,6 +209,17 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(len(self.pools(first, second)), 1)
                 self.assertIsNone(self.route(first, second).selected_provider)
+
+    def test_runtime_rejection_does_not_refresh_codex_included_meter_evidence(self):
+        left = self.reading("codex", 3, "first-user", 0, 1, included=True)
+        right = self.reading("codex", 5, "second-user", 64, 1, included=True)
+        older = replace(left, observed_at=(NOW - timedelta(seconds=62)).isoformat())
+        runtime = replace(left, source="runtime_error_signal", windows=(), ordinary_usage_allowed=None,
+                          codex_included_meter=False)
+        merged = merge_quota_observation(older, runtime, NOW)
+        self.assertEqual(merged.observed_at, runtime.observed_at)
+        self.assertFalse(merged.codex_included_meter)
+        self.assertIsNone(self.route(merged, right).selected_provider)
 
     def test_codex_member_denial_stays_with_the_exhausted_seat(self):
         right = self.reading("codex", 4, "second-user", 76, 2)
@@ -275,7 +299,16 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
         self.assertEqual(set(cli["quota_pools"]), {left.quota_pool, right.quota_pool})
         self.assertEqual({pool["name"] for pool in web["expert"]["quota_pools"]},
                          {left.quota_pool, right.quota_pool})
-        for payload in (cli, web):
+        close = replace(right, windows=(replace(
+            right.windows[0], reset_at=(NOW + timedelta(days=1, seconds=12)).isoformat(),
+        ),))
+        engine.store.save_quota_snapshot(close)
+        with patch("oksoko.web.datetime", wraps=datetime) as web_clock:
+            web_clock.now.return_value = NOW
+            scoped = jobs.quota_state(expert=True, provider_names=[right.provider])
+        self.assertTrue(scoped["expert"]["codex_quota_seat_scope_unverified"])
+        self.assertEqual([row["name"] for row in scoped["quotas"]], [right.provider])
+        for payload in (cli, web, scoped):
             encoded = json.dumps(payload)
             for private in (left.account_scope, left.seat_scope, right.seat_scope, WORKSPACE, "first-user"):
                 self.assertNotIn(private, encoded)

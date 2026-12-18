@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.8]
+
+Maintenance release for optional provider coverage and quota accuracy. Upgrades from v0.7.7 keep SQLite schema 9.
+
+- **Native Apple Silicon OpenCode 2.4.6 and 2.5.1.** On Apple Silicon, Oksoko runs native ARM64 OpenCode 2.4.6 and 2.5.1 through `/usr/bin/sandbox-exec` (Seatbelt) with a private server (`--standalone`), separate temporary homes for capability probes, the free-model catalog and each worker, and workspace-only write access inside an isolated worktree. Project OpenCode settings, plugins and Git metadata remain blocked. Scripts, Intel builds and other unverified 2.x versions remain unsupported; a separate CLI whose `run --help` lists `--pure` (verified with 1.19.6) can still be selected with `opencode_binary`. Offline checks cover capability and launch-profile construction and a local model fixture; physical Apple Silicon validation for this release remains pending.
+- **Codex weekly included allowances for distinct Team/Business seats.** Oksoko can keep separate weekly (7-day) included allowances for distinct Team and Business seats in the same workspace when fresh, contemporaneous Codex app-server readings of the standard included-usage counter explicitly allow ordinary usage, report no provider denial, have high confidence, and differ materially (at least 5 percentage points) in weekly remaining quota. Weekly allowances remain distinct even when their reset times nearly coincide. Missing, stale, ambiguous, non-Team/Business or denied readings, explicit shared pools, and other windows still coalesce fail-closed; shared billing and provider holds remain in force across seats. Verified by deterministic offline quota and routing tests; live workspace billing behavior remains pending consolidated independent validation.
+
 ## [0.7.7]
 
 - **Registered project cleanup (`oksoko forget`).** Archive a registered project without touching files on disk (`oksoko forget <project_id_or_path> --confirm`, with optional `--discard-deliverables`). Blocks active tasks, leases, reservations, unverifiable claims, and digestless packages. Re-registering starts a fresh binding; forgotten and unresolved legacy work history stays out of new prompts even if `OKSOKO_WEB_PROJECT_ROOT` changes. Panel cleanup retries failed activity deletions with a bounded shutdown wait. Telegram rejection and discard decisions bind to the exact deliverable digest.

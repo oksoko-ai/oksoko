@@ -4,6 +4,13 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.8]
+
+İsteğe bağlı sağlayıcı kapsamı ve kota doğruluğu için bakım sürümü. v0.7.7’den geçişte SQLite şeması 9 olarak kalır.
+
+- **Apple Silicon üzerinde yerel OpenCode 2.4.6 ve 2.5.1.** Oksoko, Apple Silicon üzerinde yerel ARM64 OpenCode 2.4.6 ve 2.5.1 sürümlerini `/usr/bin/sandbox-exec` (Seatbelt) ve özel bir sunucu (`--standalone`) ile çalıştırır. Yetenek denetimleri, ücretsiz model kataloğu ve her çalışan için ayrı geçici ana dizinler kullanılır; yalnızca yalıtılmış çalışma kopyası içindeki çalışma alanına yazılabilir. Proje OpenCode ayarları, eklentileri ve Git üst verileri engellenmeye devam eder. Betikler, Intel derlemeleri ve doğrulanmamış diğer 2.x sürümleri desteklenmez; `run --help` çıktısında `--pure` listelenen ayrı bir CLI (1.19.6 ile doğrulandı) `opencode_binary` ile seçilebilir. Çevrimdışı denetimler yetenek ve başlatma profili oluşturmayı ve yerel model düzeneğini kapsar; bu sürüm için fiziksel Apple Silicon doğrulaması henüz bekliyor.
+- **Farklı Team/Business koltukları için Codex haftalık dahil ödenekler.** Oksoko, aynı çalışma alanındaki farklı Team ve Business koltuklarının haftalık (7 günlük) dahil ödeneklerini; güncel ve eşzamanlı Codex standart dahil kullanım sayacına ait app-server ölçümleri normal kullanıma açıkça izin veriyorsa, sağlayıcı reddi bildirmiyorsa, yüksek güvenilirlikteyse ve haftalık kalan kotada belirgin biçimde (en az 5 yüzde puanı) farklıysa ayrı tutabilir. Haftalık ödenekler, sıfırlama zamanları neredeyse aynı olsa bile ayrı kalır. Eksik, eski, belirsiz, Team/Business dışı veya reddedilen ölçümler, açıkça paylaşılan havuzlar ve diğer pencereler “emin değilse engelle” (fail-closed) kuralıyla birleşmeye devam eder; paylaşılan faturalama ve sağlayıcı bekletmeleri koltuklar arasında geçerlidir. Deterministik çevrimdışı kota ve yönlendirme testleriyle doğrulanmıştır; canlı çalışma alanı faturalama davranışı toplu bağımsız doğrulamayı bekler.
+
 ## [0.7.7]
 
 - **Kayıtlı proje temizliği (`oksoko forget`).** Diskteki proje dosyalarına dokunmadan kayıtlı projeyi arşivleyin (`oksoko forget <proje_kimligi_veya_yolu> --confirm`, isteğe bağlı `--discard-deliverables`). Aktif görevler, kiralamalar, rezervasyonlar, doğrulanamayan talepler ve özetsiz paketler işlemi engeller. Yeniden kayıt temiz bağlamla başlar; unutulan veya çözümlenemeyen eski çalışma geçmişi `OKSOKO_WEB_PROJECT_ROOT` değişse bile yeni istemlere sızmaz. Panel temizliği hatalı etkinlik silmelerini yeniden dener ve kapanışta sınırlı süre bekler. Telegram ret ve vazgeçme kararları tam teslimat özetine bağlanır.

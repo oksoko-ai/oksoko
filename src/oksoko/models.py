@@ -403,6 +403,7 @@ class QuotaSnapshot:
     model_pools: dict[str, tuple[QuotaWindow, ...]] = field(default_factory=dict)
     seat_scope: str | None = field(default=None, repr=False)
     seat_scoped_denial: bool = field(default=False, repr=False)
+    codex_included_meter: bool = field(default=False, repr=False)
 
     @property
     def has_provider_denial(self) -> bool:
@@ -482,6 +483,7 @@ class QuotaSnapshot:
             "error_message": self.error_message,
             **({"seat_scope": self.seat_scope} if include_seat_scope and self.seat_scope is not None else {}),
             **({"seat_scoped_denial": True} if include_seat_scope and self.seat_scoped_denial else {}),
+            **({"codex_included_meter": True} if include_seat_scope and self.codex_included_meter else {}),
             **({"fresh_until": self.fresh_until} if self.fresh_until is not None else {}),
             **({"model_pools": {key: [w.to_dict() for w in windows] for key, windows in self.model_pools.items()}}
                if self.model_pools else {}),
@@ -498,6 +500,7 @@ class QuotaSnapshot:
         deadline = data.get("fresh_until")
         seat_scope = data.get("seat_scope")
         seat_scoped_denial = data.get("seat_scoped_denial", False)
+        codex_included_meter = data.get("codex_included_meter", False)
         model_pools = data.get("model_pools", {})
         if (parse_iso(observed) is None or (deadline is not None and parse_iso(deadline) is None)
                 or type(ttl) is not int or ttl < 0
@@ -505,7 +508,7 @@ class QuotaSnapshot:
                 or (ordinary is not None and type(ordinary) is not bool)
                 or (denial is not None and type(denial) is not bool)
                 or (pool is not None and not isinstance(pool, str))
-                or type(seat_scoped_denial) is not bool
+                or type(seat_scoped_denial) is not bool or type(codex_included_meter) is not bool
                 or (seat_scope is not None and (
                     not isinstance(seat_scope, str) or len(seat_scope) != 64
                     or any(c not in "0123456789abcdef" for c in seat_scope)
@@ -547,6 +550,7 @@ class QuotaSnapshot:
             error_message=data.get("error_message"),
             seat_scope=seat_scope,
             seat_scoped_denial=seat_scoped_denial,
+            codex_included_meter=codex_included_meter,
         )
 
 

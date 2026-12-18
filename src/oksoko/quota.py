@@ -95,6 +95,8 @@ def _independent_seat_windows(left: QuotaSnapshot, right: QuotaSnapshot, now: da
         snap.source == "codex_app_server:account/rateLimits/read"
         and snap.confidence == "high"
         and snap.subscription_plan in ("team", "business")
+        and snap.codex_included_meter
+        and snap.model_scope == "default"
         and snap.ordinary_usage_allowed is True
         and not snap.has_provider_denial
         for snap in (left, right)
@@ -347,7 +349,9 @@ def merge_quota_observation(
             if (same_identity and not current.has_provider_denial
                     and current.source.startswith("codex_app_server:") and current.bottleneck_remaining_pct() == 0
                     and probed.source == "runtime_error_signal"):
-                return replace(current, observed_at=probed.observed_at)
+                # Preserve the hold without treating its new timestamp as a new
+                # reading of the included-usage counter.
+                return replace(current, observed_at=probed.observed_at, codex_included_meter=False)
             # A newer rejection may extend a known hold. It cannot erase a stronger denial.
             if same_identity and not current.has_provider_denial and (
                 same_source or probed.source == "runtime_error_signal"

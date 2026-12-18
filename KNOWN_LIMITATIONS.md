@@ -25,6 +25,11 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.8 verification scope
+
+- **Native Apple Silicon OpenCode.** OpenCode 2.4.6 and 2.5.1 launch-profile construction (system Seatbelt via `/usr/bin/sandbox-exec`, private `--standalone` server, separate private homes, blocked project settings/plugins/Git metadata, workspace-only writes) is covered by deterministic offline capability and profile tests plus a native macOS check against a local model fixture. Physical Apple Silicon validation with live providers for this release remains pending.
+- **Codex weekly included allowances.** Separate weekly included allowances for distinct Team and Business seats are verified with deterministic offline quota and routing tests. They remain distinct only with fresh, contemporaneous app-server readings of the standard included-usage counter that explicitly allow ordinary usage, report no provider denial, have high confidence, do not indicate a shared pool, and differ materially (at least 5 percentage points) in weekly remaining quota. Live workspace billing behavior remains pending consolidated independent validation. Shared billing, shared pools, other plans and windows, missing or ambiguous readings, and provider holds remain fail-closed.
+
 ## v0.7.7 verification scope
 
 - **Schema 9 migration.** `oksoko forget` migrates SQLite state from schema 8 to schema 9 on the first writable open; back up `state.db` before upgrading and restore the matching backup before rolling back.

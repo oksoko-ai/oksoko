@@ -184,6 +184,12 @@ def parse_codex_rate_limits_response(
         account_scope=account_scope,
         seat_scope=seat_scope,
         seat_scoped_denial=seat_scoped_denial,
+        codex_included_meter=(
+            rl.get("limitId") == "codex"
+            and result.get("limitId") in (None, "codex")
+            and model_scope == "default"
+            and ordinary is True
+        ),
         model_scope=model_scope,
         quota_pool=quota_pool,
         subscription_plan=subscription_plan,

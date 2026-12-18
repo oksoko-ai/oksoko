@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v077-verification-scope) tracks open verification for v0.7.7. Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v078-verification-scope) tracks open verification for v0.7.8. Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -234,12 +234,12 @@ matching schema 7 backup and reinstall v0.7.5. Older builds reject schema 9.
    Make a consistent backup of the main SQLite database and keep the panel
    history, private memory, and retained deliveries with the backup. Keep the
    exact prior source or package available.
-2. Install v0.7.7 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.7.7`. The first writable state open migrates
+2. Install v0.7.8 from a separate, reviewed checkout or package. Confirm
+   `oksoko --version` reports `0.7.8`. The first writable state open migrates
    the main database from schema 2 (v0.3.0), schema 5 (v0.3.1), schema 7 (v0.7.5), or schema 8 (v0.7.6) to schema 9.
    Verify the registered projects, recent tasks, and retained deliveries before
    restarting services.
-3. For rollback, stop v0.7.7 and retain a separate copy of its state. Restore
+3. For rollback, stop v0.7.8 and retain a separate copy of its state. Restore
    the pre-upgrade snapshot to the original state roots, preserving the root
    directories and their ownership markers. Reinstall the exact v0.3.x version
    and verify its version, project status, and task history. The older version

@@ -27,7 +27,7 @@ Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku,
 
 ## Önkoşullar, Resmî Sürümler ve Platformlar
 
-- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya yerel `v0.7.7` adayını anlatır ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
+- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya yerel `v0.7.8` adayını anlatır ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 veya üzeri:** Kurulum ve çalıştırma için gereklidir. Çekirdeğin dış çalışma zamanı bağımlılığı yoktur.
 - **Git:** Temel kurulum ve Git kullanmayan sohbet/araştırma alanları için isteğe bağlıdır; çevrimdışı demo (`oksoko try`), doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı ile teslimat geri yükleme kullanan `development` alanları için gereklidir.
 - **Sağlayıcı CLI’ları ve hesapları:** Çevrimdışı simüle edilmiş demo için gerekmez. Yalnızca gerçek sağlayıcı görevleri için gereklidir (Claude Code, OpenAI Codex, Antigravity `agy` veya isteğe bağlı bağdaştırıcılar; bkz. [Yerleşik bağdaştırıcılar ve yetenekleri](docs/ADAPTERS.md)).
@@ -38,7 +38,7 @@ Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku,
 | **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum) |
 | **Windows** (`x86_64`) | `Install-Oksoko.cmd` (**Oksoko** Başlat menüsü kısayolu ekler) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Görev Zamanlayıcı (`OksokoPanel`) | [Windows kurulumu](docs/INSTALLATION.md#windowsta-kullanıcıya-özel-kurulum) |
 
-Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#v072-doğrulama-kapsamı) belgelerine bakın.
+Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#v078-doğrulama-kapsamı) belgelerine bakın.
 
 ## Paneli terminal açmadan kullanın
 

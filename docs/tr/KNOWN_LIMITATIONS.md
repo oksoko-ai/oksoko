@@ -27,6 +27,11 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
+## v0.7.8 doğrulama kapsamı
+
+- **Apple Silicon üzerinde yerel OpenCode.** OpenCode 2.4.6 ve 2.5.1 başlatma profili oluşturma (sistem Seatbelt aracılığıyla `/usr/bin/sandbox-exec`, özel `--standalone` sunucu, ayrı özel ana dizinler, engellenen proje ayarları/eklentileri/Git üst verileri, yalnızca çalışma alanına yazma) deterministik çevrimdışı yetenek ve profil testlerinin yanı sıra yerel model düzeneğiyle yerel macOS denetimiyle kapsanır. Bu sürüm için canlı sağlayıcılarla fiziksel Apple Silicon doğrulaması henüz bekliyor.
+- **Codex haftalık dahil ödenekler.** Farklı Team ve Business koltukları için ayrı haftalık dahil ödenekler deterministik çevrimdışı kota ve yönlendirme testleriyle doğrulanmıştır. Ödenekler yalnızca güncel ve eşzamanlı standart dahil kullanım sayacına ait app-server ölçümleri normal kullanıma açıkça izin veriyorsa, sağlayıcı reddi bildirmiyorsa, yüksek güvenilirlikteyse, paylaşılan havuz belirtmiyorsa ve haftalık kalan kotada belirgin biçimde (en az 5 yüzde puanı) farklıysa ayrı kalır. Canlı çalışma alanı faturalama davranışı toplu bağımsız doğrulamayı bekler. Paylaşılan faturalama, paylaşılan havuzlar, diğer planlar ve pencereler, eksik veya belirsiz ölçümler ve sağlayıcı bekletmeleri “emin değilse engelle” (fail-closed) kuralıyla kalır.
+
 ## v0.7.7 doğrulama kapsamı
 
 - **Şema 9 geçişi.** `oksoko forget` ilk yazılabilir açılışta SQLite durumunu şema 8'den şema 9'a geçirir; yükseltmeden önce `state.db` yedeği alın ve geri almadan önce eşleşen yedeği geri yükleyin.
