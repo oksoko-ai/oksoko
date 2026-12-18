@@ -1,0 +1,41 @@
+name: OpenCode macOS isolation
+on:
+  push:
+    branches: [development/issue-29-macos]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "2.4.6"
+            digest: 95a6c89aa5e6a73ba96ce74ac991c2a9069e15dee55b06abc3ef0b8c8bcc952e
+          - version: "2.5.1"
+            digest: f24bb17c7176a9064827b5098d953583aed4df89b01432ae99abfe3e6068e5ca
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Verify official CLI and test Seatbelt
+        env:
+          VERSION: ${{ matrix.version }}
+          SHA: ${{ matrix.digest }}
+          PYTHONPATH: src
+        run: |
+          set -eu
+          test "$(uname -m)" = arm64
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 -o cli.zip "https://github.com/anomalyco/opencode/releases/download/v$VERSION/opencode-darwin-arm64.zip"
+          echo "$SHA  cli.zip" | shasum -a 256 -c -
+          unzip -p cli.zip opencode > opencode
+          chmod 700 opencode
+          cd "$GITHUB_WORKSPACE"
+          python -B tests/issue29_native.py "$RUNNER_TEMP/opencode"
