@@ -149,7 +149,10 @@ def create_clean_profile(
                 except OSError:
                     pass
         raise
-    engine._register_auth_profiles({candidate: profile.to_dict()}, read_only=False)
+    config = load_global_config(engine.paths)
+    if config.auth_profiles.get(candidate) == profile.to_dict():
+        engine._register_auth_profiles({candidate: profile.to_dict()}, read_only=False,
+                                       registration_ids=config.auth_profile_registration_ids)
     return {"name": candidate, **profile.to_dict()}
 
 
@@ -312,7 +315,8 @@ class AuthFlowService:
             self._env(provider, profile)
             if self.engine.registry.get_profile(profile) is None:
                 config = load_global_config(self.engine.paths)
-                self.engine._register_auth_profiles({profile: config.auth_profiles[profile]}, read_only=True)
+                self.engine._register_auth_profiles({profile: config.auth_profiles[profile]}, read_only=True,
+                                                    registration_ids=config.auth_profile_registration_ids)
         result = self.engine.discover_onboarding_billing(profile or provider)
         if result is None:
             return False

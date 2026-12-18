@@ -419,6 +419,30 @@ class AgyManagedTests(unittest.TestCase):
         self.assertEqual(stored["agy-2"].auth_profile, "agy-2")
         self.assertEqual(stored["agy-2"].effective_quota_pool, "agy:agy-2:Gemini Models")
 
+    def test_two_named_profiles_keep_home_and_selected_model_identity_separate(self):
+        first_root, first = self.agy_profile("agy-2", remaining_fraction=0.25)
+        second_root, second = self.agy_profile("agy-3", remaining_fraction=0.75)
+        self.assertIs(first.discover().authenticated, True)
+        self.assertIs(second.discover().authenticated, True)
+        first_context = first.native_context(self.repo)
+        second_context = second.native_context(self.repo)
+        self.assertEqual(first_context.env["HOME"], str(first_root))
+        self.assertEqual(second_context.env["HOME"], str(second_root))
+        self.assertNotEqual(first_context.account_context, second_context.account_context)
+        self.eng.update_project_config(self.repo, allowed_providers=["agy-2", "agy-3"])
+        for name, root, model in (
+            ("agy-2", first_root, "gemini-4-neon"),
+            ("agy-3", second_root, "gemini-4-carbon"),
+        ):
+            result = self.eng.run_managed_task(
+                project_path=self.repo, prompt="fixture", director_provider=name, model=model,
+            )
+            self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
+            self.assertEqual(result.director_provider, name)
+            calls = [json.loads(line) for line in (root / "calls.jsonl").read_text().splitlines()]
+            turns = [call["argv"] for call in calls if "--model" in call["argv"]]
+            self.assertEqual([argv[argv.index("--model") + 1] for argv in turns], [model])
+
     def test_project_context_blocks_customization_paths_before_probing(self):
         for name in (".agents", ".gemini", ".agy", ".mcp.json"):
             with self.subTest(name=name):

@@ -508,12 +508,13 @@ class OksokoEngine:
         self.registry.bind_operator_policy(lambda: set(load_global_config(self.paths).disabled_adapters))
         self.registry.bind_state_roots(self._expected_state_roots)
         self._manage_auth_profiles = registry is None and not immutable
-        self._registered_auth_profiles: dict[str, tuple[dict[str, str], BaseAdapter]] = {}
+        self._registered_auth_profiles: dict[str, tuple[dict[str, str], BaseAdapter, str | None]] = {}
         if self._manage_auth_profiles:
             profile_config = self.config
             if not self._file_backed_config:
                 profile_config, self._config_stamp = self._load_config_at_stamp()
-            self._register_auth_profiles(profile_config.auth_profiles, read_only=read_only)
+            self._register_auth_profiles(profile_config.auth_profiles, read_only=read_only,
+                                         registration_ids=profile_config.auth_profile_registration_ids)
             for descriptor in self.config.registered_plugins.values():
                 self._register_process_plugin(descriptor, config=config)
         self._protected_source_paths: tuple[Path, ...] | None = None
@@ -568,27 +569,33 @@ class OksokoEngine:
                     self._loaded_config = config
                     self.runner.max_output_bytes = config.max_output_bytes
                 if self._manage_auth_profiles:
-                    self._reconcile_auth_profiles(config.auth_profiles)
+                    self._reconcile_auth_profiles(config)
                 self._config_stamp = stamp
             if self._file_backed_config:
                 self.config = self.router.config = self._loaded_config
             return self.config
 
-    def _reconcile_auth_profiles(self, profiles: dict[str, dict[str, str]]) -> None:
-        for name, (spec, adapter) in list(self._registered_auth_profiles.items()):
-            if spec != profiles.get(name) or self.registry.get(name) is None:
+    def _reconcile_auth_profiles(self, config: GlobalConfig) -> None:
+        profiles = config.auth_profiles
+        registration_ids = config.auth_profile_registration_ids
+        for name, (spec, adapter, registration_id) in list(self._registered_auth_profiles.items()):
+            if (spec != profiles.get(name) or registration_id != registration_ids.get(name)
+                    or self.registry.get(name) is None):
                 if self.registry.get(name) is adapter:
                     self.registry.unregister(name)
                 del self._registered_auth_profiles[name]
                 self._billing_observations.pop(name, None)
-        self._register_auth_profiles(profiles, read_only=True)
+        self._register_auth_profiles(profiles, read_only=True, registration_ids=registration_ids)
 
     def _expected_state_roots(self) -> tuple[Path, Path, Path]:
         return (self.paths.config_dir, self.paths.data_dir, self.paths.state_dir)
 
     # --- Dynamic Adapter & Profile Management ---
 
-    def _register_auth_profiles(self, profiles: dict[str, dict[str, str]], *, read_only: bool) -> None:
+    def _register_auth_profiles(
+        self, profiles: dict[str, dict[str, str]], *, read_only: bool,
+        registration_ids: dict[str, str],
+    ) -> None:
         if not profiles:
             return
         adapter_types = {"claude": ClaudeAdapter, "codex": CodexAdapter}
@@ -614,7 +621,13 @@ class OksokoEngine:
                 adapter,
                 profile=AgentProfile(profile_id=name, agent=spec.provider, provider=spec.provider, auth_profile=name),
             )
-            self._registered_auth_profiles[name] = (dict(profiles[name]), adapter)
+            self._registered_auth_profiles[name] = (dict(profiles[name]), adapter, registration_ids.get(name))
+
+    def auth_profile_registration_id(self, name: str) -> str | None:
+        registration = self._registered_auth_profiles.get(name)
+        if registration is not None and self.registry.get(name) is registration[1]:
+            return registration[2]
+        return None
 
     def register_adapter(
         self,
@@ -759,6 +772,7 @@ class OksokoEngine:
             if name not in config.auth_profiles:
                 raise KeyError(f"Unknown auth profile {name!r}")
             del config.auth_profiles[name]
+            config.auth_profile_registration_ids.pop(name, None)
             config.billing_acks.pop(name, None)
             return config
 
@@ -2115,8 +2129,8 @@ class OksokoEngine:
     def registration_binding(self, name: str) -> str:
         """Return an opaque binding to the current registration of a profile.
 
-        A named auth profile removed and re-added under the same alias with another
-        config root keeps its agent, pool and model, but gets a different binding.
+        Recreating a named auth profile changes its binding even if the alias
+        and config root are reused.
         """
         profile, adapter = self.registry.get_profile(name), self.registry.get(name)
         if profile is None or adapter is None:
@@ -2125,6 +2139,8 @@ class OksokoEngine:
         identity = [name, profile.agent, profile.provider, profile.auth_profile, profile.effective_quota_pool,
                     f"{type(adapter).__module__}.{type(adapter).__qualname__}",
                     None if root is None else os.fspath(root)]
+        if registration_id := self.auth_profile_registration_id(name):
+            identity.append(registration_id)
         return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
 
     def _require_registration(self, provider: str, expected: str | None) -> None:

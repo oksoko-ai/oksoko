@@ -1267,7 +1267,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 try:
                     with StateStore.checkpointed_read(paths.db_file, client="Route explanation"):
                         reader = OksokoEngine(paths=paths, immutable=True)
-                        reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
+                        reader._register_auth_profiles(
+                            reader.config.auth_profiles, read_only=True,
+                            registration_ids=reader.config.auth_profile_registration_ids,
+                        )
                         report = explain(reader)
                 except CheckpointedReadBusyError:
                     report = explain(OksokoEngine(paths=paths, read_only=True))

@@ -126,7 +126,10 @@ def run_tui(
                 with guard:
                     if reader is None:
                         reader = OksokoEngine(paths=paths, immutable=True)
-                        reader._register_auth_profiles(reader.config.auth_profiles, read_only=True)
+                        reader._register_auth_profiles(
+                            reader.config.auth_profiles, read_only=True,
+                            registration_ids=reader.config.auth_profile_registration_ids,
+                        )
                         for descriptor in reader.config.registered_plugins.values():
                             reader._register_process_plugin(descriptor)
                     snapshot = render_tui_snapshot(reader, project_path, as_json=as_json, job_id=job_id, task_id=task_id)

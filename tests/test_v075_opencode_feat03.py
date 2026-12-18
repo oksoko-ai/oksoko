@@ -176,6 +176,23 @@ class OpenCodeModelTests(OpenCodeFixture):
         self.assertEqual((plan["method"], plan["package"], plan["publisher"]), ("npm", "opencode-ai", "Anomaly"))
         self.assertEqual(plan["command"], "npm install -g opencode-ai")
 
+    def test_install_plan_is_platform_specific_and_fails_back_to_manual(self):
+        windows = install_plan("opencode", platform="win32", winget_available=True)
+        self.assertEqual((windows["method"], windows["package"], windows["publisher"]),
+                         ("winget", "Anomaly.OpenCode", "Anomaly"))
+        self.assertIn("winget install --id Anomaly.OpenCode --exact", windows["command"])
+        macos = install_plan("opencode", platform="darwin", brew_available=True)
+        self.assertEqual((macos["method"], macos["package"], macos["publisher"]),
+                         ("homebrew", "opencode", "Anomaly"))
+        self.assertEqual(macos["command"], "brew install opencode")
+        for platform, options in (("win32", {"winget_available": False}),
+                                  ("darwin", {"brew_available": False}),
+                                  ("linux", {"npm_available": False})):
+            with self.subTest(platform=platform):
+                manual = install_plan("opencode", platform=platform, **options)
+                self.assertEqual(manual["method"], "manual")
+                self.assertEqual(manual["url"], "https://opencode.ai/download")
+
 
 @unittest.skipUnless(os.name == "posix", "Managed process fixture uses POSIX executable scripts")
 class OpenCodeManagedTests(OpenCodeFixture):
@@ -494,6 +511,28 @@ class OpenCodePanelTests(OpenCodeFixture):
         self.assertEqual(status["pin"], B)
         self.request("POST", model="default")
         self.assertEqual(load_global_config(self.engine.paths).opencode_model, "default")
+
+    def test_disabled_opencode_does_not_probe_or_dispatch(self):
+        project = self.root / "project"
+        project.mkdir()
+        self.engine.init_project(project, allowed_providers=["opencode"])
+        self.request("POST", model=B)
+        update_global_config(self.engine.paths, lambda config: replace(config, disabled_adapters=["opencode"]))
+        self.catalog.reset_mock()
+        status, _ = self.request("GET")
+        self.assertEqual(status["pin"], B)
+        self.assertEqual(status["free_models"], [])
+        self.assertFalse(status["pin_available"])
+        with self.assertRaisesRegex(PolicyViolationError, "opencode.*disabled"):
+            self.engine.run_managed_task(project_path=project, prompt="Compare options", director_provider="opencode")
+        self.catalog.assert_not_called()
+
+        update_global_config(self.engine.paths, lambda config: replace(config, disabled_adapters=[]))
+        self.catalog.return_value = (0, PAID + "\n" + A, "")
+        status, _ = self.request("GET")
+        self.assertEqual(status["free_models"], [A])
+        self.assertEqual(status["pin"], B)
+        self.assertFalse(status["pin_available"])
 
     def test_post_revalidates_the_catalog_even_when_get_cached_an_older_list(self):
         status, _ = self.request("GET")

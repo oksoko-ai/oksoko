@@ -15,6 +15,7 @@ from dataclasses import InitVar, asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from oksoko.auth_profiles import AuthProfileError, parse_auth_profiles
 from oksoko.fleets import parse_fleet_members, parse_fleets, validate_fleet_name
@@ -366,6 +367,7 @@ class GlobalConfig:
     billing_acks: dict[str, dict[str, str]] = field(default_factory=dict)
     # v0.2 multi-profile auth binding (docs/archive/MULTI_PROFILE_AUTH_BINDING.md).
     auth_profiles: dict[str, dict[str, str]] = field(default_factory=dict)
+    auth_profile_registration_ids: dict[str, str] = field(default_factory=dict)
     cross_account_failover: bool = False
     route_named_accounts: bool = False
     agy_model: str = "default"
@@ -545,6 +547,12 @@ class GlobalConfig:
             profiles = parse_auth_profiles(data.get("auth_profiles", {}))
         except AuthProfileError as exc:
             raise ValueError(str(exc)) from exc
+        registration_ids = data.get("auth_profile_registration_ids", {})
+        if not isinstance(registration_ids, dict) or any(
+            name not in profiles or not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value)
+            for name, value in registration_ids.items()
+        ):
+            raise ValueError("Config field 'auth_profile_registration_ids' must identify registered profiles")
         routing_raw = data.get("routing_policy", defaults.routing_policy)
         if not isinstance(routing_raw, str):
             raise ValueError("Config field 'routing_policy' must be a string")
@@ -589,6 +597,7 @@ class GlobalConfig:
             adapter_configs=dict(adapter_cfgs_raw),
             billing_acks=dict(acknowledgements),
             auth_profiles={name: spec.to_dict() for name, spec in profiles.items()},
+            auth_profile_registration_ids=dict(registration_ids),
             os_readonly_sandbox=cls._strict_bool(data, "os_readonly_sandbox", defaults.os_readonly_sandbox),
             cross_account_failover=cls._strict_bool(
                 data, "cross_account_failover", defaults.cross_account_failover
@@ -767,7 +776,18 @@ def edit_auth_profiles(paths: OksokoPaths) -> Iterator[dict[str, dict[str, str]]
     """Keep checks against the current profiles and the resulting write under one lock."""
     with global_config_lock(paths):
         config = load_global_config(paths)
+        before = {name: (spec["provider"], spec["config_root"]) for name, spec in config.auth_profiles.items()}
         yield config.auth_profiles
+        # Keep the identity change atomic with the profile edit. Existing
+        # profiles without an ID retain their legacy binding until replaced.
+        after = parse_auth_profiles(config.auth_profiles)
+        for name in before.keys() - after.keys():
+            config.auth_profile_registration_ids.pop(name, None)
+            config.billing_acks.pop(name, None)
+        for name, spec in after.items():
+            if before.get(name) != (spec.provider, spec.config_root):
+                config.auth_profile_registration_ids[name] = uuid4().hex
+                config.billing_acks.pop(name, None)
         _write_global_config(paths, GlobalConfig.from_dict(config.to_dict()))
 
 

@@ -184,6 +184,24 @@ class AuthProfileBindingTests(unittest.TestCase):
                 self.assertEqual(result.output_text, str(root))
                 billing_check.assert_called_with(discovery)
 
+    def test_two_named_claude_profiles_verify_and_execute_with_distinct_roots(self) -> None:
+        self.fake_claude()
+        runner = ProcessRunner(self.base / "logs")
+        observed = []
+        for name, root in (("claude-2", self.claude_root), ("claude-3", self.profile_root("claude-3"))):
+            adapter = ClaudeAdapter(config_root=root)
+            discovery = adapter.discover()
+            self.assertIs(discovery.authenticated, True)
+            result = adapter.execute(
+                RunRequest("Report the fixture config root", self.project,
+                           profile_id=name,
+                           billing_check=Mock(return_value=None)), runner,
+            )
+            self.assertTrue(result.ok, result.error_message)
+            self.assertEqual(result.output_text, str(root))
+            observed.append(adapter.native_context(self.project).account_context)
+        self.assertNotEqual(*observed)
+
     def test_request_cannot_override_bound_identity(self) -> None:
         for adapter, key in (
             (CodexAdapter(), "CODEX_HOME"),

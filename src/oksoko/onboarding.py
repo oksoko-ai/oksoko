@@ -394,6 +394,8 @@ class OnboardingService:
         adapter = self.engine.registry.get(profile.profile_id)
         if adapter is not None and adapter.config_root is not None:
             data["config_root"] = str(adapter.config_root)
+        if registration_id := self.engine.auth_profile_registration_id(profile.profile_id):
+            data["registration_id"] = registration_id
         return hashlib.sha256(_canonical(data)).hexdigest()
 
     def _discover(self, name: str, profile: AgentProfile) -> Verification:
@@ -458,14 +460,22 @@ class OnboardingService:
     def verify_signin(self, provider: str, profile: str | None) -> dict[str, Any]:
         name = profile or provider
         with self._verification_lock:
+            self.engine.refresh_config()
             registered = self.engine.registry.get_profile(name)
             if registered is None or registered.agent != provider:
                 return {"signed_in": False, "admitted": False, "code": "unknown_profile"}
             check = self._discover(name, registered)
             self._verified = {**self._verified, name: check}
             self._save_verified_cache()
+            self.engine.refresh_config()
+            registered = self.engine.registry.get_profile(name)
+            if registered is not None and registered.agent != provider:
+                registered = None
             config = load_global_config(self.engine.paths)
             reason = self._verification_reason(name, registered, check, config.billing_acks)
+            signed_in = check.authenticated is True and reason not in {
+                "verification_stale", "unknown_profile", "disabled", "discovery_only",
+            }
             if reason is None and check.evidence is not None:
                 policy = RoutingPolicy(config.routing_policy)
                 if not policy.allows_billing_class(
@@ -473,9 +483,8 @@ class OnboardingService:
                     reason = "routing_policy"
                 elif name not in config.allowed_providers:
                     reason = "not_allowed"
-            return {"signed_in": check.authenticated is True,
-                    "admitted": reason is None and check.authenticated is True,
-                    "code": reason or ("verified" if check.authenticated is True else "sign_in_required")}
+            return {"signed_in": signed_in, "admitted": reason is None and signed_in,
+                    "code": reason or ("verified" if signed_in else "sign_in_required")}
 
     def forget_verification(self, name: str) -> None:
         with self._verification_lock:
@@ -505,6 +514,7 @@ class OnboardingService:
     def status(self, *, include_discovery: bool = False, project: ProjectRecord | None = None) -> dict[str, Any]:
         from oksoko.cli import _setup_check
 
+        self.engine.refresh_config()
         config = load_global_config(self.engine.paths)
         allowed = project.allowed_providers if project is not None else config.allowed_providers
         policy = RoutingPolicy(project.routing_policy if project is not None else config.routing_policy)
@@ -588,6 +598,7 @@ class OnboardingService:
                 return None
             stage = "validation"
             self.engine.require_control_context()
+            self.engine.refresh_config()
             if time.monotonic() >= deadline:
                 return None
             profiles = self._profiles(names)
@@ -603,6 +614,7 @@ class OnboardingService:
             if time.monotonic() >= deadline:
                 return None
             stage = "admission"
+            self.engine.refresh_config()
             config = load_global_config(self.engine.paths)
             policy = RoutingPolicy(project.routing_policy if project is not None else config.routing_policy)
             allowed = project.allowed_providers if project is not None else config.allowed_providers
