@@ -176,6 +176,15 @@ def _validate_task_transition(row: sqlite3.Row, new_status: TaskStatus) -> TaskS
 
 
 SCHEMA_VERSION = 9
+_RESTORE_TRACKING_COLUMNS = {
+    "projects": {
+        "pending_restore_id": "TEXT",
+        "pending_restore_task_id": "TEXT",
+        "pending_restore_manifest_sha256": "TEXT",
+    },
+    "sessions": {"restore_id": "TEXT", "restore_retired": "INTEGER NOT NULL DEFAULT 0"},
+    "events": {"restore_retired": "INTEGER NOT NULL DEFAULT 0"},
+}
 _PROJECT_ACTIVITIES_SQL = """
 CREATE TABLE IF NOT EXISTS project_activities (
     activity_id TEXT PRIMARY KEY,
@@ -823,6 +832,11 @@ class StateStore:
         if column not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
+    def _ensure_restore_tracking(self, conn: sqlite3.Connection) -> None:
+        for table, columns in _RESTORE_TRACKING_COLUMNS.items():
+            for column, definition in columns.items():
+                self._ensure_column(conn, table, column, definition)
+
     def _backfill_pending_restores(self, conn: sqlite3.Connection) -> None:
         for row in conn.execute(
             """SELECT p.project_id, p.canonical_path, p.directory_identity, l.session_id,
@@ -869,16 +883,18 @@ class StateStore:
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     needs_campaign = not has_campaign_schema(conn)
-                    needs_pending_column = not any(row["name"] == "pending_restore_id"
-                                                   for row in conn.execute("PRAGMA table_info(projects)"))
-                    if needs_campaign or needs_pending_column or conn.execute(
+                    needs_restore_tracking = any(
+                        columns.keys() - {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+                        for table, columns in _RESTORE_TRACKING_COLUMNS.items()
+                    )
+                    if needs_campaign or needs_restore_tracking or conn.execute(
                         "SELECT 1 FROM projects WHERE archived_path IS NULL AND pending_restore_id IS NULL LIMIT 1"
                     ).fetchone():
                         with self.transaction() as tx:
                             if needs_campaign:
                                 ensure_campaign_schema(tx)
-                            if needs_pending_column:
-                                self._ensure_column(tx, "projects", "pending_restore_id", "TEXT")
+                            if needs_restore_tracking:
+                                self._ensure_restore_tracking(tx)
                             self._backfill_pending_restores(tx)
                 return
             # Readers can inspect the pre-migration ledger. Schema 9 archives projects
@@ -909,7 +925,7 @@ class StateStore:
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     ensure_campaign_schema(conn)
-                    self._ensure_column(conn, "projects", "pending_restore_id", "TEXT")
+                    self._ensure_restore_tracking(conn)
                     self._backfill_pending_restores(conn)
                     conn.commit()
                     return
@@ -975,7 +991,7 @@ class StateStore:
                 conn.execute(_HEARTBEAT_RETRY_LAUNCH_SQL)
                 ensure_campaign_schema(conn)
                 self._ensure_column(conn, "projects", "archived_path", "TEXT")
-                self._ensure_column(conn, "projects", "pending_restore_id", "TEXT")
+                self._ensure_restore_tracking(conn)
                 conn.execute(_PROJECT_ACTIVITIES_SQL)
                 if any(row["name"] == "forgotten_at" for row in conn.execute("PRAGMA table_info(projects)")):
                     # Preserve tombstones from v0.6.9's variant of schema 8.
@@ -1576,6 +1592,7 @@ class StateStore:
     @staticmethod
     def _event_from_row(row: sqlite3.Row) -> dict[str, Any]:
         event = dict(row)
+        event.pop("restore_retired", None)
         try:
             event["payload"] = json.loads(event.pop("payload_json"))
         except json.JSONDecodeError:
@@ -1720,36 +1737,102 @@ class StateStore:
                 "SELECT pending_restore_id FROM projects WHERE pending_restore_id IS NOT NULL"
             )}
 
-    def verified_restore_receipt(self, project_id: str, restore_id: str) -> tuple[str, str, list[str]] | None:
+    def verified_restore_receipt(self, session: SessionRecord, restore_id: str) -> tuple[str, str, list[str]] | None:
         with closing(self._connect()) as conn:
-            for row in conn.execute(
-                """SELECT e.* FROM events e JOIN sessions s
-                   ON s.session_id = e.session_id AND s.project_id = e.project_id
-                   WHERE e.project_id = ? AND e.event_type = 'deliverable.applied'
-                     AND e.actor = 'oksoko.user' AND s.provider = 'deliverable-restore'""", (project_id,),
-            ):
-                payload = self._event_from_row(row)["payload"]
-                if not isinstance(payload, dict) or payload.get("restore_id") != restore_id:
-                    continue
-                task_id, files = row["task_id"], payload.get("applied_files")
-                digest = delivery_manifest_digest(payload)
-                if (task_id and payload.get("task_id") == task_id and digest
-                        and isinstance(files, list) and all(isinstance(path, str) for path in files)):
-                    return task_id, digest, files
-        return None
+            match = self._verified_restore_receipt(conn, session, restore_id, allow_legacy=True)
+            return match[1] if match else None
+
+    def _verified_restore_receipt(
+        self, conn: sqlite3.Connection, session: SessionRecord, restore_id: str,
+        *, allow_legacy: bool,
+    ) -> tuple[sqlite3.Row, tuple[str, str, list[str]]] | None:
+        project_id = session.project_id
+        pending = self._require_active_project_tx(conn, project_id)
+        if pending["pending_restore_id"] != restore_id:
+            return None
+        # Older ledgers only stored the ID. Use the last restore session preceding
+        # recovery, excluding attempts already associated with this pending ID.
+        has_pending_metadata = (pending["pending_restore_task_id"] is not None
+                                or pending["pending_restore_manifest_sha256"] is not None)
+        prior = None
+        if allow_legacy and not has_pending_metadata:
+            prior = conn.execute(
+                """SELECT created_at, fencing_token FROM sessions
+                   WHERE project_id = ? AND provider = 'deliverable-restore' AND fencing_token < ?
+                     AND (restore_id IS NOT ? OR restore_retired = 1)
+                   ORDER BY fencing_token DESC LIMIT 1""",
+                (project_id, session.fencing_token, restore_id),
+            ).fetchone()
+        legacy = None
+        for row in conn.execute(
+            """SELECT e.*, s.fencing_token FROM events e JOIN sessions s
+               ON s.session_id = e.session_id AND s.project_id = e.project_id
+               WHERE e.project_id = ? AND e.event_type = 'deliverable.applied'
+                 AND e.actor = 'oksoko.user' AND s.provider = 'deliverable-restore'
+               ORDER BY e.event_id DESC""", (project_id,),
+        ):
+            payload = self._event_from_row(row)["payload"]
+            task_id = row["task_id"]
+            digest = delivery_manifest_digest(payload)
+            if not isinstance(payload, dict) or not task_id or payload.get("task_id") != task_id or not digest:
+                continue
+            files = payload.get("applied_files")
+            if not isinstance(files, list) or any(not isinstance(path, str) for path in files):
+                continue
+            receipt_id = payload.get("restore_id")
+            if receipt_id == restore_id:
+                return row, (task_id, digest, files)
+            if not allow_legacy or receipt_id is not None or row["restore_retired"] or legacy is not None:
+                continue
+            if has_pending_metadata:
+                matches = (task_id == pending["pending_restore_task_id"]
+                           and digest == pending["pending_restore_manifest_sha256"])
+            else:
+                created_at = parse_iso(row["created_at"])
+                started_at = parse_iso(prior["created_at"]) if prior else None
+                matches = (created_at is not None and started_at is not None and created_at >= started_at
+                           and row["fencing_token"] >= prior["fencing_token"])
+            if matches:
+                legacy = row, (task_id, digest, files)
+        return legacy
 
     def set_pending_restore(
         self, session: SessionRecord, expected: str | None, restore_id: str | None,
+        *, receipt: dict[str, Any] | None = None, committed: bool = False, allow_legacy_receipt: bool = False,
     ) -> None:
         with self.transaction() as tx:
             self._verify_fencing_tx(tx, session.project_id, session.session_id, session.fencing_token,
                                     require_exclusive=True)
+            match = None
+            if committed and expected is not None:
+                match = self._verified_restore_receipt(tx, session, expected, allow_legacy=allow_legacy_receipt)
+                if match is None:
+                    raise StoreError("Cannot verify the committed restore receipt.")
+            metadata = (receipt.get("metadata") or {}) if receipt else {}
+            task_id = receipt.get("task_id") if receipt else None
+            digest = metadata.get("approval_sha256", receipt.get("manifest_sha256")) if receipt else None
             updated = tx.execute(
-                "UPDATE projects SET pending_restore_id = ? WHERE project_id = ? AND pending_restore_id IS ?",
-                (restore_id, session.project_id, expected),
+                """UPDATE projects SET pending_restore_id = ?, pending_restore_task_id = ?,
+                       pending_restore_manifest_sha256 = ? WHERE project_id = ? AND pending_restore_id IS ?""",
+                (restore_id, task_id, digest, session.project_id, expected),
             )
             if updated.rowcount != 1:
                 raise StoreError("Project has an unresolved restore journal. Recover it from the original checkout.")
+            if restore_id is not None:
+                tx.execute("UPDATE sessions SET restore_id = ?, restore_retired = 0 WHERE session_id = ?",
+                           (restore_id, session.session_id))
+            else:
+                # The caller has synced retirement before entering this transaction.
+                receipt_session = None
+                if match:
+                    event, _ = match
+                    tx.execute("UPDATE events SET restore_retired = 1 WHERE event_id = ?", (event["event_id"],))
+                    receipt_session = event["session_id"]
+                tx.execute(
+                    """UPDATE sessions SET restore_retired = 1 WHERE project_id = ?
+                       AND (restore_id = ? OR session_id IN (?, ?))""",
+                    (session.project_id, expected, session.session_id, receipt_session),
+                )
 
     def delivery_discarded(self, project_id: str, task_id: str, manifest_sha256: str) -> bool:
         with closing(self._connect()) as conn:
@@ -1841,24 +1924,35 @@ class StateStore:
             try:
                 checkout_verified, journals = inspect_restore_journals(path)
                 identity = self._directory_identity(path)
-                checkout_verified = checkout_verified and identity is not None and row["directory_identity"] in (
-                    None, identity,
-                )
+                identity_verified = identity is not None and row["directory_identity"] == identity
+                checkout_verified = checkout_verified and identity_verified
             except (GitError, OSError, UnsafePathError, RuntimeError) as exc:
                 raise StoreError("Cannot verify restore journal state before forgetting this project.") from exc
             if journals:
+                raise StoreError(pending_error)
+            # At a missing or replaced path, even a legacy event without a
+            # recognized receipt author leaves retirement unverified.
+            if not checkout_verified and tx.execute(
+                """SELECT 1 FROM sessions WHERE project_id = ? AND provider = 'deliverable-restore'
+                       AND restore_retired = 0
+                   UNION ALL
+                   SELECT 1 FROM leases l WHERE l.project_id = ? AND l.provider = 'deliverable-restore'
+                       AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.project_id = l.project_id
+                                       AND s.session_id = l.session_id AND s.restore_retired = 1)
+                   UNION ALL
+                   SELECT 1 FROM events e WHERE e.project_id = ?
+                       AND ((e.event_type = 'deliverable.applied' AND e.restore_retired = 0
+                             AND (e.actor = 'oksoko.user' OR NOT ?))
+                            OR (e.actor = 'deliverable-restore' AND NOT EXISTS (
+                                SELECT 1 FROM sessions s WHERE s.project_id = e.project_id
+                                    AND s.session_id = e.session_id AND s.restore_retired = 1)))
+                   LIMIT 1""", (project_id, project_id, project_id, identity_verified),
+            ).fetchone():
                 raise StoreError(pending_error)
             blockers = self._forget_activity_blockers(tx, project_id) + external_blockers(project_id, path)
             if blockers:
                 return {"status": "blocked", **result, "blockers": blockers}
             deliveries = unresolved_deliveries(tx, project_id)
-            if discard_deliverables and deliveries and not checkout_verified and tx.execute(
-                """SELECT 1 FROM sessions WHERE project_id = ? AND provider = 'deliverable-restore'
-                   UNION ALL
-                   SELECT 1 FROM leases WHERE project_id = ? AND provider = 'deliverable-restore'
-                   LIMIT 1""", (project_id, project_id),
-            ).fetchone():
-                raise StoreError(pending_error)
             if any(item["manifest_sha256"] is None for item in deliveries):
                 return {"status": "blocked", **result, "blockers": ["unverified_deliverable"],
                         "unresolved_deliverables": deliveries}
@@ -2468,6 +2562,11 @@ class StateStore:
                 PermissionScope.CHAT_ONLY if mode == Mode.CHAT else permission_scope,
                 next_token, owner_pid, owner_start_id, now,
             )
+            if provider == "deliverable-restore":
+                tx.execute(
+                    """UPDATE sessions SET restore_id = (SELECT pending_restore_id FROM projects WHERE project_id = ?)
+                       WHERE session_id = ?""", (project_id, session_id),
+                )
             self._activate_lease_tx(
                 tx, project_id, session_id, provider, next_token, owner_pid, owner_start_id, now, expires,
             )

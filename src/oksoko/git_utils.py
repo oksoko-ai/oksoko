@@ -78,7 +78,7 @@ class RestoreApplication:
     check_or_record: Callable[[str, str, list[str] | None], bool] | None = None
     write_receipt: Callable[[dict[str, Any], bool], bool] | None = None
     pending_id: Callable[[], str | None] | None = None
-    set_pending_id: Callable[[str | None, str | None], None] | None = None
+    set_pending_id: Callable[..., None] | None = None
     verified_receipt: Callable[[str], tuple[str, str, list[str]] | None] | None = None
 
 
@@ -1409,7 +1409,7 @@ def _rollback_restore(root: Path, journal: Path, plan: dict[str, Any]) -> None:
 
 
 def _retire_restore(journal: Path, restore_id: str | None = None) -> Path | None:
-    if (journal / "committed").exists() and any(journal.glob("old-*")):
+    if (journal / "committed").exists() and (restore_id is not None or any(journal.glob("old-*"))):
         # An editor may still hold an open descriptor to an original inode.
         # Keep those inodes recoverable even after a successful publish.
         archive = journal.with_name(f"committed-{restore_id or uuid.uuid4().hex}")
@@ -1430,17 +1430,15 @@ def _finish_restore(
     journal: Path, application: RestoreApplication | None, pending_id: str | None,
     *, restore_id: str | None = None, committed: bool = False, retired: bool = False,
 ) -> None:
-    if committed and pending_id is not None:
-        # The receipt is durable. Clear the ledger before publishing a removable backup.
-        application.set_pending_id(pending_id, None)
     if retired:
         # The previous process may have stopped before syncing the retirement rename.
         _sync_dir(journal.parent)
         garbage = journal if journal.name.startswith("retired-") else None
     else:
         garbage = _retire_restore(journal, restore_id if committed else pending_id)
-    if not committed and pending_id is not None:
-        application.set_pending_id(pending_id, None)
+    if pending_id is not None:
+        # Backup removal consults the pending ID under the same checkout lock.
+        application.set_pending_id(pending_id, None, committed=committed)
     if garbage is not None:
         _rmtree_readonly(garbage)
 
@@ -1570,6 +1568,9 @@ def _recover_restore(
         _sync_dir(journal)
         task, approval, paths, _ = _restore_receipt(application, receipt, committed=True, restore_id=restore_id)
         recovered = task, approval, paths
+        if pending_id is None and application.set_pending_id is not None:
+            application.set_pending_id(None, restore_id, receipt=receipt)
+            pending_id = restore_id
     _finish_restore(journal, application, pending_id, restore_id=restore_id if receipt is not None else None,
                     committed=committed, retired=retired)
     return recovered
@@ -2231,19 +2232,21 @@ def restore_deliverable(
             if include is None:
                 *_, already_applied = _restore_receipt(application, receipt, committed=False)
         if expected_manifest_sha256 is not None:
-            recovered = None
+            if legacy_journal and os.path.lexists(legacy / "active"):
+                recovered = _recover_restore(root, legacy, application)
+            else:
+                recovered = _recover_restore(root, state, application)
+                if recovered is None and legacy_journal:
+                    recovered = _recover_restore(root, legacy, application)
             if (application is not None and application.pending_id is not None
                     and application.verified_receipt is not None
+                    and recovered is None
                     and not os.path.lexists(state / "active")
                     and not os.path.lexists(legacy / "active")
                     and (pending_id := application.pending_id()) is not None):
                 recovered = application.verified_receipt(pending_id)
                 if recovered is not None:
-                    application.set_pending_id(pending_id, None)
-            if recovered is None:
-                recovered = _recover_restore(root, state, application)
-                if legacy_journal:
-                    recovered = _recover_restore(root, legacy, application) or recovered
+                    application.set_pending_id(pending_id, None, committed=True, allow_legacy_receipt=True)
             if application is not None:
                 if application.pending_id is not None and application.pending_id() is not None:
                     raise GitError("Pending restore journal is unavailable. Recover it from the original checkout.")
@@ -2288,7 +2291,7 @@ def restore_deliverable(
                 _sync_dir(Path(directory))
             restore_checkout_changes(root, (entry["path"] for entry in plan["entries"]), reject_conflicts=True)
             if restore_id is not None:
-                application.set_pending_id(None, restore_id)
+                application.set_pending_id(None, restore_id, receipt=receipt)
             for number, entry in enumerate(plan["entries"]):
                 target = _safe_entry(root, entry["path"])
                 backup = journal / f"old-{number}"

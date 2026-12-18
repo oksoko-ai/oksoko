@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import threading
 import time
@@ -21,7 +22,7 @@ from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
-from oksoko.core import OksokoEngine, PolicyViolationError
+from oksoko.core import OksokoEngine, PolicyViolationError, _unresolved_deliveries
 from oksoko.models import Mode, Role, TaskStatus
 from oksoko.observability import EVENT_CATALOG
 from oksoko.platform import get_platform
@@ -311,47 +312,149 @@ class ForgetTests(unittest.TestCase):
         self.assertIsNone(self.store.pending_restore_id(self.project_id))
         self.assertEqual(self.forget()["status"], "forgotten")
 
-    def test_restore_is_cleared_before_a_backup_becomes_removable(self):
+    def test_legacy_receipt_blocks_forget_when_checkout_moves_before_migration(self):
+        checkout, bundle, apply = self.restore_fixture()
+        with patch.object(git_utils, "_retire_restore", side_effect=OSError("interrupted before retirement")):
+            with self.assertRaisesRegex(OSError, "interrupted before retirement"):
+                apply()
+        plan_path = git_utils._restore_state_path(checkout) / "active" / "plan.json"
+        plan = json.loads(plan_path.read_bytes())
+        del plan["restore_id"]
+        plan_path.write_text(json.dumps(plan), encoding="utf-8")
+        self.make_legacy_receipt()
+        self.drop_restore_tracking_columns()
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE projects DROP COLUMN pending_restore_id")
+            db.execute("ALTER TABLE projects DROP COLUMN archived_path")
+            db.execute("DROP TABLE project_activities")
+            db.execute("PRAGMA user_version = 8")
+        moved = checkout.rename(checkout.with_name("moved-checkout"))
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertEqual(_unresolved_deliveries(self.paths, db, self.project_id), [])
+        event, = self.store.list_events(event_type="deliverable.applied")
+        self.assertEqual(event["payload"]["manifest_sha256"], bundle.manifest_sha256)
+
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(["forget", self.project_id, "--confirm"], engine=self.engine), 1)
+        self.assertIn("Complete it with deliverables apply", stderr.getvalue())
+        self.assertIsNotNone(self.store.get_project(self.project_id))
+        self.assertTrue(git_utils.has_pending_restore(moved))
+
+        moved.rename(checkout)
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        checkout.rename(moved)
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_missing_checkout_without_restore_history_can_be_forgotten(self):
+        shutil.rmtree(self.project)
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_restore_retirement_precedes_pending_clear_and_backup_removal(self):
         checkout, _, apply = self.restore_fixture()
         set_pending = self.store.set_pending_restore
 
-        def interrupt_clear(session, expected, restore_id):
+        def interrupt_clear(session, expected, restore_id, **kwargs):
             if restore_id is None:
+                self.assertFalse(git_utils.has_pending_restore(checkout))
+                self.assertTrue((git_utils._restore_state_path(checkout) / f"committed-{expected}").is_dir())
+                self.assertEqual(self.store.pending_restore_id(self.project_id), expected)
                 raise sqlite3.OperationalError("interrupted pending record clear")
-            return set_pending(session, expected, restore_id)
+            return set_pending(session, expected, restore_id, **kwargs)
 
         with patch.object(self.store, "set_pending_restore", side_effect=interrupt_clear):
             with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted pending record clear"):
                 apply()
         restore_id = self.store.pending_restore_id(self.project_id)
         self.assertIsNotNone(restore_id)
-        self.assertTrue(git_utils.has_pending_restore(checkout))
-        self.assertEqual(git_utils.restore_backups(checkout), {})
+        self.assertFalse(git_utils.has_pending_restore(checkout))
+        backup = f"committed-{restore_id}"
+        self.assertIn(backup, git_utils.restore_backups(checkout))
         self.assertFalse(self.store.get_lease(self.project_id).active)
         self.assertEqual(len(self.store.list_events(event_type="deliverable.applied")), 1)
+        args = ["restore-backups", "--root", str(checkout), "--remove", backup, "--confirm", "--json"]
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(main(args, engine=self.engine), 1)
+        self.assertIn("Selected backup has a pending restore", stderr.getvalue())
+        self.assertIn(backup, git_utils.restore_backups(checkout))
         with self.assertRaisesRegex(StoreError, "Complete it with deliverables apply"):
             self.forget(discard_deliverables=True)
         self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
         self.assertIsNone(self.store.pending_restore_id(self.project_id))
-        backup = f"committed-{restore_id}"
-        self.assertIn(backup, git_utils.restore_backups(checkout))
-        args = ["restore-backups", "--root", str(checkout), "--remove", backup, "--confirm", "--json"]
         with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(main(args, engine=self.engine), 0, stderr.getvalue())
         self.assertEqual(json.loads(stdout.getvalue())["backups"], [])
         self.assertEqual(len(self.store.list_events(event_type="deliverable.applied")), 1)
+        checkout.rename(checkout.with_name("moved-checkout"))
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def make_legacy_receipt(self):
+        event, = self.store.list_events(event_type="deliverable.applied")
+        payload = event["payload"]
+        del payload["restore_id"]
+        with self.store.transaction() as db:
+            db.execute("UPDATE events SET payload_json = ? WHERE event_id = ?", (json.dumps(payload), event["event_id"]))
+
+    def drop_restore_tracking_columns(self):
+        with self.store.transaction() as db:
+            db.execute("ALTER TABLE projects DROP COLUMN pending_restore_task_id")
+            db.execute("ALTER TABLE projects DROP COLUMN pending_restore_manifest_sha256")
+            db.execute("ALTER TABLE sessions DROP COLUMN restore_id")
+            db.execute("ALTER TABLE sessions DROP COLUMN restore_retired")
+            db.execute("ALTER TABLE events DROP COLUMN restore_retired")
+
+    def interrupt_after_restore_rename(self, apply):
+        def interrupt(journal, application, pending_id, **kwargs):
+            git_utils._retire_restore(journal, pending_id)
+            raise sqlite3.OperationalError("interrupted after retirement")
+
+        with patch.object(git_utils, "_finish_restore", side_effect=interrupt):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted after retirement"):
+                apply()
+
+    def test_removed_backup_recovers_61b5f7e_pending_restore(self):
+        checkout, bundle, apply = self.restore_fixture()
+        self.interrupt_after_restore_rename(apply)
+        restore_id = self.store.pending_restore_id(self.project_id)
+        self.make_legacy_receipt()
+        self.drop_restore_tracking_columns()
+        self.assertEqual(git_utils.restore_backups(checkout, remove=[f"committed-{restore_id}"]), {})
+        self.store = self.engine.store = StateStore(self.paths.db_file)
+        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
+
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        event, = self.store.list_events(event_type="deliverable.applied")
+        self.assertEqual(event["payload"]["manifest_sha256"], bundle.manifest_sha256)
+        self.assertNotIn("restore_id", event["payload"])
+        checkout.rename(checkout.with_name("moved-checkout"))
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_removed_backup_requires_matching_legacy_receipt_with_pending_metadata(self):
+        checkout, bundle, apply = self.restore_fixture()
+        self.interrupt_after_restore_rename(apply)
+        restore_id = self.store.pending_restore_id(self.project_id)
+        self.make_legacy_receipt()
+        git_utils.restore_backups(checkout, remove=[f"committed-{restore_id}"])
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET pending_restore_manifest_sha256 = ? WHERE project_id = ?",
+                       ("0" * 64, self.project_id))
+        with self.assertRaisesRegex(git_utils.GitError, "Pending restore journal is unavailable"):
+            apply()
+        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET pending_restore_manifest_sha256 = ? WHERE project_id = ?",
+                       (bundle.manifest_sha256, self.project_id))
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertIsNone(self.store.pending_restore_id(self.project_id))
+        checkout.rename(checkout.with_name("moved-checkout"))
         self.assertEqual(self.forget()["status"], "forgotten")
 
     def test_removed_backup_recovers_interrupted_retirement_from_verified_receipt(self):
         checkout, bundle, apply = self.restore_fixture()
-
-        def interrupt_legacy_retirement(journal, application, pending_id, **kwargs):
-            git_utils._retire_restore(journal, pending_id)
-            raise sqlite3.OperationalError("interrupted after legacy retirement rename")
-
-        with patch.object(git_utils, "_finish_restore", side_effect=interrupt_legacy_retirement):
-            with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted after legacy retirement"):
-                apply()
+        self.interrupt_after_restore_rename(apply)
         restore_id = self.store.pending_restore_id(self.project_id)
         backup = f"committed-{restore_id}"
         self.assertIn(backup, git_utils.restore_backups(checkout))

@@ -1547,7 +1547,7 @@ class OksokoEngine:
                     write_receipt=partial(self._write_delivery_receipt, session),
                     pending_id=partial(self.store.pending_restore_id, project.project_id),
                     set_pending_id=partial(self.store.set_pending_restore, session),
-                    verified_receipt=partial(self.store.verified_restore_receipt, project.project_id),
+                    verified_receipt=partial(self.store.verified_restore_receipt, session),
                 ),
                 **inclusion_options,
             )
