@@ -1750,18 +1750,18 @@ class StateStore:
         pending = self._require_active_project_tx(conn, project_id)
         if pending["pending_restore_id"] != restore_id:
             return None
-        # Older ledgers only stored the ID. Use the last restore session preceding
-        # recovery, excluding attempts already associated with this pending ID.
         has_pending_metadata = (pending["pending_restore_task_id"] is not None
                                 or pending["pending_restore_manifest_sha256"] is not None)
-        prior = None
+        first_unretired = None
         if allow_legacy and not has_pending_metadata:
-            prior = conn.execute(
+            # Older ledgers only stored the pending ID. Failed retries can follow
+            # the receipt, so use the start of the unretired restore history.
+            first_unretired = conn.execute(
                 """SELECT created_at, fencing_token FROM sessions
                    WHERE project_id = ? AND provider = 'deliverable-restore' AND fencing_token < ?
-                     AND (restore_id IS NOT ? OR restore_retired = 1)
-                   ORDER BY fencing_token DESC LIMIT 1""",
-                (project_id, session.fencing_token, restore_id),
+                     AND restore_retired = 0
+                   ORDER BY fencing_token LIMIT 1""",
+                (project_id, session.fencing_token),
             ).fetchone()
         legacy = None
         for row in conn.execute(
@@ -1789,9 +1789,9 @@ class StateStore:
                            and digest == pending["pending_restore_manifest_sha256"])
             else:
                 created_at = parse_iso(row["created_at"])
-                started_at = parse_iso(prior["created_at"]) if prior else None
+                started_at = parse_iso(first_unretired["created_at"]) if first_unretired else None
                 matches = (created_at is not None and started_at is not None and created_at >= started_at
-                           and row["fencing_token"] >= prior["fencing_token"])
+                           and row["fencing_token"] >= first_unretired["fencing_token"])
             if matches:
                 legacy = row, (task_id, digest, files)
         return legacy
@@ -1823,15 +1823,13 @@ class StateStore:
                            (restore_id, session.session_id))
             else:
                 # The caller has synced retirement before entering this transaction.
-                receipt_session = None
                 if match:
                     event, _ = match
                     tx.execute("UPDATE events SET restore_retired = 1 WHERE event_id = ?", (event["event_id"],))
-                    receipt_session = event["session_id"]
                 tx.execute(
                     """UPDATE sessions SET restore_retired = 1 WHERE project_id = ?
-                       AND (restore_id = ? OR session_id IN (?, ?))""",
-                    (session.project_id, expected, session.session_id, receipt_session),
+                       AND provider = 'deliverable-restore' AND restore_retired = 0 AND fencing_token <= ?""",
+                    (session.project_id, session.fencing_token),
                 )
 
     def delivery_discarded(self, project_id: str, task_id: str, manifest_sha256: str) -> bool:
