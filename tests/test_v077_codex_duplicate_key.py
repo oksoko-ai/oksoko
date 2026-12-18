@@ -13,6 +13,7 @@ from oksoko.models import ErrorKind
 from oksoko.runner import ProcessProgress, ProcessResult, ProcessRunner
 
 SECRET = "sk-proj-SUPERSECRETVALUE1234567890abcdef"
+OPAQUE_SECRET = "opaque_secret_token_xyz"
 THREAD = '{"type":"thread.started","thread_id":"thr-dup"}'
 MESSAGE = '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Done"}}'
 COMPLETED = '{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":2}}'
@@ -77,7 +78,7 @@ class ProtectedDuplicateKeyTests(unittest.TestCase):
             "$.item.status": '{"type":"item.completed","item":{"id":"c","type":"command_execution",'
                              '"command":"pytest","status":"failed","status":"completed","exit_code":0}}',
             # Unknown item fields are still part of the protected item object.
-            "$.item.extra": '{"type":"item.completed","item":{"id":"c","type":"reasoning","extra":1,"extra":2}}',
+            "$.item.<key>": '{"type":"item.completed","item":{"id":"c","type":"reasoning","extra":1,"extra":2}}',
             "$.item.error.message": '{"type":"item.completed","item":{"id":"c","type":"mcp_tool_call",'
                                     '"error":{"message":"a","message":"b"}}}',
             "$.item.changes[0].path": '{"type":"item.completed","item":{"id":"f","type":"file_change",'
@@ -126,7 +127,7 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
         ('{"type":"item.completed","item":{"id":"t1","type":"mcp_tool_call","server":"docs","tool":"search",'
          '"status":"completed","arguments":{"query":"a","query":"b"},'
          '"result":{"content":[{"type":"text","type":"text","text":"r"}]}}}'),
-        '{"type":"codex.session_meta","meta":{"source":"cli","source":"exec"}}',
+        '{"type":"codex.session_meta","metadata":{"source":"cli","source":"exec"}}',
         '{"type":"item.updated","item":{"id":"td","type":"todo_list","items":[{"text":"a","text":"b"}]}}',
     ]
 
@@ -139,9 +140,9 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
         self.assertIn(ProcessProgress("mcp_tool_call"), progresses)
         self.assertEqual(progresses[-1], ProcessProgress.TURN_COMPLETED)
         expected = [
-            {"event_type": "item.completed", "path": "$.item.arguments.query"},
+            {"event_type": "item.completed", "path": "$.item.arguments.<key>"},
             {"event_type": "item.completed", "path": "$.item.result.content[0].type"},
-            {"event_type": "codex.session_meta", "path": "$.meta.source"},
+            {"event_type": "<event>", "path": "$.metadata.<key>"},
             {"event_type": "item.updated", "path": "$.item.items[0].text"},
         ]
         self.assertEqual(evidence.tolerated_duplicate_keys, expected)
@@ -195,7 +196,7 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
         self.assertEqual(evidence.result(), (True, None))
         self.assertEqual(evidence.tolerated_duplicate_key_count, 40)
         self.assertEqual(len(evidence.tolerated_duplicate_keys), 16)
-        self.assertEqual(evidence.tolerated_duplicate_keys[0]["path"], "$.meta.k0.v")
+        self.assertEqual(evidence.tolerated_duplicate_keys[0]["path"], "$.<key>.<key>.<key>")
 
     def test_deeply_nested_tolerated_duplicate_is_located_without_recursion(self):
         depth = 400
@@ -203,7 +204,7 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
         evidence, _ = _feed([THREAD, line, MESSAGE, COMPLETED])
         self.assertEqual(evidence.result(), (True, None))
         path = evidence.tolerated_duplicate_keys[0]["path"]
-        self.assertTrue(path.startswith("$.meta.n.n"))
+        self.assertTrue(path.startswith("$.<key>.<key>.<key>"))
         self.assertTrue(path.endswith("..."))
         self.assertLessEqual(len(path), 128)
 
@@ -211,13 +212,13 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
 class SafeDiagnosticPathTests(unittest.TestCase):
     def test_path_formatting(self):
         self.assertEqual(safe_json_key_path(()), "$")
-        self.assertEqual(safe_json_key_path(("item", "arguments", 0, "query")), "$.item.arguments[0].query")
+        self.assertEqual(safe_json_key_path(("item", "arguments", 0, "query")), "$.item.arguments[0].<key>")
 
     def test_unsafe_key_names_are_masked(self):
-        for unsafe in (SECRET, "ghp_" + "A" * 36, "user's private note", "a" * 33, "naïve", "x.y", "", "1abc",
+        for unsafe in (SECRET, OPAQUE_SECRET, "ghp_" + "A" * 36, "user's private note", "a" * 33, "naïve", "x.y", "", "1abc",
                        "line\nbreak", "$.item"):
             with self.subTest(unsafe=unsafe):
-                self.assertEqual(safe_json_key_path(("meta", unsafe)), "$.meta.<key>")
+                self.assertEqual(safe_json_key_path(("metadata", unsafe)), "$.metadata.<key>")
 
     def test_secret_key_names_and_values_never_reach_diagnostics(self):
         benign = json.dumps({"type": "codex.meta", "meta": {}})[:-3] + (
@@ -226,8 +227,8 @@ class SafeDiagnosticPathTests(unittest.TestCase):
         evidence, _ = _feed([THREAD, benign, MESSAGE, COMPLETED])
         self.assertEqual(evidence.result(), (True, None))
         self.assertEqual(evidence.tolerated_duplicate_keys, [
-            {"event_type": "codex.meta", "path": "$.meta.<key>"},
-            {"event_type": "codex.meta", "path": "$.meta.<key>.token"},
+            {"event_type": "<event>", "path": "$.<key>.<key>"},
+            {"event_type": "<event>", "path": "$.<key>.<key>.<key>"},
         ])
         lines = [THREAD, benign, protected, COMPLETED]
         evidence, _ = _feed(lines)
@@ -238,11 +239,25 @@ class SafeDiagnosticPathTests(unittest.TestCase):
             self.assertNotIn(SECRET, text)
             self.assertNotIn("SUPERSECRET", text)
 
-    def test_secret_event_type_is_not_echoed_in_tolerated_diagnostics(self):
-        line = json.dumps({"type": f"codex.{SECRET}"})[:-1] + ',"meta":{"a":1,"a":2}}'
-        evidence, _ = _feed([THREAD, line, MESSAGE, COMPLETED])
-        for entry in evidence.tolerated_duplicate_keys:
-            self.assertNotIn("SUPERSECRET", entry["event_type"])
+    def test_opaque_secrets_are_masked_in_success_and_failure_diagnostics(self):
+        benign = f'{{"type":"codex.{OPAQUE_SECRET}","metadata":{{"{OPAQUE_SECRET}":1,"{OPAQUE_SECRET}":2}}}}'
+        protected = f'{{"type":"error","error":{{"{OPAQUE_SECRET}":1,"{OPAQUE_SECRET}":2}}}}'
+        expected = [{"event_type": "<event>", "path": "$.metadata.<key>"}]
+        for extra, ok, path in (([], True, None), ([protected], False, "$.error.<key>")):
+            with self.subTest(ok=ok):
+                lines = [THREAD, benign, *extra, MESSAGE, COMPLETED]
+                evidence, _ = _feed(lines)
+                self.assertEqual(evidence.result(), (ok, None))
+                self.assertEqual(evidence.duplicate_key_path, path)
+                self.assertEqual(evidence.tolerated_duplicate_keys, expected)
+                summary = evidence.output_summary(4096)
+                self.assertEqual(summary.metadata.get("duplicate_key_path"), path)
+                run = CodexAdapter().parse_output(_proc("\n".join(lines)))
+                self.assertEqual(run.ok, ok)
+                self.assertEqual(run.raw_metadata.get("parse_error_location"), path)
+                self.assertEqual(run.raw_metadata["tolerated_duplicate_keys"], expected)
+                for diagnostic in (summary.metadata, run.raw_metadata, run.error_message):
+                    self.assertNotIn(OPAQUE_SECRET, str(diagnostic))
 
     def test_runner_log_keeps_stable_reason_and_omits_raw_values(self):
         script = (

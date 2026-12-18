@@ -2011,6 +2011,47 @@ def _is_restore_downgrade_marker(path: Path) -> bool:
         return stat.S_ISREG(os.fstat(marker.fileno()).st_mode) and marker.read(info.st_size + 1) == _RESTORE_DOWNGRADE_MARKER
 
 
+def has_pending_restore(project_path: Path) -> bool:
+    """Check the checkout's restore locations without taking the restore lock or changing files."""
+    lstat = get_platform().lstat
+    for directory in (project_path, *project_path.parents):
+        try:
+            lstat(directory / ".git")
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        top = _run_git(["rev-parse", "--show-toplevel"], directory, text=False)
+        if top.returncode == 0:
+            root = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
+            state = _restore_state_path(root)
+        elif top.stderr.strip() == b"fatal: not a git repository (or any of the parent directories): .git":
+            # An empty .git directory can be a sandbox placeholder. Check for a journal
+            # at the standard paths even if Git cannot recognize the administrative directory.
+            root = directory
+            state = root / ".git" / _RESTORE_STATE
+        else:
+            raise GitError("Cannot verify the Git checkout")
+        break
+    else:
+        return False
+
+    legacy = root / _RESTORE_STATE
+    for location in (state, legacy):
+        try:
+            info = lstat(location)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            if location == legacy and _is_restore_downgrade_marker(legacy):
+                continue
+            raise GitError("Unsafe restore state directory")
+        try:
+            lstat(location / "active")
+        except FileNotFoundError:
+            continue
+        return True
+    return False
+
+
 @contextmanager
 def _linked_restore_guard(marker: Path, state: Path) -> Iterator[None]:
     """Keep legacy restore code out while an administrative journal may need recovery."""

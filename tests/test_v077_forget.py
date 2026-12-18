@@ -15,6 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from oksoko import git_utils
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
@@ -186,6 +187,49 @@ class ForgetTests(unittest.TestCase):
         with self.assertRaises(StoreError):
             self.engine.inspect_deliverable(self.project, "worker")
         self.assertEqual(self.file.read_text(encoding="utf-8"), "Keep this file.")
+
+    def test_interrupted_restore_blocks_forget_even_with_discard(self):
+        checkout = self.project.parent
+        for args in (["init", "--template=", "-b", "main"], ["add", "--", "demo/project.txt"],
+                     ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-qm", "Fixture"]):
+            result = git_utils._run_git(args, checkout, isolated_config=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        task_id = "worker"
+        handle = git_utils.create_isolated_worktree(self.project, self.root / "workers", task_id)
+        (handle.effective_working_dir / self.file.name).write_text("Restored file.", encoding="utf-8")
+        bundle = git_utils.capture_worktree_deliverable(
+            handle, self.paths.delivery_location(self.project_id), task_id,
+        )
+
+        def apply():
+            return self.engine.apply_deliverable(
+                self.project, task_id, confirm=True, expected_manifest_sha256=bundle.manifest_sha256,
+            )
+
+        append = self.store.append_event
+
+        def interrupt_receipt(event_type, *args, **kwargs):
+            if event_type == "deliverable.applied":
+                raise sqlite3.OperationalError("interrupted receipt")
+            return append(event_type, *args, **kwargs)
+
+        with patch.object(self.store, "append_event", side_effect=interrupt_receipt):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted receipt"):
+                apply()
+        journal = git_utils._restore_state_path(checkout) / "active"
+        self.assertTrue((journal / "committed").is_file())
+        self.assertFalse(self.store.get_lease(self.project_id).active)
+        for discard in (False, True):
+            with self.subTest(discard_deliverables=discard):
+                with self.assertRaisesRegex(StoreError, "Complete it with deliverables apply"):
+                    self.forget(discard_deliverables=discard)
+        self.assertTrue((journal / "committed").is_file())
+        self.assertEqual(self.store.get_project_by_path(self.project).project_id, self.project_id)
+        self.assertFalse(self.store.list_events(event_type="deliverable.discarded"))
+        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.forget()["status"], "forgotten")
 
     def test_legacy_subfolder_and_derived_turns_stay_out_after_root_change(self):
         work = self.work()

@@ -69,6 +69,19 @@ class StoreError(Exception):
     """Base error for state store failures."""
 
 
+def delivery_manifest_digest(payload: object, key: str = "manifest_sha256") -> str | None:
+    digest = payload.get(key) if isinstance(payload, dict) else None
+    return digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+
+
+def applied_delivery_digests(payload: object) -> set[str]:
+    """Return the validated receipt digests for plain and Include Apply."""
+    return {
+        digest for key in ("manifest_sha256", "source_manifest_sha256")
+        if (digest := delivery_manifest_digest(payload, key)) is not None
+    }
+
+
 class CheckpointedReadBusyError(StoreError):
     """The state database changed or has an active WAL."""
 
@@ -1712,7 +1725,7 @@ class StateStore:
             self.finish_project_activity(activity_id, acquire_budget_ms=None)
 
     def forget_project(
-        self, selector: str | Path, job_blockers: Callable[[str, Path], list[str]],
+        self, selector: str | Path, external_blockers: Callable[[str, Path], list[str]],
         unresolved_deliveries: Callable[[sqlite3.Connection, str], list[dict[str, str | None]]],
         *, discard_deliverables: bool = False,
     ) -> dict[str, Any]:
@@ -1737,7 +1750,7 @@ class StateStore:
             result = {"project_id": project_id, "canonical_path": str(path)}
             if self._is_forgotten(row):
                 return {"status": "forgotten", **result, "discarded_deliverables": []}
-            blockers = self._forget_activity_blockers(tx, project_id) + job_blockers(project_id, path)
+            blockers = self._forget_activity_blockers(tx, project_id) + external_blockers(project_id, path)
             if blockers:
                 return {"status": "blocked", **result, "blockers": blockers}
             deliveries = unresolved_deliveries(tx, project_id)
@@ -4534,9 +4547,8 @@ class StateStore:
         event = self.recorded_delivery_event(project_id, task_id)
         if event is None:
             return None
-        payload = event["payload"]
-        digest = payload.get("manifest_sha256") if isinstance(payload, dict) else None
-        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        digest = delivery_manifest_digest(event["payload"])
+        if digest is None:
             raise StoreError("Invalid recorded deliverable digest")
         return digest
 
@@ -4602,17 +4614,20 @@ class StateStore:
         finally:
             conn.close()
 
-        captures: dict[str, str] = {}
-        receipts: dict[str, set[str | None]] = {}
+        captures: dict[str, str | None] = {}
+        receipts: dict[str, set[str]] = {}
+        legacy_receipts: set[str] = set()
         for row in events:
             event = self._event_from_row(row)
+            task_id = event["task_id"]
             payload = event["payload"]
-            digest = payload.get("manifest_sha256") if isinstance(payload, dict) else None
             if event["event_type"] == "deliverable.applied":
-                if digest is None or isinstance(digest, str):
-                    receipts.setdefault(event["task_id"], set()).add(digest)
-            elif isinstance(digest, str):
-                captures[event["task_id"]] = digest
+                receipts.setdefault(task_id, set()).update(applied_delivery_digests(payload))
+                if (isinstance(payload, dict) and not payload.get("_corrupt_payload_quarantined")
+                        and payload.get("manifest_sha256") is None and "source_manifest_sha256" not in payload):
+                    legacy_receipts.add(task_id)
+            else:
+                captures[task_id] = delivery_manifest_digest(payload)
 
         result = []
         for task in tasks:
@@ -4622,7 +4637,7 @@ class StateStore:
                 **dict(task),
                 "error_message": safe_error_detail(task["error_kind"], task["error_message"]) or task["error_kind"],
                 "cleanup_pending": cleanup.get(task_id, False),
-                "delivery_applied": None in applied or (
+                "delivery_applied": task_id in legacy_receipts or (
                     captures[task_id] in applied if task_id in captures else bool(applied)
                 ),
             })

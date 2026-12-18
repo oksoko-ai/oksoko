@@ -75,6 +75,7 @@ from oksoko.git_utils import (
     discard_unstarted_worktree,
     excluded_delivery_paths,
     git_checkout_root,
+    has_pending_restore,
     read_verified_patch_preview,
     inspect_git,
     project_file_snapshot,
@@ -126,7 +127,7 @@ from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, j
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
 from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.panel_i18n import translate
-from oksoko.platform import PlatformUnsupportedError, WindowsPlatform, get_platform
+from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.quota import (
     QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity, quota_pool_aliases,
     history_quota_pool,
@@ -152,7 +153,7 @@ from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, EffortBindingError, FencingTokenError, LeaseConflictError,
     StateStore, StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, has_managed_worker_marker,
-    safe_error_detail,
+    applied_delivery_digests, delivery_manifest_digest, safe_error_detail,
     is_sqlite_contention, sanitize_execution_spec,
 )
 from oksoko.timeline import handoff_measurements, reset_timing
@@ -435,12 +436,13 @@ def _unresolved_deliveries(paths: OksokoPaths, tx: sqlite3.Connection, project_i
                     OR (event_type = 'task.transitioned' AND instr(payload_json, '"manifest_sha256"') > 0))
                ORDER BY event_id""", (project_id, task_id),
         ):
-            digest = StateStore._event_from_row(row)["payload"].get("manifest_sha256")
-            digest = digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+            payload = StateStore._event_from_row(row)["payload"]
             if row["event_type"] == "task.transitioned":
-                capture = digest
-            elif digest is not None:
-                (applied if row["event_type"] == "deliverable.applied" else discarded).add(digest)
+                capture = delivery_manifest_digest(payload)
+            elif row["event_type"] == "deliverable.applied":
+                applied.update(applied_delivery_digests(payload))
+            elif (digest := delivery_manifest_digest(payload)) is not None:
+                discarded.add(digest)
         digest = capture
         if task_id in on_disk:
             try:
@@ -1586,9 +1588,17 @@ class OksokoEngine:
         from oksoko.telegram_bot import _ACTIVE as telegram_active
         from oksoko.work import PENDING as work_pending
 
-        def job_blockers(project_id: str, path: Path) -> list[str]:
+        def external_blockers(project_id: str, path: Path) -> list[str]:
             if self.paths.is_conversation_workspace(path):
                 raise StoreError("Internal conversation workspaces cannot be forgotten.")
+            # Admission and the store transaction prevent a new managed apply from starting here.
+            try:
+                pending_restore = has_pending_restore(path)
+            except (GitError, OSError, UnsafePathError, RuntimeError) as exc:
+                raise StoreError("Cannot verify restore journal state before forgetting this project.") from exc
+            if pending_restore:
+                raise StoreError("An interrupted restore is pending. Complete it with deliverables apply "
+                                 "from the original project before forgetting it.")
             blockers = []
             for database, table, statuses, label in (
                 (self.paths.data_dir / "conversations" / "history.db", "panel_work", work_pending, "work_job"),
@@ -1622,7 +1632,7 @@ class OksokoEngine:
             return blockers
 
         return self.store.forget_project(
-            project_id_or_path, job_blockers,
+            project_id_or_path, external_blockers,
             lambda tx, project_id: _unresolved_deliveries(self.paths, tx, project_id),
             discard_deliverables=discard_deliverables,
         )

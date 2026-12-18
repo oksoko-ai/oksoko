@@ -111,6 +111,25 @@ class IncludedDeliveryTests(unittest.TestCase):
         self.assertEqual((self.repo / "cache.ignored").read_bytes(), b"approved\n")
         self.assertFalse((self.repo / "other.ignored").exists())
 
+    def test_include_apply_resolves_source_delivery_for_queue_and_forget(self):
+        task, _, bundle = self.delivery({"cache.ignored": b"approved\n"})
+        with self.engine.store.transaction() as tx:
+            tx.execute("UPDATE tasks SET status = 'succeeded', deliverable_path = ? WHERE task_id = ?",
+                       (str(bundle.deliverable_dir), task))
+        project_id = self.project.project_id
+        entry, = self.engine.store.inspect_project_queue(project_id)
+        self.assertFalse(entry["delivery_applied"])
+        self.assertEqual(self.engine.forget_project(project_id, confirm=True)["blockers"], ["deliverable"])
+
+        preview = self.preview(task, "cache.ignored")
+        self.assertNotEqual(preview["approval_sha256"], bundle.manifest_sha256)
+        self.apply(task, bundle, preview, "cache.ignored")
+        entry, = self.engine.store.inspect_project_queue(project_id)
+        self.assertTrue(entry["delivery_applied"])
+        forgotten = self.engine.forget_project(project_id, confirm=True)
+        self.assertEqual(forgotten["status"], "forgotten")
+        self.assertEqual(forgotten["discarded_deliverables"], [])
+
     def test_recorded_source_digest_is_required_before_staging(self):
         task, handle = self.worker()
         (handle.worktree_path / "cache.ignored").write_bytes(b"payload\n")

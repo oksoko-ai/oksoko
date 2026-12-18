@@ -346,17 +346,8 @@ def _query_codex_app_server(
 
 
 _BENIGN_CODEX_EVENT_RE = re.compile(r"^(?:codex|response)\.[A-Za-z0-9_.-]{1,64}$")
-_SAFE_EVENT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.]+")
 _TRANSIENT_RECONNECT_RE = re.compile(r"^reconnecting\b", re.IGNORECASE)
 _MAX_INVALID_REASON_CHARS = 48
-
-
-def _safe_unexpected_event_reason(kind: str) -> str:
-    redacted = redact_secrets(kind).strip()
-    match = _SAFE_EVENT_TOKEN_RE.match(redacted)
-    prefix = match.group(0)[:24] if match else "unknown"
-    return f"unexpected_event_type:{prefix}"[:_MAX_INVALID_REASON_CHARS]
-
 
 # Duplicate JSON keys fail closed wherever the observer derives protocol meaning: the event
 # envelope, the ``item`` object, and these subtrees. Other nested payloads (tool arguments,
@@ -367,7 +358,16 @@ _PROTECTED_EVENT_SUBTREES = frozenset({
 _PROTECTED_ITEM_SUBTREES = frozenset({
     "type", "id", "text", "status", "exit_code", "command", "error", "changes", "server", "tool",
 })
-_SAFE_KEY_SEGMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,31}")
+_DIAGNOSTIC_JSON_KEYS = _PROTECTED_EVENT_SUBTREES | _PROTECTED_ITEM_SUBTREES | frozenset({
+    "item", "metadata", "arguments", "result", "content", "items", "aggregated_output", "path", "kind",
+    "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "input_tokens_details",
+    "output_tokens_details", "cached_tokens", "reasoning_tokens", "details",
+})
+_DIAGNOSTIC_EVENT_TYPES = frozenset({
+    "thread.started", "turn.started", "turn.completed", "turn.failed",
+    "item.started", "item.updated", "item.completed", "error",
+    "response.created", "response.completed", "response.failed", "codex.error",
+})
 _MAX_KEY_PATH_CHARS = 128
 _MAX_DUPLICATE_DIAGNOSTICS = 16
 
@@ -383,7 +383,7 @@ def _duplicate_key_protected(path: tuple[str | int, ...]) -> bool:
 def _safe_key_segment(segment: str | int) -> str:
     if isinstance(segment, int):
         return f"[{segment}]"
-    if _SAFE_KEY_SEGMENT_RE.fullmatch(segment) and redact_secrets(segment) == segment:
+    if segment in _DIAGNOSTIC_JSON_KEYS:
         return f".{segment}"
     return ".<key>"  # Provider-controlled names may carry user content or credentials.
 
@@ -517,7 +517,7 @@ class CodexTurnEvidence:
                 if kind.endswith((".error", ".failed")) or event.get("error") is not None:
                     self._record_error(event, transient_allowed=False)
                 return
-            self._invalidate(_safe_unexpected_event_reason(kind))
+            self._invalidate("unexpected_event_type:<event>")
             return
         session = event.get("thread_id") or event.get("session_id")
         if self.session_id is None and isinstance(session, str):
@@ -563,9 +563,7 @@ class CodexTurnEvidence:
                 self._invalidate("duplicate_json_key")
                 return False
         kind = event.get("type") if isinstance(event, dict) else None
-        event_type = "unknown"
-        if isinstance(kind, str) and (match := _SAFE_EVENT_TOKEN_RE.match(redact_secrets(kind).strip())):
-            event_type = match.group(0)[:48]
+        event_type = kind if isinstance(kind, str) and kind in _DIAGNOSTIC_EVENT_TYPES else "<event>"
         for path, name in duplicates:
             self.tolerated_duplicate_key_count += 1
             if len(self.tolerated_duplicate_keys) < _MAX_DUPLICATE_DIAGNOSTICS:

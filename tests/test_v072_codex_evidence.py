@@ -133,9 +133,9 @@ class CodexEvidenceTests(unittest.TestCase):
             ("non_object", [f'["{secret}"]', '{"type":"turn.completed","usage":{}}'], "non_object_json"),
             ("missing_type", [f'{{"payload":"{secret}"}}', '{"type":"turn.completed","usage":{}}'], "missing_event_type"),
             ("unexpected_type", [json.dumps({"type": "error_unknown", "message": secret}), '{"type":"turn.completed","usage":{}}'],
-             "unexpected_event_type:error_unknown"),
+             "unexpected_event_type:<event>"),
             ("unexpected_secret_type", [json.dumps({"type": secret}), '{"type":"turn.completed","usage":{}}'],
-             "unexpected_event_type:unknown"),
+             "unexpected_event_type:<event>"),
             ("duplicate_turn_completed", [
                 '{"type":"turn.completed","usage":{"input_tokens":1}}',
                 '{"type":"turn.completed","usage":{"input_tokens":2}}',
@@ -207,9 +207,10 @@ class CodexEvidenceTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout_validation, (False, None))
-            self.assertEqual(observer.invalid_reason, "unexpected_event_type:custom_unknown_evt")
+            self.assertEqual(observer.invalid_reason, "unexpected_event_type:<event>")
             log_text = Path(proc.log_path).read_text(encoding="utf-8")
-            self.assertIn("observer_invalid_reason=unexpected_event_type:custom_unknown_evt", log_text)
+            self.assertIn("observer_invalid_reason=unexpected_event_type:<event>", log_text)
+            self.assertNotIn("custom_unknown_evt", log_text)
             self.assertIn("=== STDOUT ===\n[omitted]\n", log_text)
             self.assertNotIn(secret, log_text)
 
