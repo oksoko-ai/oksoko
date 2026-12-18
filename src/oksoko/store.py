@@ -1753,22 +1753,11 @@ class StateStore:
         pending = self._require_active_project_tx(conn, project_id)
         if pending["pending_restore_id"] != restore_id:
             return None
-        has_pending_metadata = (pending["pending_restore_task_id"] is not None
-                                or pending["pending_restore_manifest_sha256"] is not None)
-        first_unretired = None
-        if allow_legacy and not has_pending_metadata:
-            # Older ledgers only stored the pending ID. Failed retries can follow
-            # the receipt, so use the start of the unretired restore history.
-            first_unretired = conn.execute(
-                """SELECT created_at, fencing_token FROM sessions
-                   WHERE project_id = ? AND provider = 'deliverable-restore' AND fencing_token < ?
-                     AND restore_retired = 0
-                   ORDER BY fencing_token LIMIT 1""",
-                (project_id, session.fencing_token),
-            ).fetchone()
+        pending_delivery = (pending["pending_restore_task_id"], pending["pending_restore_manifest_sha256"])
+        has_pending_metadata = pending_delivery != (None, None)
         legacy = None
         for row in conn.execute(
-            """SELECT e.*, s.fencing_token FROM events e JOIN sessions s
+            """SELECT e.* FROM events e JOIN sessions s
                ON s.session_id = e.session_id AND s.project_id = e.project_id
                WHERE e.project_id = ? AND e.event_type = 'deliverable.applied'
                  AND e.actor = 'oksoko.user' AND s.provider = 'deliverable-restore'
@@ -1785,18 +1774,11 @@ class StateStore:
             receipt_id = payload.get("restore_id")
             if receipt_id == restore_id:
                 return task_id, digest, files
-            if not allow_legacy or receipt_id is not None or row["restore_retired"] or legacy is not None:
+            if (not allow_legacy or not has_pending_metadata or receipt_id is not None
+                    or row["restore_retired"] or legacy is not None):
                 continue
-            if has_pending_metadata:
-                matches = (task_id == pending["pending_restore_task_id"]
-                           and digest == pending["pending_restore_manifest_sha256"])
-            else:
-                created_at = parse_iso(row["created_at"])
-                started_at = parse_iso(first_unretired["created_at"]) if first_unretired else None
-                matches = ((task_id, digest) == expected_delivery
-                           and created_at is not None and started_at is not None and created_at >= started_at
-                           and row["fencing_token"] >= first_unretired["fencing_token"])
-            if matches:
+            delivery = (task_id, digest)
+            if delivery == pending_delivery and (expected_delivery is None or delivery == expected_delivery):
                 legacy = task_id, digest, files
         return legacy
 

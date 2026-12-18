@@ -434,50 +434,9 @@ class ForgetTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted after retirement"):
                 apply()
 
-    def test_removed_backup_recovers_61b5f7e_pending_restore(self):
-        checkout, bundle, apply = self.restore_fixture()
-        self.interrupt_after_restore_rename(apply)
-        restore_id = self.store.pending_restore_id(self.project_id)
-        self.make_legacy_receipt()
-        self.drop_restore_tracking_columns()
-        self.assertEqual(git_utils.restore_backups(checkout, remove=[f"committed-{restore_id}"]), {})
-        self.store = self.engine.store = StateStore(self.paths.db_file)
-        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
-
-        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
-        self.assertIsNone(self.store.pending_restore_id(self.project_id))
-        event, = self.store.list_events(event_type="deliverable.applied")
-        self.assertEqual(event["payload"]["manifest_sha256"], bundle.manifest_sha256)
-        self.assertNotIn("restore_id", event["payload"])
-        checkout.rename(checkout.with_name("moved-checkout"))
-        self.assertEqual(self.forget()["status"], "forgotten")
-
-    def test_removed_backup_recovers_61b5f7e_pending_restore_after_failed_retry(self):
-        checkout, _, apply = self.restore_fixture()
-        self.interrupt_after_restore_rename(apply)
-        restore_id = self.store.pending_restore_id(self.project_id)
-        self.make_legacy_receipt()
-        original_receipt, = self.store.list_events(event_type="deliverable.applied")
-        self.assertEqual(git_utils.restore_backups(checkout, remove=[f"committed-{restore_id}"]), {})
-
-        # At 61b5f7e, a retry with no journal fails without looking up the receipt.
-        with patch.object(self.store, "verified_restore_receipt", return_value=None):
-            with self.assertRaisesRegex(git_utils.GitError, "Pending restore journal is unavailable"):
-                apply()
-        retry = self.store.get_session(self.store.get_lease(self.project_id).session_id)
-        self.assertEqual(retry.status, "failed")
-        self.assertNotEqual(retry.session_id, original_receipt["session_id"])
-        self.assertEqual(self.store.list_events(event_type="deliverable.applied"), [original_receipt])
-        self.drop_restore_tracking_columns()
-        self.store = self.engine.store = StateStore(self.paths.db_file)
-        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
-
-        self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
-        self.assertIsNone(self.store.pending_restore_id(self.project_id))
-        self.assertEqual(self.store.list_events(event_type="deliverable.applied"), [original_receipt])
-
     def test_removed_backup_requires_matching_legacy_receipt_with_pending_metadata(self):
         checkout, bundle, apply = self.restore_fixture()
+        _, apply_other = self.restore_delivery("second-worker", "second.txt")
         self.interrupt_after_restore_rename(apply)
         restore_id = self.store.pending_restore_id(self.project_id)
         self.make_legacy_receipt()
@@ -491,12 +450,15 @@ class ForgetTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute("UPDATE projects SET pending_restore_manifest_sha256 = ? WHERE project_id = ?",
                        (bundle.manifest_sha256, self.project_id))
+        with self.assertRaisesRegex(git_utils.GitError, "Pending restore journal is unavailable"):
+            apply_other()
+        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
         self.assertEqual(apply()["applied_files"], ["demo/project.txt"])
         self.assertIsNone(self.store.pending_restore_id(self.project_id))
         checkout.rename(checkout.with_name("moved-checkout"))
-        self.assertEqual(self.forget()["status"], "forgotten")
+        self.assertEqual(self.forget(discard_deliverables=True)["status"], "forgotten")
 
-    def test_missing_journal_rejects_unrelated_legacy_receipt_without_pending_metadata(self):
+    def test_missing_journal_preserves_pending_restore_without_metadata_on_either_retry(self):
         checkout, _, apply_first = self.restore_fixture()
         _, apply_second = self.restore_delivery("second-worker", "second.txt")
         self.assertEqual(apply_first()["applied_files"], ["demo/project.txt"])
@@ -510,13 +472,15 @@ class ForgetTests(unittest.TestCase):
 
         original_receipt, = self.store.list_events(event_type="deliverable.applied")
         self.assertEqual(original_receipt["task_id"], "worker")
+        self.assertNotIn("restore_id", original_receipt["payload"])
         self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
         self.assertFalse(git_utils.has_pending_restore(checkout))
-        with self.assertRaises(git_utils.GitError) as error:
-            apply_second()
-        self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
-        self.assertIn("Pending restore journal is unavailable", str(error.exception))
-        self.assertEqual(self.store.list_events(event_type="deliverable.applied"), [original_receipt])
+        for task_id, retry in (("second-worker", apply_second), ("worker", apply_first)):
+            with self.subTest(task_id=task_id):
+                with self.assertRaisesRegex(git_utils.GitError, "Pending restore journal is unavailable"):
+                    retry()
+                self.assertEqual(self.store.pending_restore_id(self.project_id), restore_id)
+                self.assertEqual(self.store.list_events(event_type="deliverable.applied"), [original_receipt])
 
     def test_forget_after_later_restore_retires_earlier_legacy_receipt(self):
         checkout, _, apply_first = self.restore_fixture()
