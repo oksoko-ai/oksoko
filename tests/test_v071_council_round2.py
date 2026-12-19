@@ -210,6 +210,24 @@ class RoundTwoTests(CouncilCommandCase):
         self.assertTrue(packet.evaluated(valid))
         self.assertTrue(packet.evaluated(valid + "\n" + valid))
 
+    def test_source_evaluation_requires_quotes_unique_to_each_source(self):
+        heading = "## Shared review heading"
+        excerpts = ("Project authorization checks the registered owner.",
+                    "The retry preserves a completed reviewer result.")
+        bodies = [f"\n{heading}\n{excerpt}" for excerpt in excerpts]
+        reports = [(f"r1-{i}", sha256(body.encode()).hexdigest(), body)
+                   for i, body in enumerate(bodies, 1)]
+        _, (packet,) = round_two_packets("Review", "f" * 64, reports, 4096)
+        part = evaluation_for_prompt(packet.prompt)
+        self.assertTrue(packet.evaluated(answer(part, evidence=dict(zip(packet.sources, excerpts)))))
+        for invalid in (
+            {"r1-1": heading, "r1-2": heading},
+            {"r1-1": heading + "\n", "r1-2": excerpts[1]},
+            {"r1-1": excerpts[0], "r1-2": "\n" + heading},
+        ):
+            with self.subTest(evidence=invalid):
+                self.assertFalse(packet.evaluated(answer(part, evidence=invalid)))
+
     def scripted_council(self):
         council = Council(self.engine, self.repo)
         for i, adapter in enumerate((self.alpha, self.beta), 1):

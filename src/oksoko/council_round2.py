@@ -104,7 +104,10 @@ class RoundTwoPacket:
             quote = quotes[source]
             if not isinstance(quote, str) or not quote or len(quote) > 320 or quote not in text:
                 return None
-            if len(quote.strip()) < min(12, len(text.strip())):
+            excerpt = quote.strip()
+            if len(excerpt) < min(12, len(text.strip())):
+                return None
+            if any(excerpt in other_text for other, other_text in self.evidence if other != source):
                 return None
         return tuple(quotes[source] for source in self.sources)
 
