@@ -1359,6 +1359,7 @@ class Council:
         if summary["phase"] == "synthesis" and summary.get("active_synthesis_call") is not None:
             call = summary["synthesis_calls"][summary["active_synthesis_call"]]
             call["dispatch"] = self._chair_dispatch(summary, member, prompt, member["task_key"])
+            attempt_limit = 1
         summary.setdefault("quota_task_keys", []).append(member["task_key"])
         save()
         evidence = {}
@@ -2416,12 +2417,11 @@ class Council:
         by_name = {member["provider"]: member for member in summary["members"]}
         session = None
 
-        def role_report(role, name, prompt, receipt=None, *, attempt_limit=None):
+        def role_report(role, name, prompt, receipt=None):
             member = roles[role]
             if member is None or member["provider"] != name:
                 member = roles[role] = self._copy_plan(by_name[name])
-            options = {"attempt_limit": attempt_limit} if attempt_limit is not None else {}
-            report = self._report(summary, session, member, prompt, save, cancel_event, receipt=receipt, **options)
+            report = self._report(summary, session, member, prompt, save, cancel_event, receipt=receipt)
             if report:
                 member.update(status="reported", code=None, diagnostic=None)
             return report
@@ -2519,7 +2519,7 @@ class Council:
                             call["received"] = True
                             summary.update(coverage.snapshot())
 
-                        response = role_report("chair", name, prompt, receipt=received, attempt_limit=1)
+                        response = role_report("chair", name, prompt, receipt=received)
                         if response:
                             self._store_chair_receipt(directory, summary, call, response, save)
                             consecutive_parse_errors = 0
