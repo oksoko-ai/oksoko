@@ -41,6 +41,7 @@ class CouncilSourceObserverTests(unittest.TestCase):
         cases = [turn(), turn("cat -- docs/example.txt", status="failed", rc=1),
                  turn("cat -- docs/example.txt", status="in_progress"),
                  turn("cat -- docs/example.txt", post_terminal=True), turn("cat -- ../../auth.json"),
+                 turn("cat -- .ssh/config"), turn("cat -- nested/.env/child"),
                  turn("cat -- docs/example.txt; true"), turn("cat -- docs/example.txt | echo other")]
         for observer in cases:
             with self.subTest(observer=observer):
@@ -49,6 +50,14 @@ class CouncilSourceObserverTests(unittest.TestCase):
 
 
 class SourceBindingTests(unittest.TestCase):
+    def test_source_path_cannot_select_a_child_of_a_protected_directory(self):
+        from oksoko.council_sources import source_paths
+
+        for path in (".ssh/config", "docs/.env/staged", "docs/.git/config", "fixtures/.claude/settings.json"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                source_paths(f"Source files: {path}")
+
+
     def test_wrong_attempt_commit_project_scope_and_report_basis_fail_closed(self):
         from oksoko.council_sources import source_review
 

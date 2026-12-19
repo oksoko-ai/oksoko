@@ -5,9 +5,10 @@ from hashlib import sha256
 import re
 import shlex
 
+from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.council_decisions import object_pairs
 from oksoko.git_utils import GitError, _run_git
-from oksoko.security import is_provider_config_path, is_sensitive_path, redact_secrets
+from oksoko.security import contains_private_key_content, is_provider_config_path, is_sensitive_path, redact_secrets
 
 _MAX_SOURCE_BYTES = 64 * 1024
 _SOURCE_LINE = "Source files:"
@@ -18,7 +19,9 @@ def _safe_relative(path):
             and all(part not in ("", ".", "..") for part in path.split("/"))
             and all(ch.isalnum() or ch in "_./-" for ch in path)
             and not path.startswith("-")
-            and not any(part.lower() == ".git" for part in path.split("/"))
+            and not any(part.lower() == ".git" or is_sensitive_path(part, DEFAULT_SENSITIVE_EXCLUDES)
+                        for part in path.split("/"))
+            and not is_sensitive_path(path, DEFAULT_SENSITIVE_EXCLUDES)
             and not is_provider_config_path(path)
             and redact_secrets(path) == path)
 
@@ -38,7 +41,8 @@ def pinned_sources(root, commit, paths, excludes):
     """Read bounded, regular Git blobs, without relying on the mutable checkout."""
     sources = {}
     for path in paths:
-        if is_sensitive_path(path, excludes):
+        parts = path.split("/")
+        if any(is_sensitive_path("/".join(parts[:i]), excludes) for i in range(1, len(parts) + 1)):
             raise ValueError("A required source is excluded by the project security settings.")
         entry = _run_git(["ls-tree", "-z", commit, "--", f":(literal){path}"], root, text=False)
         mode, _, record = entry.stdout.partition(b"\t")
@@ -53,6 +57,8 @@ def pinned_sources(root, commit, paths, excludes):
         blob = _run_git(["cat-file", "blob", oid], root, text=False)
         if blob.returncode or len(blob.stdout) != int(size.stdout):
             raise GitError("The pinned source could not be verified.")
+        if contains_private_key_content(blob.stdout):
+            raise ValueError("A required source contains protected key material.")
         sources[path] = sha256(blob.stdout).hexdigest()
     return sources
 
