@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v0710-verification-scope) describes the verification scope for v0.7.10. The local v0.7.11 candidate uses SQLite schema 9. Its verification scope is tracked in [Known Limitations](../KNOWN_LIMITATIONS.md#v0711-verification-scope). Consolidated independent validation is planned after feature development and stabilization.
+The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v0710-verification-scope) describes the verification scope for v0.7.10. The local v0.7.12 candidate uses SQLite schema 9. Its verification scope is tracked in [Known Limitations](../KNOWN_LIMITATIONS.md#v0712-verification-scope). Consolidated independent validation is planned after feature development and stabilization.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 

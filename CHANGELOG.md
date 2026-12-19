@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.12]
+
+Local maintenance candidate. Existing v0.7.11 databases retain schema 9.
+
+- Bind declared Round 1 source reviews to observed reads in the same pinned worker attempt.
+- Record distinct per-source Round 2 assessments and explicit uncertainty. Existing frozen protocols retain their original interpretation.
+- Reconcile interrupted chair receipts and allow a separate, bounded read-only continuation without resending verified packets.
+
 ## [0.7.11]
 
 Local maintenance candidate. Existing v0.7.10 databases use schema 9.

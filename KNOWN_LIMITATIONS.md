@@ -25,6 +25,13 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.12 verification scope
+
+- Source-review confirmation requires an operator-declared file list and a supported, complete, attempt-bound read receipt. The current native receipt recognizes completed Codex whole-file reads with matching content. Other tools, partial reads, and unavailable output remain unverified. A text-only review makes no source-read claim.
+- Round 2 version 5 records structured evidence and uncertainty. The structure and exact quote can be checked locally. They cannot establish that a semantic conclusion is true.
+- Chair continuation requires a separate operator action for each new chair dispatch. A missing or ambiguous receipt, changed binding or decision revision, or a legacy run without replayable evidence needs operator review. Chair continuation cannot authorize a writer or auditor.
+- Before opening candidate-created council state with v0.7.11, stop candidate processes and preserve that state. Restore the pre-upgrade state alongside the old source for in-progress councils. The old version does not reconstruct version 5 packet plans.
+
 ## v0.7.11 verification scope
 
 - **Round 1 source inspection.** Successful provider execution and a returned report remain insufficient to establish that the worker accessed the required project sources. The Round 2 citation check covers text supplied in a frozen evidence packet.
