@@ -189,3 +189,22 @@ else:
             self.assertEqual(chair_requests[2], chair_requests[3])
             self.assertEqual(resumed["finding_decision_history"][:len(previous)], previous)
             self.assertTrue(council_outcome(council.read(stopped["id"]))["complete"])
+
+    def test_initial_synthesis_does_not_resend_after_an_authorized_unverified_attempt(self):
+        council = Council(self.engine, self.repo)
+        calls = []
+
+        def worker(request, _):
+            if "Synthesize the indexed" in request.prompt:
+                calls.append(request.prompt)
+                return FakeScriptStep(returncode=1, stderr="connection closed")
+            return FakeScriptStep(stdout="F-01 | solution.txt | low | Review item | fixture")
+
+        with (patch.object(self.alpha, "_dynamic_handler", worker),
+              patch.object(self.beta, "_dynamic_handler", worker)):
+            summary = council.run("Review.", members=["alpha", "beta"], chair="alpha")
+            self.assertEqual(summary["chair_continuation"], "delivery_uncertain")
+            self.assertEqual(len(calls), 1)
+            retried = council.retry(summary["id"], resume_chair=True)
+        self.assertEqual(retried["chair_continuation"], "delivery_uncertain")
+        self.assertEqual(len(calls), 1)

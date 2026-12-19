@@ -2530,9 +2530,15 @@ class Council:
                         call["task_id"] = roles["chair"].get("task_id")
                         summary.pop("active_synthesis_call", None)
                         save()
-                        if chair_code == "quota_wait" and (chosen or chair):
+                        attempted = self._round_two_attempted(call.get("task_id"))
+                        if chair_code == "quota_wait" and (chosen or chair or attempted):
                             save(status="stopped", stop_code="quota_wait", synthesis_status="incomplete",
                                  chair_continuation="authorization_required", unresolved_loss=True)
+                            return summary
+                        if attempted:
+                            save(status="stopped", stop_code="synthesis_delivery_uncertain",
+                                 synthesis_status="incomplete", chair_continuation="delivery_uncertain",
+                                 unresolved_loss=True)
                             return summary
                         if chair_code == "parse_error":
                             consecutive_parse_errors += 1
