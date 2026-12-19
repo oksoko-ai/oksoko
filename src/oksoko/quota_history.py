@@ -123,6 +123,8 @@ def aggregate_measurements(rows):
         last = max(events, key=lambda r: r["finished_at"] or "")
         signals = {s for row in events for s in row["comparison"]["signals"]}
         result = {"changes": [], "signals": []}
+        if not _compatible(events):
+            signals.add("incompatible_scope")
         if pool and not signals.difference({"external_or_shared_pool_change"}):
             result = compare_snapshots(first["before"], last["after"], started=parse_iso(first["started_at"]),
                                        now=parse_iso(last["finished_at"]))
@@ -158,12 +160,13 @@ def _dimension_key(row, dimension):
 
 def _compatible(rows):
     """A group's outer interval is usable only when every observation shares one scope."""
+    scope_fields = ("provider", "pool", "profile", "model_scope", "binding", "source")
     scopes = set()
     for row in rows:
         for point in (row.get("before"), row.get("after")):
             if not point:
                 continue
-            scopes.add(tuple(point.get(k) for k in ("provider", "pool", "profile", "model_scope", "binding")))
+            scopes.add(tuple(point.get(field) for field in scope_fields))
     return len(scopes) <= 1
 
 
