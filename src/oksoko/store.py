@@ -5433,7 +5433,7 @@ class StateStore:
                    ORDER BY q.started_at DESC, q.attempt_id""",
                 (*params, limit),
             ).fetchall()
-        from oksoko.quota_history import compare_snapshots
+        from oksoko.quota_history import compare_snapshots, parse_quota_evidence
         result = []
         for row in rows:
             item = dict(row)
@@ -5446,13 +5446,19 @@ class StateStore:
             requested = item.pop("requested_model")
             model = runtime if isinstance(runtime, str) and runtime.strip() else requested
             item["attempt_model"] = sanitize_persisted_text(model, 240) if isinstance(model, str) else None
-            for name in ("before_json", "after_json"):
-                raw = item.pop(name)
-                item[name.removesuffix("_json")] = json.loads(raw) if raw else None
+            invalid_observations = []
+            for name in ("before", "after"):
+                raw = item.pop(name + "_json")
+                try:
+                    item[name] = parse_quota_evidence(raw) if raw is not None else None
+                except (ValueError, TypeError, RecursionError):
+                    item[name] = None
+                    invalid_observations.append(f"invalid_{name}_observation")
             item["comparison"] = compare_snapshots(
                 item["before"], item["after"], started=parse_iso(item["started_at"]),
                 now=parse_iso(item["finished_at"]) or parse_iso(item["started_at"]),
             )
+            item["comparison"]["signals"].extend(invalid_observations)
             if item["outcome"] == "running":
                 item["comparison"]["signals"].append("incomplete_interrupted_or_in_flight")
             result.append(item)

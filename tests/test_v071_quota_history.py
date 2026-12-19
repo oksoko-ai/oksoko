@@ -72,6 +72,31 @@ class QuotaHistoryTests(unittest.TestCase):
             self.assertEqual(store.prune_quota_measurements(keep=0), 1)
             self.assertEqual(store.list_quota_measurements(), [])
 
+    def test_invalid_persisted_observation_preserves_other_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.db")
+            for attempt in ("healthy", "incomplete"):
+                store.record_quota_measurement(
+                    attempt, task_id="t1", parent_task_id=None, profile_id="work", provider="fixture",
+                    quota_pool="p1", before=self.snapshot(90), started_at="2026-12-15T10:00:00+00:00",
+                )
+                store.finish_quota_measurement(
+                    attempt, after=self.snapshot(85, observed="2026-12-15T10:01:00+00:00"),
+                    outcome="succeeded", finished_at="2026-12-15T10:01:00+00:00",
+                )
+            for invalid in ("[", '{"windows":[null]}', '{"windows":[],"ttl_seconds":"old"}'):
+                with self.subTest(invalid=invalid):
+                    with store.transaction() as tx:
+                        tx.execute("UPDATE quota_history SET after_json = ? WHERE attempt_id = 'incomplete'",
+                                   (invalid,))
+                    rows = {row["attempt_id"]: row for row in store.list_quota_measurements()}
+                    healthy = rows["healthy"]["comparison"]
+                    self.assertEqual(healthy["changes"][0]["delta_pp"], -5)
+                    self.assertIsNone(rows["incomplete"]["after"])
+                    comparison = rows["incomplete"]["comparison"]
+                    self.assertEqual(comparison["changes"], [])
+                    self.assertIn("invalid_after_observation", comparison["signals"])
+
     def test_record_prunes_oversized_history_and_keeps_new_measurement(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = StateStore(Path(tmp) / "state.db")

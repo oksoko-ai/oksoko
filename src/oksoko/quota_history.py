@@ -47,6 +47,29 @@ def quota_evidence(snapshot: QuotaSnapshot | None) -> dict[str, Any] | None:
     }
 
 
+def parse_quota_evidence(raw: str) -> dict[str, Any]:
+    """Validate a stored observation before it can participate in comparisons."""
+    evidence = json.loads(raw)
+    if not isinstance(evidence, dict):
+        raise ValueError("Invalid quota observation")
+    labels = ("provider", "pool", "profile", "model_scope", "binding", "source", "observed_at", "fresh_until")
+    windows = evidence.get("windows")
+    ttl = evidence.get("ttl_seconds", 0)
+    if (not isinstance(evidence.get("availability"), str)
+            or any(not isinstance(evidence.get(key), (str, type(None))) for key in labels)
+            or type(ttl) is not int or ttl < 0 or not isinstance(windows, list)):
+        raise ValueError("Invalid quota observation")
+    for window in windows:
+        if (not isinstance(window, dict)
+                or not {"name", "remaining_pct", "reset_at", "invalid_reset"} <= window.keys()
+                or not isinstance(window["name"], (str, type(None)))
+                or not isinstance(window["reset_at"], (str, type(None)))
+                or type(window["invalid_reset"]) is not bool
+                or (window["remaining_pct"] is not None and _pct(window["remaining_pct"]) is None)):
+            raise ValueError("Invalid quota window")
+    return evidence
+
+
 def _fresh(evidence, at):
     observed = parse_iso(evidence.get("observed_at"))
     if not observed or observed > at or evidence.get("source") == "claude_statusline:stale":
