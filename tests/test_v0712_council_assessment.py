@@ -63,6 +63,13 @@ class StructuredAssessmentTests(TestCase):
                                  dict.fromkeys(REPORTS, "invalid"))
                 self.assertTrue(legacy.evaluated(response(legacy, assessments=assessments)))
 
+    def test_nested_evaluation_marker_cannot_substitute_for_the_envelope_type(self):
+        current = packet()
+        reply = json.dumps({"type": "other", "part": current.id,
+                            "evidence": {"r1-1": {"type": "ROUND_2_EVALUATION"}, "r1-2": REPORTS["r1-2"]},
+                            "assessments": {"r1-2": FINDING}})
+        self.assertEqual(current.source_assessments(reply), dict.fromkeys(REPORTS, "invalid"))
+
     def test_short_multilingual_assessments_can_share_words_and_quotes(self):
         current = packet(reports={"r1-1": "猫。", "r1-2": "kedi"})
         assessments = {

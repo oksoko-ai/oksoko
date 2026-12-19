@@ -1698,7 +1698,8 @@ class Council:
                 or not store.completion_verified(task.task_id)):
             raise ValueError("A Round 2 revision does not match a verified task.")
         attempt = store.list_attempts(task.task_id)[-1]
-        if (attempt["attempt_id"] != receipt["attempt_id"]
+        if (attempt["attempt_id"] != receipt["attempt_id"] or attempt["provider"] != member["provider"]
+                or not attempt["launch_acknowledged"]
                 or attempt.get("worker_quota_pool") != member["effective_quota_pool"]):
             raise ValueError("A Round 2 revision does not match its verified attempt.")
         return self._round_two_response(directory, member, packet, receipt["response_sha256"],

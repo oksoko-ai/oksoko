@@ -131,7 +131,8 @@ class RoundTwoPacket:
             if not pairs or len(dict(pairs)) != len(pairs):
                 return dict.fromkeys(self.sources, ("invalid_response", None))
             record = dict(pairs)
-            if record.keys() != {"type", "part", "evidence", "assessments"} or record["part"] != self.id:
+            if (record.keys() != {"type", "part", "evidence", "assessments"} or record["part"] != self.id
+                    or self.version == RECONCILABLE_EVALUATION_VERSION and record["type"] != "ROUND_2_EVALUATION"):
                 return dict.fromkeys(self.sources, ("invalid_response", None))
             if not records or pairs != records[0]:
                 records.append(pairs)
