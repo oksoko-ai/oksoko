@@ -26,6 +26,7 @@ from oksoko.council_round2 import (
     SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS, STRUCTURED_EVALUATION_VERSION,
     RoundTwoBudgetError, round_two_packets,
 )
+from oksoko.council_sources import pinned_sources, source_paths, source_review
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, inspect_git
 from oksoko.models import (
@@ -1406,6 +1407,20 @@ class Council:
             else:
                 result["diagnostic"] = _diagnostic(diagnostic or parse_error or result.get("error_message") or "")
         result["launched"] = bool(attempt and attempt["launch_acknowledged"])
+        if summary["phase"] == "review" and member.get("round") == 1:
+            member["process_completion"] = "verified" if result["code"] is None and (
+                attempt and attempt["completion_verified"]
+            ) else "unverified"
+            if sources := summary.get("required_sources"):
+                if member["process_completion"] == "verified":
+                    proof = raw.raw_metadata.get("source_reads", ()) if raw else ()
+                    member["source_review"] = source_review(
+                        sources, output, proof, evidence.get("source_context"),
+                        project=self.project.project_id, commit=summary["base_commit"],
+                        task=task_id, attempt=attempt["attempt_id"],
+                    )
+                else:
+                    member["source_review"] = {"status": "unverified", "sources": dict.fromkeys(sources, "unverified")}
         return result
 
     def _report(self, summary, session, member, prompt, save, cancel_event, receipt=None, *,
@@ -1484,7 +1499,14 @@ class Council:
         member.pop("pending_report_sha256")
         member.update(status="reported", code=None, diagnostic=None)
         if round_no == 1:
-            summary["reviewers"].append({"provider": member["provider"], "task_id": task_id})
+            if summary.get("required_sources"):
+                evidence = member.get("source_review", {"status": "unverified",
+                    "sources": dict.fromkeys(summary["required_sources"], "unverified")})
+                entry["source_review"] = evidence
+                if evidence["status"] != "verified":
+                    member.update(status="held", code="source_review_unverified")
+            if member["status"] == "reported":
+                summary["reviewers"].append({"provider": member["provider"], "task_id": task_id})
         else:
             from oksoko.council_decisions import review_decision
 
@@ -1509,11 +1531,19 @@ class Council:
     def _round_prompt(self, directory, summary, round_no):
         brief = summary["brief"]
         if round_no == 1:
+            contract = ""
+            if summary.get("required_sources"):
+                contract = (
+                    "Use a separate tool call cat -- PATH for each file declared in Source files. "
+                    "After a successful read, give a JSON line for that source, for example "
+                    '{"type":"SOURCE_REVIEW","path":"PATH","observation":"what the file establishes"}. '
+                    "State any unavailable source honestly.\n"
+                )
             return ("Review the project read-only against the brief. Give concrete findings "
                     "with evidence. Start each finding with a single header line: "
                     "F-01 | location | severity | short description | evidence reference. "
                     "Use unique numbers within your source report. Put supporting "
-                    "evidence after its header. Do not read credentials or login files.\n\n" + brief)
+                    "evidence after its header. Do not read credentials or login files.\n\n" + contract + brief)
         binding = self._frozen_binding(summary)
         if binding != summary.get("frozen_binding"):
             raise ValueError("The frozen Round 1 source reports have changed.")
@@ -1730,6 +1760,9 @@ class Council:
                 member = by_name[name]
                 if review := self._report(summary, session, member, prompt, save, cancel_event):
                     self._record_review(directory, summary, member, review, save)
+            if summary.get("required_sources") and not retry and any(member["status"] != "reported" for member in members):
+                save(stop_code="source_review_incomplete", unresolved_loss=True)
+                raise ValueError("Required Round 1 source evidence is incomplete.")
         else:
             for name in roster:
                 self._review_round_two_member(directory, summary, session, by_name[name], packets, save, cancel_event)
@@ -1754,6 +1787,8 @@ class Council:
     def _review_binding(summary) -> str:
         settings = [summary[key] for key in ("brief", "base_commit", "report_version", "rounds", "timeout",
                                              "explicit_members")]
+        if "source_review_contract" in summary:
+            settings.append([summary["source_review_contract"], summary.get("required_sources")])
         members = [
             [entry[key] for key in ("provider", "agent", "effective_quota_pool", "configured_model", "round", "report_id")]
             + [entry[key][field] for key in ("model", "effort") for field in ("requested", "planned")]
@@ -2014,6 +2049,7 @@ class Council:
             raise PolicyViolationError(translate(self.lang, "council.internal"))
         if not brief.strip():
             raise ValueError(translate(self.lang, "council.brief"))
+        required = source_paths(brief)  # Validate the operator's contract before storing a run.
         brief = redact_secrets(brief)
         self.engine.refresh_config()
         requested = {}
@@ -2063,7 +2099,7 @@ class Council:
             "explicit_members": members is not None, "members": plan, "round_members": {"1": plan},
             "round_reports": {"1": [], "2": []}, "round_1_snapshot": [], "decisions": [], "roles": roles,
             "quota_pools": [{"effective_quota_pool": pool, "members": names} for pool, names in pools.items()],
-            "synthesis_status": "pending",
+            "synthesis_status": "pending", "source_review_contract": "files" if required else "text_only",
         }
 
         def save(**updates):
@@ -2122,6 +2158,12 @@ class Council:
                 raise GitError(translate(self.lang, "council.git"))
             base_commit = checkout.head_sha if checkout else None
             summary.update(base_commit=base_commit, pinned_checkout=pinned)
+            if paths := source_paths(brief):
+                if not pinned:
+                    raise ValueError("A source review requires a clean, pinned Git checkout.")
+                summary["required_sources"] = pinned_sources(
+                    self.root, base_commit, paths, self.engine.config.sensitive_excludes,
+                )
             save(review_binding=self._review_binding(summary))
 
             reports = self._review_round(directory, summary, session, 1, summary["members"], save, cancel_event)

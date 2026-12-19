@@ -47,6 +47,7 @@ from oksoko.models import (
 )
 from oksoko.platform import get_platform
 from oksoko.proof import recorded_command
+from oksoko.council_sources import SourceRead, observed_source_read
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
     JsonTerminalOutput, ProcessProgress, ProcessResult, build_sanitized_env,
@@ -458,6 +459,7 @@ class CodexTurnEvidence:
         self.session_id: str | None = None
         self.usage_tokens: int | None = None
         self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
+        self._source_reads: deque[SourceRead] = deque(maxlen=48)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
@@ -542,6 +544,11 @@ class CodexTurnEvidence:
                 command = recorded_command(item.get("command"), item.get("exit_code"))
                 if command and item.get("status") in ("completed", "failed"):
                     self._check_commands.append(command)
+                if not self.completed and not self._turn_failed:
+                    read = observed_source_read(item.get("command"), item.get("aggregated_output"),
+                                                item.get("status"), item.get("exit_code"))
+                    if read and read not in self._source_reads:
+                        self._source_reads.append(read)
             if not self.completed and not self._turn_failed and isinstance(item, dict):
                 return self._item_progress(item)
         elif kind == "turn.completed":
@@ -643,6 +650,8 @@ class CodexTurnEvidence:
         ok, _ = self.result()
         if self.usage_tokens is not None:
             metadata["usage_tokens"] = self.usage_tokens
+        if self._source_reads and ok:
+            metadata["source_reads"] = tuple(self._source_reads)
         if self._check_commands and ok:
             metadata["check_commands"] = list(self._check_commands)
         if not ok and self.invalid_reason is not None:

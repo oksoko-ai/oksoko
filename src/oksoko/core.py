@@ -4710,6 +4710,14 @@ class OksokoEngine:
                 review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 if _council_evidence is not None:
                     _council_evidence["result"] = res
+                    if (_council_base_commit and worktree_handle
+                            and worktree_handle.base_ref == _council_base_commit
+                            and req.permission_scope == PermissionScope.READ_ONLY
+                            and working_dir == worktree_handle.effective_working_dir):
+                        _council_evidence["source_context"] = {
+                            "project_id": project.project_id, "base_commit": _council_base_commit,
+                            "task_id": task_rec.task_id, "attempt_id": att_id, "scope": req.permission_scope.value,
+                        }
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 quota_denied = res.error_kind == ErrorKind.QUOTA_EXHAUSTED
                 quota_after_result = _quota_after_result(res)
