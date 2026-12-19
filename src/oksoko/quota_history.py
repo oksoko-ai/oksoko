@@ -143,20 +143,28 @@ def _interval_signals(events):
             if point and (observed := parse_iso(point.get("observed_at"))):
                 points.append((observed, point["windows"]))
     points.sort(key=lambda item: item[0])
-    signals = set()
     previous = {}
+    ambiguous = set()
+    resets = set()
     for observed, windows in points:
         for window in windows:
             name = window["name"]
             value, reset = window["remaining_pct"], window["reset_at"]
+            count = 0
             if name in previous:
-                old_at, old_value, old_reset = previous[name]
+                old_at, old_value, old_reset, count = previous[name]
                 if observed == old_at and (value, reset) != (old_value, old_reset):
-                    signals.add("ambiguous_window")
+                    ambiguous.add(name)
                 elif reset != old_reset or (value is not None and old_value is not None and value > old_value):
-                    signals.add("reset")
-            previous[name] = observed, value, reset
-    return signals
+                    resets.add(name)
+            previous[name] = observed, value, reset, count + 1
+    missing = {name for name, (_, _, _, count) in previous.items() if count != len(points)}
+    signals = {"window_missing"} if missing else set()
+    if ambiguous - missing:
+        signals.add("ambiguous_window")
+    if resets - missing:
+        signals.add("reset")
+    return signals, missing
 
 
 def aggregate_measurements(rows):
@@ -173,11 +181,20 @@ def aggregate_measurements(rows):
         result = {"changes": [], "signals": []}
         if not _compatible(events):
             signals.add("incompatible_scope")
-        if pool and not signals.difference({"external_or_shared_pool_change"}):
+        comparable_signals = {"external_or_shared_pool_change", "window_missing"}
+        if pool and not signals.difference(comparable_signals):
+            missing = set()
             if len(events) > 1:
-                signals.update(_interval_signals(events))
-            if not signals.difference({"external_or_shared_pool_change"}):
-                result = compare_snapshots(first["before"], last["after"], started=parse_iso(first["started_at"]),
+                interval_signals, missing = _interval_signals(events)
+                signals.update(interval_signals)
+            if not signals.difference(comparable_signals):
+                before, after = first["before"], last["after"]
+                if missing:
+                    before, after = (
+                        dict(point, windows=[window for window in point["windows"] if window["name"] not in missing])
+                        for point in (before, after)
+                    )
+                result = compare_snapshots(before, after, started=parse_iso(first["started_at"]),
                                            now=parse_iso(last["finished_at"]))
         pools.append(dict(quota_pool=pool, attempt_count=len(events), changes=result["changes"],
                           signals=sorted(signals.union(result["signals"]))))

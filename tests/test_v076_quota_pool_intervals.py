@@ -1,6 +1,7 @@
 """Offline tests for per-pool interval aggregation of quota measurements."""
 
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
@@ -88,6 +89,27 @@ class QuotaPoolIntervalTests(unittest.TestCase):
         pool, = aggregate_measurements(rows)["pools"]
         self.assertEqual(pool["changes"], [])
         self.assertIn("ambiguous_window", pool["signals"])
+
+    def test_missing_window_in_middle_preserves_continuous_window(self):
+        def observation(minute, weekly, short):
+            timestamp = f"2026-12-15T10:{minute:02d}:00+00:00"
+            windows = [QuotaWindow("7d", remaining_pct=weekly, reset_at=RESET)]
+            if short is not None:
+                windows.append(QuotaWindow("5h", remaining_pct=short, reset_at=RESET))
+            return replace(snap(weekly, timestamp), windows=tuple(windows))
+
+        for middle_after in (None, 65):
+            with self.subTest(middle_after=middle_after):
+                pairs = [(observation(0, 90, 80), observation(5, 85, 75)),
+                         (observation(10, 84, None), observation(15, 80, middle_after)),
+                         (observation(20, 79, 64 if middle_after is not None else 90), observation(25, 75, 60))]
+                rows = [row(f"a{i}", "p1", before.observed_at, after.observed_at, before, after)
+                        for i, (before, after) in enumerate(pairs)]
+                pool, = aggregate_measurements(rows)["pools"]
+                self.assertEqual(pool["attempt_count"], 3)
+                self.assertIn("window_missing", pool["signals"])
+                self.assertEqual([(change["window"], change["delta_pp"]) for change in pool["changes"]],
+                                 [("7d", -15)])
 
     def test_missing_measurements_remain_unknown(self):
         missing = row("a1", "p1", "2026-12-15T10:00:00+00:00", "2026-12-15T10:10:00+00:00",
