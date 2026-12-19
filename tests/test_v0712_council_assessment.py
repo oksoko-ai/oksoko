@@ -3,6 +3,10 @@
 import json
 from hashlib import sha256
 from unittest import TestCase
+from unittest.mock import patch
+from test_v068_council_command import CouncilCommandCase
+from test_v071_council_round2 import evaluation_for_prompt
+from oksoko.council import Council, council_outcome
 
 from oksoko.council_round2 import round_two_packets
 
@@ -61,46 +65,50 @@ class StructuredAssessmentTests(TestCase):
         self.assertFalse(current.evaluated(response(current, assessments=evaluations, evidence=evidence)))
 
 
-def mixed_council_case():
-    from unittest.mock import patch
-    from test_v068_council_command import CouncilCommandCase
-    from test_v071_council_round2 import evaluation_for_prompt
-    from oksoko.council import Council, council_outcome
+    def test_impossible_shared_quote_is_partitioned_before_dispatch(self):
+        reports = {"r1-1": "a" * 330 + "b" * 330,
+                   "r1-2": "z" + "a" * 330 + "b" * 319,
+                   "r1-3": "a" * 319 + "b" * 330 + "z"}
+        frozen = [(key, sha256(body.encode()).hexdigest(), body) for key, body in reports.items()]
+        _, packets = round_two_packets("Review.", "a" * 64, frozen, 4096)
+        self.assertGreater(len(packets), 1)
+        self.assertEqual([key for part in packets for key in part.sources], list(reports))
 
-    class Case(CouncilCommandCase):
-        def test_delivered_partial_response_is_visible_before_synthesis(self):
-            council = Council(self.engine, self.repo)
-            calls = []
-
-            def delegate(*args, spec, **kwargs):
-                calls.append(spec.description)
-                if "Reconsider" in spec.description:
-                    template = evaluation_for_prompt(spec.description)
-                    output = response(
-                        type("Packet", (), {"id": template["part"]})(),
-                        assessments={"r1-1": NO_FINDING,
-                                     "r1-2": UNRESOLVED if spec.provider == "alpha" else FINDING},
-                    )
-                elif "Synthesize" in spec.description:
-                    self.fail("Incomplete assessment reached the chair")
-                else:
-                    output = REPORTS["r1-1" if spec.provider == "alpha" else "r1-2"]
-                return {"task_id": str(len(calls)), "status": "succeeded", "output": output}
-
-            with (patch.object(council, "_eligible", side_effect=lambda names, **_: (names, {})),
-                  patch.object(self.engine, "delegate_subtask", side_effect=delegate)):
-                summary = council.run("Compare panels.", members=["alpha", "beta"], rounds=2)
-
-            alpha, beta = summary["round_members"]["2"]
-            self.assertEqual(alpha["round_2_parts"]["all"]["delivery"], "delivered")
-            self.assertEqual(alpha["round_2_parts"]["all"]["source_assessments"],
-                             {"r1-1": "evaluated", "r1-2": "unresolved"})
-            self.assertEqual(alpha["evaluated_reports"], ["r1-1"])
-            self.assertEqual(beta["evaluated_reports"], list(REPORTS))
-            self.assertEqual(len(calls), 4)
-            self.assertFalse(council_outcome(summary)["complete"])
-
-    return Case
+    def test_small_whitespace_only_extent_can_be_assessed(self):
+        current = packet(reports={"r1-1": " \n "})
+        reply = response(current, evidence={"r1-1": " \n "}, assessments={"r1-1": NO_FINDING})
+        self.assertTrue(current.evaluated(reply))
 
 
-StructuredCouncilTests = mixed_council_case()
+class StructuredCouncilTests(CouncilCommandCase):
+    def test_delivered_partial_response_is_visible_before_synthesis(self):
+        council = Council(self.engine, self.repo)
+        calls = []
+
+        def delegate(*args, spec, **kwargs):
+            calls.append(spec.description)
+            if "Reconsider" in spec.description:
+                template = evaluation_for_prompt(spec.description)
+                output = response(
+                    type("Packet", (), {"id": template["part"]})(),
+                    assessments={"r1-1": NO_FINDING,
+                                 "r1-2": UNRESOLVED if spec.provider == "alpha" else FINDING},
+                )
+            elif "Synthesize" in spec.description:
+                self.fail("Incomplete assessment reached the chair")
+            else:
+                output = REPORTS["r1-1" if spec.provider == "alpha" else "r1-2"]
+            return {"task_id": str(len(calls)), "status": "succeeded", "output": output}
+
+        with (patch.object(council, "_eligible", side_effect=lambda names, **_: (names, {})),
+              patch.object(self.engine, "delegate_subtask", side_effect=delegate)):
+            summary = council.run("Compare panels.", members=["alpha", "beta"], rounds=2)
+
+        alpha, beta = summary["round_members"]["2"]
+        self.assertEqual(alpha["round_2_parts"]["all"]["delivery"], "delivered")
+        self.assertEqual(alpha["round_2_parts"]["all"]["source_assessments"],
+                         {"r1-1": "evaluated", "r1-2": "unresolved"})
+        self.assertEqual(alpha["evaluated_reports"], ["r1-1"])
+        self.assertEqual(beta["evaluated_reports"], list(REPORTS))
+        self.assertEqual(len(calls), 4)
+        self.assertFalse(council_outcome(summary)["complete"])

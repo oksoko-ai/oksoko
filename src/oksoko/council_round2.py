@@ -196,16 +196,17 @@ def _source_map(pairs, allowed=None):
 
 
 def _quote_applies(quote, text, others):
-    if not isinstance(quote, str) or not quote.strip() or len(quote) > 320 or quote not in text:
+    if not isinstance(quote, str) or not quote or len(quote) > 320 or quote not in text:
         return False
-    excerpt = quote.strip()
-    return len(excerpt) >= min(12, len(text.strip())) and all(excerpt not in other for other in others)
+    body = text.strip()
+    excerpt = quote.strip() if body else quote
+    return len(excerpt) >= min(12, len(body or text)) and all(excerpt not in other for other in others)
 
 
 def _can_group(evidence):
     for source, body in evidence:
         others = tuple(other for key, other in evidence if key != source and body not in other)
-        text = body.strip()
+        text = body.strip() or body
         width = min(320, len(text))
         # A valid shorter quote extends to a window of this width without losing its uniqueness.
         if not any(_quote_applies(text[start:start + width], body, others)
