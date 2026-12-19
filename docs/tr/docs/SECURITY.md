@@ -4,7 +4,7 @@
 
 ## Tehdit modelinin özeti
 
-> **TD-02 (salt okunur denetçiler).** Salt okunur sağlayıcı kum havuzları (`ClaudeAdapter` `--permission-mode plan`, `CodexAdapter` `-s read-only`) geçici dizin yazımını bilinçli olarak engeller ve test çalıştırmak için gevşetilmez. Tahrifata dayanıklı doğrulama makbuzu üretmek için `oksoko verify-readonly` (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması) kullanın; bu makbuzu salt okunur statik denetim ve commit SHA’sına bağlı değiştirilemez CI matrisi kayıtlarıyla birleştirin. Bkz. [Bilinen sınırlamalar](../../KNOWN_LIMITATIONS.md#td-02-salt-okunur-denetçi-kısıtları).
+> **TD-02 (salt okunur denetçiler).** Salt okunur sağlayıcı kum havuzları (`ClaudeAdapter` `--permission-mode plan`, `CodexAdapter` `-s read-only`) geçici dizin yazımını bilinçli olarak engeller ve test çalıştırmak için gevşetilmez. Tahrifata dayanıklı doğrulama makbuzu üretmek için `oksoko verify-readonly` (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması) kullanın; bu makbuzu salt okunur statik denetim ve commit SHA’sına bağlı değiştirilemez CI matrisi kayıtlarıyla birleştirin. Bkz. [Bilinen sınırlamalar](../KNOWN_LIMITATIONS.md#td-02-salt-okunur-denetçi-kısıtları).
 
 | Tehdit | Oksoko v0.7.10’da alınan önlem |
 |---|---|
