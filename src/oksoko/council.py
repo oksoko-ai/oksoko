@@ -2229,6 +2229,7 @@ class Council:
                 summary.pop("active_synthesis_call", None)
                 save(chair_continuation=member.get("code", "delivery_uncertain"))
                 return
+            member.update(status="reported", code=None, diagnostic=None)
             self._store_chair_receipt(directory, summary, call, response, save)
             call["received"] = True
             summary.pop("active_synthesis_call", None)
@@ -2242,6 +2243,7 @@ class Council:
         else:
             summary.pop("reason", None)
             summary.pop("stop_code", None)
+            member.update(status="reported", code=None, diagnostic=None)
             save(chair=name, chair_continuation="completed", synthesis_status="valid",
                  status="stopped" if summary["fix"] else "completed",
                  synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values() for entry in entries])
