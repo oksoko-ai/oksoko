@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.11]
+
+Yerel bakım adayı. v0.7.10 veritabanları şema 9 kullanır.
+
+- **Konsül incelemesi.** Yeni ikinci tur istekleri, ardışık raporları görev bayt sınırı içinde paketler ve her kaynaktan doğrulanabilir alıntı ister. Eksik değerlendirme başkan sentezinden önce durur. Hedefli kurtarma önceki yanıtı denetler ve özgün donmuş aktarım planını korur.
+- **Kota geçmişi.** Havuz raporu ara gözlemlerde kapsam değişikliklerini ve pencere kesintilerini denetler. Geçersiz gözlemler eksik kanıt olarak görünür ve diğer kayıtlar okunabilir.
+- **Belgeler.** Hedefli kurtarma ve şema geçişi açıklamaları İngilizce ve Türkçe güncellendi.
+
 ## [0.7.10]
 
 Claude aboneliği tanılama sürümü. v0.7.9’dan yükseltmede SQLite şeması 9 olarak kalır.

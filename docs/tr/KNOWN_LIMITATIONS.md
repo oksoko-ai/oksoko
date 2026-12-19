@@ -27,6 +27,11 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
+## v0.7.11 doğrulama kapsamı
+
+- **İlk turda kaynak inceleme.** Sağlayıcı işleminin tamamlanması ve rapor dönmesi, gereken proje kaynaklarının okunduğunu doğrulamak için yetersizdir. İkinci turdaki alıntı denetimi, donmuş kanıt paketine eklenen metni kapsar.
+- **Konsüle devam.** Üye tekrarı ve başkan sentezi ayrı yetkilendirilir. Yerel bakım adayı için bağımsız kurtarma incelemesi, kalan platform kontrolleri ve kontrollü canlı doğrulama bekliyor.
+
 ## v0.7.10 doğrulama kapsamı
 
 Elle Claude yoklaması, sağlayıcının tek bir sınırlı isteğe verdiği bilgiyi gösterir. Yalnızca sıfırlanma zamanı içeren bir yanıt kalan yüzdeyi veya haftalık kotayı göstermez. Otomatik yönlendirme mevcut kota verilerini kullanır. Çevrimdışı testler örnek akışlar ve geçici bir çalıştırılabilir dosya kullanır. Canlı davranış platforma ve hesaba göre değişebilir. [Claude tanılama belgesi](../../docs/CLAUDE_DIAGNOSTICS.md#manual-capacity-check)

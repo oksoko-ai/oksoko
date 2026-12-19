@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.11]
+
+Local maintenance candidate. Existing v0.7.10 databases use schema 9.
+
+- **Council review.** New Round 2 requests pack adjacent reports within the worker byte budget and require a verifiable citation from each supplied source. Incomplete evaluation stops before chair synthesis. Targeted recovery checks the prior response and preserves the original frozen transfer plan.
+- **Quota history.** Pool reporting checks intermediate observations for scope changes and discontinuities. Invalid observations remain visible as missing evidence while other records remain readable.
+- **Documentation.** Updated targeted recovery and schema migration guidance in English and Turkish.
+
 ## [0.7.10]
 
 Claude subscription diagnostics release. Upgrades from v0.7.9 keep SQLite schema 9.
