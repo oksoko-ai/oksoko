@@ -1704,7 +1704,7 @@ class Council:
                 self._review_round_two_member(directory, summary, session, by_name[name], packets, save, cancel_event)
             complete = self._round_two_complete(summary)
             save(round_2_complete=complete)
-            if not complete and not retry and (summary["fix"] or packets[0].part is not None):
+            if not complete and not retry:
                 code = "quota_wait" if any(member.get("code") == "quota_wait" for member in members) else "round_2_incomplete"
                 save(stop_code=code, unresolved_loss=True)
                 raise ValueError("Round 2 evidence delivery or evaluation is incomplete.")

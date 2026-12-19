@@ -52,6 +52,8 @@ class RoundTwoTests(CouncilCommandCase):
             if match:
                 part = json.loads(match[1])
                 output = issue(spec.provider, part) if issue else answer(part)
+            elif issue and "Reconsider your independent review" in prompt:
+                output = issue(spec.provider, None)
             elif "Synthesize the indexed" in prompt:
                 output = synthesis(prompt)
             else:
@@ -142,6 +144,26 @@ class RoundTwoTests(CouncilCommandCase):
             retried = Council(self.engine, self.repo).retry(result["id"])
         self.assertEqual(retried["retry_status"], "partial")
         self.assertEqual(retried["round_reports"]["2"], result["round_reports"]["2"])
+
+    def test_incomplete_round_stops_before_chair_at_either_packet_size(self):
+        reports = {name: report(i, 20) for i, name in enumerate(("alpha", "beta", "gamma"), 1)}
+
+        def missing_review(name, part):
+            if name == "gamma":
+                return ""
+            return answer(part) if part else "The frozen reports confirm my assessment."
+
+        for budget in (_ROUND_CONTEXT_BYTES, 4096):
+            with self.subTest(budget=budget):
+                result, calls = self.simulate(reports, issue=missing_review, budget=budget)
+                self.assertEqual(result["round_2_transfer"]["mode"],
+                                 "single" if budget == _ROUND_CONTEXT_BYTES else "partitioned")
+                self.assertEqual((result["status"], result.get("stop_code")),
+                                 ("stopped", "round_2_incomplete"))
+                self.assertEqual(len(result["round_reports"]["2"]), 2)
+                self.assertFalse(result["round_2_complete"])
+                self.assertFalse(result.get("findings_task_id"))
+                self.assertFalse(any("Synthesize the indexed" in prompt for _, _, prompt in calls))
 
     def scripted_council(self):
         council = Council(self.engine, self.repo)
