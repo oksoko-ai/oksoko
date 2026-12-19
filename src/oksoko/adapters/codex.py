@@ -668,7 +668,6 @@ class CodexTurnEvidence:
 
 
 class CodexAdapter(BaseAdapter):
-
     supports_source_read_receipt = True
     accepts_image_input = True
     name = "codex"

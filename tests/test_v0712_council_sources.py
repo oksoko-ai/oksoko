@@ -129,14 +129,13 @@ class SourceCouncilTests(CouncilCommandCase):
 
     def test_pinned_source_accepts_exact_byte_limit(self):
         from oksoko.council_sources import pinned_sources
-        from oksoko.git_utils import _run_git
 
         path = self.repo / "size.txt"
         for size in (65536, 65537):
             path.write_bytes(b"x" * size)
-            self.assertEqual(_run_git(["add", "size.txt"], self.repo).returncode, 0)
-            self.assertEqual(_run_git(["commit", "-m", str(size)], self.repo).returncode, 0)
-            commit = _run_git(["rev-parse", "HEAD"], self.repo).stdout.strip()
+            self.git("add", "size.txt")
+            self.git("commit", "-m", str(size))
+            commit = self.git("rev-parse", "HEAD").decode().strip()
             if size == 65536:
                 self.assertIn("size.txt", pinned_sources(self.repo, commit, ["size.txt"], ()))
             else:
