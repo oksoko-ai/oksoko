@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.9]
+
+Core maintenance release. An upgrade from v0.7.8 uses the existing SQLite schema 9.
+
+- **Named Claude, Codex and Antigravity profiles.** Recreating a profile invalidates prior verification and queued registration bindings even when its name and configuration directory are reused. Panel and CLI sign-in verification refresh registrations. Removing a profile preserves native credentials and completed task history.
+- **Panel write admission and delivery recovery.** The Panel rejects a write request before queueing when account policy excludes every automatic worker. A regression test covers coordinator quota exhaustion after worker completion and verifies that the saved delivery survives restart without rerunning the worker.
+- **OpenCode.** A disabled adapter no longer probes the free-model catalog from the Panel. Windows CI exercises profile lifecycle and offline OpenCode setup, selection and admission.
+
 ## [0.7.8]
 
 Maintenance release for optional provider coverage and quota accuracy. Upgrades from v0.7.7 keep SQLite schema 9.

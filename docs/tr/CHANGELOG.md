@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.9]
+
+Çekirdek bakım sürümü. v0.7.8’den yükseltmede SQLite şeması 9 olarak kalır.
+
+- **Claude, Codex ve Antigravity profilleri.** Profil aynı ad ve yapılandırma klasörüyle yeniden oluşturulsa bile önceki doğrulama ve bekleyen görevlerin kayıt bağları geçersiz olur. Panel ve CLI oturum açma doğrulaması güncel kaydı kullanır. Profil silme yerel oturum dosyalarını ve tamamlanan görevlerin geçmişini korur.
+- **Panel yazma işleri ve teslimat kurtarma.** Hesap kuralları tüm otomatik ajanları dışlıyorsa Panel yazma isteğini kuyruğa almadan reddeder. Bir regresyon testi ajan işi bitirdikten sonra koordinatörün kotası dolduğunda teslimatın yeniden başlatmada korunduğunu ve ajanın tekrar çalıştırılmadığını doğrular.
+- **OpenCode.** Devre dışı bırakılan OpenCode için Panel ücretsiz model kataloğunu sorgulamaz. Windows CI profil akışını ve OpenCode’un çevrimdışı kurulum, seçim ve görev kabulünü sınar.
+
 ## [0.7.8]
 
 İsteğe bağlı sağlayıcı kapsamı ve kota doğruluğu için bakım sürümü. v0.7.7’den geçişte SQLite şeması 9 olarak kalır.

@@ -25,6 +25,10 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.9 verification scope
+
+The named-profile lifecycle uses synthetic accounts on Linux, Windows and macOS. Native Apple Silicon OpenCode 2.4.6 and 2.5.1 checks use a local model fixture. Windows OpenCode checks use offline fixtures. These checks do not cover live sign-in or provider inference on every platform.
+
 ## v0.7.8 verification scope
 
 - **Native Apple Silicon OpenCode.** OpenCode 2.4.6 and 2.5.1 launch-profile construction (system Seatbelt via `/usr/bin/sandbox-exec`, private `--standalone` server, separate private homes, blocked project settings/plugins/Git metadata, workspace-only writes) is covered by deterministic offline capability and profile tests plus a native macOS check against a local model fixture. Physical Apple Silicon validation with live providers for this release remains pending.
