@@ -1811,6 +1811,8 @@ class Council:
                                              "explicit_members")]
         if "source_review_contract" in summary:
             settings.append([summary["source_review_contract"], summary.get("required_sources")])
+        if "source_paths" in summary:
+            settings.append(summary["source_paths"])
         members = [
             [entry[key] for key in ("provider", "agent", "effective_quota_pool", "configured_model", "round", "report_id")]
             + [entry[key][field] for key in ("model", "effort") for field in ("requested", "planned")]
@@ -2289,6 +2291,10 @@ class Council:
                 checkout = inspect_git(self.root, local_only=True)
                 if checkout.head_sha != base or checkout.is_dirty:
                     raise ValueError("The checkout has changed since the council was run.")
+                if paths := summary.get("source_paths"):
+                    sources = pinned_sources(self.root, base, paths, self.engine.config.sensitive_excludes)
+                    if sources != summary.get("required_sources"):
+                        raise ValueError("The original pinned sources have changed.")
                 for entries in summary["round_reports"].values():
                     for entry in entries:
                         self._read_report(directory, entry)
@@ -2390,6 +2396,8 @@ class Council:
             "synthesis_status": "pending", "source_review_contract": "files" if required else "text_only",
         }
 
+        summary["source_paths"] = list(required)
+
         def save(**updates):
             summary.update(updates)
             if summary.get("incomplete_reports"):
@@ -2430,6 +2438,18 @@ class Council:
             return report
 
         try:
+            if summary["source_paths"]:
+                unavailable = []
+                for member in summary["members"]:
+                    name = member["provider"]
+                    adapter = self.engine.registry.get(name)
+                    if not adapter or not adapter.supports_source_read_receipt:
+                        reason = "This profile cannot provide a verified source-read receipt."
+                        self._skip(summary, member, "source_receipt_unsupported", reason)
+                        unavailable.append(name)
+                if unavailable:
+                    save(stop_code="source_receipt_unsupported", unresolved_loss=True)
+                    raise ValueError("Source-read receipts are unavailable for: " + ", ".join(unavailable))
             invalid = False
             for member in (*summary["members"], *(value for value in roles.values() if value is not None)):
                 try:
@@ -2457,7 +2477,7 @@ class Council:
                 raise GitError(translate(self.lang, "council.git"))
             base_commit = checkout.head_sha if checkout else None
             summary.update(base_commit=base_commit, pinned_checkout=pinned)
-            if paths := source_paths(brief):
+            if paths := summary["source_paths"]:
                 if not pinned:
                     raise ValueError("A source review requires a clean, pinned Git checkout.")
                 summary["required_sources"] = pinned_sources(

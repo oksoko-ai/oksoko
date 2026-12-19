@@ -103,11 +103,52 @@ from test_v068_council_command import CouncilCommandCase
 
 
 class SourceCouncilTests(CouncilCommandCase):
+    def test_source_declaration_is_frozen_and_incapable_member_stops_the_roster(self):
+        from oksoko.council import Council, council_outcome
+
+        self.alpha.supports_source_read_receipt = True
+        council = Council(self.engine, self.repo)
+        for declaration in ("  Source files: solution.txt", "Source files \t: solution.txt"):
+            with self.subTest(declaration=declaration):
+                run = council.run("Review.\n" + declaration, members=["alpha", "beta"], chair="alpha")
+                self.assertEqual(run["stop_code"], "source_receipt_unsupported")
+                self.assertEqual(run["source_paths"], ["solution.txt"])
+                self.assertEqual(run["skipped"][0]["provider"], "beta")
+                self.assertFalse(council_outcome(run)["complete"])
+                self.assertTrue(all(not member.get("task_id") for member in run["members"]))
+                self.assertEqual(council.read(run["id"])["source_paths"], ["solution.txt"])
+
+    def test_malformed_source_declarations_raise_before_dispatch(self):
+        from oksoko.council import Council
+
+        council = Council(self.engine, self.repo)
+        for declaration in ("Source files:", "Source files = solution.txt",
+                            "Source files: solution.txt\n  Source files : solution.txt"):
+            with self.subTest(declaration=declaration), self.assertRaisesRegex(ValueError, "Source files"):
+                council.run("Review.\n" + declaration, members=["alpha", "beta"])
+
+    def test_pinned_source_accepts_exact_byte_limit(self):
+        from oksoko.council_sources import pinned_sources
+        from oksoko.git_utils import _run_git
+
+        path = self.repo / "size.txt"
+        for size in (65536, 65537):
+            path.write_bytes(b"x" * size)
+            self.assertEqual(_run_git(["add", "size.txt"], self.repo).returncode, 0)
+            self.assertEqual(_run_git(["commit", "-m", str(size)], self.repo).returncode, 0)
+            commit = _run_git(["rev-parse", "HEAD"], self.repo).stdout.strip()
+            if size == 65536:
+                self.assertIn("size.txt", pinned_sources(self.repo, commit, ["size.txt"], ()))
+            else:
+                with self.assertRaisesRegex(ValueError, "bounded"):
+                    pinned_sources(self.repo, commit, ["size.txt"], ())
+
     def test_unverified_success_is_preserved_and_stops_before_chair(self):
         from oksoko.adapters.fake import FakeScriptStep
         from oksoko.council import Council, council_outcome
 
         for adapter in (self.alpha, self.beta):
+            adapter.supports_source_read_receipt = True
             adapter.enqueue(FakeScriptStep(stdout="Review text retained for the operator."))
         council = Council(self.engine, self.repo)
         run = council.run("Source files: solution.txt\nReview the fixture.", members=["alpha", "beta"])
@@ -135,6 +176,7 @@ class SourceCouncilTests(CouncilCommandCase):
 
         review = json.dumps({"type": "SOURCE_REVIEW", "path": "solution.txt", "observation": "Original fixture."})
         for adapter in (self.alpha, self.beta):
+            adapter.supports_source_read_receipt = True
             adapter.enqueue(FakeScriptStep(stdout=review))
             self.enterContext(patch.object(adapter, "parse_output", side_effect=observed(adapter.parse_output)))
         self.alpha.enqueue(FakeScriptStep(stdout='{"id":"alpha:SEG-1","disposition":"accepted"}\n'

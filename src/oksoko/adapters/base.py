@@ -799,6 +799,8 @@ def run_probe_cmd(
 
 
 class BaseAdapter(ABC):
+
+    supports_source_read_receipt = False
     accepts_image_input = False
     """Versioned Universal AgentAdapter contract implemented by every CLI or plugin adapter."""
 

@@ -11,7 +11,8 @@ from oksoko.git_utils import GitError, _run_git
 from oksoko.security import contains_private_key_content, is_provider_config_path, is_sensitive_path, redact_secrets
 
 _MAX_SOURCE_BYTES = 64 * 1024
-_SOURCE_LINE = "Source files:"
+_SOURCE_LABEL = re.compile(r"^[ \t]*Source[ \t]+files\b", re.IGNORECASE)
+_SOURCE_LINE = re.compile(r"[ \t]*:[ \t]*(.*)")
 
 
 def _safe_relative(path):
@@ -28,11 +29,13 @@ def _safe_relative(path):
 
 def source_paths(brief):
     """Read the operator's explicit source contract independently of worker text."""
-    lines = [line[len(_SOURCE_LINE):] for line in brief.splitlines() if line.startswith(_SOURCE_LINE)]
+    lines = [(line, label.end()) for line in brief.splitlines() if (label := _SOURCE_LABEL.match(line))]
     if not lines:
         return ()
-    paths = tuple(p.strip() for p in lines[0].split(","))
-    if len(lines) != 1 or len(paths) > 24 or len(paths) != len(set(paths)) or not all(map(_safe_relative, paths)):
+    line, end = lines[0]
+    body = _SOURCE_LINE.fullmatch(line[end:])
+    paths = tuple(p.strip(" \t") for p in body[1].split(",")) if body else ()
+    if len(lines) != 1 or not paths or len(paths) > 24 or len(paths) != len(set(paths)) or not all(map(_safe_relative, paths)):
         raise ValueError("Source files must list distinct, non-sensitive project-relative paths.")
     return paths
 

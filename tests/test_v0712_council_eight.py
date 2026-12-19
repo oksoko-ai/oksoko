@@ -56,6 +56,7 @@ class EightMemberCouncilTests(CouncilCommandCase):
 
         for name in names:
             adapter = FakeAdapter(name, quota_snapshot=quota(name), dynamic_handler=handler(name))
+            adapter.supports_source_read_receipt = True
             self.enterContext(patch.object(adapter, "parse_output", side_effect=observed(adapter.parse_output)))
             self.engine.registry.register(adapter)
         self.engine.init_project(self.repo, allowed_providers=list(names))

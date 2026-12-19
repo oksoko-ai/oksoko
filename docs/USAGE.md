@@ -20,7 +20,7 @@ Default `oksoko council retry ID` retries eligible failed or skipped reviewers a
 
 ### Source review evidence
 
-For a review that requires tracked sources, put a line such as `Source files: src/example.py, docs/guide.md` in the operator brief. Use project-relative regular files at a clean, pinned commit. The read contract expects a completed `cat -- PATH` tool event exposing the entire bounded file and a `SOURCE_REVIEW` line tying that path to an observation. Oksoko matches content against the pinned Git blob and records the project, task, attempt, and scope. Missing tool evidence is visible in `source_review` even after a valid process exit. The report remains saved. Text-only briefs need no file reads.
+For a review that requires tracked sources, put a line such as `Source files: src/example.py, docs/guide.md` in the operator brief. Use one declaration with up to 24 distinct project-relative regular files at a clean, pinned commit. Each file must contain 1–65,536 bytes. Spaces and tabs around the label and colon are allowed. Malformed, repeated, or empty declarations stop before dispatch. Every selected reviewer must support source-read receipts, or the roster is held before any member starts. The read contract expects a completed `cat -- PATH` tool event exposing the entire bounded file and a `SOURCE_REVIEW` line tying that path to an observation. Oksoko matches content against the pinned Git blob and records the project, task, attempt, and scope. Missing tool evidence is visible in `source_review` even after a valid process exit. The report remains saved. Text-only briefs need no file reads.
 
 ### Close unresolved council findings
 
