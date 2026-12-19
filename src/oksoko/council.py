@@ -2534,11 +2534,11 @@ class Council:
                         summary.pop("active_synthesis_call", None)
                         save()
                         attempted = self._round_two_attempted(call.get("task_id"))
-                        if chair_code == "quota_wait" and (chosen or chair or attempted):
+                        if chair_code == "quota_wait" and (chosen or chair):
                             save(status="stopped", stop_code="quota_wait", synthesis_status="incomplete",
                                  chair_continuation="authorization_required", unresolved_loss=True)
                             return summary
-                        if attempted:
+                        if attempted and chair_code != "quota_wait":
                             save(status="stopped", stop_code="synthesis_delivery_uncertain",
                                  synthesis_status="incomplete", chair_continuation="delivery_uncertain",
                                  unresolved_loss=True)
