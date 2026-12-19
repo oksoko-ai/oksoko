@@ -75,6 +75,20 @@ class QuotaPoolIntervalTests(unittest.TestCase):
         self.assertEqual(pool["changes"], [])
         self.assertEqual(pool["signals"], ["external_or_shared_pool_change", "reset"])
 
+    def test_increase_between_attempts_is_not_counted_as_consumption(self):
+        rows = [interval("a1", "p1", 0, 10, 90, 60),
+                interval("a2", "p1", 12, 20, 100, 70)]
+        pool, = aggregate_measurements(rows)["pools"]
+        self.assertEqual(pool["changes"], [])
+        self.assertIn("reset", pool["signals"])
+
+    def test_repeated_timestamp_with_conflicting_percentages_is_ambiguous(self):
+        rows = [interval("a1", "p1", 0, 10, 90, 80),
+                interval("a2", "p1", 10, 20, 79, 70)]
+        pool, = aggregate_measurements(rows)["pools"]
+        self.assertEqual(pool["changes"], [])
+        self.assertIn("ambiguous_window", pool["signals"])
+
     def test_missing_measurements_remain_unknown(self):
         missing = row("a1", "p1", "2026-12-15T10:00:00+00:00", "2026-12-15T10:10:00+00:00",
                       snap(90, "2026-12-15T10:00:00+00:00"), None)

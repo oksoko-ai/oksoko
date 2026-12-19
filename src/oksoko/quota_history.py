@@ -134,6 +134,31 @@ def compare_snapshots(before, after, *, now=None, started=None):
     return {"changes": changes, "signals": list(dict.fromkeys(signals))}
 
 
+def _interval_signals(events):
+    """Catch window discontinuities between the per-attempt comparisons."""
+    points = []
+    for event in events:
+        for name in ("before", "after"):
+            point = event[name]
+            if point and (observed := parse_iso(point.get("observed_at"))):
+                points.append((observed, point["windows"]))
+    points.sort(key=lambda item: item[0])
+    signals = set()
+    previous = {}
+    for observed, windows in points:
+        for window in windows:
+            name = window["name"]
+            value, reset = window["remaining_pct"], window["reset_at"]
+            if name in previous:
+                old_at, old_value, old_reset = previous[name]
+                if observed == old_at and (value, reset) != (old_value, old_reset):
+                    signals.add("ambiguous_window")
+                elif reset != old_reset or (value is not None and old_value is not None and value > old_value):
+                    signals.add("reset")
+            previous[name] = observed, value, reset
+    return signals
+
+
 def aggregate_measurements(rows):
     """One outer interval per pool. Never add child, retry or overlapping deltas."""
     groups = {}
@@ -149,8 +174,11 @@ def aggregate_measurements(rows):
         if not _compatible(events):
             signals.add("incompatible_scope")
         if pool and not signals.difference({"external_or_shared_pool_change"}):
-            result = compare_snapshots(first["before"], last["after"], started=parse_iso(first["started_at"]),
-                                       now=parse_iso(last["finished_at"]))
+            if len(events) > 1:
+                signals.update(_interval_signals(events))
+            if not signals.difference({"external_or_shared_pool_change"}):
+                result = compare_snapshots(first["before"], last["after"], started=parse_iso(first["started_at"]),
+                                           now=parse_iso(last["finished_at"]))
         pools.append(dict(quota_pool=pool, attempt_count=len(events), changes=result["changes"],
                           signals=sorted(signals.union(result["signals"]))))
     return {"pools": pools}
