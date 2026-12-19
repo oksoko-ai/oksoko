@@ -2,7 +2,7 @@
 
 > Bu sayfa [İngilizce aslının](../../../docs/USAGE.md) çevirisidir. Fark olursa İngilizcesi geçerlidir.
 
-## v0.7.6 sonuç denetimi
+## Sonuç denetimi
 
 ```bash
 oksoko task-status TASK_ID
@@ -17,6 +17,8 @@ oksoko verify-readonly --path . --pythonpath src:tests --receipt /tmp/verify.jso
 Kayıtlı projede gerçek `tsk-…` kimliğini veya ilk isteğin tekrarsızlık anahtarını kullanın. Konsülde `outcome` alanı çalışmayı, istenen ve rapor veren üyeleri, kanıt teslimini, kararları ve denetimi ayrı gösterir. Varsayılan çıkış kodları komutun çalışmasını bildirir. Örneğin çözülmemiş kararlarla tamamlanan koşu 0, duran koşu 1 döner. `--strict` diğer koşullarda başarılı sayılan eksik sonuç için 3 döner. İncelemedeki düzeltme hâlâ sahibinin onayını gerektirir. Tekrar denemesi sentezi geçersiz kılabilir.
 
 Büyük raporlar dondurulup dizin ve içerik özetiyle parçalara ayrılır. İncelemeci kendisine verilen parçayı değerlendirmelidir. Eksik değerlendirme, değişen girdi veya belirsiz başlatma elle inceleme gerektirebilir. İtirazlar ve görüş değişiklikleri inceleme kayıtlarıdır. Önerilen düzeltmeye dahil etmek için kaynağa bağlı geçerli bir başkan kararı gerekir. Dizin kimliği değişirse özgün yolu doğrulayıp beklenen klasörü geri getirin veya incelenmiş yeni kopyayı ayrı kaydedin. Global tanılama kaydı yeniden bağlamaz.
+
+Varsayılan `oksoko council retry ID` komutu yeniden denenmeye uygun başarısız veya atlanmış üyeleri ve ikinci turda planlanmış işleri ele alır. Bekletilen üyenin eksik değerlendirmesini `round_members` ve `round_2_parts` alanlarında bulun. Özgün çalışma kopyası değişmediyse `oksoko council retry ID --retry-held MEMBER --part PART_ID` yalnızca seçilen uygun değerlendirmeyi ister. `--part` verilmezse üyenin bekleyen parçaları da kapsama girer. Teslimi belirsiz parçanın önce doğrulanması gerekir. Üye tekrarları kota tüketebilir ve önceki sentezi geçersiz kılabilir. Başkan sentezi için ayrı, yetkilendirilmiş bir adım gerekir.
 
 ### Çözülmemiş konsül bulgularını kapatma
 
