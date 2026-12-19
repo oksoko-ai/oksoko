@@ -6,8 +6,8 @@ Notable changes to Oksoko are documented here.
 
 Local maintenance candidate. Existing v0.7.11 databases retain schema 9.
 
-- Bind declared Round 1 source reviews to observed reads in the same pinned worker attempt.
-- Record distinct per-source Round 2 assessments and explicit uncertainty. Existing frozen protocols retain their original interpretation.
+- Validate declared Round 1 sources and roster receipt support before member dispatch. Bind source reviews to observed reads in the same pinned worker attempt.
+- Record distinct per-source Round 2 assessments and explicit uncertainty. Preserve verified assessments during an authorized version 6 packet retry and hold explicit conflicts for owner review. Existing frozen protocols retain their original interpretation.
 - Reconcile interrupted chair receipts and allow a separate, bounded read-only continuation without resending verified packets.
 
 ## [0.7.11]
