@@ -522,6 +522,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                                      help="Retry only a held Round 2 reviewer by provider or report ID")
                 command.add_argument("--part", metavar="PART_ID",
                                      help="Limit --retry-held to one missing Round 2 evaluation")
+                command.add_argument("--resume-chair", action="store_true",
+                                     help="Authorize at most one missing read-only chair dispatch for this run")
             elif action == "resolve":
                 command.add_argument("finding_id", metavar="FINDING_ID")
                 command.add_argument("--action", dest="resolution_action", required=True,
@@ -873,7 +875,7 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             on_start=None if args.json else lambda id: print(_council_text("started", id=id), file=sys.stderr, flush=True),
         )
     elif args.action == "retry":
-        data = council.retry(args.id, retry_held=args.retry_held, retry_part=args.part)
+        data = council.retry(args.id, retry_held=args.retry_held, retry_part=args.part, resume_chair=args.resume_chair)
     elif args.action == "resolve":
         data = council.resolve(args.id, args.finding_id, args.resolution_action,
                                target=args.target, rationale=args.rationale)
@@ -900,8 +902,13 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             code = f" [{member['code']}]" if member.get("code") else ""
             print(label, member["provider"], member["status"] + code,
                   f"({member['agent']}, {member['effective_quota_pool']})", selection)
+            if review := member.get("source_review"):
+                for source, state in review["sources"].items():
+                    print(f"  Source {source}: {state}")
 
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
+        if continuation := summary.get("chair_continuation"):
+            print("Chair continuation:", continuation)
         if args.action == "resolve":
             resolution = summary["operator_resolutions"][-1]
             print("Finding", resolution["id"], resolution["disposition"], f"(complete={outcome['complete']})")

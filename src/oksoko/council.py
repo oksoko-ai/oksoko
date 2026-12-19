@@ -528,12 +528,27 @@ class _Coverage:
                     missing_findings=missing, unresolved_loss=any(missing.values()))
 
 
-def _save(path: Path, text: str) -> None:
+def _save(path: Path, text: str, *, durable: bool = False) -> None:
     temporary = path.with_name("." + uuid4().hex)
     try:
         with open_private_text(temporary, exclusive=True) as stream:
             stream.write(text)
-        temporary.replace(path)
+            if durable:
+                stream.flush()
+                os.fsync(stream.fileno())
+        platform = get_platform()
+        if durable and platform.os_family == "windows":
+            from oksoko._windows import move
+
+            move(temporary, path, replace=path.exists())
+        else:
+            temporary.replace(path)
+            if durable:
+                directory = platform.open_directory(path.parent)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -1341,6 +1356,9 @@ class Council:
         member["task_key"] = "council:" + _digest(json.dumps(binding))
         if dispatch is not None:
             part["dispatch"] = dict(dispatch, task_key=member["task_key"])
+        if summary["phase"] == "synthesis" and summary.get("active_synthesis_call") is not None:
+            call = summary["synthesis_calls"][summary["active_synthesis_call"]]
+            call["dispatch"] = self._chair_dispatch(summary, member, prompt, member["task_key"])
         summary.setdefault("quota_task_keys", []).append(member["task_key"])
         save()
         evidence = {}
@@ -1421,6 +1439,7 @@ class Council:
                     )
                 else:
                     member["source_review"] = {"status": "unverified", "sources": dict.fromkeys(sources, "unverified")}
+                member["source_review"]["tool_capability"] = self.engine.registry.safe_capabilities(name).tool_execution.value
         return result
 
     def _report(self, summary, session, member, prompt, save, cancel_event, receipt=None, *,
@@ -1781,7 +1800,8 @@ class Council:
 
     def _save_summary(self, directory, summary):
         stored = {key: value for key, value in summary.items() if key != _SPLIT_VERIFIED}
-        _save(directory / "summary.json", json.dumps(redact_data(stored), ensure_ascii=False, indent=2))
+        _save(directory / "summary.json", json.dumps(redact_data(stored), ensure_ascii=False, indent=2),
+              durable="synthesis_plan" in summary)
 
     @staticmethod
     def _review_binding(summary) -> str:
@@ -1850,8 +1870,12 @@ class Council:
     def _recover_review(self, summary, member, directory, save):
         previous = self.engine.store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
         if previous is None or previous.status not in (TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW):
-            self._skip(summary, member, "cancelled", "The previous review was interrupted.",
-                       result={"task_id": previous.task_id if previous else None})
+            if previous and self._round_two_attempted(previous.task_id):
+                member.update(task_id=previous.task_id, status="held", code="interrupted_result")
+            else:
+                self._skip(summary, member, "cancelled", "The previous review was interrupted before launch.",
+                           result={"task_id": previous.task_id if previous else None})
+            save()
             return
         member["task_id"] = previous.task_id
         digest = member.get("pending_report_sha256")
@@ -1873,9 +1897,12 @@ class Council:
         # A verified task that reached completion before its report was journaled needs review.
         member.update(status="held", code="interrupted_result")
 
-    def _retry_members(self, summary, session, directory, save, cancel_event):
+    def _retry_members(self, summary, session, directory, save, cancel_event, *, reconcile_only=False):
         counts = {}
-        for round_no, members in summary["round_members"].items():
+        for round_no in ("1", "2"):
+            members = summary["round_members"].get(round_no)
+            if members is None:
+                continue
             packets = None
             recovered = 0
             if round_no == "2" and summary.get("round_2_transfer") is not None:
@@ -1888,10 +1915,13 @@ class Council:
                     self._recover_review(summary, member, directory, save)
                 if packets and self._record_round_two(directory, summary, member, packets, save):
                     recovered += 1
-                retryable = ("failed", "skipped", "planned") if round_no == "2" else ("failed", "skipped")
-                if member["status"] not in retryable:
+                retryable = {"failed", "skipped"}
+                if round_no == "2" or not summary["round_1_snapshot"]:
+                    retryable.add("planned")
+                if reconcile_only or member["status"] not in retryable:
                     continue
-                if member.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value:
+                if (member.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value
+                        or member.get("error_kind") == ErrorKind.POLICY_REFUSAL.value):
                     continue
                 current = self._member(FleetMember(member["provider"]))
                 if self._profile_changed(current, member):
@@ -1909,6 +1939,10 @@ class Council:
             elif packets:
                 save(round_2_complete=self._round_two_complete(summary))
             counts[round_no] = len(pending) + recovered
+            if (round_no == "1" and not reconcile_only and summary.get("source_review_contract")
+                    and summary["rounds"] == 2 and "2" not in summary["round_members"]
+                    and all(member["status"] == "reported" for member in members)):
+                self._freeze_round_two(summary, save)
         return counts
 
     def _retry_held(self, summary, session, directory, save, cancel_event, selector, part_id):
@@ -1970,8 +2004,252 @@ class Council:
         save(round_2_complete=self._round_two_complete(summary))
         return {"1": 0, "2": 1}
 
+    def _chair_plan(self, summary, rows, reports, chairs):
+        envelope = max(self._round_two_prompt_size({"provider": name}, "") for name in chairs)
+        budget = _SYNTHESIS_BYTES - envelope
+        prefix = _SYNTHESIS + summary["brief"] + "\n\n"
+        packets = _packets(prefix, rows, reports, budget)
+        plan = {
+            "version": 1, "providers": chairs, "budget": _SYNTHESIS_BYTES,
+            "resolution_revision": summary.get("resolution_revision", 0),
+            "inputs_sha256": _digest(json.dumps([
+                summary["id"], summary["project_id"], summary["base_commit"], summary["brief_sha256"],
+                summary["review_binding"], summary.get("round_2_transfer"), summary.get("frozen_binding"),
+                [(source, _digest(text)) for source, text in reports.items()],
+                [_digest(packet.prompt) for packet in packets],
+            ])),
+        }
+        planned = {member["provider"]: member for member in summary["members"]}
+        if summary["roles"].get("chair"):
+            member = summary["roles"]["chair"]
+            planned[member["provider"]] = member
+        plan["profiles"] = {
+            name: [planned[name].get("registration_sha256"), planned[name]["effective_quota_pool"],
+                   planned[name]["model"]["planned"], planned[name]["effort"]["planned"]]
+            for name in chairs
+        }
+        return budget, prefix, packets, plan
+
+    @staticmethod
+    def _chair_dispatch(summary, member, prompt, task_key):
+        return {
+            "plan_sha256": summary["synthesis_plan"]["inputs_sha256"],
+            "prompt_sha256": _digest(prompt), "task_key": task_key, "provider": member["provider"],
+            "model": member["model"]["planned"], "effort": member["effort"]["planned"],
+            "registration": member.get("registration_sha256"), "pool": member["effective_quota_pool"],
+            "scope": _READ.value,
+        }
+
+    @staticmethod
+    def _chair_receipt_path(directory, index):
+        return directory / f"chair-receipt-{index + 1}.md"
+
+    def _store_chair_receipt(self, directory, summary, call, response, save):
+        task_id, output = response
+        attempts = self.engine.store.list_attempts(task_id)
+        call.update(task_id=task_id, receipt_sha256=_digest(output), outcome="received",
+                    attempt_id=attempts[-1]["attempt_id"] if attempts else None)
+        save()
+        path = self._chair_receipt_path(directory, summary["active_synthesis_call"])
+        _save(path, output, durable=True)
+
+    def _chair_planned_prompt(self, coverage, index, requested, budget, prefix, rows, reports):
+        packet = coverage.packets[index]
+        if requested is None:
+            return packet.prompt
+        if requested != coverage.missing(index):
+            raise ValueError("The chair dispatch no longer matches its missing findings.")
+        if packet.index_only or len(requested) == len(packet.ids):
+            return packet.prompt
+        parts = _packets(prefix, [row for row in rows if row.id in requested], reports, budget)
+        if len(parts) != 1 or parts[0].index_only:
+            raise ValueError("The missing chair findings cannot be sent in one bounded packet.")
+        return parts[0].prompt
+
+    def _restore_chair_coverage(self, directory, summary, coverage, budget, prefix, rows, reports):
+        """Recover durable responses in order. An ambiguous launch blocks new dispatch."""
+        store = self.engine.store
+        for sequence, call in enumerate(summary["synthesis_calls"]):
+            index = call["packet"] - 1
+            if not 0 <= index < len(coverage.packets):
+                raise ValueError("The chair dispatch is outside the frozen synthesis plan.")
+            requested = call.get("requested_ids")
+            prompt = self._chair_planned_prompt(coverage, index, requested, budget, prefix, rows, reports)
+            dispatch = call.get("dispatch")
+            if dispatch is None:
+                if call.get("task_id") or call.get("received"):
+                    return "receipt_unverified"
+                continue  # Interrupted before stage admission.
+            if (dispatch["plan_sha256"] != summary["synthesis_plan"]["inputs_sha256"]
+                    or dispatch["prompt_sha256"] != _digest(prompt) or dispatch["scope"] != _READ.value
+                    or dispatch["provider"] != call["provider"]
+                    or [dispatch["registration"], dispatch["pool"], dispatch["model"], dispatch["effort"]]
+                    != summary["synthesis_plan"]["profiles"].get(call["provider"])):
+                raise ValueError("The saved chair dispatch does not match the frozen prompt.")
+            task = store.find_task_by_idempotency_key(self.project.project_id, dispatch["task_key"])
+            if task is None:
+                if call.get("task_id") or call.get("received"):
+                    return "receipt_unverified"
+                continue
+            selection = task.execution_spec or {}
+            if (call.get("task_id") not in (None, task.task_id) or task.permission_scope != _READ
+                    or task.assigned_provider != dispatch["provider"] or task.description != redact_secrets(prompt)
+                    or selection.get("base_commit") != summary["base_commit"]
+                    or any(selection.get(key) != dispatch[key] for key in ("model", "effort"))):
+                raise ValueError("The saved chair task does not match its dispatch.")
+            attempts = store.list_attempts(task.task_id)
+            if task.error_kind == ErrorKind.POLICY_REFUSAL or any(
+                row.get("error_message") == ReplayBlockReason.QUOTA_AFTER_RESULT.value
+                or row.get("error_kind") == ErrorKind.POLICY_REFUSAL.value for row in attempts
+            ):
+                return "replay_blocked"
+            if task.status != TaskStatus.SUCCEEDED or not store.completion_verified(task.task_id):
+                if not self._round_two_attempted(task.task_id):
+                    continue
+                if call.get("outcome") == "quota_wait" and not call.get("received") and (
+                    task.error_kind == ErrorKind.QUOTA_EXHAUSTED or task.status == TaskStatus.PAUSED_QUOTA
+                ):
+                    continue
+                return "delivery_uncertain"
+            digest = call.get("receipt_sha256")
+            if not digest:
+                return "receipt_unverified"
+            try:
+                output = _load(self._chair_receipt_path(directory, sequence))
+            except FileNotFoundError:
+                output = (task.result_summary or "").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+                if not output or _digest(output) != digest:
+                    return "receipt_unverified"
+                _save(self._chair_receipt_path(directory, sequence), output, durable=True)
+            if _digest(output) != digest:
+                return "receipt_changed"
+            if (not attempts or call.get("attempt_id") != attempts[-1]["attempt_id"]
+                    or not attempts[-1]["completion_verified"]
+                    or any(row.get("worker_quota_pool") != dispatch["pool"]
+                           for row in attempts if row["launch_authorized"])):
+                return "receipt_unverified"
+            coverage.received.add(index)
+            coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
+            call.update(received=True, task_id=task.task_id)
+        return None
+
+    def _commit_chair_coverage(self, directory, summary, coverage, save):
+        snapshot = coverage.snapshot()
+        if coverage.outputs:
+            content = "\n\n".join(coverage.outputs)
+            digest = _digest(content)
+            previous = summary.get("findings_sha256")
+            if previous:
+                try:
+                    current = _digest(_load(directory / "findings.md"))
+                except FileNotFoundError:
+                    current = None
+                if current not in (None, previous, digest):
+                    raise ValueError("The saved chair synthesis has changed.")
+            _save(directory / "findings.md", content, durable=True)
+            task_id = next(call["task_id"] for call in reversed(summary["synthesis_calls"])
+                           if call.get("received") and call.get("receipt_sha256") and not call["index_only"])
+            snapshot.update(findings_task_id=task_id, findings_sha256=digest)
+        save(**snapshot)
+
+    def _resume_chair(self, directory, summary, session, save, cancel_event):
+        if summary.get("synthesis_status") == "valid" and not summary.get("unresolved_loss"):
+            save(chair_continuation="completed")
+            return
+        if (not council_outcome(summary)["participation_complete"]
+                or summary["rounds"] == 2 and not summary.get("round_2_complete")
+                or summary.get("incomplete_reports")):
+            save(chair_continuation="member_evidence_incomplete")
+            return
+        if summary.get("source_review_contract") is None:
+            save(chair_continuation="legacy_source_scope_unverified")
+            return
+        calls = summary.setdefault("synthesis_calls", [])
+        existing = summary.get("synthesis_plan")
+        if existing is None and calls:
+            save(chair_continuation="legacy_receipt_unverified")
+            return
+        member = summary["roles"].get("chair")
+        name = (member or {}).get("provider")
+        if not name:
+            save(chair_continuation="chair_selection_required")
+            return
+        if self._profile_changed(self._member(FleetMember(name)), member, require_binding=True):
+            save(chair_continuation="chair_profile_changed")
+            return
+        if summary.get("resolution_revision", 0) != (existing or {}).get("resolution_revision", 0):
+            save(chair_continuation="decision_revision_changed")
+            return
+        self._plan_selection(member, retry=True)
+        reports = {entry["report_id"] if summary["rounds"] == 2 else entry["provider"]:
+                   self._read_report(directory, entry)
+                   for entries in summary["round_reports"].values() for entry in entries}
+        rows = [row for source, text in reports.items() for row in _extract(source, text)]
+        if not rows:
+            save(chair_continuation="finding_evidence_missing")
+            return
+        budget, prefix, packets, plan = self._chair_plan(summary, rows, reports, existing["providers"] if existing else [name])
+        if existing and existing != plan:
+            save(chair_continuation="synthesis_input_changed", synthesis_status="stale", unresolved_loss=True)
+            return
+        save(phase="synthesis", synthesis_plan=plan, synthesis_packets=len(packets),
+             synthesis_budget_bytes=_SYNTHESIS_BYTES)
+        coverage = _Coverage(rows, packets)
+        hold = self._restore_chair_coverage(directory, summary, coverage, budget, prefix, rows, reports)
+        if hold:
+            save(chair_continuation=hold, synthesis_status="incomplete", unresolved_loss=True)
+            return
+        summary.pop("active_synthesis_call", None)
+        self._commit_chair_coverage(directory, summary, coverage, save)
+        index = next((i for i, _ in enumerate(packets) if i not in coverage.received or coverage.missing(i)), None)
+        if index is not None:
+            if any(call.get("outcome") in ("parse_error", "eligibility_denied")
+                   and not call.get("receipt_sha256") and call.get("packet") == index + 1 for call in calls):
+                save(chair_continuation="prior_result_needs_review", synthesis_status="incomplete", unresolved_loss=True)
+                return
+            eligible, denied = self._eligible([name], explicit=True, models={name: member["model"]["planned"]})
+            if name not in eligible:
+                save(chair_continuation=denied[name][0])
+                return
+            packet = packets[index]
+            requested = coverage.missing(index) if index in coverage.received else None
+            prompt = self._chair_planned_prompt(coverage, index, requested, budget, prefix, rows, reports)
+            call = dict(packet=index + 1, index_only=packet.index_only, provider=name, retry=requested is not None,
+                        prompt_bytes=self._round_two_prompt_size(member, prompt), received=False,
+                        authorization={"kind": "operator_chair_retry", "max_attempts": 1, "scope": _READ.value})
+            if requested is not None:
+                call["requested_ids"] = requested
+            calls.append(call)
+            save(active_synthesis_call=len(calls) - 1, chair_continuation="dispatching",
+                 status="stopped", synthesis_status="incomplete", unresolved_loss=True)
+            response = self._report(summary, session, member, prompt, save, cancel_event, attempt_limit=1)
+            if response is None:
+                call.update(task_id=member.get("task_id"), outcome=member.get("code"))
+                summary.pop("active_synthesis_call", None)
+                save(chair_continuation=member.get("code", "delivery_uncertain"))
+                return
+            self._store_chair_receipt(directory, summary, call, response, save)
+            call["received"] = True
+            summary.pop("active_synthesis_call", None)
+            coverage.received.add(index)
+            coverage.record(index, response[1], retry=call["retry"], task_id=response[0])
+            self._commit_chair_coverage(directory, summary, coverage, save)
+        if any(i not in coverage.received or coverage.missing(i) for i, _ in enumerate(packets)):
+            save(chair_continuation="authorization_required", synthesis_status="incomplete", unresolved_loss=True)
+        elif summary["unresolved_loss"]:
+            save(chair_continuation="decisions_incomplete", synthesis_status="incomplete")
+        else:
+            summary.pop("reason", None)
+            summary.pop("stop_code", None)
+            save(chair=name, chair_continuation="completed", synthesis_status="valid",
+                 status="stopped" if summary["fix"] else "completed",
+                 synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values() for entry in entries])
+
     def retry(self, council_id: str, *, cancel_event: Event | None = None,
-              retry_held: str | None = None, retry_part: str | None = None) -> dict[str, Any]:
+              retry_held: str | None = None, retry_part: str | None = None,
+              resume_chair: bool = False) -> dict[str, Any]:
+        if resume_chair and (retry_held is not None or retry_part is not None):
+            raise ValueError("Chair continuation requires separate authorization from member retry.")
         if retry_part is not None and retry_held is None:
             raise ValueError("--part requires --retry-held.")
         self.engine.require_control_context()
@@ -2018,9 +2296,15 @@ class Council:
                         save(writer_task_id=task.task_id, deliverable_task_ids=[task.task_id],
                              manifest_sha256=digest)
                 if retry_held is None:
-                    counts = self._retry_members(summary, session, directory, save, cancel_event)
+                    counts = self._retry_members(summary, session, directory, save, cancel_event,
+                                                 reconcile_only=resume_chair)
                 else:
                     counts = self._retry_held(summary, session, directory, save, cancel_event, retry_held, retry_part)
+                if resume_chair:
+                    self._resume_chair(directory, summary, session, save, cancel_event)
+                    phase = summary["phase"]
+                elif summary.get("synthesis_status") != "valid" and summary.get("roles", {}).get("chair"):
+                    save(chair_continuation="authorization_required")
                 remaining = any(
                     member["status"] in ("failed", "skipped", "held", "running")
                     or (round_no == "2" and member["status"] == "planned")
@@ -2114,6 +2398,17 @@ class Council:
                 on_start(council_id)
             return self._execute(directory, summary, save, cancel_event)
 
+    def _freeze_round_two(self, summary, save):
+        by_name = {member["provider"]: member for member in summary["round_members"]["1"]}
+        reports = summary["round_reports"]["1"]
+        plan = [self._copy_plan(by_name[report["provider"]]) for report in reports]
+        for index, member in enumerate(plan, 1):
+            member.update(round=2, report_id=f"r2-{index}", accessible_reports=[])
+        summary["round_members"]["2"] = plan
+        summary["round_1_snapshot"] = [report["report_id"] for report in reports]
+        save(frozen_binding=self._frozen_binding(summary))
+        return plan
+
     def _execute(self, directory, summary, save, cancel_event):
         brief, fix = summary["brief"], summary["fix"]
         chair, auditor = summary["chair"], summary["auditor"]
@@ -2121,11 +2416,12 @@ class Council:
         by_name = {member["provider"]: member for member in summary["members"]}
         session = None
 
-        def role_report(role, name, prompt, receipt=None):
+        def role_report(role, name, prompt, receipt=None, *, attempt_limit=None):
             member = roles[role]
             if member is None or member["provider"] != name:
                 member = roles[role] = self._copy_plan(by_name[name])
-            report = self._report(summary, session, member, prompt, save, cancel_event, receipt=receipt)
+            options = {"attempt_limit": attempt_limit} if attempt_limit is not None else {}
+            report = self._report(summary, session, member, prompt, save, cancel_event, receipt=receipt, **options)
             if report:
                 member.update(status="reported", code=None, diagnostic=None)
             return report
@@ -2168,13 +2464,7 @@ class Council:
 
             reports = self._review_round(directory, summary, session, 1, summary["members"], save, cancel_event)
             if summary["rounds"] == 2:
-                frozen = [entry["report_id"] for entry in summary["round_reports"]["1"]]
-                plan = [self._copy_plan(by_name[name]) for name in reports]
-                for index, member in enumerate(plan, 1):
-                    member.update(round=2, report_id=f"r2-{index}", accessible_reports=[])
-                summary["round_members"]["2"] = plan
-                summary["round_1_snapshot"] = frozen
-                save(frozen_binding=self._frozen_binding(summary))
+                plan = self._freeze_round_two(summary, save)
                 reports = self._review_round(directory, summary, session, 2, plan, save, cancel_event)
                 reports = {
                     entry["report_id"]: self._read_report(directory, entry)
@@ -2201,14 +2491,12 @@ class Council:
                 rendered = self.engine._worker_prompt(name, SubtaskSpec(prompt, provider=name, permission_scope=scope))
                 return len(rendered.encode("utf-8"))
 
-            budget = _SYNTHESIS_BYTES - max(prompt_size(name, "") for name in chairs)
-            prefix = _SYNTHESIS + brief + "\n\n"
-            packets = _packets(prefix, rows, reports, budget)
+            budget, prefix, packets, plan = self._chair_plan(summary, rows, reports, chairs)
             coverage = _Coverage(rows, packets)
             by_id = {row.id: row for row in rows}
             calls = []
             save(synthesis_calls=calls, synthesis_packets=len(packets), synthesis_budget_bytes=_SYNTHESIS_BYTES,
-                 **coverage.snapshot())
+                 synthesis_plan=plan, **coverage.snapshot())
             chosen = None
             retries_left = 8
             consecutive_parse_errors = 0
@@ -2224,19 +2512,28 @@ class Council:
                         if attempt:
                             call["requested_ids"] = coverage.missing(i)
                         calls.append(call)
-                        save()
+                        save(active_synthesis_call=len(calls) - 1)
 
                         def received():
                             coverage.received.add(i)
                             call["received"] = True
                             summary.update(coverage.snapshot())
 
-                        response = role_report("chair", name, prompt, receipt=received)
+                        response = role_report("chair", name, prompt, receipt=received, attempt_limit=1)
                         if response:
+                            self._store_chair_receipt(directory, summary, call, response, save)
                             consecutive_parse_errors = 0
                             chosen = name
                             break
                         chair_code = roles["chair"].get("code") if roles.get("chair") else None
+                        call["outcome"] = chair_code
+                        call["task_id"] = roles["chair"].get("task_id")
+                        summary.pop("active_synthesis_call", None)
+                        save()
+                        if chair_code == "quota_wait" and (chosen or chair):
+                            save(status="stopped", stop_code="quota_wait", synthesis_status="incomplete",
+                                 chair_continuation="authorization_required", unresolved_loss=True)
+                            return summary
                         if chair_code == "parse_error":
                             consecutive_parse_errors += 1
                             if consecutive_parse_errors >= _MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS:
@@ -2253,8 +2550,9 @@ class Council:
                         coverage.record(i, output, retry=bool(attempt), task_id=task_id)
                         if not packet.index_only:
                             findings = "\n\n".join(coverage.outputs)
-                            _save(directory / "findings.md", findings)
+                            _save(directory / "findings.md", findings, durable=True)
                             summary.update(findings_task_id=task_id, findings_sha256=_digest(findings))
+                    summary.pop("active_synthesis_call", None)
                     save(chair=chosen or chair, **coverage.snapshot())
                     if parse_error_tripped:
                         break

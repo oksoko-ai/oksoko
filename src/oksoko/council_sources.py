@@ -112,5 +112,5 @@ def source_review(sources, output, proof, context, *, project, commit, task, att
     for path, digest in sources.items():
         matched = SourceRead(sha256(path.encode()).hexdigest(), digest) in proofs
         result[path] = ("verified" if path in references else "read_without_report_reference") if matched else "unverified"
-    return dict(expected, sources=result, status="verified" if all(s == "verified" for s in result.values())
-                else "unverified")
+    return dict(expected, sources=result, observed_read=bool(proofs),
+                status="verified" if all(state == "verified" for state in result.values()) else "unverified")
