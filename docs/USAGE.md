@@ -43,15 +43,17 @@ During Round 2 cross-review, state disagreements or revised conclusions as singl
 {"type":"CHANGED","sources":["r1-1","r1-3"],"rationale":"Verified the race condition in runner.py; upgrading my initial severity assessment from P2 to P1."}
 ```
 
-For a new version 5 plan, return one `ROUND_2_EVALUATION` JSON line with the supplied `part`, a map of exact source quotes in `evidence`, and an `assessments` map keyed by the same source IDs. Oksoko verifies the saved packet and dispatch binding. The reviewer does not copy a SHA-256 digest.
+For a new version 6 plan, return one `ROUND_2_EVALUATION` JSON line with the supplied `part`, a map of exact source quotes in `evidence`, and an `assessments` map keyed by the same source IDs. Oksoko verifies the saved packet and dispatch binding. The reviewer does not copy a SHA-256 digest.
 
 ```json
 {"type":"ROUND_2_EVALUATION","part":"all","evidence":{"r1-1":"The panel shows three buttons."},"assessments":{"r1-1":{"status":"no_findings","criterion":"Control count","observation":"The panel has three controls.","reason":"The count matches the brief."},"r1-2":{"status":"unresolved","missing":"The required setup acceptance specification."}}}
 ```
 
-A `findings` assessment supplies `location` (text in the source), `observation`, and `finding`. A `no_findings` assessment supplies `criterion`, `observation`, and `reason`. Use `unresolved` with `missing` for the evidence needed. Its quote may be omitted when unavailable. A quote has 12–320 characters, or the whole source when shorter. It must be absent from the other supplied sources unless they contain the entire cited text. Per-source acceptance remains visible even when a sibling assessment is absent, invalid, or unresolved. The packet remains incomplete until all required sources pass.
+A `findings` assessment supplies `location` (text in the source), `observation`, and `finding`. A `no_findings` assessment supplies `criterion`, `observation`, and `reason`. Supply a reason or finding distinct from the observation. The validator checks the structure and exact source quotes. A structurally valid evaluation can still misinterpret a source. Use `unresolved` with `missing` for the evidence needed. Its quote may be omitted when unavailable. A quote has 12–320 characters, or the whole source when shorter. It must be absent from the other supplied sources unless they contain the entire cited text. Per-source acceptance remains visible even when a sibling assessment is absent, invalid, or unresolved. The packet remains incomplete until all required sources pass.
 
-Frozen v1–v4 prompts and accepted receipts use their original contracts. Legacy single-line `DISSENT r1-2: explanation` and `CHANGED r1-2: explanation` remain supported for unpartitioned packets.
+An authorized packet retry may omit assessments already verified for that member and packet. Oksoko revalidates and preserves their original task, attempt, and response revision. An explicit replacement that changes the assessment or quote, withdraws the assessment, or makes it invalid leaves the source in conflict for owner review. The original and replacement receipts remain available. A member retry grants no chair dispatch.
+
+Frozen v1–v5 prompts and accepted receipts use their original contracts. Legacy single-line `DISSENT r1-2: explanation` and `CHANGED r1-2: explanation` remain supported for unpartitioned packets.
 
 ### Isolated read-only verification for independent audits (`TD-02`)
 

@@ -4,6 +4,7 @@ import json
 import re
 from dataclasses import dataclass
 from hashlib import sha256
+from unicodedata import normalize
 
 from oksoko.security import _frame_redacted_output
 
@@ -49,10 +50,16 @@ _STRUCTURED_INSTRUCTIONS = (
     "or the whole source if shorter). Select a quote absent from other sources unless they contain "
     "the entire cited source. Omit an unresolved source's quote if unavailable.\n"
 )
+_REVISION_INSTRUCTIONS = _STRUCTURED_INSTRUCTIONS.rstrip() + (
+    " Give a reason or finding distinct from the observation."
+    " On an authorized retry, already evaluated sources may be omitted.\n"
+)
 _EVALUATION_MARKER = re.compile(r'"type"\s*:\s*"ROUND_2_EVALUATION"')
 STRUCTURED_EVALUATION_VERSION = 5
-SOURCE_EVALUATION_VERSION = STRUCTURED_EVALUATION_VERSION
-SOURCE_EVALUATION_VERSIONS = (3, 4, STRUCTURED_EVALUATION_VERSION)
+RECONCILABLE_EVALUATION_VERSION = 6
+STRUCTURED_EVALUATION_VERSIONS = (STRUCTURED_EVALUATION_VERSION, RECONCILABLE_EVALUATION_VERSION)
+SOURCE_EVALUATION_VERSION = RECONCILABLE_EVALUATION_VERSION
+SOURCE_EVALUATION_VERSIONS = (3, 4, *STRUCTURED_EVALUATION_VERSIONS)
 
 
 def _json(value):
@@ -76,7 +83,7 @@ class RoundTwoPacket:
         return {"id": self.id, "sources": list(self.sources), **(self.part or {})}
 
     def evaluated(self, response):
-        if self.version == STRUCTURED_EVALUATION_VERSION:
+        if self.version in STRUCTURED_EVALUATION_VERSIONS:
             return all(state == "evaluated" for state in self.source_assessments(response).values())
         if self.part is None and not self.evidence:
             return bool(response.strip())
@@ -110,6 +117,10 @@ class RoundTwoPacket:
         return len(evaluations) == 1
 
     def source_assessments(self, response):
+        return {source: ({"omitted": "missing", "invalid_response": "invalid"}.get(state, state))
+                for source, (state, _) in self.source_results(response).items()}
+
+    def source_results(self, response):
         from oksoko.council_decisions import object_pairs
 
         records = []
@@ -118,24 +129,45 @@ class RoundTwoPacket:
                 continue
             pairs = object_pairs(line)
             if not pairs or len(dict(pairs)) != len(pairs):
-                return dict.fromkeys(self.sources, "invalid")
+                return dict.fromkeys(self.sources, ("invalid_response", None))
             record = dict(pairs)
             if record.keys() != {"type", "part", "evidence", "assessments"} or record["part"] != self.id:
-                return dict.fromkeys(self.sources, "invalid")
+                return dict.fromkeys(self.sources, ("invalid_response", None))
             if not records or pairs != records[0]:
                 records.append(pairs)
             if len(records) > 1:
-                return dict.fromkeys(self.sources, "invalid")
+                return dict.fromkeys(self.sources, ("invalid_response", None))
         if not records:
-            return dict.fromkeys(self.sources, "missing")
+            return dict.fromkeys(self.sources, ("missing", None))
         record = dict(records[0])
         evidence = _source_map(record["evidence"], self.sources)
         assessments = _source_map(record["assessments"], self.sources)
         if evidence is None or assessments is None:
-            return dict.fromkeys(self.sources, "invalid")
+            return dict.fromkeys(self.sources, ("invalid_response", None))
 
-        return {source: self._source_assessment(source, text, assessments.get(source), evidence.get(source))
-                for source, text in self.evidence}
+        results = {}
+        for source, text in self.evidence:
+            pairs, quote = assessments.get(source), evidence.get(source)
+            state = self._source_assessment(source, text, pairs, quote)
+            if self.version == RECONCILABLE_EVALUATION_VERSION and source not in assessments:
+                state = "omitted"
+            elif self.version == RECONCILABLE_EVALUATION_VERSION and pairs is None:
+                state = "invalid"
+            record = dict(pairs) if state == "evaluated" else None
+            results[source] = (state, (record, quote) if record is not None else None)
+        return results
+
+    def reconciled_response(self, responses, settled):
+        """Present the selected assessments and each supporting revision's report text."""
+        evidence = {}
+        assessments = {}
+        for source in self.sources:
+            assessments[source], evidence[source] = settled[source]
+        bodies = ["\n".join(line for line in response.splitlines() if not _EVALUATION_MARKER.search(line))
+                  for response in responses]
+        record = _json({"type": "ROUND_2_EVALUATION", "part": self.id,
+                        "evidence": evidence, "assessments": assessments})
+        return "\n\n".join([record, *(body for body in bodies if body)])
 
     def _source_assessment(self, source, text, pairs, quote):
         if pairs is None:
@@ -162,6 +194,10 @@ class RoundTwoPacket:
             return "invalid"
         if status == "findings" and assessment["location"] not in text:
             return "invalid"
+        if self.version == RECONCILABLE_EVALUATION_VERSION and status != "unresolved":
+            basis = assessment["finding" if status == "findings" else "reason"]
+            if _comparison_text(basis) == _comparison_text(assessment["observation"]):
+                return "invalid"
         return "unresolved" if status == "unresolved" else "evaluated"
 
     def _verified_quotes(self, record):
@@ -184,6 +220,10 @@ class RoundTwoPacket:
                    for other, other_text in self.evidence if other != source):
                 return None
         return tuple(quotes[source] for source in self.sources)
+
+
+def _comparison_text(value):
+    return " ".join(normalize("NFKC", value).casefold().split())
 
 
 def _source_map(pairs, allowed=None):
@@ -217,7 +257,7 @@ def _can_group(evidence):
 
 def _evaluation(part_id, digest, evidence, version):
     record = {"type": "ROUND_2_EVALUATION", "part": part_id}
-    if version == STRUCTURED_EVALUATION_VERSION:
+    if version in STRUCTURED_EVALUATION_VERSIONS:
         record["evidence"] = dict.fromkeys((source for source, _ in evidence), "")
         record["assessments"] = {}
     elif evidence:
@@ -250,6 +290,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
     evaluation_instructions = _EVALUATION_INSTRUCTIONS
     if source_evaluation:
         evaluation_instructions = (_SOURCE_EVALUATION_V3_INSTRUCTIONS if version == 3
+                                   else _REVISION_INSTRUCTIONS if version == RECONCILABLE_EVALUATION_VERSION
                                    else _STRUCTURED_INSTRUCTIONS if version == STRUCTURED_EVALUATION_VERSION
                                    else _SOURCE_EVALUATION_INSTRUCTIONS)
     sources = [
@@ -271,7 +312,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
             single += "Evidence part all (complete reports):\n" + _evaluation("all", None, evidence, version) + "\n"
         single += "\n".join(_frame_redacted_output(source, report) for source, _, report in reports)
         if len(single.encode("utf-8")) <= budget and (
-            version != STRUCTURED_EVALUATION_VERSION or _can_group(evidence)
+            version not in STRUCTURED_EVALUATION_VERSIONS or _can_group(evidence)
         ):
             return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single,
                                             evidence=evidence, version=version)]
@@ -298,7 +339,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
                 candidate = _group_packet(grouped_prefix, sources[cursor:end], frames, evidence, version)
                 if len(candidate.prompt.encode("utf-8")) > budget:
                     break
-                if version != STRUCTURED_EVALUATION_VERSION or _can_group(evidence):
+                if version not in STRUCTURED_EVALUATION_VERSIONS or _can_group(evidence):
                     group = candidate
             if group:
                 packets.append(group)
