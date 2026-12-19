@@ -1359,7 +1359,8 @@ class Council:
         if summary["phase"] == "synthesis" and summary.get("active_synthesis_call") is not None:
             call = summary["synthesis_calls"][summary["active_synthesis_call"]]
             call["dispatch"] = self._chair_dispatch(summary, member, prompt, member["task_key"])
-            attempt_limit = 1
+            if call.get("authorization"):
+                attempt_limit = 1
         summary.setdefault("quota_task_keys", []).append(member["task_key"])
         save()
         evidence = {}
