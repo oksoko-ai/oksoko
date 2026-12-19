@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import stat
@@ -24,6 +25,7 @@ from oksoko.cli import main
 from oksoko.config import resolve_paths
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied, WorkerUnavailable
 from oksoko.models import AgentProfile, Availability, QuotaSnapshot, QuotaWindow, TaskPriority
+from oksoko.platform import get_platform
 from oksoko.runner import ProcessResult
 
 
@@ -48,11 +50,20 @@ class _CapacityFixture(unittest.TestCase):
     """Dedicated projectless fixture (no tests of its own); it shares nothing with other test modules."""
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(
+            dir=os.environ.get("LOCALAPPDATA") if os.name == "nt" else None,
+            ignore_cleanup_errors=os.name == "nt",
+        )
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(temporary.name).resolve()
+        state_base = self.root / "state"
+        if os.name == "nt":
+            # Windows runtime_guard verifies the ACL of an existing directory, so create it privately first.
+            get_platform().ensure_private_directory(state_base)
         self.adapter = ClaudeAdapter()
-        self.engine = OksokoEngine(paths=resolve_paths(self.root / "state"), registry=AdapterRegistry([self.adapter]))
+        self.engine = OksokoEngine(paths=resolve_paths(state_base), registry=AdapterRegistry([self.adapter]))
+        # Cleanups run LIFO: this runs before temporary.cleanup.
+        self.addCleanup(self._release_engine)
         self.reset = int(time.time()) + 3600
         self.state = self.engine._expected_state_roots()[2]
         self.calls: list[dict] = []
@@ -62,6 +73,11 @@ class _CapacityFixture(unittest.TestCase):
         self.discovery = SimpleNamespace(
             healthy=True, authenticated=True, billing=SimpleNamespace(mode="subscription"), quota_account=None,
         )
+
+    def _release_engine(self):
+        # Engine runtime locks must be released before Windows can remove the state directory.
+        self.engine = self.state = None
+        gc.collect()
 
     def _sibling_hold(self, account: str, name: str = "sibling") -> None:
         """Store a fresh runtime hold for another profile in a separately configured pool."""
