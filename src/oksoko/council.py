@@ -1506,7 +1506,9 @@ class Council:
                    for source in summary["round_1_snapshot"]]
         roster = summary["round_members"]["2"]
         envelope = max(self._round_two_prompt_size(member, "") for member in roster)
-        return round_two_packets(brief, binding, reports, _ROUND_CONTEXT_BYTES - envelope)
+        previous = summary.get("round_2_transfer")
+        return round_two_packets(brief, binding, reports, _ROUND_CONTEXT_BYTES - envelope,
+                                 pack_groups=previous is None or previous["version"] == 2)
 
     def _round_two_prompt_size(self, member, prompt):
         name = member["provider"]
@@ -1528,7 +1530,7 @@ class Council:
         if [(member["report_id"], member["provider"]) for member in roster] != expected:
             raise ValueError("The frozen Round 2 roster has changed.")
         manifest = {
-            "version": 1,
+            "version": 2 if any(packet.part and len(packet.sources) > 1 for packet in packets) else 1,
             "frozen_binding": summary["frozen_binding"],
             "budget_bytes": _ROUND_CONTEXT_BYTES,
             "mode": "single" if packets[0].part is None else "partitioned",

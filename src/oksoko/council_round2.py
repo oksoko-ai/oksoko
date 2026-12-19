@@ -17,6 +17,12 @@ _INSTRUCTIONS = (
 _PART_INSTRUCTIONS = (
     "This request contains one part of one report. Use the index to identify sources. "
     "Evaluate the supplied part, including when it offers no new findings. "
+)
+_GROUP_INSTRUCTIONS = (
+    "This request contains several complete reports. Use the index to identify sources. "
+    "Evaluate all supplied reports, including when they offer no new findings. "
+)
+_EVALUATION_INSTRUCTIONS = (
     'Return the evaluation JSON line shown below, replacing only its rationale with your substantive assessment. '
     "Cite evidence only from the supplied text. Report any cross-report comparison that requires "
     "unseen material as unresolved.\n"
@@ -65,7 +71,21 @@ class RoundTwoPacket:
         return len(evaluations) == 1
 
 
-def round_two_packets(brief, binding, reports, budget):
+def _group_packet(prefix, sources, frames):
+    ids = tuple(row["id"] for row in sources)
+    part_id = f"group-{ids[0]}-{ids[-1]}"
+    spans = [
+        {"source": row["id"], "start_byte": 0, "end_byte": row["bytes"], "sha256": row["sha256"]}
+        for row in sources
+    ]
+    digest = sha256(_json(spans).encode("utf-8")).hexdigest()
+    evaluation = _json({"type": "ROUND_2_EVALUATION", "part": part_id,
+                        "sha256": digest, "rationale": _ASSESSMENT_PLACEHOLDER})
+    prompt = prefix + f"Evidence part {part_id} (complete reports):\n" + evaluation + "\n" + "\n".join(frames)
+    return RoundTwoPacket(part_id, ids, prompt, {"spans": spans, "sha256": digest})
+
+
+def round_two_packets(brief, binding, reports, budget, *, pack_groups=True):
     """Pack complete frames against the byte budget left by the worker envelope."""
     sources = [
         {"id": source, "sha256": digest, "bytes": len(report.encode("utf-8"))}
@@ -83,9 +103,35 @@ def round_two_packets(brief, binding, reports, budget):
         if len(single.encode("utf-8")) <= budget:
             return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single)]
 
-    prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + context
+    prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + _EVALUATION_INSTRUCTIONS + context
+    grouped_prefix = _INSTRUCTIONS + _GROUP_INSTRUCTIONS + _EVALUATION_INSTRUCTIONS + context
     packets = []
-    for (source, _, text), row in zip(reports, sources):
+    cursor = 0
+    while cursor < len(reports):
+        if pack_groups and cursor + 1 < len(reports):
+            group = None
+            frames = []
+            frame_bytes = 0
+            for end in range(cursor + 1, len(reports) + 1):
+                source, _, text = reports[end - 1]
+                frame = _frame_redacted_output(source, text)
+                frames.append(frame)
+                frame_bytes += len(frame.encode("utf-8")) + 1
+                if frame_bytes > budget:
+                    break
+                if len(frames) < 2:
+                    continue
+                candidate = _group_packet(grouped_prefix, sources[cursor:end], frames)
+                if len(candidate.prompt.encode("utf-8")) > budget:
+                    break
+                group = candidate
+            if group:
+                packets.append(group)
+                cursor += len(group.sources)
+                continue
+        source, _, text = reports[cursor]
+        row = sources[cursor]
+        cursor += 1
         start = offset = 0
 
         def packet(end):

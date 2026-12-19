@@ -263,6 +263,36 @@ class RoundTwoTests(CouncilCommandCase):
         self.assertEqual(retried["retry_status"], "partial")
         self.assertEqual(council.read(result["id"])["round_members"]["2"][0], alpha)
 
+    def test_eight_small_reports_share_packets_just_below_single_request_boundary(self):
+        names = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
+        reports = {name: f"Independent evidence from {name}. ".ljust(7700, "x") for name in names}
+        single, calls = self.simulate(reports)
+        boundary = len(next(prompt for _, _, prompt in calls if _INDEX.search(prompt)).encode("utf-8"))
+        self.assertEqual(single["round_2_transfer"]["mode"], "single")
+
+        result, calls = self.simulate(reports, budget=boundary - 1)
+        parts = result["round_2_transfer"]["parts"]
+        self.assertEqual(len(parts), 2)
+        second_round = [(member, prompt) for member, _, prompt in calls if _PART.search(prompt)]
+        self.assertEqual(len(second_round), 16)
+        self.assertTrue(result["round_2_complete"])
+        for name in names:
+            prompts = [prompt for member, prompt in second_round if member == name]
+            self.assertTrue(all(len(prompt.encode("utf-8")) < boundary for prompt in prompts))
+            actual = [(source, html.unescape(frame)) for prompt in prompts for source, frame in _FRAME.findall(prompt)]
+            self.assertEqual(actual, list(zip(result["round_1_snapshot"], reports.values())))
+        self.assertEqual([source for part in parts for source in part["sources"]], result["round_1_snapshot"])
+        self.assertEqual(result["round_2_transfer"]["version"], 2)
+        by_source = dict(zip(result["round_1_snapshot"], reports.values()))
+        for entry in parts:
+            if len(entry["sources"]) == 1:
+                continue
+            self.assertEqual([span["source"] for span in entry["spans"]], entry["sources"])
+            for span in entry["spans"]:
+                data = by_source[span["source"]].encode("utf-8")
+                self.assertEqual((span["start_byte"], span["end_byte"]), (0, len(data)))
+                self.assertEqual(span["sha256"], sha256(data).hexdigest())
+
     def test_worker_envelope_is_counted_even_at_the_single_request_boundary(self):
         reports = {name: report(i, 12) for i, name in enumerate(("alpha", "beta"), 1)}
         council = Council(self.engine, self.repo)
