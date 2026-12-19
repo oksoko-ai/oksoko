@@ -23,7 +23,8 @@ from oksoko.council_claims import (
     excerpt_issue, lineage_root, parse_spans, split_fingerprint, split_issues, split_source_issues,
 )
 from oksoko.council_round2 import (
-    SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS, RoundTwoBudgetError, round_two_packets,
+    SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS, STRUCTURED_EVALUATION_VERSION,
+    RoundTwoBudgetError, round_two_packets,
 )
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, inspect_git
@@ -1594,7 +1595,8 @@ class Council:
         ]
         member["evaluated_reports"] = [
             source for source in sources
-            if all(parts[packet.id]["evaluation"] == "evaluated" for packet in packets if source in packet.sources)
+            if all(parts[packet.id].get("source_assessments", {}).get(source, parts[packet.id]["evaluation"])
+                   == "evaluated" for packet in packets if source in packet.sources)
         ]
 
     @staticmethod
@@ -1620,7 +1622,12 @@ class Council:
                 self._round_two_response(directory, member, packet, part["response_sha256"])
             except FileNotFoundError:
                 _save(self._round_two_response_path(directory, member, packet), response)
-            if packet.evaluated(response):
+            if packet.version == STRUCTURED_EVALUATION_VERSION:
+                assessments = part["source_assessments"] = packet.source_assessments(response)
+                complete = all(state == "evaluated" for state in assessments.values())
+            else:
+                complete = packet.evaluated(response)
+            if complete:
                 part["evaluation"] = "evaluated"
                 part.pop("retry_empty", None)
                 member.update(status="planned", code=None, diagnostic=None)

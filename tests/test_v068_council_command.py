@@ -26,9 +26,14 @@ def quota(name, pct=80):
 
 def round_two_evaluation(*reports):
     return json.dumps({
-        "type": "ROUND_2_EVALUATION", "part": "all", "assessment": "no_findings",
-        "rationale": "I compared the frozen reports and found no further issues.",
+        "type": "ROUND_2_EVALUATION", "part": "all",
         "evidence": {f"r1-{i}": report for i, report in enumerate(reports, 1)},
+        "assessments": {
+            f"r1-{i}": {"status": "no_findings", "criterion": "Independent evidence",
+                        "observation": "The source records an independent review.",
+                        "reason": "The recorded observations support the review."}
+            for i in range(1, len(reports) + 1)
+        },
     })
 
 

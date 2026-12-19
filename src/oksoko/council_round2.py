@@ -41,9 +41,18 @@ _SOURCE_EVALUATION_INSTRUCTIONS = (
     + "In a packet with multiple sources, choose a quote that does not occur in any other source, "
     "except in sources that contain the entire cited source, including identical copies.\n"
 )
+_STRUCTURED_INSTRUCTIONS = (
+    "Return the packet JSON line below. Use each source key in assessments. "
+    'Use status no_findings with criterion, observation and reason; findings with location '
+    '(text in the source), observation and finding; or unresolved with missing (the evidence needed). '
+    "Support each observation with an exact original-text quote in evidence (12–320 characters, "
+    "or the whole source if shorter). Select a quote absent from other sources unless they contain "
+    "the entire cited source. Omit an unresolved source's quote if unavailable.\n"
+)
 _EVALUATION_MARKER = re.compile(r'"type"\s*:\s*"ROUND_2_EVALUATION"')
-SOURCE_EVALUATION_VERSION = 4
-SOURCE_EVALUATION_VERSIONS = (3, SOURCE_EVALUATION_VERSION)
+STRUCTURED_EVALUATION_VERSION = 5
+SOURCE_EVALUATION_VERSION = STRUCTURED_EVALUATION_VERSION
+SOURCE_EVALUATION_VERSIONS = (3, 4, STRUCTURED_EVALUATION_VERSION)
 
 
 def _json(value):
@@ -61,11 +70,14 @@ class RoundTwoPacket:
     prompt: str
     part: dict | None = None
     evidence: tuple[tuple[str, str], ...] = ()
+    version: int = 1
 
     def index(self):
         return {"id": self.id, "sources": list(self.sources), **(self.part or {})}
 
     def evaluated(self, response):
+        if self.version == STRUCTURED_EVALUATION_VERSION:
+            return all(state == "evaluated" for state in self.source_assessments(response).values())
         if self.part is None and not self.evidence:
             return bool(response.strip())
         from oksoko.council_decisions import object_pairs
@@ -97,6 +109,61 @@ class RoundTwoPacket:
                 return False
         return len(evaluations) == 1
 
+    def source_assessments(self, response):
+        from oksoko.council_decisions import object_pairs
+
+        records = []
+        for line in response.splitlines():
+            if not _EVALUATION_MARKER.search(line):
+                continue
+            pairs = object_pairs(line)
+            if not pairs or len(dict(pairs)) != len(pairs):
+                return dict.fromkeys(self.sources, "invalid")
+            record = dict(pairs)
+            if record.keys() != {"type", "part", "evidence", "assessments"} or record["part"] != self.id:
+                return dict.fromkeys(self.sources, "invalid")
+            if not records or pairs != records[0]:
+                records.append(pairs)
+            if len(records) > 1:
+                return dict.fromkeys(self.sources, "invalid")
+        if not records:
+            return dict.fromkeys(self.sources, "missing")
+        record = dict(records[0])
+        evidence = _source_map(record["evidence"], self.sources)
+        assessments = _source_map(record["assessments"], self.sources)
+        if evidence is None or assessments is None:
+            return dict.fromkeys(self.sources, "invalid")
+
+        return {source: self._source_assessment(source, text, assessments.get(source), evidence.get(source))
+                for source, text in self.evidence}
+
+    def _source_assessment(self, source, text, pairs, quote):
+        if pairs is None:
+            return "missing"
+        assessment = _source_map(pairs)
+        if assessment is None:
+            return "invalid"
+        status = assessment.get("status")
+        if not isinstance(status, str):
+            return "invalid"
+        fields = {
+            "unresolved": {"missing"},
+            "findings": {"location", "observation", "finding"},
+            "no_findings": {"criterion", "observation", "reason"},
+        }.get(status)
+        if not fields or assessment.keys() != fields | {"status"} or any(
+            not isinstance(assessment[key], str) or not assessment[key].strip() for key in fields
+        ):
+            return "invalid"
+        if status == "unresolved" and quote is None:
+            return "unresolved"
+        others = tuple(other for key, other in self.evidence if key != source and text not in other)
+        if not _quote_applies(quote, text, others):
+            return "invalid"
+        if status == "findings" and assessment["location"] not in text:
+            return "invalid"
+        return "unresolved" if status == "unresolved" else "evaluated"
+
     def _verified_quotes(self, record):
         if (record.keys() != {"type", "part", "assessment", "rationale", "evidence"}
                 or record["assessment"] not in ("findings", "no_findings")
@@ -119,9 +186,40 @@ class RoundTwoPacket:
         return tuple(quotes[source] for source in self.sources)
 
 
-def _evaluation(part_id, digest, evidence):
+def _source_map(pairs, allowed=None):
+    if not isinstance(pairs, tuple):
+        return None
+    values = dict(pairs)
+    if len(values) != len(pairs) or allowed is not None and not values.keys() <= set(allowed):
+        return None
+    return values
+
+
+def _quote_applies(quote, text, others):
+    if not isinstance(quote, str) or not quote.strip() or len(quote) > 320 or quote not in text:
+        return False
+    excerpt = quote.strip()
+    return len(excerpt) >= min(12, len(text.strip())) and all(excerpt not in other for other in others)
+
+
+def _can_group(evidence):
+    for source, body in evidence:
+        others = tuple(other for key, other in evidence if key != source and body not in other)
+        text = body.strip()
+        width = min(320, len(text))
+        # A valid shorter quote extends to a window of this width without losing its uniqueness.
+        if not any(_quote_applies(text[start:start + width], body, others)
+                   for start in range(len(text) - width + 1)):
+            return False
+    return True
+
+
+def _evaluation(part_id, digest, evidence, version):
     record = {"type": "ROUND_2_EVALUATION", "part": part_id}
-    if evidence:
+    if version == STRUCTURED_EVALUATION_VERSION:
+        record["evidence"] = dict.fromkeys((source for source, _ in evidence), "")
+        record["assessments"] = {}
+    elif evidence:
         record["assessment"] = "findings, no_findings, or unresolved"
         record["rationale"] = _ASSESSMENT_PLACEHOLDER
         record["evidence"] = {source: "" for source, _ in evidence}
@@ -130,7 +228,7 @@ def _evaluation(part_id, digest, evidence):
     return _json(record)
 
 
-def _group_packet(prefix, sources, frames, evidence):
+def _group_packet(prefix, sources, frames, evidence, version):
     ids = tuple(row["id"] for row in sources)
     part_id = f"group-{ids[0]}-{ids[-1]}"
     spans = [
@@ -138,9 +236,9 @@ def _group_packet(prefix, sources, frames, evidence):
         for row in sources
     ]
     digest = sha256(_json(spans).encode("utf-8")).hexdigest()
-    evaluation = _evaluation(part_id, digest, evidence)
+    evaluation = _evaluation(part_id, digest, evidence, version)
     prompt = prefix + f"Evidence part {part_id} (complete reports):\n" + evaluation + "\n" + "\n".join(frames)
-    return RoundTwoPacket(part_id, ids, prompt, {"spans": spans, "sha256": digest}, evidence)
+    return RoundTwoPacket(part_id, ids, prompt, {"spans": spans, "sha256": digest}, evidence, version)
 
 
 def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUATION_VERSION):
@@ -151,6 +249,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
     evaluation_instructions = _EVALUATION_INSTRUCTIONS
     if source_evaluation:
         evaluation_instructions = (_SOURCE_EVALUATION_V3_INSTRUCTIONS if version == 3
+                                   else _STRUCTURED_INSTRUCTIONS if version == STRUCTURED_EVALUATION_VERSION
                                    else _SOURCE_EVALUATION_INSTRUCTIONS)
     sources = [
         {"id": source, "sha256": digest, "bytes": len(report.encode("utf-8"))}
@@ -168,10 +267,13 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
             single += evaluation_instructions
         single += context
         if evidence:
-            single += "Evidence part all (complete reports):\n" + _evaluation("all", None, evidence) + "\n"
+            single += "Evidence part all (complete reports):\n" + _evaluation("all", None, evidence, version) + "\n"
         single += "\n".join(_frame_redacted_output(source, report) for source, _, report in reports)
-        if len(single.encode("utf-8")) <= budget:
-            return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single, evidence=evidence)]
+        if len(single.encode("utf-8")) <= budget and (
+            version != STRUCTURED_EVALUATION_VERSION or _can_group(evidence)
+        ):
+            return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single,
+                                            evidence=evidence, version=version)]
 
     prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + evaluation_instructions + context
     grouped_prefix = _INSTRUCTIONS + _GROUP_INSTRUCTIONS + evaluation_instructions + context
@@ -192,10 +294,11 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
                 if len(frames) < 2:
                     continue
                 evidence = tuple((key, body) for key, _, body in reports[cursor:end]) if source_evaluation else ()
-                candidate = _group_packet(grouped_prefix, sources[cursor:end], frames, evidence)
+                candidate = _group_packet(grouped_prefix, sources[cursor:end], frames, evidence, version)
                 if len(candidate.prompt.encode("utf-8")) > budget:
                     break
-                group = candidate
+                if version != STRUCTURED_EVALUATION_VERSION or _can_group(evidence):
+                    group = candidate
             if group:
                 packets.append(group)
                 cursor += len(group.sources)
@@ -213,10 +316,10 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
             digest = sha256(encoded).hexdigest()
             metadata = {"start_byte": offset, "end_byte": stop, "sha256": digest}
             evidence = ((source, excerpt),) if source_evaluation else ()
-            evaluation = _evaluation(part_id, digest, evidence)
+            evaluation = _evaluation(part_id, digest, evidence, version)
             prompt = (prefix + f"Evidence part {part_id} ({row['bytes']} source bytes):\n"
                       + evaluation + "\n" + _frame_redacted_output(source, excerpt))
-            return RoundTwoPacket(part_id, (source,), prompt, metadata, evidence)
+            return RoundTwoPacket(part_id, (source,), prompt, metadata, evidence, version)
 
         while start < len(text):
             lo, hi = start, min(len(text), start + max(0, budget))
