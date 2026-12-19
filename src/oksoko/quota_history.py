@@ -221,7 +221,7 @@ def _compatible(rows):
     return len(scopes) <= 1
 
 
-def breakdown_measurements(rows):
+def breakdown_measurements(rows, *, pool_intervals=None):
     """Summaries by project, provider, profile, model and pool.
 
     Attempt IDs are unique inside each group and groups are never summed against each other, so a
@@ -244,17 +244,12 @@ def breakdown_measurements(rows):
                 outcomes[name if name in outcomes else "unknown"] = outcomes.get(
                     name if name in outcomes else "unknown", 0) + 1
             signals = {"unknown_" + dimension} if key == "unknown" else set()
-            interval = {"pools": []}
-            by_pool = {}
-            for attempt in group:
-                by_pool.setdefault(attempt.get("quota_pool"), []).append(attempt)
-            for pool, members in by_pool.items():
-                if _compatible(members):
-                    interval["pools"].extend(aggregate_measurements(members)["pools"])
-                else:
-                    signals.add("incompatible_scope")
-                    interval["pools"].append(dict(quota_pool=pool, attempt_count=len(members),
-                                                  changes=[], signals=["incompatible_scope"]))
+            if pool_intervals is not None and len(group) == len(unique):
+                intervals = pool_intervals
+            else:
+                intervals = aggregate_measurements(group)["pools"]
+            if any("incompatible_scope" in interval["signals"] for interval in intervals):
+                signals.add("incompatible_scope")
             if dimension != "pool" and any(not r.get("quota_pool") for r in group):
                 signals.add("unknown_pool")
             entries.append({
@@ -266,7 +261,7 @@ def breakdown_measurements(rows):
                 "missing_after": sum(1 for r in group if not r.get("after")),
                 "incomplete": sum(1 for r in group if r.get("outcome") in (None, "running", "interrupted")),
                 "signals": sorted(signals),
-                "intervals": interval["pools"],
+                "intervals": intervals,
             })
         result[dimension] = entries
     return result

@@ -11,14 +11,15 @@ def report(run_id: str | None, rows: list[dict[str, Any]]) -> dict[str, Any]:
     # A stage may reference both a task and one of its children.
     unique = {row["attempt_id"]: row for row in rows}
     attempts = sorted(unique.values(), key=lambda row: (row["started_at"], row["attempt_id"]))
+    totals = aggregate_measurements(attempts)
     return {
         "run_id": run_id,
         "attempts": attempts,
         "measurement_count": len(attempts),
         "missing_end": [r["attempt_id"] for r in attempts if not r.get("after")],
         "attribution": "pool_observation_only",
-        **aggregate_measurements(attempts),
-        "breakdowns": breakdown_measurements(attempts),
+        **totals,
+        "breakdowns": breakdown_measurements(attempts, pool_intervals=totals["pools"]),
     }
 
 
