@@ -1868,6 +1868,17 @@ class Council:
         selected = {part_id} if part_id is not None else missing | {
             key for key, part in parts.items() if part["evaluation"] == part["delivery"] == "pending"
         }
+        for packet in packets:
+            if packet.id not in selected or packet.id not in missing:
+                continue
+            part = parts[packet.id]
+            digest = part.get("response_sha256")
+            if part["delivery"] != "delivered" or not part.get("task_id") or not digest:
+                raise ValueError("Round 2 delivery is unverified; reconcile the prior attempt before retrying.")
+            try:
+                self._round_two_response(directory, member, packet, digest)
+            except FileNotFoundError:
+                raise ValueError("The prior Round 2 response is missing; review the receipt before retrying.") from None
         name = member["provider"]
         current = self._member(FleetMember(name))
         if self._profile_changed(current, member):

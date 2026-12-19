@@ -258,7 +258,10 @@ class RoundTwoTests(CouncilCommandCase):
         self.assertFalse(result["deliverable_task_ids"])
         with patch.object(self.engine, "delegate_subtask", side_effect=AssertionError("unexpected resend")):
             retried = council.retry(result["id"])
+            with self.assertRaisesRegex(ValueError, "delivery is unverified"):
+                council.retry(result["id"], retry_held="alpha")
         self.assertEqual(retried["retry_status"], "partial")
+        self.assertEqual(council.read(result["id"])["round_members"]["2"][0], alpha)
 
     def test_worker_envelope_is_counted_even_at_the_single_request_boundary(self):
         reports = {name: report(i, 12) for i, name in enumerate(("alpha", "beta"), 1)}
