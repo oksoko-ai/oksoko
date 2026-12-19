@@ -24,6 +24,14 @@ def quota(name, pct=80):
     return QuotaSnapshot(name, Availability.AVAILABLE, windows=(QuotaWindow("daily", remaining_pct=pct),))
 
 
+def round_two_evaluation(*reports):
+    return json.dumps({
+        "type": "ROUND_2_EVALUATION", "part": "all", "assessment": "no_findings",
+        "rationale": "I compared the frozen reports and found no further issues.",
+        "evidence": {f"r1-{i}": report for i, report in enumerate(reports, 1)},
+    })
+
+
 class CouncilCommandCase(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

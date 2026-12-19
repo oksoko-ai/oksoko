@@ -5,7 +5,7 @@ import unittest
 from oksoko.adapters.fake import FakeScriptStep
 from oksoko.council import Council, _Coverage, _Packet, _extract
 from oksoko.models import PermissionScope
-from test_v068_council_command import CouncilCommandCase
+from test_v068_council_command import CouncilCommandCase, round_two_evaluation
 from test_v070_council_findings import decision, finding
 
 
@@ -86,6 +86,7 @@ class CouncilDecisionTests(CouncilCommandCase):
         council = Council(self.engine, self.repo)
         self.alpha.enqueue(FakeScriptStep(stdout="First report"))
         self.beta.enqueue(FakeScriptStep(stdout="Second report"))
+        evaluation = round_two_evaluation("First report", "Second report")
         self.alpha.enqueue(FakeScriptStep(stdout="\n".join([
             '{"type":"DISSENT","sources":["r1-2","r1-1"],"rationale":"Independent evidence"}',
             "CHANGED r1-1 (F-04), r1-2: I agree with both findings.",
@@ -94,8 +95,9 @@ class CouncilDecisionTests(CouncilCommandCase):
             '{"type":"CHANGED","sources":["r1-1"],"rationale":" "}',
             '{"type":"DISSENT","sources":["r1-2"]',
             "In prose I DISSENT r1-1: it was incomplete.",
+            evaluation,
         ])))
-        self.beta.enqueue(FakeScriptStep(stdout="The earlier reports need no changes."))
+        self.beta.enqueue(FakeScriptStep(stdout=evaluation))
         self.alpha.enqueue(FakeScriptStep(stdout="Reviewed both rounds."))
         result = council.run("Review", members=["alpha", "beta"], chair="alpha", rounds=2)
         saved = council.read(result["id"])

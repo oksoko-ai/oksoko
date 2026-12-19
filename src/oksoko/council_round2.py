@@ -1,6 +1,7 @@
 """Frozen Round 2 evidence packets and their evaluation protocol."""
 
 import json
+import re
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -28,6 +29,15 @@ _EVALUATION_INSTRUCTIONS = (
     "unseen material as unresolved.\n"
 )
 _ASSESSMENT_PLACEHOLDER = "your assessment"
+_SOURCE_EVALUATION_INSTRUCTIONS = (
+    "Return one evaluation JSON line for this packet. Set assessment to findings, no_findings, "
+    "or unresolved. Explain your assessment in rationale. For every evidence key, quote an exact "
+    "excerpt from that supplied source in its original text, before markup escaping. "
+    "Quote at least 12 characters or the whole excerpt if shorter. Use unresolved if you "
+    "cannot examine a supplied source or need unseen evidence.\n"
+)
+_EVALUATION_MARKER = re.compile(r'"type"\s*:\s*"ROUND_2_EVALUATION"')
+SOURCE_EVALUATION_VERSION = 3
 
 
 def _json(value):
@@ -44,12 +54,13 @@ class RoundTwoPacket:
     sources: tuple[str, ...]
     prompt: str
     part: dict | None = None
+    evidence: tuple[tuple[str, str], ...] = ()
 
     def index(self):
         return {"id": self.id, "sources": list(self.sources), **(self.part or {})}
 
     def evaluated(self, response):
-        if self.part is None:
+        if self.part is None and not self.evidence:
             return bool(response.strip())
         from oksoko.council_decisions import object_pairs
 
@@ -59,19 +70,57 @@ class RoundTwoPacket:
                 continue
             pairs = object_pairs(line)
             if not pairs or ("type", "ROUND_2_EVALUATION") not in pairs:
+                if self.evidence and pairs is None and _EVALUATION_MARKER.search(line):
+                    return False
                 continue
             record = dict(pairs)
             if len(record) != len(pairs):
                 return False
             rationale = record.get("rationale")
-            if (record.get("part") != self.id or record.get("sha256") != self.part["sha256"]
+            if (record.get("part") != self.id
                     or not isinstance(rationale, str) or rationale.strip() in ("", _ASSESSMENT_PLACEHOLDER)):
                 return False
-            evaluations.add(rationale.strip())
+            if self.evidence:
+                quotes = self._verified_quotes(record)
+                if quotes is None:
+                    return False
+                evaluations.add((record["assessment"], rationale.strip(), quotes))
+            elif record.get("sha256") == self.part["sha256"]:
+                evaluations.add(rationale.strip())
+            else:
+                return False
         return len(evaluations) == 1
 
+    def _verified_quotes(self, record):
+        if (record.keys() != {"type", "part", "assessment", "rationale", "evidence"}
+                or record["assessment"] not in ("findings", "no_findings")
+                or not isinstance(record["evidence"], tuple)):
+            return None
+        pairs = record["evidence"]
+        quotes = dict(pairs)
+        if len(quotes) != len(pairs) or quotes.keys() != set(self.sources):
+            return None
+        for source, text in self.evidence:
+            quote = quotes[source]
+            if not isinstance(quote, str) or not quote or len(quote) > 320 or quote not in text:
+                return None
+            if len(quote.strip()) < min(12, len(text.strip())):
+                return None
+        return tuple(quotes[source] for source in self.sources)
 
-def _group_packet(prefix, sources, frames):
+
+def _evaluation(part_id, digest, evidence):
+    record = {"type": "ROUND_2_EVALUATION", "part": part_id}
+    if evidence:
+        record["assessment"] = "findings, no_findings, or unresolved"
+        record["rationale"] = _ASSESSMENT_PLACEHOLDER
+        record["evidence"] = {source: "" for source, _ in evidence}
+    else:
+        record.update(sha256=digest, rationale=_ASSESSMENT_PLACEHOLDER)
+    return _json(record)
+
+
+def _group_packet(prefix, sources, frames, evidence):
     ids = tuple(row["id"] for row in sources)
     part_id = f"group-{ids[0]}-{ids[-1]}"
     spans = [
@@ -79,14 +128,16 @@ def _group_packet(prefix, sources, frames):
         for row in sources
     ]
     digest = sha256(_json(spans).encode("utf-8")).hexdigest()
-    evaluation = _json({"type": "ROUND_2_EVALUATION", "part": part_id,
-                        "sha256": digest, "rationale": _ASSESSMENT_PLACEHOLDER})
+    evaluation = _evaluation(part_id, digest, evidence)
     prompt = prefix + f"Evidence part {part_id} (complete reports):\n" + evaluation + "\n" + "\n".join(frames)
-    return RoundTwoPacket(part_id, ids, prompt, {"spans": spans, "sha256": digest})
+    return RoundTwoPacket(part_id, ids, prompt, {"spans": spans, "sha256": digest}, evidence)
 
 
-def round_two_packets(brief, binding, reports, budget, *, pack_groups=True):
+def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUATION_VERSION):
     """Pack complete frames against the byte budget left by the worker envelope."""
+    if type(version) is not int or version not in (1, 2, SOURCE_EVALUATION_VERSION):
+        raise ValueError("Unsupported frozen Round 2 packet plan version.")
+    source_evaluation = version == SOURCE_EVALUATION_VERSION
     sources = [
         {"id": source, "sha256": digest, "bytes": len(report.encode("utf-8"))}
         for source, digest, report in reports
@@ -97,18 +148,24 @@ def round_two_packets(brief, binding, reports, budget, *, pack_groups=True):
         single = (
             _INSTRUCTIONS
             + "Legacy decision lines 'DISSENT r1-2: explanation' and 'CHANGED r1-2: explanation' are also supported.\n"
-            + context
-            + "\n".join(_frame_redacted_output(source, report) for source, _, report in reports)
         )
+        evidence = tuple((source, report) for source, _, report in reports) if source_evaluation else ()
+        if evidence:
+            single += _SOURCE_EVALUATION_INSTRUCTIONS
+        single += context
+        if evidence:
+            single += "Evidence part all (complete reports):\n" + _evaluation("all", None, evidence) + "\n"
+        single += "\n".join(_frame_redacted_output(source, report) for source, _, report in reports)
         if len(single.encode("utf-8")) <= budget:
-            return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single)]
+            return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single, evidence=evidence)]
 
-    prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + _EVALUATION_INSTRUCTIONS + context
-    grouped_prefix = _INSTRUCTIONS + _GROUP_INSTRUCTIONS + _EVALUATION_INSTRUCTIONS + context
+    evaluation_instructions = _SOURCE_EVALUATION_INSTRUCTIONS if source_evaluation else _EVALUATION_INSTRUCTIONS
+    prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + evaluation_instructions + context
+    grouped_prefix = _INSTRUCTIONS + _GROUP_INSTRUCTIONS + evaluation_instructions + context
     packets = []
     cursor = 0
     while cursor < len(reports):
-        if pack_groups and cursor + 1 < len(reports):
+        if version >= 2 and cursor + 1 < len(reports):
             group = None
             frames = []
             frame_bytes = 0
@@ -121,7 +178,8 @@ def round_two_packets(brief, binding, reports, budget, *, pack_groups=True):
                     break
                 if len(frames) < 2:
                     continue
-                candidate = _group_packet(grouped_prefix, sources[cursor:end], frames)
+                evidence = tuple((key, body) for key, _, body in reports[cursor:end]) if source_evaluation else ()
+                candidate = _group_packet(grouped_prefix, sources[cursor:end], frames, evidence)
                 if len(candidate.prompt.encode("utf-8")) > budget:
                     break
                 group = candidate
@@ -141,11 +199,11 @@ def round_two_packets(brief, binding, reports, budget, *, pack_groups=True):
             part_id = f"{source}:{offset}-{stop}"
             digest = sha256(encoded).hexdigest()
             metadata = {"start_byte": offset, "end_byte": stop, "sha256": digest}
-            evaluation = _json({"type": "ROUND_2_EVALUATION", "part": part_id,
-                                "sha256": digest, "rationale": _ASSESSMENT_PLACEHOLDER})
+            evidence = ((source, excerpt),) if source_evaluation else ()
+            evaluation = _evaluation(part_id, digest, evidence)
             prompt = (prefix + f"Evidence part {part_id} ({row['bytes']} source bytes):\n"
                       + evaluation + "\n" + _frame_redacted_output(source, excerpt))
-            return RoundTwoPacket(part_id, (source,), prompt, metadata)
+            return RoundTwoPacket(part_id, (source,), prompt, metadata, evidence)
 
         while start < len(text):
             lo, hi = start, min(len(text), start + max(0, budget))

@@ -22,7 +22,7 @@ from oksoko.council_claims import (
     CLARIFICATION_BYTES, ancestors, build_children, clarification_prompt, descendants, dissent_refs,
     excerpt_issue, lineage_root, parse_spans, split_fingerprint, split_issues, split_source_issues,
 )
-from oksoko.council_round2 import RoundTwoBudgetError, round_two_packets
+from oksoko.council_round2 import SOURCE_EVALUATION_VERSION, RoundTwoBudgetError, round_two_packets
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, inspect_git
 from oksoko.models import (
@@ -1507,8 +1507,11 @@ class Council:
         roster = summary["round_members"]["2"]
         envelope = max(self._round_two_prompt_size(member, "") for member in roster)
         previous = summary.get("round_2_transfer")
-        return round_two_packets(brief, binding, reports, _ROUND_CONTEXT_BYTES - envelope,
-                                 pack_groups=previous is None or previous["version"] == 2)
+        if previous is None:
+            version = 1 if summary["round_reports"]["2"] else SOURCE_EVALUATION_VERSION
+        else:
+            version = previous.get("version")
+        return round_two_packets(brief, binding, reports, _ROUND_CONTEXT_BYTES - envelope, version=version)
 
     def _round_two_prompt_size(self, member, prompt):
         name = member["provider"]
@@ -1529,8 +1532,12 @@ class Council:
         expected = [(f"r2-{i}", providers[source["id"]]) for i, source in enumerate(sources, 1)]
         if [(member["report_id"], member["provider"]) for member in roster] != expected:
             raise ValueError("The frozen Round 2 roster has changed.")
+        if packets[0].evidence:
+            version = SOURCE_EVALUATION_VERSION
+        else:
+            version = 2 if any(packet.part and len(packet.sources) > 1 for packet in packets) else 1
         manifest = {
-            "version": 2 if any(packet.part and len(packet.sources) > 1 for packet in packets) else 1,
+            "version": version,
             "frozen_binding": summary["frozen_binding"],
             "budget_bytes": _ROUND_CONTEXT_BYTES,
             "mode": "single" if packets[0].part is None else "partitioned",

@@ -14,7 +14,7 @@ from oksoko.cli import main
 from oksoko.config import update_global_config
 from oksoko.council import Council
 from oksoko.models import ErrorKind, PermissionScope
-from test_v068_council_command import CouncilCommandCase, quota
+from test_v068_council_command import CouncilCommandCase, quota, round_two_evaluation
 
 
 class CouncilConfigTests(CouncilCommandCase):
@@ -219,11 +219,14 @@ class CouncilConfigTests(CouncilCommandCase):
         self.alpha.enqueue(FakeScriptStep(stdout="Alpha independent report"))
         self.beta.enqueue(FakeScriptStep(stdout="Beta independent report"))
         self.gamma.enqueue(FakeScriptStep(stdout="Gamma independent report"))
-        self.alpha.enqueue(FakeScriptStep(stdout="DISSENT r1-2: Beta overlooks a case."))
-        self.beta.enqueue(FakeScriptStep(stdout="CHANGED r1-1: Alpha addresses my concern."))
+        evaluation = round_two_evaluation("Alpha independent report", "Beta independent report",
+                                          "Gamma independent report")
+        self.alpha.enqueue(FakeScriptStep(stdout="DISSENT r1-2: Beta overlooks a case.\n" + evaluation))
+        self.beta.enqueue(FakeScriptStep(stdout="CHANGED r1-1: Alpha addresses my concern.\n" + evaluation))
         self.gamma.enqueue(FakeScriptStep(stdout=""))
-        self.gamma.enqueue(FakeScriptStep(stdout="DISSENT r1-3: I disagree with my earlier review."))
-        result = self.council("run", "Review", "--rounds", "2")
+        self.gamma.enqueue(FakeScriptStep(stdout="DISSENT r1-3: I disagree with my earlier review.\n" + evaluation))
+        result = self.council("run", "Review", "--rounds", "2", expected=1)
+        self.assertEqual(result["stop_code"], "round_2_incomplete")
         self.assertNotIn("Beta independent report", self.alpha.calls[0].prompt)
         self.assertIn("Beta independent report", self.alpha.calls[1].prompt)
         self.assertIn("Alpha independent report", self.beta.calls[1].prompt)

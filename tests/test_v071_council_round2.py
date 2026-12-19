@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.council import Council, _ROUND_CONTEXT_BYTES
+from oksoko.council_round2 import round_two_packets
 from oksoko.models import PermissionScope
 from test_v068_council_command import CouncilCommandCase, quota
 
@@ -24,8 +25,16 @@ def report(number, repetitions):
             + filler + f"SON-{number}")
 
 
-def answer(part, **changes):
-    return json.dumps({**part, "rationale": "The excerpt supplies relevant independent evidence.", **changes})
+def answer(template, **changes):
+    return json.dumps({**template, "rationale": "The excerpt supplies relevant independent evidence.", **changes})
+
+
+def evaluation_for_prompt(prompt):
+    part = json.loads(_PART.search(prompt)[1])
+    if "evidence" in part:
+        part["evidence"] = {source: html.unescape(frame).strip()[:80] for source, frame in _FRAME.findall(prompt)}
+        part["assessment"] = "no_findings"
+    return part
 
 
 def synthesis(prompt):
@@ -50,7 +59,7 @@ class RoundTwoTests(CouncilCommandCase):
             if spec.permission_scope == PermissionScope.WORKSPACE_WRITE:
                 self.fail("Round 2 loss allowed a writer request")
             if match:
-                part = json.loads(match[1])
+                part = evaluation_for_prompt(prompt)
                 output = issue(spec.provider, part) if issue else answer(part)
             elif issue and "Reconsider your independent review" in prompt:
                 output = issue(spec.provider, None)
@@ -97,7 +106,9 @@ class RoundTwoTests(CouncilCommandCase):
                 self.assertEqual(binding, result["frozen_binding"])
                 self.assertEqual(json.loads(index), manifest["sources"])
                 receipt = json.loads(_PART.search(prompt)[1])
-                self.assertEqual((receipt["part"], receipt["sha256"]), (entry["id"], entry["sha256"]))
+                self.assertEqual(receipt["part"], entry["id"])
+                self.assertNotIn("sha256", receipt)
+                self.assertEqual(list(receipt["evidence"]), entry["sources"])
                 (source, frame), = _FRAME.findall(prompt)
                 self.assertEqual(entry["sources"], [source])
                 data = html.unescape(frame).encode("utf-8")
@@ -165,14 +176,48 @@ class RoundTwoTests(CouncilCommandCase):
                 self.assertFalse(result.get("findings_task_id"))
                 self.assertFalse(any("Synthesize the indexed" in prompt for _, _, prompt in calls))
 
+    def test_successful_exit_without_source_evidence_leaves_evaluation_missing(self):
+        reports = {name: report(i, 20) for i, name in enumerate(("alpha", "beta"), 1)}
+
+        def incomplete(name, part):
+            if name == "alpha":
+                return answer(part, evidence={}, rationale="I could not inspect the supplied evidence.")
+            return answer(part)
+
+        result, _ = self.simulate(reports, issue=incomplete, budget=4096)
+        self.assertEqual(result.get("stop_code"), "round_2_incomplete")
+        self.assertEqual([m["status"] for m in result["round_members"]["2"]], ["held", "reported"])
+        self.assertEqual(len(result["round_reports"]["2"]), 1)
+
+    def test_source_evaluation_rejects_invented_missing_and_conflicting_quotes(self):
+        body = "Structured evidence in the frozen report."
+        reports = [("r1-1", sha256(body.encode()).hexdigest(), body)]
+        _, (packet,) = round_two_packets("Review", "f" * 64, reports, 4096)
+        part = evaluation_for_prompt(packet.prompt)
+        valid = answer(part)
+        invalid = (
+            answer(part, evidence={"r1-1": "A quote from a different report."}),
+            answer(part, evidence={"r1-2": body}),
+            answer(part, evidence={}),
+            answer(part, assessment="unresolved"),
+            answer(part, part="unexpected-packet"),
+            valid + "\n" + answer(part, rationale="A conflicting evaluation."),
+            valid + '\n{"type":"ROUND_2_EVALUATION",',
+        )
+        for response in invalid:
+            with self.subTest(response=response):
+                self.assertFalse(packet.evaluated(response))
+        self.assertTrue(packet.evaluated(valid))
+        self.assertTrue(packet.evaluated(valid + "\n" + valid))
+
     def scripted_council(self):
         council = Council(self.engine, self.repo)
         for i, adapter in enumerate((self.alpha, self.beta), 1):
             def handle(request, count, source_number=i):
                 if count == 1:
                     return FakeScriptStep(stdout=report(source_number, 30))
-                if match := _PART.search(request.prompt):
-                    return FakeScriptStep(stdout=answer(json.loads(match[1])))
+                if _PART.search(request.prompt):
+                    return FakeScriptStep(stdout=answer(evaluation_for_prompt(request.prompt)))
                 return FakeScriptStep(stdout=synthesis(request.prompt))
 
             adapter._dynamic_handler = handle
@@ -282,7 +327,7 @@ class RoundTwoTests(CouncilCommandCase):
             actual = [(source, html.unescape(frame)) for prompt in prompts for source, frame in _FRAME.findall(prompt)]
             self.assertEqual(actual, list(zip(result["round_1_snapshot"], reports.values())))
         self.assertEqual([source for part in parts for source in part["sources"]], result["round_1_snapshot"])
-        self.assertEqual(result["round_2_transfer"]["version"], 2)
+        self.assertEqual(result["round_2_transfer"]["version"], 3)
         by_source = dict(zip(result["round_1_snapshot"], reports.values()))
         for entry in parts:
             if len(entry["sources"]) == 1:
@@ -295,15 +340,12 @@ class RoundTwoTests(CouncilCommandCase):
 
     def test_worker_envelope_is_counted_even_at_the_single_request_boundary(self):
         reports = {name: report(i, 12) for i, name in enumerate(("alpha", "beta"), 1)}
-        council = Council(self.engine, self.repo)
-        for adapter in (self.alpha, self.beta):
-            adapter.enqueue(FakeScriptStep(stdout=reports[adapter.name]))
-            adapter.enqueue(FakeScriptStep(stdout="Review complete."))
-        result = council.run("Compare the independent reviews.", members=list(reports), rounds=2)
+        result, calls = self.simulate(reports)
         self.assertTrue(result["round_2_complete"])
         self.assertEqual(len(result["round_2_transfer"]["parts"]), 1)
-        boundary = len(self.alpha.calls[1].prompt.encode())
-        self.assertIn('{"type":"DISSENT","sources":["r1-2"],"rationale":"reason"}', self.alpha.calls[1].prompt)
+        prompt = next(prompt for _, _, prompt in calls if _PART.search(prompt))
+        boundary = len(prompt.encode("utf-8"))
+        self.assertIn('{"type":"DISSENT","sources":["r1-2"],"rationale":"reason"}', prompt)
         exact, _ = self.simulate(reports, budget=boundary)
         self.assertEqual(len(exact["round_2_transfer"]["parts"]), 1)
         below, calls = self.simulate(reports, budget=boundary - 1)
