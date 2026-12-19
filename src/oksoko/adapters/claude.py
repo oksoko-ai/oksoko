@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path
@@ -18,6 +19,7 @@ from oksoko.adapters.base import (
     RunRequest,
     RunResult,
     parse_json_terminal,
+    run_bounded_json,
     run_probe_cmd,
 )
 from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
@@ -30,7 +32,7 @@ from oksoko.claude_statusline import (
     write_rate_limit_observation,
 )
 from oksoko.config import resolve_paths
-from oksoko.models import AgentProfile, Availability, CapabilitySupport, PermissionScope, QuotaSnapshot
+from oksoko.models import AgentProfile, Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaSnapshot
 from oksoko.runner import ProcessResult, ProcessRunner
 from oksoko.security import validate_option_operand
 
@@ -42,6 +44,8 @@ CLAUDE_ISOLATION_ARGS = (
     "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
 )
 _STREAM_JSON_PILOT_ENV = "OKSOKO_CLAUDE_STREAM_JSON_PILOT"
+CAPACITY_CHECK_PROMPT = "Reply with a single period only.\n"
+CAPACITY_CHECK_TIMEOUT_SECONDS = 40
 
 # Quota reporting text. Messages name no path, setting key value, account or credential.
 CLAUDE_SETTINGS_REFUSAL_PREFIX = "Provider settings refused (isolated):"
@@ -167,6 +171,70 @@ class ClaudeStreamObserver(BoundedJsonObserver):
         if not saw_result:
             self._output = None
         return outcome
+
+
+class _CapacityCheckObserver(ClaudeStreamObserver):
+    """Bounded whole-stream evidence for the manual capacity check only.
+
+    The ordinary observer keeps the last terminal result and the last 32 rate-limit events. This
+    one also remembers, without retaining payloads, whether any rejection occurred and how many
+    terminal records appeared, so earlier contradictory evidence cannot be evicted or overwritten.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._line = bytearray()
+        self.rejection_seen = False
+        self.terminal_records = 0
+        self.error_terminal_valid = False
+        self.ambiguous = False
+        self._closed = False
+
+    def feed(self, chunk: bytes | str | None) -> None:
+        super().feed(chunk)
+        if self._overflow:
+            self.ambiguous = True
+            self._line.clear()
+            return
+        if not chunk:
+            return
+        raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+        parts = raw.split(b"\n")
+        for part in parts[:-1]:
+            self._line.extend(part)
+            self._scan()
+        self._line.extend(parts[-1])
+
+    def _scan(self) -> None:
+        line = bytes(self._line).strip()
+        self._line.clear()
+        if not line:
+            return
+        try:
+            event = self._decode_object(line)
+        except (ValueError, RecursionError):
+            self.ambiguous = True  # Any nonempty undecodable record could hide a terminal or rejection.
+            return
+        kind = event.get("type")
+        if kind == "result":
+            self.terminal_records += 1
+            subtype = event.get("subtype")
+            self.error_terminal_valid = bool(
+                event.get("is_error") is True and isinstance(subtype, str)
+                and (subtype == "error" or subtype.startswith("error_"))
+            )
+        elif kind == "rate_limit_event":
+            normalized = claude_statusline.parse_rate_limit_event(event)
+            if normalized is None:
+                self.ambiguous = True
+            elif normalized["status"] == "rejected":
+                self.rejection_seen = True
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            if self._line:
+                self._scan()
 
 
 class ClaudeAdapter(BaseAdapter):
@@ -332,6 +400,78 @@ class ClaudeAdapter(BaseAdapter):
             account, seat = discovery.quota_account
             snapshot = replace(snapshot, account_scope=account, seat_scope=seat)
         return snapshot
+
+    def check_subscription_capacity(
+        self, context: NativeContext, runner: ProcessRunner, *, launch_check: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Run one tool-free subscription request and report only curated evidence.
+
+        The request is never retried. Nothing is written here or by the caller: the events are
+        report-only and are not bound to a verified account, so they never feed routing.
+        """
+        observer = _CapacityCheckObserver()
+        process, diagnostic = run_bounded_json(
+            runner,
+            [
+                context.binary, "-p", "--output-format", "stream-json", "--verbose",
+                *CLAUDE_ISOLATION_ARGS, "--no-session-persistence",
+                "--permission-mode", "plan", "--effort", "low", "--tools", "",
+            ],
+            cwd=context.cwd, prepared_env={**context.env, "DISABLE_AUTOUPDATER": "1"},
+            stdin_text=CAPACITY_CHECK_PROMPT, timeout_seconds=CAPACITY_CHECK_TIMEOUT_SECONDS,
+            read_only=True, stdout_observer=observer, launch_check=launch_check,
+            pre_commit_check=context.verify,
+        )
+        if process.stdout_validation is None and not process.stdout_truncated:
+            # A direct transcript was not observed live; feed it once here so records are counted once.
+            observer.feed(process.stdout)
+        result = parse_json_terminal(
+            process, self.name, observer_factory=ClaudeStreamObserver, stderr_diagnostic=diagnostic,
+        )
+        observer.close()
+        events = observer.rate_limit_events
+        kind = result.error_kind
+        error_kind = kind.value
+        timed_out = bool(process.timed_out or kind == ErrorKind.TIMEOUT)
+        incomplete = bool(process.output_incomplete or process.canceled or kind == ErrorKind.CANCELED)
+        validation = process.stdout_validation
+        completed, terminal_error = validation if validation is not None else observer.result()
+        records, rejected = observer.terminal_records, observer.rejection_seen
+        explicit_error = bool(terminal_error and terminal_error.strip())
+        # Precedence: an interrupted run is never evidence. Ambiguous or repeated terminal records, and
+        # any rejection beside a successful terminal result, are contradictory whatever the exit code.
+        # Terminal validity comes from the stream, not the exit status. Only one complete terminal
+        # result, one explicit quota-classified terminal error, or a nonzero exit with a strongly
+        # classified quota diagnostic and no terminal record can classify.
+        if timed_out or incomplete:
+            status = "unverified"
+        elif observer.ambiguous or records > 1:
+            status, error_kind = "unverified", "conflicting_result"
+        elif completed and records == 1:
+            if rejected:
+                status, error_kind = "unverified", "conflicting_result"
+            elif kind != ErrorKind.NONE:
+                status = "unverified"  # A classified refusal or failure outranks a well-formed reply.
+            elif process.returncode != 0:
+                status, error_kind = "unverified", "process_error"
+            elif result.output_text.strip() == ".":
+                status = "accepted"
+            else:
+                status, error_kind = "unverified", "unexpected_reply"
+        elif records == 1 and explicit_error and observer.error_terminal_valid and kind == ErrorKind.QUOTA_EXHAUSTED:
+            status = "quota_rejected"
+        elif records == 0 and process.returncode != 0 and kind == ErrorKind.QUOTA_EXHAUSTED:
+            status = "quota_rejected"  # The supported stderr-only diagnostic path.
+        else:
+            status = "unverified"
+            if not explicit_error and kind in (ErrorKind.PROCESS_ERROR, ErrorKind.NONE):
+                error_kind = "missing_terminal_result" if records == 0 else "invalid_terminal_result"
+        evidence = status in ("accepted", "quota_rejected")
+        return {
+            "status": status, "error_kind": error_kind, "timed_out": timed_out,
+            "events": events if evidence else [],
+            "retry_after_seconds": result.retry_after_seconds if status == "quota_rejected" else None,
+        }
 
     def settings_refusal_message(self) -> str:
         """Describe a settings-override refusal for this profile without naming paths or values."""

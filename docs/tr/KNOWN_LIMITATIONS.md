@@ -27,6 +27,10 @@ Bazı bağımsız denetçiler tam test paketini çalıştıramaz. `ClaudeAdapter
 
 Önerilen bağımsız doğrulama kanıtı: sağlayıcı CLI kum havuzlarını gevşetmeden `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <dosya> -- python3 -B -m unittest ...` çalıştırın (Linux’ta `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, diğer platformlarda özel `0700` `TMPDIR` + çalışma öncesi/sonrası kaynak ağaç SHA-256 doğrulaması kullanır) ve bu makbuzu salt okunur statik denetim ile değiştirilemez, commit SHA’sına bağlı CI matrisi kayıtlarıyla birleştirin. Her kanıtla commit SHA’sını kaydedin ve adayla eşleştiğini doğrulayın.
 
+## v0.7.10 doğrulama kapsamı
+
+Elle Claude yoklaması, sağlayıcının tek bir sınırlı isteğe verdiği bilgiyi gösterir. Yalnızca sıfırlanma zamanı içeren bir yanıt kalan yüzdeyi veya haftalık kotayı göstermez. Otomatik yönlendirme mevcut kota verilerini kullanır. Çevrimdışı testler örnek akışlar ve geçici bir çalıştırılabilir dosya kullanır. Canlı davranış platforma ve hesaba göre değişebilir. [Claude tanılama belgesi](../../docs/CLAUDE_DIAGNOSTICS.md#manual-capacity-check)
+
 ## v0.7.9 doğrulama kapsamı
 
 Linux, Windows ve macOS profil testleri sentetik hesaplar kullanır. Apple Silicon OpenCode 2.4.6 ve 2.5.1 denetimleri yerel test modeliyle yapılır. Windows OpenCode denetimleri çevrimdışı test düzeneklerini kullanır. Bu denetimler her platformda canlı oturum açmayı ve sağlayıcıda model çalıştırmayı kapsamaz.

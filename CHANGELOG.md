@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.10]
+
+Claude subscription diagnostics release. Upgrades from v0.7.9 keep SQLite schema 9.
+
+- **Manual Claude capacity check.** `oksoko quota check-claude <profile> --json` runs one bounded subscription request from an empty temporary directory. It reports acceptance, a quota rejection, or an unverified result and includes structured rate-limit evidence when Claude returns it. The check respects existing quota holds and leaves stored quota and routing unchanged. See [Claude diagnostics](docs/CLAUDE_DIAGNOSTICS.md#manual-capacity-check).
+- **Offline verification.** Coverage includes shared-account holds, account changes, contradictory terminal output, and credential isolation through a disposable executable.
+
 ## [0.7.9]
 
 Core maintenance release. An upgrade from v0.7.8 uses the existing SQLite schema 9.

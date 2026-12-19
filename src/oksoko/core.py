@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable, Literal
 
 import oksoko
@@ -48,6 +49,7 @@ from oksoko.auth_profiles import (
     validate_profile_name,
 )
 from oksoko.billing import BillingEvidence, valid_ack
+from oksoko.adapters.context import ProviderContextError
 from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
 from oksoko.config import (
     GlobalConfig, OksokoPaths, edit_auth_profiles, edit_registered_plugins, global_config_lock, load_global_config,
@@ -176,6 +178,18 @@ def _bounded_reason(message: str) -> str:
 
 
 _PROBE_DIAGNOSTIC_MESSAGE_CHARS = 600
+
+
+def _curated_rate_limit_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Report only what the provider stated: never a percentage it did not send."""
+    curated: dict[str, Any] = {"window": event["window"], "status": event["status"]}
+    used = event.get("used_percentage")
+    if used is not None:
+        # Raw provider number; its unit is unverified, so no remaining capacity is derived from it.
+        curated["reported_utilization"] = used
+    if "resets_at" in event:
+        curated["resets_at"] = datetime.fromtimestamp(event["resets_at"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return curated
 
 
 def _report_probe_diagnostic(probed: QuotaSnapshot) -> dict[str, Any]:
@@ -901,6 +915,137 @@ class OksokoEngine:
                 apply_billing=False, explicit_provider=True, policy=RoutingPolicy.MAX_QUOTA,
             )
         return result
+
+    def _require_no_quota_hold(
+        self, provider: str, current: QuotaSnapshot | None = None,
+        identity: tuple[str, str | None] | None = None,
+    ) -> None:
+        """Refuse while the profile, its account or its pool carries a verified quota hold.
+
+        The stored view is always evaluated on its own, so a newer stored hold is never replaced by an
+        older in-memory ``current`` snapshot; ``current`` is evaluated as an additional view. A verified
+        launch-context ``identity`` is attached to the stored entry (or an identity-only entry) so a
+        same-account sibling hold in a separately configured pool is found.
+        """
+        stored = self.store.list_quota_snapshots()
+        views = []
+        entry = stored.get(provider)
+        if identity is not None:
+            account, seat = identity
+            if entry is None:
+                entry = QuotaSnapshot(
+                    provider, Availability.UNKNOWN, source="launch_identity", confidence="unknown",
+                    account_scope=account, seat_scope=seat, quota_pool=self.registry.quota_pool_for(provider),
+                )
+            elif entry.account_scope.startswith("claude:") and entry.account_scope != account:
+                raise WorkerUnavailable("The Claude account changed since its quota was observed.")
+            elif entry.account_scope != account:
+                entry = replace(entry, account_scope=account, seat_scope=seat)
+            stored = {**stored, provider: entry}
+        views.append(stored)
+        if current is not None:
+            views.append({**stored, provider: current})
+        for snapshots in views:
+            decision = self._route(
+                allowed_providers=[provider], available_adapters={provider}, apply_billing=False,
+                explicit_provider=True, snapshots=snapshots, quota_pools=self._quota_pools_map(),
+                policy=RoutingPolicy.MAX_QUOTA, refresh_shared_seats=False,
+            )
+            if decision.selected_provider is None and any(
+                candidate.get("status") in ("exhausted", "shared_pool_exhausted")
+                for candidate in decision.candidates
+            ):
+                raise QuotaAdmissionDenied("Oksoko already has a quota hold for this Claude profile or its pool.")
+
+    def check_claude_capacity(self, provider: str = "claude") -> dict[str, Any]:
+        """Run one explicit, tool-free Claude subscription request without a project or task.
+
+        This is never called by display, preflight or dispatch, and it is report-only: it writes no
+        quota observation, runtime hold or snapshot, because its events are not bound to a verified
+        account and registration. Routing and automatic persistence stay as they were.
+        """
+        self.require_control_context()
+        self.refresh_config()
+        adapter = self.registry.get(provider)
+        if not isinstance(adapter, ClaudeAdapter) or not self.registry.is_enabled(provider):
+            raise WorkerUnavailable("Select an enabled Claude subscription profile.")
+        self._require_managed_execution(provider)
+        binding = self.registration_binding(provider)
+        roots = self._expected_state_roots()
+        current = self.refresh_quotas([provider], persist=False).get(provider)
+        if current is None or current.availability in (Availability.OFFLINE, Availability.AUTH_REQUIRED):
+            raise WorkerUnavailable("The Claude subscription profile is unavailable.")
+        self._require_no_quota_hold(provider, current)
+
+        with TemporaryDirectory(prefix="oksoko-claude-capacity-") as directory:
+            workspace = Path(directory).resolve(strict=True)
+            try:
+                context = adapter.native_context(workspace, project_root=workspace, expected_state_roots=roots)
+                if context is None:
+                    raise ProviderContextError("Claude executable is unavailable")
+                discovery = adapter.discover_native(context)
+                context.verify()
+            except ProviderContextError as exc:
+                raise WorkerUnavailable("Claude profile context could not be verified.") from exc
+            if not discovery.healthy or discovery.authenticated is not True:
+                raise WorkerUnavailable("Claude subscription verification failed.")
+            if discovery.billing.mode != "subscription":
+                raise WorkerUnavailable("The capacity check requires a verified Claude subscription.")
+            # The launch-context identity must agree with the one the initial probe verified. Without
+            # a verified identity on either side, admission keeps the configured alias/pool fallback.
+            launch_identity = discovery.quota_account
+            initial = (current.account_scope, current.seat_scope) if current.account_scope.startswith("claude:") else None
+            if initial is not None and (
+                launch_identity is None or launch_identity[0] != initial[0]
+                or (initial[1] is not None and launch_identity[1] is not None and launch_identity[1] != initial[1])
+            ):
+                raise WorkerUnavailable("The Claude account identity changed during the capacity check.")
+            if launch_identity is not None:
+                self._require_no_quota_hold(provider, current, launch_identity)
+
+            def check_launch() -> None:
+                self.refresh_config()
+                self._require_registration(provider, binding)
+                if self.registry.get(provider) is not adapter or not self.registry.is_enabled(provider):
+                    raise WorkerUnavailable("The Claude subscription profile changed or was disabled.")
+                self._require_managed_execution(provider)
+                self._require_no_quota_hold(provider, identity=launch_identity)
+                try:
+                    context.verify()
+                except ProviderContextError as exc:
+                    raise WorkerUnavailable("Claude profile context changed before launch.") from exc
+
+            try:
+                result = adapter.check_subscription_capacity(context, self.runner, launch_check=check_launch)
+            except ProviderContextError as exc:
+                raise WorkerUnavailable("Claude profile context changed before launch.") from exc
+            # The result is only reportable for the registration that was checked: re-read the
+            # configuration and confirm registration, enabled state and provider context again.
+            try:
+                self.refresh_config()
+                self._require_registration(provider, binding)
+                context.verify()
+                stable = self.registry.get(provider) is adapter and self.registry.is_enabled(provider)
+            except (WorkerUnavailable, ProviderContextError):
+                stable = False
+
+        events = result.pop("events")
+        retry_after = result.pop("retry_after_seconds")
+        report: dict[str, Any] = {
+            "provider": provider, **result, "rate_limit_events": [], "quota_recorded": False,
+            "evidence_scope": "report_only",
+        }
+        if not stable:
+            return {
+                "provider": provider, "status": "unverified", "error_kind": "profile_changed",
+                "timed_out": False, "rate_limit_events": [], "quota_recorded": False,
+                "evidence_scope": "report_only",
+                "message": "The Claude profile changed during the check; its result was discarded.",
+            }
+        if retry_after is not None:
+            report["retry_after_seconds"] = retry_after
+        report["rate_limit_events"] = [_curated_rate_limit_event(event) for event in events]
+        return report
 
     def quota_summary(
         self, project_path: Path | None = None, *, project_id: str | None = None, persist: bool = True,

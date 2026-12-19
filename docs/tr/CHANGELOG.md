@@ -4,6 +4,13 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.10]
+
+Claude aboneliği tanılama sürümü. v0.7.9’dan yükseltmede SQLite şeması 9 olarak kalır.
+
+- **Elle Claude kapasite yoklaması.** `oksoko quota check-claude <profil> --json` boş bir geçici dizinde, süre sınırıyla tek bir abonelik isteği gönderir. İsteğin kabulünü, kota reddini veya sonucun doğrulanamadığını gösterir. Claude yapılandırılmış kota verisi döndürürse bunu rapora ekler. Mevcut kota engellerini uygular ve kota kaydıyla yönlendirmeyi değiştirmez. [Claude tanılama belgesi](../../docs/CLAUDE_DIAGNOSTICS.md#manual-capacity-check)
+- **Çevrimdışı doğrulama.** Ortak hesap engelleri, hesap değişikliği, çelişkili terminal çıktısı ve geçici bir çalıştırılabilir dosya ile kimlik bilgisi yalıtımı test edilir.
+
 ## [0.7.9]
 
 Çekirdek bakım sürümü. v0.7.8’den yükseltmede SQLite şeması 9 olarak kalır.

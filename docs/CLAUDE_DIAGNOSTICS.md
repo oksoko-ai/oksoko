@@ -42,6 +42,70 @@ reading prints no extra line. The message is redacted again, folded to one line 
 Summaries built from stored data only (no probe), and other callers of the engine summary such as
 MCP and the Panel, do not add this field.
 
+## Manual capacity check
+
+`oksoko quota check-claude [profile] [--json]` makes one short subscription request on demand. The
+profile defaults to `claude`. No registered project is needed. Nothing else runs it: quota display,
+preflight and task dispatch never make a model request.
+
+**The check is report-only.** It writes no quota observation, no runtime hold and no stored snapshot,
+and it never changes routing. Its events are not bound to a verified account or seat and a
+registration identity, and the stored observation and the router do not carry that binding in this
+version. Recording them could attribute a reading or a rejection to the wrong account after an account
+switch or a recreated profile. Automatic routing and persistence therefore stay as in v0.7.9: ordinary
+Claude dispatch with unknown quota is still allowed, and a real rejection is still recorded only by a
+normal task or the status line. `quota_recorded` is always `false` and `evidence_scope` is
+`report_only`.
+
+Before launch the command requires an enabled Claude profile with a verified subscription (paid API
+sessions are refused) and no stored Oksoko quota hold on the profile, its account or its pool. That hold
+check reads stored data only, is repeated with the registration and provider-context checks at the
+moment of launch, and is best effort: two checks started together are not serialized and may both
+spend a request. The request runs once through the bounded runner in an empty temporary directory with
+a 40 second deadline, no tools, no MCP servers, user settings only and no session persistence. Oksoko
+never retries it and never falls back to another profile or to paid API. This does not show that Claude
+makes a single internal request or that it never uses separately enabled overage billing; both were
+not checked. After the request the configuration is re-read and the registration, enabled state and
+provider context are confirmed again. If any changed, the result is discarded and the status is
+`unverified` with error kind `profile_changed`.
+
+Result `status` values, with exit code 0 only for `accepted`. Precedence is top to bottom:
+
+- `unverified`: a timeout, cancellation or incomplete output, whatever the stream contained. No
+  events are reported.
+- `unverified` (`conflicting_result`): more than one terminal result, an undecodable or ambiguous
+  record, or any `rejected` event beside a successful terminal result. The whole stream is tracked
+  for this (not only the last 32 events or the last result), and the exit code does not matter.
+- `accepted`: exit 0, one complete successful result whose reply is exactly `.`, and no `rejected`
+  event anywhere in the stream.
+- `unverified` (`unexpected_reply`): a successful result with any other reply. No events are reported.
+- `unverified` (`process_error`): a successful result with a nonzero exit.
+- `unverified` (`missing_terminal_result`, `invalid_terminal_result`): no terminal result, or one that
+  is malformed. A `rejected` event alone is not a confirmed rejection.
+- `quota_rejected`: one terminal error result classified as quota exhaustion, or a nonzero exit
+  with no terminal result and a strongly classified quota diagnostic on bounded stderr. A policy
+  refusal, authentication or network failure stays `unverified`.
+- `unverified`: everything else.
+
+The account identity discovered in the launch context must agree with the one the initial probe
+verified, or the command refuses. At launch the verified identity is attached to the stored hold
+view, so a same-account hold in a separately configured pool is found; a newer stored hold is
+evaluated on its own and is never replaced by the older probe snapshot. Without a verified identity
+the configured profile/pool fallback applies, exactly as for ordinary routing.
+
+`rate_limit_events` (only for `accepted` and `quota_rejected`) list the window (`5h` or `7d`), status
+and reset time. A number Claude sent appears as `reported_utilization`, exactly as received. Its unit
+is unverified (a fraction could be read as a percentage), so the report derives no remaining capacity
+from it and never invents a number. An `allowed` event with only a reset time proves the request
+worked; it does not show how much quota remains.
+
+Limitations: with Claude Code 2.1.339 the observed event had a reset time and no number, so the check
+usually cannot report remaining quota. The check uses a small amount of subscription quota.
+Interactive `/usage`, saved OAuth tokens and internal endpoints are never used. The flag set and event
+format were checked against fixtures only. A real run needs Claude Code and was not performed here.
+Account-bound persistence and routing from this evidence, and serialization of concurrent checks,
+remain future work.
+
 ## Supported isolated setup
 
 1. Keep the default Claude settings for your own interactive use. If they contain hooks, the default

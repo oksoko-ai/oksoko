@@ -406,19 +406,19 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_adapters.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     p_quota = sub.add_parser(
-        "quota", help="Show normalized quota pools/reserves, set reserves, or manually recover exhausted providers"
+        "quota", help="Show quota, set reserves, recover exhausted providers, or run a Claude capacity check"
     )
     p_quota.add_argument(
         "action",
         nargs="?",
         default="show",
-        choices=["show", "reserve", "recover", "history"],
+        choices=["show", "reserve", "recover", "history", "check-claude"],
         help="Sub-action (default: show)",
     )
     p_quota.add_argument(
         "spec",
         nargs="*",
-        help="For reserve: provider=percent specs; for recover: provider name; for history: optional task or council ID "
+        help="For reserve: provider=percent specs; for recover/check-claude: provider name; for history: optional task or council ID "
         "(lists the newest 100 rows; up to 10,000 completed rows are stored, running rows are never pruned)",
     )
     p_quota.add_argument(
@@ -1604,6 +1604,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0 if all(i["valid"] for i in items) else 1
 
         if args.command == "quota":
+            if args.action == "check-claude":
+                if len(args.spec) > 1:
+                    raise ValueError("Usage: oksoko quota check-claude [profile] [--json]")
+                result = eng.check_claude_capacity(*args.spec)
+                _print_output(result, args.json)
+                return int(result["status"] != "accepted")
             if args.action == "history":
                 from oksoko.quota_reporting import display_history, global_history, project_history
 

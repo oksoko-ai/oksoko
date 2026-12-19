@@ -25,6 +25,10 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.7.10 verification scope
+
+The manual Claude check reports what the provider returned for one bounded request. Reset-only responses establish neither a remaining percentage nor a weekly allowance. Automated routing continues to use existing quota evidence. Offline tests use synthetic streams and a disposable executable. Platform- and account-specific live behavior can differ. [Claude diagnostics](docs/CLAUDE_DIAGNOSTICS.md#manual-capacity-check)
+
 ## v0.7.9 verification scope
 
 The named-profile lifecycle uses synthetic accounts on Linux, Windows and macOS. Native Apple Silicon OpenCode 2.4.6 and 2.5.1 checks use a local model fixture. Windows OpenCode checks use offline fixtures. These checks do not cover live sign-in or provider inference on every platform.
