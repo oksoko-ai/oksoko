@@ -279,6 +279,14 @@ class RoundTwoTests(CouncilCommandCase):
             council.retry(ids[0])
         self.assertEqual([len(adapter.calls) for adapter in (self.alpha, self.beta)], [1, 1])
         source.write_bytes(original)
+        member = saved["round_members"]["2"][0]
+        active = member["round_2_parts"][member["active_round_2_part"]]
+        with patch.dict(active, {"dispatch": {"task_key": "fixture-mismatch"}}):
+            council._save_summary(directory, saved)
+            with self.assertRaisesRegex(ValueError, "Round 2 dispatch binding has changed"):
+                council.retry(ids[0])
+            self.assertEqual([len(adapter.calls) for adapter in (self.alpha, self.beta)], [1, 1])
+        council._save_summary(directory, saved)
         recovered = council.retry(ids[0])
         self.assertTrue(recovered["round_2_complete"])
         for member, adapter in zip(recovered["round_members"]["2"], (self.alpha, self.beta)):

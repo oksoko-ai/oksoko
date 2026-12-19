@@ -1323,7 +1323,20 @@ class Council:
             summary["id"], summary["base_commit"], summary["report_version"], summary["phase"],
             member.get("round"), name, model, effort, member["attempts"], _digest(prompt),
         ]
+        part_id = member.get("active_round_2_part")
+        transfer = summary.get("round_2_transfer") or {}
+        dispatch = None
+        if part_id and transfer.get("version") == SOURCE_EVALUATION_VERSION:
+            part = member["round_2_parts"][part_id]
+            dispatch = {
+                "part": part_id, "frozen_binding": transfer["frozen_binding"],
+                "profile_registration": member.get("registration_sha256"),
+                "prompt_sha256": binding[-1], "revision": part.get("revision", 0),
+            }
+            binding.append(dispatch)
         member["task_key"] = "council:" + _digest(json.dumps(binding))
+        if dispatch is not None:
+            part["dispatch"] = dict(dispatch, task_key=member["task_key"])
         summary.setdefault("quota_task_keys", []).append(member["task_key"])
         save()
         evidence = {}
@@ -1752,20 +1765,28 @@ class Council:
             raise ValueError("The frozen Round 1 source reports have changed.")
         return _digest(json.dumps([(source, by_id[source]) for source in snapshot]))
 
-    def _recover_round_two_part(self, directory, member, packets, save):
+    def _recover_round_two_part(self, directory, summary, member, packets, save):
         packet = next((packet for packet in packets if packet.id == member["active_round_2_part"]), None)
         if packet is None:
             raise ValueError("The active Round 2 packet is outside the frozen plan.")
         part = member["round_2_parts"][packet.id]
+        if packet.evidence and part.get("dispatch") != {
+            "part": packet.id, "frozen_binding": summary["frozen_binding"],
+            "profile_registration": member.get("registration_sha256"),
+            "prompt_sha256": _digest(packet.prompt), "revision": part.get("revision", 0),
+            "task_key": member["task_key"],
+        }:
+            raise ValueError("The saved Round 2 dispatch binding has changed.")
         store = self.engine.store
         previous = store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
         task_id = previous.task_id if previous else None
         response = None
-        if previous and previous.description != redact_secrets(packet.prompt):
+        if (part.get("task_id") not in (None, task_id) or previous and (
+            previous.description != redact_secrets(packet.prompt)
+            or previous.assigned_provider != member["provider"] or previous.permission_scope != _READ
+        )):
             raise ValueError("The saved Round 2 task has changed.")
         if previous and previous.status == TaskStatus.SUCCEEDED and store.completion_verified(task_id):
-            if previous.assigned_provider != member["provider"]:
-                raise ValueError("The saved Round 2 task has changed.")
             part["delivery"] = "delivered"
             digest = part.get("response_sha256")
             if digest:
@@ -1818,7 +1839,7 @@ class Council:
             pending = []
             for member in members:
                 if packets and member.get("active_round_2_part"):
-                    self._recover_round_two_part(directory, member, packets, save)
+                    self._recover_round_two_part(directory, summary, member, packets, save)
                 elif member["status"] == "running":
                     self._recover_review(summary, member, directory, save)
                 if packets and self._record_round_two(directory, summary, member, packets, save):
