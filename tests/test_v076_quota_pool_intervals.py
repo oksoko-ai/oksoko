@@ -111,6 +111,25 @@ class QuotaPoolIntervalTests(unittest.TestCase):
                 self.assertEqual([(change["window"], change["delta_pp"]) for change in pool["changes"]],
                                  [("7d", -15)])
 
+    def test_missing_intermediate_percentage_preserves_other_windows(self):
+        def observation(minute, short, weekly):
+            timestamp = f"2026-12-15T10:{minute:02d}:00+00:00"
+            windows = (QuotaWindow("5h", remaining_pct=short, reset_at=RESET),
+                       QuotaWindow("7d", remaining_pct=weekly, reset_at=RESET))
+            return replace(snap(weekly, timestamp), windows=windows)
+
+        for middle_after in (None, 65):
+            with self.subTest(middle_after=middle_after):
+                pairs = [(observation(0, 80, 90), observation(5, 75, 85)),
+                         (observation(10, None, 84), observation(15, middle_after, 80)),
+                         (observation(20, 64, 79), observation(25, 60, 75))]
+                rows = [row(f"a{i}", "p1", before.observed_at, after.observed_at, before, after)
+                        for i, (before, after) in enumerate(pairs)]
+                pool, = aggregate_measurements(rows)["pools"]
+                self.assertIn("window_missing", pool["signals"])
+                self.assertEqual([(change["window"], change["delta_pp"]) for change in pool["changes"]],
+                                 [("7d", -15)])
+
     def test_missing_measurements_remain_unknown(self):
         missing = row("a1", "p1", "2026-12-15T10:00:00+00:00", "2026-12-15T10:10:00+00:00",
                       snap(90, "2026-12-15T10:00:00+00:00"), None)

@@ -228,6 +228,21 @@ class RoundTwoTests(CouncilCommandCase):
             with self.subTest(evidence=invalid):
                 self.assertFalse(packet.evaluated(answer(part, evidence=invalid)))
 
+    def test_source_evaluation_accepts_identical_and_contained_reports(self):
+        excerpt = "Project authorization checks the registered owner."
+        additional_evidence = "The retry preserves a completed reviewer result."
+        for body in (excerpt, f"{excerpt}\n{additional_evidence}"):
+            with self.subTest(identical=body == excerpt):
+                reports = [(f"r1-{i}", sha256(text.encode()).hexdigest(), text)
+                           for i, text in enumerate((excerpt, body), 1)]
+                _, (packet,) = round_two_packets("Review", "f" * 64, reports, 4096)
+                part = evaluation_for_prompt(packet.prompt)
+                quote = excerpt if body == excerpt else additional_evidence
+                self.assertTrue(packet.evaluated(answer(part, evidence={"r1-1": excerpt, "r1-2": quote})))
+                if body != excerpt:
+                    self.assertFalse(packet.evaluated(answer(part, evidence={"r1-1": excerpt, "r1-2": excerpt})))
+                self.assertIn("a quote that does not occur in any other source", packet.prompt)
+
     def scripted_council(self):
         council = Council(self.engine, self.repo)
         for i, adapter in enumerate((self.alpha, self.beta), 1):
@@ -285,10 +300,12 @@ class RoundTwoTests(CouncilCommandCase):
                 raise KeyboardInterrupt
             return delegate(*args, spec=spec, **kwargs)
 
-        with (patch.object(self.engine, "delegate_subtask", side_effect=interrupt_before_launch),
+        with (patch("oksoko.council.SOURCE_EVALUATION_VERSION", 3),
+              patch.object(self.engine, "delegate_subtask", side_effect=interrupt_before_launch),
               self.assertRaises(KeyboardInterrupt)):
             council.run("Review", members=["alpha", "beta"], rounds=2, on_start=ids.append)
         saved = council.read(ids[0])
+        self.assertEqual(saved["round_2_transfer"]["version"], 3)
         directory = Path(saved["directory"])
         source = directory / saved["round_reports"]["1"][0]["file"]
         original = source.read_bytes()
@@ -307,6 +324,7 @@ class RoundTwoTests(CouncilCommandCase):
         council._save_summary(directory, saved)
         recovered = council.retry(ids[0])
         self.assertTrue(recovered["round_2_complete"])
+        self.assertEqual(recovered["round_2_transfer"], saved["round_2_transfer"])
         for member, adapter in zip(recovered["round_members"]["2"], (self.alpha, self.beta)):
             part_ids = [json.loads(match[1])["part"] for call in adapter.calls if (match := _PART.search(call.prompt))]
             self.assertEqual(part_ids, list(member["round_2_parts"]))
@@ -353,7 +371,7 @@ class RoundTwoTests(CouncilCommandCase):
             actual = [(source, html.unescape(frame)) for prompt in prompts for source, frame in _FRAME.findall(prompt)]
             self.assertEqual(actual, list(zip(result["round_1_snapshot"], reports.values())))
         self.assertEqual([source for part in parts for source in part["sources"]], result["round_1_snapshot"])
-        self.assertEqual(result["round_2_transfer"]["version"], 3)
+        self.assertEqual(result["round_2_transfer"]["version"], 4)
         by_source = dict(zip(result["round_1_snapshot"], reports.values()))
         for entry in parts:
             if len(entry["sources"]) == 1:

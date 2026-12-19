@@ -29,15 +29,21 @@ _EVALUATION_INSTRUCTIONS = (
     "unseen material as unresolved.\n"
 )
 _ASSESSMENT_PLACEHOLDER = "your assessment"
-_SOURCE_EVALUATION_INSTRUCTIONS = (
+_SOURCE_EVALUATION_V3_INSTRUCTIONS = (
     "Return one evaluation JSON line for this packet. Set assessment to findings, no_findings, "
     "or unresolved. Explain your assessment in rationale. For every evidence key, quote an exact "
     "excerpt from that supplied source in its original text, before markup escaping. "
     "Quote at least 12 characters or the whole excerpt if shorter. Use unresolved if you "
     "cannot examine a supplied source or need unseen evidence.\n"
 )
+_SOURCE_EVALUATION_INSTRUCTIONS = (
+    _SOURCE_EVALUATION_V3_INSTRUCTIONS
+    + "In a packet with multiple sources, choose a quote that does not occur in any other source, "
+    "except in sources that contain the entire cited source, including identical copies.\n"
+)
 _EVALUATION_MARKER = re.compile(r'"type"\s*:\s*"ROUND_2_EVALUATION"')
-SOURCE_EVALUATION_VERSION = 3
+SOURCE_EVALUATION_VERSION = 4
+SOURCE_EVALUATION_VERSIONS = (3, SOURCE_EVALUATION_VERSION)
 
 
 def _json(value):
@@ -107,7 +113,8 @@ class RoundTwoPacket:
             excerpt = quote.strip()
             if len(excerpt) < min(12, len(text.strip())):
                 return None
-            if any(excerpt in other_text for other, other_text in self.evidence if other != source):
+            if any(excerpt in other_text and text not in other_text
+                   for other, other_text in self.evidence if other != source):
                 return None
         return tuple(quotes[source] for source in self.sources)
 
@@ -138,9 +145,13 @@ def _group_packet(prefix, sources, frames, evidence):
 
 def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUATION_VERSION):
     """Pack complete frames against the byte budget left by the worker envelope."""
-    if type(version) is not int or version not in (1, 2, SOURCE_EVALUATION_VERSION):
+    if type(version) is not int or version not in (1, 2, *SOURCE_EVALUATION_VERSIONS):
         raise ValueError("Unsupported frozen Round 2 packet plan version.")
-    source_evaluation = version == SOURCE_EVALUATION_VERSION
+    source_evaluation = version in SOURCE_EVALUATION_VERSIONS
+    evaluation_instructions = _EVALUATION_INSTRUCTIONS
+    if source_evaluation:
+        evaluation_instructions = (_SOURCE_EVALUATION_V3_INSTRUCTIONS if version == 3
+                                   else _SOURCE_EVALUATION_INSTRUCTIONS)
     sources = [
         {"id": source, "sha256": digest, "bytes": len(report.encode("utf-8"))}
         for source, digest, report in reports
@@ -154,7 +165,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
         )
         evidence = tuple((source, report) for source, _, report in reports) if source_evaluation else ()
         if evidence:
-            single += _SOURCE_EVALUATION_INSTRUCTIONS
+            single += evaluation_instructions
         single += context
         if evidence:
             single += "Evidence part all (complete reports):\n" + _evaluation("all", None, evidence) + "\n"
@@ -162,7 +173,6 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
         if len(single.encode("utf-8")) <= budget:
             return sources, [RoundTwoPacket("all", tuple(row["id"] for row in sources), single, evidence=evidence)]
 
-    evaluation_instructions = _SOURCE_EVALUATION_INSTRUCTIONS if source_evaluation else _EVALUATION_INSTRUCTIONS
     prefix = _INSTRUCTIONS + _PART_INSTRUCTIONS + evaluation_instructions + context
     grouped_prefix = _INSTRUCTIONS + _GROUP_INSTRUCTIONS + evaluation_instructions + context
     packets = []

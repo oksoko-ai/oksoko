@@ -146,10 +146,14 @@ def _interval_signals(events):
     previous = {}
     ambiguous = set()
     resets = set()
+    missing = set()
     for observed, windows in points:
         for window in windows:
             name = window["name"]
             value, reset = window["remaining_pct"], window["reset_at"]
+            if value is None:
+                missing.add(name)
+                continue
             count = 0
             if name in previous:
                 old_at, old_value, old_reset, count = previous[name]
@@ -158,7 +162,7 @@ def _interval_signals(events):
                 elif reset != old_reset or (value is not None and old_value is not None and value > old_value):
                     resets.add(name)
             previous[name] = observed, value, reset, count + 1
-    missing = {name for name, (_, _, _, count) in previous.items() if count != len(points)}
+    missing.update(name for name, (_, _, _, count) in previous.items() if count != len(points))
     signals = {"window_missing"} if missing else set()
     if ambiguous - missing:
         signals.add("ambiguous_window")
@@ -182,6 +186,8 @@ def aggregate_measurements(rows):
         if not _compatible(events):
             signals.add("incompatible_scope")
         comparable_signals = {"external_or_shared_pool_change", "window_missing"}
+        if len(events) > 1:
+            comparable_signals.add("percentage_missing")
         if pool and not signals.difference(comparable_signals):
             missing = set()
             if len(events) > 1:

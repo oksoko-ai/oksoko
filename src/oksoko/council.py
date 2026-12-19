@@ -22,7 +22,9 @@ from oksoko.council_claims import (
     CLARIFICATION_BYTES, ancestors, build_children, clarification_prompt, descendants, dissent_refs,
     excerpt_issue, lineage_root, parse_spans, split_fingerprint, split_issues, split_source_issues,
 )
-from oksoko.council_round2 import SOURCE_EVALUATION_VERSION, RoundTwoBudgetError, round_two_packets
+from oksoko.council_round2 import (
+    SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS, RoundTwoBudgetError, round_two_packets,
+)
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, inspect_git
 from oksoko.models import (
@@ -1326,7 +1328,7 @@ class Council:
         part_id = member.get("active_round_2_part")
         transfer = summary.get("round_2_transfer") or {}
         dispatch = None
-        if part_id and transfer.get("version") == SOURCE_EVALUATION_VERSION:
+        if part_id and transfer.get("version") in SOURCE_EVALUATION_VERSIONS:
             part = member["round_2_parts"][part_id]
             dispatch = {
                 "part": part_id, "frozen_binding": transfer["frozen_binding"],
@@ -1545,8 +1547,9 @@ class Council:
         expected = [(f"r2-{i}", providers[source["id"]]) for i, source in enumerate(sources, 1)]
         if [(member["report_id"], member["provider"]) for member in roster] != expected:
             raise ValueError("The frozen Round 2 roster has changed.")
+        previous = summary.get("round_2_transfer")
         if packets[0].evidence:
-            version = SOURCE_EVALUATION_VERSION
+            version = previous["version"] if previous is not None else SOURCE_EVALUATION_VERSION
         else:
             version = 2 if any(packet.part and len(packet.sources) > 1 for packet in packets) else 1
         manifest = {
@@ -1557,7 +1560,6 @@ class Council:
             "sources": sources,
             "parts": [dict(packet.index(), prompt_sha256=_digest(packet.prompt)) for packet in packets],
         }
-        previous = summary.get("round_2_transfer")
         if previous is not None:
             if previous != manifest or any(
                 set(member.get("round_2_parts", {})) != {packet.id for packet in packets} for member in roster
