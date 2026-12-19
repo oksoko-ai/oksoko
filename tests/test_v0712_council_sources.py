@@ -3,9 +3,10 @@
 import json
 import unittest
 from unittest.mock import patch
+from test_v072_codex_evidence import _proc
 from hashlib import sha256
 
-from oksoko.adapters.codex import CodexTurnEvidence
+from oksoko.adapters.codex import CodexAdapter, CodexTurnEvidence
 
 
 def turn(command=None, *, status="completed", rc=0, stdout="fixture row\n", post_terminal=False):
@@ -36,6 +37,24 @@ class CouncilSourceObserverTests(unittest.TestCase):
         self.assertEqual(receipt.content_sha256, sha256(b"fixture row\n").hexdigest())
         self.assertNotIn("fixture row", repr(receipt))
         self.assertNotIn("docs/example", repr(receipt))
+
+    def test_adapter_preserves_only_successful_terminal_source_evidence(self):
+        item = {"type": "item.completed",
+                "item": {"id": "source", "type": "command_execution", "command": "cat -- docs/example.txt",
+                         "status": "completed", "exit_code": 0, "aggregated_output": "fixture row\n"}}
+        final = {"type": "turn.completed", "usage": {"input_tokens": 4, "output_tokens": 4}}
+        records = "\n".join(map(json.dumps, (item, final)))
+        direct = CodexAdapter().parse_output(_proc(records))
+        self.assertTrue(direct.ok)
+        proof, = direct.raw_metadata["source_reads"]
+        self.assertEqual(proof.content_sha256, sha256(b"fixture row\n").hexdigest())
+        observer = turn("cat -- docs/example.txt")
+        streamed = CodexAdapter().parse_output(_proc("", stdout_validation=observer.result(),
+                                                    stdout_json=observer.output_summary(4096)))
+        self.assertEqual(streamed.raw_metadata["source_reads"], (proof,))
+        unsuccessful = CodexAdapter().parse_output(_proc(records, returncode=1))
+        self.assertFalse(unsuccessful.ok)
+        self.assertNotIn("source_reads", unsuccessful.raw_metadata)
 
     def test_successful_terminal_process_does_not_make_a_read(self):
         cases = [turn(), turn("cat -- docs/example.txt", status="failed", rc=1),

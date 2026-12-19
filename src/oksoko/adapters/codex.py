@@ -987,6 +987,8 @@ class CodexAdapter(BaseAdapter):
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
         if ok and (checks := summary.metadata.get("check_commands")):
             metadata["check_commands"] = checks
+        if ok and (source_reads := summary.metadata.get("source_reads")):
+            metadata["source_reads"] = source_reads
         if isinstance(message := summary.metadata.get("final_message"), str) and message:
             if ok:
                 metadata["final_message"] = message
