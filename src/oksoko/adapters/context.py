@@ -193,6 +193,21 @@ def _read_settings(path: Path) -> dict[str, Any]:
     return value
 
 
+def _is_known_codex_package(marker: Path) -> bool:
+    try:
+        manifest = _read_settings(marker)
+    except (OSError, ValueError, RecursionError):
+        return False
+    layout = manifest.get("layoutVersion")
+    return (
+        type(layout) is int and layout == 1
+        and manifest.get("entrypoint") == "bin/codex"
+        and manifest.get("version") in ("0.172.0", "0.179.0")
+        and manifest.get("variant") == "codex"
+        and manifest.get("execServer") == "bin/codex-exec-server"
+    )
+
+
 def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
     if not statusline_supported():
         return False  # The approved POSIX shell hook has no verified Windows equivalent.
@@ -998,7 +1013,7 @@ class NativeContext:
                 invoked = resolve_chain(raw_path.parent, executable=False) / raw_path.name
                 return invoked, resolve_chain(invoked, executable=True)
 
-            invoked_binary, _ = watch_executable_chain(Path(binary), pin_account=True)
+            invoked_binary, resolved_binary = watch_executable_chain(Path(binary), pin_account=True)
             binary_str = str(invoked_binary)
 
             def watch_statusline(path: Path) -> tuple[Path, Path]:
@@ -1125,6 +1140,22 @@ class NativeContext:
                     provider, cwd, home=home, project_root=resolved_project_root, record=files.__setitem__,
                 )
             elif provider == "codex":
+                if (get_platform().os_family == "linux" and resolved_binary.name == "codex"
+                        and resolved_binary.parent.name == "bin"):
+                    marker = resolved_binary.parent.parent / "codex-package.json"
+                    marker_tag = _stamp(marker)
+                    if marker_tag is not None and stat.S_ISREG(marker_tag[2]) and _is_known_codex_package(marker):
+                        # Pin the stamp from before reading the manifest so verify catches a concurrent replacement.
+                        files[marker] = account_files[str(marker)] = marker_tag
+                        helper = resolved_binary.with_name("codex-code-mode-host")
+                        try:
+                            executable = watch_file(helper) and os.access(helper, os.X_OK)
+                        except (OSError, ValueError):
+                            executable = False
+                        if not executable:
+                            raise ProviderContextError(
+                                "Codex standalone package requires an executable regular bin/codex-code-mode-host"
+                            )
                 default_root = (home / ".codex").resolve(strict=False)
                 user_root = Path(launch_env.get("CODEX_HOME", default_root))
                 isolated_user_root = "CODEX_HOME" in launch_env and user_root != default_root
