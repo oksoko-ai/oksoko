@@ -8,7 +8,9 @@ import shlex
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.council_decisions import object_pairs
 from oksoko.git_utils import GitError, _run_git
-from oksoko.security import contains_private_key_content, is_provider_config_path, is_sensitive_path, redact_secrets
+from oksoko.security import (
+    contains_private_key_content, is_provider_config_path, is_sensitive_path, redact_data, redact_secrets,
+)
 
 _MAX_SOURCE_BYTES = 64 * 1024
 _SOURCE_LABEL = re.compile(r"^[ \t]*Source[ \t]+files\b", re.IGNORECASE)
@@ -37,6 +39,10 @@ def source_paths(brief):
     paths = tuple(p.strip(" \t") for p in body[1].split(",")) if body else ()
     if len(lines) != 1 or not paths or len(paths) > 24 or len(paths) != len(set(paths)) or not all(map(_safe_relative, paths)):
         raise ValueError("Source files must list distinct, non-sensitive project-relative paths.")
+    # Saved review metadata uses paths as keys, where structured redaction also applies.
+    metadata = dict.fromkeys(paths, "unverified")
+    if redact_data(metadata) != metadata:
+        raise ValueError("Source files must use paths that can be saved in review metadata.")
     return paths
 
 

@@ -51,6 +51,7 @@ _UNKNOWN = "UNKNOWN"
 # Transient read-time proof that every split was verified against its saved source report.
 # It is derived on each read and never persisted.
 _SPLIT_VERIFIED = "split_sources_verified"
+_UNAVAILABLE_REPORTS = "unavailable_reports"
 _DIAGNOSTIC_CHARS = 512
 _MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS = 2
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -569,6 +570,10 @@ def _digest(text: str) -> str:
     return sha256(text.encode("utf-8")).hexdigest()
 
 
+class _ReportChangedError(ValueError):
+    """A saved report no longer matches its indexed digest."""
+
+
 def _diagnostic(text: str) -> str:
     return redact_secrets(text)[:_DIAGNOSTIC_CHARS]
 
@@ -635,6 +640,7 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
     missing = summary.get("missing_findings", {})
     delivered = (bool(records) and summary.get("synthesis_status") in ("valid", "incomplete")
                  and not summary.get("incomplete_reports")
+                 and not summary.get(_UNAVAILABLE_REPORTS)
                  and frozen_complete
                  and summary.get("round_2_complete", True)
                  and not missing.get("not_delivered")
@@ -697,6 +703,18 @@ class Council:
         except OSError:
             raise SecurityError(translate(self.lang, "council.unsafe_state")) from None
         summary.pop(_SPLIT_VERIFIED, None)  # Never trust a stored proof; derive it below.
+        summary.pop(_UNAVAILABLE_REPORTS, None)
+        # Share each indexed read between integrity checks, split verification, and display.
+        indexed_texts = {}
+        for entries in summary.get("round_reports", {}).values():
+            for entry in entries:
+                try:
+                    indexed_texts[id(entry)] = self._read_report(directory, entry)
+                except (FileNotFoundError, UnicodeDecodeError, _ReportChangedError):
+                    if show:
+                        raise
+                    indexed_texts[id(entry)] = None
+                    summary.setdefault(_UNAVAILABLE_REPORTS, []).append(entry["report_id"])
         findings = None
         if summary.get("synthesis_status") in ("valid", "incomplete"):
             targets = set()
@@ -721,7 +739,8 @@ class Council:
             # A damaged split lineage must never count as a decision.
             lineage = split_issues(tracking)
             # A split that lost evidence against its saved source must never count as a decision.
-            lineage = {**self._split_source_issues(directory, summary, tracking, skip=lineage), **lineage}
+            lineage = {**self._split_source_issues(directory, summary, tracking, skip=lineage,
+                                                  report_texts=indexed_texts), **lineage}
             if lineage:
                 summary["split_issues"] = lineage
                 issues = {**issues, **lineage}
@@ -741,7 +760,7 @@ class Council:
             if "round_reports" in summary:
                 summary["reports"] = [
                     {"provider": entry["provider"], "task_id": entry["task_id"],
-                     "report": self._read_report(directory, entry)}
+                     "report": indexed_texts[id(entry)]}
                     for entry in summary["round_reports"]["1"]
                 ]
             else:
@@ -755,7 +774,7 @@ class Council:
                                     else _load(directory / (key + ".md")))
             if summary.get("rounds") == 2:
                 summary["second_round_reports"] = [
-                    {**entry, "report": self._read_report(directory, entry)}
+                    {**entry, "report": indexed_texts[id(entry)]}
                     for entry in summary["round_reports"]["2"]
                 ]
             clarifications = []
@@ -922,20 +941,22 @@ class Council:
             matches = [entry for entry in reports.get("1", ()) if entry.get("provider") == source]
         return matches[0] if len(matches) == 1 else None
 
-    def _split_source_issues(self, directory, summary, tracking, *, skip=()):
+    def _split_source_issues(self, directory, summary, tracking, *, skip=(), report_texts=None):
         """Verify recorded splits against their saved, hash-checked source reports."""
-        texts, cache = {}, {}
+        texts = {}
+        cache = {} if report_texts is None else report_texts
         for key, item in tracking.items():
             if not isinstance(item, dict) or item.get("disposition") != "split" or key in skip:
                 continue
             entry = self._source_entry(summary, item.get("source"))
             name = entry.get("file") if isinstance(entry, dict) else None
-            if isinstance(name, str) and name not in cache:
+            entry_key = id(entry)
+            if isinstance(name, str) and entry_key not in cache:
                 try:
-                    cache[name] = self._read_report(directory, entry)
+                    cache[entry_key] = self._read_report(directory, entry)
                 except (OSError, UnicodeDecodeError, ValueError, KeyError, TypeError, SecurityError, UnsafePathError):
-                    cache[name] = None
-            texts[key] = cache.get(name) if isinstance(name, str) else None
+                    cache[entry_key] = None
+            texts[key] = cache.get(entry_key) if isinstance(name, str) else None
         return split_source_issues(tracking, texts)
 
     @staticmethod
@@ -1546,7 +1567,7 @@ class Council:
             raise SecurityError("Invalid council report path")
         report = _load(directory / name)
         if _digest(report) != entry["sha256"]:
-            raise ValueError("A saved council report has changed.")
+            raise _ReportChangedError("A saved council report has changed.")
         return report
 
     @staticmethod
@@ -1564,7 +1585,7 @@ class Council:
         try:
             self._read_report(directory, {"file": filename, "sha256": digest})
         except FileNotFoundError:
-            _save(directory / filename, report)
+            _save(directory / filename, report, durable=True)
         entry = {"provider": member["provider"], "task_id": task_id, "report_id": member["report_id"],
                  "file": filename, "sha256": digest, "accessible_reports": member["accessible_reports"]}
         summary["round_reports"][str(round_no)].append(entry)
@@ -2003,8 +2024,9 @@ class Council:
         return {entry["provider"]: self._read_report(directory, entry) for entry in entries}
 
     def _save_summary(self, directory, summary):
-        stored = {key: value for key, value in summary.items() if key != _SPLIT_VERIFIED}
-        durable = ("synthesis_plan" in summary or
+        stored = {key: value for key, value in summary.items()
+                  if key not in (_SPLIT_VERIFIED, _UNAVAILABLE_REPORTS)}
+        durable = ("auto_chair_pending" in summary or "synthesis_plan" in summary or
                    (summary.get("round_2_transfer") or {}).get("version") in REVISION_EVALUATION_VERSIONS)
         _save(directory / "summary.json", json.dumps(redact_data(stored), ensure_ascii=False, indent=2), durable=durable)
 
@@ -2685,6 +2707,91 @@ class Council:
             snapshot.update(findings_task_id=task_id, findings_sha256=digest)
         save(**snapshot)
 
+    @staticmethod
+    def _auto_chair_intent(summary):
+        registrations = [(member["provider"], member.get("registration_sha256")) for member in summary["members"]]
+        return _digest(json.dumps([summary["id"], summary["review_binding"], registrations]))
+
+    def _auto_chair_reviewers_verified(self, summary):
+        store = self.engine.store
+        keys = summary["quota_task_keys"]
+        project = self.engine.require_project(self.root, expected_project_id=self.project.project_id)
+        review_prompt = self._round_prompt(None, summary, 1)
+        for round_no, members in summary["round_members"].items():
+            entries = summary["round_reports"][round_no]
+            by_id = {member["report_id"]: member for member in members}
+            if len(entries) != len(members) or len({entry["report_id"] for entry in entries}) != len(entries):
+                return False
+            for index, entry in enumerate(entries, 1):
+                member = by_id[entry["report_id"]]
+                name = member["provider"]
+                prefix = "review" if round_no == "1" else "round-2-review"
+                if (entry["file"] != f"{prefix}-{index}.md"
+                        or name not in project.allowed_providers
+                        or self._profile_changed(self._member(FleetMember(name)), member, require_binding=True)):
+                    return False
+                if round_no == "1":
+                    binding = self._stage_task_binding(dict(summary, phase="review"), member,
+                                                       _digest(review_prompt), member["attempts"])
+                    task_id, key = member.get("task_id"), member.get("task_key")
+                else:
+                    transfer = summary["round_2_transfer"]
+                    part_id = transfer["parts"][-1]["id"]
+                    part = member["round_2_parts"][part_id]
+                    dispatch = part.get("dispatch") or {}
+                    prompt_digest = dispatch.get("prompt_sha256")
+                    sequence = part.get("dispatch_sequence")
+                    if (not isinstance(prompt_digest, str) or type(sequence) is not int
+                            or not 1 <= sequence <= member["attempts"]):
+                        return False
+                    binding = self._stage_task_binding(dict(summary, phase="round_2"), member,
+                                                       prompt_digest, sequence)
+                    expected = self._round_two_dispatch(summary, member, part_id, prompt_digest, part)
+                    binding.append(expected)
+                    task_id, key = part.get("task_id"), dispatch.get("task_key")
+                    if dispatch != dict(expected, task_key=key):
+                        return False
+                if (not task_id or entry.get("task_id") != task_id or keys.count(key) != 1
+                        or key != "council:" + _digest(json.dumps(binding))):
+                    return False
+                task = store.find_task_by_idempotency_key(self.project.project_id, key)
+                spec = (task.execution_spec or {}) if task else {}
+                if (task is None or task.task_id != task_id or task.role != Role.WORKER
+                        or task.assigned_provider != name or task.permission_scope != _READ
+                        or spec.get("base_commit") != summary["base_commit"]
+                        or any(spec.get(field) != member[field]["planned"] for field in ("model", "effort"))
+                        or task.status != TaskStatus.SUCCEEDED or not store.completion_verified(task_id)):
+                    return False
+                attempt = store.list_attempts(task_id)[-1]
+                if (attempt["provider"] != name or attempt["worker_quota_pool"] != member["effective_quota_pool"]
+                        or not attempt["launch_authorized"] or not attempt["launch_acknowledged"]
+                        or not attempt["completion_verified"]):
+                    return False
+        return True
+
+    def _has_unreceipted_chair_completion(self, summary, calls):
+        # A succeeded task can expose an interrupted receipt write even when
+        # the store can no longer verify its completion history.
+        active = summary.get("active_synthesis_call")
+        member = summary["roles"].get("chair")
+        if (summary["phase"] != "synthesis" or not summary.get("synthesis_plan") or not member
+                or type(active) is not int or not 0 <= active < len(calls)):
+            return False
+        call = calls[active]
+        dispatch = call.get("dispatch")
+        if (call.get("receipt_sha256") or "preadmission_quota_denial" in call
+                or call.get("provider") != member["provider"] or not isinstance(dispatch, dict)
+                or not isinstance(prompt_digest := dispatch.get("prompt_sha256"), str)
+                or type(sequence := member.get("attempts")) is not int or sequence < 1):
+            return False
+        binding = self._stage_task_binding(summary, member, prompt_digest, sequence)
+        task_key = "council:" + _digest(json.dumps(binding))
+        if dispatch.get("task_key") != task_key or member.get("task_key") != task_key:
+            return False
+        task = self.engine.store.find_task_by_idempotency_key(self.project.project_id, task_key)
+        return (task is not None and task.status == TaskStatus.SUCCEEDED
+                and task.permission_scope == _READ and task.assigned_provider == member["provider"])
+
     def _resume_chair(self, directory, summary, session, save, cancel_event, *, packets=None):
         if (not council_outcome(summary)["participation_complete"]
                 or summary["rounds"] == 2 and not summary.get("round_2_complete")
@@ -2703,44 +2810,109 @@ class Council:
         for round_no, members in summary["round_members"].items():
             reported = self._reported_reviewers(summary, round_no, packets=packets if round_no == "2" else None)
             if len(reported) != len(members) or not self._quorum(reported):
-                save(chair_continuation="member_evidence_incomplete")
+                if self._has_unreceipted_chair_completion(summary, calls):
+                    save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
+                else:
+                    save(chair_continuation="member_evidence_incomplete")
                 return
+        member = summary["roles"].get("chair")
+        name = (member or {}).get("provider")
+        existing = summary.get("synthesis_plan")
+        intent = summary.get("auto_chair_pending")
+        if (summary.get("chair") is not None and summary["chair"] != name
+                or existing is not None and (not name or name not in (existing.get("providers") or ()))
+                or name and summary.get("chair") is None and (
+                    existing is None or not any(call.get("provider") == name for call in calls)
+                )
+                or intent is not None and (member is not None or existing is not None)):
+            save(chair_continuation="receipt_unverified")
+            return
         valid = summary.get("synthesis_status") == "valid"
-        if valid and not summary.get("unresolved_loss") and summary["status"] in ("completed", "needs_review"):
+        if (valid and intent is None and not summary.get("unresolved_loss")
+                and summary["status"] in ("completed", "needs_review")):
             save(chair_continuation="completed")
             return
         if summary["fix"] and summary["phase"] in ("fix", "audit"):
             save(chair_continuation=summary["phase"] + "_pending")
             return
-        existing = summary.get("synthesis_plan")
         if existing is None and calls:
             save(chair_continuation="legacy_receipt_unverified")
             return
-        member = summary["roles"].get("chair")
-        name = (member or {}).get("provider")
-        if not name:
+        automatic = not name and intent is not None
+        if not (name or automatic):
             save(chair_continuation="chair_selection_required")
             return
-        if self._profile_changed(self._member(FleetMember(name)), member, require_binding=True):
+        if automatic and (
+            intent != self._auto_chair_intent(summary) or summary["fix"]
+            or summary["phase"] not in ("review", "round_2", "synthesis")
+            or summary["status"] not in ("running", "stopped")
+            or summary.get("synthesis_status") != "pending" or self._chair_quota_keys(summary) != []
+            or summary["rounds"] == 1 and summary["round_reports"]["2"]
+            or summary.get("writer") is not None or summary.get("deliverable_task_ids")
+            or any(entry.get("phase") in ("synthesis", "clarification", "fix", "audit") for entry in summary["skipped"])
+            or any(key in summary for key in (
+                "synthesis_plan", "synthesis_packets", "synthesis_budget_bytes", "active_synthesis_call",
+                "findings_task_id", "findings_sha256", "finding_tracking", "finding_decision_history",
+                "synthesis_targets", "synthesis_sources", "clarifications", "writer_task_id", "audit_task_id",
+            ))
+            or any(directory.glob("findings.md"))
+        ):
+            save(chair_continuation="receipt_unverified")
+            return
+        if automatic and not self._auto_chair_reviewers_verified(summary):
+            save(chair_continuation="member_evidence_incomplete")
+            return
+        if not automatic and self._profile_changed(self._member(FleetMember(name)), member, require_binding=True):
             save(chair_continuation="chair_profile_changed")
             return
         if summary.get("resolution_revision", 0) != (existing or {}).get("resolution_revision", 0):
             save(chair_continuation="decision_revision_changed")
             return
-        self._plan_selection(member, retry=True)
         reports = {entry["report_id"] if summary["rounds"] == 2 else entry["provider"]:
                    self._read_report(directory, entry)
                    for entries in summary["round_reports"].values() for entry in entries}
+        if automatic and any(OUTPUT_TRUNCATION_MARKER.strip() in report for report in reports.values()):
+            save(chair_continuation="member_evidence_incomplete")
+            return
         rows = [row for source, text in reports.items() for row in _extract(source, text)]
         if not rows:
             save(chair_continuation="finding_evidence_missing")
             return
-        budget, prefix, packets, plan = self._chair_plan(summary, rows, reports, existing["providers"] if existing else [name])
+        if automatic:
+            chairs = [entry["provider"] for entry in summary["round_reports"][str(summary["rounds"])]]
+        else:
+            self._plan_selection(member, retry=True)
+            chairs = existing["providers"] if existing else [name]
+        budget, prefix, packets, plan = self._chair_plan(summary, rows, reports, chairs)
         if existing and existing != plan:
             save(chair_continuation="synthesis_input_changed", synthesis_status="stale", unresolved_loss=True)
             return
-        save(phase="synthesis", synthesis_plan=plan, synthesis_packets=len(packets),
-             synthesis_budget_bytes=_SYNTHESIS_BYTES)
+        plan_update = dict(phase="synthesis", synthesis_plan=plan, synthesis_packets=len(packets),
+                           synthesis_budget_bytes=_SYNTHESIS_BYTES)
+        if automatic:
+            reviewers = {reviewer["provider"]: reviewer for reviewer in summary["members"]}
+            store = self.engine.store
+            for candidate in chairs:
+                binding = self._stage_task_binding(dict(summary, phase="synthesis"),
+                                                   dict(reviewers[candidate], round=None),
+                                                   _digest(packets[0].prompt), 1)
+                key = "council:" + _digest(json.dumps(binding))
+                if store.find_task_by_idempotency_key(self.project.project_id, key):
+                    save(chair_continuation="receipt_unverified")
+                    return
+            models = {candidate: reviewers[candidate]["model"]["planned"] for candidate in chairs}
+            eligible, denied = self._eligible(chairs, explicit=summary["explicit_members"], models=models)
+            if not eligible:
+                save(chair_continuation=denied[chairs[0]][0])
+                return
+            name = eligible[0]
+            member = self._copy_plan(reviewers[name])
+            if self._profile_changed(member, reviewers[name], require_binding=True):
+                save(chair_continuation="chair_profile_changed")
+                return
+            self._plan_selection(member, retry=True)
+        else:
+            save(**plan_update)
         coverage = _Coverage(rows, packets)
         denial_end = len(plan["providers"])
         rotation_end = None
@@ -2759,8 +2931,8 @@ class Council:
             if (any(call != operator for call in pending)
                     or summary.get("active_synthesis_call") not in (None, len(calls) - 1)):
                 rotation_end = denial_end
-        hold = self._restore_chair_coverage(directory, summary, coverage, budget, prefix, rows, reports,
-                                            rotation_end)
+        hold = None if automatic else self._restore_chair_coverage(
+            directory, summary, coverage, budget, prefix, rows, reports, rotation_end)
         if (not hold and denial_end is not None and rotation_end is None
                 and not self._chair_denial_prefix(directory, summary, coverage, denial_end, rotating=False)):
             hold = "receipt_unverified"
@@ -2782,16 +2954,18 @@ class Council:
             member = summary["roles"]["chair"]
             name = member["provider"]
             self._plan_selection(member, retry=True)
-        self._commit_chair_coverage(directory, summary, coverage, save)
+        if not automatic:
+            self._commit_chair_coverage(directory, summary, coverage, save)
         if index is not None:
             if any(call.get("outcome") in ("parse_error", "eligibility_denied")
                    and not call.get("receipt_sha256") and call.get("packet") == index + 1 for call in calls):
                 save(chair_continuation="prior_result_needs_review", synthesis_status="incomplete", unresolved_loss=True)
                 return
-            eligible, denied = self._eligible([name], explicit=True, models={name: member["model"]["planned"]})
-            if name not in eligible:
-                save(chair_continuation=denied[name][0])
-                return
+            if not automatic:
+                eligible, denied = self._eligible([name], explicit=True, models={name: member["model"]["planned"]})
+                if name not in eligible:
+                    save(chair_continuation=denied[name][0])
+                    return
             packet = packets[index]
             requested = coverage.missing(index) if index in coverage.received else None
             prompt = self._chair_planned_prompt(coverage, index, requested, budget, prefix, rows, reports)
@@ -2806,6 +2980,10 @@ class Council:
                 calls[-1] = call
             else:
                 calls.append(call)
+            if automatic:
+                summary["roles"]["chair"] = member
+                summary.pop("auto_chair_pending")
+                summary.update(plan_update, **coverage.snapshot())
             save(active_synthesis_call=len(calls) - 1, chair_continuation="dispatching",
                  status="stopped", synthesis_status="incomplete", unresolved_loss=True)
             response = self._report(summary, session, member, prompt, save, cancel_event, attempt_limit=1)
@@ -3067,7 +3245,11 @@ class Council:
                 summary["required_sources"] = pinned_sources(
                     self.root, base_commit, paths, self.engine.config.sensitive_excludes,
                 )
-            save(review_binding=self._review_binding(summary))
+            summary["review_binding"] = self._review_binding(summary)
+            if not chair and not fix:
+                # Review retry leaves this intent intact. The first synthesis plan consumes it.
+                summary["auto_chair_pending"] = self._auto_chair_intent(summary)
+            save()
 
             reports = self._review_round(directory, summary, session, 1, summary["members"], save, cancel_event)
             if summary["rounds"] == 2:
@@ -3102,6 +3284,7 @@ class Council:
             coverage = _Coverage(rows, packets)
             by_id = {row.id: row for row in rows}
             calls = []
+            summary.pop("auto_chair_pending", None)
             save(synthesis_calls=calls, synthesis_packets=len(packets), synthesis_budget_bytes=_SYNTHESIS_BYTES,
                  synthesis_plan=plan, **coverage.snapshot())
             chosen = None
