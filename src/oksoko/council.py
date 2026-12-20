@@ -1872,8 +1872,10 @@ class Council:
                 if packet.version in REVISION_EVALUATION_VERSIONS:
                     keys = ("dispatch", "dispatch_sequence", "task_id", "attempt_id", "response_sha256")
                     receipt = {key: part[key] for key in keys}
-                    if "retry_targets" in part:
-                        receipt["retry_targets"] = part["retry_targets"]
+                    if packet.version == GROUNDED_EVALUATION_VERSION:
+                        receipt["last_source_assessments"] = part["last_source_assessments"]
+                        if "retry_targets" in part:
+                            receipt["retry_targets"] = part["retry_targets"]
                     next_part["previous_revisions"] = [*part.get("previous_revisions", []),
                                                        dict(receipt, revision=part.get("revision", 0))]
                     next_part["source_assessments"] = part["source_assessments"]

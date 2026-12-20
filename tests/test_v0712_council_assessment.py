@@ -276,6 +276,7 @@ class StructuredCouncilTests(CouncilCommandCase):
         saved = reopened.retry(run["id"], retry_held="alpha", retry_part="all")
         part = saved["round_members"]["2"][0]["round_2_parts"]["all"]
         self.assertEqual(part["source_revisions"], {"r1-1": 0, "r1-2": 2})
+        self.assertEqual(part["previous_revisions"][1]["last_source_assessments"], dict.fromkeys(REPORTS, status))
         self.assertEqual(part["retry_targets"], ["r1-2"])
         self.assertEqual((len(self.alpha.calls), len(self.beta.calls), len(chair)), (4, 2, 0))
         self.assertEqual(original_path.read_bytes(), original)
