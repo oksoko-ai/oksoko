@@ -603,6 +603,17 @@ def _failure_code(result, raw, process, evidence, attempt, output):
     return kind or "process_error"
 
 
+def _frozen_sources_complete(summary):
+    """Check that the immutable Round 2 plan still covers all Round 1 reports."""
+    snapshot = summary["round_1_snapshot"]
+    reports = summary.get("round_reports", {}).get("1", ())
+    if not snapshot or snapshot != [entry["report_id"] for entry in reports]:
+        return False
+    expected = [(f"r2-{index}", entry["provider"]) for index, entry in enumerate(reports, 1)]
+    return expected == [(member["report_id"], member["provider"])
+                        for member in summary.get("round_members", {}).get("2", ())]
+
+
 def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
     """Derive completeness on read, including for stale or pre-tracking records."""
     rounds = {}
@@ -615,12 +626,16 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
         count = sum(m["status"] == "reported" and m["report_id"] in reported for m in members)
         rounds[key] = {"requested": len(members), "reported": count}
     participation = all(r["requested"] > 0 and r["reported"] == r["requested"] for r in rounds.values())
+    frozen_complete = (summary.get("rounds") != 2 or "round_1_snapshot" not in summary
+                       or _frozen_sources_complete(summary))
+    participation = participation and frozen_complete
     execution = (summary["status"] in ("completed", "needs_review")
                  and summary.get("retry_status") in (None, "completed", "noop"))
     records = summary.get("finding_tracking", {})
     missing = summary.get("missing_findings", {})
     delivered = (bool(records) and summary.get("synthesis_status") in ("valid", "incomplete")
                  and not summary.get("incomplete_reports")
+                 and frozen_complete
                  and summary.get("round_2_complete", True)
                  and not missing.get("not_delivered")
                  and all(row.get("delivered") for row in records.values()))
@@ -1677,8 +1692,10 @@ class Council:
     @staticmethod
     def _round_two_complete(summary):
         snapshot = summary["round_1_snapshot"]
-        return all(member["status"] == "reported" and member["accessible_reports"] == snapshot
-                   and member["evaluated_reports"] == snapshot for member in summary["round_members"]["2"])
+        return _frozen_sources_complete(summary) and all(
+            member["status"] == "reported" and member["accessible_reports"] == snapshot
+            and member["evaluated_reports"] == snapshot for member in summary["round_members"]["2"]
+        )
 
     @staticmethod
     def _round_two_source_coverage(member, packets):
@@ -1942,7 +1959,7 @@ class Council:
             self._skip(summary, by_name[name], code, reason)
         save()
         if retry:
-            reported = self._reported_reviewers(summary, str(round_no))
+            reported = self._reported_reviewers(summary, str(round_no), packets=packets)
             available = set(roster) | set(reported)
             if not self._quorum(available):
                 save(stop_code="quota_wait" if any(code == "quota_wait" for code, _ in denied.values())
@@ -2018,6 +2035,21 @@ class Council:
             raise ValueError("The frozen Round 1 source reports have changed.")
         return _digest(json.dumps([(source, by_id[source]) for source in snapshot]))
 
+    def _review_task_key(self, summary, member, prompt, sequence, *, packet=None, part=None):
+        phase = "review" if member["round"] == 1 else "round_2"
+        binding = self._stage_task_binding(dict(summary, phase=phase), member, _digest(prompt), sequence)
+        if packet is not None and packet.version in SOURCE_EVALUATION_VERSIONS:
+            binding.append(self._round_two_dispatch(summary, member, packet.id, binding[-1], part))
+        return "council:" + _digest(json.dumps(binding))
+
+    @staticmethod
+    def _matches_review_task(summary, member, task, prompt):
+        spec = task.execution_spec or {}
+        return (task.role == Role.WORKER and task.assigned_provider == member["provider"]
+                and task.permission_scope == _READ and task.description == redact_secrets(prompt)
+                and spec.get("base_commit") == (summary["base_commit"] if summary["pinned_checkout"] else None)
+                and all(spec.get(key) == member[key]["planned"] for key in ("model", "effort")))
+
     def _recover_round_two_part(self, directory, summary, member, packets, save):
         packet = next((packet for packet in packets if packet.id == member["active_round_2_part"]), None)
         if packet is None:
@@ -2030,28 +2062,20 @@ class Council:
         prompt = self._round_two_request(packet, part)
         if packet.evidence:
             expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), part)
-            if packet.version == GROUNDED_EVALUATION_VERSION:
-                binding = self._stage_task_binding(dict(summary, phase="round_2"), member, _digest(prompt),
-                                                   part["dispatch_sequence"])
-                if "council:" + _digest(json.dumps([*binding, expected])) != member["task_key"]:
-                    raise ValueError("The saved Round 2 task identity has changed.")
             if part.get("dispatch") != dict(expected, task_key=member["task_key"]):
                 raise ValueError("The saved Round 2 dispatch binding has changed.")
+        sequence = member["attempts"]
+        if (part.get("dispatch_sequence", sequence) != sequence
+                or self._review_task_key(summary, member, prompt, sequence, packet=packet, part=part)
+                != member["task_key"]):
+            raise ValueError("The saved Round 2 task identity has changed.")
         store = self.engine.store
         previous = store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
         task_id = previous.task_id if previous else None
         response = None
-        if (part.get("task_id") not in (None, task_id) or previous and (
-            previous.description != redact_secrets(prompt)
-            or previous.assigned_provider != member["provider"] or previous.permission_scope != _READ
-        )):
+        if (part.get("task_id") not in (None, task_id)
+                or previous and not self._matches_review_task(summary, member, previous, prompt)):
             raise ValueError("The saved Round 2 task has changed.")
-        if previous and packet.version == GROUNDED_EVALUATION_VERSION:
-            spec = previous.execution_spec or {}
-            base = summary["base_commit"] if summary["pinned_checkout"] else None
-            if spec.get("base_commit") != base or any(spec.get(key) != member[key]["planned"]
-                                                      for key in ("model", "effort")):
-                raise ValueError("The saved Round 2 task execution settings have changed.")
         if previous and previous.status == TaskStatus.SUCCEEDED and store.completion_verified(task_id):
             part["delivery"] = "delivered"
             digest = part.get("response_sha256")
@@ -2072,7 +2096,15 @@ class Council:
                                     attempted=self._round_two_attempted(task_id), interrupted=True)
 
     def _recover_review(self, summary, member, directory, save):
-        previous = self.engine.store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
+        task_key = member["task_key"]
+        previous = self.engine.store.find_task_by_idempotency_key(self.project.project_id, task_key)
+        prompt = (self._round_prompt(directory, summary, 1) if member["round"] == 1
+                  else previous.description if previous else None)
+        if prompt is not None and (
+            self._review_task_key(summary, member, prompt, member["attempts"]) != task_key
+            or previous and not self._matches_review_task(summary, member, previous, prompt)
+        ):
+            raise ValueError("The saved review task has changed.")
         if previous and previous.error_kind == ErrorKind.POLICY_REFUSAL:
             self._skip(summary, member, ErrorKind.POLICY_REFUSAL.value,
                        translate(self.lang, "error.member_policy_refusal"), status="failed",
@@ -2107,31 +2139,14 @@ class Council:
         # A verified task that reached completion before its report was journaled needs review.
         member.update(status="held", code="interrupted_result")
 
-    def _verified_source_reviewer(self, summary, member, report, prompt):
+    def _verified_source_reviewer(self, summary, member, report, task):
         receipt = report.get("source_review") or {}
-        sequence = member.get("attempts")
-        if (type(sequence) is not int or sequence < 1
-                or member.get("task_id") != report.get("task_id")
-                or member.get("process_completion") != "verified"
+        if (member.get("process_completion") != "verified"
                 or receipt != member.get("source_review") or receipt.get("status") != "verified"
                 or receipt.get("observed_read") is not True
                 or receipt.get("sources") != dict.fromkeys(summary["required_sources"], "verified")):
             return False
-        binding = self._stage_task_binding(dict(summary, phase="review"), member, _digest(prompt), sequence)
-        task_key = "council:" + _digest(json.dumps(binding))
-        if member.get("task_key") != task_key:
-            return False
-        store = self.engine.store
-        task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
-        spec = (task.execution_spec or {}) if task else {}
-        if (task is None or task.task_id != report.get("task_id") or task.role != Role.WORKER
-                or task.status != TaskStatus.SUCCEEDED or task.assigned_provider != member["provider"]
-                or task.permission_scope != _READ or task.description != redact_secrets(prompt)
-                or spec.get("base_commit") != summary["base_commit"]
-                or any(spec.get(key) != member[key]["planned"] for key in ("model", "effort"))
-                or not store.completion_verified(task.task_id)):
-            return False
-        attempts = store.list_attempts(task.task_id)
+        attempts = self.engine.store.list_attempts(task.task_id)
         if not attempts:
             return False
         attempt = attempts[-1]
@@ -2144,35 +2159,56 @@ class Council:
                 and receipt.get("scope") == _READ.value and receipt.get("task_id") == task.task_id
                 and receipt.get("attempt_id") == attempt["attempt_id"])
 
-    def _reported_reviewers(self, summary, round_no):
+    def _reported_reviewers(self, summary, round_no, *, packets=None):
         """Use completed reports as quorum evidence when retry has no work for their reviewers."""
         sources = summary.get("required_sources") if round_no == "1" else None
-        prompt = self._round_prompt(None, summary, 1) if sources else None
+        prompt = self._round_prompt(None, summary, 1) if round_no == "1" else None
         reports = {entry["report_id"]: entry for entry in summary["round_reports"][round_no]}
+        if len(reports) != len(summary["round_reports"][round_no]):
+            return []
         names = []
-        source_tasks = set()
+        tasks = set()
+        store = self.engine.store
         for member in summary["round_members"][round_no]:
             if member["status"] != "reported" or member["report_id"] not in reports:
                 continue
             report = reports[member["report_id"]]
             name = member["provider"]
-            if name != report["provider"] or self._profile_changed(self._member(FleetMember(name)), member):
+            if (member.get("round") != int(round_no) or name != report["provider"] or name in names
+                    or self._profile_changed(self._member(FleetMember(name)), member)):
                 continue
-            if sources:
-                task_id = report.get("task_id")
-                if task_id in source_tasks or not self._verified_source_reviewer(summary, member, report, prompt):
-                    continue
-                source_tasks.add(task_id)
+            task_id = report.get("task_id")
+            if not task_id or task_id in tasks:
+                continue
+            packet = packets[-1] if packets else None
+            part = member["round_2_parts"][packet.id] if packet else {}
+            expected_id = part.get("task_id", member.get("task_id"))
+            task_key = part.get("dispatch", {}).get("task_key", member.get("task_key"))
+            sequence = part.get("dispatch_sequence", member.get("attempts"))
+            if task_id != expected_id or not task_key or type(sequence) is not int or sequence < 1:
+                continue
+            request = self._round_two_request(packet, part) if packet else prompt
+            task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
+            if task is None or task.task_id != task_id or task.status != TaskStatus.SUCCEEDED:
+                continue
+            if request is None:  # Legacy Round 2 records without packet journals.
+                request = task.description
+            if (self._review_task_key(summary, member, request, sequence, packet=packet, part=part) != task_key
+                    or not self._matches_review_task(summary, member, task, request)
+                    or not store.completion_verified(task_id)
+                    or sources and not self._verified_source_reviewer(summary, member, report, task)):
+                continue
+            tasks.add(task_id)
             names.append(name)
         return names
 
     def _retry_members(self, summary, session, directory, save, cancel_event, *, reconcile_only=False):
         counts = {}
+        packets = None
         for round_no in ("1", "2"):
             members = summary["round_members"].get(round_no)
             if members is None:
                 continue
-            packets = None
             recovered = 0
             if round_no == "2" and summary.get("round_2_transfer") is not None:
                 packets = self._prepare_round_two(directory, summary, save)
@@ -2222,7 +2258,7 @@ class Council:
                 reported = self._reported_reviewers(summary, round_no)
                 if len(reported) == len(members) and self._quorum(reported):
                     self._freeze_round_two(summary, save)
-        return counts
+        return counts, packets
 
     def _retry_held(self, summary, session, directory, save, cancel_event, selector, part_id):
         matches = [m for m in summary["round_members"].get("2", [])
@@ -2644,7 +2680,7 @@ class Council:
             snapshot.update(findings_task_id=task_id, findings_sha256=digest)
         save(**snapshot)
 
-    def _resume_chair(self, directory, summary, session, save, cancel_event):
+    def _resume_chair(self, directory, summary, session, save, cancel_event, *, packets=None):
         if (not council_outcome(summary)["participation_complete"]
                 or summary["rounds"] == 2 and not summary.get("round_2_complete")
                 or summary.get("incomplete_reports")):
@@ -2659,15 +2695,15 @@ class Council:
         if any(path not in receipt_paths for path in directory.glob("chair-receipt-*.md")):
             save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
             return
+        for round_no, members in summary["round_members"].items():
+            reported = self._reported_reviewers(summary, round_no, packets=packets if round_no == "2" else None)
+            if len(reported) != len(members) or not self._quorum(reported):
+                save(chair_continuation="member_evidence_incomplete")
+                return
         valid = summary.get("synthesis_status") == "valid"
         if valid and not summary.get("unresolved_loss") and summary["status"] in ("completed", "needs_review"):
             save(chair_continuation="completed")
             return
-        for round_no, members in summary["round_members"].items():
-            reported = self._reported_reviewers(summary, round_no)
-            if len(reported) != len(members) or not self._quorum(reported):
-                save(chair_continuation="member_evidence_incomplete")
-                return
         if summary["fix"] and summary["phase"] in ("fix", "audit"):
             save(chair_continuation=summary["phase"] + "_pending")
             return
@@ -2849,12 +2885,12 @@ class Council:
                         save(writer_task_id=task.task_id, deliverable_task_ids=[task.task_id],
                              manifest_sha256=digest)
                 if retry_held is None:
-                    counts = self._retry_members(summary, session, directory, save, cancel_event,
-                                                 reconcile_only=resume_chair)
+                    counts, packets = self._retry_members(summary, session, directory, save, cancel_event,
+                                                          reconcile_only=resume_chair)
                 else:
                     counts = self._retry_held(summary, session, directory, save, cancel_event, retry_held, retry_part)
                 if resume_chair:
-                    self._resume_chair(directory, summary, session, save, cancel_event)
+                    self._resume_chair(directory, summary, session, save, cancel_event, packets=packets)
                     phase = summary["phase"]
                 elif summary.get("synthesis_status") != "valid" and summary.get("roles", {}).get("chair"):
                     save(chair_continuation="authorization_required")
@@ -2862,6 +2898,8 @@ class Council:
                     member["status"] in ("failed", "skipped", "held", "running", "planned")
                     for members in summary["round_members"].values() for member in members
                 )
+                if summary["round_1_snapshot"] and not _frozen_sources_complete(summary):
+                    remaining = True
                 status = "partial" if remaining else "completed" if any(counts.values()) else "noop"
                 if summary["status"] == "running":
                     summary.update(status="stopped", reason=translate(self.lang, "council.interrupted"))
