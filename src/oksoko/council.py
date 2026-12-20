@@ -1579,9 +1579,10 @@ class Council:
             if summary.get("required_sources"):
                 contract = (
                     "Use a separate tool call cat -- PATH for each file declared in Source files. "
-                    "After a successful read, give a JSON line for that source, for example "
-                    '{"type":"SOURCE_REVIEW","path":"PATH","observation":"what the file establishes"}. '
-                    "State any unavailable source honestly.\n"
+                    "After a successful read, give one JSON line for that source with exactly these three keys: "
+                    'type, path, and observation. For example, {"type":"SOURCE_REVIEW","path":"PATH",'
+                    '"observation":"what the file establishes"}. Put counts and other details in the observation '
+                    "string. Do not add JSON keys. State any unavailable source honestly.\n"
                 )
             return ("Review the project read-only against the brief. Give concrete findings "
                     "with evidence. Start each finding with a single header line: "

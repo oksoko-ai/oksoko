@@ -99,6 +99,24 @@ class SourceBindingTests(unittest.TestCase):
         self.assertEqual(result["sources"][path], "read_without_report_reference")
 
 
+    def test_verified_read_with_extra_report_field_still_requires_a_valid_reference(self):
+        from oksoko.council_sources import source_review
+
+        path = "sample.txt"
+        body = "The synthetic release fixture records three amber lanterns.\n"
+        sources = {path: sha256(body.encode()).hexdigest()}
+        receipt = turn(f"cat -- {path}", stdout=body).output_summary(4096).metadata["source_reads"]
+        binding = {"project": "fixture", "commit": "base", "task": "task", "attempt": "attempt"}
+        context = {"project_id": "fixture", "base_commit": "base", "task_id": "task", "attempt_id": "attempt",
+                   "scope": "read_only"}
+        reference = {"type": "SOURCE_REVIEW", "path": path, "observation": "The fixture records 3 lanterns."}
+        extra = source_review(sources, json.dumps({**reference, "object_count": 3}), receipt, context, **binding)
+        self.assertTrue(extra["observed_read"])
+        self.assertEqual(extra["sources"], {path: "read_without_report_reference"})
+        valid = source_review(sources, json.dumps(reference), receipt, context, **binding)
+        self.assertEqual(valid["sources"], {path: "verified"})
+
+
 from test_v068_council_command import CouncilCommandCase
 
 
@@ -184,3 +202,8 @@ class SourceCouncilTests(CouncilCommandCase):
         run = council.run("Source files: solution.txt\nReview the fixture.", members=["alpha", "beta"], chair="alpha")
         self.assertTrue(council_outcome(council.read(run["id"]))["complete"], run.get("reason"))
         self.assertTrue(all(member["source_review"]["status"] == "verified" for member in run["members"]))
+        for adapter in (self.alpha, self.beta):
+            prompt = adapter.calls[0].prompt
+            self.assertIn("exactly these three keys: type, path, and observation", prompt)
+            self.assertIn("Put counts and other details in the observation string.", prompt)
+            self.assertIn("Do not add JSON keys.", prompt)
