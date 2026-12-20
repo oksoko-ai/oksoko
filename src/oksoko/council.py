@@ -696,7 +696,10 @@ class Council:
                     summary.update(synthesis_status="stale", unresolved_loss=True)
                 else:
                     targets = _synthesis_targets(findings)
-            if "synthesis_targets" in summary or targets:
+            if summary.get("synthesis_targets") and "findings_sha256" not in summary:
+                # Preserve contradictory evidence for retry to reconcile.
+                summary.update(synthesis_status="stale", unresolved_loss=True)
+            elif "synthesis_targets" in summary or targets:
                 summary["synthesis_targets"] = sorted(targets)
             tracking = summary.get("finding_tracking", {})
             issues = _merge_issues(tracking, targets)
@@ -2382,7 +2385,8 @@ class Council:
             return None
         return [key for key in suffix if key not in clarification_set]
 
-    def _restore_chair_coverage(self, directory, summary, coverage, budget, prefix, rows, reports):
+    def _restore_chair_coverage(self, directory, summary, coverage, budget, prefix, rows, reports,
+                                rotation_end):
         """Recover durable responses in order. An ambiguous launch blocks new dispatch."""
         store = self.engine.store
         calls = summary["synthesis_calls"]
@@ -2402,11 +2406,18 @@ class Council:
                 first_task_dispatch.setdefault(task_key, sequence)
         if quota_keys != dispatch_keys:
             return "receipt_unverified"
+        if not dispatch_keys and any(entry.get("phase") == "synthesis" for entry in summary["skipped"]):
+            return "receipt_unverified"
         previous_provider, stage = None, 0
         last_task_key = None
         started = False
         chair = summary["roles"]["chair"]
         for sequence, call in enumerate(calls):
+            if sequence == rotation_end:
+                # All earlier entries have passed the dispatch and task checks.
+                if not self._chair_rotation_before_stage(directory, summary, coverage, rotation_end):
+                    return "receipt_unverified"
+                return None
             index = call["packet"] - 1
             if not 0 <= index < len(coverage.packets):
                 raise ValueError("The chair dispatch is outside the frozen synthesis plan.")
@@ -2432,12 +2443,8 @@ class Council:
                 # An interrupted pre-dispatch entry can precede its later authorized replacement.
                 if dispatched.get(task_key, -1) > sequence:
                     continue
-                if (previous_provider is not None and name != previous_provider
-                        and (call.get("retry") or task_key in dispatch_keys)):
-                    if task is not None or not self._chair_rotation_before_stage(
-                        directory, summary, sequence, coverage.packets[index].index_only,
-                    ):
-                        return "receipt_unverified"
+                if name != previous_provider and (call.get("retry") or task_key in dispatch_keys):
+                    return "receipt_unverified"
                 elif task or task_key in summary["quota_task_keys"]:
                     return "receipt_unverified"
                 continue  # Interrupted before stage admission.
@@ -2511,6 +2518,8 @@ class Council:
             coverage.received.add(index)
             coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
             call.update(received=True, task_id=task.task_id)
+        if rotation_end is not None:
+            return "receipt_unverified"  # The first pass ended without a pending rotation.
         if chair["provider"] == previous_provider:
             if (chair.get("task_key") != last_task_key or chair.get("attempts") != stage
                     or chair.get("started") and not started):
@@ -2521,42 +2530,78 @@ class Council:
             return "receipt_unverified"
         return None
 
-    @staticmethod
-    def _chair_rotation_before_stage(directory, summary, sequence, index_only):
+    def _chair_rotation_before_stage(self, directory, summary, coverage, sequence):
         # A full first pass of taskless denials can rotate back to the first
         # provider and reuse its stage-one key without a new dispatch. The
         # caller has already verified the earlier dispatch bindings and tasks.
         calls = summary["synthesis_calls"]
         providers = summary["synthesis_plan"]["providers"]
         reports = summary["round_reports"][str(summary["rounds"])]
-        if (summary.get("chair") is not None or sequence < 2
-                or sequence != len(providers) or len(calls) != sequence + 1
-                or providers != [entry["provider"] for entry in reports]
-                or [call["provider"] for call in calls] != providers + providers[:1]
-                or summary.get("active_synthesis_call") not in (None, sequence)):
-            return False
-        pending = calls[sequence]
-        chair = summary["roles"]["chair"]
-        if (pending["packet"] != 1 or pending.get("index_only") is not index_only
-                or pending.get("retry") is not True or pending.get("received") is not False
-                or pending.get("requested_ids") is None or any(key in pending for key in (
-                    "authorization", "dispatch", "outcome", "task_id", "attempt_id", "receipt_sha256"
-                ))
-                or chair["provider"] != pending["provider"] or chair["status"] != "planned"
-                or chair.get("started") is not False
-                or any(key in chair for key in ("task_key", "task_id", "attempts", "code"))
+        skips = [entry for entry in summary["skipped"] if entry.get("phase") == "synthesis"]
+        if (summary.get("chair") is not None or providers != [entry["provider"] for entry in reports]
+                or [call["provider"] for call in calls[:sequence]] != providers
+                or len(skips) != sequence or len(calls) not in (sequence + 1, sequence + 2)
+                or any(summary.get(key) != value for key, value in coverage.snapshot().items())
                 or any(summary.get(key) is not None for key in ("findings_task_id", "findings_sha256"))
-                or any(summary.get(key) for key in ("finding_decision_history", "synthesis_sources", "synthesis_targets"))
-                or any(directory.glob("chair-receipt-*.md")) or any(directory.glob("findings.md"))):
+                or any(summary.get(key) for key in ("synthesis_sources", "clarifications"))
+                or any(directory.glob("findings.md"))):
             return False
-        return all(
-            call["packet"] == 1 and call.get("index_only") is index_only
-            and call.get("retry") is False and call.get("received") is False
-            and call.get("outcome") == "quota_wait" and "task_id" in call and call["task_id"] is None
-            and "preadmission_quota_denial" in call
-            and not any(key in call for key in ("authorization", "requested_ids", "receipt_sha256", "attempt_id"))
-            for call in calls[:sequence]
-        )
+        packet = coverage.packets[0]
+        for call, skip in zip(calls[:sequence], skips):
+            if (call["packet"] != 1 or call.get("index_only") is not packet.index_only
+                    or call.get("retry") is not False or call.get("received") is not False
+                    or call.get("outcome") != "quota_wait" or "task_id" not in call or call["task_id"] is not None
+                    or any(key in call for key in ("authorization", "requested_ids", "receipt_sha256", "attempt_id"))
+                    or skip.get("provider") != call["provider"] or skip.get("code") != "quota_wait"
+                    or "task_id" not in skip or skip["task_id"] is not None
+                    or skip.get("effective_quota_pool") != call["dispatch"]["pool"]
+                    or any(key in skip for key in ("round", "attempt_id", "error_kind", "replay_blocked_reason",
+                                                  "process_diagnostics"))):
+                return False
+
+        name = providers[0]
+        expected = dict(packet=1, index_only=packet.index_only, provider=name, received=False,
+                        prompt_bytes=self._round_two_prompt_size({"provider": name}, packet.prompt))
+        if calls[sequence] != dict(expected, retry=True, requested_ids=coverage.missing(0)):
+            return False
+        active = summary.get("active_synthesis_call")
+        operator_pending = len(calls) == sequence + 2
+        if operator_pending:
+            # The summary redacts authorization. Only the journal slot can be
+            # recovered from disk. The current invocation must authorize it.
+            expected_operator = redact_data(dict(
+                expected, retry=False, authorization=self._chair_retry_authorization(),
+            ))
+            if active != sequence + 1 or calls[-1] != expected_operator:
+                return False
+        elif active not in (None, sequence):
+            return False
+
+        chair = summary["roles"]["chair"]
+        if (chair.get("started") is not False
+                or any(key in chair for key in ("error_kind", "replay_blocked_reason"))):
+            return False
+        if chair["provider"] == name:
+            return chair["status"] == "planned" and not any(
+                key in chair for key in ("task_key", "task_id", "attempts", "code")
+            )
+        # The automatic caller journals the pending call before replacing the
+        # previous provider's role. Only the last verified denial may be there.
+        if (operator_pending or active != sequence or chair["provider"] != providers[-1]
+                or chair["status"] != "skipped" or chair.get("code") != "quota_wait"
+                or type(chair.get("attempts")) is not int or chair["attempts"] != 1
+                or chair.get("task_key") != calls[sequence - 1]["preadmission_quota_denial"]
+                or "task_id" not in chair or chair["task_id"] is not None):
+            return False
+        original = next(member for member in summary["members"] if member["provider"] == name)
+        if self._profile_changed(self._member(FleetMember(name)), original, require_binding=True):
+            return False
+        summary["roles"]["chair"] = self._copy_plan(original)
+        return True
+
+    @staticmethod
+    def _chair_retry_authorization():
+        return {"kind": "operator_chair_retry", "max_attempts": 1, "scope": _READ.value}
 
     def _commit_chair_coverage(self, directory, summary, coverage, save):
         snapshot = coverage.snapshot()
@@ -2586,6 +2631,12 @@ class Council:
         if summary.get("source_review_contract") is None:
             save(chair_continuation="legacy_source_scope_unverified")
             return
+        calls = summary.setdefault("synthesis_calls", [])
+        receipt_paths = {self._chair_receipt_path(directory, i) for i, call in enumerate(calls)
+                         if call.get("dispatch") and call.get("receipt_sha256")}
+        if any(path not in receipt_paths for path in directory.glob("chair-receipt-*.md")):
+            save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
+            return
         valid = summary.get("synthesis_status") == "valid"
         if valid and not summary.get("unresolved_loss") and summary["status"] in ("completed", "needs_review"):
             save(chair_continuation="completed")
@@ -2598,7 +2649,6 @@ class Council:
         if summary["fix"] and summary["phase"] in ("fix", "audit"):
             save(chair_continuation=summary["phase"] + "_pending")
             return
-        calls = summary.setdefault("synthesis_calls", [])
         existing = summary.get("synthesis_plan")
         if existing is None and calls:
             save(chair_continuation="legacy_receipt_unverified")
@@ -2629,7 +2679,13 @@ class Council:
         save(phase="synthesis", synthesis_plan=plan, synthesis_packets=len(packets),
              synthesis_budget_bytes=_SYNTHESIS_BYTES)
         coverage = _Coverage(rows, packets)
-        hold = self._restore_chair_coverage(directory, summary, coverage, budget, prefix, rows, reports)
+        rotation_end = len(plan["providers"])
+        if (rotation_end < 2 or len(calls) < rotation_end
+                or not all("preadmission_quota_denial" in call for call in calls[:rotation_end])
+                or any(call.get("dispatch") is not None for call in calls[rotation_end:])):
+            rotation_end = None
+        hold = self._restore_chair_coverage(directory, summary, coverage, budget, prefix, rows, reports,
+                                            rotation_end)
         if hold:
             save(chair_continuation=hold, synthesis_status="incomplete", unresolved_loss=True)
             return
@@ -2638,7 +2694,12 @@ class Council:
                       or _digest("\n\n".join(coverage.outputs)) != summary.get("findings_sha256")):
             save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
             return
-        summary.pop("active_synthesis_call", None)
+        if rotation_end is None:
+            summary.pop("active_synthesis_call", None)
+        elif summary["roles"]["chair"] is not member:
+            member = summary["roles"]["chair"]
+            name = member["provider"]
+            self._plan_selection(member, retry=True)
         self._commit_chair_coverage(directory, summary, coverage, save)
         if index is not None:
             if any(call.get("outcome") in ("parse_error", "eligibility_denied")
@@ -2654,10 +2715,15 @@ class Council:
             prompt = self._chair_planned_prompt(coverage, index, requested, budget, prefix, rows, reports)
             call = dict(packet=index + 1, index_only=packet.index_only, provider=name, retry=requested is not None,
                         prompt_bytes=self._round_two_prompt_size(member, prompt), received=False,
-                        authorization={"kind": "operator_chair_retry", "max_attempts": 1, "scope": _READ.value})
+                        authorization=self._chair_retry_authorization())
             if requested is not None:
                 call["requested_ids"] = requested
-            calls.append(call)
+            if rotation_end is not None and len(calls) == rotation_end + 2:
+                # This invocation supplied fresh authorization. Reuse the
+                # verified journal slot that never reached stage admission.
+                calls[-1] = call
+            else:
+                calls.append(call)
             save(active_synthesis_call=len(calls) - 1, chair_continuation="dispatching",
                  status="stopped", synthesis_status="incomplete", unresolved_loss=True)
             response = self._report(summary, session, member, prompt, save, cancel_event, attempt_limit=1)
