@@ -1391,7 +1391,7 @@ class Council:
         ]
 
     @staticmethod
-    def _round_two_dispatch(summary, member, part_id, prompt_digest, part):
+    def _round_two_dispatch(summary, member, part_id, prompt_digest, part, *, frozen_prompt=None):
         dispatch = {
             "part": part_id, "frozen_binding": summary["frozen_binding"],
             "profile_registration": member.get("registration_sha256"),
@@ -1399,8 +1399,10 @@ class Council:
         }
         transfer = summary["round_2_transfer"]
         if transfer["version"] == GROUNDED_EVALUATION_VERSION:
-            frozen = next(entry for entry in transfer["parts"] if entry["id"] == part_id)
-            dispatch.update(plan_version=transfer["version"], frozen_prompt_sha256=frozen["prompt_sha256"],
+            if frozen_prompt is None:
+                frozen = next(entry for entry in transfer["parts"] if entry["id"] == part_id)
+                frozen_prompt = frozen["prompt_sha256"]
+            dispatch.update(plan_version=transfer["version"], frozen_prompt_sha256=frozen_prompt,
                             targets=part.get("retry_targets"), quota_pool=member["effective_quota_pool"],
                             scope=_READ.value)
         return dispatch
@@ -1780,7 +1782,8 @@ class Council:
         if versioned:
             dispatch = receipt["dispatch"]
             task_key = dispatch["task_key"]
-            expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), receipt)
+            expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), receipt,
+                                                frozen_prompt=_digest(packet.prompt))
             if dispatch != dict(expected, task_key=task_key):
                 raise ValueError("A Round 2 response does not match the frozen dispatch.")
         else:
@@ -2118,7 +2121,8 @@ class Council:
         phase = "review" if member["round"] == 1 else "round_2"
         binding = self._stage_task_binding(dict(summary, phase=phase), member, _digest(prompt), sequence)
         if packet is not None and packet.version in SOURCE_EVALUATION_VERSIONS:
-            binding.append(self._round_two_dispatch(summary, member, packet.id, binding[-1], part))
+            binding.append(self._round_two_dispatch(summary, member, packet.id, binding[-1], part,
+                                                    frozen_prompt=_digest(packet.prompt)))
         return "council:" + _digest(json.dumps(binding))
 
     @staticmethod
@@ -2129,6 +2133,91 @@ class Council:
                 and spec.get("base_commit") == (summary["base_commit"] if summary["pinned_checkout"] else None)
                 and all(spec.get(key) == member[key]["planned"] for key in ("model", "effort")))
 
+    def _round_two_journal_sequence(self, summary, member, packet, receipt, keys, *, active=False):
+        stages = member.get("attempts", 0)
+        if active and (not stages or not member.get("task_key")):
+            raise ValueError("The active Round 2 packet has no verifiable dispatch identity.")
+        current = packet.version == GROUNDED_EVALUATION_VERSION
+        sequence = receipt.get("dispatch_sequence", stages if active and not current else None)
+        if ((sequence is not None or current) and (type(sequence) is not int or not 1 <= sequence <= stages)
+                or active and sequence != stages):
+            raise ValueError("The saved Round 2 task identity has changed.")
+        prompt = self._round_two_request(packet, receipt)
+        task_key = member["task_key"] if active else None
+        if packet.version in SOURCE_EVALUATION_VERSIONS:
+            dispatch = receipt.get("dispatch")
+            if not isinstance(dispatch, dict):
+                raise ValueError("The saved Round 2 dispatch binding has changed.")
+            if current and receipt.get("revision", 0) and dispatch.get("targets") != receipt.get("retry_targets"):
+                raise ValueError("The saved Round 2 retry targets have changed.")
+            task_key = dispatch.get("task_key") if not active else task_key
+            expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), receipt,
+                                                frozen_prompt=_digest(packet.prompt))
+            if not isinstance(task_key, str) or dispatch != dict(expected, task_key=task_key):
+                raise ValueError("The saved Round 2 dispatch binding has changed.")
+        elif sequence is None and receipt.get("task_id"):
+            task = self.engine.store.get_task(receipt["task_id"], project_id=self.project.project_id)
+            task_key = task.idempotency_key if task else None
+        if sequence is None and task_key not in keys:
+            raise ValueError("The saved Round 2 dispatch is missing from the quota journal.")
+        # Old receipts without a stage number must identify their dispatch by key or task ID.
+        for index in (sequence,) if sequence is not None else range(1, stages + 1):
+            expected_key = self._review_task_key(summary, member, prompt, index, packet=packet, part=receipt)
+            if (expected_key in keys and (index != stages or expected_key == member.get("task_key"))
+                    and (task_key == expected_key or (task_key is None and sequence is not None))):
+                return index
+        raise ValueError("The saved Round 2 dispatch does not match the quota journal.")
+
+    def _verify_review_retry_journal(self, summary, packets):
+        keys = summary.get("quota_task_keys")
+        members = summary["round_members"]
+        # A denial before admission still records a dispatch, even without a managed task.
+        stages = [member.get("attempts", 0) for roster in members.values() for member in roster]
+        if (not isinstance(keys, list) or any(not isinstance(key, str) or not key for key in keys)
+                or len(set(keys)) != len(keys) or any(type(count) is not int or count < 0 for count in stages)
+                or sum(stages) > len(keys)):
+            raise ValueError("The council review quota journal is incomplete or has duplicate dispatches.")
+        keys = set(keys)
+        prompt = self._round_prompt(None, summary, 1)
+        for member in members["1"]:
+            for sequence in range(1, member.get("attempts", 0) + 1):
+                if self._review_task_key(summary, member, prompt, sequence) not in keys:
+                    raise ValueError("A saved Round 1 dispatch is missing from the quota journal.")
+        for member in members["2"]:
+            active = member.get("active_round_2_part")
+            parts = member["round_2_parts"]
+            if active is not None and active not in parts:
+                raise ValueError("The active Round 2 packet is outside the frozen plan.")
+            if member.get("attempts", 0) and member.get("task_key") not in keys:
+                raise ValueError("The latest Round 2 dispatch is missing from the quota journal.")
+            seen = set()
+            for packet in packets:
+                part = parts[packet.id]
+                if packet.id != active and part == {"delivery": "pending", "evaluation": "pending"}:
+                    if member["status"] == "reported":
+                        raise ValueError("A reported Round 2 packet has no dispatch receipt.")
+                    continue
+                previous = part.get("previous_revisions", [])
+                if not isinstance(previous, list) or (previous and packet.version not in REVISION_EVALUATION_VERSIONS):
+                    raise ValueError("Unexpected Round 2 revision history.")
+                if packet.version in REVISION_EVALUATION_VERSIONS and (
+                    type(part.get("revision", 0)) is not int or part.get("revision", 0) != len(previous)
+                    or any(not isinstance(receipt, dict) or type(receipt.get("revision")) is not int
+                           or receipt["revision"] != index
+                           for index, receipt in enumerate(previous))
+                ):
+                    raise ValueError("The Round 2 revision sequence has changed.")
+                for receipt in (*previous, part):
+                    if packet.version == GROUNDED_EVALUATION_VERSION and (
+                        receipt is not part or part["evaluation"] == "evaluated"
+                    ) and not receipt.get("response_sha256"):
+                        raise ValueError("A contributing Round 2 dispatch has no response receipt.")
+                    sequence = self._round_two_journal_sequence(summary, member, packet, receipt, keys,
+                                                                active=packet.id == active and receipt is part)
+                    if sequence in seen:
+                        raise ValueError("Round 2 packets share a dispatch sequence.")
+                    seen.add(sequence)
+
     def _recover_round_two_part(self, directory, summary, member, packets, save):
         packet = next((packet for packet in packets if packet.id == member["active_round_2_part"]), None)
         if packet is None:
@@ -2138,6 +2227,10 @@ class Council:
         sequence = member.get("attempts")
         if not isinstance(task_key, str) or not task_key or type(sequence) is not int or sequence < 1:
             raise ValueError("The active Round 2 packet has no verifiable dispatch identity.")
+        saved_sequence = part.get("dispatch_sequence", sequence if packet.version != GROUNDED_EVALUATION_VERSION
+                                  else None)
+        if type(saved_sequence) is not int or saved_sequence != sequence:
+            raise ValueError("The saved Round 2 task identity has changed.")
         if packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0):
             states, _, _, _ = self._reconcile_round_two_revisions(directory, summary, member, packet, part,
                                                                 include_current=False)
@@ -2147,9 +2240,7 @@ class Council:
             expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), part)
             if part.get("dispatch") != dict(expected, task_key=task_key):
                 raise ValueError("The saved Round 2 dispatch binding has changed.")
-        if (part.get("dispatch_sequence", sequence) != sequence
-                or self._review_task_key(summary, member, prompt, sequence, packet=packet, part=part)
-                != task_key):
+        if self._review_task_key(summary, member, prompt, sequence, packet=packet, part=part) != task_key:
             raise ValueError("The saved Round 2 task identity has changed.")
         keys = summary.get("quota_task_keys")
         if not isinstance(keys, list) or keys.count(task_key) != 1:
@@ -2334,22 +2425,26 @@ class Council:
     def _retry_members(self, summary, session, directory, save, cancel_event, *, reconcile_only=False):
         counts = {}
         packets = None
+        if not reconcile_only and summary.get("round_2_transfer") is not None:
+            packets = self._prepare_round_two(directory, summary, save)
+            self._verify_review_retry_journal(summary, packets)
         for round_no in ("1", "2"):
             members = summary["round_members"].get(round_no)
             if members is None:
                 continue
             recovered = 0
-            if round_no == "2" and summary.get("round_2_transfer") is not None:
+            if round_no == "2" and packets is None and summary.get("round_2_transfer") is not None:
                 packets = self._prepare_round_two(directory, summary, save)
+            round_packets = packets if round_no == "2" else None
             refusals = {row["provider"] for row in summary["skipped"] if str(row.get("round")) == round_no
                         and ErrorKind.POLICY_REFUSAL.value in (row.get("code"), row.get("error_kind"))}
             pending = []
             for member in members:
-                if packets and member.get("active_round_2_part"):
-                    self._recover_round_two_part(directory, summary, member, packets, save)
+                if round_packets and member.get("active_round_2_part"):
+                    self._recover_round_two_part(directory, summary, member, round_packets, save)
                 elif member["status"] == "running":
                     self._recover_review(summary, member, directory, save)
-                if packets and self._record_round_two(directory, summary, member, packets, save):
+                if round_packets and self._record_round_two(directory, summary, member, round_packets, save):
                     recovered += 1
                 retryable = {"failed", "skipped"}
                 if round_no == "2" or not summary["round_1_snapshot"]:
@@ -2377,9 +2472,9 @@ class Council:
                 pending.append(member)
             if pending:
                 if self._review_round(directory, summary, session, int(round_no), pending, save, cancel_event,
-                                      retry=True, packets=packets) is None:
+                                      retry=True, packets=round_packets) is None:
                     pending.clear()
-            elif packets:
+            elif round_packets:
                 save(round_2_complete=self._round_two_complete(summary))
             counts[round_no] = len(pending) + recovered
             if (round_no == "1" and not reconcile_only and summary.get("source_review_contract")
@@ -2413,6 +2508,7 @@ class Council:
                     raise ValueError(f"Cannot retry held member {selector}: {code}.")
 
         packets = self._prepare_round_two(directory, summary, save)
+        self._verify_review_retry_journal(summary, packets)
         parts = member["round_2_parts"]
         missing = {key for key, part in parts.items() if part.get("evaluation") == "missing"}
         if not missing or (part_id is not None and part_id not in missing):
