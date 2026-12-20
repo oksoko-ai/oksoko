@@ -11,8 +11,10 @@ import stat
 import sys
 import tomllib
 from collections import deque
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
@@ -115,6 +117,34 @@ _MAX_SYMLINK_HOPS = 40
 _IDENTITY_HOME_PATHS = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
 _XDG_PATHS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
 
+# SHA-256 pins for the official x86_64-unknown-linux-musl release archives.
+_CODEX_PACKAGE_HASHES = {
+    "0.172.0": {
+        "bin/codex": "ad83b94c093f0cdd8176a6bc8005a461bdf23a759863e157d40f562b8a9d664d",
+        "bin/codex-code-mode-host": "1800682c85429ff546b23a1aa96b5c1405fe74ac6743690d89d6dc5cfaf3b4f1",
+        "bin/codex-exec-server": "383f0c64d40aabc88868e11e67c1d09f65234a47aea019bd3043c1b0bda868a3",
+        "codex-path/rg": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849",
+        "codex-resources/bwrap": "512b7d47b27de10e13e86525a03d43c1a85422021b013bb15dc6384ae51f6425",
+    },
+    "0.179.0": {
+        "bin/codex": "edfc602904a8b44824d8741ee1c38574ba880734157e17181de72aa56deac316",
+        "bin/codex-code-mode-host": "f7d8d2508f4c757b712ba736579b95d3249b602245136760cd95770cd21d9fec",
+        "bin/codex-exec-server": "6f982d8be9d5d8b5a41901f3ffdd071582d707bc0ceecbf60da73791dce6fb51",
+        "codex-path/rg": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+        "codex-resources/bwrap": "91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
+    },
+}
+_CODEX_PACKAGE_SIZE_LIMITS = {
+    "bin/codex": 512 << 20,
+    "bin/codex-code-mode-host": 128 << 20,
+    "bin/codex-exec-server": 128 << 20,
+    "codex-path/rg": 16 << 20,
+    "codex-resources/bwrap": 4 << 20,
+}
+_CODEX_PACKAGE_CACHE: dict[tuple[int, ...], str] = {}
+_CODEX_PACKAGE_CACHE_LOCK = Lock()
+_CODEX_PACKAGE_CACHE_LIMIT = 32
+
 
 def has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
     if not marker.exists():
@@ -133,6 +163,10 @@ def _stamp(path: Path, *, identity_only: bool = False) -> tuple[int, ...] | None
         info = path.lstat()
     except FileNotFoundError:
         return None
+    return _stat_stamp(info, identity_only=identity_only)
+
+
+def _stat_stamp(info: os.stat_result, *, identity_only: bool = False) -> tuple[int, ...]:
     identity = (info.st_dev, info.st_ino, info.st_mode)
     return identity if identity_only else (*identity, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
@@ -167,12 +201,12 @@ def unique_provider_json(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return settings
 
 
-def _read_regular_bytes(path: Path, *, limit: int = _CONFIG_LIMIT) -> bytes:
+def _read_regular_bytes(path: Path, *, limit: int = _CONFIG_LIMIT, dir_fd: int | None = None) -> bytes:
     if os.name == "nt":
         private = path.name.casefold() not in {"config.toml", "settings.json", ".mcp.json"}
         fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True, private=private)
     else:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     with os.fdopen(fd, "rb") as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode):
@@ -183,14 +217,121 @@ def _read_regular_bytes(path: Path, *, limit: int = _CONFIG_LIMIT) -> bytes:
     return data
 
 
-def _read_settings(path: Path) -> dict[str, Any]:
-    data = _read_regular_bytes(path, limit=_CONFIG_LIMIT)
+def _read_settings(path: Path, *, dir_fd: int | None = None) -> dict[str, Any]:
+    data = _read_regular_bytes(path, limit=_CONFIG_LIMIT, dir_fd=dir_fd)
     if path.suffix == ".toml":
         return tomllib.loads(data.decode("utf-8"))
     value = json.loads(data, object_pairs_hook=unique_provider_json)
     if not isinstance(value, dict):
         raise ValueError("Provider settings are not an object")
     return value
+
+
+def _open_package_directory(stack: ExitStack, name: str, *, dir_fd: int | None = None) -> int:
+    fd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    stack.callback(os.close, fd)
+    return fd
+
+
+def _verify_codex_package_member(dir_fd: int, name: str, member: str, expected: str) -> tuple[int, ...]:
+    def current_stamp() -> tuple[int, ...]:
+        return _stat_stamp(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+
+    try:
+        tag = current_stamp()
+        if (not stat.S_ISREG(tag[2]) or tag[3] > _CODEX_PACKAGE_SIZE_LIMITS[member]
+                or not os.access(name, os.X_OK, dir_fd=dir_fd, follow_symlinks=False)):
+            raise ValueError("Invalid executable")
+        with _CODEX_PACKAGE_CACHE_LOCK:
+            digest = _CODEX_PACKAGE_CACHE.get(tag)
+        if digest is None:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+            with os.fdopen(fd, "rb") as stream:
+                if _stat_stamp(os.fstat(fd)) != tag:
+                    raise ValueError("Executable changed before reading")
+                hasher = hashlib.sha256()
+                remaining = tag[3]
+                while remaining:
+                    chunk = stream.read(min(remaining, 1 << 20))
+                    if not chunk:
+                        raise ValueError("Executable truncated while reading")
+                    hasher.update(chunk)
+                    remaining -= len(chunk)
+                if _stat_stamp(os.fstat(fd)) != tag:
+                    raise ValueError("Executable changed while reading")
+                digest = hasher.hexdigest()
+        if current_stamp() != tag or digest != expected:
+            raise ValueError("Executable identity mismatch")
+        with _CODEX_PACKAGE_CACHE_LOCK:
+            if tag not in _CODEX_PACKAGE_CACHE:
+                if len(_CODEX_PACKAGE_CACHE) >= _CODEX_PACKAGE_CACHE_LIMIT:
+                    del _CODEX_PACKAGE_CACHE[next(iter(_CODEX_PACKAGE_CACHE))]
+                _CODEX_PACKAGE_CACHE[tag] = digest
+        return tag
+    except (OSError, ValueError) as exc:
+        raise ProviderContextError(f"Codex standalone package cannot verify {member}") from exc
+
+
+def _inspect_codex_package(entry: Path, resolved: Path, files, directories, account_files) -> None:
+    root = entry.parent.parent
+    marker = root / "codex-package.json"
+    marker_tag = _stamp(marker)
+    if marker_tag is None or not stat.S_ISREG(marker_tag[2]):
+        return
+
+    with ExitStack() as stack:
+        # Walk from the filesystem root with no-follow opens, including package subdirectories.
+        root_fd = _open_package_directory(stack, root.anchor)
+        for component in root.parts[1:]:
+            root_fd = _open_package_directory(stack, component, dir_fd=root_fd)
+        try:
+            manifest = _read_settings(Path(marker.name), dir_fd=root_fd)
+        except (OSError, ValueError, RecursionError):
+            manifest = {}
+        if _stamp(marker) != marker_tag:
+            raise ProviderContextError("Codex standalone package manifest changed before launch")
+        layout = manifest.get("layoutVersion")
+        version = manifest.get("version")
+        if (type(layout) is not int or layout != 1 or manifest.get("variant") != "codex"
+                or not isinstance(version, str) or version not in _CODEX_PACKAGE_HASHES):
+            return
+
+        expected_paths = manifest.get("entrypoint") == "bin/codex" and (
+            manifest.get("execServer") == "bin/codex-exec-server"
+        )
+        if manifest.get("target") == "x86_64-unknown-linux-musl":
+            if (not expected_paths or manifest.get("resourcesDir") != "codex-resources"
+                    or manifest.get("pathDir") != "codex-path"):
+                raise ProviderContextError("Codex standalone package has unexpected manifest paths")
+            if entry != resolved:
+                raise ProviderContextError("Codex standalone package requires a regular bin/codex")
+            subdirs: dict[str, int] = {}
+            for member, expected in _CODEX_PACKAGE_HASHES[version].items():
+                parent, name = member.split("/")
+                if parent not in subdirs:
+                    try:
+                        fd = _open_package_directory(stack, parent, dir_fd=root_fd)
+                    except OSError as exc:
+                        raise ProviderContextError(f"Codex standalone package cannot verify {member}") from exc
+                    subdirs[parent] = fd
+                    tag = _stat_stamp(os.fstat(fd), identity_only=True)
+                    if directories.setdefault(root / parent, tag) != tag:
+                        raise ProviderContextError(f"Codex standalone package directory changed before launch: {parent}")
+                tag = _verify_codex_package_member(subdirs[parent], name, member, expected)
+                if files.setdefault(root / member, tag) != tag:
+                    raise ProviderContextError(f"Codex standalone package member changed before launch: {member}")
+                account_files[str(root / member)] = tag
+        elif entry == resolved and expected_paths:
+            helper = entry.with_name("codex-code-mode-host")
+            tag = _stamp(helper)
+            if tag is None or not stat.S_ISREG(tag[2]) or not os.access(helper, os.X_OK):
+                raise ProviderContextError(
+                    "Codex standalone package requires an executable regular bin/codex-code-mode-host"
+                )
+            files[helper] = account_files[str(helper)] = tag
+        else:
+            return
+        files[marker] = account_files[str(marker)] = marker_tag
 
 
 def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
@@ -998,7 +1139,7 @@ class NativeContext:
                 invoked = resolve_chain(raw_path.parent, executable=False) / raw_path.name
                 return invoked, resolve_chain(invoked, executable=True)
 
-            invoked_binary, _ = watch_executable_chain(Path(binary), pin_account=True)
+            invoked_binary, resolved_binary = watch_executable_chain(Path(binary), pin_account=True)
             binary_str = str(invoked_binary)
 
             def watch_statusline(path: Path) -> tuple[Path, Path]:
@@ -1125,6 +1266,14 @@ class NativeContext:
                     provider, cwd, home=home, project_root=resolved_project_root, record=files.__setitem__,
                 )
             elif provider == "codex":
+                if get_platform().os_family == "linux":
+                    # Include package entrypoints replaced by a symlink while allowing external aliases.
+                    entries = dict.fromkeys((
+                        *symlinks, *(path / "codex" for path in symlinks if path.name == "bin"), resolved_binary,
+                    ))
+                    for entry in entries:
+                        if entry.name == "codex" and entry.parent.name == "bin":
+                            _inspect_codex_package(entry, resolved_binary, files, directories, account_files)
                 default_root = (home / ".codex").resolve(strict=False)
                 user_root = Path(launch_env.get("CODEX_HOME", default_root))
                 isolated_user_root = "CODEX_HOME" in launch_env and user_root != default_root

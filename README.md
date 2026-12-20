@@ -25,7 +25,7 @@ For guided setup, ask “Read [AI_INSTALL.md](AI_INSTALL.md), inspect my system 
 
 ## Prerequisites, Official Releases, and Platforms
 
-- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout is the local `v0.7.11` maintenance candidate ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.7.12` maintenance changes ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
 - **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
 - **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
@@ -85,9 +85,9 @@ oksoko run --scope read_only --agent codex "Review the retry logic in src/"
 
 To switch directors, preview `oksoko handover --plan`. If Claude is eligible and you want to transfer control, run `oksoko handover --to claude`. Check `oksoko status` and the [checkpoint](docs/USAGE.md#4-monitoring-handover--queue-control) before using `oksoko resume`.
 
-### 4. Two eligible council members
+### 4. Council review with two eligible members
 
-Check that both accounts are allowed, pass billing and quota checks and support the selected effort. This example launches real reviews and synthesis. Substitute the returned ID in the following queries.
+This example selects two profiles explicitly. By default, a council considers all project-allowed profiles. Check that both accounts are allowed, pass billing and quota checks and support the selected effort. This example launches real reviews and synthesis. Substitute the returned ID in the following queries.
 
 ```bash
 oksoko council run "Review retry logic" --members codex@default:high,claude@default:high --rounds 2

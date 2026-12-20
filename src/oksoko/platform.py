@@ -623,6 +623,10 @@ class PosixPlatformAdapter(PlatformAdapter):
         fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
 
     def lock_directory(self, fd: int, *, exclusive: bool, blocking: bool = True) -> None:
+        self.lock_file_descriptor(fd, exclusive=exclusive, blocking=blocking)
+
+    def lock_file_descriptor(self, fd: int, *, exclusive: bool, blocking: bool = True) -> None:
+        """Acquire an advisory lock on an open POSIX file descriptor."""
         import fcntl
 
         flags = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH

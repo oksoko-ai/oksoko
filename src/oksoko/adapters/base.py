@@ -812,6 +812,7 @@ class BaseAdapter(ABC):
     uses_native_context: bool = False
     uses_live_model_catalog: bool = False
     supports_progress_timeout: bool = False
+    supports_source_read_receipt: bool = False
     startup_stderr_banner: str | None = None
     managed_execution_block: str | None = None
     explicit_dispatch_only: bool = False

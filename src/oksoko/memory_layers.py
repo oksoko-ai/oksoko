@@ -7,15 +7,19 @@ import os
 import re
 import sqlite3
 import stat
+import time
 import unicodedata
+from _thread import LockType
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
+from threading import Lock
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from weakref import WeakValueDictionary
 
 from oksoko.memory import MemoryConflictError
 from oksoko.models import utc_now_iso
-from oksoko.platform import WindowsPlatform, get_platform
+from oksoko.platform import LinuxPlatformAdapter, WindowsPlatform, get_platform
 from oksoko.security import SecurityError, redact_data
 
 MEMORY_LAYERS = ("personal", "workspace", "conversation", "operational")
@@ -75,6 +79,107 @@ CREATE TABLE IF NOT EXISTS decision_relations (
 """
 _WORD = re.compile(r"[^\W_]+")
 _FTS_OPERATOR = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b")
+_memory_write_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+_memory_write_locks_guard = Lock()
+_memory_writer_fds: set[int] = set()
+_WRITER_LOCK_TIMEOUT = 5.0
+
+
+def _reset_memory_write_locks() -> None:
+    # Close only the child's copies of the flock descriptors.
+    global _memory_write_locks, _memory_write_locks_guard
+    for fd in _memory_writer_fds:
+        os.close(fd)
+    _memory_writer_fds.clear()
+    _memory_write_locks = WeakValueDictionary()
+    _memory_write_locks_guard = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=lambda: _memory_write_locks_guard.acquire(),
+        after_in_parent=lambda: _memory_write_locks_guard.release(),
+        after_in_child=_reset_memory_write_locks,
+    )
+
+
+def _memory_write_lock(path: Path) -> LockType:
+    try:
+        key = os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError) as exc:
+        raise SecurityError("Cannot open the private memory database safely") from exc
+    with _memory_write_locks_guard:
+        lock = _memory_write_locks.get(key)
+        if lock is None:
+            lock = _memory_write_locks[key] = Lock()
+        # Owners and waiters keep the lock alive for the duration of their write.
+        return lock
+
+
+def _open_writer_lock(path: Path, platform: LinuxPlatformAdapter) -> int:
+    # Pin the directory while creating the lock file. The data directory may
+    # have aliases, but must be owned by the caller and protected from writes.
+    directory_fd = platform.open_directory(path.parent, nofollow=False)
+    try:
+        info = os.fstat(directory_fd)
+        if info.st_mode & 0o022 or not platform.verify_owned_path(path.parent, info):
+            raise SecurityError("Unsafe private memory writer lock directory")
+        return platform.open_nofollow(path.name, os.O_CREAT | os.O_RDWR,
+                                      dir_fd=directory_fd, nonblocking=True)
+    finally:
+        os.close(directory_fd)
+
+
+@contextmanager
+def _locked_writer_file(path: Path, platform: LinuxPlatformAdapter, deadline: float) -> Iterator[None]:
+    pid = os.getpid()
+    with _memory_write_locks_guard:
+        try:
+            fd = _open_writer_lock(path, platform)
+        except (OSError, ValueError) as exc:
+            raise SecurityError("Cannot open the private memory writer lock safely") from exc
+        _memory_writer_fds.add(fd)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.verify_private_path(path, info, 0o600)):
+            raise SecurityError("Unsafe private memory writer lock")
+        while True:
+            try:
+                platform.lock_file_descriptor(fd, exclusive=True, blocking=False)
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise sqlite3.OperationalError("database is locked (private memory writer lock)") from None
+                time.sleep(min(0.002, remaining))
+        try:
+            current = path.stat(follow_symlinks=False)
+        except OSError as exc:
+            raise SecurityError("Private memory writer lock path changed") from exc
+        if (not os.path.samestat(info, current) or current.st_nlink != 1
+                or not platform.verify_private_path(path, current, 0o600)):
+            raise SecurityError("Private memory writer lock path changed")
+        yield
+    finally:
+        if os.getpid() == pid:
+            with _memory_write_locks_guard:
+                _memory_writer_fds.remove(fd)
+                os.close(fd)
+
+
+@contextmanager
+def _memory_process_lock(database: Path, platform: LinuxPlatformAdapter) -> Iterator[None]:
+    # Let a waiter reserve the next turn while a write is in progress. A
+    # writer finishing a transaction then has to queue behind that waiter.
+    # Leave both files in place so all processes continue to lock the same inodes.
+    admission = database.with_name(database.name + ".writer-queue")
+    writer = database.with_name(database.name + ".writer-lock")
+    deadline = time.monotonic() + _WRITER_LOCK_TIMEOUT
+    with ExitStack() as stack:
+        with _locked_writer_file(admission, platform, deadline):
+            stack.enter_context(_locked_writer_file(writer, platform, deadline))
+        yield
 
 
 def redact_memory_value(key: str, value: str) -> str:
@@ -269,6 +374,14 @@ class PrivateMemoryStore:
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
         if write and self.read_only:
             raise SecurityError("Private memory is read-only")
+        with _memory_write_lock(self.path) if write else nullcontext():
+            platform = get_platform()
+            process_lock = (_memory_process_lock(self.path, platform)
+                            if write and isinstance(platform, LinuxPlatformAdapter) else nullcontext())
+            with process_lock:
+                yield from self._database_connection(write=write)
+
+    def _database_connection(self, *, write: bool) -> Iterator[sqlite3.Connection | None]:
         platform = get_platform()
         flags = os.O_CREAT | os.O_RDWR if write else os.O_RDONLY
         try:

@@ -2,6 +2,17 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.7.12]
+
+Maintenance update. Existing v0.7.11 databases retain schema 9. See [v0.7.12 verification scope](KNOWN_LIMITATIONS.md#v0712-verification-scope) for evidence and platform limits.
+
+- Validate declared Round 1 sources and roster receipt support before member dispatch. Bind source reviews to observed reads in the same pinned worker attempt.
+- Anchor Round 2 observations in exact source quotes. Version 7 retries identify open and preserved sources and retain verified coverage through malformed or missing replies. Explicit conflicts require owner review. Existing frozen protocols retain their original interpretation.
+- Recheck independent reviewer quorum and policy holds on retry. Bind persisted source evidence to durable worker attempts and reject contradictory replay records. Exclude messages after Codex turn completion from read evidence.
+- Reconcile interrupted chair dispatches and quota-driven rotation against durable attempts, pre-admission denials and packet coverage. Preserve contradictory records for operator review. A separately authorized, bounded read-only continuation preserves verified packet coverage.
+- Validate the bundled tool host and check pinned SHA-256 hashes of five executables and helpers in recognized standalone Linux Codex packages before launch.
+- Serialize private-memory SQLite writes per database within a process and across cooperating Linux processes with bounded advisory file-lock acquisition.
+
 ## [0.7.11]
 
 Local maintenance candidate. Existing v0.7.10 databases use schema 9.

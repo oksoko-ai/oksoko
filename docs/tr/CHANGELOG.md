@@ -4,6 +4,10 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.7.12]
+
+Yerel bakım adayı. [Sürüm notları](../../CHANGELOG.md#0712).
+
 ## [0.7.11]
 
 Yerel bakım adayı. v0.7.10 veritabanları şema 9 kullanır.

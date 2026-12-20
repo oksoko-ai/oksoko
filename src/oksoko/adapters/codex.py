@@ -47,6 +47,7 @@ from oksoko.models import (
 )
 from oksoko.platform import get_platform
 from oksoko.proof import recorded_command
+from oksoko.council_sources import SourceRead, observed_source_read
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
     JsonTerminalOutput, ProcessProgress, ProcessResult, build_sanitized_env,
@@ -458,9 +459,12 @@ class CodexTurnEvidence:
         self.session_id: str | None = None
         self.usage_tokens: int | None = None
         self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
+        self._source_reads: deque[SourceRead] = deque(maxlen=48)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
+        self._empty_final_message = False
+        self._post_terminal_message = False
         self._progress_items: set[bytes] = set()
         self._turn_failed = False
         # Safe key paths only (never values): the first protected duplicate and tolerated ones.
@@ -530,9 +534,14 @@ class CodexTurnEvidence:
             self.session_id = session
         if kind == "item.completed":
             item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
-                text = item["text"].encode("utf-8", errors="replace")
-                if text:
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                if self.completed or self._turn_failed:
+                    self._post_terminal_message = True
+                    return
+                message = item.get("text")
+                self._empty_final_message = not isinstance(message, str) or not message.strip()
+                if isinstance(message, str) and message:
+                    text = message.encode("utf-8", errors="replace")
                     self._messages.append(text)
                     self._message_bytes += len(text)
                     while self._message_bytes > MAX_RECORD_BYTES or len(self._messages) > 64:
@@ -542,6 +551,11 @@ class CodexTurnEvidence:
                 command = recorded_command(item.get("command"), item.get("exit_code"))
                 if command and item.get("status") in ("completed", "failed"):
                     self._check_commands.append(command)
+                if not self.completed and not self._turn_failed:
+                    read = observed_source_read(item.get("command"), item.get("aggregated_output"),
+                                                item.get("status"), item.get("exit_code"))
+                    if read and read not in self._source_reads:
+                        self._source_reads.append(read)
             if not self.completed and not self._turn_failed and isinstance(item, dict):
                 return self._item_progress(item)
         elif kind == "turn.completed":
@@ -643,6 +657,8 @@ class CodexTurnEvidence:
         ok, _ = self.result()
         if self.usage_tokens is not None:
             metadata["usage_tokens"] = self.usage_tokens
+        if self._source_reads and ok:
+            metadata["source_reads"] = tuple(self._source_reads)
         if self._check_commands and ok:
             metadata["check_commands"] = list(self._check_commands)
         if not ok and self.invalid_reason is not None:
@@ -652,13 +668,18 @@ class CodexTurnEvidence:
         if self.tolerated_duplicate_key_count:
             metadata["tolerated_duplicate_keys"] = [dict(entry) for entry in self.tolerated_duplicate_keys]
             metadata["tolerated_duplicate_key_count"] = self.tolerated_duplicate_key_count
-        if self._messages:
+        if self._messages and not self._empty_final_message:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
+        if self._empty_final_message:
+            metadata["empty_final_message"] = True
+        if self._post_terminal_message:
+            metadata["post_terminal_message"] = True
         return JsonTerminalOutput(text, self.session_id, metadata)
 
 
 class CodexAdapter(BaseAdapter):
+    supports_source_read_receipt = True
     accepts_image_input = True
     name = "codex"
     binary_name = "codex"
@@ -966,7 +987,10 @@ class CodexAdapter(BaseAdapter):
         if isinstance(tolerated := summary.metadata.get("tolerated_duplicate_keys"), list) and tolerated:
             metadata["tolerated_duplicate_keys"] = tolerated
             metadata["tolerated_duplicate_key_count"] = summary.metadata.get("tolerated_duplicate_key_count")
-        output_text = summary.text or proc.stdout.strip()
+        output_text = summary.text
+        # The raw transcript can contain an agent message discarded at the turn boundary.
+        if not output_text and not summary.metadata.get("post_terminal_message"):
+            output_text = proc.stdout.strip()
         stderr_fallback = terminal_error is not None and not terminal_error.strip()
         primary = proc.stderr if stderr_fallback else terminal_error
         retry_after = None
@@ -978,7 +1002,12 @@ class CodexAdapter(BaseAdapter):
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
         if ok and (checks := summary.metadata.get("check_commands")):
             metadata["check_commands"] = checks
-        if isinstance(message := summary.metadata.get("final_message"), str) and message:
+        if ok and (source_reads := summary.metadata.get("source_reads")):
+            metadata["source_reads"] = source_reads
+        message = summary.metadata.get("final_message")
+        if ok and (not message or summary.metadata.get("empty_final_message")):
+            metadata["missing_final_message"] = True
+        if isinstance(message, str) and message:
             if ok:
                 metadata["final_message"] = message
             elif err_kind in (ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):

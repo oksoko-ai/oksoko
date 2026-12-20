@@ -134,7 +134,7 @@ from oksoko.quota import (
     history_quota_pool,
     stale_codex_seat_peers,
 )
-from oksoko.runner import ProcessRunner, capture_process_evidence, capture_terminal_report
+from oksoko.runner import OUTPUT_TRUNCATION_MARKER, ProcessRunner, capture_process_evidence, capture_terminal_report
 from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS,
     REDACTION_PREFIX,
@@ -233,6 +233,14 @@ def _worker_test_report(result: RunResult) -> str:
 def _conversation_attempt_output(result: RunResult) -> str | None:
     text = result.raw_metadata.get("final_message" if result.ok else "partial_message")
     return text if isinstance(text, str) else None
+
+
+def _council_worker_output(result: RunResult) -> str:
+    if OUTPUT_TRUNCATION_MARKER.strip() in result.output_text:
+        return OUTPUT_TRUNCATION_MARKER
+    if result.raw_metadata.get("missing_final_message"):
+        return ""
+    return redact_secrets(_conversation_attempt_output(result) or result.output_text)
 
 
 def _quota_after_result(result: RunResult) -> bool:
@@ -4245,6 +4253,15 @@ class OksokoEngine:
                 self._release_after_failure(session.session_id, status=status.value)
             self.store.finish_external_job(job_id=job_id, status=status, result=output, message=message)
 
+    def _cached_council_worker_output(self, task_id: str) -> str | None:
+        attempts = self.store.list_attempts(task_id)
+        if not attempts or not attempts[-1]["completion_verified"]:
+            return None
+        output = attempts[-1]["output_summary"]
+        if output and "[truncated by Oksoko:" in output:
+            return OUTPUT_TRUNCATION_MARKER
+        return output
+
     def delegate_subtask(
         self,
         *,
@@ -4298,6 +4315,7 @@ class OksokoEngine:
                 raise PolicyViolationError("Invalid council registration binding")
             self._require_registration(spec.provider, _council_registration)
         council_write = _council_stage and spec.permission_scope == PermissionScope.WORKSPACE_WRITE
+        council_read = _council_stage and spec.permission_scope == PermissionScope.READ_ONLY
         if council_write:
             if not _council_base_commit:
                 raise PolicyViolationError(translate("en", "council.git"))
@@ -4390,13 +4408,15 @@ class OksokoEngine:
                         raise CachedDeliveryError(existing_w.task_id, "completion")
                     self._verify_cached_delivery(existing_w)
                     self._retry_worktree_cleanup(existing_w)
+                output = (self._cached_council_worker_output(existing_w.task_id) if council_read
+                          else redact_secrets(existing_w.result_summary or ""))
                 return {
                     "task_id": existing_w.task_id,
                     "provider": existing_w.assigned_provider,
                     "director_unchanged": parent_session.provider,
                     "status": existing_w.status.value,
                     "mandatory": existing_w.mandatory,
-                    "output": redact_secrets(existing_w.result_summary or ""),
+                    "output": output or "",
                     "error_kind": existing_w.error_kind.value,
                     "error_message": existing_w.error_message,
                     "worktree_diff": "",
@@ -4710,6 +4730,14 @@ class OksokoEngine:
                 review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 if _council_evidence is not None:
                     _council_evidence["result"] = res
+                    if (_council_base_commit and worktree_handle
+                            and worktree_handle.base_ref == _council_base_commit
+                            and req.permission_scope == PermissionScope.READ_ONLY
+                            and working_dir == worktree_handle.effective_working_dir):
+                        _council_evidence["source_context"] = {
+                            "project_id": project.project_id, "base_commit": _council_base_commit,
+                            "task_id": task_rec.task_id, "attempt_id": att_id, "scope": req.permission_scope.value,
+                        }
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True
                 quota_denied = res.error_kind == ErrorKind.QUOTA_EXHAUSTED
                 quota_after_result = _quota_after_result(res)
@@ -4732,6 +4760,11 @@ class OksokoEngine:
                 final = res.raw_metadata.get("final_message")
                 panel_output = (_conversation_attempt_output(res)
                                 if self.paths.is_conversation_workspace(project_root) else None)
+                if council_read and res.ok:
+                    # Journal the report before completing the task so recovery can use the same answer.
+                    panel_output = _council_worker_output(res)
+                    res = replace(res, output_text=panel_output)
+                    final = panel_output
                 launched = self.store.record_attempt_finish(
                     att_id,
                     status=("not_started" if denied_before_launch else "succeeded" if res.ok else
