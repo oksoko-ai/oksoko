@@ -2518,8 +2518,6 @@ class Council:
             coverage.received.add(index)
             coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
             call.update(received=True, task_id=task.task_id)
-        if rotation_end is not None:
-            return "receipt_unverified"  # The first pass ended without a pending rotation.
         if chair["provider"] == previous_provider:
             if (chair.get("task_key") != last_task_key or chair.get("attempts") != stage
                     or chair.get("started") and not started):
@@ -2530,27 +2528,29 @@ class Council:
             return "receipt_unverified"
         return None
 
-    def _chair_rotation_before_stage(self, directory, summary, coverage, sequence):
-        # A full first pass of taskless denials can rotate back to the first
-        # provider and reuse its stage-one key without a new dispatch. The
-        # caller has already verified the earlier dispatch bindings and tasks.
+    def _chair_denial_prefix(self, directory, summary, coverage, sequence, *, rotating):
+        # The caller has already verified these dispatch bindings and tasks.
         calls = summary["synthesis_calls"]
         providers = summary["synthesis_plan"]["providers"]
         reports = summary["round_reports"][str(summary["rounds"])]
         skips = [entry for entry in summary["skipped"] if entry.get("phase") == "synthesis"]
-        if (summary.get("chair") is not None or providers != [entry["provider"] for entry in reports]
+        if (summary.get("chair") is not None or summary.get("synthesis_status") == "valid"
+                or providers != [entry["provider"] for entry in reports]
                 or [call["provider"] for call in calls[:sequence]] != providers
-                or len(skips) != sequence or len(calls) not in (sequence + 1, sequence + 2)
+                or len(skips) != sequence
                 or any(summary.get(key) != value for key, value in coverage.snapshot().items())
                 or any(summary.get(key) is not None for key in ("findings_task_id", "findings_sha256"))
                 or any(summary.get(key) for key in ("synthesis_sources", "clarifications"))
                 or any(directory.glob("findings.md"))):
             return False
         packet = coverage.packets[0]
-        for call, skip in zip(calls[:sequence], skips):
+        for index, (call, skip) in enumerate(zip(calls[:sequence], skips)):
+            finalized = call.get("outcome") == "quota_wait" and "task_id" in call and call["task_id"] is None
+            # The skip is saved before the automatic caller records the outcome.
+            recording = not rotating and index == sequence - 1 and not ("outcome" in call or "task_id" in call)
             if (call["packet"] != 1 or call.get("index_only") is not packet.index_only
                     or call.get("retry") is not False or call.get("received") is not False
-                    or call.get("outcome") != "quota_wait" or "task_id" not in call or call["task_id"] is not None
+                    or not (finalized or recording)
                     or any(key in call for key in ("authorization", "requested_ids", "receipt_sha256", "attempt_id"))
                     or skip.get("provider") != call["provider"] or skip.get("code") != "quota_wait"
                     or "task_id" not in skip or skip["task_id"] is not None
@@ -2558,7 +2558,33 @@ class Council:
                     or any(key in skip for key in ("round", "attempt_id", "error_kind", "replay_blocked_reason",
                                                   "process_diagnostics"))):
                 return False
+        if rotating:
+            return True
+        active = summary.get("active_synthesis_call")
+        return (self._chair_last_denial_role(summary, sequence)
+                and (active is None or active == len(calls) - 1 and (len(calls) > sequence or recording)))
 
+    @staticmethod
+    def _chair_last_denial_role(summary, sequence):
+        chair = summary["roles"]["chair"]
+        denial = summary["synthesis_calls"][sequence - 1]
+        return (chair["provider"] == denial["provider"]
+                and chair.get("started") is False
+                and chair["status"] == "skipped" and chair.get("code") == "quota_wait"
+                and type(chair.get("attempts")) is int and chair["attempts"] == 1
+                and chair.get("task_key") == denial["preadmission_quota_denial"]
+                and "task_id" in chair and chair["task_id"] is None
+                and not any(key in chair for key in ("error_kind", "replay_blocked_reason")))
+
+    def _chair_rotation_before_stage(self, directory, summary, coverage, sequence):
+        # A full first pass of taskless denials can rotate back to the first
+        # provider and reuse its stage-one key without a new dispatch.
+        calls = summary["synthesis_calls"]
+        providers = summary["synthesis_plan"]["providers"]
+        if (len(calls) not in (sequence + 1, sequence + 2)
+                or not self._chair_denial_prefix(directory, summary, coverage, sequence, rotating=True)):
+            return False
+        packet = coverage.packets[0]
         name = providers[0]
         expected = dict(packet=1, index_only=packet.index_only, provider=name, received=False,
                         prompt_bytes=self._round_two_prompt_size({"provider": name}, packet.prompt))
@@ -2587,11 +2613,7 @@ class Council:
             )
         # The automatic caller journals the pending call before replacing the
         # previous provider's role. Only the last verified denial may be there.
-        if (operator_pending or active != sequence or chair["provider"] != providers[-1]
-                or chair["status"] != "skipped" or chair.get("code") != "quota_wait"
-                or type(chair.get("attempts")) is not int or chair["attempts"] != 1
-                or chair.get("task_key") != calls[sequence - 1]["preadmission_quota_denial"]
-                or "task_id" not in chair or chair["task_id"] is not None):
+        if operator_pending or active != sequence or not self._chair_last_denial_role(summary, sequence):
             return False
         original = next(member for member in summary["members"] if member["provider"] == name)
         if self._profile_changed(self._member(FleetMember(name)), original, require_binding=True):
@@ -2679,20 +2701,39 @@ class Council:
         save(phase="synthesis", synthesis_plan=plan, synthesis_packets=len(packets),
              synthesis_budget_bytes=_SYNTHESIS_BYTES)
         coverage = _Coverage(rows, packets)
-        rotation_end = len(plan["providers"])
-        if (rotation_end < 2 or len(calls) < rotation_end
-                or not all("preadmission_quota_denial" in call for call in calls[:rotation_end])
-                or any(call.get("dispatch") is not None for call in calls[rotation_end:])):
-            rotation_end = None
+        denial_end = len(plan["providers"])
+        rotation_end = None
+        if (denial_end < 2 or len(calls) < denial_end
+                or not all("preadmission_quota_denial" in call for call in calls[:denial_end])
+                or any(call.get("dispatch") is not None for call in calls[denial_end:])):
+            denial_end = None
+        elif pending := calls[denial_end:]:
+            # Older versions could journal an operator retry for the last
+            # denied provider before any automatic rotation was journaled.
+            last = plan["providers"][-1]
+            packet = packets[0]
+            operator = redact_data(dict(packet=1, index_only=packet.index_only, provider=last,
+                                        received=False, retry=False, authorization=self._chair_retry_authorization(),
+                                        prompt_bytes=self._round_two_prompt_size({"provider": last}, packet.prompt)))
+            if (any(call != operator for call in pending)
+                    or summary.get("active_synthesis_call") not in (None, len(calls) - 1)):
+                rotation_end = denial_end
         hold = self._restore_chair_coverage(directory, summary, coverage, budget, prefix, rows, reports,
                                             rotation_end)
+        if (not hold and denial_end is not None and rotation_end is None
+                and not self._chair_denial_prefix(directory, summary, coverage, denial_end, rotating=False)):
+            hold = "receipt_unverified"
         if hold:
-            save(chair_continuation=hold, synthesis_status="incomplete", unresolved_loss=True)
+            if denial_end is not None:
+                # The next retry must see the same conflicting coverage.
+                save(chair_continuation=hold)
+            else:
+                save(chair_continuation=hold, synthesis_status="incomplete", unresolved_loss=True)
             return
         index = next((i for i, _ in enumerate(packets) if i not in coverage.received or coverage.missing(i)), None)
         if valid and (index is not None or not coverage.outputs
                       or _digest("\n\n".join(coverage.outputs)) != summary.get("findings_sha256")):
-            save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
+            save(chair_continuation="receipt_unverified")
             return
         if rotation_end is None:
             summary.pop("active_synthesis_call", None)
