@@ -28,9 +28,9 @@ Recommended independent verification evidence: run `oksoko verify-readonly --pat
 ## v0.7.12 verification scope
 
 - Source-review confirmation requires an operator-declared file list and a supported, complete, attempt-bound read receipt. The current native receipt recognizes completed Codex whole-file reads with matching content. A roster with a member lacking receipt support stops before member dispatch. Other tools, partial reads, and unavailable output remain unverified. A text-only review makes no source-read claim.
-- Round 2 version 6 records structured evidence and uncertainty. An authorized retry can preserve an omitted source's verified assessment. An explicit conflicting assessment or withdrawal requires owner review. Structural checks and exact quotes establish the recorded evidence boundary. Semantic accuracy still requires review.
+- Round 2 version 7 anchors observations within verified quotes and records uncertainty. An authorized retry identifies missing and preserved sources separately. Prior verified coverage and the latest response diagnostic are separate. An explicit conflicting assessment or withdrawal requires owner review. Structural checks and exact quotes establish the recorded evidence boundary. Semantic accuracy still requires review.
 - Chair continuation requires a separate operator action for each new chair dispatch. A missing or ambiguous receipt, changed binding or decision revision, or a legacy run without replayable evidence needs operator review. Chair continuation cannot authorize a writer or auditor.
-- Before opening candidate-created council state with v0.7.11, stop candidate processes and preserve that state. Restore the pre-upgrade state alongside the old source for in-progress councils. The v0.7.11 release refuses version 5 and 6 packet plans. The previous v0.7.12 candidate can reconstruct v5 but requires preserved state to roll back from a v6 plan.
+- Before opening candidate-created council state with v0.7.11, stop candidate processes and preserve that state. Restore the pre-upgrade state alongside the old source for in-progress councils. The v0.7.11 release refuses v5–v7 packet plans. The preceding v0.7.12 candidate supports v5 and v6, so restoring that candidate after a v7 run requires the pre-upgrade state backup.
 
 ## v0.7.11 verification scope
 

@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.council import Council, _ROUND_CONTEXT_BYTES
-from oksoko.council_round2 import round_two_packets
+from oksoko.council_round2 import RoundTwoPacket, round_two_packets
 from oksoko.models import PermissionScope
 from test_v068_council_command import CouncilCommandCase, quota
 
@@ -30,9 +30,9 @@ def answer(template, **changes):
     if "assessments" in template:
         record["assessments"] = {
             source: {"status": "no_findings", "criterion": "Independent evidence",
-                     "observation": "The report describes its review.",
+                     "observation": quote,
                      "reason": "The observation supports its stated scope."}
-            for source in template["evidence"]
+            for source, quote in template["evidence"].items()
         }
     else:
         record["rationale"] = "The excerpt supplies relevant independent evidence."
@@ -367,7 +367,9 @@ class RoundTwoTests(CouncilCommandCase):
         names = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
         reports = {name: f"Independent evidence from {name}. ".ljust(7700, "x") for name in names}
         single, calls = self.simulate(reports)
-        boundary = len(next(prompt for _, _, prompt in calls if _INDEX.search(prompt)).encode("utf-8"))
+        prompt = next(prompt for _, _, prompt in calls if _INDEX.search(prompt))
+        sources = tuple(single["round_1_snapshot"])
+        boundary = len(RoundTwoPacket("all", sources, prompt).retry_prompt(sources).encode("utf-8"))
         self.assertEqual(single["round_2_transfer"]["mode"], "single")
 
         result, calls = self.simulate(reports, budget=boundary - 1)
@@ -382,7 +384,7 @@ class RoundTwoTests(CouncilCommandCase):
             actual = [(source, html.unescape(frame)) for prompt in prompts for source, frame in _FRAME.findall(prompt)]
             self.assertEqual(actual, list(zip(result["round_1_snapshot"], reports.values())))
         self.assertEqual([source for part in parts for source in part["sources"]], result["round_1_snapshot"])
-        self.assertEqual(result["round_2_transfer"]["version"], 6)
+        self.assertEqual(result["round_2_transfer"]["version"], 7)
         by_source = dict(zip(result["round_1_snapshot"], reports.values()))
         for entry in parts:
             if len(entry["sources"]) == 1:
@@ -399,7 +401,8 @@ class RoundTwoTests(CouncilCommandCase):
         self.assertTrue(result["round_2_complete"])
         self.assertEqual(len(result["round_2_transfer"]["parts"]), 1)
         prompt = next(prompt for _, _, prompt in calls if _PART.search(prompt))
-        boundary = len(prompt.encode("utf-8"))
+        sources = tuple(result["round_1_snapshot"])
+        boundary = len(RoundTwoPacket("all", sources, prompt).retry_prompt(sources).encode("utf-8"))
         self.assertIn('{"type":"DISSENT","sources":["r1-2"],"rationale":"reason"}', prompt)
         exact, _ = self.simulate(reports, budget=boundary)
         self.assertEqual(len(exact["round_2_transfer"]["parts"]), 1)

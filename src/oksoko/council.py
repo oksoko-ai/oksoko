@@ -23,7 +23,7 @@ from oksoko.council_claims import (
     excerpt_issue, lineage_root, parse_spans, split_fingerprint, split_issues, split_source_issues,
 )
 from oksoko.council_round2 import (
-    RECONCILABLE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS,
+    GROUNDED_EVALUATION_VERSION, REVISION_EVALUATION_VERSIONS, SOURCE_EVALUATION_VERSION, SOURCE_EVALUATION_VERSIONS,
     STRUCTURED_EVALUATION_VERSIONS,
     RoundTwoBudgetError, round_two_packets,
 )
@@ -1344,12 +1344,19 @@ class Council:
         ]
 
     @staticmethod
-    def _round_two_dispatch(summary, member, part_id, prompt_digest, revision):
-        return {
+    def _round_two_dispatch(summary, member, part_id, prompt_digest, part):
+        dispatch = {
             "part": part_id, "frozen_binding": summary["frozen_binding"],
             "profile_registration": member.get("registration_sha256"),
-            "prompt_sha256": prompt_digest, "revision": revision,
+            "prompt_sha256": prompt_digest, "revision": part.get("revision", 0),
         }
+        transfer = summary["round_2_transfer"]
+        if transfer["version"] == GROUNDED_EVALUATION_VERSION:
+            frozen = next(entry for entry in transfer["parts"] if entry["id"] == part_id)
+            dispatch.update(plan_version=transfer["version"], frozen_prompt_sha256=frozen["prompt_sha256"],
+                            targets=part.get("retry_targets"), quota_pool=member["effective_quota_pool"],
+                            scope=_READ.value)
+        return dispatch
 
     def _stage(self, summary, session, member, prompt, save, cancel_event, scope=_READ, attempt_limit=None):
         name = member["provider"]
@@ -1365,9 +1372,9 @@ class Council:
         dispatch = None
         if part_id and transfer.get("version") in SOURCE_EVALUATION_VERSIONS:
             part = member["round_2_parts"][part_id]
-            dispatch = self._round_two_dispatch(summary, member, part_id, binding[-1], part.get("revision", 0))
+            dispatch = self._round_two_dispatch(summary, member, part_id, binding[-1], part)
             binding.append(dispatch)
-            if transfer["version"] == RECONCILABLE_EVALUATION_VERSION:
+            if transfer["version"] in REVISION_EVALUATION_VERSIONS:
                 part["dispatch_sequence"] = member["attempts"]
         member["task_key"] = "council:" + _digest(json.dumps(binding))
         if dispatch is not None:
@@ -1679,12 +1686,29 @@ class Council:
             raise ValueError("A saved Round 2 part response has changed.")
         return response
 
+    @staticmethod
+    def _round_two_request(packet, part):
+        if packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0):
+            return packet.retry_prompt(part["retry_targets"])
+        return packet.prompt
+
+    @staticmethod
+    def _round_two_targets(packet, states):
+        return [source for source in packet.sources if states.get(source) != "evaluated"]
+
+    def _verify_round_two_targets(self, packet, receipt, states):
+        if packet.version == GROUNDED_EVALUATION_VERSION and receipt.get("revision", 0):
+            targets = self._round_two_targets(packet, states)
+            if not targets or "conflict" in states.values() or receipt.get("retry_targets") != targets:
+                raise ValueError("The saved Round 2 retry targets have changed.")
+
     def _round_two_revision_response(self, directory, summary, member, packet, receipt):
         store = self.engine.store
         dispatch = receipt["dispatch"]
-        binding = self._stage_task_binding(dict(summary, phase="round_2"), member, packet.prompt,
+        prompt = self._round_two_request(packet, receipt)
+        binding = self._stage_task_binding(dict(summary, phase="round_2"), member, prompt,
                                            receipt["dispatch_sequence"])
-        expected = self._round_two_dispatch(summary, member, packet.id, binding[-1], receipt.get("revision", 0))
+        expected = self._round_two_dispatch(summary, member, packet.id, binding[-1], receipt)
         task_key = "council:" + _digest(json.dumps([*binding, expected]))
         if dispatch != dict(expected, task_key=task_key):
             raise ValueError("A Round 2 revision does not match the frozen dispatch.")
@@ -1692,7 +1716,7 @@ class Council:
         spec = (task.execution_spec or {}) if task else {}
         if (task is None or task.task_id != receipt["task_id"] or task.status != TaskStatus.SUCCEEDED
                 or task.assigned_provider != member["provider"] or task.permission_scope != _READ
-                or task.description != redact_secrets(packet.prompt)
+                or task.description != redact_secrets(prompt)
                 or spec.get("base_commit") != summary["base_commit"]
                 or any(spec.get(key) != member[key]["planned"] for key in ("model", "effort"))
                 or not store.completion_verified(task.task_id)):
@@ -1705,9 +1729,11 @@ class Council:
         return self._round_two_response(directory, member, packet, receipt["response_sha256"],
                                         revision=dispatch["revision"])
 
-    def _reconcile_round_two_revisions(self, directory, summary, member, packet, part):
-        revisions = [*part.get("previous_revisions", []), part]
-        if (len(revisions) != part.get("revision", 0) + 1
+    def _reconcile_round_two_revisions(self, directory, summary, member, packet, part, *, include_current=True):
+        revisions = list(part.get("previous_revisions", []))
+        if include_current:
+            revisions.append(part)
+        if (len(revisions) != part.get("revision", 0) + int(include_current)
                 or any(receipt.get("revision", 0) != index for index, receipt in enumerate(revisions))
                 or len({receipt["task_id"] for receipt in revisions}) != len(revisions)):
             raise ValueError("The Round 2 revision sequence has changed.")
@@ -1715,11 +1741,13 @@ class Council:
         origins = {}
         conflicts = set()
         responses = []
+        states = {}
         for index, receipt in enumerate(revisions):
+            self._verify_round_two_targets(packet, receipt, states)
             response = self._round_two_revision_response(directory, summary, member, packet, receipt)
             responses.append(response)
             results = packet.source_results(response)
-            states = {}
+            previous_states, states = states, {}
             for source, (state, value) in results.items():
                 if source in settled and state not in ("omitted", "missing", "invalid_response"):
                     if state != "evaluated" or value != settled[source]:
@@ -1731,6 +1759,9 @@ class Council:
                     states[source] = "conflict"
                 elif state == "omitted":
                     states[source] = "evaluated" if source in settled else "missing"
+                elif (packet.version == GROUNDED_EVALUATION_VERSION and previous_states
+                      and state in ("missing", "invalid_response")):
+                    states[source] = previous_states[source]
                 else:
                     states[source] = "invalid" if state == "invalid_response" else state
         return states, origins, settled, responses
@@ -1740,7 +1771,7 @@ class Council:
         part = member["round_2_parts"][packet.id]
         part["task_id"] = task_id
         if response is not None:
-            durable = packet.version == RECONCILABLE_EVALUATION_VERSION
+            durable = packet.version in REVISION_EVALUATION_VERSIONS
             if durable:
                 response = response.replace("\r\n", "\n").replace("\r", "\n")
                 attempts = self.engine.store.list_attempts(task_id)
@@ -1751,7 +1782,7 @@ class Council:
                 self._round_two_response(directory, member, packet, part["response_sha256"])
             except FileNotFoundError:
                 _save(self._round_two_response_path(directory, member, packet), response, durable=durable)
-            if packet.version == RECONCILABLE_EVALUATION_VERSION:
+            if packet.version in REVISION_EVALUATION_VERSIONS:
                 if part.get("previous_revisions"):
                     states, origins, _, _ = self._reconcile_round_two_revisions(
                         directory, summary, member, packet, part)
@@ -1759,6 +1790,8 @@ class Council:
                     states = packet.source_assessments(response)
                     origins = {source: 0 for source, state in states.items() if state == "evaluated"}
                 part.update(source_assessments=states, source_revisions=origins)
+                if packet.version == GROUNDED_EVALUATION_VERSION:
+                    part["last_source_assessments"] = packet.source_assessments(response)
                 complete = all(state == "evaluated" for state in states.values())
             elif packet.version in STRUCTURED_EVALUATION_VERSIONS:
                 assessments = part["source_assessments"] = packet.source_assessments(response)
@@ -1799,7 +1832,7 @@ class Council:
         reports = []
         for packet in packets:
             part = parts[packet.id]
-            if packet.version == RECONCILABLE_EVALUATION_VERSION and part.get("previous_revisions"):
+            if packet.version in REVISION_EVALUATION_VERSIONS and part.get("previous_revisions"):
                 states, origins, settled, responses = self._reconcile_round_two_revisions(
                     directory, summary, member, packet, part)
                 if any(state != "evaluated" for state in states.values()):
@@ -1821,7 +1854,7 @@ class Council:
         ))
 
     def _review_round_two_member(self, directory, summary, session, member, packets, save, cancel_event,
-                                 *, selected=None):
+                                 *, selected=None, retry_targets=None):
         parts = member["round_2_parts"]
         for packet in packets:
             part = parts[packet.id]
@@ -1832,29 +1865,38 @@ class Council:
             replay = selected is not None and part["evaluation"] == "missing"
             if not replay and part["delivery"] != "pending" and not part.get("retry_empty"):
                 break
-            size = self._round_two_prompt_size(member, packet.prompt)
-            if size > _ROUND_CONTEXT_BYTES:
-                save(stop_code="budget_exhausted", round_2_complete=False, unresolved_loss=True)
-                raise ValueError("A rendered Round 2 packet exceeds the worker byte budget.")
+            next_part = part
             if replay:
                 # Keep the previous receipt intact, including across interrupted retries.
                 next_part = dict(delivery="pending", evaluation="pending", revision=part.get("revision", 0) + 1)
-                if packet.version == RECONCILABLE_EVALUATION_VERSION:
-                    receipt = {key: part[key] for key in
-                               ("dispatch", "dispatch_sequence", "task_id", "attempt_id", "response_sha256")}
+                if packet.version in REVISION_EVALUATION_VERSIONS:
+                    keys = ("dispatch", "dispatch_sequence", "task_id", "attempt_id", "response_sha256")
+                    receipt = {key: part[key] for key in keys}
+                    if "retry_targets" in part:
+                        receipt["retry_targets"] = part["retry_targets"]
                     next_part["previous_revisions"] = [*part.get("previous_revisions", []),
                                                        dict(receipt, revision=part.get("revision", 0))]
                     next_part["source_assessments"] = part["source_assessments"]
                     next_part["source_revisions"] = part["source_revisions"]
-                part = parts[packet.id] = next_part
+                if packet.version == GROUNDED_EVALUATION_VERSION:
+                    next_part["retry_targets"] = retry_targets[packet.id]
+                    next_part["last_source_assessments"] = part["last_source_assessments"]
+            prompt = self._round_two_request(packet, next_part)
+            size = self._round_two_prompt_size(member, prompt)
+            if size > _ROUND_CONTEXT_BYTES:
+                save(stop_code="budget_exhausted", round_2_complete=False, unresolved_loss=True)
+                raise ValueError("A rendered Round 2 packet exceeds the worker byte budget.")
+            part = parts[packet.id] = next_part
             part["prompt_bytes"] = size
             member["active_round_2_part"] = packet.id
 
             def receipt():
                 part["delivery"] = "delivered"
 
-            limit = 1 if selected is not None and packet.version == RECONCILABLE_EVALUATION_VERSION else None
-            review = self._report(summary, session, member, packet.prompt, save, cancel_event,
+            bounded_retry = (selected is not None and packet.version in REVISION_EVALUATION_VERSIONS
+                             or packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0) > 0)
+            limit = 1 if bounded_retry else None
+            review = self._report(summary, session, member, prompt, save, cancel_event,
                                   receipt=receipt, attempt_limit=limit)
             task_id, response = review if review else (member.get("task_id"), None)
             self._finish_round_two_part(
@@ -1910,7 +1952,7 @@ class Council:
     def _save_summary(self, directory, summary):
         stored = {key: value for key, value in summary.items() if key != _SPLIT_VERIFIED}
         durable = ("synthesis_plan" in summary or
-                   (summary.get("round_2_transfer") or {}).get("version") == RECONCILABLE_EVALUATION_VERSION)
+                   (summary.get("round_2_transfer") or {}).get("version") in REVISION_EVALUATION_VERSIONS)
         _save(directory / "summary.json", json.dumps(redact_data(stored), ensure_ascii=False, indent=2), durable=durable)
 
     @staticmethod
@@ -1946,9 +1988,18 @@ class Council:
         if packet is None:
             raise ValueError("The active Round 2 packet is outside the frozen plan.")
         part = member["round_2_parts"][packet.id]
+        if packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0):
+            states, _, _, _ = self._reconcile_round_two_revisions(directory, summary, member, packet, part,
+                                                                include_current=False)
+            self._verify_round_two_targets(packet, part, states)
+        prompt = self._round_two_request(packet, part)
         if packet.evidence:
-            expected = self._round_two_dispatch(summary, member, packet.id, _digest(packet.prompt),
-                                                part.get("revision", 0))
+            expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), part)
+            if packet.version == GROUNDED_EVALUATION_VERSION:
+                binding = self._stage_task_binding(dict(summary, phase="round_2"), member, prompt,
+                                                   part["dispatch_sequence"])
+                if "council:" + _digest(json.dumps([*binding, expected])) != member["task_key"]:
+                    raise ValueError("The saved Round 2 task identity has changed.")
             if part.get("dispatch") != dict(expected, task_key=member["task_key"]):
                 raise ValueError("The saved Round 2 dispatch binding has changed.")
         store = self.engine.store
@@ -1956,10 +2007,16 @@ class Council:
         task_id = previous.task_id if previous else None
         response = None
         if (part.get("task_id") not in (None, task_id) or previous and (
-            previous.description != redact_secrets(packet.prompt)
+            previous.description != redact_secrets(prompt)
             or previous.assigned_provider != member["provider"] or previous.permission_scope != _READ
         )):
             raise ValueError("The saved Round 2 task has changed.")
+        if previous and packet.version == GROUNDED_EVALUATION_VERSION:
+            spec = previous.execution_spec or {}
+            base = summary["base_commit"] if summary["pinned_checkout"] else None
+            if spec.get("base_commit") != base or any(spec.get(key) != member[key]["planned"]
+                                                      for key in ("model", "effort")):
+                raise ValueError("The saved Round 2 task execution settings have changed.")
         if previous and previous.status == TaskStatus.SUCCEEDED and store.completion_verified(task_id):
             part["delivery"] = "delivered"
             digest = part.get("response_sha256")
@@ -1970,7 +2027,7 @@ class Council:
                     pass
             if response is None:
                 cached = (previous.result_summary or "").strip()
-                if packet.version == RECONCILABLE_EVALUATION_VERSION:
+                if packet.version in REVISION_EVALUATION_VERSIONS:
                     cached = cached.replace("\r\n", "\n").replace("\r", "\n")
                 if (cached and "[truncated by Oksoko" not in cached
                         and OUTPUT_TRUNCATION_MARKER.strip() not in cached
@@ -2093,6 +2150,7 @@ class Council:
         selected = {part_id} if part_id is not None else missing | {
             key for key, part in parts.items() if part["evaluation"] == part["delivery"] == "pending"
         }
+        retry_targets = {}
         for packet in packets:
             if packet.id not in selected or packet.id not in missing:
                 continue
@@ -2101,8 +2159,13 @@ class Council:
             if part["delivery"] != "delivered" or not part.get("task_id") or not digest:
                 raise ValueError("Round 2 delivery is unverified; reconcile the prior attempt before retrying.")
             try:
-                if packet.version == RECONCILABLE_EVALUATION_VERSION:
-                    self._reconcile_round_two_revisions(directory, summary, member, packet, part)
+                if packet.version in REVISION_EVALUATION_VERSIONS:
+                    states, _, _, _ = self._reconcile_round_two_revisions(directory, summary, member, packet, part)
+                    if packet.version == GROUNDED_EVALUATION_VERSION:
+                        targets = self._round_two_targets(packet, states)
+                        if not targets or "conflict" in states.values():
+                            raise ValueError("The saved Round 2 coverage does not permit a retry.")
+                        retry_targets[packet.id] = targets
                 else:
                     self._round_two_response(directory, member, packet, digest)
             except FileNotFoundError:
@@ -2118,7 +2181,7 @@ class Council:
             raise ValueError(denied[name][1])
         save(phase="round_2")
         self._review_round_two_member(directory, summary, session, member, packets, save, cancel_event,
-                                      selected=selected)
+                                      selected=selected, retry_targets=retry_targets)
         if member["status"] == "planned" and any(parts[key]["evaluation"] != "evaluated" for key in missing):
             member.update(status="held", code="round_2_evaluation_missing")
         save(round_2_complete=self._round_two_complete(summary))

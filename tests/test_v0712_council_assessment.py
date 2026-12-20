@@ -31,9 +31,9 @@ def response(p, **extra):
 
 
 NO_FINDING = {"status": "no_findings", "criterion": "Control count",
-              "observation": "Three actions are visible.", "reason": "Matches the expected count."}
+              "observation": "three buttons", "reason": "Matches the expected count."}
 FINDING = {"status": "findings", "location": "setup", "finding": "No recovery phase is listed.",
-           "observation": "Only two phases are listed."}
+           "observation": "two phases"}
 UNRESOLVED = {"status": "unresolved", "missing": "The onboarding acceptance specification."}
 
 
@@ -43,6 +43,14 @@ DUPLICATE_ASSESSMENTS = (
      for key in REPORTS},
     {key: dict(status="findings", location=location, observation="OK", finding="OK")
      for key, location in zip(REPORTS, ("panel", "setup"))},
+)
+
+
+FOLLOWUP_ASSESSMENTS = (
+    {key: dict(status="findings", location=location, observation="OK", finding="OK.")
+     for key, location in zip(REPORTS, ("panel", "setup"))},
+    {key: dict(status="no_findings", criterion="Review", observation=DENIAL, reason="Both reports were unavailable to me.")
+     for key in REPORTS},
 )
 
 
@@ -57,11 +65,37 @@ class StructuredAssessmentTests(TestCase):
     def test_duplicate_basis_is_invalid_in_v6_and_unchanged_in_v5(self):
         for assessments in DUPLICATE_ASSESSMENTS:
             with self.subTest(assessments=assessments):
-                current, legacy = packet(), packet(5)
+                current, legacy = packet(6), packet(5)
                 self.assertFalse(current.evaluated(response(current, assessments=assessments)))
                 self.assertEqual(current.source_assessments(response(current, assessments=assessments)),
                                  dict.fromkeys(REPORTS, "invalid"))
                 self.assertTrue(legacy.evaluated(response(legacy, assessments=assessments)))
+
+    def test_audited_shallow_assessments_remain_v6_receipts_and_fail_in_v7(self):
+        current, legacy = packet(), packet(6)
+        for assessments in FOLLOWUP_ASSESSMENTS:
+            self.assertTrue(legacy.evaluated(response(legacy, assessments=assessments)))
+            self.assertEqual(current.source_assessments(response(current, assessments=assessments)),
+                             dict.fromkeys(REPORTS, "invalid"))
+
+    def test_grounded_punctuation_only_basis_fails_and_technical_differences_pass(self):
+        for observed, finding, accepted in (
+            ("OK", "OK.", False), ("hazır", "hazır!", False),
+            ("C", "C++", True), ("1.0", "1.1", True), ("x²", "x2", True), ("<", "<=", True),
+        ):
+            with self.subTest(observed=observed, finding=finding):
+                report = f"État du paramètre {observed}"
+                current = packet(reports={"r1-1": report})
+                row = dict(status="findings", location="paramètre", observation=observed, finding=finding)
+                reply = response(current, evidence={"r1-1": report}, assessments={"r1-1": row})
+                self.assertEqual(current.evaluated(reply), accepted)
+
+    def test_observation_must_be_in_the_verified_quote(self):
+        report = REPORTS["r1-1"] + " There are also two lights."
+        current = packet(reports={"r1-1": report})
+        assessment = dict(NO_FINDING, observation="two lights")
+        reply = response(current, evidence={"r1-1": REPORTS["r1-1"]}, assessments={"r1-1": assessment})
+        self.assertEqual(current.source_assessments(reply), {"r1-1": "invalid"})
 
     def test_nested_evaluation_marker_cannot_substitute_for_the_envelope_type(self):
         current = packet()
@@ -95,7 +129,7 @@ class StructuredAssessmentTests(TestCase):
 
     def test_quote_upper_bound_and_short_non_english_sources(self):
         current = packet(reports={"r1-1": "猫。", "r1-2": "İ" * 321})
-        evaluations = {"r1-1": NO_FINDING, "r1-2": NO_FINDING}
+        evaluations = {"r1-1": dict(NO_FINDING, observation="猫"), "r1-2": dict(NO_FINDING, observation="İ")}
         evidence = {"r1-1": "猫。", "r1-2": "İ" * 320}
         self.assertTrue(current.evaluated(response(current, assessments=evaluations, evidence=evidence)))
         evidence["r1-2"] += "İ"
@@ -113,21 +147,33 @@ class StructuredAssessmentTests(TestCase):
 
     def test_small_whitespace_only_extent_can_be_assessed(self):
         current = packet(reports={"r1-1": " \n "})
-        reply = response(current, evidence={"r1-1": " \n "}, assessments={"r1-1": NO_FINDING})
+        reply = response(current, evidence={"r1-1": " \n "},
+                         assessments={"r1-1": dict(NO_FINDING, observation=" \n ")})
         self.assertTrue(current.evaluated(reply))
 
 
 class StructuredCouncilTests(CouncilCommandCase):
-    def install_replies(self, first, second=None):
+    def install_replies(self, first, second=None, *, failed_retry=None):
+        valid = {"r1-1": NO_FINDING, "r1-2": FINDING}
         chair_prompts = []
 
         def reply(request, count, provider):
             prompt = request.prompt
             if "Reconsider your independent review" in prompt:
                 template = evaluation_for_prompt(prompt)
-                assessments = {"r1-1": NO_FINDING, "r1-2": FINDING}
+                assessments = valid
+                prefix = prompt.split("Reconsider your independent review", 1)[0]
+                context = next((json.loads(line) for line in prefix.splitlines()
+                                if line.startswith('{"type":"ROUND_2_RETRY",')), None)
                 if provider == "alpha":
-                    assessments = second if count > 2 and second is not None else first
+                    if context is None:
+                        assessments = first
+                    elif failed_retry is not None and count == 3:
+                        return FakeScriptStep(stdout=failed_retry)
+                    elif second is not None:
+                        assessments = second
+                    else:
+                        assessments = {source: valid[source] for source in context["targets"]}
                 output = response(type("Packet", (), {"id": template["part"]})(), assessments=assessments)
             elif "Synthesize the indexed" in prompt:
                 chair_prompts.append(prompt)
@@ -143,7 +189,7 @@ class StructuredCouncilTests(CouncilCommandCase):
         return chair_prompts
 
     def test_duplicate_basis_is_retained_but_cannot_reach_chair_or_strict_success(self):
-        for assessments in DUPLICATE_ASSESSMENTS:
+        for assessments in (*DUPLICATE_ASSESSMENTS, *FOLLOWUP_ASSESSMENTS):
             with self.subTest(assessments=assessments):
                 with patch.object(self.alpha, "_dynamic_handler", None), patch.object(self.beta, "_dynamic_handler", None):
                     self.alpha.enqueue(FakeScriptStep(stdout=REPORTS["r1-1"]))
@@ -164,7 +210,7 @@ class StructuredCouncilTests(CouncilCommandCase):
                 self.assertEqual(len(self.alpha.calls) + len(self.beta.calls) - before, 4)
 
     def test_targeted_retry_preserves_omitted_source_and_requires_separate_chair_authorization(self):
-        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED}, {"r1-2": FINDING})
+        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED})
         council = Council(self.engine, self.repo)
         summary = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
         directory = Path(summary["directory"])
@@ -175,6 +221,13 @@ class StructuredCouncilTests(CouncilCommandCase):
         member = reopened["round_members"]["2"][0]
         part = member["round_2_parts"]["all"]
         self.assertEqual(part["source_revisions"], {"r1-1": 0, "r1-2": 1})
+        dispatch = part["dispatch"]
+        original_dispatch = part["previous_revisions"][0]["dispatch"]
+        self.assertEqual(dispatch["targets"], ["r1-2"])
+        self.assertEqual(dispatch["frozen_prompt_sha256"], original_dispatch["prompt_sha256"])
+        self.assertNotEqual(dispatch["prompt_sha256"], original_dispatch["prompt_sha256"])
+        self.assertIn('"preserved":["r1-1"]', self.alpha.calls[-1].prompt)
+        self.assertEqual(part["prompt_bytes"], len(self.alpha.calls[-1].prompt.encode("utf-8")))
         self.assertNotEqual(part["attempt_id"], part["previous_revisions"][0]["attempt_id"])
         self.assertEqual(self.engine.store.count_attempts(part["task_id"]), 1)
         self.assertEqual(original_receipt.read_bytes(), original)
@@ -186,8 +239,49 @@ class StructuredCouncilTests(CouncilCommandCase):
         self.assertIn(NO_FINDING["reason"], chair[0])
         self.assertIn(FINDING["finding"], chair[0])
 
+    def test_retry_targets_the_first_source_when_only_the_second_is_preserved(self):
+        chair = self.install_replies({"r1-1": UNRESOLVED, "r1-2": FINDING})
+        council = Council(self.engine, self.repo)
+        run = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
+        council.retry(run["id"], retry_held="alpha", retry_part="all")
+        opened = self.council("status", run["id"], "--strict", expected=3)
+        part = opened["round_members"]["2"][0]["round_2_parts"]["all"]
+        self.assertEqual(part["retry_targets"], ["r1-1"])
+        self.assertEqual(part["source_revisions"], {"r1-1": 1, "r1-2": 0})
+        self.assertEqual((len(self.alpha.calls), len(self.beta.calls), len(chair)), (3, 2, 0))
+
+    def test_malformed_retry_preserves_effective_coverage_across_reopen(self):
+        self.exercise_bad_retry('{"type":"ROUND_2_EVALUATION","part":"all"}', "invalid")
+
+    def test_retry_without_evaluation_preserves_effective_coverage_across_reopen(self):
+        self.exercise_bad_retry("Unstructured text only", "missing")
+
+    def exercise_bad_retry(self, bad, status):
+        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED}, failed_retry=bad)
+        council = Council(self.engine, self.repo)
+        run = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
+        directory = Path(run["directory"])
+        original_path = directory / "round-2-r2-1-all.md"
+        original = original_path.read_bytes()
+        council.retry(run["id"], retry_held="alpha", retry_part="all")
+        opened = self.council("status", run["id"], "--strict", expected=3)
+        member = opened["round_members"]["2"][0]
+        part = member["round_2_parts"]["all"]
+        self.assertEqual(part["last_source_assessments"], dict.fromkeys(REPORTS, status))
+        self.assertEqual(part["source_assessments"], {"r1-1": "evaluated", "r1-2": "unresolved"})
+        self.assertEqual(member["evaluated_reports"], ["r1-1"])
+        self.assertEqual((directory / "round-2-r2-1-all-retry-1.md").read_text(), bad)
+
+        reopened = Council(self.engine, self.repo)
+        saved = reopened.retry(run["id"], retry_held="alpha", retry_part="all")
+        part = saved["round_members"]["2"][0]["round_2_parts"]["all"]
+        self.assertEqual(part["source_revisions"], {"r1-1": 0, "r1-2": 2})
+        self.assertEqual(part["retry_targets"], ["r1-2"])
+        self.assertEqual((len(self.alpha.calls), len(self.beta.calls), len(chair)), (4, 2, 0))
+        self.assertEqual(original_path.read_bytes(), original)
+
     def test_interrupted_revision_is_reconciled_from_its_durable_receipt(self):
-        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED}, {"r1-2": FINDING})
+        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED})
         council = Council(self.engine, self.repo)
         summary = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
         reconcile = council._reconcile_round_two_revisions
@@ -209,8 +303,30 @@ class StructuredCouncilTests(CouncilCommandCase):
         self.assertEqual((len(self.alpha.calls), len(self.beta.calls), len(chair)), (3, 2, 0))
         self.council("status", summary["id"], "--strict", expected=3)
 
+    def test_changed_retry_targets_stop_recovery_without_another_dispatch(self):
+        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED})
+        council = Council(self.engine, self.repo)
+        run = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
+        reconcile = council._reconcile_round_two_revisions
+
+        def interrupt(directory, summary, member, packet, part):
+            if part.get("revision") == 1:
+                raise InterruptedError("Interrupted after receipt")
+            return reconcile(directory, summary, member, packet, part)
+
+        with (patch.object(council, "_reconcile_round_two_revisions", side_effect=interrupt),
+              self.assertRaises(InterruptedError)):
+            council.retry(run["id"], retry_held="alpha", retry_part="all")
+        saved = council.read(run["id"])
+        part = saved["round_members"]["2"][0]["round_2_parts"]["all"]
+        part["retry_targets"] = ["r1-1"]
+        council._save_summary(Path(saved["directory"]), saved)
+        with self.assertRaisesRegex(ValueError, "retry targets have changed"):
+            Council(self.engine, self.repo).retry(run["id"])
+        self.assertEqual((len(self.alpha.calls), len(self.beta.calls), len(chair)), (3, 2, 0))
+
     def test_changed_original_receipt_stops_before_the_authorized_retry(self):
-        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED}, {"r1-2": FINDING})
+        chair = self.install_replies({"r1-1": NO_FINDING, "r1-2": UNRESOLVED})
         council = Council(self.engine, self.repo)
         summary = council.run("Compare panels.", members=["alpha", "beta"], chair="alpha", rounds=2)
         path = Path(summary["directory"]) / "round-2-r2-1-all.md"

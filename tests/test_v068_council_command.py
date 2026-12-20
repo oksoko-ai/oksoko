@@ -30,9 +30,9 @@ def round_two_evaluation(*reports):
         "evidence": {f"r1-{i}": report for i, report in enumerate(reports, 1)},
         "assessments": {
             f"r1-{i}": {"status": "no_findings", "criterion": "Independent evidence",
-                        "observation": "The source records an independent review.",
+                        "observation": report,
                         "reason": "The recorded observations support the review."}
-            for i in range(1, len(reports) + 1)
+            for i, report in enumerate(reports, 1)
         },
     })
 
