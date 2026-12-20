@@ -2061,7 +2061,29 @@ class Council:
             prompt = self._round_prompt(directory, summary, round_no)
             for name in roster:
                 member = by_name[name]
-                if review := self._report(summary, session, member, prompt, save, cancel_event):
+                prior_member = dict(member, model=member["model"].copy(), effort=member["effort"].copy())
+                quota_keys = summary.get("quota_task_keys")
+                quota_count = len(quota_keys) if quota_keys is not None else 0
+                dispatch_saved = False
+
+                def save_stage():
+                    nonlocal dispatch_saved
+                    save()
+                    dispatch_saved = True
+
+                try:
+                    review = self._report(summary, session, member, prompt, save_stage, cancel_event)
+                except BaseException:
+                    # Leave saved dispatches available for normal recovery.
+                    if not dispatch_saved:
+                        member.clear()
+                        member.update(prior_member)
+                        if quota_keys is None:
+                            summary.pop("quota_task_keys", None)
+                        else:
+                            del quota_keys[quota_count:]
+                    raise
+                if review:
                     self._record_review(directory, summary, member, review, save)
             if summary.get("required_sources") and not retry and any(member["status"] != "reported" for member in members):
                 save(stop_code="source_review_incomplete", unresolved_loss=True)
@@ -2158,6 +2180,25 @@ class Council:
         elif sequence is None and receipt.get("task_id"):
             task = self.engine.store.get_task(receipt["task_id"], project_id=self.project.project_id)
             task_key = task.idempotency_key if task else None
+        elif (packet.version == 1 and not active and "dispatch_sequence" not in receipt
+              and receipt.get("delivery") == receipt.get("evaluation") == "pending"
+              and member["status"] == "skipped" and member.get("code") == "quota_wait"
+              and all(receipt.get(field) is None for field in ("task_id", "attempt_id", "response_sha256", "dispatch"))
+              and not receipt.get("retry_empty")
+              and all(member.get(field) is None for field in (
+                  "task_id", "pending_report_sha256", "error_kind", "replay_blocked_reason"))
+              and type(stages) is int and stages > 0):
+            # v0.7.10 left the latest taskless denial keyed only on the member.
+            denial = next((row for row in reversed(summary["skipped"])
+                           if row.get("phase") == "round_2" and row.get("round") == 2
+                           and row.get("provider") == member["provider"]), {})
+            expected_key = self._review_task_key(summary, member, prompt, stages)
+            if (denial.get("code") == "quota_wait" and "task_id" in denial and denial["task_id"] is None
+                    and all(denial.get(field) is None for field in (
+                        "error_kind", "replay_blocked_reason", "process_diagnostics"))
+                    and expected_key == member.get("task_key") and expected_key in keys
+                    and self.engine.store.find_task_by_idempotency_key(self.project.project_id, expected_key) is None):
+                return stages
         if sequence is None and task_key not in keys:
             raise ValueError("The saved Round 2 dispatch is missing from the quota journal.")
         # Old receipts without a stage number must identify their dispatch by key or task ID.
