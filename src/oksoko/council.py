@@ -1338,11 +1338,11 @@ class Council:
         summary["skipped"].append(entry)
 
     @staticmethod
-    def _stage_task_binding(summary, member, prompt, sequence):
+    def _stage_task_binding(summary, member, prompt_sha256, sequence):
         return [
             summary["id"], summary["base_commit"], summary["report_version"], summary["phase"],
             member.get("round"), member["provider"], member["model"]["planned"], member["effort"]["planned"],
-            sequence, _digest(prompt),
+            sequence, prompt_sha256,
         ]
 
     @staticmethod
@@ -1368,7 +1368,7 @@ class Council:
         member["attempts"] = member.get("attempts", 0) + 1
         for key in ("model", "effort"):
             member[key].update(sent=None, verified=_UNKNOWN)
-        binding = self._stage_task_binding(summary, member, prompt, member["attempts"])
+        binding = self._stage_task_binding(summary, member, _digest(prompt), member["attempts"])
         part_id = member.get("active_round_2_part")
         transfer = summary.get("round_2_transfer") or {}
         dispatch = None
@@ -1717,7 +1717,7 @@ class Council:
         store = self.engine.store
         dispatch = receipt["dispatch"]
         prompt = self._round_two_request(packet, receipt)
-        binding = self._stage_task_binding(dict(summary, phase="round_2"), member, prompt,
+        binding = self._stage_task_binding(dict(summary, phase="round_2"), member, _digest(prompt),
                                            receipt["dispatch_sequence"])
         expected = self._round_two_dispatch(summary, member, packet.id, binding[-1], receipt)
         task_key = "council:" + _digest(json.dumps([*binding, expected]))
@@ -2021,7 +2021,7 @@ class Council:
         if packet.evidence:
             expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), part)
             if packet.version == GROUNDED_EVALUATION_VERSION:
-                binding = self._stage_task_binding(dict(summary, phase="round_2"), member, prompt,
+                binding = self._stage_task_binding(dict(summary, phase="round_2"), member, _digest(prompt),
                                                    part["dispatch_sequence"])
                 if "council:" + _digest(json.dumps([*binding, expected])) != member["task_key"]:
                     raise ValueError("The saved Round 2 task identity has changed.")
@@ -2107,7 +2107,7 @@ class Council:
                 or receipt.get("observed_read") is not True
                 or receipt.get("sources") != dict.fromkeys(summary["required_sources"], "verified")):
             return False
-        binding = self._stage_task_binding(dict(summary, phase="review"), member, prompt, sequence)
+        binding = self._stage_task_binding(dict(summary, phase="review"), member, _digest(prompt), sequence)
         task_key = "council:" + _digest(json.dumps(binding))
         if member.get("task_key") != task_key:
             return False
@@ -2344,11 +2344,57 @@ class Council:
             raise ValueError("The missing chair findings cannot be sent in one bounded packet.")
         return parts[0].prompt
 
+    def _chair_quota_keys(self, summary):
+        # Complete reviewers consume one quota entry per stage, before synthesis.
+        review_stages = [member.get("attempts") for members in summary["round_members"].values()
+                         for member in members]
+        quota_keys = summary.get("quota_task_keys")
+        if (not isinstance(quota_keys, list) or any(not isinstance(key, str) for key in quota_keys)
+                or any(type(count) is not int or count < 1 for count in review_stages)):
+            return None
+        review_count = sum(review_stages)
+        if len(quota_keys) < review_count:
+            return None
+        # Clarification can occur between chair calls. Verify its separate stage
+        # keys before removing those entries from the synthesis portion.
+        clarification_keys = []
+        for record in summary.get("clarifications", {}).values():
+            member = record["member"]
+            if "attempts" not in member and "task_key" not in member:
+                continue  # Interrupted before dispatch.
+            binding = self._stage_task_binding(dict(summary, phase="clarification"), member,
+                                               record["prompt_sha256"], 1)
+            key = "council:" + _digest(json.dumps(binding))
+            if member.get("attempts") != 1 or member.get("task_key") != key:
+                return None
+            clarification_keys.append(key)
+        suffix = quota_keys[review_count:]
+        clarification_set = set(clarification_keys)
+        if (not set(quota_keys[:review_count]).isdisjoint(suffix)
+                or [key for key in suffix if key in clarification_set] != clarification_keys):
+            return None
+        return [key for key in suffix if key not in clarification_set]
+
     def _restore_chair_coverage(self, directory, summary, coverage, budget, prefix, rows, reports):
         """Recover durable responses in order. An ambiguous launch blocks new dispatch."""
         store = self.engine.store
         calls = summary["synthesis_calls"]
-        dispatched = {call["dispatch"].get("task_key"): i for i, call in enumerate(calls) if call.get("dispatch")}
+        quota_keys = self._chair_quota_keys(summary)
+        dispatch_keys = []
+        dispatched = {}
+        first_task_dispatch = {}
+        for sequence, call in enumerate(calls):
+            dispatch = call.get("dispatch")
+            if dispatch is None:
+                continue
+            if not isinstance(dispatch, dict) or not isinstance(task_key := dispatch.get("task_key"), str):
+                return "receipt_unverified"
+            dispatch_keys.append(task_key)
+            dispatched[task_key] = sequence
+            if "preadmission_quota_denial" not in call:
+                first_task_dispatch.setdefault(task_key, sequence)
+        if quota_keys != dispatch_keys:
+            return "receipt_unverified"
         previous_provider, stage = None, 0
         last_task_key = None
         started = False
@@ -2367,7 +2413,7 @@ class Council:
                           model={"planned": model}, effort={"planned": effort})
             # The chair role keeps its stage counter until the provider changes.
             next_stage = stage + 1 if name == previous_provider else 1
-            binding = self._stage_task_binding(summary, member, prompt, next_stage)
+            binding = self._stage_task_binding(summary, member, _digest(prompt), next_stage)
             task_key = "council:" + _digest(json.dumps(binding))
             dispatch = call.get("dispatch")
             task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
@@ -2377,7 +2423,7 @@ class Council:
                     return "receipt_unverified"
                 # An interrupted pre-dispatch entry can precede its later authorized replacement.
                 if (dispatched.get(task_key, -1) <= sequence
-                        and (task or task_key in summary.get("quota_task_keys", ()))):
+                        and (task or task_key in summary["quota_task_keys"])):
                     return "receipt_unverified"
                 continue  # Interrupted before stage admission.
             if dispatch != self._chair_dispatch(summary, member, prompt, task_key):
@@ -2387,8 +2433,10 @@ class Council:
             previous_provider, stage = name, next_stage
             last_task_key = task_key
             if "preadmission_quota_denial" in call:
-                if (task is not None or call["preadmission_quota_denial"] != task_key
-                        or task_key not in summary.get("quota_task_keys", ())
+                # Automatic rotation resets the stage counter. A later dispatch
+                # under the same key must still pass the task checks below.
+                if ((task is not None and first_task_dispatch.get(task_key, -1) <= sequence)
+                        or call["preadmission_quota_denial"] != task_key
                         or call.get("outcome") not in (None, "quota_wait")
                         or any(call.get(key) for key in ("task_id", "attempt_id", "received", "receipt_sha256"))):
                     return "receipt_unverified"
