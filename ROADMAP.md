@@ -43,4 +43,5 @@ See the [changelog](CHANGELOG.md) for release details.
 ## v1.0 release decision
 
 - Finish usability, packaging, data controls, recovery, and security validation. Assess sandbox and community plugin coverage against the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
+- Complete K01 cross-family strict evidence for councils with an explicit `Source files:` contract in v1.0.0.
 - Complete consolidated independent technical and live validation. Review the findings and platform evidence before deciding on v1.0.
