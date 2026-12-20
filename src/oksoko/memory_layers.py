@@ -8,10 +8,13 @@ import re
 import sqlite3
 import stat
 import unicodedata
+from _thread import LockType
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
+from threading import Lock
 from uuid import NAMESPACE_URL, uuid4, uuid5
+from weakref import WeakValueDictionary
 
 from oksoko.memory import MemoryConflictError
 from oksoko.models import utc_now_iso
@@ -75,6 +78,32 @@ CREATE TABLE IF NOT EXISTS decision_relations (
 """
 _WORD = re.compile(r"[^\W_]+")
 _FTS_OPERATOR = re.compile(r"\b(?:AND|OR|NOT|NEAR)\b")
+_memory_write_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
+_memory_write_locks_guard = Lock()
+
+
+def _reset_memory_write_locks() -> None:
+    # A forked child must leave contention with its parent to SQLite.
+    global _memory_write_locks, _memory_write_locks_guard
+    _memory_write_locks = WeakValueDictionary()
+    _memory_write_locks_guard = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_memory_write_locks)
+
+
+def _memory_write_lock(path: Path) -> LockType:
+    try:
+        key = os.path.normcase(os.path.realpath(path))
+    except (OSError, ValueError) as exc:
+        raise SecurityError("Cannot open the private memory database safely") from exc
+    with _memory_write_locks_guard:
+        lock = _memory_write_locks.get(key)
+        if lock is None:
+            lock = _memory_write_locks[key] = Lock()
+        # Owners and waiters keep the lock alive for the duration of their write.
+        return lock
 
 
 def redact_memory_value(key: str, value: str) -> str:
@@ -269,6 +298,10 @@ class PrivateMemoryStore:
     def _database(self, *, write: bool = False) -> Iterator[sqlite3.Connection | None]:
         if write and self.read_only:
             raise SecurityError("Private memory is read-only")
+        with _memory_write_lock(self.path) if write else nullcontext():
+            yield from self._database_connection(write=write)
+
+    def _database_connection(self, *, write: bool) -> Iterator[sqlite3.Connection | None]:
         platform = get_platform()
         flags = os.O_CREAT | os.O_RDWR if write else os.O_RDONLY
         try:
