@@ -1330,6 +1330,8 @@ class Council:
                 entry[key] = result[key]
         if result.get("replay_blocked_reason"):
             member["replay_blocked_reason"] = result["replay_blocked_reason"]
+        if result.get("error_kind") == ErrorKind.POLICY_REFUSAL.value:
+            member["error_kind"] = result["error_kind"]
         if result.get("diagnostic"):
             entry["diagnostic"] = _diagnostic(result["diagnostic"])
         member.update(status=status, code=code, diagnostic=entry["diagnostic"])
@@ -1921,7 +1923,19 @@ class Council:
         for name, (code, reason) in denied.items():
             self._skip(summary, by_name[name], code, reason)
         save()
-        if not retry and not self._quorum(roster):
+        if retry:
+            reported = self._reported_reviewers(summary, str(round_no))
+            available = set(roster) | set(reported)
+            if not self._quorum(available):
+                save(stop_code="quota_wait" if any(code == "quota_wait" for code, _ in denied.values())
+                     else "quorum", unresolved_loss=True)
+                return None
+            if summary.get("required_sources"):
+                source_roster = available if round_no == 1 else self._reported_reviewers(summary, "1")
+                if len(source_roster) != len(summary["round_members"]["1"]) or not self._quorum(source_roster):
+                    save(stop_code="source_review_incomplete", unresolved_loss=True)
+                    return None
+        elif not self._quorum(roster):
             if round_no == 2:
                 save(unresolved_loss=True)
             if any(code == "quota_wait" for code, _ in denied.values()):
@@ -2041,6 +2055,12 @@ class Council:
 
     def _recover_review(self, summary, member, directory, save):
         previous = self.engine.store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
+        if previous and previous.error_kind == ErrorKind.POLICY_REFUSAL:
+            self._skip(summary, member, ErrorKind.POLICY_REFUSAL.value,
+                       translate(self.lang, "error.member_policy_refusal"), status="failed",
+                       result={"task_id": previous.task_id, "error_kind": ErrorKind.POLICY_REFUSAL.value})
+            save()
+            return
         if previous is None or previous.status not in (TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW):
             if previous and self._round_two_attempted(previous.task_id):
                 member.update(task_id=previous.task_id, status="held", code="interrupted_result")
@@ -2069,6 +2089,30 @@ class Council:
         # A verified task that reached completion before its report was journaled needs review.
         member.update(status="held", code="interrupted_result")
 
+    def _reported_reviewers(self, summary, round_no):
+        """Use completed reports as quorum evidence when retry has no work for their reviewers."""
+        sources = summary.get("required_sources") if round_no == "1" else None
+        reports = {entry["report_id"]: entry for entry in summary["round_reports"][round_no]}
+        names = []
+        for member in summary["round_members"][round_no]:
+            if member["status"] != "reported" or member["report_id"] not in reports:
+                continue
+            report = reports[member["report_id"]]
+            name = member["provider"]
+            if name != report["provider"] or self._profile_changed(self._member(FleetMember(name)), member):
+                continue
+            if sources and (
+                not member.get("task_id") or member["task_id"] != report["task_id"]
+                or member.get("process_completion") != "verified"
+                or report.get("source_review") != member.get("source_review")
+                or (report.get("source_review") or {}).get("status") != "verified"
+                or report["source_review"].get("sources") != dict.fromkeys(sources, "verified")
+                or not self.engine.store.completion_verified(report["task_id"])
+            ):
+                continue
+            names.append(name)
+        return names
+
     def _retry_members(self, summary, session, directory, save, cancel_event, *, reconcile_only=False):
         counts = {}
         for round_no in ("1", "2"):
@@ -2079,6 +2123,8 @@ class Council:
             recovered = 0
             if round_no == "2" and summary.get("round_2_transfer") is not None:
                 packets = self._prepare_round_two(directory, summary, save)
+            refusals = {row["provider"] for row in summary["skipped"] if str(row.get("round")) == round_no
+                        and ErrorKind.POLICY_REFUSAL.value in (row.get("code"), row.get("error_kind"))}
             pending = []
             for member in members:
                 if packets and member.get("active_round_2_part"):
@@ -2093,7 +2139,8 @@ class Council:
                 if reconcile_only or member["status"] not in retryable:
                     continue
                 if (member.get("replay_blocked_reason") == ReplayBlockReason.QUOTA_AFTER_RESULT.value
-                        or member.get("error_kind") == ErrorKind.POLICY_REFUSAL.value):
+                        or ErrorKind.POLICY_REFUSAL.value in (member.get("code"), member.get("error_kind"))
+                        or member["provider"] in refusals):
                     continue
                 if (round_no == "1" and summary.get("required_sources")
                         and not self._supports_source_receipts(member["provider"])):
@@ -2111,15 +2158,17 @@ class Council:
                     continue
                 pending.append(member)
             if pending:
-                self._review_round(directory, summary, session, int(round_no), pending, save, cancel_event,
-                                   retry=True, packets=packets)
+                if self._review_round(directory, summary, session, int(round_no), pending, save, cancel_event,
+                                      retry=True, packets=packets) is None:
+                    pending.clear()
             elif packets:
                 save(round_2_complete=self._round_two_complete(summary))
             counts[round_no] = len(pending) + recovered
             if (round_no == "1" and not reconcile_only and summary.get("source_review_contract")
-                    and summary["rounds"] == 2 and "2" not in summary["round_members"]
-                    and all(member["status"] == "reported" for member in members)):
-                self._freeze_round_two(summary, save)
+                    and summary["rounds"] == 2 and "2" not in summary["round_members"]):
+                reported = self._reported_reviewers(summary, round_no)
+                if len(reported) == len(members) and self._quorum(reported):
+                    self._freeze_round_two(summary, save)
         return counts
 
     def _retry_held(self, summary, session, directory, save, cancel_event, selector, part_id):
@@ -2255,28 +2304,41 @@ class Council:
     def _restore_chair_coverage(self, directory, summary, coverage, budget, prefix, rows, reports):
         """Recover durable responses in order. An ambiguous launch blocks new dispatch."""
         store = self.engine.store
-        for sequence, call in enumerate(summary["synthesis_calls"]):
+        calls = summary["synthesis_calls"]
+        dispatched = {call["dispatch"].get("task_key"): i for i, call in enumerate(calls) if call.get("dispatch")}
+        previous_provider, stage = None, 0
+        last_task_key = None
+        for sequence, call in enumerate(calls):
             index = call["packet"] - 1
             if not 0 <= index < len(coverage.packets):
                 raise ValueError("The chair dispatch is outside the frozen synthesis plan.")
             requested = call.get("requested_ids")
             prompt = self._chair_planned_prompt(coverage, index, requested, budget, prefix, rows, reports)
+            name = call["provider"]
+            profile = summary["synthesis_plan"]["profiles"].get(name)
+            if profile is None:
+                return "receipt_unverified"
+            registration, pool, model, effort = profile
+            member = dict(provider=name, registration_sha256=registration, effective_quota_pool=pool,
+                          model={"planned": model}, effort={"planned": effort})
+            # The chair role keeps its stage counter until the provider changes.
+            next_stage = stage + 1 if name == previous_provider else 1
+            binding = self._stage_task_binding(summary, member, prompt, next_stage)
+            task_key = "council:" + _digest(json.dumps(binding))
             dispatch = call.get("dispatch")
+            task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
             if dispatch is None:
-                if call.get("task_id") or call.get("received"):
+                if call.get("task_id") or call.get("received") or call.get("receipt_sha256") or call.get("outcome"):
+                    return "receipt_unverified"
+                # An interrupted pre-dispatch entry can precede its later authorized replacement.
+                if (dispatched.get(task_key, -1) <= sequence
+                        and (task or task_key in summary.get("quota_task_keys", ()))):
                     return "receipt_unverified"
                 continue  # Interrupted before stage admission.
-            if (dispatch["plan_sha256"] != summary["synthesis_plan"]["inputs_sha256"]
-                    or dispatch["prompt_sha256"] != _digest(prompt) or dispatch["scope"] != _READ.value
-                    or dispatch["provider"] != call["provider"]
-                    or [dispatch["registration"], dispatch["pool"], dispatch["model"], dispatch["effort"]]
-                    != summary["synthesis_plan"]["profiles"].get(call["provider"])):
-                raise ValueError("The saved chair dispatch does not match the frozen prompt.")
-            task = store.find_task_by_idempotency_key(self.project.project_id, dispatch["task_key"])
-            if task is None:
-                if call.get("task_id") or call.get("received"):
-                    return "receipt_unverified"
-                continue
+            if dispatch != self._chair_dispatch(summary, member, prompt, task_key) or task is None:
+                return "receipt_unverified"
+            previous_provider, stage = name, next_stage
+            last_task_key = task_key
             selection = task.execution_spec or {}
             if (call.get("task_id") not in (None, task.task_id) or task.permission_scope != _READ
                     or task.assigned_provider != dispatch["provider"] or task.description != redact_secrets(prompt)
@@ -2289,16 +2351,27 @@ class Council:
                 or row.get("error_kind") == ErrorKind.POLICY_REFUSAL.value for row in attempts
             ):
                 return "replay_blocked"
-            if task.status != TaskStatus.SUCCEEDED or not store.completion_verified(task.task_id):
-                if not self._round_two_attempted(task.task_id):
+            launched = [row for row in attempts if row["launch_authorized"] or row["launch_acknowledged"]]
+            if any(row["status"] in ("running", "launch_uncertain") for row in attempts) or any(
+                not row["launch_authorized"] or not row["launch_acknowledged"] for row in launched
+            ):
+                return "delivery_uncertain"
+            if any(row["worker_quota_pool"] != pool for row in launched):
+                return "receipt_unverified"
+            if task.status != TaskStatus.SUCCEEDED:
+                if (not launched and not (call.get("received") or call.get("receipt_sha256"))
+                        and task.status in (TaskStatus.PENDING, TaskStatus.BLOCKED, TaskStatus.FAILED,
+                                            TaskStatus.CANCELED, TaskStatus.PAUSED_QUOTA)):
                     continue
-                if call.get("outcome") == "quota_wait" and not call.get("received") and (
-                    task.error_kind == ErrorKind.QUOTA_EXHAUSTED or task.status == TaskStatus.PAUSED_QUOTA
-                ):
+                if (launched and call.get("outcome") == "quota_wait"
+                        and not (call.get("received") or call.get("receipt_sha256"))
+                        and task.error_kind == ErrorKind.QUOTA_EXHAUSTED
+                        and all(row["status"] == "failed" and row["error_kind"] == ErrorKind.QUOTA_EXHAUSTED.value
+                                for row in launched)):
                     continue
                 return "delivery_uncertain"
             digest = call.get("receipt_sha256")
-            if not digest:
+            if not digest or not store.completion_verified(task.task_id):
                 return "receipt_unverified"
             try:
                 output = _load(self._chair_receipt_path(directory, sequence))
@@ -2310,13 +2383,15 @@ class Council:
             if _digest(output) != digest:
                 return "receipt_changed"
             if (not attempts or call.get("attempt_id") != attempts[-1]["attempt_id"]
-                    or not attempts[-1]["completion_verified"]
-                    or any(row.get("worker_quota_pool") != dispatch["pool"]
-                           for row in attempts if row["launch_authorized"])):
+                    or not attempts[-1]["completion_verified"]):
                 return "receipt_unverified"
             coverage.received.add(index)
             coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
             call.update(received=True, task_id=task.task_id)
+        chair = summary["roles"]["chair"]
+        if chair.get("task_key") is not None or chair["provider"] == previous_provider:
+            if chair.get("task_key") != last_task_key or chair.get("attempts") != stage:
+                return "receipt_unverified"
         return None
 
     def _commit_chair_coverage(self, directory, summary, coverage, save):
@@ -2339,9 +2414,6 @@ class Council:
         save(**snapshot)
 
     def _resume_chair(self, directory, summary, session, save, cancel_event):
-        if summary.get("synthesis_status") == "valid" and not summary.get("unresolved_loss"):
-            save(chair_continuation="completed")
-            return
         if (not council_outcome(summary)["participation_complete"]
                 or summary["rounds"] == 2 and not summary.get("round_2_complete")
                 or summary.get("incomplete_reports")):
@@ -2349,6 +2421,18 @@ class Council:
             return
         if summary.get("source_review_contract") is None:
             save(chair_continuation="legacy_source_scope_unverified")
+            return
+        valid = summary.get("synthesis_status") == "valid"
+        if valid and not summary.get("unresolved_loss") and summary["status"] in ("completed", "needs_review"):
+            save(chair_continuation="completed")
+            return
+        for round_no, members in summary["round_members"].items():
+            reported = self._reported_reviewers(summary, round_no)
+            if len(reported) != len(members) or not self._quorum(reported):
+                save(chair_continuation="member_evidence_incomplete")
+                return
+        if summary["fix"] and summary["phase"] in ("fix", "audit"):
+            save(chair_continuation=summary["phase"] + "_pending")
             return
         calls = summary.setdefault("synthesis_calls", [])
         existing = summary.get("synthesis_plan")
@@ -2385,9 +2469,13 @@ class Council:
         if hold:
             save(chair_continuation=hold, synthesis_status="incomplete", unresolved_loss=True)
             return
+        index = next((i for i, _ in enumerate(packets) if i not in coverage.received or coverage.missing(i)), None)
+        if valid and (index is not None or not coverage.outputs
+                      or _digest("\n\n".join(coverage.outputs)) != summary.get("findings_sha256")):
+            save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
+            return
         summary.pop("active_synthesis_call", None)
         self._commit_chair_coverage(directory, summary, coverage, save)
-        index = next((i for i, _ in enumerate(packets) if i not in coverage.received or coverage.missing(i)), None)
         if index is not None:
             if any(call.get("outcome") in ("parse_error", "eligibility_denied")
                    and not call.get("receipt_sha256") and call.get("packet") == index + 1 for call in calls):
@@ -2423,13 +2511,14 @@ class Council:
             self._commit_chair_coverage(directory, summary, coverage, save)
         if any(i not in coverage.received or coverage.missing(i) for i, _ in enumerate(packets)):
             save(chair_continuation="authorization_required", synthesis_status="incomplete", unresolved_loss=True)
-        elif summary["unresolved_loss"]:
-            save(chair_continuation="decisions_incomplete", synthesis_status="incomplete")
+        elif summary["unresolved_loss"] or summary.get("decision_reviews"):
+            save(chair_continuation="decisions_incomplete", synthesis_status="incomplete", unresolved_loss=True)
         else:
             summary.pop("reason", None)
             summary.pop("stop_code", None)
             member.update(status="reported", code=None, diagnostic=None)
-            save(chair=name, chair_continuation="completed", synthesis_status="valid",
+            save(chair=name, chair_continuation="fix_pending" if summary["fix"] else "completed",
+                 synthesis_status="valid",
                  status="stopped" if summary["fix"] else "completed",
                  synthesis_sources=[entry["report_id"] for entries in summary["round_reports"].values() for entry in entries])
 
@@ -2473,6 +2562,7 @@ class Council:
                 checkout = inspect_git(self.root, local_only=True)
                 if checkout.head_sha != base or checkout.is_dirty:
                     raise ValueError("The checkout has changed since the council was run.")
+                self.engine.refresh_config()
                 if paths := summary.get("source_paths"):
                     sources = pinned_sources(self.root, base, paths, self.engine.config.sensitive_excludes)
                     if sources != summary.get("required_sources"):
@@ -2498,9 +2588,8 @@ class Council:
                 elif summary.get("synthesis_status") != "valid" and summary.get("roles", {}).get("chair"):
                     save(chair_continuation="authorization_required")
                 remaining = any(
-                    member["status"] in ("failed", "skipped", "held", "running")
-                    or (round_no == "2" and member["status"] == "planned")
-                    for round_no, members in summary["round_members"].items() for member in members
+                    member["status"] in ("failed", "skipped", "held", "running", "planned")
+                    for members in summary["round_members"].values() for member in members
                 )
                 status = "partial" if remaining else "completed" if any(counts.values()) else "noop"
                 if summary["status"] == "running":
