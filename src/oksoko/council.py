@@ -52,6 +52,10 @@ _UNKNOWN = "UNKNOWN"
 # It is derived on each read and never persisted.
 _SPLIT_VERIFIED = "split_sources_verified"
 _UNAVAILABLE_REPORTS = "unavailable_reports"
+_CHAIR_EVIDENCE_HOLDS = {
+    "member_evidence_incomplete", "legacy_source_scope_unverified",
+    "receipt_unverified", "legacy_receipt_unverified", "receipt_changed",
+}
 _DIAGNOSTIC_CHARS = 512
 _MAX_CONSECUTIVE_SYNTHESIS_PARSE_ERRORS = 2
 _EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -633,12 +637,14 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
     participation = all(r["requested"] > 0 and r["reported"] == r["requested"] for r in rounds.values())
     frozen_complete = (summary.get("rounds") != 2 or "round_1_snapshot" not in summary
                        or _frozen_sources_complete(summary))
-    participation = participation and frozen_complete
+    hold = summary.get("chair_continuation")
+    participation = participation and frozen_complete and hold != "member_evidence_incomplete"
     execution = (summary["status"] in ("completed", "needs_review")
                  and summary.get("retry_status") in (None, "completed", "noop"))
     records = summary.get("finding_tracking", {})
     missing = summary.get("missing_findings", {})
     delivered = (bool(records) and summary.get("synthesis_status") in ("valid", "incomplete")
+                 and hold not in _CHAIR_EVIDENCE_HOLDS
                  and not summary.get("incomplete_reports")
                  and not summary.get(_UNAVAILABLE_REPORTS)
                  and frozen_complete
@@ -1411,12 +1417,14 @@ class Council:
         part_id = member.get("active_round_2_part")
         transfer = summary.get("round_2_transfer") or {}
         dispatch = None
-        if part_id and transfer.get("version") in SOURCE_EVALUATION_VERSIONS:
+        if part_id:
             part = member["round_2_parts"][part_id]
-            dispatch = self._round_two_dispatch(summary, member, part_id, binding[-1], part)
-            binding.append(dispatch)
-            if transfer["version"] in REVISION_EVALUATION_VERSIONS:
-                part["dispatch_sequence"] = member["attempts"]
+            part.pop("task_id", None)
+            member.pop("task_id", None)
+            part["dispatch_sequence"] = member["attempts"]
+            if transfer.get("version") in SOURCE_EVALUATION_VERSIONS:
+                dispatch = self._round_two_dispatch(summary, member, part_id, binding[-1], part)
+                binding.append(dispatch)
         member["task_key"] = "council:" + _digest(json.dumps(binding))
         if dispatch is not None:
             part["dispatch"] = dict(dispatch, task_key=member["task_key"])
@@ -1763,37 +1771,60 @@ class Council:
 
     def _round_two_revision_response(self, directory, summary, member, packet, receipt):
         store = self.engine.store
-        dispatch = receipt["dispatch"]
+        versioned = packet.version in SOURCE_EVALUATION_VERSIONS
+        revisions = packet.version in REVISION_EVALUATION_VERSIONS
         prompt = self._round_two_request(packet, receipt)
-        binding = self._stage_task_binding(dict(summary, phase="round_2"), member, _digest(prompt),
-                                           receipt["dispatch_sequence"])
-        expected = self._round_two_dispatch(summary, member, packet.id, binding[-1], receipt)
-        task_key = "council:" + _digest(json.dumps([*binding, expected]))
-        if dispatch != dict(expected, task_key=task_key):
-            raise ValueError("A Round 2 revision does not match the frozen dispatch.")
-        task = store.find_task_by_idempotency_key(self.project.project_id, dispatch["task_key"])
-        spec = (task.execution_spec or {}) if task else {}
-        if (task is None or task.task_id != receipt["task_id"] or task.status != TaskStatus.SUCCEEDED
-                or task.assigned_provider != member["provider"] or task.permission_scope != _READ
-                or task.description != redact_secrets(prompt)
-                or spec.get("base_commit") != summary["base_commit"]
-                or any(spec.get(key) != member[key]["planned"] for key in ("model", "effort"))
-                or not store.completion_verified(task.task_id)):
-            raise ValueError("A Round 2 revision does not match a verified task.")
-        attempt = store.list_attempts(task.task_id)[-1]
-        if (attempt["attempt_id"] != receipt["attempt_id"] or attempt["provider"] != member["provider"]
+        task_id = receipt["task_id"]
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("A Round 2 response has no managed task.")
+        if versioned:
+            dispatch = receipt["dispatch"]
+            task_key = dispatch["task_key"]
+            expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), receipt)
+            if dispatch != dict(expected, task_key=task_key):
+                raise ValueError("A Round 2 response does not match the frozen dispatch.")
+        else:
+            task = store.get_task(task_id, project_id=self.project.project_id)
+            task_key = task.idempotency_key if task else None
+        keys = summary.get("quota_task_keys", [])
+        stages = member["attempts"]
+        sequence = receipt.get("dispatch_sequence")
+        if (type(stages) is not int or not 1 <= stages <= len(keys) or keys.count(task_key) != 1
+                or ((sequence is not None or revisions)
+                    and (type(sequence) is not int or not 1 <= sequence <= stages))):
+            raise ValueError("A Round 2 response does not match its dispatch sequence.")
+        # Older packet journals recorded the key or task ID without its stage number.
+        sequences = (sequence,) if sequence is not None else range(1, stages + 1)
+        if not any(self._review_task_key(summary, member, prompt, index, packet=packet, part=receipt) == task_key
+                   for index in sequences):
+            raise ValueError("A Round 2 response does not match its dispatch key.")
+        task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
+        if (task is None or task.task_id != task_id or task.project_id != self.project.project_id
+                or task.idempotency_key != task_key or task.status != TaskStatus.SUCCEEDED
+                or not self._matches_review_task(summary, member, task, prompt)
+                or not store.completion_verified(task_id)):
+            raise ValueError("A Round 2 response does not match a verified task.")
+        attempts = store.list_attempts(task_id)
+        attempt = attempts[-1] if attempts else {}
+        if (not attempt or (revisions and attempt["attempt_id"] != receipt["attempt_id"])
+                or attempt["task_id"] != task_id or attempt["session_id"] != task.session_id
+                or attempt["provider"] != member["provider"] or attempt["status"] != "succeeded"
+                or not attempt["completion_verified"] or not attempt["launch_authorized"]
                 or not attempt["launch_acknowledged"]
-                or attempt.get("worker_quota_pool") != member["effective_quota_pool"]):
-            raise ValueError("A Round 2 revision does not match its verified attempt.")
+                or attempt["worker_quota_pool"] != member["effective_quota_pool"]):
+            raise ValueError("A Round 2 response does not match its verified attempt.")
         return self._round_two_response(directory, member, packet, receipt["response_sha256"],
-                                        revision=dispatch["revision"])
+                                        revision=receipt.get("revision", 0))
 
     def _reconcile_round_two_revisions(self, directory, summary, member, packet, part, *, include_current=True):
         revisions = list(part.get("previous_revisions", []))
         if include_current:
             revisions.append(part)
-        if (len(revisions) != part.get("revision", 0) + int(include_current)
-                or any(receipt.get("revision", 0) != index for index, receipt in enumerate(revisions))
+        revision = part.get("revision", 0)
+        if (type(revision) is not int or len(revisions) != revision + int(include_current)
+                or any(not isinstance(receipt, dict) or type(receipt.get("revision", 0)) is not int
+                       or receipt.get("revision", 0) != index
+                       for index, receipt in enumerate(revisions))
                 or len({receipt["task_id"] for receipt in revisions}) != len(revisions)):
             raise ValueError("The Round 2 revision sequence has changed.")
         settled = {}
@@ -1926,6 +1957,9 @@ class Council:
             if not replay and part["delivery"] != "pending" and not part.get("retry_empty"):
                 break
             next_part = part
+            if part.get("retry_empty"):
+                next_part = dict(part, delivery="pending", evaluation="pending")
+                next_part.pop("retry_empty")
             if replay:
                 # Keep the previous receipt intact, including across interrupted retries.
                 next_part = dict(delivery="pending", evaluation="pending", revision=part.get("revision", 0) + 1)
@@ -1981,7 +2015,7 @@ class Council:
             self._skip(summary, by_name[name], code, reason)
         save()
         if retry:
-            reported = self._reported_reviewers(summary, str(round_no), packets=packets)
+            reported = self._reported_reviewers(summary, str(round_no), directory=directory, packets=packets)
             available = set(roster) | set(reported)
             if not self._quorum(available):
                 save(stop_code="quota_wait" if any(code == "quota_wait" for code, _ in denied.values())
@@ -2097,8 +2131,11 @@ class Council:
         task_id = previous.task_id if previous else None
         response = None
         if (part.get("task_id") not in (None, task_id)
-                or previous and not self._matches_review_task(summary, member, previous, prompt)):
+                or previous and (previous.project_id != self.project.project_id
+                                 or previous.idempotency_key != member["task_key"]
+                                 or not self._matches_review_task(summary, member, previous, prompt))):
             raise ValueError("The saved Round 2 task has changed.")
+        member["task_id"] = task_id
         if previous and previous.status == TaskStatus.SUCCEEDED and store.completion_verified(task_id):
             part["delivery"] = "delivered"
             digest = part.get("response_sha256")
@@ -2186,7 +2223,40 @@ class Council:
                 and receipt.get("scope") == _READ.value and receipt.get("task_id") == task.task_id
                 and receipt.get("attempt_id") == attempt["attempt_id"])
 
-    def _reported_reviewers(self, summary, round_no, *, packets=None):
+    def _verified_round_two_report_tasks(self, directory, summary, member, report, packets):
+        parts = member["round_2_parts"]
+        if (member.get("active_round_2_part") is not None
+                or report["task_id"] != parts[packets[-1].id]["task_id"]):
+            raise ValueError("The Round 2 report does not match its final packet.")
+        tasks = set()
+        reports = []
+        for packet in packets:
+            part = parts[packet.id]
+            if part["delivery"] != "delivered" or part["evaluation"] != "evaluated":
+                raise ValueError("The Round 2 report has incomplete packet evidence.")
+            if packet.version in REVISION_EVALUATION_VERSIONS:
+                states, _, settled, responses = self._reconcile_round_two_revisions(
+                    directory, summary, member, packet, part)
+                if states != dict.fromkeys(packet.sources, "evaluated"):
+                    raise ValueError("The reconciled Round 2 coverage has changed.")
+                response = packet.reconciled_response(responses, settled) if len(responses) > 1 else responses[0]
+            else:
+                if part.get("previous_revisions"):
+                    raise ValueError("Unexpected Round 2 revision history.")
+                response = self._round_two_revision_response(directory, summary, member, packet, part)
+                if not packet.evaluated(response):
+                    raise ValueError("The Round 2 packet coverage has changed.")
+            for receipt in (*part.get("previous_revisions", []), part):
+                task_id = receipt["task_id"]
+                if task_id in tasks:
+                    raise ValueError("Round 2 responses share a managed task.")
+                tasks.add(task_id)
+            reports.append(response)
+        if _digest("\n\n".join(reports)) != report["sha256"]:
+            raise ValueError("The Round 2 report does not match its packet responses.")
+        return tasks
+
+    def _reported_reviewers(self, summary, round_no, *, directory=None, packets=None):
         """Use completed reports as quorum evidence when retry has no work for their reviewers."""
         sources = summary.get("required_sources") if round_no == "1" else None
         prompt = self._round_prompt(None, summary, 1) if round_no == "1" else None
@@ -2207,20 +2277,24 @@ class Council:
             task_id = report.get("task_id")
             if not task_id or task_id in tasks:
                 continue
-            packet = packets[-1] if packets else None
-            part = member["round_2_parts"][packet.id] if packet else {}
-            expected_id = part.get("task_id", member.get("task_id"))
-            task_key = part.get("dispatch", {}).get("task_key", member.get("task_key"))
-            sequence = part.get("dispatch_sequence", member.get("attempts"))
-            if task_id != expected_id or not task_key or type(sequence) is not int or sequence < 1:
+            if packets:
+                try:
+                    managed = self._verified_round_two_report_tasks(directory, summary, member, report, packets)
+                except (OSError, SecurityError, ValueError, KeyError, TypeError):
+                    continue
+                if tasks.isdisjoint(managed):
+                    tasks.update(managed)
+                    names.append(name)
                 continue
-            request = self._round_two_request(packet, part) if packet else prompt
+            task_key = member.get("task_key")
+            sequence = member.get("attempts")
+            if task_id != member.get("task_id") or not task_key or type(sequence) is not int or sequence < 1:
+                continue
             task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
             if task is None or task.task_id != task_id or task.status != TaskStatus.SUCCEEDED:
                 continue
-            if request is None:  # Legacy Round 2 records without packet journals.
-                request = task.description
-            if (self._review_task_key(summary, member, request, sequence, packet=packet, part=part) != task_key
+            request = task.description if prompt is None else prompt
+            if (self._review_task_key(summary, member, request, sequence) != task_key
                     or not self._matches_review_task(summary, member, task, request)
                     or not store.completion_verified(task_id)
                     or sources and not self._verified_source_reviewer(summary, member, report, task)):
@@ -2793,7 +2867,8 @@ class Council:
                 and task.permission_scope == _READ and task.assigned_provider == member["provider"])
 
     def _resume_chair(self, directory, summary, session, save, cancel_event, *, packets=None):
-        if (not council_outcome(summary)["participation_complete"]
+        participation = council_outcome(dict(summary, chair_continuation=None))["participation_complete"]
+        if (not participation
                 or summary["rounds"] == 2 and not summary.get("round_2_complete")
                 or summary.get("incomplete_reports")):
             save(chair_continuation="member_evidence_incomplete")
@@ -2808,7 +2883,8 @@ class Council:
             save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
             return
         for round_no, members in summary["round_members"].items():
-            reported = self._reported_reviewers(summary, round_no, packets=packets if round_no == "2" else None)
+            reported = self._reported_reviewers(summary, round_no, directory=directory,
+                                                packets=packets if round_no == "2" else None)
             if len(reported) != len(members) or not self._quorum(reported):
                 if self._has_unreceipted_chair_completion(summary, calls):
                     save(chair_continuation="receipt_unverified", synthesis_status="incomplete", unresolved_loss=True)
@@ -3075,7 +3151,8 @@ class Council:
                 if resume_chair:
                     self._resume_chair(directory, summary, session, save, cancel_event, packets=packets)
                     phase = summary["phase"]
-                elif summary.get("synthesis_status") != "valid" and summary.get("roles", {}).get("chair"):
+                elif (summary.get("synthesis_status") != "valid" and summary.get("roles", {}).get("chair")
+                      and summary.get("chair_continuation") not in _CHAIR_EVIDENCE_HOLDS):
                     save(chair_continuation="authorization_required")
                 remaining = any(
                     member["status"] in ("failed", "skipped", "held", "running", "planned")
