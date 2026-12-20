@@ -463,6 +463,7 @@ class CodexTurnEvidence:
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
+        self._post_terminal_message = False
         self._progress_items: set[bytes] = set()
         self._turn_failed = False
         # Safe key paths only (never values): the first protected duplicate and tolerated ones.
@@ -533,6 +534,9 @@ class CodexTurnEvidence:
         if kind == "item.completed":
             item = event.get("item")
             if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                if self.completed or self._turn_failed:
+                    self._post_terminal_message = True
+                    return
                 text = item["text"].encode("utf-8", errors="replace")
                 if text:
                     self._messages.append(text)
@@ -664,6 +668,8 @@ class CodexTurnEvidence:
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
+        if self._post_terminal_message:
+            metadata["post_terminal_message"] = True
         return JsonTerminalOutput(text, self.session_id, metadata)
 
 
@@ -976,7 +982,10 @@ class CodexAdapter(BaseAdapter):
         if isinstance(tolerated := summary.metadata.get("tolerated_duplicate_keys"), list) and tolerated:
             metadata["tolerated_duplicate_keys"] = tolerated
             metadata["tolerated_duplicate_key_count"] = summary.metadata.get("tolerated_duplicate_key_count")
-        output_text = summary.text or proc.stdout.strip()
+        output_text = summary.text
+        # The raw transcript can contain an agent message discarded at the turn boundary.
+        if not output_text and not summary.metadata.get("post_terminal_message"):
+            output_text = proc.stdout.strip()
         stderr_fallback = terminal_error is not None and not terminal_error.strip()
         primary = proc.stderr if stderr_fallback else terminal_error
         retry_after = None

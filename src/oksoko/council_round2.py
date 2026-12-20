@@ -175,11 +175,15 @@ class RoundTwoPacket:
         results = {}
         for source, text in self.evidence:
             pairs, quote = assessments.get(source), evidence.get(source)
-            state = self._source_assessment(source, text, pairs, quote)
             if self.version in REVISION_EVALUATION_VERSIONS and source not in assessments:
                 state = "omitted"
+                if (self.version == GROUNDED_EVALUATION_VERSION and source in evidence
+                        and not self._source_quote_applies(source, text, quote)):
+                    state = "invalid"
             elif self.version in REVISION_EVALUATION_VERSIONS and pairs is None:
                 state = "invalid"
+            else:
+                state = self._source_assessment(source, text, pairs, quote)
             record = dict(pairs) if state == "evaluated" else None
             results[source] = (state, (record, quote) if record is not None else None)
         return results
@@ -237,6 +241,10 @@ class RoundTwoPacket:
             elif _comparison_text(basis) == _comparison_text(observation):
                 return "invalid"
         return "unresolved" if status == "unresolved" else "evaluated"
+
+    def _source_quote_applies(self, source, text, quote):
+        others = tuple(other for key, other in self.evidence if key != source and text not in other)
+        return _quote_applies(quote, text, others)
 
     def _verified_quotes(self, record):
         if (record.keys() != {"type", "part", "assessment", "rationale", "evidence"}
