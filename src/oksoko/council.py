@@ -1871,11 +1871,12 @@ class Council:
         for packet in packets:
             part = parts[packet.id]
             if packet.version in REVISION_EVALUATION_VERSIONS and part.get("previous_revisions"):
-                states, origins, settled, responses = self._reconcile_round_two_revisions(
+                states, _, settled, responses = self._reconcile_round_two_revisions(
                     directory, summary, member, packet, part)
                 if any(state != "evaluated" for state in states.values()):
                     raise ValueError("The reconciled Round 2 coverage has changed.")
-                report = packet.reconciled_response([responses[i] for i in sorted(set(origins.values()))], settled)
+                # Findings and dissent can be independent of a revision's source assessments.
+                report = packet.reconciled_response(responses, settled)
             else:
                 report = self._round_two_response(directory, member, packet, part["response_sha256"])
             reports.append(report)

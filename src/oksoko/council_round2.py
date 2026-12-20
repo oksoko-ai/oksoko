@@ -189,7 +189,7 @@ class RoundTwoPacket:
         return results
 
     def reconciled_response(self, responses, settled):
-        """Present the selected assessments and each supporting revision's report text."""
+        """Present the settled assessments and report text from every verified revision."""
         evidence = {}
         assessments = {}
         for source in self.sources:
