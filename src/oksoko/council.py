@@ -1652,6 +1652,13 @@ class Council:
             ):
                 raise ValueError("The frozen Round 2 packet plan has changed.")
             return packets
+        if version == GROUNDED_EVALUATION_VERSION and any(
+            len(text) > 320 and not text.strip() for packet in packets for _, text in packet.evidence
+        ):
+            reason = "Round 2 evidence contains a blank excerpt longer than the 320-character quote limit."
+            save(status="stopped", stop_code="round_2_impossible_evidence", reason=reason,
+                 round_2_complete=False, unresolved_loss=True)
+            raise ValueError(reason)
         summary["round_2_transfer"] = manifest
         for member in roster:
             legacy_complete = member["status"] == "reported" and packets[0].part is None
@@ -2398,6 +2405,7 @@ class Council:
         previous_provider, stage = None, 0
         last_task_key = None
         started = False
+        chair = summary["roles"]["chair"]
         for sequence, call in enumerate(calls):
             index = call["packet"] - 1
             if not 0 <= index < len(coverage.packets):
@@ -2422,8 +2430,15 @@ class Council:
                         or "preadmission_quota_denial" in call):
                     return "receipt_unverified"
                 # An interrupted pre-dispatch entry can precede its later authorized replacement.
-                if (dispatched.get(task_key, -1) <= sequence
-                        and (task or task_key in summary["quota_task_keys"])):
+                if dispatched.get(task_key, -1) > sequence:
+                    continue
+                if (previous_provider is not None and name != previous_provider
+                        and (call.get("retry") or task_key in dispatch_keys)):
+                    if task is not None or not self._chair_rotation_before_stage(
+                        directory, summary, sequence, coverage.packets[index].index_only,
+                    ):
+                        return "receipt_unverified"
+                elif task or task_key in summary["quota_task_keys"]:
                     return "receipt_unverified"
                 continue  # Interrupted before stage admission.
             if dispatch != self._chair_dispatch(summary, member, prompt, task_key):
@@ -2496,14 +2511,52 @@ class Council:
             coverage.received.add(index)
             coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
             call.update(received=True, task_id=task.task_id)
-        chair = summary["roles"]["chair"]
         if chair["provider"] == previous_provider:
             if (chair.get("task_key") != last_task_key or chair.get("attempts") != stage
                     or chair.get("started") and not started):
                 return "receipt_unverified"
         elif any(chair.get(key) for key in ("task_key", "task_id", "attempts", "started")):
             return "receipt_unverified"
+        elif previous_provider is not None and calls[-1]["provider"] != chair["provider"]:
+            return "receipt_unverified"
         return None
+
+    @staticmethod
+    def _chair_rotation_before_stage(directory, summary, sequence, index_only):
+        # A full first pass of taskless denials can rotate back to the first
+        # provider and reuse its stage-one key without a new dispatch. The
+        # caller has already verified the earlier dispatch bindings and tasks.
+        calls = summary["synthesis_calls"]
+        providers = summary["synthesis_plan"]["providers"]
+        reports = summary["round_reports"][str(summary["rounds"])]
+        if (summary.get("chair") is not None or sequence < 2
+                or sequence != len(providers) or len(calls) != sequence + 1
+                or providers != [entry["provider"] for entry in reports]
+                or [call["provider"] for call in calls] != providers + providers[:1]
+                or summary.get("active_synthesis_call") not in (None, sequence)):
+            return False
+        pending = calls[sequence]
+        chair = summary["roles"]["chair"]
+        if (pending["packet"] != 1 or pending.get("index_only") is not index_only
+                or pending.get("retry") is not True or pending.get("received") is not False
+                or pending.get("requested_ids") is None or any(key in pending for key in (
+                    "authorization", "dispatch", "outcome", "task_id", "attempt_id", "receipt_sha256"
+                ))
+                or chair["provider"] != pending["provider"] or chair["status"] != "planned"
+                or chair.get("started") is not False
+                or any(key in chair for key in ("task_key", "task_id", "attempts", "code"))
+                or any(summary.get(key) is not None for key in ("findings_task_id", "findings_sha256"))
+                or any(summary.get(key) for key in ("finding_decision_history", "synthesis_sources", "synthesis_targets"))
+                or any(directory.glob("chair-receipt-*.md")) or any(directory.glob("findings.md"))):
+            return False
+        return all(
+            call["packet"] == 1 and call.get("index_only") is index_only
+            and call.get("retry") is False and call.get("received") is False
+            and call.get("outcome") == "quota_wait" and "task_id" in call and call["task_id"] is None
+            and "preadmission_quota_denial" in call
+            and not any(key in call for key in ("authorization", "requested_ids", "receipt_sha256", "attempt_id"))
+            for call in calls[:sequence]
+        )
 
     def _commit_chair_coverage(self, directory, summary, coverage, save):
         snapshot = coverage.snapshot()
