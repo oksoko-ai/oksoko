@@ -81,6 +81,18 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _evaluation_record_line(line):
+    from oksoko.council_decisions import object_pairs
+
+    line = line.lstrip()
+    # Discard malformed JSON records and broken-out type fields as well as complete records.
+    start = line.lstrip("[ \t")
+    if _EVALUATION_MARKER.match(start) or (start.startswith("{") and _EVALUATION_MARKER.search(start)):
+        return True
+    # Preserve duplicate keys when inspecting JSON-escaped type fields.
+    return line.startswith("{") and ("type", "ROUND_2_EVALUATION") in (object_pairs(line) or ())
+
+
 class RoundTwoBudgetError(ValueError):
     """The worker request cannot fit the required Round 2 evidence."""
 
@@ -194,7 +206,7 @@ class RoundTwoPacket:
         assessments = {}
         for source in self.sources:
             assessments[source], evidence[source] = settled[source]
-        bodies = ["\n".join(line for line in response.splitlines() if not _EVALUATION_MARKER.search(line))
+        bodies = ["\n".join(line for line in response.splitlines() if not _evaluation_record_line(line))
                   for response in responses]
         record = _json({"type": "ROUND_2_EVALUATION", "part": self.id,
                         "evidence": evidence, "assessments": assessments})

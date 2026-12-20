@@ -534,13 +534,14 @@ class CodexTurnEvidence:
             self.session_id = session
         if kind == "item.completed":
             item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            if isinstance(item, dict) and item.get("type") == "agent_message":
                 if self.completed or self._turn_failed:
                     self._post_terminal_message = True
                     return
-                text = item["text"].encode("utf-8", errors="replace")
-                self._empty_final_message = not text
-                if text:
+                message = item.get("text")
+                self._empty_final_message = not isinstance(message, str) or not message.strip()
+                if isinstance(message, str) and message:
+                    text = message.encode("utf-8", errors="replace")
                     self._messages.append(text)
                     self._message_bytes += len(text)
                     while self._message_bytes > MAX_RECORD_BYTES or len(self._messages) > 64:
@@ -667,7 +668,7 @@ class CodexTurnEvidence:
         if self.tolerated_duplicate_key_count:
             metadata["tolerated_duplicate_keys"] = [dict(entry) for entry in self.tolerated_duplicate_keys]
             metadata["tolerated_duplicate_key_count"] = self.tolerated_duplicate_key_count
-        if self._messages:
+        if self._messages and not self._empty_final_message:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
         if self._empty_final_message:
