@@ -132,8 +132,6 @@ def _open_writer_lock(path: Path, platform: LinuxPlatformAdapter) -> int:
 
 @contextmanager
 def _locked_writer_file(path: Path, platform: LinuxPlatformAdapter, deadline: float) -> Iterator[None]:
-    import fcntl
-
     pid = os.getpid()
     with _memory_write_locks_guard:
         try:
@@ -148,7 +146,7 @@ def _locked_writer_file(path: Path, platform: LinuxPlatformAdapter, deadline: fl
             raise SecurityError("Unsafe private memory writer lock")
         while True:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                platform.lock_file_descriptor(fd, exclusive=True, blocking=False)
                 break
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
