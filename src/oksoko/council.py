@@ -1982,18 +1982,40 @@ class Council:
             if size > _ROUND_CONTEXT_BYTES:
                 save(stop_code="budget_exhausted", round_2_complete=False, unresolved_loss=True)
                 raise ValueError("A rendered Round 2 packet exceeds the worker byte budget.")
-            part = parts[packet.id] = next_part
-            part["prompt_bytes"] = size
-            member["active_round_2_part"] = packet.id
+            bounded_retry = (selected is not None and packet.version in REVISION_EVALUATION_VERSIONS
+                             or packet.version == GROUNDED_EVALUATION_VERSION and next_part.get("revision", 0) > 0)
+            limit = 1 if bounded_retry else None
+            prior_part = part
+            prior_member = dict(member, model=member["model"].copy(), effort=member["effort"].copy())
+            quota_keys = summary.get("quota_task_keys")
+            quota_count = len(quota_keys) if quota_keys is not None else 0
+            dispatch_saved = False
+
+            def save_stage():
+                nonlocal dispatch_saved
+                save()
+                dispatch_saved = True
 
             def receipt():
                 part["delivery"] = "delivered"
 
-            bounded_retry = (selected is not None and packet.version in REVISION_EVALUATION_VERSIONS
-                             or packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0) > 0)
-            limit = 1 if bounded_retry else None
-            review = self._report(summary, session, member, prompt, save, cancel_event,
-                                  receipt=receipt, attempt_limit=limit)
+            try:
+                part = parts[packet.id] = dict(next_part, prompt_bytes=size)
+                member["active_round_2_part"] = packet.id
+                review = self._report(summary, session, member, prompt, save_stage, cancel_event,
+                                      receipt=receipt, attempt_limit=limit)
+            except BaseException:
+                # Admission follows the dispatch save. Until then, keep the exact
+                # prior state when the outer interruption handler saves the run.
+                if not dispatch_saved:
+                    parts[packet.id] = prior_part
+                    member.clear()
+                    member.update(prior_member)
+                    if quota_keys is None:
+                        summary.pop("quota_task_keys", None)
+                    else:
+                        del quota_keys[quota_count:]
+                raise
             task_id, response = review if review else (member.get("task_id"), None)
             self._finish_round_two_part(
                 directory, summary, member, packets, packet, save, task_id=task_id, response=response,
@@ -2112,6 +2134,10 @@ class Council:
         if packet is None:
             raise ValueError("The active Round 2 packet is outside the frozen plan.")
         part = member["round_2_parts"][packet.id]
+        task_key = member.get("task_key")
+        sequence = member.get("attempts")
+        if not isinstance(task_key, str) or not task_key or type(sequence) is not int or sequence < 1:
+            raise ValueError("The active Round 2 packet has no verifiable dispatch identity.")
         if packet.version == GROUNDED_EVALUATION_VERSION and part.get("revision", 0):
             states, _, _, _ = self._reconcile_round_two_revisions(directory, summary, member, packet, part,
                                                                 include_current=False)
@@ -2119,20 +2145,22 @@ class Council:
         prompt = self._round_two_request(packet, part)
         if packet.evidence:
             expected = self._round_two_dispatch(summary, member, packet.id, _digest(prompt), part)
-            if part.get("dispatch") != dict(expected, task_key=member["task_key"]):
+            if part.get("dispatch") != dict(expected, task_key=task_key):
                 raise ValueError("The saved Round 2 dispatch binding has changed.")
-        sequence = member["attempts"]
         if (part.get("dispatch_sequence", sequence) != sequence
                 or self._review_task_key(summary, member, prompt, sequence, packet=packet, part=part)
-                != member["task_key"]):
+                != task_key):
             raise ValueError("The saved Round 2 task identity has changed.")
+        keys = summary.get("quota_task_keys")
+        if not isinstance(keys, list) or keys.count(task_key) != 1:
+            raise ValueError("The saved Round 2 dispatch is missing or duplicated in the quota journal.")
         store = self.engine.store
-        previous = store.find_task_by_idempotency_key(self.project.project_id, member["task_key"])
+        previous = store.find_task_by_idempotency_key(self.project.project_id, task_key)
         task_id = previous.task_id if previous else None
         response = None
-        if (part.get("task_id") not in (None, task_id)
+        if (part.get("task_id") not in (None, task_id) or member.get("task_id") not in (None, task_id)
                 or previous and (previous.project_id != self.project.project_id
-                                 or previous.idempotency_key != member["task_key"]
+                                 or previous.idempotency_key != task_key
                                  or not self._matches_review_task(summary, member, previous, prompt))):
             raise ValueError("The saved Round 2 task has changed.")
         member["task_id"] = task_id
