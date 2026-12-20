@@ -2086,7 +2086,11 @@ class Council:
                 except FileNotFoundError:
                     pass
             if response is None:
-                cached = (previous.result_summary or "").strip()
+                cached = self.engine._cached_council_worker_output(task_id)
+                if cached is None and digest:
+                    # Older task summaries are usable only when bound to a saved report digest.
+                    cached = previous.result_summary
+                cached = (cached or "").strip()
                 if packet.version in REVISION_EVALUATION_VERSIONS:
                     cached = cached.replace("\r\n", "\n").replace("\r", "\n")
                 if (cached and "[truncated by Oksoko" not in cached

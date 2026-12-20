@@ -463,6 +463,7 @@ class CodexTurnEvidence:
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
+        self._empty_final_message = False
         self._post_terminal_message = False
         self._progress_items: set[bytes] = set()
         self._turn_failed = False
@@ -538,6 +539,7 @@ class CodexTurnEvidence:
                     self._post_terminal_message = True
                     return
                 text = item["text"].encode("utf-8", errors="replace")
+                self._empty_final_message = not text
                 if text:
                     self._messages.append(text)
                     self._message_bytes += len(text)
@@ -668,6 +670,8 @@ class CodexTurnEvidence:
         if self._messages:
             # The last agent message is the answer; earlier ones are progress notes.
             metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
+        if self._empty_final_message:
+            metadata["empty_final_message"] = True
         if self._post_terminal_message:
             metadata["post_terminal_message"] = True
         return JsonTerminalOutput(text, self.session_id, metadata)
@@ -999,7 +1003,10 @@ class CodexAdapter(BaseAdapter):
             metadata["check_commands"] = checks
         if ok and (source_reads := summary.metadata.get("source_reads")):
             metadata["source_reads"] = source_reads
-        if isinstance(message := summary.metadata.get("final_message"), str) and message:
+        message = summary.metadata.get("final_message")
+        if ok and (not message or summary.metadata.get("empty_final_message")):
+            metadata["missing_final_message"] = True
+        if isinstance(message, str) and message:
             if ok:
                 metadata["final_message"] = message
             elif err_kind in (ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
