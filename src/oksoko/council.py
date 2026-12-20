@@ -1381,6 +1381,7 @@ class Council:
         member["task_key"] = "council:" + _digest(json.dumps(binding))
         if dispatch is not None:
             part["dispatch"] = dict(dispatch, task_key=member["task_key"])
+        call = None
         if summary["phase"] == "synthesis" and summary.get("active_synthesis_call") is not None:
             call = summary["synthesis_calls"][summary["active_synthesis_call"]]
             call["dispatch"] = self._chair_dispatch(summary, member, prompt, member["task_key"])
@@ -1416,6 +1417,13 @@ class Council:
             except TaskCanceledError as exc:
                 result = {"status": TaskStatus.CANCELED.value, "error_message": str(exc)}
             except QuotaAdmissionDenied as exc:
+                # Managed admission raises this before creating a new task. Bind the
+                # denial to the dispatch before saving the outcome of this stage.
+                if (call is not None and not processes and not evidence
+                        and self.engine.store.find_task_by_idempotency_key(
+                            self.project.project_id, member["task_key"],
+                        ) is None):
+                    call["preadmission_quota_denial"] = member["task_key"]
                 result = {"status": TaskStatus.PAUSED_QUOTA.value, "error_message": str(exc)}
             except (PolicyViolationError, GitError) as exc:
                 result = {"status": "blocked", "error_message": str(exc)}
@@ -2089,11 +2097,50 @@ class Council:
         # A verified task that reached completion before its report was journaled needs review.
         member.update(status="held", code="interrupted_result")
 
+    def _verified_source_reviewer(self, summary, member, report, prompt):
+        receipt = report.get("source_review") or {}
+        sequence = member.get("attempts")
+        if (type(sequence) is not int or sequence < 1
+                or member.get("task_id") != report.get("task_id")
+                or member.get("process_completion") != "verified"
+                or receipt != member.get("source_review") or receipt.get("status") != "verified"
+                or receipt.get("observed_read") is not True
+                or receipt.get("sources") != dict.fromkeys(summary["required_sources"], "verified")):
+            return False
+        binding = self._stage_task_binding(dict(summary, phase="review"), member, prompt, sequence)
+        task_key = "council:" + _digest(json.dumps(binding))
+        if member.get("task_key") != task_key:
+            return False
+        store = self.engine.store
+        task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
+        spec = (task.execution_spec or {}) if task else {}
+        if (task is None or task.task_id != report.get("task_id") or task.role != Role.WORKER
+                or task.status != TaskStatus.SUCCEEDED or task.assigned_provider != member["provider"]
+                or task.permission_scope != _READ or task.description != redact_secrets(prompt)
+                or spec.get("base_commit") != summary["base_commit"]
+                or any(spec.get(key) != member[key]["planned"] for key in ("model", "effort"))
+                or not store.completion_verified(task.task_id)):
+            return False
+        attempts = store.list_attempts(task.task_id)
+        if not attempts:
+            return False
+        attempt = attempts[-1]
+        return (attempt["session_id"] == task.session_id and attempt["provider"] == member["provider"]
+                and attempt["worker_quota_pool"] == member["effective_quota_pool"]
+                and attempt["status"] == "succeeded" and attempt["completion_verified"]
+                and attempt["launch_authorized"] and attempt["launch_acknowledged"]
+                and receipt.get("project_id") == self.project.project_id
+                and receipt.get("base_commit") == summary["base_commit"]
+                and receipt.get("scope") == _READ.value and receipt.get("task_id") == task.task_id
+                and receipt.get("attempt_id") == attempt["attempt_id"])
+
     def _reported_reviewers(self, summary, round_no):
         """Use completed reports as quorum evidence when retry has no work for their reviewers."""
         sources = summary.get("required_sources") if round_no == "1" else None
+        prompt = self._round_prompt(None, summary, 1) if sources else None
         reports = {entry["report_id"]: entry for entry in summary["round_reports"][round_no]}
         names = []
+        source_tasks = set()
         for member in summary["round_members"][round_no]:
             if member["status"] != "reported" or member["report_id"] not in reports:
                 continue
@@ -2101,15 +2148,11 @@ class Council:
             name = member["provider"]
             if name != report["provider"] or self._profile_changed(self._member(FleetMember(name)), member):
                 continue
-            if sources and (
-                not member.get("task_id") or member["task_id"] != report["task_id"]
-                or member.get("process_completion") != "verified"
-                or report.get("source_review") != member.get("source_review")
-                or (report.get("source_review") or {}).get("status") != "verified"
-                or report["source_review"].get("sources") != dict.fromkeys(sources, "verified")
-                or not self.engine.store.completion_verified(report["task_id"])
-            ):
-                continue
+            if sources:
+                task_id = report.get("task_id")
+                if task_id in source_tasks or not self._verified_source_reviewer(summary, member, report, prompt):
+                    continue
+                source_tasks.add(task_id)
             names.append(name)
         return names
 
@@ -2308,6 +2351,7 @@ class Council:
         dispatched = {call["dispatch"].get("task_key"): i for i, call in enumerate(calls) if call.get("dispatch")}
         previous_provider, stage = None, 0
         last_task_key = None
+        started = False
         for sequence, call in enumerate(calls):
             index = call["packet"] - 1
             if not 0 <= index < len(coverage.packets):
@@ -2328,17 +2372,29 @@ class Council:
             dispatch = call.get("dispatch")
             task = store.find_task_by_idempotency_key(self.project.project_id, task_key)
             if dispatch is None:
-                if call.get("task_id") or call.get("received") or call.get("receipt_sha256") or call.get("outcome"):
+                if (any(call.get(key) for key in ("task_id", "attempt_id", "received", "receipt_sha256", "outcome"))
+                        or "preadmission_quota_denial" in call):
                     return "receipt_unverified"
                 # An interrupted pre-dispatch entry can precede its later authorized replacement.
                 if (dispatched.get(task_key, -1) <= sequence
                         and (task or task_key in summary.get("quota_task_keys", ()))):
                     return "receipt_unverified"
                 continue  # Interrupted before stage admission.
-            if dispatch != self._chair_dispatch(summary, member, prompt, task_key) or task is None:
+            if dispatch != self._chair_dispatch(summary, member, prompt, task_key):
                 return "receipt_unverified"
+            if name != previous_provider:
+                started = False
             previous_provider, stage = name, next_stage
             last_task_key = task_key
+            if "preadmission_quota_denial" in call:
+                if (task is not None or call["preadmission_quota_denial"] != task_key
+                        or task_key not in summary.get("quota_task_keys", ())
+                        or call.get("outcome") not in (None, "quota_wait")
+                        or any(call.get(key) for key in ("task_id", "attempt_id", "received", "receipt_sha256"))):
+                    return "receipt_unverified"
+                continue
+            if task is None:
+                return "receipt_unverified"
             selection = task.execution_spec or {}
             if (call.get("task_id") not in (None, task.task_id) or task.permission_scope != _READ
                     or task.assigned_provider != dispatch["provider"] or task.description != redact_secrets(prompt)
@@ -2351,7 +2407,10 @@ class Council:
                 or row.get("error_kind") == ErrorKind.POLICY_REFUSAL.value for row in attempts
             ):
                 return "replay_blocked"
+            if not attempts:
+                return "receipt_unverified"
             launched = [row for row in attempts if row["launch_authorized"] or row["launch_acknowledged"]]
+            started = started or bool(launched)
             if any(row["status"] in ("running", "launch_uncertain") for row in attempts) or any(
                 not row["launch_authorized"] or not row["launch_acknowledged"] for row in launched
             ):
@@ -2359,12 +2418,13 @@ class Council:
             if any(row["worker_quota_pool"] != pool for row in launched):
                 return "receipt_unverified"
             if task.status != TaskStatus.SUCCEEDED:
-                if (not launched and not (call.get("received") or call.get("receipt_sha256"))
+                if (not launched and all(row["status"] == "not_started" for row in attempts)
+                        and not (call.get("received") or call.get("receipt_sha256") or call.get("attempt_id"))
                         and task.status in (TaskStatus.PENDING, TaskStatus.BLOCKED, TaskStatus.FAILED,
                                             TaskStatus.CANCELED, TaskStatus.PAUSED_QUOTA)):
                     continue
                 if (launched and call.get("outcome") == "quota_wait"
-                        and not (call.get("received") or call.get("receipt_sha256"))
+                        and not (call.get("received") or call.get("receipt_sha256") or call.get("attempt_id"))
                         and task.error_kind == ErrorKind.QUOTA_EXHAUSTED
                         and all(row["status"] == "failed" and row["error_kind"] == ErrorKind.QUOTA_EXHAUSTED.value
                                 for row in launched)):
@@ -2389,9 +2449,12 @@ class Council:
             coverage.record(index, output, retry=call["retry"], task_id=task.task_id)
             call.update(received=True, task_id=task.task_id)
         chair = summary["roles"]["chair"]
-        if chair.get("task_key") is not None or chair["provider"] == previous_provider:
-            if chair.get("task_key") != last_task_key or chair.get("attempts") != stage:
+        if chair["provider"] == previous_provider:
+            if (chair.get("task_key") != last_task_key or chair.get("attempts") != stage
+                    or chair.get("started") and not started):
                 return "receipt_unverified"
+        elif any(chair.get(key) for key in ("task_key", "task_id", "attempts", "started")):
+            return "receipt_unverified"
         return None
 
     def _commit_chair_coverage(self, directory, summary, coverage, save):
