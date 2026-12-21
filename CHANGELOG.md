@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.0]
+
+- Reorganize the panel into Work, Jobs, Projects, Agents, and Settings. Work keeps requests and drafts with their selected context. Project review and change preparation display their scope before submission.
+- Give Jobs project and task filters, typed links, and distinct work, delivery, and council evidence. Council operator controls require the current decision revision. Delivery apply continues to require the reviewed manifest.
+- Guide the user through setup by purpose, with account checks and project registration as explicit choices. Update the personal Skill and local MCP setup instructions for claimed capabilities, permissions, and recovery.
+- Expose requested, planned, and reported task evidence in authorized MCP responses. Report available quota observations with their times and preserve unknown values.
+
 ## [0.7.12]
 
 Maintenance update. Existing v0.7.11 databases retain schema 9. See [v0.7.12 verification scope](KNOWN_LIMITATIONS.md#v0712-verification-scope) for evidence and platform limits.

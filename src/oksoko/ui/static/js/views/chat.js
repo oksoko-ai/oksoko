@@ -2,6 +2,7 @@ import {get, post} from "../api.js";
 import {button, copper, empty, errorBox, field, h, pill, promptCounter, run, showDialog, showError} from "../dom.js";
 import {dateLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
+import {routeParam} from "../router.js";
 import {chatQuery, isActive, requestId, saveChatLocation, savePendingMessages, store} from "../store.js";
 import {agentLabel, supportsAutomaticChat} from "./agents.js";
 import {chooseFolder} from "./projects.js";
@@ -11,7 +12,58 @@ const workPath = id => "/api/work/" + encodeURIComponent(id);
 const pendingMessages = store.pendingMessages;
 const maxPrompt = 8000;
 const maxPromptBytes = 16000;
+const maxProjectPrompt = 2000;
 const workModes = ["analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"];
+const composerLabels = {
+  work: ["Work", "Çalış"],
+  target: ["Target project", "Hedef proje"],
+  noProject: ["No project", "Projesiz"],
+  unavailableProject: ["Project unavailable", "Proje kullanılamıyor"],
+  chooseProject: ["Choose a registered project.", "Kayıtlı bir proje seçin."],
+  ask: ["Ask a question", "Soru sor"],
+  inspect: ["Inspect project", "Projeyi incele"],
+  write: ["Prepare changes", "Değişiklik hazırla"],
+  joint: ["Joint reply", "Ortak yanıt"],
+  chatScope: ["Chat only · No project files", "Yalnızca sohbet · Proje dosyaları okunmaz"],
+  workScope: ["Read-only · Only an explicitly selected folder is inspected.", "Salt okunur · Yalnızca açıkça seçilen klasör incelenir."],
+  jointScope: ["Joint reply · No project files", "Ortak yanıt · Proje dosyaları okunmaz"],
+  isolated: ["Write in a separate copy", "Ayrı kopyada yazma"],
+  confirmWrite: ["Allow writing in a separate copy", "Ayrı kopyada yazmaya izin ver"],
+  projectReadOnly: ["Project submissions are unavailable in this session.", "Bu oturumda proje işi gönderilemez."],
+  automaticAgent: ["Automatic agent selection", "Otomatik ajan seçimi"],
+  noPaidFallback: ["Paid API fallback is off.", "Ücretli API’ye geçiş kapalı."],
+  queued: ["Queued", "Sıraya alındı"],
+  openJobs: ["Open Jobs", "İşleri aç"],
+  uncertainWrite: ["The write request may have been queued. Check Jobs before taking further action.",
+    "Yazma isteği sıraya alınmış olabilir. Başka işlem yapmadan önce İşler’i kontrol edin."],
+};
+const copy = key => composerLabels[key][locale.lang === "tr" ? 1 : 0];
+const inFlight = new Set();
+const unconfirmedWrites = new Set();
+const projectJobsLink = (project, id) => "#/jobs?" + new URLSearchParams({project, type: "task", ...(id && {id})});
+const projectFlightKey = project => "project-job:" + project;
+
+// A lost response cannot be reconciled by replaying POST /api/jobs. Persist only
+// the project lock, without the prompt or approval, across reloads in this tab.
+function writeUnconfirmed(project) {
+  try {
+    return unconfirmedWrites.has(project) || sessionStorage.getItem("oksoko.writeUnconfirmed." + project) === "1";
+  } catch {
+    return unconfirmedWrites.has(project);
+  }
+}
+
+function markWrite(project, pending) {
+  if (pending) unconfirmedWrites.add(project);
+  else unconfirmedWrites.delete(project);
+  try {
+    const key = "oksoko.writeUnconfirmed." + project;
+    if (pending) sessionStorage.setItem(key, "1");
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The module-level lock still covers navigation if storage is unavailable.
+  }
+}
 const cancelable = new Set(["awaiting_approval", "scheduled", "queued", "running", "paused_quota"]);
 const textExtensions = [".txt", ".md", ".csv", ".json", ".log"];
 const imageTypes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"};
@@ -160,7 +212,7 @@ function attemptFailed(attempt) {
     || Boolean(attempt.error_kind && !["none", "canceled"].includes(attempt.error_kind));
 }
 
-function openWorkDetails(ctx, initialJob, showFailure = false) {
+export function openWorkDetails(ctx, initialJob, showFailure = false) {
   const endpoint = workPath(initialJob.id);
   const version = job => JSON.stringify([
     job.status, job.updated_at, job.review?.passed, job.share_state, canApprove(job), missedSchedule(job), job.error_detail,
@@ -305,17 +357,24 @@ const chatAvailabilityErrors = {
 };
 
 export function mountChat(ctx) {
+  const initialTarget = !store.chatId && !store.chatWorkspace && routeParam("project");
+  if (initialTarget) {
+    store.chatWorkspace = initialTarget;
+    saveChatLocation();
+  }
   let chats = [];
   let jobs = [];
   let chat = null;
-  let busy = false;
   let sending = null;
   let projects = null;
-  const scopedFolders = new Map();
   let composerMode = "chat";
   let selection = 0;
+  let historyWorkspace = store.chatWorkspace;
   let threadSignature;
+  let threadRead = 0;
   let updateDetails;
+  let assignmentDialog;
+  const jointRequests = new Map();
   let availability = "";
   let availabilityError;
   const availabilityText = h("p", {role: "status", class: "wrap"});
@@ -327,12 +386,19 @@ export function mountChat(ctx) {
   const workspaceError = errorBox();
   const thread = h("div", {class: "stack chat-thread"});
   const sendIcon = svgIcon("send", 18);
+  const draftKey = () => store.chatId || (store.chatWorkspace ? "new-chat:" + store.chatWorkspace : null);
+  const projectAction = () => composerMode === "inspect" || composerMode === "write";
+  const selectedProject = () => projects?.find(project => project.id === store.chatWorkspace);
+  const isBusy = () => inFlight.has(draftKey())
+    || (projectAction() && inFlight.has(projectFlightKey(store.chatWorkspace)));
   const editor = h("textarea", {
     rows: "2",
     placeholder: t("chatPlaceholder"),
     "aria-label": t("message"),
+    "aria-describedby": "chat-prompt-count",
     oninput: () => {
-      store.drafts.set(store.chatId, editor.value);
+      store.drafts.set(draftKey(), editor.value);
+      writeApproval.checked = false;
       updateComposer();
     },
     onkeydown: event => {
@@ -343,131 +409,145 @@ export function mountChat(ctx) {
       }
     },
   });
-  const {counter, update: countPrompt} = promptCounter(editor, "chat-prompt-count", maxPrompt, maxPromptBytes);
-  const send = copper(sendIcon, null, {
+  const counter = h("p", {class: "muted work-prompt-count", id: "chat-prompt-count"});
+  const send = copper(t("send"), null, {
     type: "submit",
-    class: "button copper send-circle",
-    "aria-label": t("send"),
-    title: t("send"),
+    class: "button copper work-send",
+    "aria-describedby": "work-authority",
   });
-  const modeChatBtn = h("button", {
+  const methods = [
+    ["chat", copy("ask")], ["inspect", copy("inspect")], ["write", copy("write")],
+    ["joint", copy("joint")], ["work", t("assignShort")],
+  ].map(([mode, label]) => [mode, h("button", {
     type: "button",
-    "aria-pressed": "true",
-    onclick: () => setMode("chat"),
-  }, t("chat"));
-  const modeWorkBtn = h("button", {
-    type: "button",
-    "aria-pressed": "false",
-    onclick: () => setMode("work"),
-  }, t("assignShort"));
-  const modeSwitch = h("div", {class: "segmented", role: "group", "aria-label": t("chooseAction")},
-    modeChatBtn, modeWorkBtn);
-  const folder = button("", () => selectFolder(), {class: "button compact"});
-  const noFolder = button(t("noFolder"), () => setFolder(store.chatWorkspace, ""), {class: "button ghost compact"});
-  const form = h("form", {class: "card composer", onsubmit: event => {
+    onclick: () => setMode(mode),
+    "data-work-mode": mode,
+  }, label)]);
+  const modeSwitch = h("div", {class: "row segmented work-methods", role: "group", "aria-label": t("chooseAction")},
+    methods.map(([, control]) => control));
+  const workspace = h("select", {id: "work-project-target", onchange: () => {
+    if (workspace.value === store.chatWorkspace) return;
+    const nextMode = composerMode === "inspect" ? "inspect" : "chat";
+    store.chatWorkspace = workspace.value;
+    changeChat(null);
+    setMode(nextMode);
+  }});
+  const authority = h("p", {class: "work-authority wrap", id: "work-authority"});
+  const writeHint = h("p", {class: "muted work-write-hint wrap", hidden: true}, t("writeHint"));
+  const writeApproval = h("input", {type: "checkbox", onchange: () => updateComposer()});
+  const writeApprovalField = h("label", {class: "work-write-approval row", hidden: true}, writeApproval, copy("confirmWrite"));
+  const projectNotice = h("div", {class: "work-project-notice wrap", role: "status", hidden: true});
+  const projectProvider = h("select");
+  const projectModel = h("input", {maxlength: 128});
+  const projectEffort = h("input", {maxlength: 128});
+  const projectPriority = h("select", null, ["normal", "low", "critical"].map(value =>
+    h("option", {value}, t("priority_" + value))));
+  const projectOptions = h("details", {hidden: true},
+    h("summary", null, t("runOptions")), h("div", {class: "stack tight"},
+      field(t("selectedProvider"), projectProvider), field(t("adapterField_model"), projectModel),
+      field(t("runEffort"), projectEffort), field(t("runPriority"), projectPriority)));
+  projectOptions.addEventListener("change", () => {
+    writeApproval.checked = false;
+    updateComposer();
+  });
+  const feedback = h("div", {class: "work-feedback wrap", role: "status", hidden: true});
+  const form = h("form", {class: "card composer work-composer", onsubmit: event => {
     event.preventDefault();
     submitComposer();
   }},
-  editor, counter, error,
-  h("div", {class: "composer-bar"},
-    h("div", {class: "row"}, folder, noFolder),
-    h("div", {class: "row"}, modeSwitch, send)));
+  h("div", {class: "work-target chat-workspace"}, h("label", {for: workspace.id}, copy("target")), workspace),
+  workspaceError, h("div", {class: "work-prompt"}, editor, counter),
+  modeSwitch, projectOptions, authority, projectNotice, writeHint, writeApprovalField, error, feedback,
+  h("div", {class: "composer-bar work-actions"}, send));
 
-  const workspace = h("select", {onchange: () => {
-    store.chatWorkspace = workspace.value;
-    chats = [];
-    showError(workspaceError, null);
-    showError(historyError, null);
-    changeChat(null);
-  }}, h("option", {value: ""}, t("workProjectFreeChats")));
-  const scopedNotice = h("p", {class: "muted", hidden: !store.chatWorkspace}, t("workScopedChatsHint"));
   const mainCol = h("div", {class: "chat-main"},
-    h("div", {class: "stack tight"},
-      h("div", {class: "row between chat-workspace"}, field(t("workChatWorkspace"), workspace)),
-      scopedNotice, workspaceError, historyError, threadError),
-    thread, availabilityNotice, form);
-  const mobileHistory = button(t("recentChats"), () => {
-    let menu;
-    menu = showDialog(t("recentChats"), historyList(() => menu.close()));
-  }, {class: "button compact"});
-  const mobileNew = button([svgIcon("plus", 15), t("newChat")], () => changeChat(null), {class: "button compact"});
-  ctx.stage.append(h("section", {class: "view"},
-    h("div", {class: "chat-mobile-bar"}, mobileHistory, mobileNew),
-    mainCol));
+    historyError, threadError, thread, availabilityNotice, form);
+  ctx.stage.append(h("section", {class: "view work-view"}, mainCol));
 
   function setMode(next) {
+    if (next === composerMode || isBusy()) return;
     composerMode = next;
-    modeChatBtn.setAttribute("aria-pressed", String(next === "chat"));
-    modeWorkBtn.setAttribute("aria-pressed", String(next === "work"));
+    writeApproval.checked = false;
+    showError(error, null);
+    feedback.hidden = true;
     updateComposer();
   }
 
   function submitComposer() {
-    if (busy) return;
-    if (composerMode === "chat" && !editor.reportValidity()) return;
+    updateComposer();
+    if (isBusy() || (store.chatWorkspace && !selectedProject())) return;
     if (composerMode === "work") {
-      assign();
+      if (!assignmentDialog?.open && editor.reportValidity()) assign();
       return;
     }
-    void sendChat();
-  }
-
-  function selectFolder() {
-    const scope = store.chatWorkspace;
-    chooseFolder(value => setFolder(scope, value), currentFolder());
-  }
-
-  function setFolder(scope, value) {
-    if (scope) scopedFolders.set(scope, value);
-    else store.folder = value;
-    updateComposer();
-  }
-
-  function currentFolder() {
-    const scope = store.chatWorkspace;
-    return scope ? scopedFolders.get(scope) ?? projects?.find(project => project.id === scope)?.work_folder ?? ""
-      : store.folder;
+    if (send.disabled || !editor.reportValidity()) return;
+    if (projectAction()) void submitProject();
+    else if (composerMode === "joint") void submitJoint();
+    else void sendChat();
   }
 
   function updateComposer() {
-    scopedNotice.hidden = !store.chatWorkspace;
-    countPrompt();
-    send.disabled = busy || (composerMode === "chat" && !editor.value.trim());
+    const text = editor.value.trim();
+    const used = [...text].length;
+    const max = projectAction() ? maxProjectPrompt : maxPrompt;
+    const limit = used > max ? t("charLimit")
+      : !projectAction() && new TextEncoder().encode(text).length > maxPromptBytes ? t("charSizeLimit") : "";
+    counter.textContent = t("charCount", {used, max}) + (limit ? " · " + limit : "");
+    counter.classList.toggle("error", Boolean(limit));
+    editor.setCustomValidity(limit);
+    const project = selectedProject();
+    const missing = Boolean(store.chatWorkspace && !project);
+    const writing = composerMode === "write";
+    const busy = isBusy();
+    const uncertain = writing && project && !busy && writeUnconfirmed(project.id);
+    const detail = missing ? (projects ? copy("unavailableProject") : t("loading"))
+      : projectAction() && !project ? copy("chooseProject")
+      : projectAction() && project?.writable === false ? copy("projectReadOnly")
+      : uncertain ? copy("uncertainWrite") : "";
+    projectNotice.hidden = !detail;
+    projectNotice.replaceChildren(h("span", null, detail), uncertain && [" ",
+      h("a", {href: projectJobsLink(project.id)}, copy("openJobs"))]);
+    projectOptions.hidden = !projectAction() || !project;
+    writeHint.hidden = writeApprovalField.hidden = !writing || !project || project.writable === false || Boolean(uncertain);
+    writeApproval.disabled = busy;
+    send.disabled = busy || Boolean(detail) || (composerMode !== "work" && !text)
+      || Boolean(limit) || (writing && !writeApproval.checked);
+    for (const [mode, control] of methods) {
+      control.setAttribute("aria-pressed", String(mode === composerMode));
+      control.disabled = busy;
+    }
     const saved = pendingMessages.get(store.chatId);
-    const newAttempt = saved?.failed && !saved.setupBlocked && saved.text === editor.value.trim();
-    const label = t(composerMode === "work" ? "assignShort" : newAttempt ? "chatNewAttempt" : "send");
-    const textButton = composerMode === "work" || newAttempt;
-    send.classList.toggle("send-circle", !textButton);
-    send.replaceChildren(textButton ? label : sendIcon);
-    send.setAttribute("aria-label", busy ? t("sending") : label);
-    send.title = label;
+    const newAttempt = saved?.failed && !saved.setupBlocked && saved.text === text;
+    const label = busy ? t("sending") : composerMode === "chat" ? t(newAttempt ? "chatNewAttempt" : "send")
+      : composerMode === "work" ? t("assignShort") : copy(composerMode);
+    send.replaceChildren(composerMode === "chat" && !busy && !newAttempt ? sendIcon : "", label);
+    const scope = composerMode === "chat" ? copy("chatScope") : composerMode === "joint" ? copy("jointScope")
+      : composerMode === "work" ? copy("workScope") : writing ? copy("isolated") : t("readOnly");
+    authority.textContent = [scope, (projectAction() && projectProvider.value) || copy("automaticAgent"),
+      projectAction() && projectModel.value.trim(), projectAction() && projectEffort.value.trim(),
+      copy("noPaidFallback")].filter(Boolean).join(" · ");
     const notice = availabilityError === "chat_no_service" ? availability || t("chatNoAgentAvailable")
       : availabilityError ? t(chatAvailabilityErrors[availabilityError]) : availability;
     availabilityNotice.hidden = composerMode !== "chat" || !notice;
     if (availabilityText.textContent !== notice) availabilityText.textContent = notice;
-    const selectedFolder = currentFolder();
-    const folderLabel = selectedFolder ? selectedFolder.split("/").filter(Boolean).pop() || selectedFolder : t("addFolder");
-    folder.replaceChildren(svgIcon(selectedFolder ? "folder" : "plus", 14), h("span", null, folderLabel));
-    folder.title = selectedFolder || t("context");
-    noFolder.hidden = !selectedFolder;
   }
 
-  function historyList(afterSelect = () => {}) {
-    const open = id => {
-      afterSelect();
-      changeChat(id);
-    };
-    return h("div", {class: "stack tight"},
-      button([svgIcon("plus", 15), t("newChat")], () => open(null)),
-      chats.length ? chats.map(item => button(item.title, () => open(item.id),
-        {"aria-pressed": String(item.id === store.chatId)})) : h("p", {class: "muted"}, t("noChats")));
+  function updateTargets() {
+    const value = store.chatWorkspace;
+    workspace.replaceChildren(h("option", {value: ""}, copy("noProject")),
+      ...(projects ?? []).map(project => h("option", {value: project.id}, project.name)),
+      value && !selectedProject() && h("option", {value}, projects ? copy("unavailableProject") : t("loading")));
+    workspace.value = value;
+    const providers = selectedProject()?.providers ?? [];
+    projectProvider.replaceChildren(h("option", {value: ""}, t("automatic")),
+      ...providers.map(id => h("option", {value: id}, providerLabel(ctx, id))));
   }
 
   function render() {
     ctx.syncChats?.(chats);
     if (updateDetails && !updateDetails(jobs)) updateDetails = null;
-    const inlineJobs = jobs.filter(job => job.chat_id === store.chatId);
-    const optimistic = sending?.selection === selection ? sending.text : "";
+    const inlineJobs = jobs.filter(job => job.chat_id === store.chatId && (store.chatId || !store.chatWorkspace));
+    const optimistic = sending?.visible() ? sending.text : "";
     const next = JSON.stringify([
       store.chatWorkspace, store.chatId, chat?.messages, inlineJobs, inlineJobs.some(missedSchedule), threadError.hidden, optimistic,
     ]);
@@ -482,6 +562,7 @@ export function mountChat(ctx) {
     const hasContent = messages.length > 0 || inlineJobs.length > 0 || optimistic;
     const isLoading = Boolean(store.chatId && !chat && threadError.hidden);
     mainCol.classList.toggle("is-empty", !hasContent && !isLoading);
+    thread.hidden = !hasContent && !isLoading;
     if (hasContent) {
       thread.replaceChildren(
         ...messages.map(item => message(item.text, item.role === "user")),
@@ -489,27 +570,36 @@ export function mountChat(ctx) {
         ...(optimistic ? [message(optimistic, true), h("p", {class: "muted", role: "status"}, t("chatWorking"))] : []));
     } else if (isLoading) {
       thread.replaceChildren(empty(t("loading")));
-    } else {
-      thread.replaceChildren(h("div", {class: "chat-hero"},
-        h("div", {class: "chat-hero-mark", "aria-hidden": "true"}, svgIcon("logo", 26)),
-        h("h2", null, t("chatGreeting")),
-        h("p", null, t("newChatHint"))));
-    }
+    } else thread.replaceChildren();
     if (nearBottom && hasContent) thread.lastElementChild?.scrollIntoView({block: "nearest"});
   }
 
   function changeChat(id) {
+    const target = !id && !routeParam("workspace") && routeParam("project");
+    if (target) store.chatWorkspace = target;
+    if (historyWorkspace !== store.chatWorkspace) {
+      chats = [];
+      historyWorkspace = store.chatWorkspace;
+      showError(historyError, null);
+    }
     selection++;
+    if (assignmentDialog?.open) assignmentDialog.close();
     availabilityError = null;
+    composerMode = "chat";
+    projectOptions.open = false;
+    projectModel.value = projectEffort.value = "";
+    projectPriority.value = "normal";
+    writeApproval.checked = false;
+    feedback.hidden = true;
     store.chatId = id;
     saveChatLocation();
     chat = null;
-    editor.value = store.drafts.get(id) || "";
+    editor.value = store.drafts.get(draftKey()) || "";
     showError(error, null);
     showError(threadError, null);
     updateComposer();
     render();
-    workspace.value = store.chatWorkspace;
+    updateTargets();
     void ctx.refresh(false);
   }
 
@@ -517,7 +607,7 @@ export function mountChat(ctx) {
     availability = chatAvailabilityMessage(state.agentError || state.agentsScope ? null : state.agents);
     updateComposer();
     if (Array.isArray(state.chats)) {
-      chats = state.chats;
+      chats = state.chats.filter(item => (item.workspace_id || "") === store.chatWorkspace);
       ctx.syncChats?.(chats);
     }
     if (state.chatHistoryError?.name !== "AbortError") showError(historyError, state.chatHistoryError);
@@ -528,10 +618,15 @@ export function mountChat(ctx) {
   }
 
   async function refresh(state) {
+    if (routeParam("project") && !routeParam("id") && !routeParam("workspace")) {
+      changeChat(null);
+      return;
+    }
     if (state.jobs) jobs = state.jobs;
-    if (Array.isArray(state.chats)) chats = state.chats;
+    if (Array.isArray(state.chats)) chats = state.chats.filter(item => (item.workspace_id || "") === store.chatWorkspace);
     const id = store.chatId;
     const owner = selection;
+    const read = ++threadRead;
     const query = chatQuery(store.chatWorkspace);
     const results = await Promise.allSettled([
       projects ? null : get("/api/projects"),
@@ -541,15 +636,12 @@ export function mountChat(ctx) {
     const [projectResult, chatResult] = results;
     if (projectResult.value && !projects) {
       projects = projectResult.value.projects;
-      workspace.append(...projects.map(project =>
-        h("option", {value: project.id}, project.name, locale.mode === "expert" && [" · ", project.path])));
-      workspace.value = store.chatWorkspace;
+      updateTargets();
       showError(workspaceError, null);
-      updateComposer();
     } else if (projectResult.status === "rejected" && projectResult.reason.name !== "AbortError") {
       showError(workspaceError, projectResult.reason);
     }
-    if (!busy) {
+    if (read === threadRead && !inFlight.has(draftKey())) {
       if (chatResult.status === "fulfilled") {
         chat = chatResult.value?.chat ?? null;
         showError(threadError, null);
@@ -557,31 +649,98 @@ export function mountChat(ctx) {
         showError(threadError, chatResult.reason);
       }
     }
+    updateComposer();
     render();
+  }
+
+  function sourceContext() {
+    const owner = selection;
+    const workspaceId = store.chatWorkspace;
+    return {
+      key: draftKey(), id: store.chatId,
+      scope: workspaceId ? {workspace_id: workspaceId} : {},
+      visible: () => !ctx.signal.aborted && owner === selection,
+    };
+  }
+
+  function clearDraft(source, text) {
+    if (store.drafts.get(source.key)?.trim() !== text) return;
+    // A newly entered view of this draft may already be editing it.
+    if (!source.visible() && draftKey() === source.key) return;
+    store.drafts.delete(source.key);
+    if (source.visible()) editor.value = "";
+  }
+
+  async function submitProject() {
+    const source = sourceContext();
+    const project = selectedProject();
+    const prompt = editor.value.trim();
+    const writing = composerMode === "write";
+    const lock = projectFlightKey(project.id);
+    if (inFlight.has(lock) || (writing && (!writeApproval.checked || writeUnconfirmed(project.id)))) return;
+    inFlight.add(lock);
+    if (writing) markWrite(project.id, true);
+    feedback.hidden = true;
+    showError(error, null);
+    updateComposer();
+    try {
+      const receipt = await post("/api/jobs", {project_id: project.id, prompt,
+        scope: writing ? "workspace_write" : "read_only",
+        ...(projectProvider.value && {provider: projectProvider.value}),
+        ...(projectModel.value.trim() && {model: projectModel.value.trim()}),
+        ...(projectEffort.value.trim() && {effort: projectEffort.value.trim()}),
+        ...(projectPriority.value && projectPriority.value !== "normal" && {priority: projectPriority.value})});
+      if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
+      if (writing) markWrite(project.id, false);
+      if (ctx.sessionSignal.aborted) return;
+      clearDraft(source, prompt);
+      if (source.visible()) {
+        composerMode = "chat";
+        projectOptions.open = false;
+        projectProvider.value = projectModel.value = projectEffort.value = "";
+        projectPriority.value = "normal";
+        writeApproval.checked = false;
+        feedback.replaceChildren(copy("queued"), " · ",
+          h("a", {href: projectJobsLink(project.id, receipt.id)}, copy("openJobs")));
+        feedback.hidden = false;
+      }
+    } catch (problem) {
+      // These API responses reject the request before enqueueing. Treat transport,
+      // gateway, timeout and malformed-success responses as potentially accepted.
+      const refused = [400, 401, 403, 404, 409, 413, 422].includes(problem.status);
+      if (writing && refused) markWrite(project.id, false);
+      if (source.visible()) {
+        writeApproval.checked = false;
+        if ((!writing || refused) && problem.name !== "AbortError") showError(error, problem);
+      }
+    } finally {
+      inFlight.delete(lock);
+      if (!ctx.signal.aborted) updateComposer();
+    }
   }
 
   async function sendChat() {
     const text = editor.value.trim();
-    if (!text || busy) return;
-    busy = true;
+    const source = sourceContext();
+    if (!text || inFlight.has(source.key)) return;
+    threadRead++;
+    inFlight.add(source.key);
     availabilityError = null;
     updateComposer();
     showError(error, null);
-    const owner = selection;
-    sending = {text, selection: owner};
+    sending = {text, visible: source.visible};
     render();
-    let id = store.chatId;
-    // A chat opened in a project stays filed there. The server checks this binding on every message.
-    const workspaceId = store.chatWorkspace;
-    const scope = workspaceId ? {workspace_id: workspaceId} : {};
+    let id = source.id;
+    let request;
     try {
       if (!id) {
-        const created = (await post("/api/chats", scope)).chat;
+        const created = (await post("/api/chats", source.scope)).chat;
         id = created.id;
+        inFlight.add(id);
         if (ctx.sessionSignal.aborted) return;
-        store.drafts.set(id, store.drafts.get(null) ?? text);
-        if (!ctx.signal.aborted && owner === selection) {
-          store.drafts.delete(null);
+        store.drafts.set(id, source.visible() ? editor.value : text);
+        if (source.visible()) {
+          store.drafts.delete(source.key);
           store.chatId = id;
           saveChatLocation();
           chat = created;
@@ -589,32 +748,34 @@ export function mountChat(ctx) {
         }
       }
       const saved = pendingMessages.get(id);
-      const request = saved?.text === text && !saved.failed ? saved : {text, request_id: requestId()};
+      request = saved?.text === text && !saved.failed ? saved : {text, request_id: requestId()};
       pendingMessages.set(id, request);
       savePendingMessages();
-      const response = await post(chatPath(id) + "/messages", {text: request.text, request_id: request.request_id, ...scope});
+      const response = await post(chatPath(id) + "/messages", {text: request.text, request_id: request.request_id, ...source.scope});
+      if (source.visible()) threadRead++;
       pendingMessages.delete(id);
       savePendingMessages();
-      if (store.drafts.get(id)?.trim() === text) store.drafts.delete(id);
-      if (!ctx.signal.aborted && owner === selection) {
+      if (store.drafts.get(id)?.trim() === text && (source.visible() || draftKey() !== id)) store.drafts.delete(id);
+      if (source.visible()) {
         chat = response.chat;
         chats = [chat, ...chats.filter(item => item.id !== chat.id)];
         editor.value = store.drafts.get(id) || "";
       }
     } catch (problem) {
       const setupBlocked = Object.hasOwn(chatAvailabilityErrors, problem.code);
-      if (!ctx.sessionSignal.aborted && problem.retryable &&
-          (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked) && pendingMessages.has(id)) {
-        pendingMessages.set(id, {...pendingMessages.get(id), failed: true, setupBlocked});
+      if (!ctx.sessionSignal.aborted && problem.retryable && request &&
+          (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked)) {
+        pendingMessages.set(id, {...request, failed: true, setupBlocked});
         savePendingMessages();
       }
-      if (problem.name !== "AbortError" && !ctx.signal.aborted && owner === selection) {
+      if (problem.name !== "AbortError" && source.visible()) {
         if (setupBlocked) availabilityError = problem.code;
         else showError(error, problem);
       }
     } finally {
-      busy = false;
-      sending = null;
+      inFlight.delete(source.key);
+      if (id) inFlight.delete(id);
+      if (sending?.visible === source.visible) sending = null;
       if (!ctx.signal.aborted) {
         updateComposer();
         render();
@@ -623,21 +784,50 @@ export function mountChat(ctx) {
     }
   }
 
+  async function sendWork(source, body, id) {
+    const {job} = await post(source.id ? chatPath(source.id) + "/work" : "/api/work",
+      {...body, request_id: id, ...source.scope});
+    if (ctx.sessionSignal.aborted) return;
+    clearDraft(source, body.text);
+    if (source.visible()) {
+      ctx.toast(t(job.status));
+      jobs = [job, ...jobs.filter(item => item.id !== job.id)];
+      changeChat(job.chat_id);
+    }
+  }
+
+  async function submitJoint() {
+    const source = sourceContext();
+    const text = editor.value.trim();
+    const saved = jointRequests.get(source.key);
+    const request = saved?.text === text ? saved : {text, id: requestId()};
+    jointRequests.set(source.key, request);
+    inFlight.add(source.key);
+    showError(error, null);
+    updateComposer();
+    try {
+      await sendWork(source, {text, mode: "council"}, request.id);
+      jointRequests.delete(source.key);
+    } catch (problem) {
+      if (source.visible() && problem.name !== "AbortError") showError(error, problem);
+    } finally {
+      inFlight.delete(source.key);
+      if (!ctx.signal.aborted) updateComposer();
+    }
+  }
+
   function assign() {
-    const owner = selection;
-    const sourceChat = store.chatId;
-    const sourceScope = store.chatWorkspace ? {workspace_id: store.chatWorkspace} : {};
-    const sourceDraft = editor.value;
-    const draft = h("textarea", {value: sourceDraft, required: true, oninput: () => {
-      store.drafts.set(sourceChat, draft.value);
-      if (owner === selection) {
-        editor.value = draft.value;
-        updateComposer();
-      }
+    const source = sourceContext();
+    const draft = h("textarea", {value: editor.value, required: true, oninput: () => {
+      if (!source.visible()) return;
+      store.drafts.set(source.key, draft.value);
+      editor.value = draft.value;
+      updateComposer();
     }});
     const {counter} = promptCounter(draft, "assign-prompt-count", maxPrompt, maxPromptBytes);
-    let selectedFolder = currentFolder();
+    let selectedFolder = store.chatWorkspace ? selectedProject()?.work_folder || "" : store.folder;
     const context = button(selectedFolder || t("addFolder"), () => chooseFolder(value => {
+      if (!source.visible() || !dialog.open) return;
       selectedFolder = value;
       context.textContent = value;
       clearFolder.hidden = false;
@@ -702,11 +892,11 @@ export function mountChat(ctx) {
     let signature = "";
     let id;
     const submit = copper(t("assign"), null, {type: "submit"});
-    const dialog = showDialog(t("assign"), h("form", {class: "stack", onsubmit: event => {
+    const dialog = assignmentDialog = showDialog(t("assign"), h("form", {class: "stack", onsubmit: event => {
       event.preventDefault();
       void run(submit, note, async () => {
         const text = draft.value.trim();
-        if (!text) return;
+        if (!text || !source.visible() || inFlight.has(source.key)) return;
         const body = {text, mode: mode.value};
         if (selectedFolder) body.folder = selectedFolder;
         if (body.mode === "tournament") body.candidate_count = Number(candidates.value);
@@ -718,26 +908,22 @@ export function mountChat(ctx) {
           }
           body.run_at = times.length > 1 ? occurrence.value : times[0];
         }
-        const file = attachment.files[0];
-        if (file) body.attachment = await readAttachment(file);
-        if (!dialog.open || ctx.signal.aborted) return;
-        const next = JSON.stringify(body);
-        if (next !== signature) {
-          signature = next;
-          id = requestId();
-        }
-        const {job} = await post(sourceChat ? chatPath(sourceChat) + "/work" : "/api/work",
-          {...body, request_id: id, ...sourceScope});
-        if (ctx.sessionSignal.aborted) return;
-        if (store.drafts.get(sourceChat)?.trim() === text) store.drafts.delete(sourceChat);
-        dialog.close();
-        ctx.toast(t(job.status));
-        jobs = [job, ...jobs.filter(item => item.id !== job.id)];
-        if (!ctx.signal.aborted && owner === selection) {
-          setMode("chat");
-          changeChat(job.chat_id);
-        } else if (!ctx.signal.aborted) {
-          void ctx.refresh();
+        const file = attachment.files?.[0];
+        inFlight.add(source.key);
+        updateComposer();
+        try {
+          if (file) body.attachment = await readAttachment(file);
+          if (!dialog.open || !source.visible()) return;
+          const next = JSON.stringify(body);
+          if (next !== signature) {
+            signature = next;
+            id = requestId();
+          }
+          await sendWork(source, body, id);
+          if (dialog.open) dialog.close();
+        } finally {
+          inFlight.delete(source.key);
+          if (!ctx.signal.aborted) updateComposer();
         }
       });
     }}, field(t("assignment"), draft), counter, field(t("workMode"), mode), modeHint, candidatesField, scheduleField, scheduleHint, occurrenceField,
@@ -747,7 +933,8 @@ export function mountChat(ctx) {
     h("p", {class: "muted", id: "work-attachment-hint"}, t("workAttachmentHint")), clearAttachment, note, submit));
   }
 
-  editor.value = store.drafts.get(store.chatId) || "";
+  editor.value = store.drafts.get(draftKey()) || "";
+  updateTargets();
   updateComposer();
   render();
   return {refresh, update, selectChat: changeChat, revision: () => threadSignature};

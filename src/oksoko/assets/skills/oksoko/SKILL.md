@@ -1,17 +1,19 @@
 ---
 name: oksoko
-description: Use Oksoko with official provider CLI profiles, preview local client configuration, and submit and verify bounded work through the CLI or an operator-enabled experimental MCP server.
+description: Set up Oksoko by purpose and route status queries, reviews, isolated changes, councils, and authorized recovery through supported local commands or operator-enabled tools.
 ---
 
 # Oksoko
 
-Use the current conversation language for setup questions and results. For existing installations, check `oksoko --version`, the relevant `--help`, and MCP tool discovery before using experimental capabilities.
+Use the current conversation language. Check `oksoko --version`, the installed command's `--help`, and advertised MCP tools before selecting a path. Resolve the exact project, selected client, profile, and scope from user consent and local evidence. Never invent switches or tool names. Keep credentials, private configuration, and sign-in codes out of requests, results, and logs.
 
 ## Setup · Kurulum
 
 [English](#english) · [Türkçe](#türkçe)
 
 ### English
+
+Ask whether the user wants the **AI client**, **web panel**, **optional Telegram**, or a combination. Follow the local plan, masked preview, approval, verification, and rollback in `AI_INSTALL.md`. Reuse matching installs and services. Treat installed, sign-in required or unchecked, ready, and verified completion as separate outcomes. One ready profile can run a first task. If the user skips accounts, keep the current client out too. Offer `oksoko try --json` (Git required) or the panel's offline demo with zero connected agents. Keep account checks, config writes, service starts, project registration, and any privileged operation outside discovery.
 
 #### Zero-Terminal Rule
 
@@ -38,6 +40,8 @@ Check the installed CLI for support before using these flows. If a command is un
 
 ### Türkçe
 
+Önce kullanım amacını seçin: yapay zekâ istemcisi, web paneli ve isteğe bağlı Telegram birlikte kullanılabilir. `AI_INSTALL.md` içindeki plan, gizli değerleri maskeleme, onay, doğrulama ve geri alma adımlarını izleyin. Kurulu istemci, oturum gereksinimi veya kontrol edilmemiş hesap, hazır ajan ve doğrulanmış kurulumu ayrı bildirin. Bir hazır profil yeterlidir. Kullanıcı hesap seçmezse mevcut istemci dahil hiçbir hesabı kullanmadan çevrimdışı demoyu sunun.
+
 #### Sıfır-Terminal Kuralı
 
 Teknik deneyimi olmayan biri yardım istediğinde veya kullanıcı yalnızca depo bağlantısını paylaşıp Oksoko’yu kurmanızı ve kendisine yol göstermenizi istediğinde bu kuralı uygulayın. Claude Code, Codex veya Antigravity’de yapacağınız işlemleri sade bir dille açıklayın, sohbetten onay alın ve tüm yerel komutları kendiniz çalıştırın. Sonuçları sohbetin dilinde kısa ve anlaşılır biçimde bildirin. Bu kılavuzdaki komutları siz çalıştırın. Kullanıcının çalıştırması için sohbete komut yapıştırmayın. Kullanıcıdan terminal açmasını, `claude`, `codex login`, `agy`, `oksoko agents profile-add` veya `oksoko agents billing-ack` çalıştırmasını ya da `CLAUDE_CONFIG_DIR`, `CODEX_HOME` veya başka bir ortam değişkeni ayarlamasını asla istemeyin. Kullanıcıdan anahtar dosyası okumasını veya sayısal Telegram kimliği bulmasını istemeyin.
@@ -61,13 +65,33 @@ Bu işlemlere başlamadan önce kurulu komutun gerekli özellikleri desteklediğ
 - Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca hedef profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı Panel kurulumunu seçtiyse aynı profil için **Seçili profilleri doğrula** düğmesini kullanın. Ham hesap bilgilerini gizli tutun. Erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Hesap değişince veya Panel yeniden açılınca doğrulamayı tekrarlayın.
 - Projenin izinli profil listesini kullanıcı onayıyla `oksoko init --allow` veya `oksoko config --allow` ile düzenleyin. Mevcut onaylı profilleri koruyun. Antigravity için commit içeren bir Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir.
 
+## Route the user's intent
+
+| Intent | Supported path |
+|---|---|
+| Query local facts or explain a route | Use `oksoko --project "$PROJECT" --json status` or `oksoko --project "$PROJECT" --json route explain` with cached evidence. On a bound read-only MCP connection, use advertised status or route tools. For a new answer that needs a provider but no files, propose `run --mode chat --scope chat_only`. |
+| Review project files or ask for a second opinion | Confirm which project content may be shared and which profile may receive it. Use `run --mode solo --scope read_only --agent PROFILE`. Ask for evidence and file references. |
+| Change project files | Confirm paths, tests, profile, and write scope. Use `run --mode solo --scope workspace_write --agent PROFILE` for the isolated delivery. Inspect and preview it. Apply the reviewed digest separately with approval. |
+| Select a model or effort | Check the selected profile and model against the installed build's capabilities and cached admission using `route explain --model MODEL --effort EFFORT`. Treat route eligibility as cached preflight evidence. With approval, pass `--model MODEL --effort EFFORT` to `run`, or select `profile@model:effort` in `council run --members`. Confirm the actual selection from the available result evidence, and report when it is unknown. Avoid persistent profile edits for a per-run preference. |
+| Joint council on a question or proposal | Use `work submit --mode council --request-id ID "BRIEF"` for shared workflow discussion and synthesis. Supply an approved registered `--project` before `work` only when the request needs its files and it is under the configured workflow root. Confirm participants and runner scope. Track the returned job ID with `work status JOB_ID`. |
+| Council review of a specific project | Use `oksoko --project "$PROJECT" council run "BRIEF" --members PROFILE_A,PROFILE_B` with explicitly approved eligible members. Check `council status COUNCIL_ID --json --strict` and `council show COUNCIL_ID` in the same project for coverage, findings, and synthesis. Use `--fix` only if the user authorizes an isolated fix and audit. |
+| Status or error | Use the original receipt. In the same project run `task-status TASK_ID_OR_KEY`, `trace TASK_ID`, or `logs --task TASK_ID` with `--json`. For a shared job or council query use `work status JOB_ID` or `council status COUNCIL_ID --json`. Report the observed state, error code, saved output, and required human action separately. |
+
+Agree on confirmation for actual provider calls, source exposure, file writes, queue changes, and charges before dispatch. Preserve the request ID and inspect existing receipts before retrying, including after a disconnect. For settings or billing errors use the setup rules above and leave the original request pending until the operator approves the next action.
+
+### Resume only the authorized work
+
+- For a managed project task, inspect `status`, `task-status` and the saved checkpoint for the same project, and check for an active lease. `oksoko --project "$PROJECT" --json resume` can resume multiple queued or paused tasks in the project. Obtain authorization for that queue scope and respect backoff. If the user approves only one managed task, do not substitute this project-wide command. If the receipt requires the original prompt or human review, keep it pending and ask the owner to reconcile it.
+- For a shared job, inspect `work status JOB_ID`, reconcile existing output, and use `work resume JOB_ID` only for an authorized job in `paused_quota`. Check that job's receipt again.
+- For a project council, inspect the existing reports and stopped state. With explicit retry approval, use `oksoko --project "$PROJECT" council retry COUNCIL_ID` on the original checkout. A held Round 2 member or part and `--resume-chair` each require their own approval. Use the installed command's supported options and recheck coverage and synthesis after retry.
+
 ## Preview client configuration
 
 Run `oksoko --project "$PROJECT" --json integrate --dry-run` with the absolute project path and intended Oksoko state. Review the proposed read-only stdio entry and the selected client profile or file. Preserve the generated absolute command, arguments, and environment. The preview provides Claude Code JSON, Codex TOML, and the Antigravity server entry. Antigravity CLI can register the entry with `agy mcp add` in the intended native profile. An ACP host can pass the entry as a stdio server when creating a session. Apply client configuration and restart the session when authorized. After setup, discover tools and confirm the project binding.
 
 ## Check for updates before forwarding work
 
-The native agent that receives the user's request checks Oksoko before reserving a job, submitting shared work, or starting execution. Pick the intended stable request ID first. Read `update` from `oksoko_external_worker_preflight`, or `_meta.oksokoUpdate` from the ACP `initialize` result. If cached status is unknown for an interactive request, refresh once using `oksoko_update_check` on an operator-enabled external MCP connection, including a workflow-only connection. The assistant can also run `oksoko --json update check --refresh` with the installed CLI. Keep unattended requests moving without a prompt.
+The native agent that receives the user's request checks Oksoko before reserving a job, submitting shared work, or starting execution. Pick the intended stable request ID first. Read `update` from `oksoko_external_worker_preflight`, or `_meta.oksokoUpdate` from the ACP `initialize` result. If cached status is unknown and the operator explicitly approves a release lookup, refresh once using `oksoko_update_check` on an operator-enabled external MCP connection, including a workflow-only connection. The approved lookup can also use `oksoko --json update check --refresh` with the installed CLI. Keep unattended requests moving without a prompt.
 
 When a newer release is known in an interactive session, show the installed version, available version and official release link. Ask the operator in the same chat whether to update before forwarding their request. Apply an update only with explicit approval and use the documented apply path if `apply_supported` is true. Continue immediately on the current installation if the operator declines, release status is unknown, or the request is unattended. After an approved update, reconnect to a newly started Oksoko process, verify its version and the same project and owner binding, then forward the original request with its original ID. For ACP use `_meta.idempotencyKey` and keep the same owner and worker binding across reconnects. If work was already sent, look up its existing receipt before retrying.
 
@@ -88,11 +112,11 @@ oksoko --project "$PROJECT" --json run --agent codex-2 --mode solo \
 oksoko --project "$PROJECT" --json task-status "$REQUEST_KEY"
 ```
 
-Record the task ID, check the final status and any required human action, and verify the output against the requested scope and source files. If the result is missing or interrupted, look up the existing request before starting another run. Use `--has-external-side-effects` when applicable so failover cannot blindly replay the task. For write-worker output, use `oksoko --project "$PROJECT" deliverables inspect TASK_ID`, review the changes, and run the relevant checks on the delivered changes. Apply only after approval with `deliverables apply TASK_ID --confirm --expect-manifest-sha256 APPROVED_DIGEST` against the same project.
+Record the task ID, check the final status and any required human action, and verify the output against the requested scope and source files. If the result is missing or interrupted, look up the existing request before starting another run. Use `--has-external-side-effects` when applicable so failover cannot blindly replay the task. For write-worker output, use `oksoko --project "$PROJECT" deliverables inspect TASK_ID` and `oksoko --project "$PROJECT" deliverables preview TASK_ID`, review the changes, and run the relevant checks on the delivered changes. Apply only after approval with `deliverables apply TASK_ID --confirm --expect-manifest-sha256 APPROVED_DIGEST` against the same project.
 
 ## Opt-in local External Director
 
-For a build that supports External Director, add `--external-worker PROFILE --external-owner-key-file ABSOLUTE_PATH --external-dispatch` to the integration dry run to preview a project-bound local stdio server. The owner key is 64 lowercase hexadecimal characters from a random generator in a private operator-owned file outside the project. Keep its contents out of requests and client responses. The single-worker path is read-only and uses the selected worker profile.
+For a build that supports External Director, add `--external-worker PROFILE --external-owner-key-file ABSOLUTE_PATH --external-dispatch` to the integration dry run to preview a project-bound local stdio server. Use a dedicated owner-key file outside the project. With explicit local approval, create a 32-byte random key encoded as 64 lowercase hexadecimal characters in an owner-only file. Keep its contents out of the client prompt, terminal output, and logs. The single-worker path is read-only and uses the selected worker profile.
 
 Use `oksoko_external_worker_preflight` to inspect the binding and cached quota. Use `oksoko_external_job_reserve` with a stable request ID, then `oksoko_external_job_start` with the returned job ID and the same description. Read the result with `oksoko_external_job_receipt`. Reconnect and look up the same receipt after interruption. Use `oksoko_external_job_cancel` for an authorized cancellation and check the returned state. Final provider admission happens at launch.
 

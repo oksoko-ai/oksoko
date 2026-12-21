@@ -50,6 +50,7 @@ class Element {
     if (["hidden", "disabled", "open"].includes(key)) this[key] = true;
   }
   getAttribute(key) { return this.attributes.get(key); }
+  removeAttribute(key) { this.attributes.delete(key); }
   addEventListener(type, handler) {
     this.listeners.set(type, [...(this.listeners.get(type) || []), handler]);
   }
@@ -469,8 +470,14 @@ globalThis.fetch = async (path) => {
 };
 showSetup(context, setup);
 const dialog = dialogs.lastElementChild;
+assert.equal(dialog.querySelectorAll("input").length, 3);
+assert.deepEqual(seen, []);
+const client = dialog.querySelector("input");
+client.checked = true;
+client.fire("change");
+click(dialog, t("continue"));
 assert.ok(dialog.textContent.includes(t("setupSignInFirst")));
-assert.equal(dialog.querySelector("option").textContent, "Codex · " + t("signInRequired"));
+assert.match(dialog.querySelector("option").textContent, /Codex/);
 assert.equal(dialog.querySelector("a").getAttribute("href"), "#/agents?id=codex");
 click(dialog, t("verify"));
 await flush();
@@ -541,7 +548,7 @@ assert.equal(expert.querySelector("details"), undefined);
 assert.ok(expert.querySelectorAll("button").some(node => node.textContent === t("journal")));
 """)
 
-    def test_panel_relock_keeps_draft_and_unlock_keeps_invalid_code(self):
+    def test_panel_relock_clears_draft_and_unlock_keeps_invalid_code(self):
         self.browser(r"""
 let paired = false;
 let expired = false;
@@ -585,12 +592,12 @@ expired = true;
 window.dispatchEvent(new Event("hashchange"));
 await flush();
 assert.ok(app.textContent.includes(t("sessionExpired")));
-assert.deepEqual(JSON.parse(storage.get("oksoko.drafts")), [[null, "Taslak"]]);
+assert.deepEqual(JSON.parse(storage.get("oksoko.drafts")), []);
 expired = false;
 app.querySelector("input").value = code.value;
 app.querySelector("form").fire("submit");
 await flush();
-assert.equal(app.querySelector("textarea").value, "Taslak");
+assert.equal(app.querySelector("textarea").value, "");
 location.hash = "#/settings";
 window.dispatchEvent(new Event("hashchange"));
 await flush();

@@ -10,6 +10,8 @@
 
 **English** | [Türkçe](docs/tr/README.md)
 
+**Many minds. One will.**
+
 Working in Claude Code and want a second opinion from Codex? Oksoko lets you ask another allowed agent to review the same project. When you switch agents, a saved checkpoint gives the next agent the decisions, evidence and remaining work. Check it before resuming. A handover depends on the available context, permissions and quota.
 
 ## Install with an assistant
@@ -21,11 +23,17 @@ https://github.com/oksoko-ai/oksoko
 Install this for me.
 ```
 
-For guided setup, ask “Read [AI_INSTALL.md](AI_INSTALL.md), inspect my system without making changes, then show me the install location, what persists and what starts automatically.” Approve that local plan once. Keep sign-in personal. Decide separately on extra software, accounts, subscription declarations, charges, MCP settings, project import and the first real task.
+Choose any combination that fits how you work.
+
+- **In Claude Code, Codex, or Antigravity.** Add the [Oksoko Skill](skills/oksoko/SKILL.md) to the intended client. It guides the assistant through status queries, reviews, isolated changes, and recovery. Choose a registered project and explicitly approve any optional MCP connection.
+- **In the web panel.** Open an existing installation or use the launcher for your platform. Choose your purposes in setup, review local discovery, and connect one ready agent when you want real work.
+- **In Telegram (optional).** Once the panel is open, use **Settings → Telegram** to pair privately. Select this only if you want the bot.
+
+Ask the assistant to read [AI_INSTALL.md](AI_INSTALL.md), inspect locally, and show a masked preview of the changes, the scope, and the rollback before making changes. Approve the proposed plan once. Keep sign-in personal and approve account verification, project registration, and the first real run separately. An installed client can still need sign-in or verification. With zero agents, try the offline demo.
 
 ## Prerequisites, Official Releases, and Platforms
 
-- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.7.12` maintenance changes ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.0` panel and onboarding update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
 - **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
 - **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
@@ -41,8 +49,8 @@ See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platfor
 ## Open the panel without a terminal
 
 1. Extract the reviewed archive to a folder you will keep. Open the launcher in the table. It installs a user command and can register a background service on supported systems.
-2. Open the local panel in your browser. Check **Agents & Quota**. With a ready account, choose an authorized project and profile. If an account is missing, check the CLI, sign in yourself and verify the account before starting work.
-3. Use the **CLI** below for the handover and council examples. For delegation inside Claude Code, configure the optional [local MCP connection](docs/USAGE.md) and allow scoped delegation. Read-only MCP alone does not dispatch workers.
+2. Open the local panel in your browser. Select one or more purposes. Review the discovered clients and cached readiness. With one ready account, choose an authorized workspace. If sign-in is needed, use **Agents & Quota** and verify the selected account explicitly.
+3. Use **Try demo** to simulate a run without connecting an account or selecting a real workspace. Use **Settings → Integrations** for client setup and **Settings → Telegram** for optional bot pairing. A local read-only MCP connection exposes project information. Dispatch requires a separate opt-in. [MCP setup](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions)
 
 With a running service, `oksoko web open` opens the panel. Without one, both that command and `oksoko web --open` can stay in the foreground. Supervise the process and check the local response with a timeout. On a headless host use private pairing as described in the [installation guide](docs/INSTALLATION.md).
 
@@ -73,17 +81,17 @@ oksoko try --apply
 
 ### 3. First real read-only task
 
-In a clean Git project you may share with both agents, check the accounts and quota before authorizing the last command. Replace the path with your project.
+One verified and allowed profile is enough. In a clean Git project you are authorized to register and share with Codex, explicitly approve checking the selected account, then approve the real review. Replace the path and profile with your approved choices.
 
 ```bash
 cd /path/to/your/project
-oksoko init --allow codex,claude
-oksoko agents
-oksoko quota
-oksoko run --scope read_only --agent codex "Review the retry logic in src/"
+oksoko init --allow codex
+oksoko agents inspect codex --json
+oksoko route explain --mode solo --scope read_only --json
+oksoko run --mode solo --scope read_only --agent codex "Review the retry logic in src/"
 ```
 
-To switch directors, preview `oksoko handover --plan`. If Claude is eligible and you want to transfer control, run `oksoko handover --to claude`. Check `oksoko status` and the [checkpoint](docs/USAGE.md#4-monitoring-handover--queue-control) before using `oksoko resume`.
+For an existing project, review and preserve its allowlist before changing it. To switch directors, preview `oksoko handover --plan`. With approval, transfer to an eligible, project-allowed profile using `oksoko handover --to PROFILE`. Before an authorized project-wide `oksoko resume`, check `oksoko status` and the saved checkpoint. [Queue control](docs/USAGE.md#4-monitoring-handover--queue-control)
 
 ### 4. Council review with two eligible members
 

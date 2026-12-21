@@ -1,6 +1,6 @@
 import {get, post, remove} from "../api.js";
 import {button, connectionBanner, copper, empty, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
-import {hasTranslation, locale, percentLabel, t} from "../i18n.js";
+import {dateLabel, hasTranslation, locale, percentLabel, t} from "../i18n.js";
 import {quotaRing, svgIcon} from "../icons.js";
 import {agentLink, routeParam} from "../router.js";
 import {store} from "../store.js";
@@ -65,6 +65,10 @@ export function agentLabel(agent) {
     ? provider + " · " + label : label;
 }
 
+function currentQuota(quota) {
+  return Number.isFinite(quota?.remaining_pct) && !["unknown", "stale"].includes(quota.status);
+}
+
 export function agentStatus(agent) {
   if (agent.configurable && !agent.install && agent.state === "missing") return ["notConfigured", "neutral"];
   if (agent.routable) return ["ready", "ok"];
@@ -81,7 +85,7 @@ export function agentStatus(agent) {
     return ["notAllowed", "info"];
   }
   if (agent.reason === "quota_exhausted" || (agent.routable == null &&
-      (agent.quota?.status === "exhausted" || agent.quota?.remaining_pct === 0))) {
+      (agent.quota?.status === "exhausted" || (currentQuota(agent.quota) && agent.quota.remaining_pct === 0)))) {
     return ["exhausted", "danger"];
   }
   if (agent.reason === "quota_unknown") return ["quotaPending", "info"];
@@ -95,7 +99,7 @@ export function agentPill(agent, includeName = false) {
   }
   const [key, tone] = agentStatus(agent);
   const name = agentLabel(agent);
-  if (includeName && Number.isFinite(agent.quota?.remaining_pct)) {
+  if (includeName && currentQuota(agent.quota)) {
     if (key === "ready") {
       const readyTone = agent.quota.remaining_pct <= 15 ? "warn" : tone;
       return pill(`${name} ${percentLabel(agent.quota.remaining_pct)}`, readyTone);
@@ -225,8 +229,8 @@ function signIn(ctx, kind, profile, start = async () => profile, name = agentLab
 
 function countdown(value) {
   if (!value) return "";
-  const minutes = Math.max(0, Math.ceil((Date.parse(value) - Date.now()) / 60000));
-  if (!Number.isFinite(minutes)) return "";
+  const minutes = Math.ceil((Date.parse(value) - Date.now()) / 60000);
+  if (!Number.isFinite(minutes) || minutes <= 0) return "";
   const format = new Intl.NumberFormat(locale.lang, {style: "unit", unit: minutes < 60 ? "minute" : "hour"});
   return t("quotaReset", {time: format.format(minutes < 60 ? minutes : Math.ceil(minutes / 60))});
 }
@@ -259,14 +263,34 @@ function opencodeModelControl(ctx, status, error) {
       && h("p", {class: "muted"}, t("opencodePinUnavailable")));
 }
 
-function agentCard(ctx, agent, verificationMessages) {
+function activeAssignments(jobs) {
+  const assignments = new Map();
+  for (const job of jobs) {
+    if (!["running", "canceling"].includes(job.status)) continue;
+    // WorkService adds live child assignments without a phase. A phase provider
+    // can be a requested pin recorded before dispatch, even after failover.
+    const profiles = new Set((job.steps ?? [])
+      .filter(step => !step.phase && ["running", "leased"].includes(step.status))
+      .map(step => step.provider).filter(Boolean));
+    for (const profile of profiles) {
+      if (!assignments.has(profile)) assignments.set(profile, []);
+      assignments.get(profile).push(job.title || job.id);
+    }
+  }
+  return assignments;
+}
+
+function agentCard(ctx, agent, verificationMessages, assignments) {
   const [status, tone] = agentStatus(agent);
   const error = errorBox();
   const paused = agent.enabled === false;
   const remaining = agent.quota?.remaining_pct;
-  const hasQuota = Number.isFinite(remaining);
+  const jobs = assignments.get(agent.id) ?? [];
+  const quota = agent.quota ?? {};
+  const hasQuota = Number.isFinite(remaining) && quota.status !== "unknown";
   const lastReading = hasQuota && (agent.kind === "claude" || agent.quota.status === "stale");
-  const ringTone = paused ? "neutral" : status === "exhausted" ? "danger" : hasQuota && remaining <= 15 ? "warn" : tone;
+  const ringTone = paused || quota.status === "stale" ? "neutral"
+    : status === "exhausted" || remaining === 0 ? "danger" : hasQuota && remaining <= 15 ? "warn" : tone;
   const toggle = button(t(paused ? "agentEnable" : "agentPause"), () => void run(toggle, error, async () => {
     await post(`/api/agents/${encodeURIComponent(agent.id)}/toggle`, {enabled: paused});
     await ctx.refresh();
@@ -358,11 +382,15 @@ function agentCard(ctx, agent, verificationMessages) {
 
   const reset = agent.quota?.reset_at;
   const resetLabel = countdown(reset);
-  const meta = resetLabel
-    ? h("time", {datetime: reset, class: "agent-card-meta", "data-reset": reset}, resetLabel)
-    : h("span", {class: "agent-card-meta"}, lastReading
-      ? t("quotaLastReadingPct", {pct: new Intl.NumberFormat(locale.lang, {style: "percent"}).format(remaining / 100)})
-      : t(hasQuota ? "quotaResetReady" : "quotaUnknown"));
+  const observed = dateLabel(quota.observed_at);
+  const windowName = quota.window?.name ?? quota.window ?? quota.window_name;
+  const pool = quota.quota_pool;
+  const tr = locale.lang === "tr";
+  const meta = h("div", {class: "agent-card-meta agent-quota-meta wrap"},
+    pool && h("div", null, quota.shared_pool ? (tr ? "Ortak havuz" : "Shared pool") : (tr ? "Havuz" : "Pool"), " · ", pool),
+    typeof windowName === "string" && windowName && h("div", null, tr ? "Dönem" : "Window", " · ", windowName),
+    observed && h("div", null, t("observed"), " · ", h("time", {datetime: quota.observed_at}, observed)),
+    resetLabel && h("time", {datetime: reset, "data-reset": reset, title: dateLabel(reset)}, resetLabel));
   const reverify = status === "signInRequired" && oauthHosts[agent.kind] && agent.checkable ? verify : null;
   const configure = agent.configurable && status !== "notConfigured" &&
     button(t("configureAgent"), () => configureAdapter(ctx, agent));
@@ -387,29 +415,37 @@ function agentCard(ctx, agent, verificationMessages) {
   return h("article", {id: "agent-" + agent.id, tabindex: "-1", class: paused ? "card agent-card paused" : "card agent-card"},
     h("div", {class: "agent-card-top"},
       h("div", {class: "agent-card-info"},
-        h("div", null, agentPill(agent)),
         h("h2", {class: "agent-card-title"}, agentLabel(agent)),
-        h("p", {class: "agent-card-desc"}, status === "notAllowed" || paused || !blockers.length ? description : blockers[0]),
-        status === "missing" && agent.install &&
-          h("p", {class: "muted"}, t("installOnHost", {name: agentLabel(agent)})),
-        (blockers.length > 1 || ((status === "notAllowed" || paused) && blockers.length > 0))
-          && h("ul", null, blockers.slice(status === "notAllowed" || paused ? 0 : 1).map(text => h("li", null, text))),
-        quotaContext && agent.reason !== "quota_below_threshold" && h("p", {class: "muted"}, quotaContext),
-        agent.quota?.telemetry_exception && h("p", {class: "muted"}, t("quotaTelemetryException")),
-        agent.routable && !agent.quota?.telemetry_exception && ["unknown", "stale"].includes(agent.quota?.status ?? "unknown")
-          && h("p", {class: "muted"}, t(agent.quota?.status === "stale" ? "quotaTelemetryStale" : "quotaTelemetryUnknown")),
-        agent.chat_only_note && h("p", {class: "muted"}, agent.chat_only_note),
-        agent.routable && agent.explicit_only && h("p", {class: "muted"}, t("selectAgentExplicitly")),
-        !paused && next && next !== "none" && h("p", {class: "muted"}, t("nextStep"), " · ",
-          nextActionLabel(next, agent.kind)),
-        locale.mode === "expert" && agent.reason && h("small", {class: "muted wrap"}, agent.reason)),
+        agent.id !== agent.kind && h("small", {class: "muted wrap"}, agent.id),
+        h("div", null, agentPill(agent)),
+        jobs.length > 0 && h("div", {class: "agent-active-jobs wrap"},
+          h("strong", null, t("activeJobs", {count: jobs.length})),
+          jobs.map(title => h("div", null, title))),
+        !hasQuota && h("p", {class: "agent-quota-unknown muted"}, t("quotaUnknown")),
+        quota.status === "stale" && h("p", {class: "muted"}, t("quotaTelemetryStale")),
+        meta),
       hasQuota && quotaRing(remaining, ringTone, t(lastReading ? "quotaLastReading" : "quota"))),
+    h("details", {class: "agent-details"}, h("summary", null, t("details")),
+      h("p", {class: "agent-card-desc"}, status === "notAllowed" || paused || !blockers.length ? description : blockers[0]),
+      status === "missing" && agent.install &&
+        h("p", {class: "muted"}, t("installOnHost", {name: agentLabel(agent)})),
+      (blockers.length > 1 || ((status === "notAllowed" || paused) && blockers.length > 0))
+        && h("ul", null, blockers.slice(status === "notAllowed" || paused ? 0 : 1).map(text => h("li", null, text))),
+      quotaContext && agent.reason !== "quota_below_threshold" && h("p", {class: "muted"}, quotaContext),
+      agent.quota?.telemetry_exception && h("p", {class: "muted"}, t("quotaTelemetryException")),
+      agent.routable && !agent.quota?.telemetry_exception && (quota.status ?? "unknown") === "unknown"
+        && h("p", {class: "muted"}, t("quotaTelemetryUnknown")),
+      agent.chat_only_note && h("p", {class: "muted"}, agent.chat_only_note),
+      agent.routable && agent.explicit_only && h("p", {class: "muted"}, t("selectAgentExplicitly")),
+      !paused && next && next !== "none" && h("p", {class: "muted"}, t("nextStep"), " · ",
+        nextActionLabel(next, agent.kind)),
+      locale.mode === "expert" && agent.reason && h("small", {class: "muted wrap"}, agent.reason)),
     extra,
     agent.opencode_models?.macos && h("p", {class: "muted"}, t("opencodeMacIsolation")),
     agent.opencode_models && (status !== "missing" || agent.opencode_models.pin !== "default")
       && opencodeModelControl(ctx, agent.opencode_models, error),
     verification, error,
-    h("div", {class: "agent-card-footer"}, meta, h("div", {class: "row"},
+    h("div", {class: "agent-card-footer"}, h("div", {class: "row"},
       action, reverify, configure, paused && toggle,
       (!paused || revoke || deleteProfile) && (locale.mode === "expert"
         ? h("div", {class: "row"}, !paused && toggle, revoke, deleteProfile)
@@ -706,7 +742,8 @@ export function mountAgents(ctx) {
   ctx.stage.append(h("section", {class: "view"},
     h("header", {class: "view-header"},
       h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle"))),
-      h("div", {class: "row"}, button(t("diagnostics"), () => diagnostics(ctx)),
+      h("div", {class: "row"}, h("a", {class: "button", href: "#/settings?tab=routing"}, t("routing")),
+        button(t("diagnostics"), () => diagnostics(ctx)),
         primary(t("addAccount"), () => addAccountDialog(ctx)))),
     connection.element, clock, startHeading, cards, optional, quickChat));
   let signature;
@@ -729,13 +766,15 @@ export function mountAgents(ctx) {
   }
   return {
     locationChanged,
-    update({agents, agentError, clockSkew, telegramConfigured, ollamaInstall, ollamaInstalled}) {
+    update({agents, agentError, jobs = [], workError, clockSkew, telegramConfigured, ollamaInstall, ollamaInstalled}) {
       connection.update(agentError);
       if (!agents) {
         cards.hidden = Boolean(agentError);
         return;
       }
-      const next = JSON.stringify([agents, telegramConfigured, ollamaInstall, ollamaInstalled, [...verificationMessages]]);
+      const assignments = activeAssignments(workError ? [] : jobs);
+      const next = JSON.stringify([agents, [...assignments], telegramConfigured, ollamaInstall,
+        ollamaInstalled, [...verificationMessages]]);
       if (signature !== next) {
         signature = next;
         const focused = document.activeElement?.closest(".agent-card");
@@ -744,13 +783,13 @@ export function mountAgents(ctx) {
         const installed = providers.filter(agent => agent.state !== "missing");
         const primaryAgents = installed.length ? installed
           : starterAgents.map(id => providers.find(agent => agent.id === id)).filter(Boolean);
-        const primaryCards = primaryAgents.map(agent => agentCard(ctx, agent, verificationMessages));
+        const primaryCards = primaryAgents.map(agent => agentCard(ctx, agent, verificationMessages, assignments));
         if (telegramConfigured === false) primaryCards.push(telegramShortcutCard());
         cards.replaceChildren(...primaryCards);
         cards.hidden = primaryCards.length === 0;
         startHeading.hidden = installed.length > 0 || primaryAgents.length === 0;
         optionalCards.replaceChildren(
-          ...providers.filter(agent => !primaryAgents.includes(agent)).map(agent => agentCard(ctx, agent, verificationMessages)),
+          ...providers.filter(agent => !primaryAgents.includes(agent)).map(agent => agentCard(ctx, agent, verificationMessages, assignments)),
           ollamaCard(ctx, ollamaInstall, ollamaInstalled));
         optional.hidden = false;
       }

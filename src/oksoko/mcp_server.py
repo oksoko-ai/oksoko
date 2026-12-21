@@ -25,6 +25,7 @@ from oksoko.config import OksokoPaths, linux_state_dirs
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
+from oksoko.mcp_attribution import task_evidence, workflow_evidence
 from oksoko.models import (
     AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, RoutingPolicy, TaskPriority,
     WorkspaceType,
@@ -89,7 +90,7 @@ def client_update_status(paths: OksokoPaths, *, refresh: bool = False) -> dict[s
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "oksoko_status",
-        "description": "Get current project status, active director provider (redacted of lease tokens), tasks, and latest checkpoint.",
+        "description": "Get project status, active director provider, task evidence, and latest checkpoint.",
         "inputSchema": {
             "type": "object",
             "properties": {"project_path": {"type": "string"}},
@@ -159,7 +160,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": EXTERNAL_JOB_RECEIPT,
-        "description": "Read the receipt for an external job belonging to this owner.",
+        "description": "Read this owner's receipt and recorded task evidence. Account observations do not measure job usage.",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
@@ -179,7 +180,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": EXTERNAL_JOB_START,
-        "description": "Start one managed read-only worker for this owner's matching reserved job.",
+        "description": "Start one managed read-only worker for this owner's reservation. Poll the receipt for task evidence.",
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}, "description": {"type": "string"}},
@@ -250,7 +251,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "oksoko_delegate_worker",
-        "description": "Delegate a bounded WORKER subtask (connection-owned DIRECTOR with valid fencing_token only).",
+        "description": "Delegate a bounded WORKER subtask and return task evidence (connection-owned DIRECTOR only).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -285,7 +286,7 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
                         "description": "Tournament only. Number of candidates. Defaults to two.",
                     }},
                    ["text", "request_id", "mode"]),
-        "get": ("Read a workflow's status and result, optionally with TEAM attempts and cached quota.",
+        "get": ("Read a workflow's status and result, optionally with task evidence, TEAM attempts and cached quota.",
                 {**by_id, "include_attribution": {"type": "boolean"}}, ["job_id"]),
         "cancel": ("Request cancellation of an owned workflow.", by_id, ["job_id"]),
         "resume": ("Resume an owned workflow paused by quota.", by_id, ["job_id"]),
@@ -616,9 +617,13 @@ class OksokoMCPServer:
             raise SecurityError(f"MCP server is running in read-only mode; tool {name!r} denied")
 
         if name == "oksoko_status":
-            proj_path = self._resolve_allowed_project_path(args["project_path"])
-            status = self.engine.get_status(proj_path)
+            project = self._bound_project(args["project_path"])
+            status = self.engine.get_status(Path(project.canonical_path))
+            if status["project"]["project_id"] != project.project_id:
+                raise SecurityError("Project binding changed")
             status["tasks"] = [task for task in status["tasks"] if task["director"] != EXTERNAL_DIRECTOR_PROVIDER]
+            for item in status["tasks"]:
+                item["task_evidence"] = self._project_evidence(item["task_id"])
             lease_provider = (status["lease"] or {}).get("provider")
             if lease_provider == EXTERNAL_DIRECTOR_PROVIDER or (
                 lease_provider == SHARED_READ_DIRECTOR
@@ -640,6 +645,7 @@ class OksokoMCPServer:
             # External job state is scoped to its owner receipt, as in oksoko_status.
             if timeline["task"]["director_provider"] == EXTERNAL_DIRECTOR_PROVIDER:
                 raise MCPInvalidParamsError("Task not found in the requested project")
+            timeline["task_evidence"] = self._project_evidence(args["task_id"])
             return timeline
 
         if name == "oksoko_route_explain":
@@ -749,7 +755,7 @@ class OksokoMCPServer:
                 idempotent=args.get("idempotent", False),
                 has_external_side_effects=args.get("has_external_side_effects", False),
             )
-            return self.engine.delegate_subtask(
+            result = self.engine.delegate_subtask(
                 project_path=Path(proj.canonical_path),
                 parent_session_id=session_id,
                 parent_fencing_token=fencing_token,
@@ -758,8 +764,17 @@ class OksokoMCPServer:
                 priority=TaskPriority(str(args.get("priority", "normal"))),
                 request_cancel_event=pending.canceled if pending else None,
             )
+            self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
+            result["task_evidence"] = self._project_evidence(result["task_id"])
+            return result
 
         raise MCPInvalidParamsError(f"Unknown tool: {name}")
+
+    def _project_evidence(self, task_id: str) -> dict[str, Any]:
+        task = self.engine.store.get_task(task_id, project_id=self._bound_project_id)
+        if task is None or task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
+            raise MCPInvalidParamsError("Task not found in the requested project")
+        return task_evidence(self.engine.store, task)
 
     def _call_workflow(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self._external_workflows:
@@ -780,6 +795,11 @@ class OksokoMCPServer:
                 None, {**args, "folder": service.folder_for_project(self.bound_project_path)},
                 owner_scope=owner_scope, owner_project_id=project.project_id,
             )
+        if action == "get":
+            job = service.get(**args, owner_scope=owner_scope, project_id=project.project_id)
+            if args.get("include_attribution"):
+                job["task_evidence"] = workflow_evidence(service, job["id"], owner_scope, project.project_id)
+            return job
         return getattr(service, action)(**args, owner_scope=owner_scope)
 
     def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:
@@ -852,13 +872,16 @@ class OksokoMCPServer:
                 request_id = args["request_id"]
                 if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", request_id) is None:
                     raise MCPInvalidParamsError("Invalid external request ID")
-                return self.engine.store.reserve_external_job(
+                receipt = self.engine.store.reserve_external_job(
                     **scope, request_id=request_id, request_sha256=fingerprint,
                 )
+                return self._receipt_evidence(receipt, project, worker)
         job_id = args["job_id"]
         if re.fullmatch(r"ext-[0-9a-f]{32}", job_id) is None:
             raise MCPInvalidParamsError("Invalid external job ID")
         if name == EXTERNAL_JOB_START:
+            if self.engine.store.get_external_job_receipt(**scope, job_id=job_id) is None:
+                raise SecurityError("External job receipt is unavailable on this connection")
             if pending is not None and pending.canceled.is_set():
                 raise SecurityError("External dispatch request canceled")
             launch = self._external_launcher(ExternalDispatchRequest(
@@ -872,13 +895,35 @@ class OksokoMCPServer:
                 receipt = launch
             if receipt is None:
                 raise SecurityError("External job receipt is unavailable on this connection")
-            return receipt
+            return self._receipt_evidence(receipt, project, worker)
         if name == EXTERNAL_JOB_CANCEL:
             receipt = cancel_external_job(self.engine, project_path=self.bound_project_path, **scope, job_id=job_id)
         else:
             receipt = self.engine.store.get_external_job_receipt(**scope, job_id=job_id)
         if receipt is None:
             raise SecurityError("External job receipt is unavailable on this connection")
+        return self._receipt_evidence(receipt, project, worker)
+
+    def _receipt_evidence(
+        self, receipt: dict[str, Any], project: ProjectRecord, worker: str,
+    ) -> dict[str, Any]:
+        if "task_id" not in receipt:
+            if receipt["status"] == "succeeded" or "result" in receipt:
+                raise SecurityError("External result has no task binding")
+            if receipt["status"] not in {"reserved", "canceled"}:
+                receipt["task_evidence"] = None
+            return receipt
+        task = self.engine.store.get_task(receipt["task_id"], project_id=project.project_id)
+        if (task is None or task.idempotency_key != receipt["job_id"]
+                or task.director_provider != EXTERNAL_DIRECTOR_PROVIDER or task.assigned_provider != worker
+                or task.role != Role.WORKER or task.parent_task_id or task.permission_scope != PermissionScope.READ_ONLY):
+            raise SecurityError("External task binding is unavailable")
+        if receipt["status"] == "succeeded" and task.status.value != "succeeded":
+            raise SecurityError("External result no longer matches its task")
+        if (receipt["status"] in {"canceled", "canceling", "needs_review"}
+                or task.status.value in {"canceled", "needs_review"} or task.cancel_requested):
+            receipt.pop("result", None)
+        receipt["task_evidence"] = task_evidence(self.engine.store, task)
         return receipt
 
     def serve_stdio(

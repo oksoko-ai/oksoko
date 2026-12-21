@@ -466,7 +466,7 @@ function compare(ctx, project) {
   });
 }
 
-function jobCard(ctx, project, job, writable, delivery) {
+export function jobCard(ctx, project, job, writable, delivery) {
   const endpoint = pathFor(project.id) + "/tasks/" + encodeURIComponent(job.id);
   const error = errorBox();
   const group = jobGroup(job);
@@ -617,7 +617,7 @@ function deliveryPreview(ctx, project, item) {
   });
 }
 
-function deliverable(ctx, project, item) {
+export function deliverable(ctx, project, item) {
   return h("article", {class: "card"}, h("h3", null, item.title || (locale.mode === "expert" ? item.branch_name || item.task_id : t("deliverable"))),
     item.verified ? h("div", {class: "row"}, pill(t(item.applied ? "applied" : "verified"), "ok"),
       h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
@@ -644,6 +644,7 @@ export function mountProjects(ctx) {
     store.projectId = select.value;
     active = false;
     restoreDraft(store.projectId);
+    resetRunOptions();
     void refresh();
   }});
   const add = primary(t("addProject"), () => addProject(ctx, projects.length > 0));
@@ -673,6 +674,12 @@ export function mountProjects(ctx) {
   const effort = h("input", {maxlength: 128});
   const priority = h("select", {value: "normal"}, ["low", "normal", "critical"].map(value =>
     h("option", {value}, t("priority_" + value))));
+  function resetRunOptions() {
+    scope.value = "read_only";
+    warning.hidden = true;
+    provider.value = model.value = effort.value = "";
+    priority.value = "normal";
+  }
   const options = () => Object.fromEntries(Object.entries({model: model.value.trim(), effort: effort.value.trim()})
     .filter(([, value]) => value));
   const submit = primary(t("assign"), null, {type: "submit"});
@@ -718,7 +725,10 @@ export function mountProjects(ctx) {
       projects = data.projects;
       store.projectId = projects.some(project => project.id === store.projectId) ? store.projectId : projects[0]?.id || "";
       const project = store.projectId;
-      if (draftProject !== project) restoreDraft(project);
+      if (draftProject !== project) {
+        restoreDraft(project);
+        resetRunOptions();
+      }
       advanced.hidden = !project;
       const currentProject = projects.find(item => item.id === project);
       const providerState = JSON.stringify([project, currentProject?.providers.map(id => providerLabel(ctx, id))]);
@@ -738,6 +748,8 @@ export function mountProjects(ctx) {
       if (selectedProject !== JSON.stringify([currentProject, view])) {
         selectedProject = JSON.stringify([currentProject, view]);
         tools.replaceChildren(...(currentProject ? [
+          h("a", {class: "button", href: "#/chat?" + new URLSearchParams({project})}, t("workInProject")),
+          h("a", {class: "button", href: "#/jobs?" + new URLSearchParams({project})}, t("projectJobs")),
           button(t("fleets"), () => fleets(ctx, project)),
           button(t("projectSettings"), () => projectSettings(ctx, currentProject)),
           button(t("guardian"), () => inspect(ctx, "guardian", () => get(pathFor(project) + "/guardian"), report =>

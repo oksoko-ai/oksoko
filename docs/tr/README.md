@@ -27,7 +27,7 @@ Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku,
 
 ## Önkoşullar, Resmî Sürümler ve Platformlar
 
-- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya yerel `v0.7.12` bakım adayıdır ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
+- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya `v0.8.0` panel ve kurulum güncellemesini içerir ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 veya üzeri:** Kurulum ve çalıştırma için gereklidir. Çekirdeğin dış çalışma zamanı bağımlılığı yoktur.
 - **Git:** Temel kurulum ve Git kullanmayan sohbet/araştırma alanları için isteğe bağlıdır; çevrimdışı demo (`oksoko try`), doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı ile teslimat geri yükleme kullanan `development` alanları için gereklidir.
 - **Sağlayıcı CLI’ları ve hesapları:** Çevrimdışı simüle edilmiş demo için gerekmez. Yalnızca gerçek sağlayıcı görevleri için gereklidir (Claude Code, OpenAI Codex, Antigravity `agy` veya isteğe bağlı bağdaştırıcılar; bkz. [Yerleşik bağdaştırıcılar ve yetenekleri](docs/ADAPTERS.md)).

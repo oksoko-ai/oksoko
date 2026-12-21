@@ -4,6 +4,17 @@
 
 ## English
 
+### Choose the purpose first
+
+Ask where the user wants to use Oksoko. They can combine **their AI client** (Claude Code, Codex, or Antigravity), **the web panel**, and **optional Telegram**. The Skill can run through the local CLI. Treat MCP as a separate choice. Telegram uses the panel for private configuration and pairing. If the user wants to explore or has zero ready agents, offer the offline demo without opening account or project setup.
+
+### Plan, preview, and verify
+
+1. **Inspect locally.** Identify the installed wrapper and version, user, platform, Python, service and listener, Oksoko state paths, the current native client, and any selected target. Inspect executable locations and metadata. Keep provider CLIs, sign-in, credential files and elevation out of discovery. Reuse a healthy installation and its service.
+2. **Show the proposed changes before approval.** List each action (create, update, reuse, or remove), exact user-owned destination, source version, client and scope, proposed service or restart, and rollback. Show only the Oksoko-owned edits or entry keys, with credentials, unrelated config values and private details masked in chat. For a new wrapper, name the absolute interpreter and persistent source it will load. For existing files, show an Oksoko-only diff or the supported integration preview. Present external downloads and contact as explicit upcoming actions.
+3. **Apply only the approved scope.** Compare the current targets against the preview again before editing. A current version, matching file or healthy service needs no change. Stop on a different owner, conflicting entry, active service failure, or target drift and revise the plan. Back up approved replacements privately before changing them. Keep backups local and retain the previous source.
+4. **Verify and record.** Recheck the exact wrapper/version, one intended service if selected, and the chosen client/profile, canonical project and read-only tool scope if applicable. Record each item as `PASS`, `FAIL`, `BLOCKED`, or skipped, with the check and outcome. A proposed, installed, or signed-in item alone does not count as completed. Undo only changes made under this plan. Remove newly added Oksoko entries or restore the prior Oksoko entry/file if still unchanged since the edit. Use the original installer and matching state backup for a version rollback when required. Preserve unrelated config and state.
+
 ### Zero-Terminal Rule
 
 **One local installation plan.** You need repository and command access. First inspect the OS, existing install, Python, Git, available clients, occupied ports and service registration without writing files or contacting accounts. Explain the source and permanent directory, wrapper location, state location, shortcuts and any automatic start or restart. Ask once for this specific plan before cloning or installing. For example, “May I keep this checkout in the proposed folder, install your user command without a login service and verify it offline in a temporary project?” Reuse that approval for unchanged steps. Stop on a conflict or changed scope.
@@ -41,7 +52,7 @@ After reinstalling, verify one service registration and one responding listener.
 ### 2. Find command-line clients and offer account choices
 
 1. Detect local clients without launching them. Run `PYTHONPATH="$SOURCE/src" python3 -B -m oksoko --json setup check` before installing, or `oksoko --json setup check` using the installed wrapper. It looks on PATH and in the providers' `~/.local/bin` launcher locations on Linux and macOS. If Python or this command is unavailable, use the shell check below. Report what is present and what would require an installation. An Antigravity IDE installation or IDE sign-in alone leaves managed Antigravity unavailable. For that, Oksoko needs the official `agy` CLI, a permitted profile, a Git project, and passing usage and credit checks.
-2. For optional account setup, ask once which accounts the user wants to connect, including accounts for clients that are missing. For example, “Which accounts would you like Oksoko to use? We can check the client you're using now, add Claude Code, Codex, or Antigravity if you have an account, or skip any of these for now.” Use the actual detection results to describe those choices. If the user skips, continue with the approved current client if available, or do the offline Oksoko setup. Leave skipped clients out of the project.
+2. Show four distinct outcomes. **Installed** means the executable was found. **Sign-in required** needs evidence from an already saved check or a separately approved check. Otherwise say **account status unchecked**. **Ready** requires verified sign-in and billing evidence plus eligibility for the requested project and scope. **Completed** requires verification of the specific setup action. If the user wants real work, offer the current client first and connect only profiles they explicitly select. One ready agent is sufficient. Skipping accounts leaves every unchecked account unused, including the current client.
 3. For a selected missing client, describe the provider's supported installation method for the OS and architecture and where it will install. Wait for explicit approval before downloading or installing it. If the supported method is unavailable or permissions block it, report the reason, skip that client, and continue with the approved clients that work. After an approved install, repeat detection and check the CLI's `--version`. A successful version check establishes that the CLI starts. Verify its account separately in step 4. [Claude Code setup](https://code.claude.com/docs/en/setup) · [Codex CLI](https://developers.openai.com/codex/cli/) · [Google Antigravity](https://antigravity.google/)
 
 ```bash
@@ -58,7 +69,7 @@ done
 
 ### 3. Install Oksoko and verify offline
 
-Proceed only under the approved local plan. Set `SOURCE` to the approved absolute directory. Run the installer once. If it refuses because `$HOME/.local/bin/oksoko` belongs to another program, report the conflict and stop. Keep using the absolute wrapper path so no shell startup file needs editing.
+Proceed only under the approved local plan. Set `SOURCE` to the approved absolute directory. Run the installer once if installation or repair is needed. If it refuses because `$HOME/.local/bin/oksoko` belongs to another program, report the conflict and stop. Keep using the absolute wrapper path so no shell startup file needs editing.
 
 ```bash
 SOURCE=/absolute/path/to/approved/oksoko
@@ -68,7 +79,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-The version should match the approved source. For v0.7.12, expect `oksoko 0.7.12`. Retain the approved source commit or archive digest. Use a fresh temporary project and Oksoko state for verification.
+Check that the version matches the approved source. A reviewed v0.8.0 checkout reports `oksoko 0.8.0`. Retain its commit or archive digest. To verify the task and deliverable flow with zero agents, run `"$OKSOKO" try --json` with Git available. It uses fake providers and a disposable local sample. The same simulation is available from the panel's **Try demo**. For the optional read-only MCP check below, use a fresh temporary project and state.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -86,16 +97,21 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
 
 Run this block in a dedicated shell to keep its state override scoped to verification. Confirm the canonical project, zero tasks, inactive lease, and exactly `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain`, and `oksoko_read_memory` in MCP discovery. Discovery lists tools without calling them. During this offline check use no `run`, `doctor`, `agents`, `quota` or MCP quota calls because those paths may launch provider CLIs or probe accounts. The allowlist above exercises local registration only. For a real project use only provider names explicitly approved by the user.
 
-### 4. Verify sign-in and propose native MCP configuration
+### 4. Set up the selected client and verify its scope
 
-1. Use the account choices from step 2 and confirm the intended project and profile. If sign-in or a clean profile is needed, follow the [Zero-Terminal Rule](#zero-terminal-rule) above.
-2. With approval for checks that may contact the provider, check sign-in and billing evidence for the selected profile using `oksoko agents inspect <profile> --json`. If the user opted into Panel setup, select that profile and use **Verify selected profiles** before approving the setup plan. Check each selected profile's result and leave any unavailable or unverified profile out. Repeat verification after a Panel restart or account change. For separately approved live verification, use the subscription with overage disabled and keep paid API fallback disabled. [Live smoke plan](docs/RELEASE_V1_CHECKLIST.md)
-3. Ask before creating or changing a real project's Oksoko registration. Use the intended Oksoko state and generate the proposal with `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run`.
-4. Describe the proposed entry and identify the exact client profile or file it would affect. Keep the generated absolute command, argument list and environment. The last arguments bind the full project path and read-only mode. When `OKSOKO_HOME` is set, the proposal carries its resolved value for clients that do not inherit the install shell's environment.
-5. For Claude Code, propose the generated JSON entry for the selected user or local scope in `~/.claude.json`, or project scope in `.mcp.json`. For Codex, use the generated TOML entry in the selected Codex profile (`~/.codex/config.toml`). For Antigravity, the dry run provides the command for a client with local stdio MCP support (safely wrapping commands containing `=` when environment variables are exported). Applying the exact unmodified read-only Oksoko entry for that project and active state remains compatible with managed Claude/Codex runs. Foreign, writable, tampered, or cross-project MCP entries stay blocked. The read-only MCP preview conveys no managed execution authority. Managed `agy` uses separate project, isolation and billing gates. If the installed client has no supported registration surface, mark that client's step `BLOCKED`.
-6. Wait for explicit approval before editing any existing configuration, changing a matching entry, or restarting a client. After approval preserve unrelated entries and a recoverable copy of the original. Show a redacted diff, then verify discovery and project binding. If a reload or native discovery invokes a model or a provider operation, stop and obtain approval for that action first.
+**Skill first.** In **Settings → Integrations**, select the client and preview **Oksoko Skill** install, update, or removal. Review the target and redacted diff, apply the unchanged preview after approval, and verify the installed state. For an approved terminal-free install without the panel, compare the reviewed `skills/oksoko/SKILL.md` with the intended destination, copy only that file after approval, and verify it matches. Use a fresh client session to verify the client discovers the skill by name. If discovery would dispatch provider work, leave that verification pending until separately approved.
 
-For an explicitly approved read-only external delegation or shared workflow, follow the [opt-in local MCP procedure](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) and the [Oksoko skill](skills/oksoko/SKILL.md). Check project, owner and worker scope before enabling dispatch.
+| Originating client | Manual personal Skill destination | Optional local MCP registration |
+|---|---|---|
+| Claude Code | `~/.claude/skills/oksoko/SKILL.md` | Generated JSON for the selected user or local entry in `~/.claude.json`, or approved project scope in `.mcp.json`. |
+| Codex | `~/.agents/skills/oksoko/SKILL.md` | Generated TOML for the intended Codex profile, normally `~/.codex/config.toml`. Check the actual destination if using the Panel Skill preview. |
+| Antigravity | `~/.gemini/config/skills/oksoko/SKILL.md` | Use the generated stdio entry and the installed client's supported registration surface. Where available, check `agy mcp add --help` before registering in the intended profile. An ACP host can supply the generated entry during session creation. |
+
+Use one Skill location for the intended client. If the panel's proposed destination differs from the intended native scope, confirm which location that installed client actually discovers before applying. Keep personal skills outside Oksoko-managed project copies. Check the installed client for support and mark unsupported steps `BLOCKED`. [Skill destinations and tools](docs/USAGE.md#add-the-oksoko-skill-to-an-originating-client)
+
+**Optional MCP.** Obtain approval for the exact client, native scope and registered project. Use the Panel preview or run `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` using the intended Oksoko state. Preserve the generated absolute command, arguments and environment, including a resolved `OKSOKO_HOME` when present. Confirm the canonical project path and read-only mode before applying. In the selected client, use tool discovery and project-scoped status to verify the same binding. Use the supported preview/remove path for a new entry. If you replaced an existing entry, privately back up and restore its approved prior values if rollback is needed. If an unrelated change intervened, merge only the Oksoko entry or stop.
+
+**Real execution.** For selected profiles only, ask before running `oksoko agents inspect <profile> --json` or **Verify** in the setup panel. Follow the [Zero-Terminal Rule](#zero-terminal-rule) for sign-in or billing. Check the approved project and allowlist before the first run. Keep unverified profiles out. Read-only MCP exposes information. A separate opt-in and project, owner, and worker checks are required for external dispatch or shared workflows. [Local MCP procedure](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) · [Oksoko Skill](skills/oksoko/SKILL.md)
 
 ### Windows PowerShell
 
@@ -119,7 +135,7 @@ a separate approved checkout, run its `scripts\install.ps1`.
 Run `.\scripts\uninstall.ps1` for wrapper-only removal. For state removal, stop
 sessions, run `.\scripts\uninstall.ps1 -PurgeState -DryRun`, and show the
 plan. After explicit approval, run `.\scripts\uninstall.ps1 -PurgeState`.
-Follow the Windows rollback instructions if the version check fails. [Windows installation and rollback](docs/INSTALLATION.md#user-local-install-on-windows)
+With Git available, run `& $Oksoko try --json` to verify the offline simulated task. Follow the Windows rollback instructions if the version check fails. [Windows installation and rollback](docs/INSTALLATION.md#user-local-install-on-windows)
 
 ### 5. Update, verify, and uninstall
 
@@ -132,6 +148,12 @@ For an older installed executable without update discovery, load the updated Oks
 - **State removal.** Inspect the resolved directories with `oksoko paths`. Stop sessions, retain any needed backup and run `bash "$SOURCE/scripts/uninstall.sh" --purge-state --dry-run`. Present the plan and obtain explicit approval before running `--purge-state`. Purge accepts only independently verifiable unused state. Existing, mixed or uncertain content stays in place, including database files and populated runtime directories. Keep user projects outside Oksoko's managed state paths. See the [macOS state location and cleanup limitation](KNOWN_LIMITATIONS.md#current-limits).
 
 ## Türkçe
+
+### Önce kullanım amacını seçin
+
+Kullanıcı kendi yapay zekâ istemcisini, web panelini ve isteğe bağlı Telegram’ı birlikte seçebilir. Yalnızca yerel keşif yapın. Kurulu istemci, oturum gereksinimi, çalışmaya hazır ajan ve doğrulanmış kurulum adımını ayrı bildirin. Hesap kontrol edilmediyse bunu söyleyin. Tek hazır ajan yeterlidir. Hesap seçilmezse mevcut istemci dahil hiçbir hesabı kullanmayın. Hesapsız çevrimdışı demo gerçek projeye veya sağlayıcıya bağlanmaz.
+
+Onaydan önce kaynak ve sürümü, kullanıcı kapsamını, hedef yolları, değişecek Oksoko girdilerini, servis etkisini ve geri alma adımlarını gösterin. Sohbette gizli değerleri maskeleyin. Mevcut kurulum ve eşleşen girdileri yeniden kullanın. Hedef değiştiyse yeni onay alın. Uygulama sonrasında gerçek sürümü, seçili istemcide beceri keşfini ve varsa MCP’nin salt okunur proje kapsamını doğrulayın. İstemciye özel yollar ve araçlar için [İngilizce kurulum adımına](#4-set-up-the-selected-client-and-verify-its-scope) bakın.
 
 ### Sıfır-Terminal Kuralı
 
@@ -170,19 +192,19 @@ Yeniden kurulumda tek servis kaydı ve tek yanıt veren dinleyici olduğunu kont
 ### 2. Komut satırı istemcilerini bul ve hesap seçeneklerini sun
 
 1. Yerel istemcileri açmadan tespit edin. Oksoko kurulumundan önce `PYTHONPATH="$SOURCE/src" python3 -B -m oksoko --json setup check`, kurulumdan sonra kurulu komutla `oksoko --json setup check` çalıştırın. Komut, Linux ve macOS’ta PATH ve sağlayıcıların `~/.local/bin` konumlarına bakar. Python veya bu komut yoksa yukarıdaki kabuk döngüsünü kullanın. Bulunan ve kurulum gerektiren istemcileri belirtin. Yalnızca Antigravity IDE’nin kurulu olması veya IDE’de oturum açılmış olmasıyla Oksoko görev çalıştıramaz. Bunun için resmî `agy` komut satırı istemcisi, izinli profil, Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir.
-2. İsteğe bağlı hesap kurulumu için istemcisi eksik olanlar dahil, kullanıcının hangi hesapları bağlamak istediğini bir kez sorun. Örneğin “Oksoko hangi hesaplarınızı kullansın? Şu an kullandığınız istemciyi kontrol edebiliriz. Hesabınız varsa Claude Code, Codex veya Antigravity ekleyebilir ya da bunları şimdilik atlayabiliriz.” Seçenekleri cihazda bulduklarınıza göre açıklayın. Kullanıcı atlarsa, varsa onaylı mevcut istemciyle devam edin veya Oksoko’yu çevrimdışı kurun. Atlanan istemcileri projeye eklemeyin.
+2. İsteğe bağlı hesap kurulumu için istemcisi eksik olanlar dahil, kullanıcının hangi hesapları bağlamak istediğini bir kez sorun. Örneğin “Oksoko hangi hesaplarınızı kullansın? Şu an kullandığınız istemciyi kontrol edebiliriz. Hesabınız varsa Claude Code, Codex veya Antigravity ekleyebilir ya da bunları şimdilik atlayabiliriz.” Seçenekleri cihazda bulduklarınıza göre açıklayın. Kullanıcı hesapları atlarsa mevcut istemci dahil hiçbir hesabı kullanmadan çevrimdışı devam edin. Atlanan istemcileri projeye eklemeyin.
 3. Seçilen istemci eksikse sağlayıcının işletim sistemi ve işlemci için desteklediği kurulum yolunu ve hedef konumu sade bir dille açıklayın. İndirmeden veya kurmadan önce açık onay bekleyin. Desteklenen yöntem yoksa veya izinler engel olursa gerekçeyi açıklayıp o istemciyi atlayın ve çalışan onaylı istemcilerle devam edin. Onaylı kurulumdan sonra istemciyi yeniden arayın ve `--version` ile açıldığını kontrol edin. Hesabı 4. adımda ayrıca doğrulayın. [Claude Code kurulumu](https://code.claude.com/docs/en/setup) · [Codex CLI](https://developers.openai.com/codex/cli/) · [Google Antigravity](https://antigravity.google/)
 
 ### 3. Oksoko’yu kur ve çevrimdışı doğrula
 
 1. Yalnızca onaylı yerel planla ilerleyin. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.7.12 için `oksoko 0.7.12` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.8.0 için `oksoko 0.8.0` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
 3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 4. Oturumu doğrula ve yerel MCP yapılandırmasını öner
 
 1. İkinci adımda seçilen hesapları kullanın ve hedef proje ile profili teyit edin. Giriş veya temiz profil gerekiyorsa yukarıdaki [Sıfır-Terminal Kuralı](#sıfır-terminal-kuralı) adımlarını izleyin.
-2. Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca seçilen profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı Panel kurulumunu seçtiyse kurulum planını onaylamadan önce aynı profili seçip **Seçili profilleri doğrula** düğmesini kullanın. Her seçili profilin sonucunu kontrol edin ve erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Panel yeniden açılırsa veya hesap değişirse doğrulamayı tekrarlayın. Ayrıca onaylanan canlı doğrulamada abonelik kullanın, aşım ücretlerini ve ücretli API’ye geri dönüşü kapalı tutun. [Canlı doğrulama planı](docs/RELEASE_V1_CHECKLIST.md)
+2. Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca seçilen profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı paneli seçtiyse ancak sağlayıcı kontrolüne açıkça izin verdikten sonra aynı profil için **Doğrula** düğmesini kullanın. Her seçili profilin sonucunu kontrol edin ve erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Panel yeniden açılırsa veya hesap değişirse doğrulamayı tekrarlayın. Ayrıca onaylanan canlı doğrulamada abonelik kullanın, aşım ücretlerini ve ücretli API’ye geri dönüşü kapalı tutun. [Canlı doğrulama planı](docs/RELEASE_V1_CHECKLIST.md)
 3. Gerçek proje kaydını oluşturmadan veya değiştirmeden önce onay isteyin. Hedef Oksoko durumuyla `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` çalıştırın.
 4. Önerilen girdiyi açıklayın ve etkilenecek profil ya da dosyayı belirtin. Üretilen mutlak komutu, argüman listesini ve ortamı koruyun. Son argümanlar projenin mutlak yolunu ve salt okunur kipi belirler. `OKSOKO_HOME` ayarlanmışsa teklif, kurulum kabuğunun ortamını devralmayan istemciler için çözümlenmiş değeri taşır.
 5. Claude Code için JSON girdisini, seçilen kullanıcı veya yerel kapsamda `~/.claude.json` ya da proje kapsamında `.mcp.json` için önerin. Codex için seçilen profilde TOML girdisini (`~/.codex/config.toml`) kullanın. Antigravity için dry-run yerel stdio komutunu verir (ortam değişkeni varken `=` içeren yolları güvenli biçimde sarar). İlgili proje ve etkin durum için değiştirilmemiş salt okunur Oksoko girdisinin uygulanması yönetilen Claude/Codex çalıştırmalarıyla uyumludur. Yabancı, yazılabilir, kurcalanmış veya çapraz proje MCP girdileri engellenmeye devam eder. Salt okunur MCP önizlemesi yönetilen görev yetkisi vermez. Yönetilen `agy` çalıştırmaları proje, izolasyon ve faturalama kontrollerinden geçer. Kurulu istemci sürümünde desteklenen bir kayıt yolu yoksa adımı `BLOCKED` olarak kaydedin.

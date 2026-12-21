@@ -500,6 +500,8 @@ def _task_payload(task: TaskRecord, lang: str = "en") -> dict[str, Any]:
         detail = translate(lang, "error.quota_after_result")
     return {
         "id": task.task_id,
+        **({"submission_id": task.idempotency_key}
+           if re.fullmatch(r"web-[0-9a-f]{32}", task.idempotency_key or "") else {}),
         "status": task.status.value,
         "title": _text(task.description),
         "result": _text(task.result_summary, 8_000),
@@ -868,8 +870,12 @@ class PanelJobs:
                         reading = replace(reading, account_scope=saved.account_scope, seat_scope=seat)
                     snapshots[name] = reading
         summary, skew = summarize_quota_snapshots(snapshots, now=now)
-        quotas = [{"name": _text(item["name"]), "status": item["availability"],
-                   "remaining_pct": item["remaining_pct"], "reset_at": item["reset_at"]} for item in summary]
+        quotas = [{
+            "name": _text(item["name"]), "status": item["availability"],
+            "remaining_pct": item["remaining_pct"], "reset_at": item["reset_at"],
+            "observed_at": item["observed_at"], "window": _text(item["window"]) or None,
+            "quota_pool": _text(item["quota_pool"]) or None, "shared_pool": item["shared_pool"],
+        } for item in summary]
         quotas.extend({"name": _text(name), "status": "unknown", "remaining_pct": None, "reset_at": None}
                       for name in sorted(set(providers) - snapshots.keys()))
         result = {"quotas": quotas, "clock_skew_suspected": skew}

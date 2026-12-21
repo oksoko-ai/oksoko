@@ -25,6 +25,12 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.8.0 panel and client scope
+
+The Jobs index searches loaded records. The conversation service returns up to 100 jobs. Project tasks and council histories have their own documented limits. Job evidence shows the latest recorded state and receipt evidence available to the requesting owner.
+
+The Telegram Mini App supports status and quota monitoring. The web panel and authorized bot commands provide separate controls. Physical mobile keyboard behavior and participant-based usability have separate acceptance checks.
+
 ## v0.7.12 verification scope
 
 - **General councils.** Councils have no fixed size. By default, Oksoko considers all project-allowed profiles and applies eligibility checks. Quorum requires at least two eligible reviewers from different provider families and different effective quota pools. Members choose their review method within their granted permissions. A returned report provides no proof of source reading.

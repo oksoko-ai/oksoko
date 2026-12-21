@@ -1,4 +1,4 @@
-export const routes = ["chat", "projects", "agents", "settings"];
+export const routes = ["chat", "jobs", "projects", "agents", "settings"];
 
 export function route() {
   const name = location.hash.slice(1).split(/[?#&]/, 1)[0].replace(/^\//, "");

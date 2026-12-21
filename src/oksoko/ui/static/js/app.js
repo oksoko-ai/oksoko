@@ -4,18 +4,19 @@ import {button, connectionBanner, copper, errorBox, field, h, pill, primary, sho
 import {applyPreferences, locale, t} from "./i18n.js";
 import {svgIcon} from "./icons.js";
 import {agentLink, route, routeParam, routes} from "./router.js";
-import {chatQuery, isActive, saveChatLocation, savePendingMessages, startPolling, store} from "./store.js";
+import {chatQuery, isActive, jobGroup, saveChatLocation, savePendingMessages, startPolling, store} from "./store.js";
 import {agentPill, mountAgents, starterAgents} from "./views/agents.js";
 import {mountChat} from "./views/chat.js";
+import {mountJobs} from "./views/jobs.js";
 import {mountProjects} from "./views/projects.js";
 import {mountSettings} from "./views/settings.js";
 
 const app = document.getElementById("app");
 const dialogs = document.getElementById("dialogs");
 const toasts = document.getElementById("toasts");
-const views = {chat: mountChat, projects: mountProjects, agents: mountAgents, settings: mountSettings};
-const navIcons = {chat: "chat", projects: "folder", agents: "cpu", settings: "settings"};
-const navLabels = {chat: "chat", projects: "navProjects", agents: "agents", settings: "settings"};
+const views = {chat: mountChat, jobs: mountJobs, projects: mountProjects, agents: mountAgents, settings: mountSettings};
+const navIcons = {chat: "chat", jobs: "jobs", projects: "folder", agents: "cpu", settings: "settings"};
+const navLabels = {chat: "navWork", jobs: "navJobs", projects: "navProjects", agents: "navAgents", settings: "settings"};
 let panel;
 let unlockScreen;
 let unlockLanguage;
@@ -155,6 +156,7 @@ function authenticate(action, restoring = false, accessKeyForm = false) {
         void panel.refresh();
       }
     } catch (problem) {
+      if (restoring && problem.status === 401) clearSessionDrafts();
       if (problem.name !== "AbortError" && !(restoring && problem.status === 401)) {
         if (panel) toast(problem.message, true);
         else showError(accessKeyForm ? unlockScreen.keyError : unlockScreen.error, problem);
@@ -167,6 +169,14 @@ function authenticate(action, restoring = false, accessKeyForm = false) {
   return authQueue;
 }
 
+function clearSessionDrafts() {
+  store.drafts.clear();
+  store.pendingMessages.clear();
+  savePendingMessages();
+  store.folder = "";
+  store.projectId = "";
+}
+
 function returnToUnlock(problem = null) {
   if (panel) {
     panel.session.abort();
@@ -176,19 +186,44 @@ function returnToUnlock(problem = null) {
   }
   closeDialogs();
   toasts.replaceChildren();
+  clearSessionDrafts();
+  store.chatId = null;
+  store.chatWorkspace = "";
+  if (route() === "chat") saveChatLocation();
   store.telegram = null;
   showUnlock(problem);
 }
 
 function openPanel() {
   const session = new AbortController();
-  const stage = h("main", {class: "stage", tabindex: "-1"});
+  const stage = h("main", {class: "stage", id: "panel-content", tabindex: "-1"});
   const state = {
     session, jobs: [], chats: [], agents: null, clockSkew: false, telegramConfigured: null,
     autoFailover: null, workError: null, agentError: null, connectionError: null,
   };
   const nav = h("nav", {class: "nav"});
   const railChats = h("section", {class: "rail-chats", "aria-label": t("recentChats")});
+  const historyLabel = h("span");
+  const historyMenu = h("details", {class: "history-menu", hidden: true},
+    h("summary", null, svgIcon("history", 17), historyLabel), railChats);
+  const sectionTitle = h("span");
+  const jobSummary = h("div", {class: "work-summary", hidden: true});
+  const pendingJobs = h("a", {href: "#/jobs?status=decision"});
+  const runningJobs = h("a", {href: "#/jobs?status=active"});
+  const workScope = h("span", null);
+  let projectJobSummary = null;
+  jobSummary.append(workScope, pendingJobs, runningJobs);
+  historyMenu.addEventListener("keydown", event => {
+    if (event.key === "Escape" && historyMenu.open) {
+      historyMenu.open = false;
+      historyMenu.firstElementChild.focus();
+    }
+  }, {signal: session.signal});
+  document.addEventListener("pointerdown", event => {
+    if (historyMenu.open && !historyMenu.contains(event.target)) historyMenu.open = false;
+  }, {signal: session.signal});
+  const mobileSettings = h("a", {class: "button ghost mobile-settings", href: "#/settings"},
+    svgIcon("settings", 20));
   const failoverDot = h("span", {class: "rail-dot", "aria-hidden": "true"});
   const failoverLabel = h("span", null, t("autoHandoffOn"));
   const telegramStatus = h("div", {class: "rail-status-sub"});
@@ -200,13 +235,19 @@ function openPanel() {
   activeJobs.setAttribute("aria-live", "polite");
   const controls = h("div", {class: "row health-controls"}, activeJobs);
   const connection = connectionBanner(() => refresh(true));
-  const health = h("header", {class: "health"}, healthAgents, controls, connection.element);
+  const health = h("header", {class: "health"},
+    h("div", {class: "section-title"}, svgIcon("logo", 24), sectionTitle),
+    healthAgents, historyMenu, controls, mobileSettings, connection.element);
   const rail = h("aside", {class: "rail"},
-    h("div", {class: "brand"}, svgIcon("logo", 28), h("span", null, "Oksoko")),
+    h("div", {class: "brand"}, svgIcon("logo", 24), h("span", null, "Oksoko")),
     nav,
-    railChats,
     railStatus);
-  app.replaceChildren(h("div", {class: "shell"}, rail, health, stage));
+  const shell = h("div", {class: "shell"},
+    h("a", {class: "skip-link", href: "#panel-content", onclick: event => {
+      event.preventDefault();
+      stage.focus();
+    }}, t("skipToContent")), rail, health, h("div", {class: "workspace"}, jobSummary, stage));
+  app.replaceChildren(shell);
   unlockScreen = null;
   panel = state;
 
@@ -234,7 +275,30 @@ function openPanel() {
     return state.jobs.filter(isActive).length;
   }
 
+  function renderJobSummary() {
+    const now = Date.now();
+    const canApprove = job => job.status === "awaiting_approval" && Boolean(job.approval?.digest)
+      && Date.parse(job.run_at) > now;
+    const canReview = job => job.status === "succeeded" && Boolean(job.review?.digest)
+      && job.review.passed == null;
+    const decisions = state.jobs.filter(job => canApprove(job) || canReview(job)).length
+      + (projectJobSummary?.decisions ?? 0);
+    const running = state.jobs.filter(job => jobGroup(job) === "active").length
+      + (projectJobSummary?.running ?? 0);
+    const available = workLoaded && !state.workError;
+    jobSummary.hidden = state.route !== "chat";
+    pendingJobs.hidden = !available || !decisions;
+    runningJobs.hidden = !available || !running;
+    workScope.textContent = t(available && (decisions || running) ? "loadedJobs" : "jobsOverview");
+    pendingJobs.textContent = t("pendingDecisionsCount", {count: decisions});
+    runningJobs.textContent = t("runningJobsCount", {count: running});
+    if (!available || (!decisions && !running)) {
+      workScope.replaceChildren(h("a", {href: "#/jobs"}, t("jobsOverview")));
+    }
+  }
+
   function openChat(id) {
+    historyMenu.open = false;
     store.chatId = id;
     saveChatLocation();
     if (state.route !== "chat") return;
@@ -324,6 +388,7 @@ function openPanel() {
       activeJobs.className = badge.className;
       activeJobs.replaceChildren(...badge.childNodes);
     }
+    renderJobSummary();
   }
 
   async function refreshWork() {
@@ -336,7 +401,7 @@ function openPanel() {
     }
     if (session.signal.aborted) return;
     renderHealth();
-    if (state.route === "chat") state.view?.update?.(state);
+    if (["chat", "jobs", "agents"].includes(state.route)) state.view?.update?.(state);
   }
 
   function refreshHealth() {
@@ -446,15 +511,9 @@ function openPanel() {
   function lock() {
     if (lockTask) return lockTask;
     lockTask = authQueue.then(logout).then(() => {
-      store.drafts.clear();
-      store.pendingMessages.clear();
-      savePendingMessages();
-      store.chatId = null;
-      store.chatWorkspace = "";
-      store.folder = "";
-      store.projectId = "";
-      if (route() === "chat") saveChatLocation();
-      if (!session.signal.aborted) returnToUnlock();
+      if (!session.signal.aborted) {
+        returnToUnlock();
+      }
     }).finally(() => { lockTask = null; });
     authQueue = lockTask.catch(() => {});
     return lockTask;
@@ -482,8 +541,10 @@ function openPanel() {
         for (const btn of toggle.querySelectorAll("button")) btn.disabled = false;
       });
     });
-    controls.replaceChildren(activeJobs, h("div", {class: "row desktop-controls"}, themeToggle(), toggle,
-      lockControl()));
+    const lock = lockControl();
+    controls.replaceChildren(
+      h("a", {href: "#/jobs?status=active", class: "active-jobs-link"}, activeJobs),
+      h("div", {class: "row desktop-controls"}, themeToggle(), toggle, lock), lockControl(true));
     renderHealth();
     renderRailStatus();
     renderRailChats();
@@ -506,7 +567,7 @@ function openPanel() {
       const id = routeParam("id");
       const workspace = routeParam("workspace") || "";
       if (!force && name === state.route) {
-        if (store.chatId !== id || store.chatWorkspace !== workspace) {
+        if (store.chatId !== id || store.chatWorkspace !== workspace || routeParam("project")) {
           store.chatWorkspace = workspace;
           state.view.selectChat(id);
         }
@@ -519,20 +580,36 @@ function openPanel() {
       return;
     }
     state.route = name;
+    shell.dataset.route = name;
+    sectionTitle.textContent = t(navLabels[name]);
+    if (name === "chat") {
+      sectionTitle.setAttribute("role", "heading");
+      sectionTitle.setAttribute("aria-level", "1");
+    } else {
+      sectionTitle.removeAttribute("role");
+      sectionTitle.removeAttribute("aria-level");
+    }
+    renderJobSummary();
+    historyMenu.hidden = name !== "chat";
+    historyMenu.open = false;
+    historyLabel.textContent = t("recentChats");
+    mobileSettings.setAttribute("aria-label", t("settings"));
     state.viewScope?.abort();
     closeDialogs();
     state.viewScope = new AbortController();
     nav.setAttribute("aria-label", t("navigation"));
     nav.replaceChildren(...routes.map(item => h("a", {
-      href: item === "chat" && store.chatId ? "#/chat?" + new URLSearchParams({
-        id: store.chatId, ...(store.chatWorkspace && {workspace: store.chatWorkspace}),
+      class: item === "settings" ? "nav-settings" : null,
+      href: item === "chat" && (store.chatId || store.chatWorkspace) ? "#/chat?" + new URLSearchParams({
+        ...(store.chatId && {id: store.chatId}), ...(store.chatWorkspace && {workspace: store.chatWorkspace}),
       }) : "#/" + item, "aria-current": item === name ? "page" : null,
-    }, svgIcon(navIcons[item], 18), h("span", null, t(navLabels[item])))), lockControl(true));
+    }, svgIcon(navIcons[item], 18), h("span", null, t(navLabels[item])))));
     renderRailChats();
     stage.replaceChildren();
     state.view = views[name]({
       stage, preferences, lock, syncChats, themeToggle, reopenSetup, agents: () => state.agents,
-      refresh,
+      refresh, jobs: () => workLoaded && !state.workError ? state.jobs : null,
+      setProjectJobSummary: summary => { projectJobSummary = summary; renderJobSummary(); },
       signal: state.viewScope.signal, sessionSignal: session.signal,
       toast: message => { if (!session.signal.aborted) toast(message); },
     });

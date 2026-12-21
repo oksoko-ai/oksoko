@@ -14,6 +14,13 @@ function el(tag, attrs = {}, ...children) {
 }
 
 const shapes = {
+  jobs: () => [
+    el("path", {d: "m3 6 1.4 1.4L7 4.8M10 6h10m-17 6 1.4 1.4L7 10.8M10 12h10m-17 6 1.4 1.4L7 16.8M10 18h10"}),
+  ],
+  history: () => [
+    el("circle", {cx: 12, cy: 12, r: 8}),
+    el("path", {d: "M12 7v5l3 2"}),
+  ],
   chat: () => [
     el("path", {d: "M5 6.5A2.5 2.5 0 0 1 7.5 4h9A2.5 2.5 0 0 1 19 6.5v6A2.5 2.5 0 0 1 16.5 15H10l-4.2 3.2A.5.5 0 0 1 5 17.8z"}),
     el("path", {d: "M9 9.5h6"}),

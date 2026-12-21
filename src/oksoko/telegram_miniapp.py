@@ -27,7 +27,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qsl, quote, urlsplit
 
 from oksoko.config import OksokoPaths
-from oksoko.models import Availability, QuotaSnapshot, parse_iso
+from oksoko.models import Availability, QuotaSnapshot, QuotaWindow, parse_iso
 from oksoko.panel_i18n import translate
 from oksoko.quota import clock_skew_suspected
 from oksoko.security import redact_secrets
@@ -199,6 +199,16 @@ def read_bot_jobs(
         conn.close()
 
 
+def _limiting_window(windows: Iterable[QuotaWindow], now: datetime) -> QuotaWindow | None:
+    """Keep percentage, window and next reset from the same observation."""
+    def order(window: QuotaWindow) -> tuple[float, datetime]:
+        reset = parse_iso(window.reset_at)
+        return (window.remaining_pct if window.remaining_pct is not None else float("inf"),
+                reset if reset and reset > now else datetime.max.replace(tzinfo=timezone.utc))
+
+    return min(windows, key=order, default=None)
+
+
 def _snapshot_reset_iso(snap: QuotaSnapshot, now: datetime) -> str | None:
     earliest = snap.earliest_reset_at(after=now)
     if earliest is not None:
@@ -221,6 +231,10 @@ def summarize_quota_snapshots(
     ref = now or datetime.now(timezone.utc)
     skew = clock_skew_suspected(list(snapshots.values()))
     items: list[dict[str, Any]] = []
+    pool_members: dict[str, set[str]] = {}
+    for name, snapshot in snapshots.items():
+        for pool in snapshot.model_pools or (snapshot.effective_quota_pool,):
+            pool_members.setdefault(pool, set()).add(name)
     for name in sorted(snapshots):
         raw = snapshots[name]
         snap = raw.statusline_at(ref)
@@ -235,12 +249,12 @@ def summarize_quota_snapshots(
         profile = snap.auth_profile or snap.account_scope
         if snap.model_pools:
             for pool_id in sorted(snap.model_pools):
-                active = [(w.remaining_pct, reset) for w in snap.model_pools[pool_id]
-                          if w.remaining_pct is not None
-                          and ((reset := parse_iso(w.reset_at)) is None or reset > ref)]
-                remaining = min((pct for pct, _ in active), default=None)
-                resets = [reset for pct, reset in active if pct == remaining and reset is not None]
-                reset_at = min(resets).isoformat(timespec="seconds") if resets else None
+                active = (w for w in snap.model_pools[pool_id] if w.remaining_pct is not None
+                          and ((reset := parse_iso(w.reset_at)) is None or reset > ref))
+                window = _limiting_window(active, ref)
+                remaining = window.remaining_pct if window else None
+                reset = parse_iso(window.reset_at) if window else None
+                reset_at = reset.isoformat(timespec="seconds") if reset else None
                 availability = (
                     "stale" if not fresh and remaining is not None else
                     Availability.EXHAUSTED.value if fresh and remaining == 0 else
@@ -252,6 +266,8 @@ def summarize_quota_snapshots(
                     "provider": snap.provider,
                     "profile": profile,
                     "quota_pool": pool_id,
+                    "shared_pool": len(pool_members[pool_id]) > 1,
+                    "window": window.name if window else None,
                     "availability": availability,
                     "remaining_pct": round(remaining, 1) if remaining is not None else None,
                     "reset_at": reset_at,
@@ -260,6 +276,8 @@ def summarize_quota_snapshots(
                 })
             continue
         remaining = snap.bottleneck_remaining_pct()
+        window = _limiting_window(snap.windows, ref)
+        reset_at = _snapshot_reset_iso(replace(snap, windows=(window,)) if window else snap, ref)
         availability = (snap.availability.value if fresh else
                         "stale" if remaining is not None else Availability.UNKNOWN.value)
         items.append({
@@ -267,9 +285,11 @@ def summarize_quota_snapshots(
             "provider": snap.provider,
             "profile": profile,
             "quota_pool": snap.effective_quota_pool,
+            "shared_pool": len(pool_members[snap.effective_quota_pool]) > 1,
+            "window": window.name if window else None,
             "availability": availability,
             "remaining_pct": round(remaining, 1) if remaining is not None else None,
-            "reset_at": _snapshot_reset_iso(snap, ref),
+            "reset_at": reset_at,
             "fresh": fresh,
             "observed_at": snap.observed_at,
         })
@@ -331,6 +351,7 @@ def build_state_payload(
             "text": _display_text(str(row.get("text") or ""), MAX_JOB_TEXT, token=token, project_path=project_path),
             "scope": _display_text(str(row.get("scope") or "read_only"), 80, token=token),
             "agent": _display_text(agent, 80, token=token) if isinstance(agent, str) else None,
+            "assigned": bool(row.get("assigned_agent")),
             "status": _display_text(status, 80, token=token),
             "created_at": row.get("created_at"),
             "started_at": row.get("started_at"),
@@ -402,12 +423,12 @@ def _render_html(nonce: str) -> bytes:
 <style nonce="{nonce}">
 :root {{
   color-scheme: light dark;
-  --bg: var(--tg-theme-bg-color, #fbf7f1);
-  --text: var(--tg-theme-text-color, #082a36);
-  --hint: var(--tg-theme-hint-color, #50666e);
-  --card: var(--tg-theme-secondary-bg-color, #ffffff);
-  --copper: #a4552b;
-  --on-copper: #ffffff;
+  --bg: #F7F5F0;
+  --text: #222722;
+  --hint: #58635F;
+  --card: #FFFFFF;
+  --accent: #104B4D;
+  --on-accent: #ffffff;
   --border: #e7dfd3;
   --ok: #186545;
   --ok-bg: #e5f4ec;
@@ -423,13 +444,13 @@ def _render_html(nonce: str) -> bytes:
 }}
 @media (prefers-color-scheme: dark) {{
   :root {{
-    --bg: var(--tg-theme-bg-color, #0b1115);
-    --text: var(--tg-theme-text-color, #f3f6f8);
-    --hint: var(--tg-theme-hint-color, #9fb2be);
-    --card: var(--tg-theme-secondary-bg-color, #121a21);
-    --copper: #e08a56;
-    --on-copper: #0b1115;
-    --border: #24333e;
+    --bg: #111110;
+    --text: #F7F5F0;
+    --hint: #B6BDB8;
+    --card: #1D1E1C;
+    --accent: #80D4C9;
+    --on-accent: #111110;
+    --border: #383B37;
     --ok: #6ee0ac;
     --ok-bg: #133025;
     --warn: #f4be75;
@@ -469,8 +490,8 @@ button.refresh {{
   padding: 8px 14px;
   font-size: 0.85rem;
   font-weight: 600;
-  background: var(--copper);
-  color: var(--on-copper);
+  background: var(--accent);
+  color: var(--on-accent);
   cursor: pointer;
 }}
 button.refresh:disabled {{ opacity: 0.6; }}
@@ -495,8 +516,8 @@ button.refresh:disabled {{ opacity: 0.6; }}
   cursor: pointer;
 }}
 .tab-btn[aria-pressed="true"] {{
-  background: var(--copper);
-  color: var(--on-copper);
+  background: var(--accent);
+  color: var(--on-accent);
 }}
 section {{ margin-top: 16px; }}
 h2 {{
@@ -509,6 +530,7 @@ h2 {{
 }}
 .list {{ display: flex; flex-direction: column; gap: 10px; }}
 .card {{
+  overflow-wrap: anywhere;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: 16px;
@@ -522,6 +544,8 @@ h2 {{
   gap: 8px;
   flex-wrap: wrap;
 }}
+.reading {{ color: var(--accent); font-size: 1.12rem; font-weight: 650; margin: 6px 0; }}
+summary {{ cursor: pointer; color: var(--hint); font-size: 0.85rem; }}
 .title {{ font-weight: 650; font-size: 0.95rem; }}
 .text {{
   margin: 6px 0 4px;
@@ -589,14 +613,14 @@ h2 {{
   <div id="activeList" class="list"></div>
 </section>
 
+<section id="secQuotas">
+  <h2>Profiller ve kalan kota</h2>
+  <div id="quotaList" class="list"></div>
+</section>
+
 <section id="secFinished">
   <h2>Son bitenler</h2>
   <div id="finishedList" class="list"></div>
-</section>
-
-<section id="secQuotas">
-  <h2>Kota durumu</h2>
-  <div id="quotaList" class="list"></div>
 </section>
 
 <script nonce="{nonce}">
@@ -681,7 +705,7 @@ h2 {{
     card.appendChild(top);
     card.appendChild(el("div", "text", job.text || ""));
     const parts = [SCOPE_LABELS[job.scope] || job.scope || "sadece oku"];
-    if (job.agent) parts.push(job.agent);
+    if (job.agent) parts.push(job.assigned ? job.agent : "tercih " + job.agent);
     if (job.finished_at) {{
       parts.push("bitti " + fmtEpoch(job.finished_at));
     }} else if (job.started_at) {{
@@ -691,7 +715,12 @@ h2 {{
     }}
     card.appendChild(el("div", "meta", parts.join(" · ")));
     if (job.reason) card.appendChild(el("div", "meta", job.reason));
-    if (job.answer) card.appendChild(el("div", "text", job.answer));
+    if (job.answer) {{
+      const details = el("details");
+      details.appendChild(el("summary", "", "Yanıt"));
+      details.appendChild(el("div", "text", job.answer));
+      card.appendChild(details);
+    }}
     return card;
   }}
 
@@ -737,25 +766,28 @@ h2 {{
       quotas.forEach(function (q) {{
         const card = el("div", "card");
         const top = el("div", "row");
-        top.appendChild(el("span", "title", q.name || q.provider || "?"));
+        const name = q.name || q.provider || "?";
+        const profile = q.profile && q.profile !== "default" && !name.split(" · ").includes(q.profile)
+          ? q.profile + " · " + name : name;
+        top.appendChild(el("span", "title", profile));
         const hasPct = typeof q.remaining_pct === "number" && isFinite(q.remaining_pct);
-        const av = (hasPct && q.remaining_pct <= 0) ? "exhausted" : (q.availability || "unknown");
+        const stale = q.availability === "stale" || (q.fresh === false && hasPct && q.availability !== "unknown");
+        const av = stale ? "stale" : hasPct && q.remaining_pct === 0 && q.availability !== "unknown"
+          ? "exhausted" : (q.availability || "unknown");
         top.appendChild(el("span", "badge b-" + av, AVAIL_LABELS[av] || av));
         card.appendChild(top);
+        const assigned = active.filter(j => j.assigned && j.status === "running" && j.agent === q.name?.split(" · ")[0]);
+        if (assigned.length) card.appendChild(el("div", "meta", "Aktif işler · " + assigned.map(j => "#" + j.id).join(", ")));
+        const known = hasPct && av !== "unknown";
+        const value = known ? "%" + q.remaining_pct.toLocaleString("tr-TR") : "bilinmiyor";
+        card.appendChild(el("div", "reading", (stale ? "Son okuma · " : "Kalan · ") + value));
+        if (q.shared_pool && q.quota_pool) card.appendChild(el("div", "meta", "Ortak havuz · " + q.quota_pool));
         const metaParts = [];
-        if (hasPct) {{
-          metaParts.push("Kalan: %" + Math.round(q.remaining_pct));
-        }}
-        if (q.reset_at) {{
-          metaParts.push("Yenilenme: " + fmtIso(q.reset_at));
-        }}
-        if (q.fresh === false) {{
-          metaParts.push(q.observed_at ? "ölçüm " + fmtIso(q.observed_at) : "son okuma");
-        }}
-        if (metaParts.length > 0) {{
-          card.appendChild(el("div", "meta", metaParts.join(" · ")));
-        }}
-        if (hasPct) {{
+        if (q.window) metaParts.push("Dönem · " + q.window);
+        if (fmtIso(q.observed_at)) metaParts.push("Ölçüm · " + fmtIso(q.observed_at));
+        if (fmtIso(q.reset_at)) metaParts.push("Yenilenme · " + fmtIso(q.reset_at));
+        if (metaParts.length) card.appendChild(el("div", "meta", metaParts.join(" · ")));
+        if (known && !stale) {{
           const bar = el("div", "bar");
           const pct = Math.max(0, Math.min(100, q.remaining_pct));
           const fillClass = "bar-fill " + (pct <= 0 || av === "exhausted" ? "bad" : (pct <= 15 || av === "limited" ? "warn" : "ok"));
@@ -773,12 +805,20 @@ h2 {{
     showBanner(data.clock_skew_suspected ? "Uyarı: Kota zaman damgalarında saat kayması şüphesi var." : "");
   }}
 
+  function denySession(message) {{
+    clear(activeList);
+    clear(finishedList);
+    clear(quotaList);
+    subtitle.textContent = "Salt okunur";
+    showBanner(message);
+  }}
+
   let inFlight = false;
   async function loadState() {{
     if (inFlight) return;
     const initData = tg && typeof tg.initData === "string" ? tg.initData : "";
     if (!initData) {{
-      showBanner("Bu panel yalnızca Telegram içinden açılabilir.");
+      denySession("Bu panel yalnızca Telegram içinden açılabilir.");
       return;
     }}
     inFlight = true;
@@ -790,9 +830,11 @@ h2 {{
         cache: "no-store"
       }});
       if (!resp.ok) {{
-        showBanner(resp.status === 401 || resp.status === 403
-          ? "Kimlik doğrulaması başarısız. Paneli Telegram sohbetinden tekrar açın."
-          : "Durum alınamadı. Birkaç saniye sonra Yenile'ye basın.");
+        if (resp.status === 401 || resp.status === 403) {{
+          denySession("Kimlik doğrulaması başarısız. Paneli Telegram sohbetinden tekrar açın.");
+        }} else {{
+          showBanner("Durum alınamadı. Birkaç saniye sonra Yenile'ye basın.");
+        }}
         return;
       }}
       const data = await resp.json();

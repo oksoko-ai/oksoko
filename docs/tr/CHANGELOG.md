@@ -4,6 +4,12 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.0]
+
+- Panelde Çalış, İşler, Projeler, Ajanlar ve Ayarlar görünümleri. Proje incelemesi ve değişiklik hazırlığı ayrı yetkilerle gönderilir.
+- İşler görünümünde proje filtreleri, teslimat ve konsül kararları. Konsül kararı güncel sürüme, teslimat onayı incelenen pakete bağlıdır.
+- Amaca göre kurulum, yerel Skill ve izinli MCP bağlantısı. Görev kayıtlarında istenen, planlanan ve raporlanan değerler ayrı gösterilir.
+
 ## [0.7.12]
 
 Yerel bakım adayı. [Sürüm notları](../../CHANGELOG.md#0712).

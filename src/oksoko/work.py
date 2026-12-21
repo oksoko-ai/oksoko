@@ -376,6 +376,8 @@ class WorkService:
             "id", "chat_id", "title", "text", "mode", "status", "phase", "run_at",
             "result", "error", "selection", "share_state", "created_at", "updated_at",
         )}
+        data["workspace_id"] = row["chat_workspace_id"]
+        data["project_id"] = row["owner_project_id"] or row["chat_workspace_id"]
         if row["mode"] == "tournament":
             data["candidate_count"] = row["candidate_count"] or DEFAULT_TOURNAMENT_CANDIDATES
         if data["error"]:

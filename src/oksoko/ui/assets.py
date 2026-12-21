@@ -26,6 +26,8 @@ ASSET_PATHS = MappingProxyType({
     "/app/js/store.js": ("js/store.js", _JS),
     "/app/js/router.js": ("js/router.js", _JS),
     "/app/js/qr.js": ("js/qr.js", _JS),
+    "/app/js/views/councils.js": ("js/views/councils.js", _JS),
+    "/app/js/views/jobs.js": ("js/views/jobs.js", _JS),
     "/app/js/views/chat.js": ("js/views/chat.js", _JS),
     "/app/js/views/agents.js": ("js/views/agents.js", _JS),
     "/app/js/views/projects.js": ("js/views/projects.js", _JS),
