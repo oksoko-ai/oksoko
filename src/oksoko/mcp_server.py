@@ -37,7 +37,7 @@ from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, FencingTokenError, LeaseConflictError, StoreError,
     sqlite_error_message,
 )
-from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
+from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, _attribution_label
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -89,6 +89,11 @@ def client_update_status(paths: OksokoPaths, *, refresh: bool = False) -> dict[s
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
+        "name": "oksoko_projects",
+        "description": "List authorized projects and directory identities. Ask the user to choose a canonical path.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "oksoko_status",
         "description": "Get project status, active director provider, task evidence, and latest checkpoint.",
         "inputSchema": {
@@ -107,7 +112,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "description": "Read the redacted Flight Recorder timeline for a task in the bound project.",
         "inputSchema": {
             "type": "object",
-            "properties": {"task_id": {"type": "string"}},
+            "properties": {"task_id": {"type": "string"}, "project_path": {"type": "string"}},
             "required": ["task_id"],
             "additionalProperties": False,
         },
@@ -311,17 +316,37 @@ _WRITE_TOOLS = {
 }
 
 
-def load_external_owner_fingerprint(key_file: Path, project_path: Path) -> str:
+_PROJECT_GUIDANCE = (
+    "Provide a valid, unambiguous registered project_path. Call oksoko_projects and ask the user "
+    "to choose a canonical path or rebind a changed directory."
+)
+
+
+def _multi_project_spec(tool: dict[str, Any]) -> dict[str, Any]:
+    if tool["name"] not in {"oksoko_status", "oksoko_read_memory", "oksoko_route_explain",
+                            "oksoko_trace", "oksoko_quota", *_WORKFLOW_ACTIONS}:
+        return tool
+    schema = tool["inputSchema"]
+    return {**tool, "description": tool["description"].replace("bound project", "selected project"),
+            "inputSchema": {
+                **schema, "properties": {**schema["properties"], "project_path": {"type": "string"}},
+                "required": list(dict.fromkeys([*schema.get("required", []), "project_path"])),
+            }}
+
+
+def load_external_owner_fingerprint(key_file: Path, project_path: Path | None = None) -> str:
     """Read an operator-owned local capability without retaining or returning its raw value."""
     path = key_file.expanduser()
     try:
-        if path.resolve().is_relative_to(project_path):
-            raise SecurityError("External owner key must be outside the bound project")
+        if path.resolve().is_relative_to((project_path or Path.cwd()).resolve()):
+            raise SecurityError("External owner key must be outside the bound project or working directory")
         fd = get_platform().open_nofollow(path, os.O_RDONLY, nonblocking=True)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
+            mode = stat.S_IMODE(info.st_mode)
+            unsafe_mode = mode != 0o600 if project_path is None else bool(mode & 0o077)
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077))):
+                    or (os.name != "nt" and (info.st_uid != os.getuid() or unsafe_mode))):
                 raise SecurityError("External owner key must be a private, owner-owned regular file")
             key = stream.read(66)
     except (OSError, UnsafePathError) as exc:
@@ -331,12 +356,16 @@ def load_external_owner_fingerprint(key_file: Path, project_path: Path) -> str:
     return hashlib.sha256(b"oksoko-external-owner-v1\0" + bytes.fromhex(key.decode().strip())).hexdigest()
 
 
-def _validate_tool_args(tool_name: str, args: dict[str, Any]) -> None:
+def _validate_tool_args(tool_name: str, args: dict[str, Any], *, multi_project: bool = False) -> None:
     """Strictly validate arguments against published JSON Schema (P2-07)."""
     spec = _TOOLS_BY_NAME.get(tool_name)
     if spec is None:
         raise MCPInvalidParamsError(f"Unknown tool: {tool_name}")
-    schema = spec["inputSchema"]
+    schema = (_multi_project_spec(spec) if multi_project else spec)["inputSchema"]
+    if multi_project and "project_path" in schema.get("required", []):
+        path = args.get("project_path")
+        if not isinstance(path, str) or not path.strip() or "\x00" in path:
+            raise MCPInvalidParamsError(_PROJECT_GUIDANCE)
     props = schema.get("properties", {})
     for req_key in schema.get("required", []):
         if req_key not in args:
@@ -433,6 +462,7 @@ class OksokoMCPServer:
         engine: OksokoEngine,
         *,
         bound_project_path: Path | None = None,
+        multi_project: bool = False,
         read_only: bool = True,
         allow_workspace_write: bool = False,
         external_worker: str | None = None,
@@ -445,7 +475,10 @@ class OksokoMCPServer:
         max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES,
     ) -> None:
         self.engine = engine
-        if bound_project_path is None:
+        self.multi_project = multi_project
+        if multi_project and (not read_only or allow_workspace_write or external_dispatch or external_worker is not None):
+            raise SecurityError("Multi-project MCP only supports reads and owner-bound workflows")
+        if not multi_project and bound_project_path is None:
             raise SecurityError("MCP server requires a bound project")
         if external_worker is not None and (not external_worker.strip() or not read_only or allow_workspace_write):
             raise SecurityError("External worker preflight requires a profile and read-only MCP")
@@ -459,8 +492,13 @@ class OksokoMCPServer:
         if external_workflows and (external_owner_fingerprint is None or not read_only or allow_workspace_write):
             raise SecurityError("External workflows require an owner key and disabled legacy MCP write tools")
         managed_worker = engine.is_managed_worker_context()
-        project = None if managed_worker else engine.require_project(bound_project_path)
-        self.bound_project_path = Path(project.canonical_path) if project else bound_project_path.resolve()
+        self._managed_worker = managed_worker
+        if managed_worker and multi_project and external_workflows:
+            raise SecurityError("Managed workers cannot start external workflows")
+        project = None if managed_worker or multi_project else engine.require_project(bound_project_path)
+        self.bound_project_path = None if multi_project else (
+            Path(project.canonical_path) if project else bound_project_path.resolve()
+        )
         self._bound_project_id = project.project_id if project else None
         self.read_only = read_only or managed_worker
         self.allow_workspace_write = bool(allow_workspace_write and not self.read_only)
@@ -476,9 +514,11 @@ class OksokoMCPServer:
         self._initialized = False
 
     def _visible_tools(self) -> list[dict[str, Any]]:
-        if self._bound_project_id is None or self.engine.is_managed_worker_context():
+        if self._managed_worker or self.engine.is_managed_worker_context():
             return []
         hidden = set(_WRITE_TOOLS) if self.read_only else set()
+        if not self.multi_project:
+            hidden.add("oksoko_projects")
         if self.external_worker is None:
             hidden.add(EXTERNAL_WORKER_PREFLIGHT)
             if not self._external_workflows:
@@ -489,7 +529,8 @@ class OksokoMCPServer:
             hidden.add(EXTERNAL_JOB_START)
         if not self._external_workflows:
             hidden.update(_WORKFLOW_ACTIONS)
-        return [tool for tool in TOOLS_SPEC if tool["name"] not in hidden]
+        return [_multi_project_spec(tool) if self.multi_project else tool
+                for tool in TOOLS_SPEC if tool["name"] not in hidden]
 
     def _resolve_allowed_project_path(self, raw_path: str) -> Path:
         if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
@@ -502,8 +543,45 @@ class OksokoMCPServer:
         return candidate
 
     def _bound_project(self, raw_path: str) -> ProjectRecord:
+        if self.multi_project:
+            try:
+                path = Path(raw_path)
+                if not path.is_absolute() or path.resolve(strict=True) != path:
+                    raise SecurityError(_PROJECT_GUIDANCE)
+                project = self.engine.require_project(path)
+                if Path(project.canonical_path) != path:
+                    raise SecurityError(_PROJECT_GUIDANCE)
+                return project
+            except (StoreError, OSError, RuntimeError, ValueError) as exc:
+                raise SecurityError(_PROJECT_GUIDANCE) from exc
         return self.engine.require_project(self._resolve_allowed_project_path(raw_path),
                                            expected_project_id=self._bound_project_id)
+
+    def _projects(self) -> dict[str, Any]:
+        rows = []
+        if self.multi_project:
+            projects = self.engine.store.list_projects()
+        else:
+            bound = self.engine.store.get_project(self._bound_project_id)
+            projects = [bound] if bound else []
+        for project in projects:
+            path = Path(project.canonical_path)
+            try:
+                if not path.is_dir():
+                    identity = "missing"
+                elif path.resolve(strict=True) != path:
+                    identity = "changed_identity"
+                else:
+                    self.engine.require_project(path, expected_project_id=project.project_id)
+                    identity = "ok"
+            except (StoreError, PolicyViolationError, OSError, RuntimeError):
+                identity = "changed_identity"
+            rows.append({
+                "project_id": project.project_id, "name": project.name, "canonical_path": project.canonical_path,
+                "workspace_type": project.workspace_type.value, "allowed_providers": project.allowed_providers,
+                "identity_status": identity,
+            })
+        return {"projects": rows}
 
     def _requested_scope(self, args: dict[str, Any]) -> PermissionScope:
         scope = PermissionScope(str(args.get("permission_scope", PermissionScope.READ_ONLY.value)))
@@ -576,7 +654,7 @@ class OksokoMCPServer:
                     args = {}
                 if not isinstance(name, str) or not isinstance(args, dict):
                     raise MCPInvalidParamsError("tools/call requires string `name` and object `arguments`")
-                _validate_tool_args(name, args)
+                _validate_tool_args(name, args, multi_project=self.multi_project)
                 tool_data = self._call_tool(name, args, pending=pending) if pending else self._call_tool(name, args)
                 result = {
                     "content": [
@@ -611,10 +689,13 @@ class OksokoMCPServer:
         self, name: str, args: dict[str, Any], *, pending: _PendingRequest | None = None,
     ) -> dict[str, Any]:
         self.engine.require_control_context()
-        if self._bound_project_id is None:
+        if self._managed_worker:
             raise SecurityError("MCP connection has no authorized project binding")
         if name in _WRITE_TOOLS and self.read_only:
             raise SecurityError(f"MCP server is running in read-only mode; tool {name!r} denied")
+
+        if name == "oksoko_projects":
+            return self._projects()
 
         if name == "oksoko_status":
             project = self._bound_project(args["project_path"])
@@ -623,21 +704,24 @@ class OksokoMCPServer:
                 raise SecurityError("Project binding changed")
             status["tasks"] = [task for task in status["tasks"] if task["director"] != EXTERNAL_DIRECTOR_PROVIDER]
             for item in status["tasks"]:
-                item["task_evidence"] = self._project_evidence(item["task_id"])
+                item["task_evidence"] = self._project_evidence(item["task_id"], project.project_id)
             lease_provider = (status["lease"] or {}).get("provider")
             if lease_provider == EXTERNAL_DIRECTOR_PROVIDER or (
                 lease_provider == SHARED_READ_DIRECTOR
                 and all(provider == EXTERNAL_DIRECTOR_PROVIDER
-                        for provider in self.engine.store.active_shared_read_providers(self._bound_project_id))
+                        for provider in self.engine.store.active_shared_read_providers(project.project_id))
             ):
                 status["lease"] = None
             return status
 
         if name == "oksoko_quota":
-            return self.engine.quota_summary(project_id=self._bound_project_id, persist=not self.read_only)
+            project_id = self._bound_project_id
+            if self.multi_project:
+                project_id = self._bound_project(args["project_path"]).project_id
+            return self.engine.quota_summary(project_id=project_id, persist=not self.read_only)
 
         if name == "oksoko_trace":
-            project = self._bound_project(str(self.bound_project_path))
+            project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
             try:
                 timeline = self.engine.get_task_timeline(project.project_id, args["task_id"])
             except TaskTimelineNotFoundError as exc:
@@ -645,7 +729,7 @@ class OksokoMCPServer:
             # External job state is scoped to its owner receipt, as in oksoko_status.
             if timeline["task"]["director_provider"] == EXTERNAL_DIRECTOR_PROVIDER:
                 raise MCPInvalidParamsError("Task not found in the requested project")
-            timeline["task_evidence"] = self._project_evidence(args["task_id"])
+            timeline["task_evidence"] = self._project_evidence(args["task_id"], project.project_id)
             return timeline
 
         if name == "oksoko_route_explain":
@@ -661,10 +745,10 @@ class OksokoMCPServer:
             return self._external_worker_preflight()
 
         if name == UPDATE_CHECK:
-            if self._external_workflows:
-                self._bound_project(str(self.bound_project_path))
-            else:
+            if not self._external_workflows:
                 self._require_external_worker()
+            elif not self.multi_project:
+                self._bound_project(str(self.bound_project_path))
             return client_update_status(self.engine.paths, refresh=True)
 
         if name in _EXTERNAL_RECEIPT_TOOLS:
@@ -764,23 +848,55 @@ class OksokoMCPServer:
                 priority=TaskPriority(str(args.get("priority", "normal"))),
                 request_cancel_event=pending.canceled if pending else None,
             )
-            result["task_evidence"] = self._project_evidence(result["task_id"])
+            result["task_evidence"] = self._project_evidence(result["task_id"], proj.project_id)
             return result
 
         raise MCPInvalidParamsError(f"Unknown tool: {name}")
 
-    def _project_evidence(self, task_id: str) -> dict[str, Any]:
-        task = self.engine.store.get_task(task_id, project_id=self._bound_project_id)
-        if task is None or task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
+    def _project_evidence(self, task_id: str, project_id: str) -> dict[str, Any]:
+        task = self.engine.store.get_task(task_id, project_id=project_id)
+        if task is None or task.project_id != project_id or task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
             raise MCPInvalidParamsError("Task not found in the requested project")
-        return task_evidence(self.engine.store, task)
+        evidence = task_evidence(self.engine.store, task)
+        self._add_handover_reason(evidence, project_id)
+        return evidence
+
+    def _add_handover_reason(self, evidence: dict[str, Any], project_id: str) -> None:
+        evidence["handover_reason"] = None
+        if evidence["latest_handover"] is None:
+            return
+        kind = "failover.worker_subtask" if evidence["role"] == Role.WORKER.value else "lease.transferred"
+        events = self.engine.store.list_events(project_id=project_id, task_id=evidence["task_id"],
+                                               event_type=kind, limit=1)
+        if events and isinstance(payload := events[0]["payload"], dict):
+            evidence["handover_reason"] = _attribution_label(payload.get("stop_reason") or payload.get("reason"))
+
+    def _work_attribution(self, service: WorkService, job: dict[str, Any], owner: str, project_id: str,
+                          *, detailed: bool = False) -> None:
+        rows = workflow_evidence(service, job["id"], owner, project_id)
+        for row in rows:
+            # Workflow tasks run in separate stage workspaces.
+            if row["latest_handover"] is not None:
+                task = self.engine.store.get_task(row["task_id"])
+                if task:
+                    self._add_handover_reason(row, task.project_id)
+            row.setdefault("handover_reason", None)
+        if detailed:
+            job["task_evidence"] = rows
+        job["task_attribution"] = [
+            {**{key: row[key] for key in ("task_id", "stage", "role", "assigned_profile", "requested",
+                                          "latest_handover", "handover_reason")},
+             "attempts": [{key: attempt[key] for key in ("number", "planned", "reported",
+                                                          "account_quota_observations")}
+                          for attempt in row["attempts"]]}
+            for row in rows
+        ]
 
     def _call_workflow(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         if not self._external_workflows:
             raise SecurityError("External workflows are disabled on this connection")
-        project = self.engine.require_project(self.bound_project_path)
-        if project.project_id != self._bound_project_id:
-            raise SecurityError("External connection no longer matches its bound project")
+        args = args.copy()
+        project = self._bound_project(args.pop("project_path", str(self.bound_project_path)))
         owner_scope = hashlib.sha256(
             f"workflow-v1:{project.project_id}:{self._external_owner_fingerprint}".encode(),
         ).hexdigest()
@@ -788,16 +904,19 @@ class OksokoMCPServer:
             self._work_service = WorkService(ConversationService(self.engine), start=False)
         service = self._work_service
         if action == "list":
-            return {"jobs": service.list(owner_scope=owner_scope)}
+            jobs = service.list(owner_scope=owner_scope, project_id=project.project_id)
+            for job in jobs:
+                self._work_attribution(service, job, owner_scope, project.project_id)
+            return {"jobs": jobs}
         if action == "submit":
             return service.submit(
-                None, {**args, "folder": service.folder_for_project(self.bound_project_path)},
+                None, {**args, "folder": service.folder_for_project(Path(project.canonical_path))},
                 owner_scope=owner_scope, owner_project_id=project.project_id,
             )
         if action == "get":
             job = service.get(**args, owner_scope=owner_scope, project_id=project.project_id)
-            if args.get("include_attribution"):
-                job["task_evidence"] = workflow_evidence(service, job["id"], owner_scope, project.project_id)
+            self._work_attribution(service, job, owner_scope, project.project_id,
+                                   detailed=args.get("include_attribution", False))
             return job
         return getattr(service, action)(**args, owner_scope=owner_scope)
 
@@ -1126,9 +1245,9 @@ def _windows_mcp_command(command: str, args: list[str], env: dict[str, str]) -> 
 
 def render_integration_dry_run(
     oksoko_bin: str | None = None, project_path: str = "/path/to/your/project",
-    external_args: list[str] | None = None,
+    external_args: list[str] | None = None, multi_project: bool = False,
 ) -> dict[str, Any]:
-    """Render non-invasive, project-bound stdio configuration with an absolute command."""
+    """Render non-invasive stdio configuration with an absolute command."""
     executable = Path(oksoko_bin or sys.argv[0])
     prefix: list[str] = []
     if os.name == "nt" or executable.name != "oksoko" or not is_managed_mcp_wrapper(executable):
@@ -1138,7 +1257,10 @@ def render_integration_dry_run(
         executable = Path(sys.executable)
         prefix = ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER, source]
     command = str(executable.absolute())
-    args = [*prefix, "--project", str(Path(project_path).resolve()), "mcp-serve", *(external_args or ["--read-only"])]
+    target = ["mcp-serve", "--multi-project"] if multi_project else [
+        "--project", str(Path(project_path).resolve()), "mcp-serve",
+    ]
+    args = [*prefix, *target, *(external_args or ["--read-only"])]
     override = os.environ.get("OKSOKO_HOME")
     if override and (os.name == "nt" or Path(override).is_absolute()):
         root = Path(override).expanduser()
@@ -1176,10 +1298,15 @@ def render_integration_dry_run(
         else:
             ag_argv = [*shell_prefix, command, *args]
         ag_command = shlex.join(ag_argv)
+    if external_args:
+        note = "Dry-run proposal for operator-authorized external features. Use it in an originating client session."
+    elif multi_project:
+        note = "Read-only MCP. Choose a registered project per call."
+    else:
+        note = ("Dry-run proposal for an explicitly approved client configuration. "
+                "The server is project-bound and read-only.")
     return {
-        "note": ("Dry-run proposal for operator-authorized external features. Use it in an originating client session."
-                 if external_args else "Dry-run proposal for an explicitly approved client configuration. "
-                 "The server is project-bound and read-only."),
+        "note": note,
         "claude_code (~/.claude.json or .mcp.json)": {"mcpServers": {"oksoko": json_entry}},
         "codex_cli (~/.codex/config.toml)": toml,
         "antigravity_cli (mcp_config.json)": {"mcpServers": {"oksoko": json_entry}},

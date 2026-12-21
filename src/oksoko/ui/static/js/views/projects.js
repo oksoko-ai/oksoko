@@ -477,7 +477,7 @@ export function jobCard(ctx, project, job, writable, delivery) {
     }));
     return control;
   };
-  const persisted = !["starting", "queued"].includes(job.status);
+  const persisted = !["starting", "queued"].includes(job.status) && !String(job.id || "").startsWith("web-");
   const reason = job.error_detail || job.error;
   const tone = {active: "info", waiting: "warn", failed: "danger"}[group] || (job.status === "succeeded" ? "ok" : "neutral");
   return h("article", {class: "card"},

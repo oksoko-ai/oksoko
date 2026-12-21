@@ -1926,22 +1926,7 @@ class StateStore:
                 raise StoreError(pending_error)
             # At a missing or replaced path, even a legacy event without a
             # recognized receipt author leaves retirement unverified.
-            if not checkout_verified and tx.execute(
-                """SELECT 1 FROM sessions WHERE project_id = ? AND provider = 'deliverable-restore'
-                       AND restore_retired = 0
-                   UNION ALL
-                   SELECT 1 FROM leases l WHERE l.project_id = ? AND l.provider = 'deliverable-restore'
-                       AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.project_id = l.project_id
-                                       AND s.session_id = l.session_id AND s.restore_retired = 1)
-                   UNION ALL
-                   SELECT 1 FROM events e WHERE e.project_id = ?
-                       AND ((e.event_type = 'deliverable.applied' AND e.restore_retired = 0
-                             AND (e.actor = 'oksoko.user' OR NOT ?))
-                            OR (e.actor = 'deliverable-restore' AND NOT EXISTS (
-                                SELECT 1 FROM sessions s WHERE s.project_id = e.project_id
-                                    AND s.session_id = e.session_id AND s.restore_retired = 1)))
-                   LIMIT 1""", (project_id, project_id, project_id, identity_verified),
-            ).fetchone():
+            if not checkout_verified and self._has_unretired_restore_tx(tx, project_id, identity_verified):
                 raise StoreError(pending_error)
             blockers = self._forget_activity_blockers(tx, project_id) + external_blockers(project_id, path)
             if blockers:
@@ -1963,6 +1948,25 @@ class StateStore:
                        ("archived:" + project_id, now, project_id))
             self.append_event("project.forgotten", "oksoko.user", {}, project_id=project_id, conn=tx)
             return {"status": "forgotten", **result, "discarded_deliverables": deliveries}
+
+    @staticmethod
+    def _has_unretired_restore_tx(tx: sqlite3.Connection, project_id: str, identity_verified: bool) -> bool:
+        return tx.execute(
+            """SELECT 1 FROM sessions WHERE project_id = ? AND provider = 'deliverable-restore'
+                   AND restore_retired = 0
+               UNION ALL
+               SELECT 1 FROM leases l WHERE l.project_id = ? AND l.provider = 'deliverable-restore'
+                   AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.project_id = l.project_id
+                                   AND s.session_id = l.session_id AND s.restore_retired = 1)
+               UNION ALL
+               SELECT 1 FROM events e WHERE e.project_id = ?
+                   AND ((e.event_type = 'deliverable.applied' AND e.restore_retired = 0
+                         AND (e.actor = 'oksoko.user' OR NOT ?))
+                        OR (e.actor = 'deliverable-restore' AND NOT EXISTS (
+                            SELECT 1 FROM sessions s WHERE s.project_id = e.project_id
+                                AND s.session_id = e.session_id AND s.restore_retired = 1)))
+               LIMIT 1""", (project_id, project_id, project_id, identity_verified),
+        ).fetchone() is not None
 
     def _forget_activity_blockers(self, tx: sqlite3.Connection, project_id: str) -> list[str]:
         blockers = set()
@@ -2012,13 +2016,15 @@ class StateStore:
         )
 
     @staticmethod
-    def _directory_identity(path: Path) -> str | None:
+    def _directory_identity(path: Path, *, follow_symlinks: bool = True) -> str | None:
         """Use the directory reached by the OS, without folding path text."""
         try:
-            info = path.stat()
+            info = path.stat() if follow_symlinks else path.lstat()
         except (FileNotFoundError, NotADirectoryError):
             return None
-        if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        if (not stat.S_ISDIR(info.st_mode) or not info.st_ino
+                or (not follow_symlinks
+                    and getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)):
             return None
         return f"{info.st_dev}:{info.st_ino}"
 
@@ -2223,6 +2229,110 @@ class StateStore:
             return self._row_to_project(row) if row else None
         finally:
             conn.close()
+
+    @classmethod
+    def _project_rebind_target(cls, path: Path) -> tuple[Path, str | None, str | None]:
+        try:
+            try:
+                info = path.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                return path.parent.resolve() / path.name, None, "missing"
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return path.parent.resolve() / path.name, None, "symlink_refused"
+            resolved = path.resolve(strict=True)
+            identity = cls._directory_identity(resolved, follow_symlinks=False)
+            if identity != f"{info.st_dev}:{info.st_ino}" or identity != cls._directory_identity(
+                path, follow_symlinks=False,
+            ):
+                raise ProjectIdentityError("The rebind target must be a stable, real directory")
+        except (OSError, RuntimeError) as exc:
+            raise ProjectIdentityError("Cannot verify the requested rebind directory") from exc
+        return resolved, identity, None
+
+    def _inspect_project_rebind_tx(self, tx: sqlite3.Connection, path: Path) -> dict[str, Any]:
+        resolved, identity, path_status = self._project_rebind_target(path)
+        row = tx.execute("SELECT * FROM projects WHERE canonical_path = ?", (str(resolved),)).fetchone()
+        if row is not None and self._is_forgotten(row):
+            row = None
+        project_id = row["project_id"] if row is not None else None
+        recorded = row["directory_identity"] if row is not None else None
+        status = path_status or "not_registered"
+        blockers = []
+        counts = {"tasks_count": 0, "checkpoints_count": 0, "deliverables_count": 0}
+        if project_id is not None:
+            counts = dict(tx.execute(
+                """SELECT (SELECT COUNT(*) FROM tasks WHERE project_id = ?) AS tasks_count,
+                          (SELECT COUNT(*) FROM checkpoints WHERE project_id = ?) AS checkpoints_count,
+                          (SELECT COUNT(deliverable_path) FROM tasks WHERE project_id = ?) AS deliverables_count""",
+                (project_id, project_id, project_id),
+            ).fetchone())
+        if project_id is not None and identity is not None:
+            status = "ok" if recorded == identity else "changed_identity"
+            owners = tx.execute("SELECT * FROM projects WHERE directory_identity = ? AND project_id != ?",
+                                (identity, project_id))
+            if (any(not self._is_forgotten(owner) for owner in owners)
+                    or any(alias["project_id"] != project_id for alias in self._project_aliases(tx, resolved, identity))):
+                blockers.append("identity_conflict")
+                status = "conflict"
+            if tx.execute("SELECT 1 FROM leases WHERE project_id = ? AND active = 1", (project_id,)).fetchone() or any(
+                self._launch_source_project(tx, task) == project_id for task in tx.execute(
+                    """SELECT t.* FROM tasks t JOIN leases l ON l.project_id = t.project_id
+                       JOIN sessions s ON s.session_id = t.session_id
+                       WHERE l.active = 1 AND s.status = 'active' AND t.project_id != ?""", (project_id,),
+                )
+            ):
+                blockers.append("active_lease")
+            if row["pending_restore_id"] is not None or (
+                recorded != identity and self._has_unretired_restore_tx(tx, project_id, False)
+            ):
+                blockers.append("pending_restore_journal")
+            else:
+                try:
+                    _, journals = inspect_restore_journals(resolved)
+                except (GitError, OSError, UnsafePathError, RuntimeError):
+                    blockers.append("restore_journal_unverified")
+                else:
+                    if journals:
+                        blockers.append("pending_restore_journal")
+        return {
+            "status": status, "project_id": project_id, "canonical_path": str(resolved),
+            "recorded_identity": recorded, "current_identity": identity,
+            "can_rebind": status == "changed_identity" and not blockers, "blockers": blockers,
+            **counts,
+        }
+
+    def inspect_project_rebind(self, path: Path) -> dict[str, Any]:
+        """Preview recovery from a single read snapshot of the registration ledger."""
+        with self.read_transaction() as tx:
+            return self._inspect_project_rebind_tx(tx, path)
+
+    def rebind_project_directory(self, path: Path) -> dict[str, Any]:
+        """Rebind an idle registration and audit the change in the same transaction."""
+        with self.transaction() as tx:
+            result = self._inspect_project_rebind_tx(tx, path)
+            if result["status"] == "ok":
+                return {**result, "rebound": False}
+            if not result["can_rebind"]:
+                reason = ", ".join(result["blockers"]) or result["status"]
+                raise ProjectIdentityError(f"Cannot rebind project directory ({reason})")
+            project_id = result["project_id"]
+            old_identity = result["recorded_identity"]
+            new_identity = result["current_identity"]
+            if self._project_rebind_target(path) != (Path(result["canonical_path"]), new_identity, None):
+                raise ProjectIdentityError("Project directory changed during rebind")
+            tx.execute("UPDATE projects SET directory_identity = ?, updated_at = ? WHERE project_id = ?",
+                       (new_identity, utc_now_iso(), project_id))
+            self.append_event(
+                "project.directory_rebound", "oksoko.user",
+                {
+                    "old_identity_sha256": hashlib.sha256(old_identity.encode()).hexdigest()
+                    if old_identity is not None else None,
+                    "new_identity_sha256": hashlib.sha256(new_identity.encode()).hexdigest(),
+                },
+                project_id=project_id, conn=tx,
+            )
+            return {**result, "status": "ok", "recorded_identity": new_identity, "can_rebind": False, "rebound": True}
 
     def registered_directory_identity(self, canonical_path: Path) -> str | None:
         """Return the recorded identity for an exact, still-valid registration."""

@@ -760,7 +760,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
             command.add_argument("--attribution", action="store_true", help="Include TEAM attempts and cached account quota")
 
     p_int = sub.add_parser(
-        "integrate", help="Inspect non-invasive MCP integration snippets for native CLIs"
+        "integrate", help="Inspect, audit, or reversibly update Skill and MCP integrations for native CLIs"
     )
     p_int.add_argument(
         "--dry-run",
@@ -768,12 +768,30 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         default=True,
         help="Print snippets without modifying any existing CLI configuration (default)",
     )
+    p_int.add_argument("--audit", action="store_true", help="Audit registered client Skill and MCP compatibility")
+    p_int.add_argument("--apply", action="store_true", help="Preview or apply reversible Skill and MCP updates")
+    p_int.add_argument("--rollback", metavar="BACKUP_ID", help="Preview or roll back an integration backup")
+    p_int.add_argument(
+        "--mode",
+        choices=("skill_only", "multi_project_readonly", "multi_project_workflows"),
+        default="multi_project_workflows",
+        help="Integration mode for --apply (default: multi_project_workflows)",
+    )
+    p_int.add_argument("--profiles", nargs="+", default=None, help="Limit --apply to selected profile IDs")
+    p_int.add_argument("--confirm", action="store_true", help="Confirm writing changes for --apply or --rollback")
     _add_external_mcp_options(p_int)
+
+    p_rebind = sub.add_parser(
+        "rebind", help="Inspect or safely rebind a project whose directory identity changed (ENV1)"
+    )
+    p_rebind.add_argument("--confirm", action="store_true", help="Confirm updating the stored directory identity")
+    p_rebind.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     return parser
 
 
 def _add_external_mcp_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--multi-project", action="store_true", help="Require an explicit registered project per call")
     parser.add_argument("--external-worker", metavar="PROFILE", help="Bind the External Director worker profile")
     parser.add_argument("--external-owner-key-file", type=Path, metavar="PATH", help="Bind the private local owner key")
     parser.add_argument("--external-dispatch", action="store_true", help="Enable one-shot read-only worker dispatch")
@@ -782,6 +800,9 @@ def _add_external_mcp_options(parser: argparse.ArgumentParser) -> None:
 
 def _external_mcp_arguments(args: argparse.Namespace) -> list[str]:
     worker, key_file = args.external_worker, args.external_owner_key_file
+    if args.multi_project and (worker is not None or args.external_dispatch
+                               or getattr(args, "allow_write", False) or getattr(args, "allow_workspace_write", False)):
+        raise ValueError("--multi-project only supports read-only MCP or owner-bound --external-workflows")
     if worker is not None and not worker.strip():
         raise ValueError("--external-worker requires a profile")
     if args.external_dispatch and (key_file is None or worker is None):
@@ -1292,8 +1313,26 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.command == "paths":
                 _print_output({"paths": (engine.paths if engine is not None else resolve_paths()).describe()}, args.json)
                 return 0
+            if args.audit or args.apply or args.rollback:
+                from oksoko import client_integrations
+                integ_paths = engine.paths if engine is not None else resolve_paths()
+                if args.rollback:
+                    data = client_integrations.rollback_integration_updates(
+                        integ_paths, args.rollback, confirm=args.confirm,
+                    )
+                elif args.apply:
+                    data = client_integrations.apply_integration_updates(
+                        integ_paths, profiles=args.profiles, mode=args.mode,
+                        owner_key_file=args.external_owner_key_file, confirm=args.confirm,
+                    )
+                else:
+                    data = client_integrations.audit_client_integrations(integ_paths)
+                _print_output(data, args.json)
+                return 0
             flags = _external_mcp_arguments(args)
-            _print_output(render_integration_dry_run(project_path=str(project_path), external_args=flags), args.json)
+            _print_output(render_integration_dry_run(
+                project_path=str(project_path), external_args=flags, multi_project=args.multi_project,
+            ), args.json)
             return 0
         if args.command == "bot":
             bot_paths = engine.paths if engine is not None else resolve_paths()
@@ -1366,7 +1405,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 paths = engine.paths if engine is not None else resolve_paths()
                 if is_managed_worker_readonly(paths.db_file):
                     raise PolicyViolationError("Managed workers cannot reserve external jobs")
-                external_owner_fingerprint = load_external_owner_fingerprint(args.external_owner_key_file, project_path)
+                external_owner_fingerprint = load_external_owner_fingerprint(
+                    args.external_owner_key_file, None if args.multi_project else project_path,
+                )
         if args.command == "forget" and not args.confirm:
             raise PolicyViolationError("Forgetting a project requires explicit confirmation (--confirm).")
         read_only_observability = (
@@ -1376,6 +1417,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             or (args.command == "deliverables" and args.action == "preview")
             or (args.command == "agents" and args.action == "fleet-preview")
             or (args.command == "handover" and args.plan)
+            or (args.command == "rebind" and not args.confirm)
             or (args.command == "rerun" and not args.confirm)
             or (args.command == "logs" and (
                 args.logs_action == "export" or (args.logs_action == "prune" and not args.confirm)
@@ -1389,6 +1431,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         eng.require_control_context()
         if args.command == "council":
             return _run_council_command(eng, project_path, args)
+        if args.command == "rebind":
+            data = eng.rebind_project(project_path, confirm=args.confirm)
+            _print_output(data, args.json)
+            return 0
         if args.command == "artifacts":
             if args.artifact_action == "add":
                 data = eng.register_artifact(project_path, args.path)
@@ -2104,10 +2150,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
         if args.command == "mcp-serve":
             effective_read_only = not args.allow_write
-            eng.require_project(project_path)
+            if not args.multi_project:
+                eng.require_project(project_path)
             server = OksokoMCPServer(
                 eng,
-                bound_project_path=project_path,
+                bound_project_path=None if args.multi_project else project_path,
+                multi_project=args.multi_project,
                 read_only=effective_read_only,
                 allow_workspace_write=args.allow_workspace_write,
                 external_worker=args.external_worker,

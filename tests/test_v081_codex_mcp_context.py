@@ -1,0 +1,101 @@
+"""Codex user MCP isolation and validation for managed workers."""
+
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+from pathlib import Path
+from unittest.mock import patch
+
+from oksoko.adapters.codex import CodexAdapter
+from oksoko.adapters.base import RunRequest
+from oksoko.adapters.context import NativeContext, ProviderContextError, SOURCE_MCP_LAUNCHER
+
+
+class CodexUserMCPContextTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.project = self.root / "project"
+        self.other = self.root / "other"
+        self.project.mkdir()
+        self.other.mkdir()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.codex_home = self.home / ".codex"
+        self.codex_home.mkdir()
+        self.config = self.codex_home / "config.toml"
+        self.binary = self.root / "codex"
+        self.binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.binary.chmod(0o755)
+        self.env = {"HOME": str(self.home)}
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+
+    def write_user_entry(self, tail):
+        args = ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER, str(Path(__file__).resolve().parents[1] / "src"), *tail]
+        self.config.write_text(
+            '[mcp_servers.oksoko]\ncommand = "' + sys.executable + '"\nargs = ['
+            + ", ".join('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' for value in args)
+            + "]\n", encoding="utf-8")
+
+    def capture(self, *, project=None):
+        return NativeContext.capture("codex", self.project, str(self.binary), self.env, project_root=project)
+
+    def test_accepts_isolated_user_external_and_other_project_entries(self):
+        tails = [
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-owner-key-file", str(self.root / "owner.key")],
+            ["mcp-serve", "--multi-project", "--read-only"],
+            ["--project", str(self.other), "mcp-serve", "--read-only"],
+        ]
+        for tail in tails:
+            with self.subTest(tail=tail):
+                self.write_user_entry(tail)
+                self.assertIsNotNone(self.capture(project=self.project))
+
+    def test_rejects_write_unknown_and_relative_owner_options(self):
+        tails = [
+            ["--project", str(self.project), "mcp-serve", "--read-only", "--allow-write"],
+            ["--project", str(self.project), "mcp-serve", "--allow-workspace-write"],
+            ["--project", str(self.project), "mcp-serve", "--mystery"],
+            ["--project", str(self.project), "anything"],
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-owner-key-file", "relative.key"],
+        ]
+        for tail in tails:
+            with self.subTest(tail=tail):
+                self.write_user_entry(tail)
+                with self.assertRaises(ProviderContextError):
+                    self.capture(project=self.project)
+
+    def test_rejects_project_and_system_codex_mcp_configuration(self):
+        entry = '[mcp_servers.oksoko]\ncommand = "/bin/echo"\nargs = ["mcp-serve"]\n'
+        (self.project / ".codex").mkdir()
+        (self.project / ".codex" / "config.toml").write_text(entry, encoding="utf-8")
+        with self.assertRaises(ProviderContextError):
+            self.capture(project=self.project)
+
+        from oksoko.adapters import context as native_context
+        real_stamp, real_read = native_context._stamp, native_context._read_settings
+        def stamp(path, **kwargs):
+            if str(path) == "/etc/codex/config.toml":
+                return (1, 2, 3)
+            return real_stamp(path, **kwargs)
+        def read(path, **kwargs):
+            if str(path) == "/etc/codex/config.toml":
+                return {"mcp_servers": {"oksoko": {"command": "/bin/echo", "args": ["mcp-serve"]}}}
+            return real_read(path, **kwargs)
+        with patch.object(native_context, "_stamp", side_effect=stamp), patch.object(
+            native_context, "_read_settings", side_effect=read
+        ):
+            with self.assertRaises(ProviderContextError):
+                self.capture(project=self.project)
+        self.write_user_entry(["mcp-serve", "--multi-project", "--allow-write"])
+        with self.assertRaises(ProviderContextError):
+            self.capture(project=self.project)
+
+    def test_codex_exec_disables_all_user_mcp_servers(self):
+        argv = CodexAdapter().build_command(RunRequest("hello", self.project))
+        self.assertEqual(argv[1:5], ["exec", "-c", "mcp_servers={}", "--json"])
+
+
+if __name__ == "__main__":
+    unittest.main()

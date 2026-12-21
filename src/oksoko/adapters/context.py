@@ -647,6 +647,7 @@ def _verify_oksoko_mcp_entry(
     watch_file_cb=None,
     watch_symlink_chain_cb=None,
     project_scoped: bool = False,
+    allow_user_external_mcp: bool = False,
 ) -> None:
     """Verify an MCP server entry is strictly a read-only Oksoko server for the active installation."""
     def deny(msg: str) -> None:
@@ -674,7 +675,7 @@ def _verify_oksoko_mcp_entry(
     running_src = _RUNNING_SOURCE_ROOT
 
     try:
-        if len(args) == 9 and args[:4] == ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER]:
+        if len(args) >= 8 and args[:4] == ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER]:
             src_arg = Path(args[4])
             if not src_arg.is_absolute() or src_arg.resolve(strict=True) != running_src:
                 deny("MCP server source tree does not match running Oksoko")
@@ -704,21 +705,68 @@ def _verify_oksoko_mcp_entry(
             project_scoped=project_scoped,
         ) from exc
 
-    if len(tail) != 4 or tail[0] != "--project" or tail[2] != "mcp-serve" or tail[3] != "--read-only":
-        deny("MCP server entry must invoke `oksoko --project <path> mcp-serve --read-only`")
+    bound_project = None
+    flags = tail
+    if flags[:1] == ["--project"]:
+        if len(flags) < 2:
+            deny("MCP server --project requires a path")
+        bound_raw = Path(flags[1])
+        if not bound_raw.is_absolute():
+            deny("MCP server --project path must be absolute")
+        try:
+            bound_project = bound_raw.resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise ProviderContextError("MCP server --project path cannot be resolved", project_scoped=project_scoped) from exc
+        root_path = Path(bound_project.anchor) if os.name == "nt" else Path("/")
+        if not bound_project.is_dir() or bound_project == root_path:
+            deny("MCP server --project path must be a valid project directory")
+        flags = flags[2:]
 
-    bound_raw = Path(tail[1])
-    if not bound_raw.is_absolute():
-        deny("MCP server --project path must be absolute")
-    try:
-        bound_project = bound_raw.resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ProviderContextError(
-            "MCP server --project path cannot be resolved", project_scoped=project_scoped
-        ) from exc
-    root_path = Path(bound_project.anchor) if os.name == "nt" else Path("/")
-    if not bound_project.is_dir() or bound_project == root_path:
-        deny("MCP server --project path must be a valid project directory")
+    if allow_user_external_mcp:
+        if not flags or flags.pop(0) != "mcp-serve":
+            deny("MCP server entry must invoke Oksoko mcp-serve")
+        seen: set[str] = set()
+        external_worker = False
+        owner_key = None
+        while flags:
+            flag = flags.pop(0)
+            if flag in seen or flag not in {"--read-only", "--multi-project", "--external-workflows",
+                                            "--external-dispatch", "--external-worker",
+                                            "--external-owner-key-file", "--allow-write",
+                                            "--allow-workspace-write"}:
+                deny("MCP server entry contains an unknown or duplicate flag")
+            seen.add(flag)
+            if flag in {"--external-worker", "--external-owner-key-file"}:
+                if not flags:
+                    deny(f"MCP server {flag} requires a value")
+                value = flags.pop(0)
+                if flag == "--external-worker":
+                    if not value or value.startswith("-"):
+                        deny("MCP server external worker profile is invalid")
+                    external_worker = True
+                else:
+                    owner_key = Path(value)
+                    if not owner_key.is_absolute():
+                        deny("MCP server owner key path must be absolute")
+            elif flag in {"--allow-write", "--allow-workspace-write"}:
+                deny("MCP server entry cannot enable writes")
+        multi = "--multi-project" in seen
+        if multi and bound_project is not None:
+            deny("Multi-project MCP server cannot bind a project")
+        if not multi and bound_project is None:
+            deny("Single-project MCP server requires --project")
+        if external_worker != ("--external-dispatch" in seen):
+            deny("External dispatch requires exactly one external worker profile")
+        external = "--external-workflows" in seen or "--external-dispatch" in seen
+        if external != (owner_key is not None):
+            deny("External MCP flags require an owner key path")
+        if "--read-only" in seen and external:
+            deny("Read-only and external MCP flags cannot be combined")
+        if multi and "--external-dispatch" in seen:
+            deny("Multi-project MCP does not support external dispatch")
+    else:
+        if len(flags) != 2 or flags[0] != "mcp-serve" or flags[1] != "--read-only" or bound_project is None:
+            deny("MCP server entry must invoke `oksoko --project <path> mcp-serve --read-only`")
 
     entry_env = entry.get("env")
     if entry_env is None:
@@ -745,17 +793,17 @@ def _verify_oksoko_mcp_entry(
     if _effective_oksoko_roots(child_env, wrapper=wrapper) != _normalize_roots(expected_state_roots):
         deny("MCP server state roots do not match the active Oksoko installation")
 
-    if anchor_root is not None:
+    if bound_project is not None and anchor_root is not None:
         if bound_project != anchor_root:
             raise ProviderContextError(
                 "Project MCP configuration is bound to a different project", project_scoped=True
             )
-    if project_root is not None:
+    if bound_project is not None and project_root is not None and not allow_user_external_mcp:
         if bound_project != project_root:
             raise ProviderContextError(
                 "MCP server project binding does not match active project", project_scoped=True
             )
-    elif cwd != (Path(cwd.anchor) if os.name == "nt" else Path("/")):
+    if bound_project is not None and project_root is None and cwd != (Path(cwd.anchor) if os.name == "nt" else Path("/")):
         if not cwd.is_relative_to(bound_project):
             raise ProviderContextError(
                 "MCP server project binding does not cover working directory", project_scoped=True
@@ -773,6 +821,7 @@ def _validate_mcp_servers_map(
     watch_file_cb=None,
     watch_symlink_chain_cb=None,
     project_scoped: bool = False,
+    allow_user_external_mcp: bool = False,
 ) -> None:
     if servers is None:
         return
@@ -789,6 +838,7 @@ def _validate_mcp_servers_map(
             watch_file_cb=watch_file_cb,
             watch_symlink_chain_cb=watch_symlink_chain_cb,
             project_scoped=project_scoped,
+            allow_user_external_mcp=allow_user_external_mcp,
         )
 
 
@@ -1195,6 +1245,7 @@ class NativeContext:
                                 watch_file_cb=lambda p: watch_file(p, pin_account=False),
                                 watch_symlink_chain_cb=lambda p: watch_executable_chain(p, pin_account=False),
                                 project_scoped=False,
+                                allow_user_external_mcp=True,
                             )
                 return values
 

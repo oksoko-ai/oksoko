@@ -1761,6 +1761,13 @@ class OksokoEngine:
 
     # --- Project Lifecycle ---
 
+    def rebind_project(self, path: Path, *, confirm: bool = False) -> dict[str, Any]:
+        """Inspect or confirm recovery of a replaced project directory."""
+        self.require_control_context()
+        if confirm:
+            return self.store.rebind_project_directory(path)
+        return self.store.inspect_project_rebind(path)
+
     def forget_project(
         self, project_id_or_path: str | Path, *, confirm: bool = False, discard_deliverables: bool = False,
     ) -> dict[str, Any]:
