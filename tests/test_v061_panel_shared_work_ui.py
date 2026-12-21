@@ -223,7 +223,7 @@ class SharedWorkAssetsTests(unittest.TestCase):
 
 DOM_SCENARIO = r"""
 import assert from "node:assert/strict";
-import {webcrypto} from "node:crypto";
+import {createHash, webcrypto} from "node:crypto";
 
 class Element extends EventTarget {
   constructor(tag) {
@@ -274,6 +274,11 @@ globalThis.location = {pathname: "/app", hash: "#/chat"};
 globalThis.history = {replaceState: (_state, _title, hash) => { location.hash = hash; }};
 globalThis.window = {innerHeight: 700};
 Object.defineProperty(globalThis, "crypto", {value: webcrypto});
+// Match the browser fixture's deterministic timing for the request fingerprint.
+Object.defineProperty(crypto.subtle, "digest", {value: async (algorithm, bytes) => {
+  assert.equal(algorithm, "SHA-256");
+  return Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer;
+}});
 globalThis.document = {
   documentElement: {lang: "en"}, getElementById: () => dialogs,
   createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag),
@@ -339,13 +344,20 @@ const change = (control, value) => {
   control.value = value;
   control.dispatchEvent(new Event("change"));
 };
+const openAssignment = () => {
+  const method = [...stage.findAll("button")].find(button => button.attributes["data-work-mode"] === "work");
+  assert.ok(method && !method.disabled, "Assign Work method");
+  method.click();
+  stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
+  const panel = dialog();
+  assert.ok(panel?.open);
+  return panel;
+};
 
 for (const mode of ["analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"]) {
   view.selectChat(null);
   await tick();
-  click(stage, "Assign Work");
-  stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
-  const panel = dialog();
+  const panel = openAssignment();
   const [modeSelect, candidates] = [...panel.findAll("select")];
   assert.deepEqual(modeSelect.childNodes.map(option => option.value),
     ["analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"]);
@@ -390,9 +402,7 @@ for (const mode of ["analysis", "auto", "council", "court", "tournament", "shado
   }
 }
 
-click(stage, "Assign Work");
-stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
-const followUp = dialog();
+const followUp = openAssignment();
 change(followUp.querySelector("select"), "autopilot");
 const [localTime, largeFile] = [...followUp.findAll("input")];
 localTime.value = "2040-01-02T14:00";
@@ -475,9 +485,7 @@ assert.equal(scopedPosts[1][1], "/api/chats/scoped/messages");
 assert.equal(scopedPosts[1][2].text, "Project question");
 assert.equal(scopedPosts[1][2].workspace_id, "workspace");
 assert.equal(store.chatId, "scoped");
-click(stage, "Assign Work");
-composer.dispatchEvent(new Event("submit", {cancelable: true}));
-const scopedPanel = dialog();
+const scopedPanel = openAssignment();
 scopedPanel.querySelector("textarea").value = "Project work";
 scopedPanel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
 await tick();

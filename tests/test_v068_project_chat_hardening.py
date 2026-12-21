@@ -303,9 +303,7 @@ class ProjectChatFirstActionPanelTests(unittest.TestCase):
 await view.refresh({});
 change(stage.querySelector("select"), "workspace");
 assert.equal(store.chatId, null);
-click(stage, "Assign Work");
-stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
-const panel = dialog();
+const panel = openAssignment();
 panel.querySelector("textarea").value = "Review the project";
 panel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
 await tick();

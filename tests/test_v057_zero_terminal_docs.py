@@ -26,12 +26,14 @@ class ZeroTerminalDocsTests(unittest.TestCase):
                 with self.subTest(document=document, language=language):
                     _, heading, remainder = contents.partition(f"\n{language_heading} {language}\n\n")
                     self.assertTrue(heading, f"Missing {language} section")
-                    first_heading = f"{rule_heading} {title}\n\n"
-                    self.assertTrue(remainder.startswith(first_heading))
+                    section = re.split(rf"^#{{1,{language_level}}} ", remainder, maxsplit=1, flags=re.M)[0]
+                    _, rule_title, rule_body = ("\n" + section).partition(f"\n{rule_heading} {title}\n\n")
+                    self.assertTrue(rule_title, f"Missing {title} in {language}")
                     rule = re.split(
-                        rf"\n#{{1,{language_level + 1}}} ",
-                        remainder.removeprefix(first_heading),
+                        rf"^#{{1,{language_level + 1}}} ",
+                        rule_body,
                         maxsplit=1,
+                        flags=re.M,
                     )[0]
                     for command in COMMANDS:
                         self.assertIn(f"`{command}`", rule)

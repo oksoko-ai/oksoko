@@ -211,9 +211,7 @@ for (const [scope, folder] of [["workspace", "group/fixture"], ["outside", undef
     await tick();
     assert.equal(store.chatId, "scoped");
   }
-  click(stage, "Assign Work");
-  stage.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));
-  const panel = dialog();
+  const panel = openAssignment();
   assert.ok(named(panel, folder || "Add folder"));
   panel.querySelector("textarea").value = "Inspect the files";
   panel.querySelector("form").dispatchEvent(new Event("submit", {cancelable: true}));

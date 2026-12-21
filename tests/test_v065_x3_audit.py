@@ -258,7 +258,7 @@ assert.deepEqual(requests, ["2026-11-01T05:30:00.000Z", "2026-11-01T06:30:00.000
     def test_phone_settings_controls_and_single_tap_lock(self):
         css = (panel_ui.STATIC / "css/views.css").read_text(encoding="utf-8")
         self.assertRegex(css, re.compile(r"@media \(max-width: 639px\)\s*\{\s*\.health \.desktop-controls \{ display: none; \}"))
-        self.assertIn(".nav .mobile-lock { display: grid;", css)
+        self.assertIn(".health .mobile-lock, .mobile-settings { display: grid;", css)
         self.browser(r"""
 let logoutCalls = 0;
 globalThis.fetch = async path => {
@@ -286,7 +286,7 @@ const settings = app.querySelector(".settings-form");
 assert.ok(settings.querySelector(".theme-toggle"));
 assert.deepEqual(settings.querySelector("select").options.map(option => option.value), ["en", "tr"]);
 assert.ok(settings.querySelectorAll("button").some(node => node.textContent === t("lock")));
-const shortcut = app.querySelector(".nav").querySelector(".mobile-lock");
+const shortcut = app.querySelector(".health").querySelector(".mobile-lock");
 assert.equal(shortcut.getAttribute("aria-label"), t("lock"));
 shortcut.fire("click");
 await flush();

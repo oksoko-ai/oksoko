@@ -95,6 +95,8 @@ class FirstRunUiTests(unittest.TestCase):
     def test_wizard_selects_install_or_verify_and_respects_dismissal(self):
         self.browser(r"""
 const {showSetup} = await import("./js/components/setup-modal.js");
+const {applyPreferences} = await import("./js/i18n.js");
+applyPreferences({lang: "en"});
 const codex = {id: "codex", kind: "codex", checkable: true, detected: false, state: "missing",
   install: {method: "manual", url: "https://example.test/official"}};
 const profile = {id: "claude-profile", kind: "claude", label: "Account 5", checkable: true, detected: true,
@@ -106,17 +108,30 @@ globalThis.fetch = async (path, options) => {
   requests.push([path, JSON.parse(options.body)]);
   return json({...setup, verification: [{name: profile.id, message: t("signInNotVerified")}]});
 };
+const openProviders = dialog => {
+  const purpose = dialog.querySelectorAll("label").find(label => label.textContent === "In the web panel");
+  const checkbox = purpose.querySelector("input");
+  checkbox.checked = true;
+  checkbox.fire("change");
+  click(dialog, t("continue"));
+};
+const selectProvider = (dialog, id) => {
+  const select = dialog.querySelector("select");
+  select.value = id;
+  select.fire("change");
+};
 let dialog = showSetup(context, setup);
+openProviders(dialog);
+selectProvider(dialog, codex.id);
 assert.equal(dialog.querySelector("a").href, codex.install.url);
 assert.ok(dialog.querySelector("a").className.includes("copper"));
 assert.ok(dialog.textContent.includes(t("setupAgentMissing", {name: "Codex"})));
 assert.equal(dialog.querySelectorAll("button").some(btn => btn.textContent === t("verify")), false);
 const select = dialog.querySelector("select");
 assert.deepEqual(select.options.map(option => option.textContent), [
-  "Codex · " + t("missing"), "Claude · Account 5 · " + t("signInRequired"), "Antigravity · " + t("ready"),
+  "Codex · " + t("missing"), "Claude · Account 5 · Installed · sign-in required", "Antigravity · " + t("ready"),
 ]);
-select.value = profile.id;
-select.fire("change");
+selectProvider(dialog, profile.id);
 assert.equal(dialog.querySelector("a").href, "#/agents?id=claude-profile");
 click(dialog, t("verify"));
 await flush();
@@ -132,6 +147,8 @@ assert.equal(showSetup(context, changed), undefined);
 location.hash = "#/chat";
 dialog = showSetup(context, changed);
 assert.equal(dialog.open, true);
+openProviders(dialog);
+selectProvider(dialog, codex.id);
 assert.equal(dialog.querySelectorAll("button").some(btn => btn.textContent === t("verify")), true);
 """)
 

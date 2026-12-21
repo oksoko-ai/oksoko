@@ -323,10 +323,11 @@ class WebConversationsTests(unittest.TestCase):
         self.assertEqual(self.adapter.calls, [])
 
     def test_quota_is_visible_and_refreshable_without_a_user_project(self) -> None:
-        self.adapter.set_quota_snapshot(QuotaSnapshot(
+        snapshot = QuotaSnapshot(
             self.adapter.name, Availability.AVAILABLE, confidence="high",
             windows=(QuotaWindow("5h", remaining_pct=72),),
-        ))
+        )
+        self.adapter.set_quota_snapshot(snapshot)
         self.engine.store.save_quota_snapshot(QuotaSnapshot("outside-allowlist", Availability.AVAILABLE))
         with self.serve(self.engine) as server:
             status, page, _ = self.request(server, "GET", "/projects", auth=False, lang="tr")
@@ -352,7 +353,11 @@ class WebConversationsTests(unittest.TestCase):
             self.assertEqual(status, 200, body)
             self.assertEqual(body["quotas"], [{
                 "name": self.adapter.name, "status": "available", "remaining_pct": 72, "reset_at": None,
+                "observed_at": snapshot.observed_at, "quota_pool": f"{self.adapter.name}:default",
+                "shared_pool": False, "window": "5h",
             }])
+            self.assertIs(type(body["quotas"][0]["remaining_pct"]), int)
+            self.assertIs(body["quotas"][0]["shared_pool"], False)
             self.assertEqual(self.request(server, "GET", "/api/quota")[1], body)
             self.assertEqual(self.adapter.calls, [])
             self.assertEqual(self.engine.store.list_projects(), [])

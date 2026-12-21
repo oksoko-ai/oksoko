@@ -101,6 +101,7 @@ const copy = {
   noResults: ["Nothing to show yet.", "Henüz gösterilecek bir şey yok."],
   close: ["Close", "Kapat"],
   cancel: ["Cancel", "İptal et"],
+  confirm: ["Confirm", "Onayla"],
   continue: ["Continue", "Devam et"],
   back: ["Back", "Geri"],
   save: ["Save", "Kaydet"],
