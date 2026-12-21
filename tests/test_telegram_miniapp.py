@@ -413,6 +413,26 @@ class MiniAppQuotaFreshnessTests(unittest.TestCase):
         self.assertEqual(items[0]["availability"], "stale")
         self.assertEqual(items[0]["remaining_pct"], 30)
 
+    def test_stored_windows_use_one_active_reading_through_reset(self):
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        later = now + timedelta(hours=1)
+        snap = QuotaSnapshot(
+            "codex", Availability.AVAILABLE, observed_at=now.isoformat(), ttl_seconds=60,
+            windows=(QuotaWindow("5h", 5, reset_at=now.isoformat()),
+                     QuotaWindow("weekly", 40, reset_at=later.isoformat()),
+                     QuotaWindow("unknown", None, reset_at=(later + timedelta(days=1)).isoformat())),
+        )
+        for ref, expected in (
+            (now, ("weekly", 40, later.isoformat(), "available")),
+            (now + timedelta(minutes=2), ("weekly", 40, later.isoformat(), "stale")),
+            (later, (None, None, None, "unknown")),
+        ):
+            with self.subTest(ref=ref):
+                rows, _ = ma.summarize_quota_snapshots({"test": snap}, now=ref)
+                row = rows[0]
+                self.assertEqual((row["window"], row["remaining_pct"], row["reset_at"], row["availability"]), expected)
+                self.assertEqual(row["observed_at"], snap.observed_at)
+
     def test_model_pool_display_drops_each_window_when_it_resets(self):
         reset = datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc)
         weekly = reset + timedelta(minutes=1)

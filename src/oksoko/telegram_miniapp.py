@@ -201,18 +201,13 @@ def read_bot_jobs(
 
 def _limiting_window(windows: Iterable[QuotaWindow], now: datetime) -> QuotaWindow | None:
     """Keep percentage, window and next reset from the same observation."""
-    def order(window: QuotaWindow) -> tuple[float, datetime]:
-        reset = parse_iso(window.reset_at)
-        return (window.remaining_pct if window.remaining_pct is not None else float("inf"),
-                reset if reset and reset > now else datetime.max.replace(tzinfo=timezone.utc))
-
-    return min(windows, key=order, default=None)
+    active = (w for w in windows if w.remaining_pct is not None
+              and ((reset := parse_iso(w.reset_at)) is None or reset > now))
+    return min(active, key=lambda w: (w.remaining_pct, parse_iso(w.reset_at)
+                                      or datetime.max.replace(tzinfo=timezone.utc)), default=None)
 
 
-def _snapshot_reset_iso(snap: QuotaSnapshot, now: datetime) -> str | None:
-    earliest = snap.earliest_reset_at(after=now)
-    if earliest is not None:
-        return earliest.isoformat(timespec="seconds")
+def _retry_reset_iso(snap: QuotaSnapshot, now: datetime) -> str | None:
     if snap.retry_after_seconds is not None and snap.retry_after_seconds > 0:
         observed = parse_iso(snap.observed_at)
         if observed is not None:
@@ -249,9 +244,7 @@ def summarize_quota_snapshots(
         profile = snap.auth_profile or snap.account_scope
         if snap.model_pools:
             for pool_id in sorted(snap.model_pools):
-                active = (w for w in snap.model_pools[pool_id] if w.remaining_pct is not None
-                          and ((reset := parse_iso(w.reset_at)) is None or reset > ref))
-                window = _limiting_window(active, ref)
+                window = _limiting_window(snap.model_pools[pool_id], ref)
                 remaining = window.remaining_pct if window else None
                 reset = parse_iso(window.reset_at) if window else None
                 reset_at = reset.isoformat(timespec="seconds") if reset else None
@@ -275,9 +268,14 @@ def summarize_quota_snapshots(
                     "observed_at": snap.observed_at,
                 })
             continue
-        remaining = snap.bottleneck_remaining_pct()
         window = _limiting_window(snap.windows, ref)
-        reset_at = _snapshot_reset_iso(replace(snap, windows=(window,)) if window else snap, ref)
+        remaining = replace(snap, windows=(window,)).bottleneck_remaining_pct() if window else None
+        reset = parse_iso(window.reset_at) if window else None
+        reset_at = reset.isoformat(timespec="seconds") if reset else None
+        if not snap.windows:
+            reset_at = _retry_reset_iso(snap, ref)
+        elif window is None:
+            fresh = False
         availability = (snap.availability.value if fresh else
                         "stale" if remaining is not None else Availability.UNKNOWN.value)
         items.append({

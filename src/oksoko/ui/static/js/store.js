@@ -49,6 +49,9 @@ let projectId = readSession("project", "");
 export const store = {
   drafts: new Drafts(),
   pendingMessages: new Map(sessionEntries("pendingMessages")),
+  // Request IDs survive relock without preserving the prompt. Values contain only
+  // a digest and scope so an identical retry can reuse the server idempotency key.
+  chatReceipts: new Map(sessionEntries("chatReceipts")),
   chatId: route() === "chat" ? routeParam("id") : null,
   chatWorkspace: route() === "chat" ? routeParam("workspace") || "" : "",
   folder: "",
@@ -71,6 +74,10 @@ export function saveChatLocation() {
 
 export function savePendingMessages() {
   saveSession("pendingMessages", [...store.pendingMessages]);
+}
+
+export function saveChatReceipts() {
+  saveSession("chatReceipts", [...store.chatReceipts]);
 }
 
 export const chatQuery = workspace => workspace ? "?workspace_id=" + encodeURIComponent(workspace) : "";
@@ -118,4 +125,32 @@ export function startPolling(refresh) {
     pause();
     document.removeEventListener("visibilitychange", visible);
   };
+}
+
+export const activeProjectSubmissions = new Set();
+const unconfirmedProjectSubmissions = new Set();
+const projectSubmissionKey = id => "oksoko.writeUnconfirmed." + id;
+
+export function projectSubmissionUnconfirmed(id) {
+  try {
+    return unconfirmedProjectSubmissions.has(id) || sessionStorage.getItem(projectSubmissionKey(id)) === "1";
+  } catch {
+    return unconfirmedProjectSubmissions.has(id);
+  }
+}
+
+export function markProjectSubmission(id, pending) {
+  if (pending) unconfirmedProjectSubmissions.add(id);
+  else unconfirmedProjectSubmissions.delete(id);
+  try {
+    if (pending) sessionStorage.setItem(projectSubmissionKey(id), "1");
+    else sessionStorage.removeItem(projectSubmissionKey(id));
+  } catch {
+    // Keep the same in-memory guard across navigation.
+  }
+}
+
+export function projectSubmissionWasRefused(problem) {
+  return [400, 401, 403, 404, 409, 413, 422].includes(problem.status)
+    || (problem.status === 503 && problem.code === "error.queue_full");
 }

@@ -54,6 +54,8 @@ See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platfor
 
 With a running service, `oksoko web open` opens the panel. Without one, both that command and `oksoko web --open` can stay in the foreground. Supervise the process and check the local response with a timeout. On a headless host use private pairing as described in the [installation guide](docs/INSTALLATION.md).
 
+Panel integration previews use the user's default client locations. For a named client profile, generate the read-only MCP snippet from the CLI and review the profile's actual destination before applying it. [Client integrations and named profiles](docs/INSTALLATION.md#client-integrations-and-named-profiles)
+
 ## CLI Setup, Offline Demo, First Real Task, and Council
 
 ### 1. User-local CLI install and offline check

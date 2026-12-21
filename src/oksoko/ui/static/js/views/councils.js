@@ -12,6 +12,39 @@ const labels = {
 };
 const display = value => Object.hasOwn(labels, value) ? labels[value]() : t("unknown");
 
+export const councilActive = council => ["running", "active", "locked"].includes(council.status);
+
+export function councilResult(council) {
+  if (councilActive(council)) return text("In progress", "Sürüyor");
+  return council.complete === true ? text("Complete result", "Tam sonuç") : text("Partial result", "Kısmi sonuç");
+}
+
+export function councilStatus(council) {
+  const audit = council.audit_status || (council.outcome?.audit_complete === true ? text("Complete", "Tamamlandı")
+    : council.outcome?.audit_complete === false ? text("Pending", "Bekliyor") : t("unknown"));
+  return [
+    text("Synthesis", "Sentez") + " · " + (council.synthesis_status || t("unknown")),
+    council.fix && text("Audit", "Denetim") + " · " + audit,
+  ].filter(Boolean).join(" · ");
+}
+
+export function currentSynthesis(council) {
+  return ["completed", "needs_review"].includes(council.status)
+    && ["valid", "incomplete"].includes(council.synthesis_status)
+    && Number.isSafeInteger(council.resolution_revision) && council.resolution_revision >= 0;
+}
+
+export function pendingFindings(council, writable) {
+  const decisions = council.decisions;
+  if (!writable || !currentSynthesis(council) || council.outcome?.execution_complete !== true
+      || Object.keys(decisions?.split_issues ?? {}).length) return [];
+  const missing = decisions?.missing_findings;
+  return Object.entries(decisions?.findings ?? {}).filter(([key, finding]) =>
+    finding?.disposition === "unresolved" && finding.delivered === true
+    && !missing?.not_delivered?.includes(key) && !missing?.unaddressed?.includes(key)
+  ).map(([key]) => key);
+}
+
 export async function openCouncil(ctx, project, id, container, current) {
   const endpoint = "/api/projects/" + encodeURIComponent(project.id) + "/councils/" + encodeURIComponent(id);
   const visible = () => current() && !ctx.signal.aborted;
@@ -91,14 +124,21 @@ export async function openCouncil(ctx, project, id, container, current) {
     }
     const resolved = (counts.get("accepted") ?? 0) + (counts.get("merged") ?? 0)
       + (counts.get("rejected") ?? 0) + (counts.get("split") ?? 0);
-    const canResolve = writable && council.outcome.execution_complete && Number.isInteger(council.resolution_revision);
-    const summary = council.complete ? text("Complete result", "Tam sonuç")
-      : text("Partial result · Official synthesis incomplete", "Kısmi sonuç · Resmî sentez eksik");
+    const pending = new Set(pendingFindings(council, writable && council.project_id === project.id && council.council_id === id));
+    const outcome = council.outcome;
+    const gaps = [
+      outcome.participation_complete === false && text("Participation incomplete", "Katılım eksik"),
+      outcome.coverage_complete === false && text("Coverage incomplete", "Kapsam eksik"),
+      outcome.decisions_complete === false && text("Decisions incomplete", "Kararlar eksik"),
+    ].filter(Boolean);
     const evidence = Object.entries(council.evidence.rounds);
     detail.replaceChildren(h("header", {class: "stack tight"},
       h("p", {class: "muted"}, project.name),
       h("h1", null, text("Project council", "Proje konsülü")),
-      pill(summary, council.complete ? "ok" : "warn"),
+      pill(councilResult(council), councilActive(council) ? "info" : council.complete ? "ok" : "warn"),
+      h("p", {class: "muted wrap"}, councilStatus(council)),
+      !councilActive(council) && gaps.length > 0 && h("p", {class: "muted wrap"}, gaps.join(" · ")),
+      pending.size > 0 && pill(text("Pending decisions", "Bekleyen kararlar") + " · " + pending.size, "warn"),
       council.brief && h("p", {class: "wrap"}, council.brief),
       decisionRows.length > 0 && h("p", null,
         text(`${resolved}/${decisionRows.length} findings decided`, `${resolved}/${decisionRows.length} bulgu karara bağlandı`),
@@ -121,7 +161,7 @@ export async function openCouncil(ctx, project, id, container, current) {
           [finding.location, finding.severity, finding.target, finding.decision_issue].some(Boolean) &&
             h("p", {class: "muted wrap"}, [finding.location, finding.severity, finding.target, finding.decision_issue].filter(Boolean).join(" · ")),
           finding.rationale && h("p", {class: "wrap"}, finding.rationale),
-          canResolve && finding.disposition === "unresolved" && finding.delivered === true && h("div", {class: "row"},
+          pending.has(key) && h("div", {class: "row"},
             button(text("Resolve finding", "Bulguyu karara bağla"), () => change(council, key, finding, false)),
             Array.isArray(finding.span) && button(text("Split finding", "Bulguyu böl"), () => change(council, key, finding, true))))),
       council.decisions.history.length > 0 && h("details", {class: "card"},

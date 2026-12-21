@@ -1,7 +1,8 @@
 import {get, post, remove} from "../api.js";
 import {button, empty, errorBox, field, h, pill, primary, promptCounter, run, showDialog, showError} from "../dom.js";
 import {dateLabel, locale, reasonLabel, t} from "../i18n.js";
-import {jobGroup, store} from "../store.js";
+import {activeProjectSubmissions, jobGroup, markProjectSubmission, projectSubmissionUnconfirmed,
+  projectSubmissionWasRefused, store} from "../store.js";
 import {agentLink} from "../router.js";
 import {agentLabel, agentReason} from "./agents.js";
 
@@ -13,7 +14,6 @@ const pathFor = id => "/api/projects/" + encodeURIComponent(id);
 const labels = {
   task: ["Task", "Görev"], event: ["Event", "Olay"], attempt: ["Attempt", "Deneme"], checkpoint: ["Checkpoint", "Kontrol noktası"],
 };
-
 export function chooseFolder(onChoose, initial = "") {
   let parent = initial;
   let loading = false;
@@ -645,6 +645,7 @@ export function mountProjects(ctx) {
     active = false;
     restoreDraft(store.projectId);
     resetRunOptions();
+    syncUncertain();
     void refresh();
   }});
   const add = primary(t("addProject"), () => addProject(ctx, projects.length > 0));
@@ -658,6 +659,14 @@ export function mountProjects(ctx) {
   const scope = h("select", {onchange: () => { warning.hidden = scope.value === "read_only"; }},
     h("option", {value: "read_only"}, t("readOnly")), h("option", {value: "workspace_write"}, t("write")));
   const warning = h("p", {class: "pill warn", hidden: true}, t("writeHint"));
+  const queueLink = h("a", {href: "#/jobs"}, t("navJobs"));
+  const uncertain = h("div", {class: "stack tight", hidden: true},
+    h("p", {class: "warn"}, t("projectSubmissionUncertain")),
+    h("div", {class: "row"}, queueLink, button(t("projectSubmissionRecover"), () => {
+      const project = store.projectId;
+      if (!activeProjectSubmissions.has(project)) markProjectSubmission(project, false);
+      syncUncertain();
+    })));
   const draftKey = project => "project:" + project;
   const prompt = h("textarea", {required: true, oninput: () => {
     store.drafts.set(draftKey(draftProject), prompt.value);
@@ -683,23 +692,46 @@ export function mountProjects(ctx) {
   const options = () => Object.fromEntries(Object.entries({model: model.value.trim(), effort: effort.value.trim()})
     .filter(([, value]) => value));
   const submit = primary(t("assign"), null, {type: "submit"});
+  let projectWritable = false;
+  function syncUncertain() {
+    const project = store.projectId;
+    const pending = projectSubmissionUnconfirmed(project);
+    const busy = activeProjectSubmissions.has(project);
+    uncertain.hidden = !pending || busy;
+    queueLink.href = "#/jobs?" + new URLSearchParams({project});
+    submit.disabled = !projectWritable || pending || busy;
+  }
   const form = h("form", {class: "card", hidden: true, onsubmit: event => {
     event.preventDefault();
     const text = prompt.value.trim();
     const project = store.projectId;
-    if (!text || !project || !prompt.checkValidity()) return;
+    if (submit.disabled || !text || !project || !prompt.checkValidity()) return;
+    const body = {project_id: project, prompt: text, scope: scope.value,
+      ...(provider.value && {provider: provider.value}), ...(priority.value !== "normal" && {priority: priority.value}),
+      ...options()};
     void run(submit, error, async () => {
-      await post("/api/jobs", {project_id: project, prompt: text, scope: scope.value,
-        ...(provider.value && {provider: provider.value}), ...(priority.value !== "normal" && {priority: priority.value}),
-        ...options()});
+      activeProjectSubmissions.add(project);
+      markProjectSubmission(project, true);
+      try {
+        const receipt = await post("/api/jobs", body);
+        if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
+        markProjectSubmission(project, false);
+      } catch (problem) {
+        if (projectSubmissionWasRefused(problem)) markProjectSubmission(project, false);
+        throw problem;
+      } finally {
+        activeProjectSubmissions.delete(project);
+        if (draftProject === project) resetRunOptions();
+      }
+      if (ctx.sessionSignal.aborted) return;
       if (store.drafts.get(draftKey(project))?.trim() === text) {
         store.drafts.delete(draftKey(project));
         if (draftProject === project) restoreDraft(project);
       }
       ctx.toast(t("queued"));
       await refresh();
-    });
-  }}, field(t("assignment"), prompt), counter, field(t("scope"), scope), warning,
+    }).finally(syncUncertain);
+  }}, field(t("assignment"), prompt), counter, field(t("scope"), scope), warning, uncertain,
   h("details", null, h("summary", null, t("runOptions")), h("div", {class: "stack tight"},
     field(t("selectedProvider"), provider), field(t("adapterField_model"), model),
     field(t("runEffort"), effort), field(t("runPriority"), priority))),
@@ -708,6 +740,7 @@ export function mountProjects(ctx) {
       mode: scope.value === "workspace_write" ? "team" : "solo", scope: scope.value, prompt: prompt.value, ...options(),
     }),
     data => routingResult(ctx, data)))));
+  syncUncertain();
   const selection = field(t("project"), select);
   const tools = h("div", {class: "row"});
   const advanced = h("details", null, h("summary", null, t("advanced")), tools);
@@ -744,7 +777,8 @@ export function mountProjects(ctx) {
       select.value = project;
       selection.hidden = tabs.hidden = !project;
       form.hidden = !project || view !== "jobs";
-      submit.disabled = currentProject?.writable === false;
+      projectWritable = Boolean(currentProject && currentProject.writable !== false);
+      syncUncertain();
       if (selectedProject !== JSON.stringify([currentProject, view])) {
         selectedProject = JSON.stringify([currentProject, view]);
         tools.replaceChildren(...(currentProject ? [

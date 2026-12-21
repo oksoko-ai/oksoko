@@ -104,10 +104,14 @@ Run this block in a dedicated shell to keep its state override scoped to verific
 | Originating client | Manual personal Skill destination | Optional local MCP registration |
 |---|---|---|
 | Claude Code | `~/.claude/skills/oksoko/SKILL.md` | Generated JSON for the selected user or local entry in `~/.claude.json`, or approved project scope in `.mcp.json`. |
-| Codex | `~/.agents/skills/oksoko/SKILL.md` | Generated TOML for the intended Codex profile, normally `~/.codex/config.toml`. Check the actual destination if using the Panel Skill preview. |
+| Codex | `~/.codex/skills/oksoko/SKILL.md` is the Panel destination and was discovered by Codex 0.179.0. For a manual install, verify the intended client discovers the selected location, including `~/.agents/skills/oksoko/SKILL.md` if used. | Generated TOML for the intended Codex profile, normally `~/.codex/config.toml`. |
 | Antigravity | `~/.gemini/config/skills/oksoko/SKILL.md` | Use the generated stdio entry and the installed client's supported registration surface. Where available, check `agy mcp add --help` before registering in the intended profile. An ACP host can supply the generated entry during session creation. |
 
 Use one Skill location for the intended client. If the panel's proposed destination differs from the intended native scope, confirm which location that installed client actually discovers before applying. Keep personal skills outside Oksoko-managed project copies. Check the installed client for support and mark unsupported steps `BLOCKED`. [Skill destinations and tools](docs/USAGE.md#add-the-oksoko-skill-to-an-originating-client)
+
+The Panel targets the user's default home integrations. For a named client profile, generate the MCP preview with the CLI and review the actual native profile destination separately. [Client integrations and named profiles](docs/INSTALLATION.md#client-integrations-and-named-profiles)
+
+For a noninteractive Codex session, obtain tool approval before launch. Enable only the shell actions or MCP tools approved for the selected project and scope. If the session's sandbox or tool permissions block an approved action, record it as `BLOCKED` and continue with the permitted checks.
 
 **Optional MCP.** Obtain approval for the exact client, native scope and registered project. Use the Panel preview or run `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` using the intended Oksoko state. Preserve the generated absolute command, arguments and environment, including a resolved `OKSOKO_HOME` when present. Confirm the canonical project path and read-only mode before applying. In the selected client, use tool discovery and project-scoped status to verify the same binding. Use the supported preview/remove path for a new entry. If you replaced an existing entry, privately back up and restore its approved prior values if rollback is needed. If an unrelated change intervened, merge only the Oksoko entry or stop.
 

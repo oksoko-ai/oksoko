@@ -12,6 +12,12 @@ from oksoko.models import TaskStatus
 STATIC = Path(__file__).resolve().parents[1] / "src/oksoko/ui/static"
 BROWSER = r"""
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+
+Object.defineProperty(crypto.subtle, "digest", {value: async (algorithm, bytes) => {
+  assert.equal(algorithm, "SHA-256");
+  return Uint8Array.from(createHash("sha256").update(bytes).digest()).buffer;
+}});
 
 class Element {
   constructor(tag, text = "") {
@@ -120,7 +126,8 @@ const app = root.firstChild;
 const dialogs = root.children[1];
 const storage = new Map();
 const local = new Map();
-const adapter = values => ({getItem: key => values.get(key), setItem: (key, value) => values.set(key, value)});
+const adapter = values => ({getItem: key => values.get(key), setItem: (key, value) => values.set(key, value),
+  removeItem: key => values.delete(key)});
 const document = Object.assign(new EventTarget(), {
   documentElement: new Element("html"),
   createElement: tag => new Element(tag),
@@ -604,6 +611,65 @@ await flush();
 click(app, t("lock"));
 await flush();
 assert.deepEqual(JSON.parse(storage.get("oksoko.drafts")), []);
+process.exit(0);
+""")
+
+    def test_relock_clears_prompt_but_reuses_the_unconfirmed_request_id(self):
+        self.browser(r"""
+location.hash = "#/chat?id=existing";
+const chat = {id: "existing", title: "Fixture", messages: []};
+const dispatched = new Set();
+const keys = [];
+let first = true;
+globalThis.fetch = async (path, options) => {
+  if (path === "/api/auth/session" || path === "/api/access/pair") return json({csrf_token: "fixture"});
+  if (path === "/api/ui/preferences") return json({lang: "tr", mode: "simple"});
+  if (path === "/api/projects") return json({projects: []});
+  if (path === "/api/agents/status") return json({agents: []});
+  if (path === "/api/setup/status") return json({ready: true});
+  if (path === "/api/telegram/status") return json({configured: false});
+  if (path === "/api/settings/runtime") return json({auto_failover: false});
+  if (path === "/api/work") return json({jobs: []});
+  if (path === "/api/chats") return json({chats: [chat]});
+  if (path === "/api/chats/existing") return json({chat});
+  if (path === "/api/chats/existing/messages") {
+    const {request_id} = JSON.parse(options.body);
+    keys.push(request_id);
+    dispatched.add(request_id);
+    if (first) {
+      first = false;
+      return json({error: "Kilitli"}, 401);
+    }
+    return json({chat});
+  }
+  assert.fail(path);
+};
+async function send() {
+  const editor = app.querySelector("textarea");
+  editor.value = "Disposable prompt before relock";
+  editor.fire("input");
+  app.querySelector("form").fire("submit");
+  for (let count = 0; count < 20; count++) await flush();
+}
+await import("./js/app.js");
+await flush();
+await send();
+assert.equal(keys.length, 1);
+assert.equal(app.querySelector("textarea"), undefined);
+assert.deepEqual(JSON.parse(storage.get("oksoko.pendingMessages")), []);
+assert.deepEqual(JSON.parse(storage.get("oksoko.drafts")), []);
+assert.ok(!(storage.get("oksoko.chatReceipts") || "").includes("Disposable prompt"));
+app.querySelector("input").value = "ABCD-1234";
+app.querySelector("form").fire("submit");
+await flush();
+location.hash = "#/chat?id=existing";
+window.dispatchEvent(new Event("hashchange"));
+await flush();
+await send();
+assert.equal(keys.length, 2);
+assert.equal(keys[0], keys[1]);
+assert.equal(dispatched.size, 1);
+assert.deepEqual(JSON.parse(storage.get("oksoko.chatReceipts")), []);
 process.exit(0);
 """)
 

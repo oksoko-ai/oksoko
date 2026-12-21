@@ -49,9 +49,38 @@ your login session and restarts it after a failure. The panel listens on
 `127.0.0.1:8765`. When the user service is unavailable, the launcher serves the
 panel locally. Keep the installer window open if it is serving that panel.
 
+Reinstalling the Linux Panel reuses its saved `OKSOKO_HOME` and XDG path
+overrides when those variables are absent from the installer shell. Use an
+absolute path to replace a saved override. When `OKSOKO_HOME` is pinned, it
+takes precedence over XDG for the Oksoko store. To change `XDG_CONFIG_HOME` for an
+existing service, first uninstall the old registration using its original
+XDG settings. For a custom unit the user manager cannot locate, rerun
+with the original `XDG_CONFIG_HOME`. When the menu falls back to serving the
+Panel in the foreground, it uses the launch environment. To serve a custom
+store without the service, launch `oksoko web --open` with the intended state
+variables.
+
 During Setup, you can review additional providers, including whether Oksoko
 found the CLI or only the Antigravity desktop app. You can skip the optional
 providers and start with the provider you have already verified.
+
+## Client integrations and named profiles
+
+**Settings → Integrations** previews changes in the Panel user's default
+client locations.
+
+| Client | Skill directory | MCP configuration |
+|---|---|---|
+| Claude Code | `~/.claude/skills/oksoko/` | `~/.claude.json` |
+| Codex | `~/.codex/skills/oksoko/` | `~/.codex/config.toml` |
+| Antigravity | `~/.gemini/config/skills/oksoko/` | `~/.gemini/config/mcp_config.json` |
+
+Codex 0.179.0 discovered the Skill in the Panel location. For a named client
+profile, resolve the native profile's actual configuration and Skill
+directories. Run `oksoko --project "$PROJECT" --json integrate --dry-run`
+with the intended Oksoko state, then review the generated read-only MCP entry
+and register it in the selected profile after approval. The CLI emits the
+snippet for you to apply, and its output labels show default locations.
 
 ## Double-click install on macOS
 

@@ -3218,6 +3218,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if exc.status == 429 and str(exc) == "error.pair_limited":
                 self._retry_after = PAIR_TTL
             status, payload = exc.status, {"error": translate(lang, str(exc), **exc.values)}
+            if str(exc) == "error.queue_full":
+                payload["code"] = "error.queue_full"
         except PanelRouteError as exc:
             status, payload = exc.status, {"error": translate(lang, exc.key), "code": exc.code}
             if exc.detail:

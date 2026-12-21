@@ -764,7 +764,6 @@ class OksokoMCPServer:
                 priority=TaskPriority(str(args.get("priority", "normal"))),
                 request_cancel_event=pending.canceled if pending else None,
             )
-            self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
             result["task_evidence"] = self._project_evidence(result["task_id"])
             return result
 

@@ -111,21 +111,145 @@ if [ -e "${TARGET}" ] || [ -L "${TARGET}" ]; then
   fi
 fi
 
-# Create OS-appropriate directories via PlatformAdapter using isolated Python (-I)
-"${PYTHON_BIN}" -I -B -c '
+SYSTEMD=0
+if [ "${LINUX_PANEL}" -eq 1 ] && command -v systemctl >/dev/null &&
+    systemctl --user show-environment >/dev/null 2>&1; then
+  SYSTEMD=1
+fi
+
+# Check the Panel entries and resolve the effective state before replacing the wrapper.
+"${PYTHON_BIN}" -I -B - "${REPO_ROOT}/src" "${TARGET}" "${LINUX_PANEL}" "${SYSTEMD}" <<'PY_INSTALL'
+import os
+import re
+import subprocess
 import sys
-sys.path.insert(0, sys.argv[1])
+import tempfile
+from pathlib import Path
+
+source, wrapper, linux_panel, systemd = sys.argv[1:]
+sys.path.insert(0, source)
 from oksoko.config import resolve_paths
 from oksoko.state_ownership import preflight
+
+marker = "# OKSOKO-MANAGED-PANEL\n"
+state_keys = ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+
+
+def read_entry(path):
+    if path.is_symlink() or (path.exists() and
+            (not path.is_file() or path.stat().st_uid != os.getuid())):
+        raise ValueError(f"Refusing to replace an existing non-Oksoko entry at {path}")
+    try:
+        content = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    if not content.startswith(marker):
+        raise ValueError(f"Refusing to replace an existing non-Oksoko entry at {path}")
+    return content
+
+
+def write_entry(path, previous, content):
+    content = marker + content
+    if previous == content:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        pending = Path(file.name)
+        try:
+            file.write(content)
+            file.close()
+            if read_entry(path) != previous:
+                raise ValueError(f"Panel entry changed during installation at {path}")
+            pending.replace(path)
+        finally:
+            pending.unlink(missing_ok=True)
+
+
+def pinned_state(content, unit):
+    # Decode the Environment lines written by the legacy installer as well as this one.
+    values = {}
+    unescape = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "%": "%"}
+    for line in (content or "").split("\n"):
+        match = re.fullmatch(r'Environment="(\w+)=(.*)"', line)
+        if not match or match[1] not in state_keys:
+            continue
+        key, value = match.groups()
+        if key in values or not re.fullmatch(r'(?:[^\\%"\r]|\\[\\"nr]|%%)*', value):
+            raise ValueError(f"Invalid pinned state in {unit}")
+        values[key] = re.sub(r"\\(.)|(%)%", lambda match: unescape[match[1] or match[2]], value)
+    return {key: value for key, value in values.items() if Path(value).is_absolute()}
+
+
+def panel_entries():
+    home = Path.home()
+    relative_unit = Path("systemd/user/oksoko-panel.service")
+    explicit = {key: value for key in state_keys
+                if Path(value := os.environ.get(key, "")).is_absolute()}
+    default_unit = home / ".config" / relative_unit
+    unit = Path(explicit.get("XDG_CONFIG_HOME", home / ".config")) / relative_unit
+    candidates = dict.fromkeys((unit, default_unit))
+    entries = {path: content for path in candidates if (content := read_entry(path)) is not None}
+    if not entries and Path(wrapper).exists() and systemd == "1":
+        # The original XDG_CONFIG_HOME may exist only in the user manager's unit path.
+        result = subprocess.run(
+            ["systemctl", "--user", "show", "--property=FragmentPath", "--value", relative_unit.name],
+            capture_output=True, text=True, check=False,
+        )
+        if result.returncode == 0 and (fragment := result.stdout.rstrip("\n")):
+            registered = Path(fragment)
+            if (not registered.is_absolute() or tuple(registered.parts[-3:]) != relative_unit.parts
+                    or (content := read_entry(registered)) is None):
+                raise ValueError("Could not verify the registered Oksoko Panel unit")
+            entries[registered] = content
+    if len(entries) > 1:
+        raise ValueError("Conflicting Oksoko Panel units: " + ", ".join(map(str, entries)))
+    if entries:
+        previous_unit, previous = next(iter(entries.items()))
+        if "XDG_CONFIG_HOME" in explicit and previous_unit.resolve() != unit.resolve():
+            raise ValueError(f"Oksoko Panel is already installed at {previous_unit}; "
+                             "remove that registration before changing XDG_CONFIG_HOME")
+        unit = previous_unit
+    else:
+        previous = None
+
+    state = pinned_state(previous, unit)
+    state.update(explicit)
+    os.environ.update(state)
+    desktop = Path(state.get("XDG_DATA_HOME", home / ".local/share")) / "applications/oksoko.desktop"
+    return unit, previous, desktop, read_entry(desktop), state
+
+
 try:
+    if linux_panel == "1":
+        unit, previous, desktop, previous_desktop, state = panel_entries()
     paths = resolve_paths()
     paths.ensure_all()
     for root in preflight(paths):
         if root.classification == "mixed" or root.foreign_count:
             print(f"Oksoko state retains mixed contents at {root.path}", file=sys.stderr)
+
+    if linux_panel == "1":
+        # Keep the same web open entry point used by the double-click installer.
+        command = r'Exec=/bin/sh -c "exec \\"\\$HOME/.local/bin/oksoko\\" web open"'
+        if systemd == "1" or previous is not None:
+            home = Path.home()
+            bin_dirs = [str(home / ".local/bin"), str(home / "bin")]
+            bin_dirs.extend(path for path in os.get_exec_path() if os.path.isabs(path))
+            environment = {"PATH": os.pathsep.join(dict.fromkeys(bin_dirs)), **state}
+            unit_text = (
+                '[Unit]\nDescription=Oksoko Local Panel\n\n[Service]\n'
+                'ExecStart="%h/.local/bin/oksoko" web --port 8765\n'
+                'WorkingDirectory=%h\nRestart=on-failure\nRestartSec=2\n'
+            )
+            for key, value in environment.items():
+                value = value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r')
+                unit_text += f'Environment="{key}={value.replace("%", "%%")}"\n'
+            write_entry(unit, previous, unit_text + '\n[Install]\nWantedBy=default.target\n')
+        write_entry(desktop, previous_desktop, '[Desktop Entry]\nType=Application\nName=Oksoko\n'
+                    f'{command}\nTerminal=false\nCategories=Utility;\n')
 except (OSError, ValueError) as exc:
     raise SystemExit(f"Oksoko install refused: {exc}")
-' "${REPO_ROOT}/src"
+PY_INSTALL
 
 mkdir -p "${BIN_DIR}"
 TMP_FILE="$(mktemp "${BIN_DIR}/.oksoko.XXXXXX")"
@@ -164,74 +288,12 @@ if [ "${LINUX_PANEL}" -eq 0 ]; then
   printf 'Verify with "%s" --version and "%s" paths.\n' "${TARGET}" "${TARGET}"
 fi
 
-if [ "${LINUX_PANEL}" -eq 1 ]; then
-  CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
-  DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
-  [[ "${CONFIG_HOME}" = /* ]] || CONFIG_HOME="${HOME}/.config"
-  [[ "${DATA_HOME}" = /* ]] || DATA_HOME="${HOME}/.local/share"
-  UNIT="${CONFIG_HOME}/systemd/user/oksoko-panel.service"
-  DESKTOP="${DATA_HOME}/applications/oksoko.desktop"
-  SYSTEMD=0
-  if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then
-    SYSTEMD=1
-  fi
-  "${PYTHON_BIN}" -I -B - "${DESKTOP}" "${UNIT}" "${SYSTEMD}" <<'PY_LINUX'
-import os
-import sys
-import tempfile
-from pathlib import Path
-
-desktop, unit, systemd = sys.argv[1:]
-marker = "# OKSOKO-MANAGED-PANEL\n"
-
-
-def write_entry(path, content):
-    path = Path(path)
-    if path.is_symlink() or (path.exists() and (
-        not path.is_file() or not path.read_text(encoding="utf-8").startswith(marker)
-    )):
-        raise SystemExit(f"Refusing to replace an existing non-Oksoko entry at {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-        pending = Path(file.name)
-        try:
-            file.write(marker + content)
-            file.close()
-            pending.replace(path)
-        finally:
-            pending.unlink(missing_ok=True)
-
-
-# Expand HOME in a fixed, quoted command so desktop field codes cannot reinterpret it.
-command = r'Exec=/bin/sh -c "exec \\"\\$HOME/.local/bin/oksoko\\" web open"'
-write_entry(desktop, '[Desktop Entry]\nType=Application\nName=Oksoko\n'
-            f'{command}\nTerminal=false\nCategories=Utility;\n')
-
-if systemd == "1":
-    # A graphical login's manager may have a shorter PATH than the installer.
-    bin_dirs = [str(Path.home() / ".local/bin"), str(Path.home() / "bin")]
-    bin_dirs.extend(path for path in os.get_exec_path() if os.path.isabs(path))
-    environment = {"PATH": os.pathsep.join(dict.fromkeys(bin_dirs))}
-    for key in ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
-        if value := os.environ.get(key):
-            environment[key] = value
-    unit_text = (
-        '[Unit]\nDescription=Oksoko Local Panel\n\n[Service]\n'
-        'ExecStart="%h/.local/bin/oksoko" web --port 8765\n'
-        'WorkingDirectory=%h\nRestart=on-failure\nRestartSec=2\n'
-    )
-    for key, value in environment.items():
-        value = value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r')
-        unit_text += f'Environment="{key}={value.replace("%", "%%")}"\n'
-    write_entry(unit, unit_text + '\n[Install]\nWantedBy=default.target\n')
-PY_LINUX
-  if [ "${SYSTEMD}" -eq 1 ]; then
-    if systemctl --user daemon-reload && systemctl --user enable oksoko-panel.service; then
-      systemctl --user restart oksoko-panel.service ||
-        echo 'Could not restart the Oksoko background panel. Trying to open it now.' >&2
-    else
-      echo 'Could not register the Oksoko background panel. Trying to open the local panel now.' >&2
-    fi
+if [ "${SYSTEMD}" -eq 1 ]; then
+  if systemctl --user daemon-reload && systemctl --user enable oksoko-panel.service; then
+    systemctl --user restart oksoko-panel.service ||
+      echo 'Could not restart the Oksoko background panel. Trying to open it now.' >&2
+  else
+    echo 'Could not register the Oksoko background panel. Trying to open the local panel now.' >&2
   fi
 fi
 

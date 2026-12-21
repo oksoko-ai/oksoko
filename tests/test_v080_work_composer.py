@@ -125,6 +125,7 @@ await flush();
 edit("Joint response");
 mode("joint");
 submit();
+await flush();
 const [workPath, {request_id: workId, ...work}] = posts.at(-1);
 assert.equal(workPath, "/api/chats/beta-chat/work");
 assert.match(workId, /^[0-9a-f]{32}$/);
@@ -132,6 +133,34 @@ assert.deepEqual(work, {workspace_id: "beta", mode: "council", text: "Joint resp
 respond(json({job: {id: "joint", chat_id: "beta-chat", mode: "council", status: "queued"}}, 202));
 await flush();
 assert.equal(editor().value, "");
+""")
+
+    def test_project_queue_full_allows_reviewed_retry_but_gateway_response_stays_held(self):
+        self.browser(r"""
+const view = mountChat(context);
+await view.refresh({});
+choose("alpha");
+mode("inspect");
+edit("Inspect fixture");
+submit();
+assert.equal(posts.length, 1);
+respond(json({error: "Queue full", code: "error.queue_full"}, 503));
+await flush();
+assert.equal(editor().value, "Inspect fixture");
+assert.equal(stage.querySelector(".work-project-notice").hidden, true);
+submit();
+assert.equal(posts.length, 2);
+respond(json({error: "Gateway unavailable"}, 503));
+await flush();
+assert.equal(editor().value, "Inspect fixture");
+assert.equal(stage.querySelector(".work-project-notice").hidden, false);
+submit();
+assert.equal(posts.length, 2);
+click(stage.querySelector(".work-project-notice"), t("projectSubmissionRecover"));
+submit();
+assert.equal(posts.length, 3);
+respond(json({id: "read", status: "queued"}, 202));
+await flush();
 """)
 
     def test_target_change_invalidates_pending_attachment_read(self):

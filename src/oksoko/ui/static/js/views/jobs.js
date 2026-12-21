@@ -4,7 +4,7 @@ import {dateLabel, locale, t} from "../i18n.js";
 import {routeParam} from "../router.js";
 import {jobGroup} from "../store.js";
 import {openWorkDetails} from "./chat.js";
-import {openCouncil} from "./councils.js";
+import {councilActive, councilResult, councilStatus, currentSynthesis, openCouncil, pendingFindings} from "./councils.js";
 import {deliverable, jobCard} from "./projects.js";
 
 const pathFor = project => "/api/projects/" + encodeURIComponent(project);
@@ -42,21 +42,23 @@ function projectRows(project, sources) {
   const tasks = sources.tasks?.jobs ?? [];
   const deliveries = sources.deliverables?.deliverables ?? [];
   const councils = sources.councils?.councils ?? [];
-  const writable = sources.tasks?.writable === true && project.writable !== false;
+  const writable = sources.tasks?.writable === true && project.writable === true;
   const desc = {project, projectId: project.id, writable};
   return [
     ...tasks.map(task => ({...desc, type: "task", id: task.id, title: task.title, status: task.status,
       updated: task.updated_at, group: jobGroup(task) === "failed" ? "done" : jobGroup(task),
       provider: task.provider, data: task})),
     ...deliveries.map(item => {
-      const decision = writable && item.verified && item.applied === false && item.file_count > 0;
+      const decision = writable && item.verified === true && item.applied === false && item.file_count > 0;
       return {...desc, type: "deliverable", id: item.task_id, title: item.title || t("deliverable"),
         status: item.applied ? "applied" : item.verified ? "verified" : "unverified", group: decision ? "decision" : "done",
         data: item};
     }),
-    ...councils.map(item => ({...desc, type: "council", id: item.council_id, title: labels.council(),
-      status: item.complete ? "completed" : item.status === "running" ? "running" : "needs_review",
-      group: item.status === "running" ? "active" : "done", data: item})),
+    ...councils.map(item => {
+      const decisions = pendingFindings(item, writable).length;
+      return {...desc, type: "council", id: item.council_id, title: labels.council(), status: item.status,
+        group: councilActive(item) ? "active" : decisions ? "decision" : "done", decisions, data: item};
+    }),
   ];
 }
 
@@ -118,8 +120,7 @@ export function mountJobs(ctx) {
     const url = "#/jobs?" + new URLSearchParams({type: row.type, ...(row.projectId && {project: row.projectId}), id: row.id});
     const projectName = row.project?.name || (row.projectId || row.data.folder ? text("Project information unavailable", "Proje bilgisi yok")
       : text("No project", "Projesiz"));
-    const badge = row.type === "council" && !row.data.complete && row.group !== "active"
-      ? text("Partial result", "Kısmi sonuç") : t(row.status || "unknown");
+    const badge = row.type === "council" ? councilResult(row.data) : t(row.status || "unknown");
     return h("article", {class: "card jobs-row"},
       h("div", {class: "row between"}, h("a", {href: url, class: "job-title", title: row.title, onclick: () => {
         savedScroll = window.scrollY;
@@ -130,7 +131,8 @@ export function mountJobs(ctx) {
         savedListQuery = filters.toString();
         triggerRecord = url;
       }}, row.title || row.id), pill(badge, row.group === "decision" ? "warn" : row.group === "active" ? "info" : "neutral")),
-      h("p", {class: "muted wrap"}, [projectName, labels[row.type](), row.provider, row.updated && dateLabel(row.updated)]
+      h("p", {class: "muted wrap"}, [projectName, labels[row.type](), row.type === "council" && councilStatus(row.data),
+        row.provider, row.updated && dateLabel(row.updated)]
         .filter(Boolean).join(" · ")));
   }
 
@@ -142,7 +144,7 @@ export function mountJobs(ctx) {
     const unique = new Map(rows.map(row => [JSON.stringify([row.type, row.projectId, row.id]), row]));
     rows = [...unique.values()].sort((a, b) => (b.updated || "").localeCompare(a.updated || ""));
     ctx.setProjectJobSummary?.({
-      decisions: projectItems.filter(row => row.group === "decision").length,
+      decisions: projectItems.filter(row => row.group === "decision").reduce((count, row) => count + (row.decisions || 1), 0),
       running: projectItems.filter(row => row.group === "active").length,
     });
     const filter = search.value.trim().toLocaleLowerCase(locale.lang);
@@ -159,6 +161,8 @@ export function mountJobs(ctx) {
         `${unique.size} kayıt yüklendi · ${scanned.size}/${projects.size} proje`),
       !cachedWork && text("Conversation work unavailable", "Sohbet işleri yüklenemedi"),
       gap && text(`${gap} project sources incomplete`, `${gap} proje kaynağı eksik`),
+      [...scanned.values()].some(entry => entry.partialDecisions)
+        && text("Some decision details were not loaded", "Bazı karar ayrıntıları yüklenmedi"),
       (limited || cachedWork?.length >= 100 || scanned.size < projects.size)
         && text("Showing part of the history", "Geçmişin bir bölümü gösteriliyor"),
     ].filter(Boolean).join(" · ");
@@ -172,6 +176,11 @@ export function mountJobs(ctx) {
   }
 
   async function scan() {
+    // A previous scan cannot attest to current project access or open findings.
+    for (const entry of scanned.values()) {
+      entry.item = {...entry.item, writable: false};
+    }
+    render();
     const payload = await get("/api/projects");
     if (ctx.signal.aborted) return;
     projects = new Map(payload.projects.map(item => [item.id, item]));
@@ -191,7 +200,25 @@ export function mountJobs(ctx) {
         if (ctx.signal.aborted) return;
         const sources = Object.fromEntries(responses.flatMap((result, n) => result.status === "fulfilled"
           ? [[["tasks", "deliverables", "councils"][n], result.value]] : []));
-        scanned.set(item.id, {item, sources, failures: responses.some(result => result.status === "rejected")});
+        const entry = {item, sources, failures: responses.some(result => result.status === "rejected")};
+        scanned.set(item.id, entry);
+        render();
+        // A council brief can include unresolved findings without delivered evidence.
+        if (item.writable !== true || sources.tasks?.writable !== true) continue;
+        const pending = (sources.councils?.councils ?? [])
+          .filter(brief => currentSynthesis(brief) && brief.unresolved_count > 0);
+        entry.partialDecisions = pending.length > 3;
+        for (const brief of pending.slice(0, 3)) {
+          if (ctx.signal.aborted) return;
+          try {
+            const latest = await get(base + "/councils/" + encodeURIComponent(brief.council_id));
+            if (latest.project_id === item.id && latest.council_id === brief.council_id) {
+              Object.assign(brief, latest);
+            } else entry.failures = true;
+          } catch {
+            entry.failures = true;
+          }
+        }
         render();
       }
     }));
@@ -236,6 +263,7 @@ export function mountJobs(ctx) {
       void refresh();
       return false;
     }
+    if (type === "council") loadAt = 0;
     content.hidden = true;
     detail.hidden = false;
     const back = h("a", {class: "button", href: "#/jobs" + (savedListQuery ? "?" + savedListQuery : "")}, t("navJobs"));

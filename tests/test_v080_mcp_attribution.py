@@ -99,6 +99,25 @@ class MCPAttributionTests(unittest.TestCase):
         self.assertEqual(row["account_quota_observations"][0]["windows"][0]["remaining_pct"], 62)
         self.assertNotIn("omit-me", json.dumps(row))
 
+    def test_completed_delegation_survives_lease_release_but_retry_is_denied(self):
+        server = self.client(read_only=False)
+        session = self.call(server, "register_session", provider="claude", **self.path)
+        request = dict(self.path, session_id=session["session_id"], fencing_token=session["fencing_token"],
+                       description="Review README", provider="codex", idempotency_key="review")
+        delegate = self.engine.delegate_subtask
+
+        def release_after_completion(**kwargs):
+            result = delegate(**kwargs)
+            self.engine.store.release_session(session["session_id"])
+            return result
+
+        with patch.object(self.engine, "delegate_subtask", side_effect=release_after_completion):
+            result = self.call(server, "delegate_worker", **request)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["task_evidence"]["task_id"], result["task_id"])
+        self.call(server, "delegate_worker", denied=True, **request)
+        self.assertEqual(len(self.worker.calls), 1)
+
     def test_owner_receipt_and_dispatch_preview(self):
         flags = ["--external-worker", "codex", "--external-owner-key-file",
                  str(self.project.parent / "unused.key"), "--external-dispatch"]
@@ -122,7 +141,17 @@ class MCPAttributionTests(unittest.TestCase):
         self.assertEqual(self.worker.calls, [])
         result = self.call(owner, "external_job_start", **start)
         receipt = self.call(reader, "external_job_receipt", job_id=job["job_id"])
-        self.assertEqual(result, receipt)
+        for response in (result, receipt):
+            self.assertEqual(response["job_id"], job["job_id"])
+            self.assertEqual(response["worker_profile"], "codex")
+        self.assertEqual(result["status"], "starting")
+        self.assertNotIn("task_id", result)
+        self.assertIsNone(result["task_evidence"])
+        self.assertNotIn("result", result)
+        self.assertEqual(receipt["status"], "succeeded")
+        self.assertEqual(receipt["authorized_launches"], 1)
+        self.assertEqual(receipt["task_evidence"]["status"], "succeeded")
+        self.assertEqual(receipt["task_evidence"]["acknowledged_launches"], 1)
         self.assertEqual(receipt["task_id"], receipt["task_evidence"]["task_id"])
         self.assertEqual(receipt["task_evidence"]["attempt_count"], 1)
         self.assertEqual(self.call(reader, "status", **self.path)["tasks"], [])

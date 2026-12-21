@@ -3,7 +3,8 @@ import {button, copper, empty, errorBox, field, h, pill, promptCounter, run, sho
 import {dateLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
 import {routeParam} from "../router.js";
-import {chatQuery, isActive, requestId, saveChatLocation, savePendingMessages, store} from "../store.js";
+import {activeProjectSubmissions, chatQuery, isActive, markProjectSubmission, projectSubmissionUnconfirmed,
+  projectSubmissionWasRefused, requestId, saveChatLocation, savePendingMessages, saveChatReceipts, store} from "../store.js";
 import {agentLabel, supportsAutomaticChat} from "./agents.js";
 import {chooseFolder} from "./projects.js";
 
@@ -34,36 +35,10 @@ const composerLabels = {
   noPaidFallback: ["Paid API fallback is off.", "Ücretli API’ye geçiş kapalı."],
   queued: ["Queued", "Sıraya alındı"],
   openJobs: ["Open Jobs", "İşleri aç"],
-  uncertainWrite: ["The write request may have been queued. Check Jobs before taking further action.",
-    "Yazma isteği sıraya alınmış olabilir. Başka işlem yapmadan önce İşler’i kontrol edin."],
 };
 const copy = key => composerLabels[key][locale.lang === "tr" ? 1 : 0];
 const inFlight = new Set();
-const unconfirmedWrites = new Set();
 const projectJobsLink = (project, id) => "#/jobs?" + new URLSearchParams({project, type: "task", ...(id && {id})});
-const projectFlightKey = project => "project-job:" + project;
-
-// A lost response cannot be reconciled by replaying POST /api/jobs. Persist only
-// the project lock, without the prompt or approval, across reloads in this tab.
-function writeUnconfirmed(project) {
-  try {
-    return unconfirmedWrites.has(project) || sessionStorage.getItem("oksoko.writeUnconfirmed." + project) === "1";
-  } catch {
-    return unconfirmedWrites.has(project);
-  }
-}
-
-function markWrite(project, pending) {
-  if (pending) unconfirmedWrites.add(project);
-  else unconfirmedWrites.delete(project);
-  try {
-    const key = "oksoko.writeUnconfirmed." + project;
-    if (pending) sessionStorage.setItem(key, "1");
-    else sessionStorage.removeItem(key);
-  } catch {
-    // The module-level lock still covers navigation if storage is unavailable.
-  }
-}
 const cancelable = new Set(["awaiting_approval", "scheduled", "queued", "running", "paused_quota"]);
 const textExtensions = [".txt", ".md", ".csv", ".json", ".log"];
 const imageTypes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"};
@@ -126,6 +101,11 @@ async function readAttachment(file) {
 
 function missedSchedule(job) {
   return job.status === "awaiting_approval" && Date.parse(job.run_at) <= Date.now();
+}
+
+async function requestFingerprint(payload) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function workSchedule(job) {
@@ -374,7 +354,6 @@ export function mountChat(ctx) {
   let threadRead = 0;
   let updateDetails;
   let assignmentDialog;
-  const jointRequests = new Map();
   let availability = "";
   let availabilityError;
   const availabilityText = h("p", {role: "status", class: "wrap"});
@@ -390,7 +369,7 @@ export function mountChat(ctx) {
   const projectAction = () => composerMode === "inspect" || composerMode === "write";
   const selectedProject = () => projects?.find(project => project.id === store.chatWorkspace);
   const isBusy = () => inFlight.has(draftKey())
-    || (projectAction() && inFlight.has(projectFlightKey(store.chatWorkspace)));
+    || (projectAction() && activeProjectSubmissions.has(store.chatWorkspace));
   const editor = h("textarea", {
     rows: "2",
     placeholder: t("chatPlaceholder"),
@@ -499,14 +478,17 @@ export function mountChat(ctx) {
     const missing = Boolean(store.chatWorkspace && !project);
     const writing = composerMode === "write";
     const busy = isBusy();
-    const uncertain = writing && project && !busy && writeUnconfirmed(project.id);
+    const uncertain = projectAction() && project && !busy && projectSubmissionUnconfirmed(project.id);
     const detail = missing ? (projects ? copy("unavailableProject") : t("loading"))
       : projectAction() && !project ? copy("chooseProject")
       : projectAction() && project?.writable === false ? copy("projectReadOnly")
-      : uncertain ? copy("uncertainWrite") : "";
+      : uncertain ? t("projectSubmissionUncertain") : "";
     projectNotice.hidden = !detail;
-    projectNotice.replaceChildren(h("span", null, detail), uncertain && [" ",
-      h("a", {href: projectJobsLink(project.id)}, copy("openJobs"))]);
+    projectNotice.replaceChildren(h("span", null, detail));
+    if (uncertain) {
+      projectNotice.append(" ", h("a", {href: projectJobsLink(project.id)}, copy("openJobs")), " ",
+        button(t("projectSubmissionRecover"), () => { markProjectSubmission(project.id, false); updateComposer(); }));
+    }
     projectOptions.hidden = !projectAction() || !project;
     writeHint.hidden = writeApprovalField.hidden = !writing || !project || project.writable === false || Boolean(uncertain);
     writeApproval.disabled = busy;
@@ -676,10 +658,10 @@ export function mountChat(ctx) {
     const project = selectedProject();
     const prompt = editor.value.trim();
     const writing = composerMode === "write";
-    const lock = projectFlightKey(project.id);
-    if (inFlight.has(lock) || (writing && (!writeApproval.checked || writeUnconfirmed(project.id)))) return;
-    inFlight.add(lock);
-    if (writing) markWrite(project.id, true);
+    if (activeProjectSubmissions.has(project.id) || projectSubmissionUnconfirmed(project.id)
+        || (writing && !writeApproval.checked)) return;
+    activeProjectSubmissions.add(project.id);
+    markProjectSubmission(project.id, true);
     feedback.hidden = true;
     showError(error, null);
     updateComposer();
@@ -691,7 +673,7 @@ export function mountChat(ctx) {
         ...(projectEffort.value.trim() && {effort: projectEffort.value.trim()}),
         ...(projectPriority.value && projectPriority.value !== "normal" && {priority: projectPriority.value})});
       if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
-      if (writing) markWrite(project.id, false);
+      markProjectSubmission(project.id, false);
       if (ctx.sessionSignal.aborted) return;
       clearDraft(source, prompt);
       if (source.visible()) {
@@ -707,14 +689,14 @@ export function mountChat(ctx) {
     } catch (problem) {
       // These API responses reject the request before enqueueing. Treat transport,
       // gateway, timeout and malformed-success responses as potentially accepted.
-      const refused = [400, 401, 403, 404, 409, 413, 422].includes(problem.status);
-      if (writing && refused) markWrite(project.id, false);
+      const refused = projectSubmissionWasRefused(problem);
+      if (refused) markProjectSubmission(project.id, false);
       if (source.visible()) {
         writeApproval.checked = false;
         if ((!writing || refused) && problem.name !== "AbortError") showError(error, problem);
       }
     } finally {
-      inFlight.delete(lock);
+      activeProjectSubmissions.delete(project.id);
       if (!ctx.signal.aborted) updateComposer();
     }
   }
@@ -748,13 +730,26 @@ export function mountChat(ctx) {
         }
       }
       const saved = pendingMessages.get(id);
-      request = saved?.text === text && !saved.failed ? saved : {text, request_id: requestId()};
+      const digest = await requestFingerprint(text);
+      if (ctx.sessionSignal.aborted) return;
+      const receipt = store.chatReceipts.get(id);
+      const receiptMatches = receipt?.digest === digest && JSON.stringify(receipt.scope) === JSON.stringify(source.scope);
+      request = saved?.text === text && !saved.failed ? saved
+        : receiptMatches ? {text, request_id: receipt.request_id} : {text, request_id: requestId()};
       pendingMessages.set(id, request);
       savePendingMessages();
+      store.chatReceipts.set(id, {request_id: request.request_id, digest, scope: source.scope});
+      saveChatReceipts();
       const response = await post(chatPath(id) + "/messages", {text: request.text, request_id: request.request_id, ...source.scope});
       if (source.visible()) threadRead++;
-      pendingMessages.delete(id);
-      savePendingMessages();
+      if (pendingMessages.get(id)?.request_id === request.request_id) {
+        pendingMessages.delete(id);
+        savePendingMessages();
+      }
+      if (store.chatReceipts.get(id)?.request_id === request.request_id) {
+        store.chatReceipts.delete(id);
+        saveChatReceipts();
+      }
       if (store.drafts.get(id)?.trim() === text && (source.visible() || draftKey() !== id)) store.drafts.delete(id);
       if (source.visible()) {
         chat = response.chat;
@@ -763,8 +758,12 @@ export function mountChat(ctx) {
       }
     } catch (problem) {
       const setupBlocked = Object.hasOwn(chatAvailabilityErrors, problem.code);
-      if (!ctx.sessionSignal.aborted && problem.retryable && request &&
-          (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked)) {
+      const retryAllowed = problem.retryable && (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked);
+      if (retryAllowed && request && store.chatReceipts.get(id)?.request_id === request.request_id) {
+        store.chatReceipts.delete(id);
+        saveChatReceipts();
+      }
+      if (!ctx.sessionSignal.aborted && retryAllowed && request) {
         pendingMessages.set(id, {...request, failed: true, setupBlocked});
         savePendingMessages();
       }
@@ -784,9 +783,20 @@ export function mountChat(ctx) {
     }
   }
 
-  async function sendWork(source, body, id) {
+  async function sendWork(source, body) {
+    const key = "work:" + JSON.stringify([source.id, source.scope]);
+    const digest = await requestFingerprint(body);
+    if (ctx.sessionSignal.aborted) return;
+    const saved = store.chatReceipts.get(key);
+    const request = saved?.digest === digest ? saved : {digest, request_id: requestId()};
+    store.chatReceipts.set(key, request);
+    saveChatReceipts();
     const {job} = await post(source.id ? chatPath(source.id) + "/work" : "/api/work",
-      {...body, request_id: id, ...source.scope});
+      {...body, request_id: request.request_id, ...source.scope});
+    if (store.chatReceipts.get(key) === request) {
+      store.chatReceipts.delete(key);
+      saveChatReceipts();
+    }
     if (ctx.sessionSignal.aborted) return;
     clearDraft(source, body.text);
     if (source.visible()) {
@@ -799,15 +809,11 @@ export function mountChat(ctx) {
   async function submitJoint() {
     const source = sourceContext();
     const text = editor.value.trim();
-    const saved = jointRequests.get(source.key);
-    const request = saved?.text === text ? saved : {text, id: requestId()};
-    jointRequests.set(source.key, request);
     inFlight.add(source.key);
     showError(error, null);
     updateComposer();
     try {
-      await sendWork(source, {text, mode: "council"}, request.id);
-      jointRequests.delete(source.key);
+      await sendWork(source, {text, mode: "council"});
     } catch (problem) {
       if (source.visible() && problem.name !== "AbortError") showError(error, problem);
     } finally {
@@ -889,8 +895,6 @@ export function mountChat(ctx) {
       clearAttachment.hidden = true;
     }, {hidden: true});
     const note = errorBox();
-    let signature = "";
-    let id;
     const submit = copper(t("assign"), null, {type: "submit"});
     const dialog = assignmentDialog = showDialog(t("assign"), h("form", {class: "stack", onsubmit: event => {
       event.preventDefault();
@@ -914,12 +918,7 @@ export function mountChat(ctx) {
         try {
           if (file) body.attachment = await readAttachment(file);
           if (!dialog.open || !source.visible()) return;
-          const next = JSON.stringify(body);
-          if (next !== signature) {
-            signature = next;
-            id = requestId();
-          }
-          await sendWork(source, body, id);
+          await sendWork(source, body);
           if (dialog.open) dialog.close();
         } finally {
           inFlight.delete(source.key);
