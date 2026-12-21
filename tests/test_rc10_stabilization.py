@@ -143,8 +143,9 @@ class PythonCompatibilityTests(unittest.TestCase):
                 pattern = rf"\$\{{{variable}\}}[^\n]*?-c '(.*?)'"
                 for idx, m in enumerate(re.finditer(pattern, text, re.S)):
                     snippets.append((f"{sh.name}:{variable}#{idx + 1}", m.group(1)))
-            for idx, m in enumerate(re.finditer(r"<<'PY_WRAPPER'\n(.*?)\nPY_WRAPPER", text, re.S)):
-                snippets.append((f"{sh.name}:PY_WRAPPER#{idx + 1}", m.group(1)))
+            heredoc = r"<<'(?P<marker>PY_[A-Z_]+)'\n(?P<code>.*?)\n(?P=marker)(?=\n|$)"
+            for match in re.finditer(heredoc, text, re.S):
+                snippets.append((f"{sh.name}:{match['marker']}", match["code"]))
 
         self.assertGreaterEqual(len(snippets), 5)
         for label, code in snippets:
