@@ -29,7 +29,7 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
 from oksoko.git_utils import _run_git
 from oksoko.models import AgentProfile, Availability, PermissionScope, QuotaSnapshot, QuotaWindow
-from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode
+from oksoko.panel_i18n import check_catalogs, get_catalog, normalize_language, normalize_ui_mode, translate
 from oksoko.web import LOOPBACK, PanelServer, _PanelHandler
 from oksoko.work import WorkService
 
@@ -281,9 +281,8 @@ class PanelI18nModesTests(unittest.TestCase):
             row, = payload["jobs"]
             self.assertEqual(row["id"], job_id)
             self.assertEqual(row["requested_provider"], profile.profile_id)
-            self.assertEqual(row["error"], get_catalog(lang)["error.project_provider_settings"])
-            self.assertIn("oksoko agents profile-add", row["error"])
-            for private in ("notify", "CODEX_HOME", "/private/custom-command",
+            self.assertEqual(row["error"], translate(lang, "error.project_provider_settings_named", settings="notify"))
+            for private in ("CODEX_HOME", "/private/custom-command",
                             "private-account@example.invalid", str(config)):
                 self.assertNotIn(private, json.dumps(row))
 

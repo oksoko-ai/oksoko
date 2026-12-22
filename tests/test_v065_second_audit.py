@@ -116,7 +116,10 @@ class CoreAuditTests(unittest.TestCase):
                 writer.rollback()
             return (ModelOption("fixture-live-model", ("high",)),)
 
-        record = json.dumps({"type": "turn.completed", "usage": {}})
+        record = "\n".join(json.dumps(item) for item in (
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Fixture answer"}},
+            {"type": "turn.completed", "usage": {}},
+        ))
         with (
             patch("oksoko.core.global_config_lock", side_effect=config_lock),
             patch.object(adapter, "native_context", side_effect=capture_context),

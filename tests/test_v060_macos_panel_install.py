@@ -271,7 +271,7 @@ class MacOSWebOpenTests(unittest.TestCase):
         self.plist = self.home / "Library/LaunchAgents/io.oksoko.panel.plist"
         self.plist.parent.mkdir(parents=True)
         self.plist.touch()
-        self.engine = Mock(paths=SimpleNamespace(db_file=self.home / "state.db"))
+        self.engine = Mock(paths=SimpleNamespace(db_file=self.home / "state.db", state_dir=self.home / "state"))
         self.enterContext(patch.object(sys, "platform", "darwin"))
         self.enterContext(patch.object(web.Path, "home", return_value=self.home))
         self.enterContext(patch.object(web.os, "getuid", return_value=501))
