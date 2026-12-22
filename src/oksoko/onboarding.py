@@ -23,13 +23,14 @@ import tempfile
 import threading
 import time
 from concurrent.futures import Future, wait
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from oksoko.adapters.context import NativeContext, ProviderContextError, ProviderSettingsOverrideError
 from oksoko.billing import BillingEvidence
-from oksoko.config import load_global_config, update_global_config
+from oksoko.config import global_config_lock, load_global_config, update_global_config
 from oksoko.conversation import PROJECT_ID, is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
@@ -678,7 +679,6 @@ class OnboardingService:
         if not isinstance(data, dict) or not data.keys() <= PLAN_FIELDS or "providers" not in data:
             raise OnboardingError(400, "error.onboarding_request")
         providers = self._provider_names(data["providers"])
-        self._profiles(providers)
         policy = data.get("routing_policy")
         if policy is None:
             policy = load_global_config(self.engine.paths).routing_policy
@@ -721,19 +721,9 @@ class OnboardingService:
                                                    "workspace_type": project.workspace_type.value}})
         else:
             request = self._request(data)
-        allowed_after = list(request["providers"])
-        if project is not None:
-            addition = data["add_provider"]
-            allowed_after = list(project.allowed_providers)
-            if addition not in allowed_after:
-                allowed_after.append(addition)
         engine = self.engine
         config = load_global_config(engine.paths)
         policy = RoutingPolicy(request["routing_policy"])
-        verified = self._verified
-        providers = [self._provider(name, policy, request["providers"], verified.get(name), config.billing_acks)
-                     for name in request["providers"]]
-        blockers = [{"provider": item["name"], "reason": item["reason"]} for item in providers if not item["admitted"]]
 
         workspace = None
         project_state = None
@@ -756,16 +746,38 @@ class OnboardingService:
             }
             if existing is not None:
                 project_state = engine.store.project_approval_state(existing)
-            if workspace["protected_source"]:
-                blockers.append({"provider": None, "reason": "protected_source"})
             folder_identity = binding["identity"]
         else:
             folder_identity = None
 
+        allowed_before = project_state["allowed_providers"] if project_state else list(config.allowed_providers)
+        registered = set(engine.registry.names())
+        if project is not None:
+            allowed_after = list(dict.fromkeys([
+                *(name for name in allowed_before if name in registered), data["add_provider"],
+            ]))
+        else:
+            # Clients may copy the current allowlist into their request. Drop only
+            # unknown entries already saved for this target.
+            request["providers"] = [
+                name for name in request["providers"] if name in registered or name not in allowed_before
+            ]
+            if not request["providers"]:
+                raise OnboardingError(400, "error.onboarding_provider")
+            allowed_after = list(request["providers"])
+        self._profiles(request["providers"])
+
+        verified = self._verified
+        providers = [self._provider(name, policy, request["providers"], verified.get(name), config.billing_acks)
+                     for name in request["providers"]]
+        blockers = [{"provider": item["name"], "reason": item["reason"]} for item in providers if not item["admitted"]]
+        if workspace and workspace["protected_source"]:
+            blockers.append({"provider": None, "reason": "protected_source"})
+
         changes: dict[str, Any] = {
             "target": "workspace" if workspace else "global",
             "allowed_providers": {
-                "before": project_state["allowed_providers"] if project_state else list(config.allowed_providers),
+                "before": allowed_before,
                 "after": allowed_after,
             },
             "routing_policy": {
@@ -856,16 +868,30 @@ class OnboardingService:
         policy = plan["changes"]["routing_policy"]["after"]
         engine = self.engine
         result: dict[str, Any] = {"digest": plan["digest"], "native_provider_configs": "unchanged"}
+
+        def require_registered():
+            engine.refresh_config()
+            if not set(providers).issubset(engine.registry.names()):
+                raise OnboardingError(409, "error.onboarding_stale")
+
         if plan["workspace"] is not None:
             assert self.folders is not None
             path = self.folders.root / plan["workspace"]["folder"]
             config = engine.refresh_config()
+
+            @contextmanager
+            def approval_lock():
+                with global_config_lock(engine.paths):
+                    require_registered()
+                    yield
+
             try:
                 project = engine.store.register_project(
                     path, allowed_providers=list(providers), routing_policy=policy,
                     workspace_type=WorkspaceType(plan["workspace"]["workspace_type"]),
                     auto_failover=config.auto_failover, auto_resume=config.auto_resume_default,
                     quota_reserves=config.quota_reserves, approved_workspace=plan["_approved_workspace"],
+                    approval_lock=approval_lock(),
                 )
             except (ProjectApprovalChanged, ProjectIdentityError, LeaseConflictError):
                 raise OnboardingError(409, "error.onboarding_stale") from None
@@ -878,6 +904,7 @@ class OnboardingService:
             expected_threshold = plan["changes"]["hard_quota_threshold_pct"]["before"]
 
             def apply_approved(config):
+                require_registered()
                 if (config.allowed_providers != expected_allowed or config.routing_policy != expected_policy
                         or config.hard_quota_threshold_pct != expected_threshold):
                     raise OnboardingError(409, "error.onboarding_changed")

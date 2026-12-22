@@ -442,6 +442,8 @@ const copy = {
     "Bağlantıyı açın ve istendiğinde cihaz kodunu o sayfaya girin. Bu pencere kendiliğinden güncellenir."],
   signInDisplayCode: ["Device code", "Cihaz kodu"],
   signInNeedsConfirm: ["Signed in. Confirm your subscription before using this agent.", "Oturum açıldı. Bu ajanı kullanmadan önce aboneliğinizi onaylayın."],
+  signInAllowRouting: ["Signed in. Allow routing to use this profile.", "Oturum açıldı. Bu profili kullanmak için yönlendirmeye izin verin."],
+  openRoutingProfile: ["Open profile to allow routing", "Yönlendirmeye izin vermek için profili aç"],
   signInNotVerified: ["We couldn’t verify sign-in. Check the account and try again.", "Oturum açma doğrulanamadı. Hesabı kontrol edip tekrar deneyin."],
   signInOneClick: ["One-click Sign In ↗", "Tek Tıkla Oturum Aç ↗"],
   openSignIn: ["Open verified sign-in ↗", "Doğrulanmış oturum açma bağlantısı ↗"],

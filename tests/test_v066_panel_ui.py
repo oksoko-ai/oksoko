@@ -499,6 +499,55 @@ await flush();
 assert.ok(document.getElementById("agent-codex").textContent.includes(t("agentReason_verification_timeout")));
 """)
 
+    def test_newly_signed_in_profile_offers_to_allow_routing(self):
+        self.browser(r"""
+const {applyPreferences} = await import("./js/i18n.js");
+const {mountAgents} = await import("./js/views/agents.js");
+const profile = {id: "codex-work", kind: "codex", state: "blocked", admitted: true,
+  routable: false, reason: "not_allowed", next_action: "allow_routing"};
+globalThis.fetch = async (path, options) => {
+  if (path === "/api/agents/profiles/create-clean") {
+    assert.deepEqual(JSON.parse(options.body), {provider: "codex", name: profile.id});
+    return json({name: profile.id});
+  }
+  if (path === "/api/agents/signin") {
+    assert.deepEqual(JSON.parse(options.body), {provider: "codex", profile: profile.id});
+    return json({state: "pending", flow_id: "fixture"});
+  }
+  if (path === "/api/agents/signin/fixture") {
+    return json({state: "completed", code: "disabled", signed_in: true, admitted: false,
+      message: t("signInNotVerified")});
+  }
+  assert.fail(path);
+};
+for (const [lang, message] of [
+  ["en", "Signed in. Allow routing to use this profile."],
+  ["tr", "Oturum açıldı. Bu profili kullanmak için yönlendirmeye izin verin."],
+]) {
+  applyPreferences({lang});
+  location.hash = "#/agents";
+  stage.replaceChildren();
+  const view = mountAgents({...context, refresh: async () => view.update({agents: [profile]})});
+  click(stage, t("addAccount"));
+  const accountDialog = dialogs.lastElementChild;
+  accountDialog.querySelector("input").value = profile.id;
+  accountDialog.querySelector("form").fire("submit");
+  await flush();
+  const signIn = dialogs.lastElementChild;
+  assert.ok(signIn.textContent.includes(message));
+  assert.ok(!signIn.textContent.includes(t("signInNotVerified")));
+  const action = signIn.querySelector("a");
+  assert.equal(action.textContent, t("openRoutingProfile"));
+  assert.equal(action.hidden, false);
+  assert.equal(action.href, "#/agents?id=codex-work");
+  action.fire("click");
+  assert.equal(signIn.open, false);
+  location.hash = action.href;
+  view.locationChanged();
+  assert.equal(document.activeElement.textContent, t("allowRouting", {name: "Codex · work"}));
+}
+""")
+
     def test_setup_and_installer_expose_the_next_step(self):
         self.browser(r"""
 const {showSetup} = await import("./js/components/setup-modal.js");

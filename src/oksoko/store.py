@@ -2136,6 +2136,7 @@ class StateStore:
         quota_reserves: dict[str, float | None] | None = None,
         workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT,
         approved_workspace: tuple[str, dict[str, Any] | None] | None = None,
+        approval_lock: AbstractContextManager[None] | None = None,
     ) -> ProjectRecord:
         try:
             RoutingPolicy(routing_policy)
@@ -2152,7 +2153,7 @@ class StateStore:
         with closing(self._connect()) as conn:
             existing = self._single_project_alias(self._project_aliases(conn, resolved, identity))
         lock_id = existing["project_id"] if existing else project_id
-        with self._startup_lock(lock_id), self.transaction() as tx:
+        with self._startup_lock(lock_id), approval_lock or nullcontext(), self.transaction() as tx:
             if self._identify_project(canonical_path) != (resolved, identity):
                 raise ProjectIdentityError("Project directory changed during registration")
             existing = self._single_project_alias(self._project_aliases(tx, resolved, identity, for_dispatch=True))
@@ -2402,6 +2403,22 @@ class StateStore:
         with closing(self._connect()) as conn:
             return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
                     if not self._is_forgotten(row)]
+
+    def remove_provider_from_project_allowlists(self, name: str) -> None:
+        """Remove one profile from all registered projects in a single transaction."""
+        with self.transaction() as tx:
+            projects = tx.execute(
+                "SELECT project_id, allowed_providers_json FROM projects WHERE archived_path IS NULL",
+            ).fetchall()
+            now = utc_now_iso()
+            for project in projects:
+                providers = json.loads(project["allowed_providers_json"])
+                if name in providers:
+                    remaining = [provider for provider in providers if provider != name]
+                    tx.execute(
+                        "UPDATE projects SET allowed_providers_json = ?, updated_at = ? WHERE project_id = ?",
+                        (json.dumps(remaining), now, project["project_id"]),
+                    )
 
     def list_project_directories(self) -> list[tuple[str, Path, str | None]]:
         """Read active paths and recorded identities together for context filtering."""

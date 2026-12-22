@@ -262,6 +262,7 @@ class CoreAuditTests(unittest.TestCase):
 class PanelAuditTests(panel.PanelHarness):
     def test_additive_routing_verifies_only_addition_and_preserves_existing_entries(self):
         path = self.projects / "first-site"
+        self.engine.registry.register(FakeAdapter("uninstalled", installed=False))
         existing = ["uninstalled", "unverified"]
         project = self.engine.init_project(path, allowed_providers=existing)
         code, result, _ = self.request("POST", panel.VERIFY, {"providers": ["fixture"]})

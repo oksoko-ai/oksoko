@@ -125,6 +125,17 @@ function oauthLink(raw, kind) {
   return null;
 }
 
+function focusAgentCard(id) {
+  const card = document.getElementById("agent-" + id);
+  if (!card) return false;
+  const details = card.closest("details");
+  if (details) details.open = true;
+  const action = card.querySelector("[data-agent-action]:not(:disabled):not([hidden])") || card;
+  action.focus({preventScroll: true});
+  card.scrollIntoView({block: "nearest"});
+  return true;
+}
+
 function signIn(ctx, kind, profile, start = async () => profile, name = agentLabel({id: profile || kind})) {
   const path = "/api/agents/signin";
   const error = errorBox();
@@ -152,7 +163,10 @@ function signIn(ctx, kind, profile, start = async () => profile, name = agentLab
   }));
   const steps = h("p", {class: "muted", hidden: true}, t("signInSteps"));
   const summary = h("span", {class: "row", hidden: true});
-  const agentPage = h("a", {class: "button", hidden: true, onclick: () => dialog.close()}, t("openAgents"));
+  const agentPage = h("a", {class: "button", hidden: true, onclick: () => {
+    dialog.close();
+    if (location.hash === agentPage.getAttribute("href")) focusAgentCard(routeParam("id"));
+  }}, t("openAgents"));
   const dialog = showDialog(t("signInTitle", {name}), h("div", {class: "stack"},
     status, summary, steps, connection, form, error, cancel, agentPage));
   let flowPath = "";
@@ -167,14 +181,17 @@ function signIn(ctx, kind, profile, start = async () => profile, name = agentLab
     if (!dialog.open) return;
     pending = flow.state === "pending";
     showError(error, null);
+    const needsRouting = !pending && flow.signed_in === true && flow.admitted === false &&
+      flow.code !== "billing_unverified";
     const fallback = pending ? "signInWaiting" : flow.admitted ? "verified" :
       flow.signed_in && flow.code === "billing_unverified" ? "signInNeedsConfirm" : "signInNotVerified";
-    status.textContent = flow.message || t(fallback);
+    status.textContent = needsRouting ? t("signInAllowRouting") : flow.message || t(fallback);
     summary.hidden = pending;
     summary.replaceChildren(...(flow.signed_in
       ? [pill(t(flow.admitted ? "verified" : "diagnosticsSignedInBlocked"), flow.admitted ? "ok" : "warn")]
       : []));
     agentPage.hidden = pending || flow.admitted === true;
+    agentPage.textContent = t(needsRouting ? "openRoutingProfile" : "openAgents");
     // The verdict and the device code are distinct. Older payloads used code for the device code.
     const candidate = flow.device_code || flow.code;
     const deviceCode = pending && /^[A-Z0-9]{4}-[A-Z0-9]{4,5}$/.test(candidate) ? candidate : "";
@@ -755,13 +772,8 @@ export function mountAgents(ctx) {
       return false;
     }
     if (focusedAgent === id) return true;
-    const card = document.getElementById("agent-" + id);
-    if (!card) return false;
-    if (card.closest("details") === optional) optional.open = true;
-    const action = card.querySelector("[data-agent-action]:not(:disabled):not([hidden])") || card;
+    if (!focusAgentCard(id)) return false;
     focusedAgent = id;
-    action.focus({preventScroll: true});
-    card.scrollIntoView({block: "nearest"});
     return true;
   }
   return {
