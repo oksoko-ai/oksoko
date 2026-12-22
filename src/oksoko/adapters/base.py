@@ -270,6 +270,9 @@ class BoundedJsonObserver:
             parsed = self._decode_object(raw)
         except (ValueError, RecursionError):
             return False, None
+        return self._parse_object(parsed)
+
+    def _parse_object(self, parsed: dict[str, Any]) -> tuple[bool, str | None]:
         if self.mode == "claude":
             session_id = parsed.get("session_id")
             text_val = parsed.get("result")
@@ -659,6 +662,7 @@ def run_bounded_json(
 def parse_json_terminal(
     proc: ProcessResult, provider: str, *, observer_factory: Callable[[], BoundedJsonObserver] | None = None,
     stderr_diagnostic: TerminalDiagnostic | None = None,
+    diagnose_failure: Callable[[ProcessResult, str | None, dict[str, Any]], TerminalDiagnostic] | None = None,
 ) -> RunResult:
     """Use the complete document's evidence and its bounded, extracted output."""
     validation = proc.stdout_validation
@@ -681,6 +685,8 @@ def parse_json_terminal(
     if not (proc.output_incomplete or proc.canceled or proc.timed_out):
         if stderr_diagnostic is not None and stderr_diagnostic.kind == ErrorKind.POLICY_REFUSAL:
             diagnostic = stderr_diagnostic
+        elif diagnose_failure and (terminal_error is not None or proc.returncode != 0):
+            diagnostic = diagnose_failure(proc, terminal_error, metadata)
         elif terminal_error and terminal_error.strip():
             diagnostic = TerminalDiagnostic.classify(terminal_error)
             if diagnostic.kind == ErrorKind.QUOTA_EXHAUSTED and _POLICY_CODES.search(proc.stderr):
@@ -695,7 +701,9 @@ def parse_json_terminal(
         error = ErrorKind.PROCESS_ERROR
         reason = "Missing or invalid terminal result"
         metadata["parse_error"] = reason
-    elif terminal_error and terminal_error.strip() and not (proc.output_incomplete or proc.canceled or proc.timed_out):
+    elif not diagnose_failure and terminal_error and terminal_error.strip() and not (
+        proc.output_incomplete or proc.canceled or proc.timed_out
+    ):
         reason = sanitize_persisted_text(terminal_error)
     ok = proc.returncode == 0 and error == ErrorKind.NONE
     if ok and not output.removesuffix(OUTPUT_TRUNCATION_MARKER).strip():

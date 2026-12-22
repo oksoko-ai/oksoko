@@ -3823,7 +3823,9 @@ class OksokoEngine:
             quota_pool=pool_id,
             quota_model=QuotaModelType.SHARED_POOL if len(self.registry.profiles_in_pool(pool_id)) > 1
             else QuotaModelType.SUBSCRIPTION,
-            windows=(QuotaWindow(name="runtime_limit", remaining_pct=0.0, reset_at=reset_iso),),
+            windows=(QuotaWindow(name="runtime_limit", reset_at=reset_iso, rejected=True)
+                     if profile and profile.agent == "claude" else
+                     QuotaWindow(name="runtime_limit", remaining_pct=0.0, reset_at=reset_iso),),
             retry_after_seconds=retry_after_seconds,
             error_message=redact_secrets(message or "Quota/rate limit reached"),
             model_pools=scope.model_pools if scope else {},

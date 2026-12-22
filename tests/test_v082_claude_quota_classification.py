@@ -1,0 +1,134 @@
+"""Offline Claude terminal rejections and SOLO replay safety."""
+
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+import test_rc5_stabilization as fixtures
+from oksoko.adapters.claude import ClaudeAdapter, ClaudeStreamObserver
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.models import Availability, ErrorKind, Mode, PermissionScope, TaskStatus
+from oksoko.runner import ProcessResult
+
+
+SPEND = "You’ve hit your individual spend limit · resets Jan 1, 9am (Etc/UTC)"
+EVENT = {"type": "rate_limit_event", "rate_limit_info": {
+    "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 1800000000,
+}}
+
+
+def terminal(text=SPEND, **extra):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": True, "result": text, **extra})
+
+
+def parse(stdout="", stderr="", **kwargs):
+    return ClaudeAdapter().parse_output(ProcessResult(1, stdout, stderr, False, False, 0, 1, **kwargs))
+
+
+class ClaudeTerminalTests(unittest.TestCase):
+    def test_native_rejection_is_not_an_answer(self):
+        for fields in ({}, {"error": "rate_limit"}, {"error": {"type": "rate_limit_error"}},
+                       {"subtype": "error_during_execution"}):
+            with self.subTest(fields=fields):
+                result = parse(terminal(**fields))
+                self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+                self.assertFalse(result.output_text)
+                self.assertFalse(result.raw_metadata.get("result_produced"))
+                self.assertNotIn(SPEND, repr(result))
+                self.assertIsNone(result.retry_after_seconds)
+                self.assertIn("classification_evidence", result.raw_metadata)
+
+    def test_native_diagnostics(self):
+        for message in (SPEND, "You've reached your usage limit. Resets at 9am",
+                        "Rate limit exceeded", "Individual spend limit reached · resets 4pm"):
+            for stdout, stderr in ((terminal(message), ""), (message, ""), ("", message)):
+                with self.subTest(message=message, stderr=bool(stderr)):
+                    self.assertEqual(parse(stdout, stderr).error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(parse(terminal("", error="rate_limit")).error_kind, ErrorKind.QUOTA_EXHAUSTED)
+
+    def test_error_envelopes_and_partial_results(self):
+        envelope = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "masked"}})
+        for result in (parse(envelope), parse(stderr=envelope)):
+            self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+            self.assertNotIn("masked", repr(result))
+        for result in (parse(terminal("private answer\n" + SPEND)),
+                       parse(terminal("private answer", is_error=False), SPEND)):
+            self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+            self.assertTrue(result.raw_metadata["result_produced"])
+            self.assertNotIn("private answer", repr(result))
+
+    def test_refusals_veto_quota(self):
+        for message, expected in (
+            ("authentication_error", ErrorKind.AUTH_REQUIRED), ("401 login required", ErrorKind.AUTH_REQUIRED),
+            ("content_policy_violation", ErrorKind.POLICY_REFUSAL),
+            ("Blocked by safety policy", ErrorKind.POLICY_REFUSAL),
+        ):
+            for stdout, stderr in ((terminal(message, error="rate_limit"), ""),
+                                   (terminal(error=message), ""), (terminal(), message)):
+                with self.subTest(message=message, stderr=bool(stderr)):
+                    self.assertEqual(parse(stdout, stderr).error_kind, expected)
+
+    def test_ambiguous_output_and_passive_events(self):
+        for message in ("", "resets in 5 minutes", "Tool limit reached", "Inspect rate limit settings",
+                        "Could not read the individual spend limit", "usage limit configuration"):
+            with self.subTest(message=message):
+                self.assertEqual(parse(terminal(message)).error_kind, ErrorKind.PROCESS_ERROR)
+                self.assertEqual(parse(message).error_kind, ErrorKind.PROCESS_ERROR)
+        contradictory = terminal(is_error=False, subtype="error")
+        self.assertEqual(parse(contradictory).error_kind, ErrorKind.PROCESS_ERROR)
+        observer = ClaudeStreamObserver()
+        observer.feed(json.dumps(EVENT))
+        self.assertEqual(observer.result(), (False, None))
+        self.assertNotIn("used_percentage", observer.rate_limit_events[0])
+        self.assertEqual(parse(json.dumps(EVENT)).error_kind, ErrorKind.PROCESS_ERROR)
+
+    def test_success_and_incomplete_output_do_not_trigger_quota(self):
+        reply = terminal(is_error=False)
+        self.assertTrue(ClaudeAdapter().parse_output(ProcessResult(0, reply, "", False, False, 0, 1)).ok)
+        self.assertEqual(parse(terminal(), output_incomplete=True).error_kind, ErrorKind.PROCESS_ERROR)
+        self.assertEqual(parse(terminal(), stderr_error_kind=ErrorKind.AUTH_REQUIRED).error_kind,
+                         ErrorKind.AUTH_REQUIRED)
+
+    def test_stream_preserves_prior_answer_without_retaining_content(self):
+        stream = "\n".join((json.dumps(EVENT), terminal("private answer", is_error=False), terminal()))
+        with patch.dict(os.environ, {"OKSOKO_CLAUDE_STREAM_JSON_PILOT": "1"}):
+            result = parse(stream)
+        self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertTrue(result.raw_metadata["result_produced"])
+        self.assertNotIn("private answer", repr(result))
+
+
+class ClaudeSoloTests(unittest.TestCase):
+    setUp = fixtures.RC5StabilizationTests.setUp
+    git = fixtures.RC5StabilizationTests.git
+    engine = fixtures.RC5StabilizationTests.engine
+
+    def run_solo(self, stdout, scope=PermissionScope.READ_ONLY):
+        adapter = FakeAdapter("claude", script=[FakeScriptStep(returncode=1, stdout=stdout)])
+        claude = ClaudeAdapter()
+        adapter.binary_name = "claude"
+        adapter.stdout_observer = claude.stdout_observer
+        adapter.parse_output = claude.parse_output
+        engine = self.engine(adapter)
+        outcome = engine.run_managed_task(project_path=self.repo, prompt="Inspect fixture", mode=Mode.SOLO,
+                                          permission_scope=scope, idempotent=False)
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(outcome.task.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        return outcome, engine
+
+    def test_read_only_pauses_without_inventing_percentage(self):
+        outcome, engine = self.run_solo(terminal())
+        self.assertEqual(outcome.task.status, TaskStatus.PAUSED_QUOTA)
+        snapshot = engine.store.get_quota_snapshot("claude")
+        self.assertEqual(snapshot.availability, Availability.EXHAUSTED)
+        self.assertIsNone(snapshot.bottleneck_remaining_pct())
+
+    def test_started_write_requires_review(self):
+        outcome, _ = self.run_solo(terminal(error="rate_limit"), PermissionScope.WORKSPACE_WRITE)
+        self.assertEqual(outcome.task.status, TaskStatus.NEEDS_REVIEW)
+
+    def test_separate_answer_requires_review(self):
+        outcome, _ = self.run_solo(terminal("private answer", error="rate_limit"))
+        self.assertEqual(outcome.task.status, TaskStatus.NEEDS_REVIEW)
+        self.assertFalse(outcome.final_output)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import replace
@@ -18,6 +19,9 @@ from oksoko.adapters.base import (
     ModelOption,
     RunRequest,
     RunResult,
+    TerminalDiagnostic,
+    classify_structured_error,
+    extract_retry_after_seconds,
     parse_json_terminal,
     run_bounded_json,
     run_probe_cmd,
@@ -33,7 +37,7 @@ from oksoko.claude_statusline import (
 )
 from oksoko.config import resolve_paths
 from oksoko.models import AgentProfile, Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaSnapshot
-from oksoko.runner import ProcessResult, ProcessRunner
+from oksoko.runner import JsonTerminalOutput, ProcessResult, ProcessRunner
 from oksoko.security import validate_option_operand
 
 # Load only user settings (project and local settings.json stay unread) and no MCP server
@@ -76,11 +80,138 @@ def _probe_cwd() -> Path:
     return Path.home() if os.name == "nt" else Path("/")
 
 
-class ClaudeStreamObserver(BoundedJsonObserver):
+# Match a complete diagnostic. An answer merely discussing limits is still result evidence.
+_LIMIT = r"(?:(?:individual |monthly )?spend(?:ing)? |usage |rate |session |weekly |5-hour |Claude(?: Code)? )limit"
+_NATIVE_QUOTA = re.compile(
+    r"(?:(?:API )?Error[: ]+)?(?:429[: ]+)?"
+    rf"(?:(?:you(?:['’]ve| have)? (?:hit|reached|exceeded) (?:your |the |an )?(?:{_LIMIT}|limit))"
+    rf"|(?:your )?{_LIMIT} (?:has been |was )?(?:reached|exceeded|exhausted)"
+    rf"|(?:your )?{_LIMIT}(?=\s*[.·—-]?\s*resets?\b)"
+    r"|rate limit exceeded, usage limit reached|too many requests|quota (?:exceeded|exhausted|reached)"
+    r"|rate_limit(?:_error)?|429)"
+    r"(?:[. ·,—-]+(?:it (?:will )?|(?:your |the )?limit )?resets? (?:at |in |on )?"
+    r"(?:[a-z]{3,9} \d{1,2}(?:,? (?:at )?)?)?\d[\d: ,./-]*(?:am|pm|hours?|minutes?|days?|h|m)?"
+    r"(?: \([\w/+.-]+\))?"
+    r"|[. ,]+retry[- ]after[: ]+\d+(?: seconds?)?)?[.!]?",
+    re.IGNORECASE,
+)
+_AUTH = re.compile(
+    r"\b(?:auth[_ ]error|auth_required|authentication[_ ](?:error|failed|required)|not_logged_in|"
+    r"invalid_api_key|invalid token|permission_error|oauth token expired)\b", re.I,
+)
+_POLICY = re.compile(
+    r"\b(?:(?:safety|content|usage)[_ ]policy|policy[_ ](?:refusal|violation|error)|"
+    r"safety[_ ](?:refusal|violation|filter|error)|refusal)\b", re.I,
+)
+
+
+def _claude_error(message: str) -> ErrorKind:
+    kind = classify_structured_error(message)
+    if kind == ErrorKind.POLICY_REFUSAL or _POLICY.search(message):
+        return ErrorKind.POLICY_REFUSAL
+    if kind == ErrorKind.AUTH_REQUIRED or _AUTH.search(message):
+        return ErrorKind.AUTH_REQUIRED
+    if len(message) <= 4096 and _NATIVE_QUOTA.fullmatch(message.strip()):
+        return ErrorKind.QUOTA_EXHAUSTED
+    return ErrorKind.NETWORK_ERROR if kind == ErrorKind.NETWORK_ERROR else ErrorKind.PROCESS_ERROR
+
+
+def _claude_diagnostic(
+    proc: ProcessResult, terminal_error: str | None, metadata: dict[str, Any],
+) -> TerminalDiagnostic:
+    stderr = proc.stderr.strip()
+    # A warning containing an incidental HTTP number is weaker than a terminal error.
+    warning = stderr.lower().startswith("warning:")
+    stderr_kind = _claude_error(re.sub(r"\b(?:401|403)\b", "", stderr) if warning else stderr)
+    if terminal_error:
+        if "classification_evidence" in metadata:
+            kind = ErrorKind(terminal_error)
+        else:
+            kind = _claude_error(terminal_error)
+        retry = metadata.pop("retry_after_seconds", None)
+    else:
+        # A nonzero exit can have only a CLI diagnostic. Do not scan JSON events for keywords.
+        message = stderr or ("" if proc.stdout_truncated else proc.stdout.strip())
+        if not message and proc.stderr_error_kind is not None:
+            # The capacity check deliberately discards both raw streams.
+            return TerminalDiagnostic(proc.stderr_error_kind, proc.stderr_retry_after_seconds, proc.stderr_refresh_failed)
+        kind = _claude_error(message)
+        if stderr.startswith("{"):
+            # Only explicit error envelopes count. Never infer quota from passive events.
+            observer = _ClaudeJsonObserver()
+            observer.feed(message)
+            _, diagnostic = observer.result()
+            kind = ErrorKind(diagnostic) if diagnostic else ErrorKind.PROCESS_ERROR
+        retry = extract_retry_after_seconds(message)
+        if kind == ErrorKind.QUOTA_EXHAUSTED:
+            metadata["classification_evidence"] = "stderr" if stderr else "stdout"
+
+    if ErrorKind.POLICY_REFUSAL in (stderr_kind, proc.stderr_error_kind):
+        return TerminalDiagnostic(ErrorKind.POLICY_REFUSAL)
+    if kind != ErrorKind.POLICY_REFUSAL and (
+        stderr_kind == ErrorKind.AUTH_REQUIRED or (not warning and proc.stderr_error_kind == ErrorKind.AUTH_REQUIRED)
+    ):
+        return TerminalDiagnostic(ErrorKind.AUTH_REQUIRED, refresh_failed=proc.stderr_refresh_failed)
+    return TerminalDiagnostic(kind, retry if kind == ErrorKind.QUOTA_EXHAUSTED else None)
+
+
+class _ClaudeJsonObserver(BoundedJsonObserver):
+    def __init__(self) -> None:
+        super().__init__("claude")
+
+    def _parse_object(self, parsed: dict[str, Any]) -> tuple[bool, str | None]:
+        if parsed.get("type") == "error" or (not parsed.get("type") and "error" in parsed):
+            parsed = {**parsed, "type": "result", "is_error": True}
+        if parsed.get("type") != "result":
+            return False, None
+        completed, error = super()._parse_object(parsed)
+        if error is None:
+            return completed, None
+
+        # Claude can put the rejection in result even with subtype=success and a separate code.
+        # Keep only the fact that a distinct answer existed, never the failed payload.
+        text = parsed.get("result")
+        text = text.strip() if isinstance(text, str) else ""
+        errors = parsed.get("errors")
+        fields = [parsed.get("error"), *(errors[:8] if isinstance(errors, list) else [errors])]
+        messages = [self._error_text(field) for field in fields]
+        if isinstance(parsed.get("message"), str):
+            messages.append(parsed["message"])
+        messages.extend(field["message"] for field in fields
+                        if isinstance(field, dict) and isinstance(field.get("message"), str))
+        codes = [field.get(key) for field in fields if isinstance(field, dict) for key in ("type", "code")]
+        codes.extend(field for field in fields if isinstance(field, str))
+        structured = any(code in ("rate_limit", "rate_limit_error", 429) for code in codes)
+        text_kind = _claude_error(text)
+        kinds = {_claude_error(message) for message in messages}
+        kinds.add(text_kind)
+        if "\n" in text and _claude_error(text.rsplit("\n", 1)[-1]) == ErrorKind.QUOTA_EXHAUSTED:
+            kinds.add(ErrorKind.QUOTA_EXHAUSTED)
+        if ErrorKind.POLICY_REFUSAL in kinds:
+            kind = ErrorKind.POLICY_REFUSAL
+        elif ErrorKind.AUTH_REQUIRED in kinds:
+            kind = ErrorKind.AUTH_REQUIRED
+        elif parsed.get("is_error") is False:
+            kind = ErrorKind.PROCESS_ERROR  # Contradictory success and failure markers.
+        elif structured or ErrorKind.QUOTA_EXHAUSTED in kinds:
+            kind = ErrorKind.QUOTA_EXHAUSTED
+        else:
+            kind = _claude_error(error)
+        evidence = "error_code" if structured and kind == ErrorKind.QUOTA_EXHAUSTED else "terminal_error"
+        metadata: dict[str, Any] = {"classification_evidence": evidence}
+        if text and text_kind != ErrorKind.QUOTA_EXHAUSTED and kind == ErrorKind.QUOTA_EXHAUSTED:
+            metadata["result_produced"] = True
+        if kind == ErrorKind.QUOTA_EXHAUSTED and (retry := extract_retry_after_seconds(error)) is not None:
+            metadata["retry_after_seconds"] = retry
+        self._output = JsonTerminalOutput("", None, metadata)
+        return False, kind.value if error.strip() or text or any(messages) else ""
+
+
+class ClaudeStreamObserver(_ClaudeJsonObserver):
     """Extract the terminal result and passive quota signals from Claude JSON/JSONL output."""
 
     def __init__(self, state_dir: Path | None = None, profile: str | None = None) -> None:
-        super().__init__("claude")
+        super().__init__()
         self._state_dir = state_dir
         self._profile = profile
         self._accumulator = RateLimitAccumulator()
@@ -146,8 +277,8 @@ class ClaudeStreamObserver(BoundedJsonObserver):
                 self._accumulator.feed(single, observed_at=self._received_at)
             self._output = None
             return False, None
-        if single.get("type") == "result":
-            return super()._parse_output(raw)
+        if single.get("type") in ("result", "error"):
+            return self._parse_object(single)
         self._output = None
         return False, None
 
@@ -162,10 +293,13 @@ class ClaudeStreamObserver(BoundedJsonObserver):
             except (ValueError, RecursionError):
                 continue
             kind = event.get("type")
-            if kind == "result":
+            if kind in ("result", "error"):
                 saw_result = True
                 try:
-                    outcome = super()._parse_output(line)
+                    previous = self._output
+                    outcome = self._parse_object(event)
+                    if previous and (previous.text.strip() or previous.metadata.get("result_produced")) and self._output:
+                        self._output.metadata["result_produced"] = True
                 except (ValueError, RecursionError):
                     outcome = (False, None)
         if not saw_result:
@@ -427,6 +561,7 @@ class ClaudeAdapter(BaseAdapter):
             observer.feed(process.stdout)
         result = parse_json_terminal(
             process, self.name, observer_factory=ClaudeStreamObserver, stderr_diagnostic=diagnostic,
+            diagnose_failure=_claude_diagnostic,
         )
         observer.close()
         events = observer.rate_limit_events
@@ -534,12 +669,21 @@ class ClaudeAdapter(BaseAdapter):
 
     def stdout_observer(self) -> BoundedJsonObserver:
         if not _stream_json_pilot_enabled():
-            return BoundedJsonObserver("claude")
+            return _ClaudeJsonObserver()
         target = _OBSERVATION_CONTEXT.get()
         return ClaudeStreamObserver(*target) if target is not None else ClaudeStreamObserver()
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
-        return parse_json_terminal(proc, self.name, observer_factory=self.stdout_observer)
+        result = parse_json_terminal(
+            proc, self.name, observer_factory=self.stdout_observer, diagnose_failure=_claude_diagnostic,
+        )
+        if result.error_kind == ErrorKind.QUOTA_EXHAUSTED:
+            evidence = {key: result.raw_metadata[key] for key in ("classification_evidence", "result_produced")
+                        if key in result.raw_metadata}
+            if result.output_text.strip():
+                evidence["result_produced"] = True
+            return replace(result, output_text="", provider_session_id=None, raw_metadata=evidence)
+        return result
 
 
 _STATUSLINE_STATES = {
