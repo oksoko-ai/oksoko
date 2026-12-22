@@ -696,6 +696,9 @@ def parse_json_terminal(
     elif terminal_error and terminal_error.strip() and not (proc.output_incomplete or proc.canceled or proc.timed_out):
         reason = sanitize_persisted_text(terminal_error)
     ok = proc.returncode == 0 and error == ErrorKind.NONE
+    if ok and not output.removesuffix(OUTPUT_TRUNCATION_MARKER).strip():
+        # The CLI completed its protocol but returned no answer. Core decides the task state.
+        metadata["missing_final_message"] = True
     return RunResult(
         provider=provider,
         ok=ok,

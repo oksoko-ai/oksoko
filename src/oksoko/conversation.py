@@ -311,6 +311,8 @@ def _reply(outcome: RunOutcome, *, requires_final_message: bool) -> str:
         raise ConversationError(503, "The chat provider is out of capacity. Try again later.", retryable=True)
     if outcome.task.status == TaskStatus.BLOCKED:
         raise ConversationError(503, _NO_SERVICE, retryable=True)
+    if outcome.task.status == TaskStatus.FAILED and outcome.task.error_message == translate("en", "error.no_output"):
+        raise ConversationError(502, "The chat provider returned an empty reply. Try again.", retryable=True)
     if outcome.task.status != TaskStatus.SUCCEEDED:
         raise ConversationError(502, "The chat provider could not complete the request. Try again.")
     # Codex can return its JSON event stream when no assistant message was produced.

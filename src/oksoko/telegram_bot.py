@@ -330,6 +330,8 @@ def _telegram_engine_reason(reason: str, provider: str | None = None) -> tuple[s
     key = value.strip().lower().removeprefix("err_")
     if key in _ENGINE_REASON_TR:
         detail = _ENGINE_REASON_TR[key]
+    elif value == translate("en", "error.no_output"):
+        detail = translate("tr", "error.no_output")
     else:
         detail = "Teknik ayrıntı: " + (value or "Bilinmeyen hata")
     next_step = _ENGINE_NEXT_STEP_TR.get(key)
@@ -2752,6 +2754,8 @@ class Bot:
                     next_step = translate("tr", "telegram.no_changes_next")
                 elif text == translate("en", "error.quota_after_result"):
                     output = translate("tr", "error.quota_after_result")
+                elif text == translate("en", "error.no_output"):
+                    output = translate("tr", "error.no_output")
                 elif excluded := _EXCLUDED_PATHS.search(output):
                     paths = ", ".join(part.strip().strip("'\"") for part in excluded[1].split(",") if part.strip())
                     output = msg("excluded_files", paths=paths or "?")

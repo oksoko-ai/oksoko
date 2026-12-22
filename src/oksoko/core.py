@@ -243,6 +243,21 @@ def _council_worker_output(result: RunResult) -> str:
     return redact_secrets(_conversation_attempt_output(result) or result.output_text)
 
 
+def _has_usable_output(result: RunResult) -> bool:
+    if result.raw_metadata.get("missing_final_message"):
+        return False  # Codex output_text can still hold the raw event stream.
+    final = result.raw_metadata.get("final_message")
+    text = final if isinstance(final, str) and final.strip() else result.output_text
+    return bool(text.replace(OUTPUT_TRUNCATION_MARKER.strip(), "").strip())
+
+
+def _reject_missing_output(result: RunResult) -> RunResult:
+    """Turn a clean exit without an answer into a visible failure."""
+    if not result.ok or _has_usable_output(result):
+        return result
+    return replace(result, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=_NO_OUTPUT)
+
+
 def _quota_after_result(result: RunResult) -> bool:
     if result.error_kind != ErrorKind.QUOTA_EXHAUSTED or result.raw_metadata.get("admission_denied") is True:
         return False
@@ -303,6 +318,7 @@ class BillingAdmissionDenied(WorkerUnavailable):
 
 _CACHED_TASK_STATES = {TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW, TaskStatus.FAILED, TaskStatus.CANCELED}
 _NO_CHANGES = translate("en", "error.no_changes")
+_NO_OUTPUT = translate("en", "error.no_output")
 _PROMPT_REVIEW = (
     "Stored prompt cannot be verified against its original. Manual review is required before any new execution."
 )
@@ -4760,6 +4776,10 @@ class OksokoEngine:
                         f"[workspace_write] provider={current_provider} ok={res.ok} "
                         f"returncode={res.returncode} error_kind={res.error_kind.value}"
                         + (f" parse_error={parse_err}" if parse_err else "")
+                has_output = _has_usable_output(res)
+                if spec.permission_scope != PermissionScope.WORKSPACE_WRITE and not council_read:
+                    # Council reports a member without an answer as missing_report.
+                    res = _reject_missing_output(res)
                     )
                     if res.ok:
                         diag += f"\nWorker-reported tests (unverified): {_worker_test_report(res)}"
@@ -4830,7 +4850,8 @@ class OksokoEngine:
                                 task_rec.task_id,
                                 sensitive_excludes=self.config.sensitive_excludes,
                                 include_diff_stats=_patch_candidate is not None,
-                                require_changes=not allow_no_changes,
+                                # Without an answer, only file changes show that the worker did anything.
+                                require_changes=not allow_no_changes or not has_output,
                             )
                             if not deliverable_bundle.verified:
                                 raise StoreError("Deliverable was not verified")
@@ -4841,15 +4862,19 @@ class OksokoEngine:
                         except NoWorktreeChanges:
                             self.store.transition_task(
                                 task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
-                                error_kind=ErrorKind.NO_CHANGES, error_message=_NO_CHANGES,
+                                error_kind=no_change_kind, error_message=no_change_reason,
                             )
                             self._release_session(worker_session.session_id, status="needs_review")
                             return {
                                 "task_id": task_rec.task_id, "provider": current_provider,
                                 "director_unchanged": parent_session.provider,
                                 "status": TaskStatus.NEEDS_REVIEW.value, "mandatory": spec.mandatory,
-                                "output": "", "error_kind": ErrorKind.NO_CHANGES.value,
-                                "error_message": _NO_CHANGES, "failovers": failovers,
+                                "output": "", "error_kind": no_change_kind.value,
+                                "error_message": no_change_reason, "failovers": failovers,
+                            no_change_kind, no_change_reason = (
+                                (ErrorKind.PROCESS_ERROR, _NO_OUTPUT) if allow_no_changes
+                                else (ErrorKind.NO_CHANGES, _NO_CHANGES)
+                            )
                                 "worktree_preserved": str(worktree_handle.worktree_path),
                             }
                         except Exception as exc:
@@ -6434,14 +6459,20 @@ class OksokoEngine:
                         director_delivery = capture_worktree_deliverable(
                             director_worktree, self.paths.delivery_location(project.project_id, task_rec.task_id).parent,
                             task_rec.task_id, sensitive_excludes=self.config.sensitive_excludes,
-                            require_changes=not allow_no_changes,
+                            require_changes=not allow_no_changes or not has_output,
                         )
                         if director_delivery.skipped_sensitive_files or director_delivery.ignored_files:
                             delivery_review = "Deliverable has excluded files. The checkout was retained for review."
                     except NoWorktreeChanges:
-                        review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
+                        if allow_no_changes:
+                            delivery_review = _NO_OUTPUT
+                        else:
+                            review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                     except (GitError, OSError, SecurityError):
                         delivery_review = "Deliverable capture or verification failed. The checkout was retained for review."
+                has_output = _has_usable_output(res)
+                if permission_scope != PermissionScope.WORKSPACE_WRITE:
+                    res = _reject_missing_output(res)
                 elif res.ok and check_project_files:
                     try:
                         if before is None:
@@ -6450,11 +6481,16 @@ class OksokoEngine:
                             review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                     except (GitError, OSError):
                         delivery_review = translate("en", "error.write_changes_unverified")
-                elif (res.ok and permission_scope == PermissionScope.WORKSPACE_WRITE and not allow_no_changes
+                elif (res.ok and permission_scope == PermissionScope.WORKSPACE_WRITE
+                        and (not allow_no_changes or not has_output)
                         and not any(child.permission_scope == PermissionScope.WORKSPACE_WRITE
                                     and child.status == TaskStatus.SUCCEEDED and child.deliverable_path
                                     for child in self.store.list_child_tasks(task_rec.task_id))):
-                    review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
+                    if allow_no_changes:
+                        # No answer and no verified change leaves nothing that shows a result.
+                        delivery_review = _NO_OUTPUT
+                    else:
+                        review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                 if delivery_review:
                     res = replace(res, ok=False, output_text="", error_kind=review_kind, error_message=delivery_review)
                 denied_before_launch = res.raw_metadata.get("admission_denied") is True

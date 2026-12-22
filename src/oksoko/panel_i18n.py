@@ -471,6 +471,7 @@ _TRANSLATIONS = {
     'error.quota_after_result': ('Ajanın kotası sonuç ürettikten sonra doldu. Görevi yeniden çalıştırmadan önce inceleyin.', 'The agent ran out of quota after producing a result. Review the task before running it again.'),
     'error.admission_no_agent': ('Uygun ajan yok.', 'No eligible agent.'),
     'error.admission_worker': ('Alt işin incelenmesi gerekiyor', 'Worker subtask requires attention'),
+    'error.no_output': ('Ajan kullanılabilir bir yanıt vermeden bitirdi.', 'The agent finished without returning a usable answer.'),
     'error.no_changes': ('Ajan hiçbir dosyayı değiştirmeden bitirdi.', 'The agent finished without changing any file.'),
     'error.write_changes_unverified': ('Oksoko proje dosyalarındaki değişiklikleri doğrulayamadı.', 'Oksoko could not verify project file changes.'),
     'error.admission_lease': ('İş başlatılmadan önce kilit yenilemesi zaman aşımına uğradı.', 'Timed out renewing the launch lease'),
