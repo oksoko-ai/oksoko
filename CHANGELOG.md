@@ -2,15 +2,18 @@
 
 Notable changes to Oksoko are documented here.
 
-## Unreleased
+## [0.8.2]
 
 - Complete `oksoko integrate --audit` on Windows when `SYSTEM` or `Administrators` owns the home directory. Files owned by another user are still refused, and the audit reports a refused client file on its own row with a reason.
-- Keep the Windows panel access key in the private Oksoko state directory. `oksoko web pair` now states why it skipped a key file.
+- Keep the Windows panel access key in the private Oksoko state directory. `oksoko web pair` now states why it skipped a key file and works cleanly while the live panel holds `state.db` open in WAL mode (while still blocking managed workers).
 - Stop reporting success for runs without a usable answer. Read-only runs fail and write runs without verified changes need review.
 - Pass the selected effort to workers. Add `run --delegate-effort` and show requested, planned and reported effort, including provider defaults.
 - Name conflicting provider settings such as `notify` without showing their values. Clarify in the panel, CLI help and Skill that separate copies use TEAM workers, that SOLO writes to the registered folder, and that agents make no local commits on their own.
 - Reject a pending delivery with `oksoko deliverables discard` or **Reject** in the panel preview. Project and captured files stay unchanged.
 - Rename the main menu entry to **All jobs** and the project tab to **Project jobs**.
+- Prune deleted auth profile IDs from global `allowed_providers` on removal and ignore stale saved IDs during routing updates instead of blocking valid provider approvals. Show a clear allow-routing guidance message in the sign-in dialog for newly signed-in profiles that are not yet enabled for routing.
+- Classify native Claude rate-limit and spend-limit terminal rejections as `quota_exhausted` (with or without structured error codes) while preserving auth/policy precedence, review requirements for started writes, and unknown numerical quota (`TD-07`).
+- Harden `oksoko integrate` and `oksoko rebind`: enforce mutually exclusive mode flags, use an absolute pinned launcher when `oksoko` is absent from `PATH`, align owner key permissions (`0o600`), and handle self-referential symlink loops cleanly.
 
 ## [0.8.1]
 

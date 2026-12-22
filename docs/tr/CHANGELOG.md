@@ -4,15 +4,18 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
-## Yayımlanmadı
+## [0.8.2]
 
 - Windows’ta ev dizininin sahibi `SYSTEM` veya `Administrators` olduğunda `oksoko integrate --audit` tamamlanır. Başka bir kullanıcıya ait dosyalar yine reddedilir. Denetim, reddedilen istemci dosyasını kendi satırında nedeniyle bildirir.
-- Windows panel erişim anahtarı özel Oksoko durum dizininde tutulur. `oksoko web pair`, atladığı anahtar dosyasının nedenini açıklar.
+- Windows panel erişim anahtarı özel Oksoko durum dizininde tutulur. `oksoko web pair`, atladığı anahtar dosyasının nedenini açıklar ve canlı panel `state.db` veritabanını WAL modunda açık tutarken de sorunsuz çalışır (yönetilen işçiler hâlâ reddedilir).
 - Kullanılabilir yanıt vermeyen çalıştırmalar başarılı görünmez. Salt okunur işler hata, doğrulanmış değişikliği olmayan yazma işleri inceleme durumuna geçer.
 - Seçilen efor çalışanlara iletilir. `run --delegate-effort` eklendi. İstenen, planlanan ve bildirilen efor, sağlayıcı varsayılanı dahil ayrı gösterilir.
 - Çakışan sağlayıcı ayarlarının yalnızca adı (örneğin `notify`) gösterilir, değeri gösterilmez. Panel, CLI yardımı ve Skill; ayrı kopya için TEAM çalışanlarının kullanıldığını, SOLO kipinin kayıtlı klasöre yazdığını ve ajanların kendiliğinden commit oluşturmadığını açıklar.
 - Bekleyen bir teslimat `oksoko deliverables discard` veya panel önizlemesindeki **Reddet** düğmesiyle reddedilebilir. Proje dosyaları ve hazırlanan dosyalar değişmez.
 - Ana menüdeki bölümün adı **Tüm işler**, proje sekmesinin adı **Proje işleri** oldu.
+- Silinen kimlik profilleri genel `allowed_providers` listesinden temizlenir ve yönlendirme güncellemelerinde kayıtlı eski/yetim kimlikler geçerli ajan onayını engellemeden ayıklanır. Oturumu yeni açılan ancak yönlendirmeye kapalı profillerde diyalog yanıltıcı hata yerine açık yönlendirme izni rehberi gösterir.
+- Claude’un yerel `rate_limit` / harcama limiti terminal retleri (yapısal hata kodu olsun ya da olmasın) `quota_exhausted` olarak sınıflandırılır; kimlik/politika önceliği, başlamış yazmalar için inceleme zorunluluğu ve bilinmeyen sayısal kota korunur (`TD-07`).
+- `oksoko integrate` ve `oksoko rebind` sertleştirildi: birbirini dışlayan kip bayrakları, `PATH`’te `oksoko` yoksa mutlak sabit başlatıcı, `0o600` sahip anahtarı izin hizalaması ve sembolik bağ döngülerinde temiz hata raporlaması eklendi.
 
 ## [0.8.1]
 
