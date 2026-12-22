@@ -652,6 +652,12 @@ def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) 
     def _is_missing_schema(exc: sqlite3.DatabaseError) -> bool:
         return "no such table" in str(exc).lower()
 
+    if windows and not no_state_writes and os.path.lexists(wal_path):
+        # Verify Windows ACLs and sidecars while retaining the conservative
+        # match against any running worker when ancestry is unavailable.
+        with StateStore.live_read(db_path).read_transaction() as conn:
+            return conn.execute(sql, params).fetchone() is not None
+
     if no_state_writes or windows:
         # SQLite mode=ro can create a shared-memory sidecar for a WAL database.
         # An immutable connection does not see the WAL, so fail closed if the

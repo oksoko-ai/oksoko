@@ -773,9 +773,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         default=True,
         help="Print snippets without modifying any existing CLI configuration (default)",
     )
-    p_int.add_argument("--audit", action="store_true", help="Audit registered client Skill and MCP compatibility")
-    p_int.add_argument("--apply", action="store_true", help="Preview or apply reversible Skill and MCP updates")
-    p_int.add_argument("--rollback", metavar="BACKUP_ID", help="Preview or roll back an integration backup")
+    modes = p_int.add_mutually_exclusive_group()
+    modes.add_argument("--audit", action="store_true", help="Audit registered client Skill and MCP compatibility")
+    modes.add_argument("--apply", action="store_true", help="Preview or apply reversible Skill and MCP updates")
+    modes.add_argument("--rollback", metavar="BACKUP_ID", help="Preview or roll back an integration backup")
     p_int.add_argument(
         "--mode",
         choices=("skill_only", "multi_project_readonly", "multi_project_workflows"),
@@ -1200,7 +1201,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             from oksoko.web import mint_running_panel_pair_code
 
             paths = engine.paths if engine is not None else resolve_paths()
-            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+            if is_managed_worker_readonly(paths.db_file):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
             result = mint_running_panel_pair_code(args.port, state_dir=paths.state_dir)
             print(json.dumps(result) if args.json else result["code"])
@@ -1209,7 +1210,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             from oksoko.web import open_running_panel
 
             paths = engine.paths if engine is not None else resolve_paths()
-            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+            if is_managed_worker_readonly(paths.db_file):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
             if open_running_panel(args.port, start_panel=_panel_task_starter(args.port),
                                   fallback_on_timeout=sys.platform == "darwin" or sys.platform.startswith("linux"),
@@ -1230,7 +1231,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             from oksoko.interactive_update import offer_job_update
 
             paths = resolve_paths()
-            if not is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+            if not is_managed_worker_readonly(paths.db_file):
                 result = offer_job_update(
                     paths, sys.argv[1:] if argv is None else argv,
                     lambda version: main(["update", "apply", version, "--confirm"]),
@@ -1241,7 +1242,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             _validate_adapter_arguments(args)
         if args.command == "setup":
             paths = engine.paths if engine is not None else resolve_paths()
-            if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
+            if is_managed_worker_readonly(paths.db_file, no_state_writes=args.setup_action == "check"):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
             if args.setup_action == "check":
                 _print_output(_setup_check(), args.json, _print_setup_check)
@@ -1260,7 +1261,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 return 1
             _print_output(report, args.json, _print_setup_verification)
             return int(not all(profile["admitted"] for profile in report["providers"]))
-        project_path = (args.project or Path.cwd()).resolve()
+        project = args.project or Path.cwd()
+        try:
+            # Non-strict resolution suppresses symlink loops on Python 3.13+.
+            project_path = project.resolve(strict=args.command == "rebind")
+        except (FileNotFoundError, NotADirectoryError):
+            # Rebind reports missing targets itself.
+            project_path = project.absolute()
+        except (RuntimeError, OSError) as exc:
+            raise ValueError("Cannot resolve project path. Check for a symlink loop.") from exc
         if args.command == "acp-serve":
             from oksoko.acp_bridge import OksokoACPBridge
 

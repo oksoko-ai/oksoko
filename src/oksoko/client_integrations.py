@@ -14,6 +14,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import sys
 import tomllib
 from collections import Counter
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, integrations
+from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
 from .config import OksokoPaths, load_global_config
 from .platform import get_platform
@@ -83,17 +85,29 @@ def _environment(paths):
     return {name: str(directory.parent) for name, directory in zip(names, directories, strict=True)}
 
 
+def _launcher(oksoko_bin: str | None) -> tuple[str, list[str]]:
+    command = oksoko_bin or shutil.which("oksoko")
+    if command:
+        return str(Path(command).expanduser().absolute()), []
+    local = Path.home() / ".local" / "bin" / "oksoko"
+    if os.name != "nt" and local.is_file() and os.access(local, os.X_OK):
+        return str(local.absolute()), []
+    source = str(Path(__file__).resolve().parents[1])
+    return str(Path(sys.executable).absolute()), ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER, source]
+
+
 def _command(oksoko_bin):
-    return str(oksoko_bin or shutil.which("oksoko") or "oksoko")
+    return _launcher(oksoko_bin)[0]
 
 
 def _entry(paths, mode, oksoko_bin, key):
-    args = ["mcp-serve", "--multi-project"]
+    command, prefix = _launcher(oksoko_bin)
+    args = [*prefix, "mcp-serve", "--multi-project"]
     if mode == READONLY:
         args.append("--read-only")
     else:
         args.extend(["--external-workflows", "--external-owner-key-file", str(key)])
-    return {"command": _command(oksoko_bin), "args": args, "env": _environment(paths)}
+    return {"command": command, "args": args, "env": _environment(paths)}
 
 
 def _parse(text, toml):
@@ -151,7 +165,9 @@ def _audit_mcp(paths, profile, oksoko_bin):
             result["mode"] = READONLY
     env = entry.get("env", {})
     pins = _environment(paths)
-    current = (result["mode"] and "mcp-serve" in flags and entry.get("command") == _command(oksoko_bin)
+    command, prefix = _launcher(oksoko_bin)
+    current = (result["mode"] and "mcp-serve" in flags and entry.get("command") == command
+               and args[:len(prefix)] == prefix
                and isinstance(env, dict) and "HOME" not in env
                and all(env.get(k) == v for k, v in pins.items())
                and env.get("OKSOKO_HOME") == pins.get("OKSOKO_HOME"))
@@ -277,7 +293,7 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         else:
             info = key.stat()
             if (not re.fullmatch(r"[0-9a-f]{64}\n?", existing)
-                    or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
+                    or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
                 raise ValueError("Invalid or insecure external owner key")
     plan = {"mode": mode, "profiles": selected, "changes": [c.preview() for c in changes],
             "change_count": len(changes), "blocked": any(c.action == "blocked" for c in changes),
