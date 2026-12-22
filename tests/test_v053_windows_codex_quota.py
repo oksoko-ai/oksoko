@@ -110,7 +110,7 @@ class TestLocalCodexAppServer(unittest.TestCase):
                 import sys
                 import time
 
-                assert sys.argv[1:] == ["-c", "mcp_servers={}", "app-server"]
+                assert sys.argv[1:] == ["-c", "mcp_servers={{}}", "app-server"]
                 init = json.loads(sys.stdin.readline())
                 assert init["method"] == "initialize"
                 print(json.dumps({{"jsonrpc": "2.0", "id": init["id"], "result": {{}}}}), flush=True)
