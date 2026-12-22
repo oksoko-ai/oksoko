@@ -61,9 +61,10 @@ class WindowsSandboxAclTests(unittest.TestCase):
     OWNER = struct.pack("<BB6sI", 1, 1, b"\x00\x00\x00\x00\x00\x05", 1000)
     SANDBOX = OWNER[:-4] + struct.pack("<I", 1001)
     UNKNOWN = OWNER[:-4] + struct.pack("<I", 1002)
+    SYSTEM = OWNER[:-4] + struct.pack("<I", 18)
 
     def check_acl(self, sid, mask, *, ancestor=False, private=True, directory=True,
-                  resolved_domain="TESTHOST", sid_type=4, owner=None):
+                  resolved_domain="TESTHOST", sid_type=4, owner=None, system=False):
         ace = struct.pack("<BBHI", 0, 0, 8 + len(sid), mask) + sid
         acl = ctypes.create_string_buffer(struct.pack("<BBHHH", 2, 0, 8 + len(ace), 1, 0) + ace)
         file_owner = ctypes.create_string_buffer(owner or self.OWNER)
@@ -94,13 +95,15 @@ class WindowsSandboxAclTests(unittest.TestCase):
             return True
 
         trusted = [token_owner]
+        # Match _trusted_sids: LocalSystem is a trusted principal but not a private-state owner.
+        machine = [token_owner, ctypes.create_string_buffer(self.SYSTEM)] if system else trusted
         security = {
             "GetSecurityInfo": security_info, "EqualSid": equal_sid, "GetAce": get_ace,
             "LookupAccountNameW": lookup,
         }
         kernel = {"GetComputerNameW": computer_name, "LocalFree": lambda _descriptor: None}
         with (
-            patch.object(_windows, "_trusted_sids", return_value=nullcontext((trusted,) * 4)),
+            patch.object(_windows, "_trusted_sids", return_value=nullcontext((trusted, machine, machine, machine))),
             patch.object(_windows, "_security_api", side_effect=lambda name, *_args: security[name]),
             patch.object(_windows, "kernel", side_effect=lambda name, *_args: kernel[name]),
             patch.object(_windows, "_sid_string", return_value="S-1-5-21-1002"),
@@ -119,6 +122,18 @@ class WindowsSandboxAclTests(unittest.TestCase):
             for right in (0x2, 0x4, 0x10, 0x40, 0x100, 0x10000, 0x40000, 0x80000, 0x10000000, 0x40000000):
                 with self.subTest(options=options, right=hex(right)), self.assertRaises(UnsafePathError):
                     self.check_acl(self.SANDBOX, self.READ_EXECUTE | right, **options)
+
+    def test_system_owned_shared_directory_is_accepted_without_relaxing_other_checks(self):
+        shared = {"private": False, "system": True}
+        self.check_acl(self.OWNER, 0x001F01FF, owner=self.SYSTEM, **shared)
+        self.check_acl(self.SANDBOX, self.READ_EXECUTE, owner=self.SYSTEM, **shared)
+        for options in ({"private": True}, {"directory": False}, {"directory": False, "private": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(UnsafePathError, "unverified owner"):
+                self.check_acl(self.OWNER, 0x001F01FF, owner=self.SYSTEM, **{**shared, **options})
+        with self.assertRaisesRegex(UnsafePathError, "unverified owner"):
+            self.check_acl(self.OWNER, 0x001F01FF, owner=self.UNKNOWN, **shared)
+        with self.assertRaisesRegex(UnsafePathError, "unverified principal"):
+            self.check_acl(self.UNKNOWN, self.READ_EXECUTE | 0x2, owner=self.SYSTEM, **shared)
 
     def test_private_files_and_unknown_principals_keep_existing_protection(self):
         for sid, options in (

@@ -63,6 +63,13 @@ def discover_client_profiles(paths: OksokoPaths, home: Path | None = None) -> li
     return profiles
 
 
+def _read_failure(exc):
+    """Describe a refused client file without its contents."""
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return str(exc)
+
+
 def _digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -123,6 +130,8 @@ def _audit_mcp(paths, profile, oksoko_bin):
         status, entry = _parse(integrations._load(path), profile.provider == "codex")
     except UnicodeDecodeError:
         status, entry = "corrupt", None
+    except (OSError, ValueError) as exc:
+        return {"path": str(path), "status": "blocked", "mode": None, "reason": _read_failure(exc)}
     result = {"path": str(path), "status": status, "mode": None}
     if entry is None:
         return result
@@ -165,6 +174,9 @@ def audit_client_integrations(paths: OksokoPaths, *, home: Path | None = None,
                 status = "missing" if text is None else "current" if _digest(text) == canonical else "outdated"
             except UnicodeDecodeError:
                 status = "outdated"
+            except (OSError, ValueError) as exc:
+                skills.append({"path": str(path), "status": "blocked", "reason": _read_failure(exc)})
+                continue
             skills.append({"path": str(path), "status": status})
         mcp = _audit_mcp(paths, profile, oksoko_bin)
         attention = any(item["status"] != "current" for item in [*skills, mcp])

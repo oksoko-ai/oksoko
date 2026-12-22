@@ -277,6 +277,11 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True, d
         equal_sid = _security_api("EqualSid", w.BOOL, ctypes.c_void_p, ctypes.c_void_p)
         with _trusted_sids() as (leaf_owners, ancestor_owners, trusted_aces, ancestor_aces):
             allowed_owners = ancestor_owners if ancestor else leaf_owners
+            if directory and not private and not ancestor:
+                # Windows creates the user profile directory with LocalSystem as its owner.
+                # Shared directories may belong to the principals whose ACEs are trusted
+                # below. Private state and all files still need the user or token owner.
+                allowed_owners = trusted_aces
             if not dacl or not owner:
                 raise UnsafePathError("Windows path has an unverified owner or DACL")
             if not any(equal_sid(owner, sid) for sid in allowed_owners):

@@ -6,9 +6,11 @@ import tempfile
 import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from oksoko import client_integrations as clients
 from oksoko.config import resolve_paths
+from oksoko.platform import UnsafePathError
 from oksoko.store import StateStore
 
 
@@ -83,6 +85,37 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertEqual(self.audit()["claude"]["mcp"]["status"], "current")
         clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
         self.assertEqual(self.snapshot(), before)
+
+    def test_refused_file_is_reported_without_stopping_the_audit(self):
+        self.write(self.claude, "{}")
+        self.write(self.codex, 'secret = "fake-sensitive-setting"')
+        skill = self.home / ".agents/skills/oksoko/SKILL.md"
+        load = clients.integrations._load
+
+        def refuse(path):
+            if path == self.claude:
+                raise UnsafePathError("Windows path has an unverified owner: S-1-5-21-1 (home)")
+            if path == skill:
+                raise PermissionError(13, "Permission denied", str(path))
+            return load(path)
+
+        with patch.object(clients.integrations, "_load", side_effect=refuse):
+            report = clients.audit_client_integrations(self.paths, **self.options)
+            rows = {p["profile_id"]: p for p in report["profiles"]}
+            self.assertEqual(rows["claude"]["mcp"], {
+                "path": str(self.claude), "status": "blocked", "mode": None,
+                "reason": "Windows path has an unverified owner: S-1-5-21-1 (home)",
+            })
+            self.assertEqual(rows["codex"]["skills"][1],
+                             {"path": str(skill), "status": "blocked", "reason": "Permission denied"})
+            # A change still stops at the refused file.
+            with self.assertRaisesRegex(UnsafePathError, "unverified owner"):
+                self.apply(profiles=["claude"], mode=clients.READONLY)
+        self.assertEqual(rows["codex"]["mcp"]["status"], "missing")
+        self.assertEqual(rows["agy"]["mcp"]["status"], "missing")
+        self.assertTrue(rows["claude"]["needs_attention"])
+        self.assertEqual(report["summary"]["mcp"], {"blocked": 1, "missing": 2})
+        self.assertNotIn("fake-sensitive-setting", json.dumps(report))
 
     def test_stale_project_identity_and_environment(self):
         project = self.root / "project"
