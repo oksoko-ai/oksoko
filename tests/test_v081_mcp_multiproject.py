@@ -61,13 +61,13 @@ class MultiProjectTests(unittest.TestCase):
         with self.assertRaises(SecurityError):
             OksokoMCPServer(self.engine)
         single = self.client(bound_project_path=self.first)
-        row, = self.call(single, "projects")["projects"]
-        self.assertEqual(set(row), {"project_id", "name", "canonical_path", "workspace_type",
-                                    "allowed_providers", "identity_status"})
-        self.assertEqual(row["canonical_path"], str(self.first))
-        self.assertEqual(row["identity_status"], "ok")
+        self.call(single, "projects", denied=True)
         rows = self.call(self.multi, "projects")["projects"]
         self.assertEqual({x["canonical_path"] for x in rows}, {str(self.first), str(self.second)})
+        row = next(x for x in rows if x["canonical_path"] == str(self.first))
+        self.assertEqual(set(row), {"project_id", "name", "canonical_path", "workspace_type",
+                                    "allowed_providers", "identity_status"})
+        self.assertEqual(row["identity_status"], "ok")
         self.engine.forget_project(self.second, confirm=True)
         self.assertEqual(self.call(self.multi, "projects")["projects"], [row])
         self.call(self.multi, "status", self.second, denied=True)

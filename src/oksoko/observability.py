@@ -53,6 +53,7 @@ EVENT_CATALOG = {
     "onboarding.completed": "Operator applied an approved panel onboarding plan.",
     "opencode.model_attempt": "An OpenCode free-model attempt finished with its verified outcome.",
     "project.config_updated": "Registered project settings changed.",
+    "project.directory_rebound": "Operator confirmed rebinding a project to a replaced directory identity.",
     "project.paused": "Automatic task resumption was disabled.",
     "project.forgotten": "Operator archived a project registration.",
     "project.restored": "Operator registered a previously forgotten directory again.",

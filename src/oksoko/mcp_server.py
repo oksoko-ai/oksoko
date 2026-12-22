@@ -695,6 +695,8 @@ class OksokoMCPServer:
             raise SecurityError(f"MCP server is running in read-only mode; tool {name!r} denied")
 
         if name == "oksoko_projects":
+            if not self.multi_project:
+                raise SecurityError("oksoko_projects requires --multi-project")
             return self._projects()
 
         if name == "oksoko_status":

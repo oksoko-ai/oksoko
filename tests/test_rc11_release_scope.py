@@ -32,7 +32,7 @@ elif args == ['auth', 'status']:
     print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai'}))
 elif args == ['login', 'status']:
     print('Logged in using ChatGPT')
-elif args == ['app-server']:
+elif args == ['-c', 'mcp_servers={}', 'app-server']:
     sys.exit(0)
 else:
     with (home / 'fixture-launches').open('a') as log:
