@@ -2,6 +2,16 @@
 
 Notable changes to Oksoko are documented here.
 
+## Unreleased
+
+- Complete `oksoko integrate --audit` on Windows when `SYSTEM` or `Administrators` owns the home directory. Files owned by another user are still refused, and the audit reports a refused client file on its own row with a reason.
+- Keep the Windows panel access key in the private Oksoko state directory. `oksoko web pair` now states why it skipped a key file.
+- Stop reporting success for runs without a usable answer. Read-only runs fail and write runs without verified changes need review.
+- Pass the selected effort to workers. Add `run --delegate-effort` and show requested, planned and reported effort, including provider defaults.
+- Name conflicting provider settings such as `notify` without showing their values. Clarify in the panel, CLI help and Skill that separate copies use TEAM workers, that SOLO writes to the registered folder, and that agents make no local commits on their own.
+- Reject a pending delivery with `oksoko deliverables discard` or **Reject** in the panel preview. Project and captured files stay unchanged.
+- Rename the main menu entry to **All jobs** and the project tab to **Project jobs**.
+
 ## [0.8.1]
 
 - Add `oksoko mcp-serve --multi-project` and `oksoko_projects` discovery. Require explicit project selection, isolate traces by project and distinguish requested, planned and reported execution details. Missing evidence stays unknown.

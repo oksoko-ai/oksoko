@@ -4,6 +4,16 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## Yayımlanmadı
+
+- Windows’ta ev dizininin sahibi `SYSTEM` veya `Administrators` olduğunda `oksoko integrate --audit` tamamlanır. Başka bir kullanıcıya ait dosyalar yine reddedilir. Denetim, reddedilen istemci dosyasını kendi satırında nedeniyle bildirir.
+- Windows panel erişim anahtarı özel Oksoko durum dizininde tutulur. `oksoko web pair`, atladığı anahtar dosyasının nedenini açıklar.
+- Kullanılabilir yanıt vermeyen çalıştırmalar başarılı görünmez. Salt okunur işler hata, doğrulanmış değişikliği olmayan yazma işleri inceleme durumuna geçer.
+- Seçilen efor çalışanlara iletilir. `run --delegate-effort` eklendi. İstenen, planlanan ve bildirilen efor, sağlayıcı varsayılanı dahil ayrı gösterilir.
+- Çakışan sağlayıcı ayarlarının yalnızca adı (örneğin `notify`) gösterilir, değeri gösterilmez. Panel, CLI yardımı ve Skill; ayrı kopya için TEAM çalışanlarının kullanıldığını, SOLO kipinin kayıtlı klasöre yazdığını ve ajanların kendiliğinden commit oluşturmadığını açıklar.
+- Bekleyen bir teslimat `oksoko deliverables discard` veya panel önizlemesindeki **Reddet** düğmesiyle reddedilebilir. Proje dosyaları ve hazırlanan dosyalar değişmez.
+- Ana menüdeki bölümün adı **Tüm işler**, proje sekmesinin adı **Proje işleri** oldu.
+
 ## [0.8.1]
 
 - Çok projeli güvenli MCP (`oksoko mcp-serve --multi-project`, `oksoko_projects` keşfi, açık proje seçimi, proje bazlı İz izolasyonu ve uydurma olmadan görev atıfı).
