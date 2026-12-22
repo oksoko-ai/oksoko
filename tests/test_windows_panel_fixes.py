@@ -233,7 +233,7 @@ class TestWindowsPanelKey(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No private access-key file was found") as refused:
             web._read_panel_access_key(web._panel_key_roots(self.state))
         message = str(refused.exception)
-        self.assertIn(f"{key}: Windows path grants access to an unverified principal: S-1-5-32-546", message)
+        self.assertIn(f"{key} (Windows path grants access to an unverified principal: S-1-5-32-546", message)
         self.assertNotIn("b" * 64, message)
 
     def test_missing_key_has_no_skip_details(self) -> None:
