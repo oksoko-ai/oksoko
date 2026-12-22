@@ -538,6 +538,26 @@ oksoko --project /path/to/project mcp-serve --read-only
 oksoko integrate --dry-run       # Preview a project-bound read-only MCP entry for a compatible client
 ```
 
+For assisted setup, tell the assistant which clients and projects to use. It can run these checks and explain proposed changes in chat.
+
+For several registered projects, preview the entry with `oksoko integrate --dry-run --multi-project`. The client starts `oksoko mcp-serve --multi-project` in read-only mode by default. If the target is ambiguous, call `oksoko_projects` and ask the user to select a canonical path. Pass that path as `project_path` on each project operation, including quota and trace calls. Never silently switch projects. A task ID from another project cannot retrieve its trace. Only owner-bound shared workflows can extend this mode. Direct write flags and single-worker dispatch are unavailable.
+
+When reporting a run, separate requested, planned and reported profile, model and effort. Include observed quota and its timestamp, any recorded handover and the final result. Mark missing information as unknown.
+
+### Update or restore client integrations
+
+During setup and upgrades, run `oksoko integrate --audit` to check Skill and MCP compatibility in default locations and registered profiles. Always specify the approved profiles and mode. Omitting them selects all discovered profiles and defaults to `multi_project_workflows`, which requires authorization for owner-bound workflows. Choose `skill_only` to leave MCP untouched.
+
+For example, preview a read-only connection for the default Codex profile with `oksoko integrate --apply --profiles codex --mode multi_project_readonly`. Review the affected files and blockers. After approval, run `oksoko integrate --apply --confirm --profiles codex --mode multi_project_readonly`. Save the returned `backup_id` when files change. Reconnect the client, repeat the audit and verify tool discovery and project status.
+
+Preview a restore with `oksoko integrate --rollback <id>` using that backup ID. After approval, run `oksoko integrate --rollback <id> --confirm`. If files changed since the update, stop and review the differences.
+
+### Recover a replaced project directory (ENV1)
+
+If a checkout was replaced at its registered path, run `oksoko --project /path/to/project rebind` for a read-only preview. Verify the project ID, path, old and new identities and history counts. Resolve any blockers first. Only if `can_rebind` is true and the user confirms the replacement belongs to this project, run `oksoko --project /path/to/project rebind --confirm`. The identity change and audit event commit together. The project ID, tasks, checkpoints and uncommitted changes remain intact. Repeat the preview to verify `ok`.
+
+### External Director preview
+
 On a build that supports External Director, an operator can preview an explicit
 worker binding for a Claude Code, Codex, or Antigravity originating session.
 Use the native provider's official sign-in on the Oksoko host. Named profiles
@@ -757,7 +777,7 @@ Use `oksoko --json paths` to inspect resolved locations without creating state. 
 
 An acknowledgement expires after 24 hours. A failed authoritative status probe can clear the acknowledgement, even if the failure was temporary, whereas a project-scoped context block on one project leaves global acknowledgements intact for clean projects. Check that the account is reachable and still subscription-only before confirming again. A change in the account, profile, executable or inspected settings can also require a fresh acknowledgement.
 
-Managed Claude and Codex dispatch requires a clean provider project context. Verified read-only Oksoko MCP entries matching the exact `oksoko --project <project> integrate --dry-run` proposal for the active project and state (in `~/.claude.json`, `.mcp.json`, or `~/.codex/config.toml`) are accepted alongside managed runs, while foreign, writable, tampered, or cross-project MCP entries and active provider billing, hook, plugin, or command overrides remain fail-closed blocked. Keep native integration settings under operator control; the dry-run integration command only previews a proposal.
+Codex user sessions can keep active MCP servers in the user profile's `config.toml`. `NativeContext` validates the Oksoko entry and still rejects unsupported write options, project or system MCP overrides, and unsafe billing or hook settings fail-closed. Managed Codex workers launch with `-c mcp_servers={}`, disabling all user MCP servers. Claude has separate settings checks.
 
 Managed Claude starts with `--setting-sources user --strict-mcp-config --mcp-config '{"mcpServers":{}}'`. Claude then loads neither project nor local settings files and no MCP servers, so a project may carry its own Claude setup:
 

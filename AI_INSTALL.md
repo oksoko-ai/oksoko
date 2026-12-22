@@ -79,7 +79,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-Check that the version matches the approved source. A reviewed v0.8.0 checkout reports `oksoko 0.8.0`. Retain its commit or archive digest. To verify the task and deliverable flow with zero agents, run `"$OKSOKO" try --json` with Git available. It uses fake providers and a disposable local sample. The same simulation is available from the panel's **Try demo**. For the optional read-only MCP check below, use a fresh temporary project and state.
+Check that the version matches the approved source. A reviewed v0.8.1 checkout reports `oksoko 0.8.1`. Retain its commit or archive digest. To verify the task and deliverable flow with zero agents, run `"$OKSOKO" try --json` with Git available. It uses fake providers and a disposable local sample. The same simulation is available from the panel's **Try demo**. For the optional read-only MCP check below, use a fresh temporary project and state.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -113,7 +113,17 @@ The Panel targets the user's default home integrations. For a named client profi
 
 For a noninteractive Codex session, obtain tool approval before launch. Enable only the shell actions or MCP tools approved for the selected project and scope. If the session's sandbox or tool permissions block an approved action, record it as `BLOCKED` and continue with the permitted checks.
 
-**Optional MCP.** Obtain approval for the exact client, native scope and registered project. Use the Panel preview or run `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` using the intended Oksoko state. Preserve the generated absolute command, arguments and environment, including a resolved `OKSOKO_HOME` when present. Confirm the canonical project path and read-only mode before applying. In the selected client, use tool discovery and project-scoped status to verify the same binding. Use the supported preview/remove path for a new entry. If you replaced an existing entry, privately back up and restore its approved prior values if rollback is needed. If an unrelated change intervened, merge only the Oksoko entry or stop.
+**Assisted setup and upgrades.** Run the following steps yourself and explain the scope in chat.
+
+During initial setup and upgrades, run `oksoko integrate --audit` to check the personal Skill and MCP configuration. Preview `oksoko integrate --apply` with explicit `--profiles` and `--mode`. Choose `skill_only` or `multi_project_readonly` as agreed. The default covers all discovered profiles and enables `multi_project_workflows`, which needs separate approval. After approval run `oksoko integrate --apply --confirm` with the same options. Keep the backup ID, reconnect and verify discovery. Preview `oksoko integrate --rollback <id>` before an approved `oksoko integrate --rollback <id> --confirm`. Stop if later edits conflict.
+
+With `oksoko mcp-serve --multi-project`, call `oksoko_projects` when the target is ambiguous and ask the user to choose. Pass the canonical `project_path` on each project call. Never silently switch projects, even if a trace lookup fails.
+
+For a changed directory identity at the registered path (ENV1), preview with `oksoko rebind` in that directory. Verify the project ID and replacement with the user. Run `oksoko rebind --confirm` only with approval and `can_rebind` true.
+
+Codex user sessions may keep active MCP servers. Oksoko checks its own entry and disables MCP for managed Codex workers with `-c mcp_servers={}`.
+
+**Optional single-project MCP.** Obtain approval for the exact client, native scope and registered project. Use the Panel preview or run `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` using the intended Oksoko state. Preserve the generated absolute command, arguments and environment, including a resolved `OKSOKO_HOME` when present. Confirm the canonical project path and read-only mode before applying. In the selected client, use tool discovery and project-scoped status to verify the same binding. Use the supported preview/remove path for a new entry. If you replaced an existing entry, privately back up and restore its approved prior values if rollback is needed. If an unrelated change intervened, merge only the Oksoko entry or stop.
 
 **Real execution.** For selected profiles only, ask before running `oksoko agents inspect <profile> --json` or **Verify** in the setup panel. Follow the [Zero-Terminal Rule](#zero-terminal-rule) for sign-in or billing. Check the approved project and allowlist before the first run. Keep unverified profiles out. Read-only MCP exposes information. A separate opt-in and project, owner, and worker checks are required for external dispatch or shared workflows. [Local MCP procedure](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) · [Oksoko Skill](skills/oksoko/SKILL.md)
 
@@ -202,7 +212,7 @@ Yeniden kurulumda tek servis kaydı ve tek yanıt veren dinleyici olduğunu kont
 ### 3. Oksoko’yu kur ve çevrimdışı doğrula
 
 1. Yalnızca onaylı yerel planla ilerleyin. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.8.0 için `oksoko 0.8.0` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.8.1 için `oksoko 0.8.1` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
 3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 4. Oturumu doğrula ve yerel MCP yapılandırmasını öner
@@ -211,8 +221,18 @@ Yeniden kurulumda tek servis kaydı ve tek yanıt veren dinleyici olduğunu kont
 2. Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca seçilen profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı paneli seçtiyse ancak sağlayıcı kontrolüne açıkça izin verdikten sonra aynı profil için **Doğrula** düğmesini kullanın. Her seçili profilin sonucunu kontrol edin ve erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Panel yeniden açılırsa veya hesap değişirse doğrulamayı tekrarlayın. Ayrıca onaylanan canlı doğrulamada abonelik kullanın, aşım ücretlerini ve ücretli API’ye geri dönüşü kapalı tutun. [Canlı doğrulama planı](docs/RELEASE_V1_CHECKLIST.md)
 3. Gerçek proje kaydını oluşturmadan veya değiştirmeden önce onay isteyin. Hedef Oksoko durumuyla `"$OKSOKO" --project "$PROJECT" --json integrate --dry-run` çalıştırın.
 4. Önerilen girdiyi açıklayın ve etkilenecek profil ya da dosyayı belirtin. Üretilen mutlak komutu, argüman listesini ve ortamı koruyun. Son argümanlar projenin mutlak yolunu ve salt okunur kipi belirler. `OKSOKO_HOME` ayarlanmışsa teklif, kurulum kabuğunun ortamını devralmayan istemciler için çözümlenmiş değeri taşır.
-5. Claude Code için JSON girdisini, seçilen kullanıcı veya yerel kapsamda `~/.claude.json` ya da proje kapsamında `.mcp.json` için önerin. Codex için seçilen profilde TOML girdisini (`~/.codex/config.toml`) kullanın. Antigravity için dry-run yerel stdio komutunu verir (ortam değişkeni varken `=` içeren yolları güvenli biçimde sarar). İlgili proje ve etkin durum için değiştirilmemiş salt okunur Oksoko girdisinin uygulanması yönetilen Claude/Codex çalıştırmalarıyla uyumludur. Yabancı, yazılabilir, kurcalanmış veya çapraz proje MCP girdileri engellenmeye devam eder. Salt okunur MCP önizlemesi yönetilen görev yetkisi vermez. Yönetilen `agy` çalıştırmaları proje, izolasyon ve faturalama kontrollerinden geçer. Kurulu istemci sürümünde desteklenen bir kayıt yolu yoksa adımı `BLOCKED` olarak kaydedin.
+5. Claude Code için JSON girdisini, seçilen kullanıcı veya yerel kapsamda `~/.claude.json` ya da proje kapsamında `.mcp.json` için önerin. Codex için seçilen profilde TOML girdisini (`~/.codex/config.toml`) kullanın. Antigravity için dry-run yerel stdio komutunu verir (ortam değişkeni varken `=` içeren yolları güvenli biçimde sarar). İlgili proje ve etkin durum için değiştirilmemiş salt okunur Oksoko girdisinin uygulanması yönetilen Claude/Codex çalıştırmalarıyla uyumludur. Codex kullanıcı oturumunda etkin MCP sunucuları kalabilir. Oksoko kendi girdisini doğrular ve yönettiği Codex çalışanlarında `-c mcp_servers={}` ile tüm MCP sunucularını devre dışı bırakır. Salt okunur MCP önizlemesi yönetilen görev yetkisi vermez. Yönetilen `agy` çalıştırmaları proje, izolasyon ve faturalama kontrollerinden geçer. Kurulu istemci sürümünde desteklenen bir kayıt yolu yoksa adımı `BLOCKED` olarak kaydedin.
 6. Mevcut yapılandırmayı veya aynı adlı girdiyi değiştirmeden ve istemciyi yeniden başlatmadan önce açık onay bekleyin. Onaydan sonra diğer girdileri ve geri yüklenebilir önceki kopyayı koruyun. Maskelenmiş farkı, araç keşfini ve proje bağını doğrulayın. İstemci bir model veya sağlayıcı çağrısı gerektiriyorsa o işlem için ayrıca onay isteyin.
+
+### İstemci güncellemeleri ve proje kurtarma
+
+Aşağıdaki işlemleri kullanıcı adına yürütün ve kapsamı sohbette açıklayın.
+
+İlk kurulumda ve her yükseltmede `oksoko integrate --audit` ile kişisel Skill ve MCP uyumluluğunu denetleyin. `oksoko integrate --apply` ile önizleme yaparken `--profiles` ve `--mode` seçeneklerini açıkça belirtin. Kullanıcının seçimine göre `skill_only` veya `multi_project_readonly` kullanın. Varsayılan ayarlar bulunan tüm profilleri kapsar ve ayrıca onay gerektiren `multi_project_workflows` kipini açar. Onaydan sonra aynı seçeneklerle `oksoko integrate --apply --confirm` çalıştırın. Yedek kimliğini saklayın, yeniden bağlanın ve istemcinin araçları gördüğünü doğrulayın. Geri alma işlemini `oksoko integrate --rollback <id>` ile inceleyin. Onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. Sonraki düzenlemelerle çakışma varsa durun.
+
+`oksoko mcp-serve --multi-project` kullanırken hedef belirsizse `oksoko_projects` aracını çağırın ve kullanıcıdan projeyi seçmesini isteyin. Her proje çağrısında kayıtlı tam yolu `project_path` olarak iletin. Görev izi bulunamasa bile kullanıcıya sormadan başka projeye geçmeyin.
+
+Kayıtlı yoldaki dizinin kimliği değiştiyse (ENV1) o dizinde `oksoko rebind` ile salt okunur önizleme yapın. Proje kimliğini ve yeni dizini kullanıcıyla doğrulayın. Yalnızca kullanıcı onay verirse ve `can_rebind` doğruysa `oksoko rebind --confirm` çalıştırın.
 
 Salt okunur görev devri veya ortak çalışma modları açıkça onaylandığında [yerel MCP kurulumunu](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions) ve [Oksoko skill’ini](skills/oksoko/SKILL.md) izleyin. Gönderimi açmadan önce proje, iş sahibi ve çalışacak profilin kapsamını doğrulayın.
 

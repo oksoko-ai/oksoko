@@ -33,7 +33,7 @@ Ask the assistant to read [AI_INSTALL.md](AI_INSTALL.md), inspect locally, and s
 
 ## Prerequisites, Official Releases, and Platforms
 
-- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.0` panel and onboarding update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.1` client integration and project recovery update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
 - **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
 - **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
@@ -50,7 +50,9 @@ See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platfor
 
 1. Extract the reviewed archive to a folder you will keep. Open the launcher in the table. It installs a user command and can register a background service on supported systems.
 2. Open the local panel in your browser. Select one or more purposes. Review the discovered clients and cached readiness. With one ready account, choose an authorized workspace. If sign-in is needed, use **Agents & Quota** and verify the selected account explicitly.
-3. Use **Try demo** to simulate a run without connecting an account or selecting a real workspace. Use **Settings → Integrations** for client setup and **Settings → Telegram** for optional bot pairing. A local read-only MCP connection exposes project information. Dispatch requires a separate opt-in. [MCP setup](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions)
+3. Use **Try demo** to simulate a run without connecting an account or selecting a real workspace. Use **Settings → Integrations** for client setup and **Settings → Telegram** for optional bot pairing. One read-only MCP connection can serve several registered projects. Choose the project explicitly for each request. Dispatch requires a separate opt-in. [MCP setup](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions)
+
+Your assistant can [audit and update client integrations](docs/USAGE.md#update-or-restore-client-integrations) during setup or upgrades and keep a backup for rollback. If you replaced a project folder at the same path, ask it to [preview directory recovery](docs/USAGE.md#recover-a-replaced-project-directory-env1) before changing the registration.
 
 With a running service, `oksoko web open` opens the panel. Without one, both that command and `oksoko web --open` can stay in the foreground. Supervise the process and check the local response with a timeout. On a headless host use private pairing as described in the [installation guide](docs/INSTALLATION.md).
 

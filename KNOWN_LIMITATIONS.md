@@ -25,6 +25,12 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
+## v0.8.1 project and client boundaries
+
+- Multi-project MCP requires an explicit registered path for project operations. Traces stay within that project. Only read-only access and owner-bound shared workflows are supported in this mode. Provider reports may omit model, effort or quota. A transient `web-...` submission that fails before admission has no task trace, so the panel hides the link.
+- ENV1 recovery only updates the directory identity at the registered path. Conflicting identities, active leases and pending or unverifiable restore journals block recovery. Rebinding cannot recover missing files.
+- Integration discovery covers default locations and registered profiles. Rollback refuses to overwrite subsequent file changes. Review interrupted updates against the backup. Codex user settings can contain active MCP servers. Managed workers disable them, and project and system MCP restrictions still apply.
+
 ## v0.8.0 panel and client scope
 
 The Jobs index searches loaded records. The conversation service returns up to 100 jobs. Project tasks and council histories have their own documented limits. Job evidence shows the latest recorded state and receipt evidence available to the requesting owner.

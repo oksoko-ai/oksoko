@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.1]
+
+- Add `oksoko mcp-serve --multi-project` and `oksoko_projects` discovery. Require explicit project selection, isolate traces by project and distinguish requested, planned and reported execution details. Missing evidence stays unknown.
+- Recover changed directory identities (ENV1) with `oksoko rebind [--confirm]`. The preview is read-only. Confirmation updates the identity and records an audit event atomically, preserving `project_id`, tasks, checkpoints and dirty working trees.
+- Allow active MCP servers in Codex user sessions through `NativeContext`. Managed Codex workers still launch with `-c mcp_servers={}`.
+- Discover client profiles and check Skill and MCP compatibility with `oksoko integrate --audit`. Back up changes with `--apply --confirm` and restore them with `--rollback <id> --confirm`.
+- Hide broken Trace links in the panel for transient `web-...` IDs when submission fails before task admission.
+
 ## [0.8.0]
 
 - Reorganize the panel into Work, Jobs, Projects, Agents, and Settings. Work keeps requests and drafts with their selected context. Project review and change preparation display their scope before submission.

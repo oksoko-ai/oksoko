@@ -38,6 +38,16 @@ Check the installed CLI for support before using these flows. If a command is un
 - With approval for checks that may contact the provider, check sign-in and billing evidence for the intended profile using `oksoko agents inspect <profile> --json`. If the operator opted into Panel setup, use **Verify selected profiles** for the same profile. Keep raw account details private. Leave any unavailable or unverified profile out and repeat verification after account changes or a Panel restart.
 - Register or update the intended project allowlist with operator approval using `oksoko init --allow` or `oksoko config --allow`. Preserve existing approved entries. Antigravity requires a Git checkout with a commit and passing usage and credit checks.
 
+#### Client setup, upgrades and recovery
+
+During initial setup and upgrades, run `oksoko integrate --audit` to check the personal Skill and MCP configuration. Preview `oksoko integrate --apply` with explicit `--profiles` and `--mode`. Choose `skill_only` or `multi_project_readonly` as agreed. The default covers all discovered profiles and enables `multi_project_workflows`, which needs separate approval. After approval run `oksoko integrate --apply --confirm` with the same options. Keep the backup ID, reconnect and verify discovery. Preview `oksoko integrate --rollback <id>` before an approved `oksoko integrate --rollback <id> --confirm`. Stop if later edits conflict.
+
+With `oksoko mcp-serve --multi-project`, call `oksoko_projects` when the target is ambiguous and ask the user to choose. Pass the canonical `project_path` on each project call. Never silently switch projects, even if a trace lookup fails.
+
+For a changed directory identity at the registered path (ENV1), preview with `oksoko rebind` in that directory. Verify the project ID and replacement with the user. Run `oksoko rebind --confirm` only with approval and `can_rebind` true.
+
+Report requested, planned and reported profile, model and effort separately. Include observed quota and time, recorded handover and result. Mark missing evidence as unknown. Never infer execution from a plan.
+
 ### Türkçe
 
 Önce kullanım amacını seçin: yapay zekâ istemcisi, web paneli ve isteğe bağlı Telegram birlikte kullanılabilir. `AI_INSTALL.md` içindeki plan, gizli değerleri maskeleme, onay, doğrulama ve geri alma adımlarını izleyin. Kurulu istemci, oturum gereksinimi veya kontrol edilmemiş hesap, hazır ajan ve doğrulanmış kurulumu ayrı bildirin. Bir hazır profil yeterlidir. Kullanıcı hesap seçmezse mevcut istemci dahil hiçbir hesabı kullanmadan çevrimdışı demoyu sunun.
@@ -64,6 +74,16 @@ Bu işlemlere başlamadan önce kurulu komutun gerekli özellikleri desteklediğ
 - Varsayılan oturum için profil kimliği olarak `claude`, `codex` veya `agy` kullanın. Temiz profiller, kullanıcıya ait ve mutlak yolu olan özel dizinlerde tutulur. POSIX sistemlerde bu dizinlerin izinleri `0700` olmalıdır. Bu dizinleri varsayılan sağlayıcı ayarlarından, diğer profillerden, kayıtlı projelerden ve Oksoko durumundan ayrı tutun. Profil dizini kullanıcının ev dizinini kapsamamalıdır. Kimlik bilgisi dosyalarını istemlere, günlüklere veya proje kopyalarına taşımayın.
 - Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca hedef profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı Panel kurulumunu seçtiyse aynı profil için **Seçili profilleri doğrula** düğmesini kullanın. Ham hesap bilgilerini gizli tutun. Erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Hesap değişince veya Panel yeniden açılınca doğrulamayı tekrarlayın.
 - Projenin izinli profil listesini kullanıcı onayıyla `oksoko init --allow` veya `oksoko config --allow` ile düzenleyin. Mevcut onaylı profilleri koruyun. Antigravity için commit içeren bir Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir.
+
+#### İstemci kurulumu, yükseltme ve kurtarma
+
+İlk kurulumda ve her yükseltmede `oksoko integrate --audit` ile kişisel Skill ve MCP uyumluluğunu denetleyin. `oksoko integrate --apply` ile önizleme yaparken `--profiles` ve `--mode` seçeneklerini açıkça belirtin. Kullanıcının seçimine göre `skill_only` veya `multi_project_readonly` kullanın. Varsayılan ayarlar bulunan tüm profilleri kapsar ve ayrıca onay gerektiren `multi_project_workflows` kipini açar. Onaydan sonra aynı seçeneklerle `oksoko integrate --apply --confirm` çalıştırın. Yedek kimliğini saklayın, yeniden bağlanın ve istemcinin araçları gördüğünü doğrulayın. Geri alma işlemini `oksoko integrate --rollback <id>` ile inceleyin. Onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. Sonraki düzenlemelerle çakışma varsa durun.
+
+`oksoko mcp-serve --multi-project` kullanırken hedef belirsizse `oksoko_projects` aracını çağırın ve kullanıcıdan projeyi seçmesini isteyin. Her proje çağrısında kayıtlı tam yolu `project_path` olarak iletin. Görev izi bulunamasa bile kullanıcıya sormadan başka projeye geçmeyin.
+
+Kayıtlı yoldaki dizinin kimliği değiştiyse (ENV1) o dizinde `oksoko rebind` ile salt okunur önizleme yapın. Proje kimliğini ve yeni dizini kullanıcıyla doğrulayın. Yalnızca kullanıcı onay verirse ve `can_rebind` doğruysa `oksoko rebind --confirm` çalıştırın.
+
+İstenen, planlanan ve bildirilen profil, model ve eforu ayrı ayrı belirtin. Gözlemlenen kotayı ve gözlem zamanını, kayda geçen görev devrini ve sonucu aktarın. Eksik bilgileri “bilinmiyor” olarak işaretleyin. Plandan yola çıkarak görevin nasıl yürütüldüğünü varsaymayın.
 
 ## Route the user's intent
 

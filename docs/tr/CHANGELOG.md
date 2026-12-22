@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.1]
+
+- Çok projeli güvenli MCP (`oksoko mcp-serve --multi-project`, `oksoko_projects` keşfi, açık proje seçimi, proje bazlı İz izolasyonu ve uydurma olmadan görev atıfı).
+- `ENV1` proje dizini kimliği uyuşmazlığı için salt okunur önizlemeli ve atomik `oksoko rebind [--confirm]` kurtarması (`project_id`, görevler, kontrol noktaları ve kirli çalışma ağacı korunur).
+- Codex kullanıcı oturumlarında aktif MCP desteği (`NativeContext`), yönetilen Codex işçilerinde `-c mcp_servers={}` izolasyonu korunarak.
+- Kayıtlı istemcilerde Skill ve MCP uyumluluk denetimi, yedekli güncelleme ve geri alma (`oksoko integrate --audit`, `--apply --confirm`, `--rollback <id> --confirm`).
+- Panelde görev kabulü öncesinde başarısız olan geçici `web-...` kimlikleri için kırık İz bağlantıları gizlendi.
+
 ## [0.8.0]
 
 - Panelde Çalış, İşler, Projeler, Ajanlar ve Ayarlar görünümleri. Proje incelemesi ve değişiklik hazırlığı ayrı yetkilerle gönderilir.
