@@ -91,13 +91,30 @@ Kayıtlı yoldaki dizinin kimliği değiştiyse (ENV1) o dizinde `oksoko rebind`
 |---|---|
 | Query local facts or explain a route | Use `oksoko --project "$PROJECT" --json status` or `oksoko --project "$PROJECT" --json route explain` with cached evidence. On a bound read-only MCP connection, use advertised status or route tools. For a new answer that needs a provider but no files, propose `run --mode chat --scope chat_only`. |
 | Review project files or ask for a second opinion | Confirm which project content may be shared and which profile may receive it. Use `run --mode solo --scope read_only --agent PROFILE`. Ask for evidence and file references. |
-| Change project files | Confirm paths, tests, profile, and write scope. Use `run --mode solo --scope workspace_write --agent PROFILE` for the isolated delivery. Inspect and preview it. Apply the reviewed digest separately with approval. |
-| Select a model or effort | Check the selected profile and model against the installed build's capabilities and cached admission using `route explain --model MODEL --effort EFFORT`. Treat route eligibility as cached preflight evidence. With approval, pass `--model MODEL --effort EFFORT` to `run`, or select `profile@model:effort` in `council run --members`. Confirm the actual selection from the available result evidence, and report when it is unknown. Avoid persistent profile edits for a per-run preference. |
+| Change project files in a separate copy (default) | Confirm paths, tests, profile, and write scope. Use `run --mode team --scope workspace_write --delegate-agent PROFILE --delegate "TASK" "BRIEF"`. The worker edits an isolated copy and returns a delivery. Inspect and preview it. Apply the reviewed digest separately with approval. |
+| Change project files directly | Use `run --mode solo --scope workspace_write --agent PROFILE` only when the user explicitly asks to edit the original folder. Say first that the agent writes there at once and that there may be no delivery to review. |
+| Select a model or effort | Check the selected profile and model against the installed build's capabilities and cached admission using `route explain --model MODEL --effort EFFORT`. Treat route eligibility as cached preflight evidence. With approval, pass `--model MODEL --effort EFFORT` to `run`. The effort also applies to `--delegate` workers unless `--delegate-effort` sets another one, and a blank effort means the provider default. For a council, select `profile@model:effort` in `council run --members`. Confirm the actual selection from the available result evidence, and report when it is unknown. Avoid persistent profile edits for a per-run preference. |
 | Joint council on a question or proposal | Use `work submit --mode council --request-id ID "BRIEF"` for shared workflow discussion and synthesis. Supply an approved registered `--project` before `work` only when the request needs its files and it is under the configured workflow root. Confirm participants and runner scope. Track the returned job ID with `work status JOB_ID`. |
 | Council review of a specific project | Use `oksoko --project "$PROJECT" council run "BRIEF" --members PROFILE_A,PROFILE_B` with explicitly approved eligible members. Check `council status COUNCIL_ID --json --strict` and `council show COUNCIL_ID` in the same project for coverage, findings, and synthesis. Use `--fix` only if the user authorizes an isolated fix and audit. |
 | Status or error | Use the original receipt. In the same project run `task-status TASK_ID_OR_KEY`, `trace TASK_ID`, or `logs --task TASK_ID` with `--json`. For a shared job or council query use `work status JOB_ID` or `council status COUNCIL_ID --json`. Report the observed state, error code, saved output, and required human action separately. |
 
 Agree on confirmation for actual provider calls, source exposure, file writes, queue changes, and charges before dispatch. Preserve the request ID and inspect existing receipts before retrying, including after a disconnect. For settings or billing errors use the setup rules above and leave the original request pending until the operator approves the next action.
+
+### Keep isolated work isolated
+
+**English**
+
+- When the user asks for a separate copy, a delivery to review, or no direct changes, use TEAM with a delegated worker. Never switch to SOLO `workspace_write` because isolation fails. Report the reason and ask.
+- The isolated copy starts from the last commit. Tell the user when uncommitted changes will be missing from it.
+- Isolation needs a Git project with at least one commit. Never run `git init`, commit, stash, or change branches in the user's project on your own. Ask first and name the exact files and the message.
+- Oksoko applies a delivery to the working tree and leaves the commit to the user. After a run, check `git status` and report the folder that actually changed.
+
+**Türkçe**
+
+- Kullanıcı ayrı kopya, incelenecek teslimat veya asıl klasöre dokunulmamasını isterse TEAM kipinde bir işçi görevlendirin. Yalıtım kurulamazsa SOLO `workspace_write` kipine geçmeyin. Nedenini bildirin ve sorun.
+- Ayrı kopya son commit’ten oluşturulur. Commit edilmemiş değişiklikler kopyada yer almayacaksa kullanıcıya söyleyin.
+- Yalıtım için en az bir commit içeren bir Git projesi gerekir. Kullanıcının projesinde kendiliğinizden `git init`, commit, stash veya dal değişikliği yapmayın. Önce dosyaları ve commit iletisini belirterek onay alın.
+- Oksoko teslimatı çalışma klasörüne uygular, commit’i kullanıcıya bırakır. Çalışmadan sonra `git status` ile kontrol edin ve gerçekte hangi klasörün değiştiğini bildirin.
 
 ### Resume only the authorized work
 

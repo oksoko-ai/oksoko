@@ -556,7 +556,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         "--scope",
         choices=["chat_only", "read_only", "workspace_write"],
         default="read_only",
-        help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit in an isolated copy (default: read_only)",
+        help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit files. --delegate workers edit an isolated copy and return a delivery, a SOLO agent can edit the project folder directly (default: read_only)",
     )
     p_run.add_argument("--allow-no-changes", action="store_true",
                        help="Allow a write task and its workers to succeed without changing files")
@@ -2423,6 +2423,8 @@ def _print_agents(adapters: list[dict[str, Any]]) -> None:
         caps = ", ".join(f"{k}={v}" for k, v in a["capabilities"].items())
         if a.get("settings_override_blocked"):
             state = "status=refused (settings override)"
+            if a.get("settings_override_names"):
+                state += f" conflicting={','.join(a['settings_override_names'])}"
         elif a.get("project_context_blocked"):
             state = "status=refused (project context)"
         else:

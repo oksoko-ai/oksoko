@@ -492,6 +492,7 @@ class AdapterRegistry:
                     managed_execution_block=self.managed_execution_block(name),
                     project_context_blocked=disc.project_context_blocked,
                     settings_override_blocked=disc.settings_override_blocked,
+                    settings_override_names=disc.settings_override_names,
                 )
             except Exception as exc:
                 if attempt == 1 and isinstance(exc, ProviderContextError) and "changed before launch" in str(exc):
@@ -516,6 +517,7 @@ class AdapterRegistry:
                     managed_execution_block=self.managed_execution_block(name),
                     project_context_blocked=isinstance(exc, ProviderContextError) and exc.project_scoped,
                     settings_override_blocked=isinstance(exc, ProviderSettingsOverrideError),
+                    settings_override_names=getattr(exc, "settings", ()),
                 )
 
     def bind_quota_observation(self, name: str, snap: QuotaSnapshot) -> QuotaSnapshot:

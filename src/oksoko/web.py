@@ -25,6 +25,7 @@ import time
 import uuid
 import webbrowser
 from collections import Counter, deque
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
@@ -466,10 +467,13 @@ _AGENT_REASON_KEYS = {
 
 
 def _agent_reason_text(lang: str, kind: str, reason: str | None, action: str,
-                       usable: float | None = None, threshold: float | None = None) -> str:
+                       usable: float | None = None, threshold: float | None = None,
+                       settings: Sequence[str] = ()) -> str:
     if reason == "paid_session":
         return translate(lang, "signin.paid_session")
     if reason == "settings_override":
+        if settings:
+            return translate(lang, "agent.reason.settings_named", settings=", ".join(settings))
         return translate(lang, "agent.reason.settings_override")
     if reason == "api_key_required":
         return translate(lang, "agent.reason.api_key_required")
@@ -666,7 +670,7 @@ class PanelJobs:
         self.write_waiting: deque[Submission] = deque()
         self.active: Submission | None = None
         self.write_active: Submission | None = None
-        self.failures: deque[tuple[str, dict[str, Any], str]] = deque(maxlen=RECENT_LIMIT)
+        self.failures: deque[tuple[str, dict[str, Any], str | tuple[str, dict[str, str]]]] = deque(maxlen=RECENT_LIMIT)
         self.changed = threading.Condition()
         self.quota_refresh = threading.Lock()
         self.closing = False
@@ -732,7 +736,8 @@ class PanelJobs:
                     self.cleanup_pending.extend(failed)
                     self.changed.wait(timeout=0.1)
 
-    def _dispatch(self, job: Submission) -> str | None:
+    def _dispatch(self, job: Submission) -> str | tuple[str, dict[str, str]] | None:
+        """Return a failure's translation key, with its values when the text needs them."""
         try:
             project = self.engine.store.get_project(job.project_id)
             if project is None:
@@ -765,6 +770,8 @@ class PanelJobs:
         except LeaseConflictError:
             return "error.project_busy"
         except ProviderAdmissionDenied as exc:
+            if exc.settings:
+                return ("error.project_provider_settings_named", {"settings": ", ".join(exc.settings)})
             return PROVIDER_REFUSAL_KEYS.get(exc.reason, "error.project_policy")
         except QuotaAdmissionDenied:
             return "error.project_quota_denied"
@@ -826,8 +833,10 @@ class PanelJobs:
             if task.mode == Mode.TEAM and task.parent_task_id is None:
                 job["who_did_the_work"] = team_work_summary(store, task)
             (jobs if task.status in OPEN_STATUSES else finished).append(job)
-        finished.extend({**job, "error": translate(lang, error)} for job, error in failures
-                        if job["id"] not in admitted)
+        finished.extend(
+            {**job, "error": translate(lang, error) if isinstance(error, str) else translate(lang, error[0], **error[1])}
+            for job, error in failures if job["id"] not in admitted
+        )
         jobs.extend(sorted(finished, key=lambda job: job["updated_at"], reverse=True))
 
         if expert:
@@ -1835,8 +1844,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 "verification_failed", "verification_timeout", "unknown_profile", "not_allowed",
             } else "verification_failed")
             kind = item.get("agent")
-            message = (_agent_reason_text(lang, kind, reason, action)
-                       if action in {"install", "signin"} else translate(lang, key))
+            message = (_agent_reason_text(lang, kind, reason, action, settings=item.get("conflicting_settings", ()))
+                       if action in {"install", "signin"} or reason == "settings_override" else translate(lang, key))
             results.append({**item, "next_action": action, "message": message})
         return {**payload, "providers": results}
 
@@ -2124,7 +2133,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             routable = bool(card.get("detected") and check.get("admitted") and allowed and route_eligible)
             blockers = [] if routable else [{
                 "code": reason or action,
-                "text": _agent_reason_text(lang, card["kind"], reason, action, usable, threshold),
+                "text": _agent_reason_text(lang, card["kind"], reason, action, usable, threshold,
+                                           check.get("conflicting_settings", ())),
             }]
             agents.append({
                 **card, "id": _text(name), "kind": _text(card["kind"]),

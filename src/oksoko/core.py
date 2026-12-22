@@ -291,9 +291,11 @@ class ProviderAdmissionDenied(PolicyViolationError):
 
     def __init__(
         self, message: str, *, reason: Literal["disabled", "unavailable", "project_context", "settings_override"],
+        settings: tuple[str, ...] = (),
     ) -> None:
         super().__init__(message)
         self.reason = reason
+        self.settings = settings  # Setting names only, see ProviderSettingsOverrideError.
 
 
 class CachedDeliveryError(PolicyViolationError):
@@ -3136,12 +3138,14 @@ class OksokoEngine:
             elif getattr(disc.billing, "transient", False):
                 message += ". " + translate("en", "onboarding.reason.verification_failed")
             if reason == "settings_override":
+                if disc.settings_override_names:
+                    message += f". Conflicting settings: {', '.join(disc.settings_override_names)}"
                 message += (
                     ". Keep those settings and register a separate configuration root for Oksoko with "
                     "`oksoko agents profile-add <provider>-<name> --provider <provider> --config-root DIR --confirm` "
                     "(docs/USAGE.md, \"Separate agent profiles\")"
                 )
-            raise ProviderAdmissionDenied(message, reason=reason)
+            raise ProviderAdmissionDenied(message, reason=reason, settings=disc.settings_override_names)
         self._require_billing(provider, evidence=disc.billing)
         self._require_adapter_capabilities(provider, role, scope, solo_read_worker_only=solo_read_worker_only)
 
@@ -4490,6 +4494,10 @@ class OksokoEngine:
                     "project_context": "error.project_provider_context",
                     "settings_override": "error.admission_settings_override",
                 }[exc.reason]
+                if exc.settings:
+                    raise WorkerUnavailable(_bounded_reason(translate(
+                        "en", "error.admission_settings_named", settings=", ".join(exc.settings),
+                    ))) from exc
                 raise WorkerUnavailable(_bounded_reason(translate("en", key))) from exc
             except PolicyViolationError as exc:
                 raise WorkerUnavailable(_bounded_reason(str(exc))) from exc

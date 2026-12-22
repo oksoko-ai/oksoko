@@ -483,6 +483,7 @@ class AdapterDiscovery:
     managed_execution_block: str | None = None
     project_context_blocked: bool = False
     settings_override_blocked: bool = False
+    settings_override_names: tuple[str, ...] = field(default=(), kw_only=True)
     prelaunch_diagnostic: tuple[str, str] | None = field(default=None, kw_only=True)
     quota_account: tuple[str, str | None] | None = field(default=None, kw_only=True, repr=False)
 
@@ -505,6 +506,7 @@ class AdapterDiscovery:
             "managed_execution_block": self.managed_execution_block,
             "project_context_blocked": self.project_context_blocked,
             "settings_override_blocked": self.settings_override_blocked,
+            "settings_override_names": list(self.settings_override_names),
             "refusal_reason": (
                 "settings_override" if self.settings_override_blocked
                 else ("project_context" if self.project_context_blocked else None)

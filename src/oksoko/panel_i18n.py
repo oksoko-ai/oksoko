@@ -86,6 +86,7 @@ _TRANSLATIONS = {
     'agent.reason.account_excluded': ('Ayarlar’da adlandırılmış hesaplar için yönlendirmeye izin verin.', 'Enable routing to named accounts in Settings.'),
     'agent.reason.routing_policy': ('Geçerli yönlendirme politikası bu ajanı kapsamıyor.', 'The current routing policy excludes this agent.'),
     'agent.reason.unsupported_capability': ('Ajan bu iş türünü desteklemiyor.', 'This agent does not support this kind of work.'),
+    'agent.reason.settings_named': ('Çakışan yerel ajan ayarı: {settings}. Temiz bir profil oluşturun.', 'Conflicting local agent setting: {settings}. Create a clean profile.'),
     'agent.reason.settings_override': ('Yerel ajan ayarları çakışıyor. Temiz bir profil oluşturun.', 'Local agent settings conflict. Create a clean profile.'),
     'agent.reason.disabled': ('Bu ajan kapalı.', 'This agent is turned off.'),
     'agent.reason.provider_offline': ('Ajan çevrimdışı. Yeniden erişilebilir olduğunda kotayı yenileyin.', 'The agent is offline. Refresh quota when it becomes available.'),
@@ -464,6 +465,7 @@ _TRANSLATIONS = {
     'error.project_provider_disabled': ('Seçilen ajan profili etkin değil.', 'The selected agent profile is not enabled.'),
     'error.project_provider_unavailable': ('Seçilen ajan profili kullanılamıyor. Ajanın kurulumunu ve oturumunu kontrol edin.', 'The selected agent profile is unavailable. Check its installation and sign-in.'),
     'error.project_provider_context': ('Oksoko, proje klasöründeki ajan ayarları nedeniyle işi başlatmadı.', 'Oksoko blocked the job because of agent settings in the project folder.'),
+    'error.project_provider_settings_named': ('Ajanın yerel ayarlarındaki {settings} ayarı komut çalıştırmayı veya faturalandırmayı değiştirebilir. Oksoko güvenlik nedeniyle işi başlatmadı. Ayarlarınıza dokunmadan Oksoko için temiz bir ajan profili oluşturabilirsiniz.', 'The agent’s local settings include {settings}, which can change command execution or billing. Oksoko blocked the job for safety. Keep your settings and create a clean agent profile for Oksoko.'),
     'error.project_provider_settings': ('Ajanın yerel ayarlarında komut çalıştırmayı veya faturalandırmayı değiştirebilen bir ayar var. Oksoko güvenlik nedeniyle işi başlatmadı. Ayarlarınıza dokunmadan Oksoko için ayrı bir ajan profili ekleyebilirsiniz: oksoko agents profile-add (Kullanım kılavuzu, “Separate agent profiles”).', 'The agent’s local settings include an override that can change command execution or billing. Oksoko blocked the job for safety. Keep your settings and add a separate agent profile for Oksoko with oksoko agents profile-add (Usage guide, “Separate agent profiles”).'),
     'error.project_quota_denied': ('Kota sınırı veya kota rezervi nedeniyle iş başlatılamadı.', 'A quota limit or reserve prevented the job from starting.'),
     'error.member_failover_disabled': ('Bu adımı başka bir ajan devralabilir. Otomatik ajan geçişini etkinleştirin.', 'Another agent could take this stage. Enable automatic failover.'),
@@ -483,6 +485,7 @@ _TRANSLATIONS = {
     'error.admission_isolation_required': ('Bu ajanı başlatmak için yalıtım gerekiyor.', 'Isolation is required to launch this agent.'),
     'error.admission_provider_context_invalid': ('Ajanın yerel çalışma bağlamı doğrulanamadı.', 'The agent’s local execution context could not be verified.'),
     'error.admission_provider_context_changed': ('Ajanın yerel çalışma bağlamı değişti. Yeniden doğrulayın.', 'The agent’s local execution context changed. Verify it again.'),
+    'error.admission_settings_named': ('Yerel ajan ayarları çakışıyor: {settings}. Oksoko için ayrı bir profil oluşturun.', 'Local agent settings conflict: {settings}. Create a separate profile for Oksoko.'),
     'error.admission_settings_override': ('Yerel ajan ayarları çakışıyor. Oksoko için ayrı bir profil oluşturun.', 'Local agent settings conflict. Create a separate profile for Oksoko.'),
     'error.admission_metadata_probe_failed': ('Ajan bilgileri doğrulanamadı. Yeniden doğrulayın.', 'Agent information could not be confirmed. Verify it again.'),
     'error.admission_billing_denied': ('Faturalandırma ayarları doğrulanamadı. Ajan hesabını kontrol edin.', 'Billing settings could not be confirmed. Check the agent account.'),
@@ -793,8 +796,10 @@ _ADMISSION_TEMPLATES = tuple(
     (key, re.compile(re.escape(_CATALOGS["en"][key])
                      .replace(r"\{provider\}", r"(?P<provider>'[\w.-]+')")
                      .replace(r"\{usable\}", r"(?P<usable>[\d.]+)")
-                     .replace(r"\{threshold\}", r"(?P<threshold>[\d.]+)")))
-    for key in ("admission.quota_reserve", "admission.quota_unknown", "admission.quota_threshold")
+                     .replace(r"\{threshold\}", r"(?P<threshold>[\d.]+)")
+                     .replace(r"\{settings\}", r"(?P<settings>\w+(?:, \w+)*)")))
+    for key in ("admission.quota_reserve", "admission.quota_unknown", "admission.quota_threshold",
+                "error.admission_settings_named")
 )
 
 

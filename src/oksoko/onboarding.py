@@ -223,6 +223,7 @@ class Verification:
     binding: str | None = None
     authenticated: bool | None = None
     installed: bool | None = None
+    settings: tuple[str, ...] = ()
 
 
 class OnboardingService:
@@ -406,8 +407,8 @@ class OnboardingService:
             return Verification(checked_at, profile_digest, reason)
         try:
             result = self.engine.discover_onboarding_billing(name)
-        except ProviderSettingsOverrideError:
-            return Verification(checked_at, profile_digest, "settings_override")
+        except ProviderSettingsOverrideError as exc:
+            return Verification(checked_at, profile_digest, "settings_override", settings=exc.settings)
         except Exception:
             # Never expose CLI output, local account details or executable paths.
             return Verification(checked_at, profile_digest, "verification_failed")
@@ -449,6 +450,8 @@ class OnboardingService:
             "admitted": reason is None,
             "reason": reason,
         }
+        if reason == "settings_override" and check is not None and check.settings:
+            result["conflicting_settings"] = list(check.settings)
         if include_discovery:
             current = check if reason not in {
                 "verification_stale", "disabled", "unknown_profile", "discovery_only",

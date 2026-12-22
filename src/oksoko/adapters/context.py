@@ -11,6 +11,7 @@ import stat
 import sys
 import tomllib
 from collections import deque
+from collections.abc import Collection
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,7 +45,17 @@ class ProviderContextError(ValueError):
 
 
 class ProviderSettingsOverrideError(ProviderContextError):
-    """Provider settings contain an override that managed execution blocks."""
+    """Provider settings contain an override that managed execution blocks.
+
+    `settings` holds only names from the fixed block lists below, never values or other keys from the file.
+    """
+
+    def __init__(
+        self, message: str = "Provider settings contain an active billing or command override", *,
+        settings: Collection[str] = (),
+    ) -> None:
+        self.settings = tuple(sorted(name for name in set(settings) if name in _REPORTABLE_OVERRIDES))
+        super().__init__(f"{message}: {', '.join(self.settings)}" if self.settings else message)
 
 
 _CLAUDE_FORBIDDEN_SETTINGS = frozenset({
@@ -91,6 +102,7 @@ _CODEX_FORBIDDEN_SETTINGS = frozenset({
     "experimental_realtime_ws_base_url", "otel", "model_catalog_json",
 })
 _CODEX_ACTIVE_SETTINGS = _CODEX_FORBIDDEN_SETTINGS | frozenset({"mcp_servers", "preferred_auth_method"})
+_REPORTABLE_OVERRIDES = _CLAUDE_FORBIDDEN_SETTINGS | _CODEX_FORBIDDEN_SETTINGS | frozenset({"statusLine"})
 
 _VOLATILE_OAUTH_KEYS = frozenset({
     "access_token", "accessToken",
@@ -361,6 +373,14 @@ def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
 
 def _blocked_claude_statusline(settings: dict[str, Any], watch_wrapper=None) -> bool:
     return "statusLine" in settings and not _valid_claude_statusline(settings["statusLine"], watch_wrapper)
+
+
+def _reject_overrides(settings: dict[str, Any], forbidden: frozenset[str], *, statusline: bool, watch_wrapper=None) -> None:
+    names = [name for name in forbidden if settings.get(name)]
+    if not names and statusline and _blocked_claude_statusline(settings, watch_wrapper):
+        names = ["statusLine"]
+    if names:
+        raise ProviderSettingsOverrideError(settings=names)
 
 
 def _blocked_project_path(path: Path) -> ProviderContextError:
@@ -987,10 +1007,7 @@ def _inspect_and_project_claude_json(
     except FileNotFoundError:
         return ("absent",), False
 
-    if any(settings.get(name) for name in _CLAUDE_FORBIDDEN_SETTINGS) or _blocked_claude_statusline(
-        settings, watch_statusline_cb
-    ):
-        raise ProviderSettingsOverrideError("Provider settings contain an active billing or command override")
+    _reject_overrides(settings, _CLAUDE_FORBIDDEN_SETTINGS, statusline=True, watch_wrapper=watch_statusline_cb)
     if settings.get("forceLoginMethod", "claudeai") not in ("claudeai", "claude.ai"):
         raise ProviderContextError("Claude settings require a non-subscription or unknown login")
     # Managed Claude starts with `--strict-mcp-config` and an empty `--mcp-config`, so MCP servers
@@ -1210,10 +1227,7 @@ class NativeContext:
                 if not watch_file(path):
                     return {}
                 values = _read_settings(path)
-                if any(values.get(name) for name in forbidden) or (
-                    provider == "claude" and _blocked_claude_statusline(values, watch_statusline)
-                ):
-                    raise ProviderSettingsOverrideError("Provider settings contain an active billing or command override")
+                _reject_overrides(values, forbidden, statusline=provider == "claude", watch_wrapper=watch_statusline)
                 if provider == "claude" and values.get("forceLoginMethod", "claudeai") not in ("claudeai", "claude.ai"):
                     raise ProviderContextError("Claude settings require a non-subscription or unknown login")
                 if provider == "codex":
