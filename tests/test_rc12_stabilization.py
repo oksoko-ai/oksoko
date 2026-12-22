@@ -64,7 +64,7 @@ if name == "codex" and args == ["login", "status"]:
     status_file = home / "codex-status.txt"
     print(status_file.read_text(encoding="utf-8") if status_file.exists() else "Logged in using ChatGPT")
     sys.exit(0)
-if name == "codex" and args == ["app-server"]:
+if name == "codex" and args == ["-c", "mcp_servers={}", "app-server"]:
     sys.exit(0)
 
 # Optional benign state mutation during claude execution (F-10)

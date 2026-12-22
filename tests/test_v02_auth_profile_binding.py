@@ -73,7 +73,7 @@ class AuthProfileBindingTests(unittest.TestCase):
                 print("codex fixture")
             elif args == ["login", "status"]:
                 print("Logged in using ChatGPT: " + account)
-            elif args == ["app-server"]:
+            elif args == ["-c", "mcp_servers={}", "app-server"]:
                 for line in sys.stdin:
                     request = json.loads(line)
                     if request["method"] == "initialize":

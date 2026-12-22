@@ -86,6 +86,7 @@ class CodexUserMCPContextTests(unittest.TestCase):
                 with self.assertRaises(ProviderContextError):
                     self.capture(project=self.project)
 
+    @unittest.skipIf(os.name == "nt", "POSIX shell wrapper")
     def test_accepts_managed_wrapper_multi_project_external_arguments(self):
         for tail in (["mcp-serve", "--multi-project", "--read-only"],
                      ["mcp-serve", "--multi-project", "--external-workflows",

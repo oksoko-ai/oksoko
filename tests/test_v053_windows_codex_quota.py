@@ -40,7 +40,7 @@ class TestSimulatedWindowsCodexQuota(unittest.TestCase):
         self.pipe_readable = self.enterContext(mock.patch("oksoko._windows.pipe_readable", return_value=True))
 
     def assert_probe_cleaned_up(self) -> None:
-        self.assertEqual(self.popen.call_args.args, (["fake-codex", "app-server"],))
+        self.assertEqual(self.popen.call_args.args, (["fake-codex", "-c", "mcp_servers={}", "app-server"],))
         self.assertEqual(self.popen.call_args.kwargs["creationflags"], 0x200)
         self.assertFalse(self.popen.call_args.kwargs.get("start_new_session", False))
         self.selector.assert_not_called()
@@ -110,7 +110,7 @@ class TestLocalCodexAppServer(unittest.TestCase):
                 import sys
                 import time
 
-                assert sys.argv[1:] == ["app-server"]
+                assert sys.argv[1:] == ["-c", "mcp_servers={}", "app-server"]
                 init = json.loads(sys.stdin.readline())
                 assert init["method"] == "initialize"
                 print(json.dumps({{"jsonrpc": "2.0", "id": init["id"], "result": {{}}}}), flush=True)
@@ -129,7 +129,7 @@ class TestLocalCodexAppServer(unittest.TestCase):
             children = []
 
             def launch(argv, **kwargs):
-                if argv != [sys.executable, "app-server"]:
+                if argv != [sys.executable, "-c", "mcp_servers={}", "app-server"]:
                     return real_popen(argv, **kwargs)
                 if os.name == "nt":
                     self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NEW_PROCESS_GROUP)

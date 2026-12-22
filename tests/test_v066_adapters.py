@@ -301,7 +301,7 @@ for line in sys.stdin:
         started = []
 
         def start(argv, **kwargs):
-            if argv != [sys.executable, "app-server"]:
+            if argv != [sys.executable, "-c", "mcp_servers={}", "app-server"]:
                 return spawn(argv, **kwargs)  # macOS process cleanup also runs ps.
             started.append(argv)
             return spawn([sys.executable, "-I", "-c", script], **kwargs)
