@@ -213,7 +213,9 @@ assert.equal(inspected, true);
 assert.ok(dialogs.textContent.includes(t("deliveryExclusionsRefusal")));
 assert.match(dialogs.textContent, /custom\/output/);
 assert.match(dialogs.textContent, /private\/settings/);
-assert.ok(!dialogs.querySelector(".delivery-actions"));
+// A delivery that cannot be applied can still be rejected.
+assert.deepEqual(dialogs.querySelector(".delivery-actions").querySelectorAll("button")
+  .map(button => button.textContent), [t("deliveryReject")]);
 assert.ok(!dialogs.querySelectorAll("button").some(button => button.textContent === t("apply")));
 """)
 
