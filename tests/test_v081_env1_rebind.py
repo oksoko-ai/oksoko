@@ -1,6 +1,8 @@
 """Offline coverage for recovering a replaced project registration."""
 
 import hashlib
+import io
+import json
 import os
 import shutil
 import subprocess
@@ -15,6 +17,7 @@ from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine, PolicyViolationError
 from oksoko.models import CheckpointRecord, Mode, Role, TaskStatus, utc_now_iso
 from oksoko.store import ProjectDirectoryChangedError, ProjectIdentityError
+from oksoko.cli import main
 
 
 class ProjectDirectoryRebindTests(unittest.TestCase):
@@ -144,6 +147,16 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
                     self.engine.rebind_project(self.project, confirm=True)
                 self.project.unlink()
         self.assertEqual(self.snapshot(), before)
+
+    @unittest.skipIf(os.name == "nt", "Directory symlinks require elevated privileges on Windows")
+    def test_cli_rebind_reports_symlink_refused(self):
+        alias = self.root / "project-link"
+        alias.symlink_to(self.project, target_is_directory=True)
+        output = io.StringIO()
+        with patch("sys.stdout", output):
+            result = main(["--project", str(alias), "rebind", "--json"], engine=self.engine)
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue())["status"], "symlink_refused")
 
     def test_missing_unregistered_and_non_directory_targets(self):
         unregistered = self.root / "unregistered"

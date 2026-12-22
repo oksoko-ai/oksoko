@@ -8,7 +8,7 @@ from unittest import mock
 from pathlib import Path
 from unittest.mock import patch
 
-from oksoko.adapters.codex import CodexAdapter
+from oksoko.adapters.codex import CodexAdapter, _query_codex_app_server
 from oksoko.adapters.base import RunRequest
 from oksoko.adapters.context import NativeContext, ProviderContextError, SOURCE_MCP_LAUNCHER
 
@@ -38,6 +38,26 @@ class CodexUserMCPContextTests(unittest.TestCase):
             + ", ".join('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' for value in args)
             + "]\n", encoding="utf-8")
 
+    def write_wrapper_entry(self, tail):
+        from oksoko.adapters import context
+        wrapper = self.root / "oksoko"
+        interp = str(Path(sys.executable).resolve())
+        src = str(context._RUNNING_SOURCE_ROOT)
+        import shlex
+        lines = [
+            "#!/bin/sh", "# OKSOKO-MANAGED-WRAPPER",
+            f"if [ ! -x {shlex.quote(interp)} ]; then",
+            "  printf '%s\\n' 'Pinned Python is unavailable. Run install.sh again.' >&2",
+            "  exit 127", "fi",
+            f'exec {shlex.quote(interp)} -I -B -c {shlex.quote(context._WRAPPER_MCP_LAUNCHER)} {shlex.quote(src)} "$0" "$@"',
+        ]
+        wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        wrapper.chmod(0o755)
+        self.config.write_text(
+            '[mcp_servers.oksoko]\ncommand = "' + str(wrapper) + '"\nargs = ['
+            + ", ".join('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' for value in tail)
+            + "]\n", encoding="utf-8")
+
     def capture(self, *, project=None):
         return NativeContext.capture("codex", self.project, str(self.binary), self.env, project_root=project)
 
@@ -65,6 +85,19 @@ class CodexUserMCPContextTests(unittest.TestCase):
                 self.write_user_entry(tail)
                 with self.assertRaises(ProviderContextError):
                     self.capture(project=self.project)
+
+    def test_accepts_managed_wrapper_multi_project_external_arguments(self):
+        for tail in (["mcp-serve", "--multi-project", "--read-only"],
+                     ["mcp-serve", "--multi-project", "--external-workflows",
+                      "--external-owner-key-file", str(self.root / "owner.key")]):
+            with self.subTest(tail=tail):
+                self.write_wrapper_entry(tail)
+                self.assertIsNotNone(self.capture(project=self.project))
+
+    def test_app_server_spawn_disables_user_mcp_servers(self):
+        with patch("oksoko.adapters.codex.subprocess.Popen", side_effect=OSError("offline")) as popen:
+            self.assertIsNone(_query_codex_app_server(str(self.binary), "model/list", {}))
+        self.assertEqual(popen.call_args.args[0], [str(self.binary), "-c", "mcp_servers={}", "app-server"])
 
     def test_rejects_project_and_system_codex_mcp_configuration(self):
         entry = '[mcp_servers.oksoko]\ncommand = "/bin/echo"\nargs = ["mcp-serve"]\n'

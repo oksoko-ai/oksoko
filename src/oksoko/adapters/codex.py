@@ -233,7 +233,7 @@ def _query_codex_app_server(
     )
     try:
         proc = subprocess.Popen(
-            [binary, "app-server"],
+            [binary, "-c", "mcp_servers={}", "app-server"],
             cwd=context.cwd if context else Path("/"),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,

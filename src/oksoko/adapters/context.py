@@ -674,6 +674,7 @@ def _verify_oksoko_mcp_entry(
     running_python = Path(sys.executable).resolve(strict=True)
     running_src = _RUNNING_SOURCE_ROOT
 
+    is_wrapper = False
     try:
         if len(args) >= 8 and args[:4] == ["-I", "-B", "-c", SOURCE_MCP_LAUNCHER]:
             src_arg = Path(args[4])
@@ -686,7 +687,7 @@ def _verify_oksoko_mcp_entry(
             if watch_symlink_chain_cb is not None:
                 watch_symlink_chain_cb(cmd_path)
             tail = args[5:]
-        elif len(args) == 4 and os.name != "nt":
+        elif os.name != "nt" and (len(args) >= 2 if allow_user_external_mcp else len(args) == 4):
             interp_path, resolved_interp = _verify_oksoko_wrapper_paths(cmd_path, running_src, running_python)
             if watch_file_cb is not None:
                 watch_file_cb(cmd_path)
@@ -695,6 +696,7 @@ def _verify_oksoko_mcp_entry(
                 watch_symlink_chain_cb(cmd_path)
                 watch_symlink_chain_cb(interp_path)
             tail = args
+            is_wrapper = True
         else:
             deny("MCP server entry is not a verified read-only Oksoko server")
     except ProviderContextError:
@@ -706,7 +708,7 @@ def _verify_oksoko_mcp_entry(
         ) from exc
 
     bound_project = None
-    flags = tail
+    flags = list(tail)
     if flags[:1] == ["--project"]:
         if len(flags) < 2:
             deny("MCP server --project requires a path")
@@ -789,7 +791,7 @@ def _verify_oksoko_mcp_entry(
     if "OKSOKO_HOME" in clean_entry_env and (set(clean_entry_env.keys()) - {"OKSOKO_HOME"}):
         deny("MCP server env cannot mix OKSOKO_HOME with other state paths"
              if os.name == "nt" else "MCP server env cannot mix OKSOKO_HOME with XDG variables")
-    wrapper = cmd_path if len(args) == 4 else None
+    wrapper = cmd_path if is_wrapper else None
     if _effective_oksoko_roots(child_env, wrapper=wrapper) != _normalize_roots(expected_state_roots):
         deny("MCP server state roots do not match the active Oksoko installation")
 

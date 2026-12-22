@@ -1432,7 +1432,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         if args.command == "council":
             return _run_council_command(eng, project_path, args)
         if args.command == "rebind":
-            data = eng.rebind_project(project_path, confirm=args.confirm)
+            data = eng.rebind_project((args.project or Path.cwd()).expanduser().absolute(), confirm=args.confirm)
             _print_output(data, args.json)
             return 0
         if args.command == "artifacts":
