@@ -459,6 +459,11 @@ _TRANSLATIONS = {
     'error.deliverable_confirmation': ('Teslimatı açıkça onaylayın ve SHA-256 özetini gönderin.',
                                        'Explicitly confirm the delivery and supply its SHA-256 digest.'),
     'error.deliverable_unverified': ('Teslimat doğrulanamadı.', 'Deliverable could not be verified.'),
+    'error.deliverable_not_discarded': (
+        'Teslimat reddedilemedi. Uygulanmış, şu anda uygulanıyor veya incelemenizden sonra değişmiş olabilir. '
+        'Sayfayı yenileyip yeniden inceleyin.',
+        'The delivery could not be rejected. It may already be applied, be in the middle of an apply, or have '
+        'changed since your review. Refresh the page and review it again.'),
     'error.project_busy': ('Projede çalışan bir iş var. Tamamlandığında tekrar deneyin.', 'A job is already running in this project. Try again when it finishes.'),
     'error.project_policy': ('Oksoko bu isteği engelledi. Proje ve ajan ayarlarını kontrol edin.', 'Oksoko blocked the request. Check the project and agent settings.'),
     'error.project_failed': ('Oksoko işi tamamlayamadı. Ayrıntılar için yerel Oksoko durumunu kontrol edin.', 'Oksoko could not complete the job. Check local Oksoko status for details.'),

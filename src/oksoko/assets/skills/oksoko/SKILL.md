@@ -149,7 +149,7 @@ oksoko --project "$PROJECT" --json run --agent codex-2 --mode solo \
 oksoko --project "$PROJECT" --json task-status "$REQUEST_KEY"
 ```
 
-Record the task ID, check the final status and any required human action, and verify the output against the requested scope and source files. If the result is missing or interrupted, look up the existing request before starting another run. Use `--has-external-side-effects` when applicable so failover cannot blindly replay the task. For write-worker output, use `oksoko --project "$PROJECT" deliverables inspect TASK_ID` and `oksoko --project "$PROJECT" deliverables preview TASK_ID`, review the changes, and run the relevant checks on the delivered changes. Apply only after approval with `deliverables apply TASK_ID --confirm --expect-manifest-sha256 APPROVED_DIGEST` against the same project.
+Record the task ID, check the final status and any required human action, and verify the output against the requested scope and source files. If the result is missing or interrupted, look up the existing request before starting another run. Use `--has-external-side-effects` when applicable so failover cannot blindly replay the task. For write-worker output, use `oksoko --project "$PROJECT" deliverables inspect TASK_ID` and `oksoko --project "$PROJECT" deliverables preview TASK_ID`, review the changes, and run the relevant checks on the delivered changes. Apply only after approval with `deliverables apply TASK_ID --confirm --expect-manifest-sha256 APPROVED_DIGEST` against the same project. If the user rejects a delivery, use `deliverables discard TASK_ID --confirm --expect-manifest-sha256 REVIEWED_DIGEST`. Never apply or discard a delivery the user asked to keep pending.
 
 ## Opt-in local External Director
 

@@ -118,13 +118,13 @@ Every stage uses the chat project's provider policy, including jobs without a
 folder. Work that uses a registered project's folder follows that project's
 policy when the chat has no project. In both cases, the same launch check and
 policy update ordering apply to each provider start, including TEAM members.
-To request file changes, use **Projects & Jobs → Assign Work → Write**.
+To request file changes, use **Projects → Project jobs → Assign Work → Write**.
 
 Conversation history is stored under the private data directory. A bounded number of recent turns and the most recent completed report can supply context for a follow-up.
 
 ### Work with an optional server folder
 
-Choose **İş ver** from a conversation or **Yeni iş** from **İşler**. Describe the outcome in your own words. **Analiz ekibi** plans two bounded subtasks, runs them through managed `TEAM`, and synthesizes the report. Follow the stages in the conversation or **İşler**. These workflows use the chat-only scope, the existing quota and billing gates, and isolated internal workspaces. They do not write to user projects. An attached UTF-8 text file (up to 20 KB) is available to participating agents. Attaching a PNG, JPEG, or WebP image (up to 2 MB) requires an eligible image-capable provider. That provider's visual observations supply context for the remaining stages.
+Choose **İş ver** from a conversation or **Yeni iş** from **Tüm işler**. Describe the outcome in your own words. **Analiz ekibi** plans two bounded subtasks, runs them through managed `TEAM`, and synthesizes the report. Follow the stages in the conversation or **Tüm işler**. These workflows use the chat-only scope, the existing quota and billing gates, and isolated internal workspaces. They do not write to user projects. An attached UTF-8 text file (up to 20 KB) is available to participating agents. Attaching a PNG, JPEG, or WebP image (up to 2 MB) requires an eligible image-capable provider. That provider's visual observations supply context for the remaining stages.
 
 Every work mode can optionally use a folder selected in **Proje veya klasör**. The panel browses the server's `~/projects` directory by default. Set `OKSOKO_WEB_PROJECT_ROOT` to an absolute directory to choose a different browsing root. Oksoko prepares one private copy of eligible text and source files for the job and makes the same context available to its stages. The innermost registered project containing the selected folder supplies the provider allowlist and quota reserves. Oksoko refuses the selection if the folder falls under a different project's policy at copy time. The copy skips separately registered project subtrees, hidden paths, links, common dependency and export directories, and detected secrets. It also skips provider settings and credential paths, including those resolved from the environment. Choose a smaller folder if the context exceeds the copy limits. Leaving the selector empty works for everyday questions and analyses.
 
@@ -682,13 +682,16 @@ Use the ID from the run with `status` for progress or `show` for the reports, fi
 # Explicitly recover a runtime-exhausted provider without live telemetry (requires --confirm)
 oksoko quota recover claude --confirm --reason "Verified plan window reset"
 
-# List, inspect, and apply verified write-worker deliverables
+# List, inspect, and apply or reject verified write-worker deliverables
 oksoko deliverables list
 oksoko deliverables inspect <task-id>
 oksoko deliverables apply <task-id> --confirm --expect-manifest-sha256 <approved-hex>
+oksoko deliverables discard <task-id> --confirm --expect-manifest-sha256 <reviewed-hex>
 ```
 
 Apply requires `--confirm` and the approved `manifest_sha256` from `deliverables inspect` (64 lowercase hexadecimal characters). An approved digest can be applied once per project and task, even if the affected files are later restored to their base contents. The preview warns about unrelated staged changes. They do not block apply. Changes that overlap delivery paths can block it.
+
+To reject a pending delivery, use `deliverables discard` with `--confirm` and the reviewed `manifest_sha256`, or **Reject** in the panel preview. A rejected delivery leaves the pending list and cannot be applied afterwards. The project checkout, the captured files and the task record stay unchanged. Oksoko refuses to reject a delivery that is already applied, is being applied, or has changed since the review. The panel uses `POST /api/projects/<id>/deliverables/<task-id>/discard` with `{"confirm": true, "manifest_sha256": "<hex>"}`.
 
 Successful write workers report a test outcome to the TEAM director as `passed`, `failed`, `not_run`, or `unknown`. Oksoko keeps this worker-reported status with its execution diagnostics so the director can read it after a restart. Test verification requires running the checks on the delivered changes.
 

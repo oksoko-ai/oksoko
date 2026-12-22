@@ -641,25 +641,25 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
 
     # deliverables (list / inspect / compare / user-confirmed apply)
     p_deliv = sub.add_parser(
-        "deliverables", help="Compare, inspect, or explicitly apply verified worker deliverables"
+        "deliverables", help="Compare, inspect, or explicitly apply or discard verified worker deliverables"
     )
     p_deliv.add_argument(
         "action",
         nargs="?",
         default="list",
-        choices=["list", "inspect", "preview", "apply", "compare"],
+        choices=["list", "inspect", "preview", "apply", "discard", "compare"],
         help="Sub-action (default: list)",
     )
-    p_deliv.add_argument("task_id", nargs="?", default=None, help="Deliverable task ID (for inspect/preview/apply)")
+    p_deliv.add_argument("task_id", nargs="?", default=None, help="Deliverable task ID (for inspect/preview/apply/discard)")
     p_deliv.add_argument(
         "--confirm",
         action="store_true",
         default=False,
-        help="Explicitly confirm applying a verified deliverable to the project working tree",
+        help="Explicitly confirm applying a verified deliverable to the project working tree, or rejecting it with discard",
     )
     p_deliv.add_argument(
         "--expect-manifest-sha256", metavar="HEX",
-        help="Required for apply. Use the approved manifest SHA-256 (64 lowercase hexadecimal characters)",
+        help="Required for apply and discard. Use the reviewed manifest SHA-256 (64 lowercase hexadecimal characters)",
     )
 
     p_deliv.add_argument("--include-excluded", action="append", metavar="PATH",
@@ -2153,6 +2153,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 return 0
             if not args.task_id:
                 raise ValueError(f"`oksoko deliverables {args.action}` requires a task_id")
+            if args.action == "discard":
+                data = eng.discard_deliverable(
+                    project_path, args.task_id, confirm=args.confirm,
+                    expected_manifest_sha256=args.expect_manifest_sha256,
+                )
+                _print_output(data, args.json)
+                return 0
             if args.action == "inspect":
                 data = eng.inspect_deliverable(project_path, args.task_id)
                 _print_output(data, args.json)

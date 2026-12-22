@@ -573,6 +573,20 @@ function deliveryPreview(ctx, project, item) {
           renderDiff(approval), approval.truncated && h("p", {class: "muted"}, t("clippedDiff")),
         ].filter(Boolean) : []), confirmError, confirm));
     };
+    const reject = button(t("deliveryReject"), () => {
+      const rejectError = errorBox();
+      const confirm = primary(t("deliveryReject"), () => void run(confirm, rejectError, async () => {
+        await post(endpoint + "/discard", {confirm: true, manifest_sha256: preview.manifest_sha256});
+        rejection.close();
+        dialog.close();
+        ctx.toast(t("deliveryRejected"));
+        await ctx.refresh();
+      }));
+      const rejection = showDialog(t("deliveryReject"), h("div", {class: "stack"},
+        h("p", null, t("deliveryRejectPrompt")), rejectError, confirm));
+    });
+    const canReject = sameManifest && !delivery.applied && project.writable !== false;
+    const canApply = canWrite && (!excluded || exclusions.some(file => file.includable));
     const review = primary(t(excluded ? "deliveryReviewSelection" : "apply"), async () => {
       if (!excluded) {
         showConfirmation(preview, []);
@@ -611,8 +625,8 @@ function deliveryPreview(ctx, project, item) {
     content.replaceChildren(proofSummary(preview.proof), ...[exclusionDetails, unreadable, unrelated].filter(Boolean),
       renderDiff(preview),
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
-        canWrite && (!excluded || exclusions.some(file => file.includable))
-          && h("footer", {class: "delivery-actions stack"}, reviewError, review)].filter(Boolean));
+        (canApply || canReject) && h("footer", {class: "delivery-actions stack"}, reviewError,
+          canApply && review, canReject && reject)].filter(Boolean));
   }).catch(problem => {
     if (dialog.open) content.textContent = problem.message;
   });

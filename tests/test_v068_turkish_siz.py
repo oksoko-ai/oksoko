@@ -84,7 +84,7 @@ class TurkishAddressTests(unittest.TestCase):
         catalog = (SOURCE / "ui/static/js/i18n.js").read_text(encoding="utf-8")
         self.assertIn('assignShort: ["Assign Work", "İş Ver"]', catalog)
         self.assertIn("Sohbet ve İş Ver salt okunurdur.", catalog)
-        self.assertIn("Projeler & İşler → İş Ata → Yazma seçin.", catalog)
+        self.assertIn("Projeler → Proje işleri → İş Ata → Yazma seçin.", catalog)
 
     def test_saved_work_sentences_are_localized_with_formal_address(self):
         for old, formal, english in (

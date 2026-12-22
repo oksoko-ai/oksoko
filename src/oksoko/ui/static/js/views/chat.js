@@ -34,7 +34,7 @@ const composerLabels = {
   automaticAgent: ["Automatic agent selection", "Otomatik ajan seçimi"],
   noPaidFallback: ["Paid API fallback is off.", "Ücretli API’ye geçiş kapalı."],
   queued: ["Queued", "Sıraya alındı"],
-  openJobs: ["Open Jobs", "İşleri aç"],
+  openJobs: ["Open All jobs", "Tüm işler’i aç"],
 };
 const copy = key => composerLabels[key][locale.lang === "tr" ? 1 : 0];
 const inFlight = new Set();

@@ -1838,6 +1838,36 @@ class StateStore:
                 )
             )
 
+    def discard_delivery(
+        self, project_id: str, task_id: str, manifest_sha256: str,
+        *, pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
+    ) -> bool:
+        """Record the operator's rejection of one manifest. Return False when it is already recorded."""
+        with self.transaction() as tx:
+            if self._require_active_project_tx(tx, project_id)["pending_restore_id"] is not None:
+                raise LeaseConflictError("An interrupted restore is pending. Complete it with deliverables apply first.")
+            # Apply looks for a rejection only after it takes the lease, so a running Apply must finish first.
+            lease = self._project_lease_row(tx, project_id)
+            if (lease is not None and int(lease["active"]) == 1 and lease["provider"] == "deliverable-restore"
+                    and not self._is_lease_stale(lease, pid_alive_fn)[0]):
+                raise LeaseConflictError("A deliverable is being applied to this project. Try again when it finishes.")
+            already_discarded = False
+            for row in tx.execute(
+                """SELECT * FROM events WHERE project_id = ? AND task_id = ?
+                   AND event_type IN ('deliverable.applied', 'deliverable.discarded')""", (project_id, task_id),
+            ):
+                payload = self._event_from_row(row)["payload"]
+                if row["event_type"] == "deliverable.discarded":
+                    already_discarded = already_discarded or delivery_manifest_digest(payload) == manifest_sha256
+                # Receipts from before v0.2 have no digest and cover every manifest of the task.
+                elif manifest_sha256 in (digests := applied_delivery_digests(payload)) or not digests:
+                    raise StoreError("This deliverable was already applied.")
+            if already_discarded:
+                return False
+            self.append_event("deliverable.discarded", "oksoko.user", {"manifest_sha256": manifest_sha256},
+                              project_id=project_id, task_id=task_id, conn=tx)
+            return True
+
     # --- Projects ---
 
     @staticmethod

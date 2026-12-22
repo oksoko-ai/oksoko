@@ -1647,6 +1647,41 @@ class OksokoEngine:
         if self.project_overlaps_installed_source(project_path, probe=probe):
             raise WorkerUnavailable("The running Oksoko source is protected. Use a separate development checkout.")
 
+    @staticmethod
+    def _require_delivery_confirmation(action: str, task_id: str, confirm: bool, manifest_sha256: object) -> None:
+        if not confirm:
+            raise PolicyViolationError(
+                f"{action} deliverable {task_id!r} requires explicit user confirmation (confirm=True / --confirm)"
+            )
+        if manifest_sha256 is None:
+            raise PolicyViolationError(
+                f"{action} a deliverable requires its approved manifest SHA-256 (--expect-manifest-sha256)"
+            )
+        if not isinstance(manifest_sha256, str) or re.fullmatch(r"[0-9a-f]{64}", manifest_sha256) is None:
+            raise PolicyViolationError(DELIVERABLE_MANIFEST_CHANGED)
+
+    def discard_deliverable(
+        self, project_path: Path, task_id: str, *, confirm: bool = False,
+        expected_manifest_sha256: str | None = None, expected_project_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Reject a reviewed deliverable so it can no longer be applied. Keep its files and the checkout unchanged."""
+        self.require_control_context()
+        self._require_delivery_confirmation("Discarding", task_id, confirm, expected_manifest_sha256)
+        project = self.require_project(project_path, expected_project_id=expected_project_id)
+        try:
+            _, _, digest = self._verify_project_delivery(project, task_id)
+        except (GitError, OSError, ValueError) as exc:
+            raise PolicyViolationError(DELIVERABLE_MANIFEST_CHANGED) from exc
+        if digest != expected_manifest_sha256 or (
+            self.store.recorded_delivery_digest(project.project_id, task_id) not in (None, digest)
+        ):
+            raise PolicyViolationError(DELIVERABLE_MANIFEST_CHANGED)
+        recorded = self.store.discard_delivery(project.project_id, task_id, digest)
+        return {
+            "project_id": project.project_id, "task_id": task_id, "manifest_sha256": digest,
+            "discarded": True, "already_discarded": not recorded,
+        }
+
     def apply_deliverable(
         self,
         project_path: Path,
@@ -1662,19 +1697,7 @@ class OksokoEngine:
     ) -> dict[str, Any]:
         """Apply a verified worker deliverable transactionally only after explicit user confirmation."""
         self.require_control_context()
-        if not confirm:
-            raise PolicyViolationError(
-                f"Applying deliverable {task_id!r} requires explicit user confirmation (confirm=True / --confirm)"
-            )
-        if expected_manifest_sha256 is None:
-            raise PolicyViolationError(
-                "Applying a deliverable requires its approved manifest SHA-256 (--expect-manifest-sha256)"
-            )
-        if (
-            not isinstance(expected_manifest_sha256, str)
-            or re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None
-        ):
-            raise PolicyViolationError(DELIVERABLE_MANIFEST_CHANGED)
+        self._require_delivery_confirmation("Applying", task_id, confirm, expected_manifest_sha256)
         project = self.require_project(project_path, expected_project_id=expected_project_id)
         self._require_separate_checkout(Path(project.canonical_path))
         session = self.store.create_director_session(

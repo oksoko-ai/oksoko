@@ -182,6 +182,7 @@ DELIVERABLES_PATH = re.compile(r"/api/projects/([^/]+)/deliverables(?:/([^/]+))?
 DELIVERABLE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/preview")
 DELIVERABLE_INCLUDE_PREVIEW_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/include-preview")
 DELIVERABLE_APPLY_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/apply")
+DELIVERABLE_DISCARD_PATH = re.compile(r"/api/projects/([^/]+)/deliverables/([^/]+)/discard")
 LOGO_PATH = Path(__file__).with_name("assets") / "oksoko-symbol-transparent.png"
 FAVICON_PATH = Path(__file__).with_name("assets") / "favicon.ico"
 APPLE_TOUCH_ICON_PATH = Path(__file__).with_name("assets") / "apple-touch-icon.png"
@@ -1328,8 +1329,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                        or path in {UPDATE_APPLY_PATH, "/api/jobs", "/api/onboarding/complete", "/api/setup/workspace"}
                        or any(pattern.fullmatch(path) for pattern in (
                            TASK_CONTROL_PATH, PROJECT_OP_PATH, TASK_OP_PATH, ARTIFACT_PATH, FLEET_PATH,
-                           DELIVERABLE_APPLY_PATH, DELIVERABLE_INCLUDE_PREVIEW_PATH, MEDIA_EXTRACT_PATH,
-                           PROJECT_ROUTE_PATH,
+                           DELIVERABLE_APPLY_PATH, DELIVERABLE_DISCARD_PATH, DELIVERABLE_INCLUDE_PREVIEW_PATH,
+                           MEDIA_EXTRACT_PATH, PROJECT_ROUTE_PATH,
                        )))
         if new_control and (origins or self.command in {"POST", "DELETE"}) and origins != [self._origin]:
             self._json(403, {"error": translate(self._requested_language(), "error.origin")})
@@ -1492,6 +1493,27 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             raise RequestError(409, "error.deliverable_unverified") from exc
         except StoreError as exc:
             raise RequestError(404, "error.deliverable_missing") from exc
+
+    def _discard_delivery(self, project: ProjectRecord, task_id: str) -> dict[str, Any]:
+        data = self._read_json()
+        digest = data.get("manifest_sha256")
+        if (data.keys() != {"confirm", "manifest_sha256"} or data.get("confirm") is not True
+                or not self._valid_delivery_digest(digest)):
+            raise RequestError(400, "error.deliverable_confirmation")
+        engine = self.server.jobs.engine
+        try:
+            captured = engine.paths.delivery_location(project.project_id, task_id).is_dir()
+        except (OSError, ValueError):
+            captured = False
+        if not captured:
+            raise RequestError(404, "error.deliverable_missing")
+        try:
+            return engine.discard_deliverable(
+                Path(project.canonical_path), task_id, confirm=True, expected_manifest_sha256=digest,
+                expected_project_id=project.project_id,
+            )
+        except (StoreError, PolicyViolationError) as exc:
+            raise RequestError(409, "error.deliverable_not_discarded") from exc
 
     def _read_json(self, limit: int = MAX_BODY) -> dict[str, Any]:
         if self.headers.get_all("Content-Type") != ["application/json"]:
@@ -3121,13 +3143,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     raise RequestError(400, "error.rejected")
                 self._json(200, redact_data(operation(*args)))
                 return
-            if apply := DELIVERABLE_APPLY_PATH.fullmatch(path):
-                if self.command != "POST":
-                    raise RequestError(405, "error.method")
-                self._require_writable_control()
-                project = self._project(unquote(apply[1]))
-                self._json(200, self._apply_delivery(project, unquote(apply[2])))
-                return
+            for pattern, decide in (
+                (DELIVERABLE_APPLY_PATH, self._apply_delivery), (DELIVERABLE_DISCARD_PATH, self._discard_delivery),
+            ):
+                if decision := pattern.fullmatch(path):
+                    if self.command != "POST":
+                        raise RequestError(405, "error.method")
+                    self._require_writable_control()
+                    self._json(200, decide(self._project(unquote(decision[1])), unquote(decision[2])))
+                    return
             include_preview = DELIVERABLE_INCLUDE_PREVIEW_PATH.fullmatch(path)
             if preview := include_preview or DELIVERABLE_PREVIEW_PATH.fullmatch(path):
                 self._method("POST" if include_preview else "GET")

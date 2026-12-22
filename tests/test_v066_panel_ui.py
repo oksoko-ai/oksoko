@@ -291,6 +291,52 @@ await flush();
 assert.equal(sent.run_at, new Date(date.value).toISOString());
 """)
 
+    def test_delivery_can_be_rejected_after_confirmation(self):
+        self.browser(r"""
+const {mountProjects} = await import("./js/views/projects.js");
+const project = {id: "p", name: "Bahçe", providers: ["codex"], writable: true};
+let deliveries = [{task_id: "written", title: "Bahçeyi düzelt", verified: true, applied: false, file_count: 3, files: [],
+  manifest_sha256: "digest", diff_summary: {added: 1, modified: 2, deleted: 0}}];
+let refused = true;
+const sent = [];
+globalThis.fetch = async (path, options) => {
+  if (path === "/api/projects") return json({projects: [project]});
+  if (path === "/api/projects/p") return json({writable: true, settings: {quota_reserves: {}}, jobs: []});
+  if (path.endsWith("/deliverables")) return json({deliverables: deliveries});
+  if (path.endsWith("/preview")) return json({manifest_sha256: "digest", unrelated_changed_files: null, lines: [],
+    proof: {claims: []}});
+  if (path.endsWith("/deliverables/written/discard")) {
+    sent.push(JSON.parse(options.body));
+    if (refused) return json({error: "Teslimat reddedilemedi."}, 409);
+    deliveries = [];
+    return json({discarded: true});
+  }
+  assert.fail(path);
+};
+const view = mountProjects(context);
+await view.refresh();
+assert.ok(stage.textContent.includes("Proje işleri"));
+click(stage, t("deliverables") + "1");
+await flush();
+click(stage, t("preview"));
+await flush();
+const footer = dialogs.querySelector(".delivery-actions");
+assert.deepEqual(footer.querySelectorAll("button").map(node => node.textContent), ["Reddet"]);
+click(footer, "Reddet");
+assert.ok(dialogs.lastElementChild.textContent.includes(t("deliveryRejectPrompt")));
+assert.deepEqual(sent, []);
+click(dialogs.lastElementChild, "Reddet");
+await flush();
+assert.deepEqual(sent, [{confirm: true, manifest_sha256: "digest"}]);
+assert.ok(dialogs.lastElementChild.textContent.includes("Teslimat reddedilemedi."));
+refused = false;
+click(dialogs.lastElementChild, "Reddet");
+await flush();
+assert.equal(sent.length, 2);
+await view.refresh();
+assert.doesNotMatch(stage.textContent, /Bahçeyi düzelt/);
+""")
+
     def test_project_errors_groups_delivery_and_draft_counter(self):
         self.browser(r"""
 const {mountProjects} = await import("./js/views/projects.js");
