@@ -819,8 +819,6 @@ class OksokoEngine:
             config.auth_profile_registration_ids.pop(name, None)
             config.billing_acks.pop(name, None)
             config.allowed_providers = [provider for provider in config.allowed_providers if provider != name]
-            # Commit project cleanup before publishing the removal in the config file.
-            self.store.remove_provider_from_project_allowlists(name)
             return config
 
         self.config = update_global_config(self.paths, remove)

@@ -71,8 +71,10 @@ class PanelProfileTests(unittest.TestCase):
         self.assertEqual(config.allowed_providers, ["fixture", "second"])
         self.assertEqual(self.engine.config.allowed_providers, config.allowed_providers)
         self.assertIsNone(self.engine.registry.get_profile(name))
-        self.assertEqual(self.engine.store.get_project(first.project_id).allowed_providers, ["second", "fixture"])
-        self.assertEqual(self.engine.store.get_project(other.project_id).allowed_providers, [])
+        # Removing a named profile preserves existing registered project rows until
+        # routing is explicitly updated (which prunes unknown saved profile IDs).
+        self.assertEqual(self.engine.store.get_project(first.project_id).allowed_providers, ["second", name, "fixture"])
+        self.assertEqual(self.engine.store.get_project(other.project_id).allowed_providers, [name])
         self.assertTrue(account.is_dir())
 
     def test_global_routing_prunes_unknown_ids_from_the_saved_allowlist(self):

@@ -88,11 +88,11 @@ _NATIVE_QUOTA = re.compile(
     rf"|(?:your )?{_LIMIT} (?:has been |was )?(?:reached|exceeded|exhausted)"
     rf"|(?:your )?{_LIMIT}(?=\s*[.·—-]?\s*resets?\b)"
     r"|rate limit exceeded, usage limit reached|too many requests|quota (?:exceeded|exhausted|reached)"
-    r"|rate_limit(?:_error)?|429)"
+    r"|rate[_ ]limit(?:_error)?|429)"
     r"(?:[. ·,—-]+(?:it (?:will )?|(?:your |the )?limit )?resets? (?:at |in |on )?"
     r"(?:[a-z]{3,9} \d{1,2}(?:,? (?:at )?)?)?\d[\d: ,./-]*(?:am|pm|hours?|minutes?|days?|h|m)?"
     r"(?: \([\w/+.-]+\))?"
-    r"|[. ,]+retry[- ]after[: ]+\d+(?: seconds?)?)?[.!]?",
+    r"|[. ,]+retry[- ]after[: ]+\d+(?: ?(?:s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?))?)?[.!]?",
     re.IGNORECASE,
 )
 _AUTH = re.compile(
