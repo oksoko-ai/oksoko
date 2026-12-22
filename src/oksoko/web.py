@@ -44,7 +44,7 @@ from oksoko.auth_profiles import PROFILE_NAME_RE
 from oksoko.chat_ui import CHAT_ASSETS
 from oksoko.claude_statusline import SOURCE as CLAUDE_STATUSLINE_SOURCE, read_last_reading
 from oksoko.billing import BillingEvidence
-from oksoko.config import GlobalConfig, load_global_config, set_billing_ack, update_global_config
+from oksoko.config import GlobalConfig, load_global_config, resolve_paths, set_billing_ack, update_global_config
 from oksoko.connector_github import GitHubConnector
 from oksoko.connector_scoped_api import CustomAPIConnector
 from oksoko.connectors import ConnectorError, ConnectorRegistry, real_connectors
@@ -3294,7 +3294,10 @@ def _macos_panel_runtime_parent() -> Path:
     return Path.home() / "Library" / "Caches" / MACOS_PANEL_LABEL
 
 
-def _panel_runtime_parent() -> Path | None:
+def _panel_runtime_parent(state_dir: Path | None = None) -> Path | None:
+    if sys.platform == "win32":
+        # Temp can inherit access for other principals. The verified state directory cannot.
+        return (state_dir or resolve_paths().state_dir) / "panel"
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime and Path(runtime).is_absolute():
         return Path(runtime) / "oksoko-panel"
@@ -3305,6 +3308,7 @@ def _panel_runtime_parent() -> Path | None:
 def _read_panel_access_key(roots: list[Path]) -> str:
     platform = get_platform()
     candidates = []
+    skipped = []
     for root in roots:
         for directory in root.glob("oksoko-web-*"):
             path = directory / "access-key"
@@ -3312,10 +3316,15 @@ def _read_panel_access_key(roots: list[Path]) -> str:
                 if not stat.S_ISDIR(platform.lstat(directory).st_mode):
                     continue
                 info = platform.lstat(path)
-            except (OSError, UnsafePathError):
+            except FileNotFoundError:
+                continue
+            except (OSError, UnsafePathError) as exc:
+                skipped.append(f"{path} ({_skip_reason(exc)})")
                 continue
             if stat.S_ISREG(info.st_mode):
                 candidates.append((info.st_mtime_ns, path, info))
+            else:
+                skipped.append(f"{path} (not a regular file)")
 
     for _, path, discovered in sorted(candidates, reverse=True):
         try:
@@ -3324,23 +3333,36 @@ def _read_panel_access_key(roots: list[Path]) -> str:
                 info = os.fstat(key_file.fileno())
                 if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(discovered, info)
                         or not platform.verify_private_path(path, info, 0o600)):
+                    skipped.append(f"{path} (the file is not private to this user)")
                     continue
                 key = key_file.read(67).removesuffix(b"\n").removesuffix(b"\r")
-        except (OSError, UnsafePathError):
+        except (OSError, UnsafePathError) as exc:
+            skipped.append(f"{path} ({_skip_reason(exc)})")
             continue
         if re.fullmatch(rb"[0-9a-fA-F]{64}", key):
             return key.decode("ascii")
-    raise ValueError("No private access-key file was found for the running Oksoko panel")
+        skipped.append(f"{path} (the contents are not an access key)")
+    message = "No private access-key file was found for the running Oksoko panel"
+    if skipped:
+        message += (f". Skipped {len(skipped)} unusable file(s): " + "; ".join(skipped[:3])
+                    + ". Restart the panel with this Oksoko version to create a private key file")
+    raise ValueError(message)
 
 
-def mint_running_panel_pair_code(port: int = 8765, *, runtime_dir: Path | None = None) -> dict[str, str]:
+def _skip_reason(exc: Exception) -> str:
+    """Explain a skipped key file. Path errors never include file contents."""
+    return (exc.strerror or type(exc).__name__) if isinstance(exc, OSError) else str(exc)
+
+
+def mint_running_panel_pair_code(port: int = 8765, *, runtime_dir: Path | None = None,
+                                 state_dir: Path | None = None) -> dict[str, str]:
     """Mint a single-use code using the newest private panel access-key file."""
     if not 1 <= port <= 65535:
         raise ValueError("Running panel port must be between 1 and 65535")
     if runtime_dir is not None:
         roots = [Path(tempfile.gettempdir()), runtime_dir, runtime_dir / "oksoko-panel"]
     else:
-        roots = _panel_key_roots()
+        roots = _panel_key_roots(state_dir)
     key = _read_panel_access_key(roots)
     host = LOOPBACK if port == 80 else f"{LOOPBACK}:{port}"
     # HTTPConnection talks directly to loopback and never follows redirects.
@@ -3383,9 +3405,9 @@ def _panel_answers(port: int) -> bool:
         connection.close()
 
 
-def _panel_key_roots() -> list[Path]:
+def _panel_key_roots(state_dir: Path | None = None) -> list[Path]:
     roots = [Path(tempfile.gettempdir())]
-    if (runtime_parent := _panel_runtime_parent()) is not None:
+    if (runtime_parent := _panel_runtime_parent(state_dir)) is not None:
         roots.append(runtime_parent)
     if sys.platform == "darwin" and (macos_parent := _macos_panel_runtime_parent()) not in roots:
         roots.append(macos_parent)
@@ -3440,7 +3462,7 @@ def linux_panel_starter(port: int):
 
 def open_running_panel(port: int = 8765, *, start_panel=None, wait_seconds: float = 30.0,
                        opener=webbrowser.open, launcher_seconds: float = 10.0,
-                       fallback_on_timeout: bool = False) -> bool:
+                       fallback_on_timeout: bool = False, state_dir: Path | None = None) -> bool:
     """Open the running local panel already signed in, starting it first through ``start_panel``.
 
     Returns False when the caller should serve a foreground panel.
@@ -3458,15 +3480,16 @@ def open_running_panel(port: int = 8765, *, start_panel=None, wait_seconds: floa
                 raise ValueError(f"The Oksoko panel did not start on port {port}")
             time.sleep(0.5)
     try:
-        mint_running_panel_pair_code(port)  # Proves the newest private key opens this panel.
-        key = _read_panel_access_key(_panel_key_roots())
-    except ValueError:
+        mint_running_panel_pair_code(port, state_dir=state_dir)  # Proves the newest private key opens this panel.
+        key = _read_panel_access_key(_panel_key_roots(state_dir))
+    except ValueError as exc:
+        print(f"Opening the panel without automatic sign-in. {exc}", file=sys.stderr)
         key = None
     if key is None:
         if not opener(f"http://{LOOPBACK}:{port}/"):
             raise ValueError(f"Open http://{LOOPBACK}:{port} in your browser")
         return True
-    with _panel_temp_directory() as directory:
+    with _panel_temp_directory(state_dir) as directory:
         launcher = Path(directory) / "open-oksoko.html"
         url = html.escape(f"http://{LOOPBACK}:{port}/#access={key}", quote=True)
         with open(launcher, "x", encoding="utf-8", opener=_private_file) as file:
@@ -3477,8 +3500,13 @@ def open_running_panel(port: int = 8765, *, start_panel=None, wait_seconds: floa
     return True
 
 
-def _panel_temp_directory() -> tempfile.TemporaryDirectory:
-    runtime_parent = _panel_runtime_parent()
+def _panel_temp_directory(state_dir: Path | None = None) -> tempfile.TemporaryDirectory:
+    runtime_parent = _panel_runtime_parent(state_dir)
+    if sys.platform == "win32":
+        # Never fall back to Temp here. Mode bits do not restrict access on Windows, and
+        # the pairing reader refuses a key below a directory that others can change.
+        get_platform().ensure_private_directory(runtime_parent, parents=True)
+        return tempfile.TemporaryDirectory(prefix="oksoko-web-", dir=runtime_parent)
     if runtime_parent is not None:
         platform = get_platform()
         try:
@@ -3496,7 +3524,7 @@ def serve_panel(
     engine: OksokoEngine, port: int, *, open_browser: bool = False, remote_origin: str | None = None,
     pair: bool = False,
 ) -> int:
-    with _panel_temp_directory() as directory:
+    with _panel_temp_directory(engine.paths.state_dir) as directory:
         with PanelServer(engine, port=port, remote_origin=remote_origin) as server:
             key_path = Path(directory) / "access-key"
             with open(key_path, "x", encoding="ascii", opener=_private_file) as key_file:
@@ -3531,4 +3559,6 @@ def serve_panel(
 
 
 def _private_file(path: str, flags: int) -> int:
+    if sys.platform == "win32":
+        return get_platform().open_nofollow(Path(path), flags)  # Verifies the owner and DACL.
     return os.open(path, flags, 0o600)

@@ -173,6 +173,7 @@ class TestOpenRunningPanel(unittest.TestCase):
 
     def test_starts_panel_then_opens_private_launcher(self) -> None:
         started, opened = [], []
+        state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "state"
 
         def opener(uri: str) -> bool:
             opened.append(Path(url2pathname(urlparse(uri).path)).read_text(encoding="utf-8"))
@@ -183,17 +184,62 @@ class TestOpenRunningPanel(unittest.TestCase):
                 patch.object(web, "_read_panel_access_key", return_value="k" * 64), \
                 patch.object(web.time, "sleep"):
             self.assertTrue(web.open_running_panel(8765, start_panel=lambda: started.append(True),
-                                                   opener=opener, launcher_seconds=0))
+                                                   opener=opener, launcher_seconds=0, state_dir=state))
         self.assertEqual(started, [True])
         self.assertIn("http://127.0.0.1:8765/#access=" + "k" * 64, opened[0])
 
     def test_running_panel_without_private_key_opens_plain_address_and_never_starts_another(self) -> None:
-        opened = []
-        with patch.object(web, "_panel_answers", return_value=True), \
+        opened, stderr = [], io.StringIO()
+        with patch.object(web, "_panel_answers", return_value=True), contextlib.redirect_stderr(stderr), \
                 patch.object(web, "mint_running_panel_pair_code", side_effect=ValueError("no private key")):
             self.assertTrue(web.open_running_panel(8765, start_panel=self.fail,
                                                    opener=lambda uri: opened.append(uri) or True))
         self.assertEqual(opened, ["http://127.0.0.1:8765/"])
+        self.assertIn("without automatic sign-in. no private key", stderr.getvalue())
+
+
+@unittest.skipUnless(os.name == "nt", "Requires native Windows ACLs")
+class TestWindowsPanelKey(unittest.TestCase):
+    GUESTS = "*S-1-5-32-546:(OI)(CI)M"  # A well-known group that never owns private state.
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.shared = self.root / "shared-temp"
+        self.shared.mkdir()
+        subprocess.run(["icacls", str(self.shared), "/grant", self.GUESTS], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.enterContext(patch.object(web.tempfile, "gettempdir", return_value=str(self.shared)))
+        self.state = self.root / "home" / "state"
+
+    def test_key_is_private_when_temp_grants_access_to_others(self) -> None:
+        with web._panel_temp_directory(self.state) as directory:
+            self.assertEqual(Path(directory).parent, self.state / "panel")
+            key = Path(directory) / "access-key"
+            with open(key, "x", encoding="ascii", opener=web._private_file) as stream:
+                stream.write("a" * 64 + "\n")
+            self.assertEqual(web._read_panel_access_key(web._panel_key_roots(self.state)), "a" * 64)
+        self.assertFalse(Path(directory).exists())
+
+    def test_key_file_is_refused_below_a_shared_directory(self) -> None:
+        with self.assertRaisesRegex(ValueError, "S-1-5-32-546"):
+            open(self.shared / "access-key", "x", encoding="ascii", opener=web._private_file)
+        with self.assertRaisesRegex(ValueError, "S-1-5-32-546"):
+            web._panel_temp_directory(self.shared / "state")
+
+    def test_reader_names_the_skipped_file_and_reason_without_the_key(self) -> None:
+        key = self.shared / "oksoko-web-old" / "access-key"
+        key.parent.mkdir()
+        key.write_text("b" * 64 + "\n", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "No private access-key file was found") as refused:
+            web._read_panel_access_key(web._panel_key_roots(self.state))
+        message = str(refused.exception)
+        self.assertIn(f"{key}: Windows path grants access to an unverified principal: S-1-5-32-546", message)
+        self.assertNotIn("b" * 64, message)
+
+    def test_missing_key_has_no_skip_details(self) -> None:
+        with self.assertRaises(ValueError) as missing:
+            web._read_panel_access_key(web._panel_key_roots(self.state))
+        self.assertEqual(str(missing.exception), "No private access-key file was found for the running Oksoko panel")
 
 
 class TestPanelOnlyService(unittest.TestCase):

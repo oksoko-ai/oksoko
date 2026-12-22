@@ -28,7 +28,7 @@ OWNED_CONTENT = {
         "state.db", "state.db-wal", "state.db-shm", "state.db-journal", ".startup-locks",
         "spend.db", "spend.db-wal", "spend.db-shm", "spend.db-journal",
     }),
-    "state": frozenset({"logs", "locks", "worktrees", "deliverables", "telemetry"}),
+    "state": frozenset({"logs", "locks", "worktrees", "deliverables", "telemetry", "panel"}),
 }
 
 
@@ -322,8 +322,9 @@ def _initialize_roots(paths, created_data: list[int] | None) -> list[StateRoot]:
             platform.verified_acl(path)
         entries = {}
         if root.kind == "state":
-            # The status-line hook creates its telemetry directory only on opt-in.
-            for name in sorted(OWNED_CONTENT["state"] - {"telemetry"}):
+            # The status-line hook creates its telemetry directory only on opt-in, and
+            # the Windows panel creates its private key directory when it starts.
+            for name in sorted(OWNED_CONTENT["state"] - {"telemetry", "panel"}):
                 child = path / name
                 if _lstat(child) is None:
                     child.mkdir(mode=0o700)

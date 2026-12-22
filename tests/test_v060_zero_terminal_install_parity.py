@@ -141,7 +141,7 @@ exec {shlex.quote(sys.executable)} "$@"
 
 class LinuxWebOpenTests(unittest.TestCase):
     def setUp(self):
-        self.engine = Mock(paths=SimpleNamespace(db_file=Path("/fixture/state.db")))
+        self.engine = Mock(paths=SimpleNamespace(db_file=Path("/fixture/state.db"), state_dir=Path("/fixture/state")))
         self.enterContext(patch.object(sys, "platform", "linux"))
         self.enterContext(patch.object(cli, "is_managed_worker_readonly", return_value=False))
         self.enterContext(patch.object(cli, "has_managed_worker_marker", return_value=False))

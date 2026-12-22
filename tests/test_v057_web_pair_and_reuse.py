@@ -10,6 +10,7 @@ from io import StringIO
 from unittest.mock import patch
 
 from oksoko.cli import main
+from oksoko.security import redact_secrets
 from oksoko.web import PanelServer, mint_running_panel_pair_code
 from test_v057_auth_flow_and_api import LocalStateCase
 
@@ -74,8 +75,12 @@ class TestRunningPanelPairing(LocalStateCase):
         public_key = self.key_path(self.temp, "public")
         self.write_key(public_key, self.server.token)
         public_key.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, "No private access-key file"):
+        with self.assertRaisesRegex(ValueError, "No private access-key file") as refused:
             mint_running_panel_pair_code(self.port)
+        self.assertIn("Skipped 2 unusable file(s)", str(refused.exception))
+        # The CLI redacts its errors, so the reason has to survive that step.
+        self.assertIn(f"{public_key} (the file is not private to this user)", redact_secrets(str(refused.exception)))
+        self.assertNotIn(self.server.token, str(refused.exception))
 
     def test_cli_prints_only_code_or_json(self):
         self.write_key(self.key_path(self.temp, "current"), self.server.token)

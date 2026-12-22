@@ -1181,7 +1181,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             paths = engine.paths if engine is not None else resolve_paths()
             if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
-            result = mint_running_panel_pair_code(args.port)
+            result = mint_running_panel_pair_code(args.port, state_dir=paths.state_dir)
             print(json.dumps(result) if args.json else result["code"])
             return 0
         if args.command == "web" and args.web_action == "open":
@@ -1191,7 +1191,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if is_managed_worker_readonly(paths.db_file, no_state_writes=True):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
             if open_running_panel(args.port, start_panel=_panel_task_starter(args.port),
-                                  fallback_on_timeout=sys.platform == "darwin" or sys.platform.startswith("linux")):
+                                  fallback_on_timeout=sys.platform == "darwin" or sys.platform.startswith("linux"),
+                                  state_dir=paths.state_dir):
                 return 0
             args.open, args.pair, args.web_action = True, False, None  # Serve one here instead.
         if args.command == "update":
