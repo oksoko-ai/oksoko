@@ -318,6 +318,11 @@ const copy = {
   runOptions: ["Run options", "Çalıştırma seçenekleri"],
   selectedProvider: ["Provider", "Ajan"],
   runEffort: ["Effort", "İşlem düzeyi"],
+  runEffortNote: ["Applies to the coordinator and the worker. Leave blank to use each provider's default.",
+    "Koordinatör ve işçi için geçerlidir. Boş bırakırsanız her sağlayıcının varsayılanı kullanılır."],
+  effortValue: ["effort: {effort}", "işlem düzeyi: {effort}"],
+  effortProviderDefault: ["provider default", "sağlayıcı varsayılanı"],
+  effortReported: ["{selected}, reported {reported}", "{selected}, bildirilen {reported}"],
   runPriority: ["Priority", "Öncelik"],
   priority_low: ["Low", "Düşük"],
   priority_normal: ["Normal", "Normal"],
@@ -784,6 +789,14 @@ export function reasonLabel(reason) {
   if (hasTranslation(blocker)) return t(blocker);
   const text = String(reason ?? "");
   return /^[a-z][a-z0-9_]*$/i.test(text) ? t("unknown") : text;
+}
+
+export function effortLabel(row) {
+  const evidence = row.effort_evidence;
+  if (!evidence) return row.effort;
+  const selected = evidence.planned || evidence.requested || t("effortProviderDefault");
+  return t("effortValue", {effort: evidence.reported && evidence.reported !== selected
+    ? t("effortReported", {selected, reported: evidence.reported}) : selected});
 }
 
 export function percentLabel(value) {

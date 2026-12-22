@@ -224,7 +224,7 @@ def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                 or any(type(item.get(flag)) is not bool for flag in
                        ("mandatory", "idempotent", "has_external_side_effects"))
                 or any(item.get(field) is not None and not isinstance(item[field], str)
-                       for field in ("provider", "idempotency_key", "acceptance_criteria"))
+                       for field in ("provider", "idempotency_key", "acceptance_criteria", "effort"))
                 or (item.get("timeout_seconds") is not None
                     and (type(item["timeout_seconds"]) is not int or not 0 < item["timeout_seconds"] <= MAX_SQLITE_INTEGER))):
             return None

@@ -1,6 +1,6 @@
 import {get, post, remove} from "../api.js";
 import {button, empty, errorBox, field, h, pill, primary, promptCounter, run, showDialog, showError} from "../dom.js";
-import {dateLabel, locale, reasonLabel, t} from "../i18n.js";
+import {dateLabel, effortLabel, locale, reasonLabel, t} from "../i18n.js";
 import {activeProjectSubmissions, jobGroup, markProjectSubmission, projectSubmissionUnconfirmed,
   projectSubmissionWasRefused, store} from "../store.js";
 import {agentLink} from "../router.js";
@@ -382,7 +382,7 @@ function artifacts(ctx, project) {
 
 export function attribution(rows) {
   return h("div", {class: "stack tight"}, rows?.length ? rows.map(item =>
-    h("p", {class: "wrap"}, [item.role, item.profile, item.model, item.effort]
+    h("p", {class: "wrap"}, [item.role, item.profile, item.model, effortLabel(item)]
       .filter(value => value && value !== "unknown").join(" · ") || t("noResults"))) : t("noResults"));
 }
 
@@ -483,7 +483,8 @@ export function jobCard(ctx, project, job, writable, delivery) {
   return h("article", {class: "card"},
     h("div", {class: "row between"}, h("h3", null, job.title),
       pill(t(job.status), tone)),
-    h("p", {class: "muted"}, [job.provider && providerLabel(ctx, job.provider), job.scope && t(job.scope === "workspace_write" ? "write" : "readOnly"), dateLabel(job.updated_at)]
+    h("p", {class: "muted"}, [job.provider && providerLabel(ctx, job.provider), job.scope && t(job.scope === "workspace_write" ? "write" : "readOnly"),
+      job.effort_evidence && effortLabel(job), dateLabel(job.updated_at)]
       .filter(Boolean).join(" · ")),
     job.result && h("details", null, h("summary", null, t("result")), h("p", {class: "wrap"}, job.result)),
     reason && h("p", {class: "wrap error"}, reasonLabel(reason)),
@@ -734,7 +735,7 @@ export function mountProjects(ctx) {
   }}, field(t("assignment"), prompt), counter, field(t("scope"), scope), warning, uncertain,
   h("details", null, h("summary", null, t("runOptions")), h("div", {class: "stack tight"},
     field(t("selectedProvider"), provider), field(t("adapterField_model"), model),
-    field(t("runEffort"), effort), field(t("runPriority"), priority))),
+    field(t("runEffort"), effort), h("p", {class: "muted"}, t("runEffortNote")), field(t("runPriority"), priority))),
   h("div", {class: "row"}, submit, locale.mode === "expert" && button(t("routeExplain"), () => inspect(ctx, "routeExplain",
     () => post(pathFor(store.projectId) + "/route-explain", {
       mode: scope.value === "workspace_write" ? "team" : "solo", scope: scope.value, prompt: prompt.value, ...options(),

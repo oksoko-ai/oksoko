@@ -1,6 +1,6 @@
 import {get, post} from "../api.js";
 import {button, copper, empty, errorBox, field, h, pill, promptCounter, run, showDialog, showError} from "../dom.js";
-import {dateLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
+import {dateLabel, effortLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
 import {routeParam} from "../router.js";
 import {activeProjectSubmissions, chatQuery, isActive, markProjectSubmission, projectSubmissionUnconfirmed,
@@ -132,7 +132,7 @@ function providerLabel(ctx, id, kind) {
 function agentFields(ctx, row) {
   return [
     (row.profile ?? row.provider) && providerLabel(ctx, row.profile ?? row.provider,
-      row.profile !== row.provider ? row.provider : undefined), row.model, row.effort,
+      row.profile !== row.provider ? row.provider : undefined), row.model, effortLabel(row),
     row.tokens != null && t("workTokens", {count: row.tokens}),
     row.input_tokens != null && row.input_tokens !== "unknown" && t("workInputTokens", {count: row.input_tokens}),
     row.output_tokens != null && row.output_tokens !== "unknown" && t("workOutputTokens", {count: row.output_tokens}),

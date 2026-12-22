@@ -343,8 +343,10 @@ class SubtaskSpec:
     idempotent: bool = False
     depends_on: tuple[str, ...] = ()
     subtask_id: str | None = None
+    effort: str | None = None  # None leaves the worker at its provider's default effort.
 
     def __post_init__(self) -> None:
+        validate_option_operand(self.effort, "effort")
         object.__setattr__(self, "depends_on", normalize_subtask_dependencies(self.depends_on))
 
     def to_dict(self) -> dict[str, Any]:
@@ -360,6 +362,7 @@ class SubtaskSpec:
             "idempotent": self.idempotent,
             **({"depends_on": list(self.depends_on)} if self.depends_on else {}),
             **({"subtask_id": self.subtask_id} if self.subtask_id is not None else {}),
+            **({"effort": self.effort} if self.effort is not None else {}),
         }
 
     @classmethod
@@ -376,6 +379,7 @@ class SubtaskSpec:
             idempotent=bool(data.get("idempotent", False)),
             depends_on=data.get("depends_on", ()),
             subtask_id=data.get("subtask_id"),
+            effort=data.get("effort"),
         )
 
 
@@ -4381,9 +4385,11 @@ class OksokoEngine:
             ))
 
         worker_execution_spec = {"requested_provider": spec.provider}
+        if spec.effort is not None:
+            worker_execution_spec["effort"] = spec.effort
         if _council_base_commit is not None:
             worker_execution_spec["base_commit"] = _council_base_commit
-        model = effort = None
+        model, effort = None, spec.effort
         if _council_selection is not None:
             model, effort = _council_selection.model, _council_selection.effort
             worker_execution_spec.update(model=model, effort=effort)
@@ -4487,6 +4493,10 @@ class OksokoEngine:
                 raise WorkerUnavailable(_bounded_reason(translate("en", key))) from exc
             except PolicyViolationError as exc:
                 raise WorkerUnavailable(_bounded_reason(str(exc))) from exc
+            if spec.effort is not None and (
+                denial := self._model_selection_denials([chosen_provider], None, spec.effort).get(chosen_provider)
+            ):
+                raise WorkerUnavailable(_bounded_reason(denial))
             self._enforce_explicit_reserve_admission(
                 chosen_provider, project, self.store.list_quota_snapshots(), priority, model=model,
             )
@@ -4510,6 +4520,7 @@ class OksokoEngine:
                 initial_selection=initial_selection and existing_w is None,
                 performance=performance if existing_w is None else None,
                 previous_task=existing_w,
+                effort=spec.effort,
                 allowed_providers=project.allowed_providers,
                 available_adapters=installed,
                 active_loads=loads,
@@ -4527,6 +4538,7 @@ class OksokoEngine:
                     project=project, role=Role.WORKER, prompt=spec.description,
                     initial_selection=initial_selection and existing_w is None,
                     previous_task=existing_w,
+                    effort=spec.effort,
                     allowed_providers=project.allowed_providers,
                     available_adapters=installed,
                     active_loads=loads,
@@ -4765,6 +4777,10 @@ class OksokoEngine:
                 quota_denied = res.error_kind == ErrorKind.QUOTA_EXHAUSTED
                 quota_after_result = _quota_after_result(res)
                 claims = []
+                has_output = _has_usable_output(res)
+                if spec.permission_scope != PermissionScope.WORKSPACE_WRITE and not council_read:
+                    # Council reports a member without an answer as missing_report.
+                    res = _reject_missing_output(res)
                 if spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
                     if res.ok:
                         final_text = res.raw_metadata.get("final_message")
@@ -4776,10 +4792,6 @@ class OksokoEngine:
                         f"[workspace_write] provider={current_provider} ok={res.ok} "
                         f"returncode={res.returncode} error_kind={res.error_kind.value}"
                         + (f" parse_error={parse_err}" if parse_err else "")
-                has_output = _has_usable_output(res)
-                if spec.permission_scope != PermissionScope.WORKSPACE_WRITE and not council_read:
-                    # Council reports a member without an answer as missing_report.
-                    res = _reject_missing_output(res)
                     )
                     if res.ok:
                         diag += f"\nWorker-reported tests (unverified): {_worker_test_report(res)}"
@@ -4860,6 +4872,10 @@ class OksokoEngine:
                                 raise DeliverableManifestChanged()
                             worktree_diff = deliverable_bundle.diff_summary
                         except NoWorktreeChanges:
+                            no_change_kind, no_change_reason = (
+                                (ErrorKind.PROCESS_ERROR, _NO_OUTPUT) if allow_no_changes
+                                else (ErrorKind.NO_CHANGES, _NO_CHANGES)
+                            )
                             self.store.transition_task(
                                 task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
                                 error_kind=no_change_kind, error_message=no_change_reason,
@@ -4871,10 +4887,6 @@ class OksokoEngine:
                                 "status": TaskStatus.NEEDS_REVIEW.value, "mandatory": spec.mandatory,
                                 "output": "", "error_kind": no_change_kind.value,
                                 "error_message": no_change_reason, "failovers": failovers,
-                            no_change_kind, no_change_reason = (
-                                (ErrorKind.PROCESS_ERROR, _NO_OUTPUT) if allow_no_changes
-                                else (ErrorKind.NO_CHANGES, _NO_CHANGES)
-                            )
                                 "worktree_preserved": str(worktree_handle.worktree_path),
                             }
                         except Exception as exc:
@@ -5058,7 +5070,7 @@ class OksokoEngine:
 
                         def route(excluded: set[str]) -> RoutingDecision:
                             options = dict(
-                                project=project, role=Role.WORKER, prompt=spec.description,
+                                project=project, role=Role.WORKER, prompt=spec.description, effort=spec.effort,
                                 previous_task=task_rec, quota_failover_from=current_provider if quota_denied else None,
                                 allowed_providers=project.allowed_providers, available_adapters=installed,
                                 active_loads=self.store.count_active_tasks_by_provider(), priority=priority,
@@ -5557,7 +5569,10 @@ class OksokoEngine:
         loads = self.store.count_active_tasks_by_provider()
         billing = {name: disc.billing for name, disc in discoveries.items() if name in installed}
 
-        def candidates(role: Role, scope: PermissionScope, prompt: str, provider: str | None = None) -> RoutingDecision:
+        def candidates(
+            role: Role, scope: PermissionScope, prompt: str, provider: str | None = None, *,
+            model: str | None = None, effort: str | None = None,
+        ) -> RoutingDecision:
             allowed = project.allowed_providers if provider is None else [
                 name for name in project.allowed_providers if name == provider
             ]
@@ -5572,17 +5587,17 @@ class OksokoEngine:
                 project=project, role=role, prompt=prompt,
                 refresh_shared_seats=False,
                 snapshots=snapshots, initial_selection=True, explicit_provider=provider is not None,
-                model=model if role == Role.DIRECTOR else None, effort=effort if role == Role.DIRECTOR else None,
+                model=model, effort=effort,
                 allowed_providers=allowed, available_adapters=installed, enabled_adapters=enabled,
                 exclude_providers=excluded, capabilities_map=caps, quota_pools=pools, billing_evidence=billing,
                 project_reserves=project.quota_reserves, priority=source.priority, active_loads=loads,
                 required_capabilities=self._required_capabilities_for(role, scope),
             )
 
-        decision = candidates(Role.DIRECTOR, director_scope, source.description)
+        decision = candidates(Role.DIRECTOR, director_scope, source.description, model=model, effort=effort)
         workers = []
         for sub in subtasks:
-            worker = candidates(Role.WORKER, sub.permission_scope, sub.description, sub.provider)
+            worker = candidates(Role.WORKER, sub.permission_scope, sub.description, sub.provider, effort=sub.effort)
             workers.append({
                 "requested_provider": sub.provider, "scope": sub.permission_scope.value,
                 "mandatory": sub.mandatory, "selected_provider": worker.selected_provider,
@@ -6453,6 +6468,9 @@ class OksokoEngine:
                 review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
                 retain_worktree = bool(res.raw_metadata.get("retain_worktree"))
                 review_kind = ErrorKind.PROCESS_ERROR
+                has_output = _has_usable_output(res)
+                if permission_scope != PermissionScope.WORKSPACE_WRITE:
+                    res = _reject_missing_output(res)
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
                         and not self.store.is_task_cancel_requested(task_rec.task_id)):
                     try:
@@ -6470,9 +6488,6 @@ class OksokoEngine:
                             review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                     except (GitError, OSError, SecurityError):
                         delivery_review = "Deliverable capture or verification failed. The checkout was retained for review."
-                has_output = _has_usable_output(res)
-                if permission_scope != PermissionScope.WORKSPACE_WRITE:
-                    res = _reject_missing_output(res)
                 elif res.ok and check_project_files:
                     try:
                         if before is None:
@@ -7348,7 +7363,7 @@ class OksokoEngine:
                         confirmed_known = False
                         continue
                     w_dec = self._route(
-                        project=project, role=Role.WORKER, prompt=sub.description,
+                        project=project, role=Role.WORKER, prompt=sub.description, effort=sub.effort,
                         allowed_providers=[sub.provider],
                         available_adapters={sub.provider} if sub.provider in installed else set(),
                         explicit_provider=True,
@@ -7361,7 +7376,7 @@ class OksokoEngine:
                     )
                 else:
                     w_dec = self._route(
-                        project=project, role=Role.WORKER, prompt=sub.description,
+                        project=project, role=Role.WORKER, prompt=sub.description, effort=sub.effort,
                         previous_task=existing_child,
                         allowed_providers=project.allowed_providers,
                         available_adapters=installed,

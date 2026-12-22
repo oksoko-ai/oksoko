@@ -39,7 +39,9 @@ from oksoko.memory_layers import (
     EDITABLE_MEMORY_LAYERS, MEMORY_CONFLICT_STATUSES, MEMORY_LAYERS, MEMORY_REVIEW_ACTIONS, redact_memory_entries,
 )
 from oksoko.mcp_server import OksokoMCPServer, load_external_owner_fingerprint, render_integration_dry_run
-from oksoko.models import Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskStatus, WorkspaceType, parse_iso
+from oksoko.models import (
+    Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskRecord, TaskStatus, WorkspaceType, parse_iso,
+)
 from oksoko.observability import REPLAY_RISKS, format_timeline
 from oksoko.panel_i18n import translate
 from oksoko.platform import find_executable_on_path, get_platform
@@ -567,7 +569,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_run.add_argument("--account-binding", help="Require a matching account binding for the explicit provider")
     p_run.add_argument("--timeout", type=int, default=None, help="Timeout in seconds for the director and for each --delegate subtask")
     p_run.add_argument("--model", default=None, help="Optional model override")
-    p_run.add_argument("--effort", default=None, help="Optional reasoning effort supported by the selected model")
+    p_run.add_argument("--effort", default=None,
+                       help="Reasoning effort for the director and for each --delegate subtask (default: provider default)")
+    p_run.add_argument("--delegate-effort", default=None,
+                       help="Reasoning effort for --delegate subtasks only. Use default for the provider default")
     p_run.add_argument("--subdir", default=None, help="Optional subdirectory within the project")
     p_run.add_argument("--idempotency-key", default=None, help="Idempotency key to prevent duplicate execution")
     p_run.add_argument(
@@ -885,6 +890,22 @@ def _quota_result(lookup, *args):
         return lookup(*args)
     except Exception:
         return {"unavailable": True}
+
+
+def _run_efforts(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, str | None]]:
+    from oksoko.work import effort_evidence
+
+    return [
+        {"task_id": item.task_id, "role": item.role.value, "provider": item.assigned_provider,
+         **effort_evidence(item, engine.store.list_attributed_attempts(item.task_id))}
+        for item in (task, *engine.store.list_child_tasks(task.task_id))
+    ]
+
+
+def _effort_text(row: dict[str, str | None]) -> str:
+    selected = row["planned"] or row["requested"] or "provider default"
+    reported = f" (reported {row['reported']})" if row["reported"] not in (None, selected) else ""
+    return f"{row['role']} {row['provider']}={selected}{reported}"
 
 
 def _run_council_command(engine: OksokoEngine, project_path: Path, args: argparse.Namespace) -> int:
@@ -1899,6 +1920,11 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     raise ValueError("--account-binding requires exactly one explicit director or worker provider")
                 if args.account_binding != _account_binding(eng, args.agent or args.delegate_agent):
                     raise PolicyViolationError("The confirmed provider account binding changed")
+            if args.delegate_effort is not None and not args.delegate:
+                raise ValueError("--delegate-effort requires a --delegate subtask")
+            worker_effort = args.effort if args.delegate_effort is None else args.delegate_effort
+            if worker_effort == "default":
+                worker_effort = None
             for raw in args.delegate or []:
                 provider, description = args.delegate_agent, raw
                 if provider is None and ":" in raw and raw.split(":", 1)[0].strip() in eng.registry.names():
@@ -1907,7 +1933,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     description=description.strip(), provider=provider.strip() if provider else None,
                     permission_scope=PermissionScope(args.scope), idempotent=args.idempotent,
                     has_external_side_effects=args.has_external_side_effects,
-                    timeout_seconds=args.timeout,
+                    timeout_seconds=args.timeout, effort=worker_effort,
                 ))
 
             from oksoko.runner import capture_process_evidence
@@ -1964,6 +1990,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             }
             from oksoko.quota_reporting import project_history
 
+            data["effort"] = _quota_result(_run_efforts, eng, outcome.task)
             data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
             diagnostics = [proc.diagnostics for proc in processes if (proc.timed_out or proc.canceled)
                            and proc.diagnostics]
@@ -1985,7 +2012,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     f"failovers={len(d['failovers'])}\n"
                     f"Quota: oksoko quota history {outcome.task.task_id}\n"
                     f"Selection: {redact_secrets(routing_reason)}\n"
-                    f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
+                    + (f"Effort: {'; '.join(map(_effort_text, d['effort']))}\n" if isinstance(d["effort"], list) else "")
+                    + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
                 ),
             )

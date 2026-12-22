@@ -83,7 +83,7 @@ from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
 from oksoko.ui.assets import load_asset, render_index_html
 from oksoko.web_ui import PANEL_ASSETS
-from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, team_work_summary
+from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, effort_evidence, team_work_summary
 from oksoko.work_execution import work_providers
 from oksoko.work_folders import FolderError
 
@@ -747,6 +747,7 @@ class PanelJobs:
                     subtasks=[SubtaskSpec(
                         description=job.prompt + WRITE_WORKER_NOTE,
                         permission_scope=PermissionScope.WORKSPACE_WRITE, timeout_seconds=WRITE_TIMEOUT,
+                        effort=job.effort,
                     )],
                     timeout_seconds=WRITE_TIMEOUT, idempotency_key=job.key,
                     allow_paid_api_fallback=False,
@@ -836,6 +837,7 @@ class PanelJobs:
                     if attempts:
                         job["model"] = _text(attempts[-1]["model"])
                         job["effort"] = _text(attempts[-1]["effort"])
+                    job["effort_evidence"] = effort_evidence(tasks[job["id"]], store.list_attributed_attempts(job["id"]))
         return {"jobs": jobs, "settings": _project_settings(project), "writable": not store._read_only,
                 **self.quota_state(project, expert=expert)}
 

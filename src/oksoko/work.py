@@ -11,7 +11,7 @@ import re
 import shutil
 import sqlite3
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -255,6 +255,20 @@ def team_work_summary(store: StateStore, director: TaskRecord) -> list[dict[str,
     return [_summarize_attempts(store, task, index) for index, task in enumerate((director, *workers))]
 
 
+def effort_evidence(task: TaskRecord | None, attempts: Iterable[dict[str, Any]]) -> dict[str, str | None]:
+    """Separate the selected effort from the launched and reported one. A blank selection is the provider default."""
+    requested = _attribution_label((task.execution_spec or {}).get("effort")) if task else None
+    planned = reported = None
+    for attempt in attempts:
+        if attempt.get("launch_acknowledged", attempt.get("launch_authorized")):
+            planned = _attribution_label(attempt.get("effort"))
+            reported = _attribution_label(json.loads(attempt.get("report") or "{}").get("reasoning_effort"))
+    if (reported or "").lower() in {"default", "unknown", "auto"}:
+        reported = None
+    return {"requested": requested, "planned": planned, "reported": reported,
+            "source": "requested" if requested or planned else "provider_default"}
+
+
 def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int) -> dict[str, Any]:
     fields = {key: "unknown" for key in ("profile", "model", "effort", "input_tokens", "output_tokens")}
     history = []
@@ -288,7 +302,8 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
             "account_quota_observations": observations,
         })
         previous_profile = profile
-    return {"subtask": subtask, "status": task.status.value if task else "pending", **fields, "attempts": history}
+    return {"subtask": subtask, "status": task.status.value if task else "pending", **fields,
+            "effort_evidence": effort_evidence(task, attempts), "attempts": history}
 
 
 class WorkService:
