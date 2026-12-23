@@ -57,6 +57,7 @@ from oksoko.models import (
 )
 from oksoko.auth_profiles import is_agy_provider_name
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
+from oksoko.owner_diagnostics import build_owner_termination_diagnostic, validate_owner_termination_diagnostic
 from oksoko.platform import (
     PosixPlatformAdapter, ProcessIdentity, UnsafePathError, WindowsPlatform, compare_process_identity, get_platform,
 )
@@ -1434,6 +1435,37 @@ class StateStore:
             project_id=project_id, session_id=session_id, task_id=task_id, conn=tx,
         )
 
+    def _record_owner_diagnostics_tx(
+        self, tx: sqlite3.Connection, session: sqlite3.Row, lease: sqlite3.Row | None,
+        task_ids: list[str], now: str, reason: str, receipts: dict[str, RecoveredSpool],
+        *, exit_evidence: dict[str, Any] | None = None,
+    ) -> None:
+        # Shared readers renew their own member timestamp. A sibling may have
+        # advanced the pool heartbeat since this owner was last seen.
+        director_id = session["parent_session_id"] if session["role"] == Role.WORKER.value else session["session_id"]
+        if lease is not None and lease["session_id"] == director_id:
+            owner = lease
+            heartbeat = lease["heartbeat_at"]
+        else:
+            owner = session
+            if session["role"] == Role.WORKER.value:
+                # Fencing already verified the worker's active parent in this transaction.
+                owner = tx.execute("SELECT * FROM sessions WHERE session_id = ?", (director_id,)).fetchone()
+            heartbeat = owner["updated_at"]
+        for task_id in task_ids or [None]:
+            payload = build_owner_termination_diagnostic(
+                session_id=session["session_id"], project_id=session["project_id"], task_id=task_id,
+                mode=session["mode"], role=session["role"], provider=session["provider"],
+                owner_pid=owner["owner_pid"] or owner["pid"] or session["owner_pid"] or session["pid"],
+                owner_start_id=owner["owner_start_id"], last_confirmed_heartbeat_at=heartbeat,
+                detected_at=now, liveness_reason=reason, exit_evidence=exit_evidence,
+                adapter_receipt=receipts.get(task_id) if task_id else None,
+            )
+            self.append_event(
+                "recovery.owner_termination_diagnostic", "oksoko.core", payload,
+                project_id=session["project_id"], session_id=session["session_id"], task_id=task_id, conn=tx,
+            )
+
     def _reclaim_session_orphans_tx(
         self,
         tx: sqlite3.Connection,
@@ -1448,13 +1480,13 @@ class StateStore:
         """Atomically close dead director + child worker sessions, open attempts, and running tasks."""
         # Collect director session + any child worker sessions
         sess_rows = tx.execute(
-            "SELECT session_id FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
+            "SELECT * FROM sessions WHERE project_id = ? AND (session_id = ? OR parent_session_id = ?)",
             (project_id, director_session_id, director_session_id),
         ).fetchall()
         session_ids = [r["session_id"] for r in sess_rows] or [director_session_id]
         placeholders = ",".join("?" for _ in session_ids)
         self._stop_session_attempts_tx(tx, session_ids, verify_only=verify_only)
-        lease = tx.execute("SELECT child_pid FROM leases WHERE session_id = ?", (director_session_id,)).fetchone()
+        lease = tx.execute("SELECT * FROM leases WHERE session_id = ?", (director_session_id,)).fetchone()
         if lease and lease["child_pid"] and get_platform().is_process_group_alive(lease["child_pid"]):
             known = tx.execute(
                 "SELECT 1 FROM attempts WHERE session_id = ? AND pgid = ? AND process_start_id IS NOT NULL",
@@ -1533,6 +1565,11 @@ class StateStore:
                 ),
             )
             orphaned_ids.append(task["task_id"])
+        director = next((row for row in sess_rows if row["session_id"] == director_session_id), None)
+        if director is not None and director["provider"] != SHARED_READ_DIRECTOR:
+            self._record_owner_diagnostics_tx(
+                tx, director, lease, orphaned_ids, now, reason, recovered_by_task,
+            )
         return orphaned_ids
 
     def _unstarted_solo_write_tx(self, tx: sqlite3.Connection, task: sqlite3.Row) -> bool:
@@ -1652,6 +1689,17 @@ class StateStore:
             return [self._event_from_row(row) for row in conn.execute(sql, params)]
         finally:
             conn.close()
+
+    def get_task_owner_diagnostics(self, task_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Read newest owner observations independently of the project's current lease."""
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("Owner diagnostics require a task ID")
+        events = self.list_events(event_type="recovery.owner_termination_diagnostic", task_id=task_id, limit=limit)
+        return [
+            event["payload"] for event in events
+            if validate_owner_termination_diagnostic(event["payload"])
+            and all(event["payload"][key] == event[key] for key in ("project_id", "session_id", "task_id"))
+        ]
 
     def iter_export_events(self, project_id: str | None, task_id: str | None) -> Iterator[dict[str, Any]]:
         """Stream the selected journal in ID order from a single read snapshot."""
@@ -2410,22 +2458,6 @@ class StateStore:
             return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
                     if not self._is_forgotten(row)]
 
-    def remove_provider_from_project_allowlists(self, name: str) -> None:
-        """Remove one profile from all registered projects in a single transaction."""
-        with self.transaction() as tx:
-            projects = tx.execute(
-                "SELECT project_id, allowed_providers_json FROM projects WHERE archived_path IS NULL",
-            ).fetchall()
-            now = utc_now_iso()
-            for project in projects:
-                providers = json.loads(project["allowed_providers_json"])
-                if name in providers:
-                    remaining = [provider for provider in providers if provider != name]
-                    tx.execute(
-                        "UPDATE projects SET allowed_providers_json = ?, updated_at = ? WHERE project_id = ?",
-                        (json.dumps(remaining), now, project["project_id"]),
-                    )
-
     def list_project_directories(self) -> list[tuple[str, Path, str | None]]:
         """Read active paths and recorded identities together for context filtering."""
         with closing(self._connect()) as conn:
@@ -3100,7 +3132,14 @@ class StateStore:
 
     def release_session(
         self, session_id: str, status: str = "completed", *, heartbeat: HeartbeatInterruption | None = None,
+        exit_evidence: dict[str, Any] | None = None,
     ) -> None:
+        """Optionally record a normal release or an observed supervisor exit.
+
+        Pass {"type": "normal_release"} for a clean close without an observed
+        process status, or {"type": "observed_supervisor_exit", "exit_code": 0}
+        with one integer exit_code, signal number or subprocess returncode.
+        """
         session = self.get_session(session_id)
         if session is None or session.status != "active":
             return
@@ -3128,7 +3167,8 @@ class StateStore:
                         clean_checkout = clean_checkout_signature(Path(root)) == heartbeat.checkout_signature
             finally:
                 conn.close()
-            self._release_stopped_session(session_id, status, heartbeat, receipt, clean_checkout)
+            self._release_stopped_session(session_id, status, heartbeat, receipt, clean_checkout,
+                                          exit_evidence=exit_evidence)
 
     def _settle_heartbeat_loss_tx(
         self, tx: sqlite3.Connection, session: sqlite3.Row, heartbeat: HeartbeatInterruption,
@@ -3226,6 +3266,7 @@ class StateStore:
     def _release_stopped_session(
         self, session_id: str, status: str, heartbeat: HeartbeatInterruption | None = None,
         receipt: RecoveredSpool | None = None, clean_checkout: bool = False,
+        *, exit_evidence: dict[str, Any] | None = None,
     ) -> None:
         now = utc_now_iso()
         with self.transaction() as tx:
@@ -3257,6 +3298,22 @@ class StateStore:
                     (now, active_id),
                 )
             placeholders = ",".join("?" for _ in session_ids)
+            if exit_evidence is not None:
+                # Completed tasks have already left the open-task set at normal release.
+                task_ids = [row["task_id"] for row in tx.execute(
+                    f"SELECT task_id FROM tasks WHERE session_id IN ({placeholders})", session_ids,
+                )]
+                receipts = {}
+                if receipt is not None:
+                    recovered = tx.execute(
+                        "SELECT task_id FROM attempts WHERE attempt_id = ? AND exit_receipt_sha256 = ?",
+                        (receipt.attempt_id, receipt.receipt_sha256),
+                    ).fetchone()
+                    if recovered:
+                        receipts[recovered["task_id"]] = receipt
+                self._record_owner_diagnostics_tx(
+                    tx, sess, lease, task_ids, now, "normal_release", receipts, exit_evidence=exit_evidence,
+                )
             open_tasks = tx.execute(
                 f"SELECT task_id, has_external_side_effects, permission_scope, idempotent, "
                 f"worktree_path, cancel_requested FROM tasks "

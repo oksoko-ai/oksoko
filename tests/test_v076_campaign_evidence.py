@@ -172,6 +172,7 @@ class CampaignQuotaTests(CampaignFixture, TestCase):
             for name in (source, target):
                 root = self.root / name
                 root.mkdir(mode=0o700)
+                root.chmod(0o700)
                 profiles[name] = {"provider": "claude", "config_root": str(root)}
         # Anchor the fixture to the actual registration time. All subsequent
         # observation ages and reset times are advanced by the fake clock.

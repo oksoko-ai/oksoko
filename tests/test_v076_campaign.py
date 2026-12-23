@@ -30,6 +30,8 @@ class CampaignFixture:
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.paths = OksokoPaths(self.root / "config", self.root / "data", self.root / "state")
+        for directory_path in (self.paths.config_dir, self.paths.data_dir, self.paths.state_dir):
+            directory_path.mkdir(mode=0o700)
         self.store = StateStore(self.paths.db_file)
         self.now = datetime(2026, 12, 17, 8, 0, tzinfo=timezone.utc)
         self.owner_proof = b"a" * 32
@@ -39,7 +41,7 @@ class CampaignFixture:
         self.projects = []
         for name in ("app", "docs", "other"):
             path = self.root / name
-            path.mkdir()
+            path.mkdir(mode=0o700)
             self.projects.append(self.store.register_project(path, allowed_providers=["primary", "standby"]))
         self.charter = {
             "goal": "Publish compatible changes",
@@ -136,7 +138,7 @@ class CampaignTests(CampaignFixture, TestCase):
             self.restart(context_project_id=third.project_id).show("release")
         changed = Path(self.projects[1].canonical_path)
         changed.rename(changed.with_name("moved"))
-        changed.mkdir()
+        changed.mkdir(mode=0o700)
         with self.assertRaises(ProjectIdentityError):
             self.campaigns.renew("release", **self.claim)
         self.assertEqual(self.campaigns.show("release")["tracked_tasks"], [])
@@ -361,6 +363,7 @@ class CampaignTests(CampaignFixture, TestCase):
 
     @skipUnless(os.name == "posix", "POSIX holder file permissions")
     def test_cli_routes_campaign_without_engine_dispatch_and_blocks_managed_workers(self):
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "", "OKSOKO_MANAGED": ""}))
         charter_file = self.root / "charter.json"
         charter_file.write_text(json.dumps(self.charter), encoding="utf-8")
         holder = self.root / "director-a"
