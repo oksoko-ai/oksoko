@@ -130,7 +130,8 @@ class UpgradeIntegrationTests(unittest.TestCase):
         self.assertFalse(result["applied"])
         self.assertEqual([(c["path"], c["kind"]) for c in result["changes"] if c["action"] == "blocked"],
                          [(str(key), "owner_key")])
-        self.assertEqual(key.readlink(), target)
+        self.assertTrue(key.is_symlink())
+        self.assertEqual(key.resolve(strict=True), target.resolve(strict=True))
         self.assertEqual(target.read_text(encoding="utf-8"), key_text)
 
     def test_summary_only_returns_counts_and_never_mutates_clients(self):

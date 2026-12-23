@@ -9,6 +9,7 @@ import test_rc5_stabilization as fixtures
 from oksoko.adapters.claude import ClaudeAdapter, ClaudeStreamObserver
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.models import Availability, ErrorKind, Mode, PermissionScope, TaskStatus
+from oksoko.platform import get_platform
 from oksoko.runner import ProcessResult
 
 
@@ -165,6 +166,8 @@ class ClaudeSoloTests(unittest.TestCase):
         adapter.binary_name = "claude"
         adapter.stdout_observer = claude.stdout_observer
         adapter.parse_output = claude.parse_output
+        if os.name == "nt":
+            get_platform().ensure_private_directory(self.root / "state")
         engine = self.engine(adapter)
         outcome = engine.run_managed_task(project_path=self.repo, prompt="Inspect fixture", mode=Mode.SOLO,
                                           permission_scope=scope, idempotent=False)
