@@ -385,6 +385,32 @@ def apply_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None
     return dict(plan, applied=True, backup_id=backup_id)
 
 
+def _restore_entry(current, original, after_sha256, toml):
+    """Undo only the Oksoko entry of a client file that its client rewrote later.
+
+    Return None unless the current entry is exactly the one the update wrote.
+    """
+    status, applied = _parse(current, toml)
+    previous = _parse(original, toml)[1]
+    if applied == previous and status in ("missing", "present"):
+        return current  # The entry is already restored.
+    if applied is None:
+        return None
+    source = original if original and original.strip() else ("" if toml else "{}")
+    try:
+        # Rebuild the update from the backup. A matching digest proves who wrote the entry.
+        if _digest(_merge(source, toml, applied)) != after_sha256:
+            return None
+        if previous is None:
+            return (integrations._toml_merge(current, None, "")[1] if toml
+                    else integrations._json_merge(current, None)[1])
+        if toml and previous.keys() != {"command", "args", "env"}:
+            return None  # Other keys cannot be written back without loss.
+        return _merge(current, toml, previous)
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return None
+
+
 def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False):
     if not isinstance(backup_id, str) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", backup_id):
         raise ValueError("Invalid integration backup ID")
@@ -404,10 +430,17 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
                 raise ValueError("Damaged integration backup")
         if current == original:
             continue
+        action = "remove" if original is None else "restore"
         if current is None or _digest(current) != record["after_sha256"]:
-            raise ValueError("A client file changed since the integration update")
-        changes.append((_Change(path, record["kind"], current, original,
-                                 "remove" if original is None else "restore"), record.get("mode")))
+            # Clients such as Claude Code keep their own state in the MCP file.
+            restored = (_restore_entry(current, original, record["after_sha256"], path.suffix == ".toml")
+                        if record["kind"] == "mcp" and current is not None else None)
+            if restored is None:
+                raise ValueError("A client file changed since the integration update")
+            if restored == current:
+                continue
+            original, action = restored, "restore_entry"
+        changes.append((_Change(path, record["kind"], current, original, action), record.get("mode")))
     result = {"backup_id": backup_id, "changes": [c.preview() for c, _ in changes], "rolled_back": False}
     if confirm is True:
         for change, permissions in reversed(changes):

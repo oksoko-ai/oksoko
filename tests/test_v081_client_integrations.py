@@ -194,6 +194,73 @@ class ClientIntegrationTests(unittest.TestCase):
             clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
         self.assertEqual(self.snapshot(), before)
 
+    def rewrite(self, path, change):
+        """Save the file the way a client does, keeping the Oksoko entry."""
+        document = json.loads(path.read_text(encoding="utf-8"))
+        change(document)
+        path.write_bytes(json.dumps(document, indent=2).encode())
+
+    def test_rollback_keeps_later_client_changes(self):
+        previous = {"command": "/old/oksoko", "args": ["mcp-serve"], "env": {"OKSOKO_HOME": "/old"}}
+        firebase = {"command": "firebase"}
+        for name, servers in (("replaced", {"firebase": firebase, "oksoko": previous}),
+                              ("added", {"firebase": firebase}), ("no servers", None), ("new file", False)):
+            with self.subTest(name):
+                self.claude.unlink(missing_ok=True)
+                if servers is not False:
+                    self.write(self.claude, json.dumps({"runs": 1, **({"mcpServers": servers} if servers else {})}))
+                backup_id = self.apply(profiles=["claude"], mode=clients.READONLY)["backup_id"]
+                self.rewrite(self.claude, lambda document: document.update(runs=2, tip="new"))
+                before = self.snapshot()
+                preview = clients.rollback_integration_updates(self.paths, backup_id)
+                self.assertEqual(self.snapshot(), before)
+                self.assertIn({"path": str(self.claude), "kind": "mcp", "action": "restore_entry"}, preview["changes"])
+                self.assertTrue(clients.rollback_integration_updates(self.paths, backup_id, confirm=True)["rolled_back"])
+                document = json.loads(self.claude.read_text(encoding="utf-8"))
+                self.assertEqual((document["runs"], document["tip"]), (2, "new"))
+                self.assertEqual(document.get("mcpServers") or {}, servers or {})
+                # A second run finds nothing left to restore.
+                self.assertEqual(clients.rollback_integration_updates(self.paths, backup_id)["changes"], [])
+
+    def test_rollback_refuses_a_changed_oksoko_entry(self):
+        self.write(self.claude, '{"runs": 1}')
+        backup_id = self.apply(profiles=["claude"], mode=clients.READONLY)["backup_id"]
+        applied = self.claude.read_bytes()
+        for change in (
+            lambda document: document["mcpServers"]["oksoko"]["args"].append("--extra"),
+            lambda document: document["mcpServers"].update(oksoko={"command": "other"}),
+            lambda document: document["mcpServers"].update(oksoko="broken"),
+        ):
+            self.claude.write_bytes(applied)
+            self.rewrite(self.claude, change)
+            before = self.snapshot()
+            with self.assertRaisesRegex(ValueError, "changed since the integration update"):
+                clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+            self.assertEqual(self.snapshot(), before)
+        self.claude.write_bytes(b"{broken")
+        with self.assertRaisesRegex(ValueError, "changed since the integration update"):
+            clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+
+    def test_rollback_keeps_later_codex_changes(self):
+        entry = '[mcp_servers.oksoko]\ncommand = "/old/oksoko"\nargs = ["mcp-serve"]\nenv = { OKSOKO_HOME = "/old" }\n'
+        later = '\n[projects.demo]\ntrust_level = "trusted"\n'
+        for original, expected in (('model = "local"\n', None), ('model = "local"\n' + entry, "/old/oksoko")):
+            with self.subTest(expected=expected):
+                self.write(self.codex, original)
+                backup_id = self.apply(profiles=["codex"], mode=clients.READONLY)["backup_id"]
+                self.codex.write_bytes(self.codex.read_bytes() + later.encode())
+                clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+                document = tomllib.loads(self.codex.read_text(encoding="utf-8"))
+                self.assertEqual(document["model"], "local")
+                self.assertEqual(document["projects"]["demo"]["trust_level"], "trusted")
+                self.assertEqual(document.get("mcp_servers", {}).get("oksoko", {}).get("command"), expected)
+        # An entry with other keys cannot be written back without loss.
+        self.write(self.codex, entry + "startup_timeout_sec = 9\n")
+        backup_id = self.apply(profiles=["codex"], mode=clients.READONLY)["backup_id"]
+        self.codex.write_bytes(self.codex.read_bytes() + later.encode())
+        with self.assertRaisesRegex(ValueError, "changed since the integration update"):
+            clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+
     def test_manifest_tampering_is_rejected(self):
         result = self.apply(profiles=["agy"], mode=clients.READONLY)
         backup_id = result["backup_id"]

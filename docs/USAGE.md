@@ -552,7 +552,7 @@ During setup and upgrades, run `oksoko integrate --audit` to check Skill and MCP
 
 For example, preview a read-only connection for the default Codex profile with `oksoko integrate --apply --profiles codex --mode multi_project_readonly`. Review the affected files and blockers. After approval, run `oksoko integrate --apply --confirm --profiles codex --mode multi_project_readonly`. Save the returned `backup_id` when files change. Reconnect the client, repeat the audit and verify tool discovery and project status.
 
-Preview a restore with `oksoko integrate --rollback <id>` using that backup ID. After approval, run `oksoko integrate --rollback <id> --confirm`. If files changed since the update, stop and review the differences.
+Preview a restore with `oksoko integrate --rollback <id>` using that backup ID. After approval, run `oksoko integrate --rollback <id> --confirm`. If a client saved its own settings in the same MCP file after the update, only the Oksoko entry is restored (`restore_entry` in the preview) and the client's changes stay. If the Oksoko entry, a Skill or the owner key changed, the rollback stops. Review the differences.
 
 ### Recover a replaced project directory (ENV1)
 
