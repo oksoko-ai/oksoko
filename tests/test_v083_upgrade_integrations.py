@@ -308,3 +308,69 @@ for (const count of [1, 17, 0, undefined, "private-fixture-setting"]) {
         result = subprocess.run(["node", "--input-type=module"], input=BROWSER + scenario,
                                 cwd=self.root, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required to execute the panel modules")
+    def test_settings_shows_pre_update_integration_notice_for_current_and_manual_updates(self):
+        shutil.copytree(STATIC / "js", self.root / "js")
+        (self.root / "package.json").write_text('{"type":"module"}')
+        scenario = r"""
+const {mountSettings} = await import("./js/views/settings.js");
+const {applyPreferences} = await import("./js/i18n.js");
+location.hash = "#/settings?tab=devices";
+for (const result of [
+  {status: "available", latest_version: "999.0.0", apply_supported: false,
+   client_integrations: {needs_attention_count: 2, blocked_count: 3}},
+  {status: "current", latest_version: "1.0.0", apply_supported: true,
+   client_integrations: {needs_attention_count: 1, blocked_count: 1}},
+  {status: "current", latest_version: "1.0.0", apply_supported: false,
+   client_integrations: {needs_attention_count: 0, blocked_count: 3}},
+]) {
+  applyPreferences({lang: "en"});
+  globalThis.fetch = async () => json(result);
+  stage.replaceChildren();
+  mountSettings(context);
+  await flush();
+  const content = stage.textContent;
+  if (result.client_integrations.needs_attention_count > 0) {
+    assert.ok(content.includes("Review Skill/MCP settings"));
+    assert.ok(content.includes("oksoko integrate --audit"));
+    assert.ok(content.includes("blocked file(s) need review before applying."));
+  } else {
+    assert.ok(!content.includes("oksoko integrate --audit"));
+    assert.ok(!content.includes("blocked file(s) need review before applying."));
+  }
+}
+""";
+        result = subprocess.run(["node", "--input-type=module"], input=BROWSER + scenario,
+                                cwd=self.root, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_update_api_includes_read_only_counts_only_integration_summary(self):
+        from types import SimpleNamespace
+        from tests.test_v04_panel_i18n_modes import PanelI18nModesTests
+
+        fixture = PanelI18nModesTests("test_update_status_is_authenticated_and_read_only")
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        client_file = self.home / ".claude.json"
+        client_file.write_text(MARKER)
+        before = client_file.read_bytes()
+        status = {
+            "status": "available", "current_version": "0.8.3", "latest_version": "0.8.4",
+            "release_url": "https://github.com/oksoko-ai/oksoko/releases/tag/v0.8.4", "apply_supported": False,
+        }
+        with (patch.object(Path, "home", return_value=self.home),
+              patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=lambda _paths: status)})):
+            code, payload, _ = fixture.request("GET", "/api/update")
+        self.assertEqual(code, 200)
+        result = payload["client_integrations"]
+        encoded = json.dumps(payload)
+        self.assertNotIn(str(self.home), encoded)
+        self.assertNotIn(str(fixture.engine.paths.state_dir), encoded)
+        self.assertNotIn(str(fixture.engine.paths.config_dir), encoded)
+        self.assertNotIn(MARKER, encoded)
+        self.assertEqual(client_file.read_bytes(), before)
+        self.assertEqual(set(result), {"status", "profile_count", "needs_attention_count", "blocked_count",
+                                       "summary", "recommended_command"})
+        self.assertEqual(result["status"], "needs_attention")
+        self.assertEqual(result["summary"]["mcp"].get("corrupt"), 1)

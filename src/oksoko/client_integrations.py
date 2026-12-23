@@ -275,7 +275,7 @@ class _Change:
         return result
 
 
-def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file):
+def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file, *, skip_blocked: bool = False):
     if mode not in (SKILL_ONLY, READONLY, WORKFLOWS):
         raise ValueError("Unknown integration mode")
     available = {p.profile_id: p for p in discover_client_profiles(paths, home)}
@@ -287,9 +287,10 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
     skill = (skill_source or integrations.SKILL).read_bytes().decode("utf-8")
     key = Path(owner_key_file or paths.config_dir / "external-owner.key").expanduser().absolute()
     entry = _entry(paths, mode, oksoko_bin, key)
-    changes = []
+    grouped = {}
     targets = set()
     for name in selected:
+        changes = grouped[name] = []
         profile = available[name]
         for path in profile.skill_paths:
             targets.add(path)
@@ -319,7 +320,22 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
             new, action = None, "blocked"
         if old != new:
             changes.append(_Change(path, "mcp", old, new, action))
-    if selected and mode == WORKFLOWS:
+    blocked_profiles = []
+    eligible_profiles = []
+    changes = []
+    skipped_changes = []
+    for name, batch in grouped.items():
+        if any(c.action == "blocked" for c in batch):
+            blocked_profiles.append(name)
+            if skip_blocked:
+                skipped_changes.extend(c.preview() for c in batch)
+                continue
+        else:
+            eligible_profiles.append(name)
+        changes.extend(batch)
+
+    effective_profiles = eligible_profiles if skip_blocked else selected
+    if effective_profiles and mode == WORKFLOWS:
         if key in targets:
             raise ValueError("Owner key overlaps a client file")
         try:
@@ -336,15 +352,23 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
             elif (not re.fullmatch(r"[0-9a-f]{64}\n?", existing)
                   or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
                 raise ValueError("Invalid or insecure external owner key")
-    plan = {"mode": mode, "profiles": selected, "changes": [c.preview() for c in changes],
+    plan = {"mode": mode, "profiles": effective_profiles, "changes": [c.preview() for c in changes],
             "change_count": len(changes), "blocked": any(c.action == "blocked" for c in changes),
             "applied": False, "backup_id": None}
+    if skip_blocked:
+        plan.update(skipped_profiles=blocked_profiles, skipped_changes=skipped_changes)
+    elif plan["blocked"]:
+        plan.update(blocked_profiles=blocked_profiles, eligible_profiles=eligible_profiles)
+        if eligible_profiles and blocked_profiles:
+            plan["hint"] = f"Select eligible clients with --profiles {' '.join(eligible_profiles)} or --skip-blocked."
     return plan, changes
 
 
 def plan_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None,
-                             skill_source=None, oksoko_bin=None, owner_key_file=None):
-    return _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file)[0]
+                             skill_source=None, oksoko_bin=None, owner_key_file=None,
+                             skip_blocked: bool = False):
+    return _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file,
+                    skip_blocked=skip_blocked)[0]
 
 
 def _backup(paths, changes):
@@ -370,8 +394,10 @@ def _backup(paths, changes):
 
 
 def apply_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None,
-                              skill_source=None, oksoko_bin=None, owner_key_file=None, confirm=False):
-    plan, changes = _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file)
+                              skill_source=None, oksoko_bin=None, owner_key_file=None, confirm=False,
+                              skip_blocked: bool = False):
+    plan, changes = _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file,
+                             skip_blocked=skip_blocked)
     if confirm is not True or not changes or plan["blocked"]:
         return plan
     if changes[0].kind == "owner_key":

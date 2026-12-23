@@ -527,6 +527,10 @@ const copy = {
     "Review Skill/MCP settings for {count} client profile(s) with",
     "{count} istemci profili için Skill/MCP ayarlarını şu komutla inceleyin:",
   ],
+  updateIntegrationsBlocked: [
+    "{count} blocked file(s) need review before applying.",
+    "{count} engellenen dosya uygulama öncesinde inceleme gerektiriyor.",
+  ],
   ollama: ["Ollama local models", "Ollama yerel modelleri"],
   discover: ["Discover models", "Modelleri bul"],
   noModels: ["No local models found.", "Yerel model bulunamadı."],

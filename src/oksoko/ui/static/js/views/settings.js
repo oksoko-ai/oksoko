@@ -412,6 +412,20 @@ function devices(ctx) {
   ctx.signal.addEventListener("abort", () => clearTimeout(expiry), {once: true});
   const update = h("div", {class: "stack tight", role: "status"});
   const statusError = errorBox();
+  const integrationNotice = summary => {
+    const count = summary?.needs_attention_count;
+    if (!Number.isSafeInteger(count) || count <= 0) return null;
+    const key = "updateIntegrationsReview";
+    const notice = hasTranslation(key) ? t(key, {count}) :
+      `Check Skill/MCP settings for ${count} client profile${count === 1 ? "" : "s"} with`;
+    const children = [pill(t("needs_review"), "warn"), " ", notice, " ", h("code", null, "oksoko integrate --audit")];
+    const blocked = summary?.blocked_count;
+    if (Number.isSafeInteger(blocked) && blocked > 0) {
+      children.push(" ", hasTranslation("updateIntegrationsBlocked") ? t("updateIntegrationsBlocked", {count: blocked}) :
+        `${blocked} blocked file${blocked === 1 ? "" : "s"} need review before applying.`);
+    }
+    return h("p", null, ...children);
+  };
   const renderUpdate = result => {
     if (ctx.signal.aborted) return;
     const version = result.latest_version;
@@ -422,14 +436,8 @@ function devices(ctx) {
           const applied = await post("/api/update/apply", {version, confirm: true});
           dialog.close();
           update.replaceChildren(h("p", null, t("updateApplied", {version: applied.version})));
-          const count = applied?.client_integrations?.needs_attention_count;
-          if (Number.isSafeInteger(count) && count > 0) {
-            const key = "updateIntegrationsReview";
-            const notice = hasTranslation(key) ? t(key, {count}) :
-              `Check Skill/MCP settings for ${count} client profile${count === 1 ? "" : "s"} with`;
-            update.append(h("p", null, pill(t("needs_review"), "warn"), " ", notice, " ",
-              h("code", null, "oksoko integrate --audit")));
-          }
+          const notice = integrationNotice(applied?.client_integrations);
+          if (notice) update.append(notice);
         }));
         const dialog = showDialog(t("applyUpdate"), h("div", {class: "stack"},
           h("p", null, t("confirmUpdate", {version})), error, confirm));
@@ -445,7 +453,8 @@ function devices(ctx) {
         t("openRelease"))) : null;
     update.replaceChildren(...[
       h("p", null, t("installed"), " · ", result.current_version),
-      h("p", null, t("available"), " · ", version || t("unknown")), apply, manual].filter(Boolean));
+      h("p", null, t("available"), " · ", version || t("unknown")),
+      integrationNotice(result.client_integrations), apply, manual].filter(Boolean));
   };
   const refresh = button(t("refresh"), () => void run(refresh, statusError, async () =>
     renderUpdate(await get("/api/update?refresh=1"))));

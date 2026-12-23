@@ -118,15 +118,16 @@ if [ "${LINUX_PANEL}" -eq 1 ] && command -v systemctl >/dev/null &&
 fi
 
 # Check the Panel entries and resolve the effective state before replacing the wrapper.
-"${PYTHON_BIN}" -I -B - "${REPO_ROOT}/src" "${TARGET}" "${LINUX_PANEL}" "${SYSTEMD}" <<'PY_INSTALL'
+PANEL_STATE=$("${PYTHON_BIN}" -I -B - "${REPO_ROOT}/src" "${TARGET}" "${LINUX_PANEL}" "${SYSTEMD}" "${MACOS_PANEL}" <<'PY_INSTALL'
+import json
 import os
-import re
+import shlex
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-source, wrapper, linux_panel, systemd = sys.argv[1:]
+source, wrapper, linux_panel, systemd, macos_panel = sys.argv[1:]
 sys.path.insert(0, source)
 from oksoko.config import resolve_paths
 from oksoko.state_ownership import preflight
@@ -165,26 +166,9 @@ def write_entry(path, previous, content):
             pending.unlink(missing_ok=True)
 
 
-def pinned_state(content, unit):
-    # Decode the Environment lines written by the legacy installer as well as this one.
-    values = {}
-    unescape = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "%": "%"}
-    for line in (content or "").split("\n"):
-        match = re.fullmatch(r'Environment="(\w+)=(.*)"', line)
-        if not match or match[1] not in state_keys:
-            continue
-        key, value = match.groups()
-        if key in values or not re.fullmatch(r'(?:[^\\%"\r]|\\[\\"nr]|%%)*', value):
-            raise ValueError(f"Invalid pinned state in {unit}")
-        values[key] = re.sub(r"\\(.)|(%)%", lambda match: unescape[match[1] or match[2]], value)
-    return {key: value for key, value in values.items() if Path(value).is_absolute()}
-
-
-def panel_entries():
+def panel_entries(explicit):
     home = Path.home()
     relative_unit = Path("systemd/user/oksoko-panel.service")
-    explicit = {key: value for key in state_keys
-                if Path(value := os.environ.get(key, "")).is_absolute()}
     default_unit = home / ".config" / relative_unit
     unit = Path(explicit.get("XDG_CONFIG_HOME", home / ".config")) / relative_unit
     candidates = dict.fromkeys((unit, default_unit))
@@ -212,16 +196,42 @@ def panel_entries():
     else:
         previous = None
 
-    state = pinned_state(previous, unit)
+    state = _unit_panel_state(previous) if previous is not None else {}
+    if previous is None:
+        installed = _panel_desktop_path(home)
+        prior = read_entry(installed)
+        if prior is not None:
+            state = _desktop_panel_state(prior)
+        if state and "XDG_DATA_HOME" in explicit:
+            target = Path(explicit["XDG_DATA_HOME"]) / "applications/oksoko.desktop"
+            if installed.resolve() != target.resolve():
+                raise ValueError(f"Oksoko Panel is already installed at {installed}. "
+                                 "Remove that registration before changing XDG_DATA_HOME.")
     state.update(explicit)
-    os.environ.update(state)
     desktop = Path(state.get("XDG_DATA_HOME", home / ".local/share")) / "applications/oksoko.desktop"
-    return unit, previous, desktop, read_entry(desktop), state
+    previous_desktop = read_entry(desktop)
+    if previous is None and desktop != installed and previous_desktop is not None:
+        state = _desktop_panel_state(previous_desktop)
+        state.update(explicit)
+    return unit, previous, desktop, previous_desktop, state
 
 
 try:
-    if linux_panel == "1":
-        unit, previous, desktop, previous_desktop, state = panel_entries()
+    state = {}
+    if linux_panel == "1" or macos_panel == "1":
+        from oksoko.web import (_checked_panel_state, _desktop_panel_state, _launch_agent_state,
+                                _panel_desktop_path, _unit_panel_state)
+
+        explicit = _checked_panel_state({key: value for key in state_keys
+                                         if Path(value := os.environ.get(key, "")).is_absolute()})
+        if linux_panel == "1":
+            unit, previous, desktop, previous_desktop, state = panel_entries(explicit)
+        else:
+            plist = Path.home() / "Library/LaunchAgents/io.oksoko.panel.plist"
+            if os.path.lexists(plist):
+                state = _launch_agent_state(plist)
+            state.update(explicit)
+        os.environ.update(state)
     paths = resolve_paths()
     paths.ensure_all()
     for root in preflight(paths):
@@ -231,6 +241,7 @@ try:
     if linux_panel == "1":
         # Keep the same web open entry point used by the double-click installer.
         command = r'Exec=/bin/sh -c "exec \\"\\$HOME/.local/bin/oksoko\\" web open"'
+        comment = ""
         if systemd == "1" or previous is not None:
             home = Path.home()
             bin_dirs = [str(home / ".local/bin"), str(home / "bin")]
@@ -245,22 +256,36 @@ try:
                 value = value.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\r', '\\r')
                 unit_text += f'Environment="{key}={value.replace("%", "%%")}"\n'
             write_entry(unit, previous, unit_text + '\n[Install]\nWantedBy=default.target\n')
-        write_entry(desktop, previous_desktop, '[Desktop Entry]\nType=Application\nName=Oksoko\n'
+        elif state:
+            comment = "# OKSOKO-STATE-ENV=" + json.dumps(state, separators=(",", ":")) + "\n"
+            assignments = shlex.join(f"{key}={value}" for key, value in state.items())
+            script = f'exec env {assignments} "$HOME/.local/bin/oksoko" web open'
+            # Escape the Exec argument first, then the desktop file's string layer.
+            quoted = "".join("\\" + c if c in '\\"$`' else c for c in script)
+            quoted = quoted.replace("\\", "\\\\").replace("%", "%%")
+            command = f'Exec=/bin/sh -c "{quoted}"'
+        write_entry(desktop, previous_desktop, comment + '[Desktop Entry]\nType=Application\nName=Oksoko\n'
                     f'{command}\nTerminal=false\nCategories=Utility;\n')
+    # Pass preflight results to the writers without exporting state to the caller.
+    if macos_panel == "1":
+        print(json.dumps(state))
+    elif linux_panel == "1" and comment and "XDG_DATA_HOME" in state:
+        print(json.dumps(state["XDG_DATA_HOME"]))
 except (OSError, ValueError) as exc:
     raise SystemExit(f"Oksoko install refused: {exc}")
 PY_INSTALL
+)
 
 mkdir -p "${BIN_DIR}"
 TMP_FILE="$(mktemp "${BIN_DIR}/.oksoko.XXXXXX")"
 trap 'rm -f "${TMP_FILE}"' EXIT
 
-"${PYTHON_BIN}" -I -B - "${TMP_FILE}" "${PYTHON_BIN}" "${REPO_ROOT}/src" <<'PY_WRAPPER'
+"${PYTHON_BIN}" -I -B - "${TMP_FILE}" "${PYTHON_BIN}" "${REPO_ROOT}/src" "${PANEL_STATE}" <<'PY_WRAPPER'
 import shlex
 import sys
 from pathlib import Path
 
-file, interpreter, source = sys.argv[1:]
+file, interpreter, source, desktop_data = sys.argv[1:]
 binary = shlex.quote(interpreter)
 launcher = (
     "import sys; "
@@ -277,6 +302,8 @@ lines = [
     "fi",
     f'exec {binary} -I -B -c {shlex.quote(launcher)} {shlex.quote(source)} "$0" "$@"',
 ]
+if desktop_data.startswith('"'):
+    lines.insert(2, "# OKSOKO-DESKTOP-DATA=" + desktop_data)
 Path(file).write_text("\n".join(lines) + "\n")
 PY_WRAPPER
 chmod 755 "${TMP_FILE}"
@@ -309,23 +336,22 @@ if [ "${MACOS_PANEL}" -eq 1 ]; then
     echo "Could not unload the existing Oksoko panel LaunchAgent." >&2
     exit 1
   fi
-  "${PYTHON_BIN}" -I -B - "${PLIST}" "${TARGET}" "${LABEL}" "${BREW}" <<'PY_PLIST'
+  "${PYTHON_BIN}" -I -B - "${PLIST}" "${TARGET}" "${LABEL}" "${BREW}" "${PANEL_STATE}" <<'PY_PLIST'
+import json
 import os
 import plistlib
 import sys
 import tempfile
 from pathlib import Path
 
-plist, target, label, brew = sys.argv[1:]
+plist, target, label, brew, state = sys.argv[1:]
 home = Path.home()
 bin_dirs = [str(home / ".local/bin"), str(home / "bin")]
 if brew:
     bin_dirs.append(str(Path(brew).absolute().parent))
 bin_dirs.extend(("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"))
 environment = {"PATH": os.pathsep.join(dict.fromkeys(bin_dirs))}
-for key in ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
-    if value := os.environ.get(key):
-        environment[key] = value
+environment.update(json.loads(state))
 with tempfile.NamedTemporaryFile(dir=Path(plist).parent, prefix=".oksoko-panel-", delete=False) as file:
     pending = Path(file.name)
     try:

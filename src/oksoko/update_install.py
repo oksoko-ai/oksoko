@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import shlex
@@ -44,12 +45,19 @@ class _Installation:
     contents: bytes
     wrapper_stat: os.stat_result
     windows: bool = False
+    desktop_data: str | None = None
 
 
-def _wrapper_contents(interpreter: Path, source: Path) -> bytes:
+def _checked_desktop_data(value: object) -> str:
+    if not isinstance(value, str) or not Path(value).is_absolute() or any(c in value for c in "\n\r\0"):
+        raise UpdateError("The source wrapper contains an invalid foreground desktop data path.")
+    return value
+
+
+def _wrapper_contents(interpreter: Path, source: Path, *, desktop_data: str | None = None) -> bytes:
     # Match the complete source wrapper produced by scripts/install.sh.
     binary = shlex.quote(str(interpreter))
-    return ("\n".join((
+    lines = [
         "#!/bin/sh",
         "# OKSOKO-MANAGED-WRAPPER",
         f"if [ ! -x {binary} ]; then",
@@ -57,7 +65,10 @@ def _wrapper_contents(interpreter: Path, source: Path) -> bytes:
         "  exit 127",
         "fi",
         f'exec {binary} -I -B -c {shlex.quote(_LAUNCHER)} {shlex.quote(str(source))} "$0" "$@"',
-    )) + "\n").encode("utf-8")
+    ]
+    if desktop_data is not None:
+        lines.insert(2, "# OKSOKO-DESKTOP-DATA=" + json.dumps(_checked_desktop_data(desktop_data)))
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def _owned_directory(info: os.stat_result, *, private: bool = False) -> None:
@@ -128,10 +139,15 @@ def _installation(*, bootstrap: bool = False) -> _Installation:
     try:
         with _wrapper_directory(home) as directory_fd:
             contents, info = _read_wrapper(directory_fd)
-        command = shlex.split(contents.decode("utf-8").splitlines()[-1])
+        lines = contents.decode("utf-8").splitlines()
+        desktop_data = None
+        prefix = "# OKSOKO-DESKTOP-DATA="
+        if len(lines) >= 3 and lines[2].startswith(prefix):
+            desktop_data = _checked_desktop_data(json.loads(lines[2][len(prefix):]))
+        command = shlex.split(lines[-1])
         interpreter, installed_source = Path(command[1]), Path(command[6])
         if (len(contents) <= _WRAPPER_LIMIT and interpreter.is_absolute() and installed_source.is_absolute()
-                and contents == _wrapper_contents(interpreter, installed_source)
+                and contents == _wrapper_contents(interpreter, installed_source, desktop_data=desktop_data)
                 and interpreter.resolve(strict=True) == Path(sys.executable).resolve(strict=True)):
             installed_source = installed_source.resolve(strict=True)
             if bootstrap or installed_source == source:
@@ -140,7 +156,9 @@ def _installation(*, bootstrap: bool = False) -> _Installation:
                 if installed_source.name != "src":
                     raise UpdateError("In-place updates require an Oksoko source checkout. " + _MANUAL)
                 _declared_version(installed_source.parent)
-                return _Installation(home, wrapper, interpreter, installed_source, contents, info)
+                return _Installation(
+                    home, wrapper, interpreter, installed_source, contents, info, desktop_data=desktop_data,
+                )
     except UpdateError:
         raise
     except (OSError, ValueError, IndexError, RuntimeError, SyntaxError) as exc:
@@ -332,7 +350,9 @@ def _activate(installation: _Installation, directory_fd: int | None, source: Pat
     fd, filename = tempfile.mkstemp(prefix=".oksoko-update-", dir=installation.wrapper.parent)
     temporary = Path(filename)
     try:
-        _write_wrapper(fd, _wrapper_contents(installation.interpreter, source), 0o755)
+        _write_wrapper(
+            fd, _wrapper_contents(installation.interpreter, source, desktop_data=installation.desktop_data), 0o755,
+        )
         with _wrapper_directory(installation.home) as live_fd:
             contents, info = _read_wrapper(live_fd)
             if (not os.path.samestat(os.fstat(directory_fd), os.fstat(live_fd))

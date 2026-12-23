@@ -295,6 +295,32 @@ class SourceUpdateTests(unittest.TestCase):
         self.assertEqual(self.wrapper.read_bytes(), foreign)
         self.release.assert_not_called()
 
+    def test_desktop_data_wrapper_is_supported_preserved_and_validated(self):
+        desktop_data = str(self.root / "custom data")
+        wrapped = update_install._wrapper_contents(
+            Path(sys.executable).resolve(), self.source, desktop_data=desktop_data,
+        )
+        self.wrapper.write_bytes(wrapped)
+        self.wrapper.chmod(0o755)
+        self.make_release()
+        self.assertTrue(updates.get_update_status(self.paths)["apply_supported"])
+        with self.use_local_git_transport():
+            report = updates.apply_update(self.paths, "999.0.0", confirm=True)
+        expected_line = f"# OKSOKO-DESKTOP-DATA={json.dumps(desktop_data)}"
+        self.assertEqual(self.wrapper.read_text().splitlines()[2], expected_line)
+        self.assertEqual(Path(report["rollback_path"]).read_bytes(), wrapped)
+
+        base_lines = self.original.decode("utf-8").splitlines()
+        for raw in ("{", "123", json.dumps("relative/path"), json.dumps("/bad\npath"),
+                    json.dumps("/bad\rpath"), json.dumps("/bad\x00path")):
+            with self.subTest(raw=raw):
+                bad = "\n".join([*base_lines[:2], f"# OKSOKO-DESKTOP-DATA={raw}", *base_lines[2:]]) + "\n"
+                self.wrapper.write_text(bad, encoding="utf-8")
+                self.wrapper.chmod(0o755)
+                self.assertFalse(updates.get_update_status(self.paths)["apply_supported"])
+                with self.assertRaisesRegex(updates.UpdateError, "wrapper|desktop data"):
+                    updates.apply_update(self.paths, "999.0.0", confirm=True)
+
     def test_symlink_and_nonwrapper_invocation_are_refused(self):
         with patch.object(sys, "argv", ["/usr/local/bin/oksoko"]):
             with self.assertRaisesRegex(updates.UpdateError, "Run update apply through"):

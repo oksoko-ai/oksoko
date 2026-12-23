@@ -2677,6 +2677,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if self.path not in {"/api/update", "/api/update?refresh=1"}:
             raise RequestError(400, "error.update_request")
 
+        from oksoko import client_integrations
         from oksoko.updates import get_update_status
 
         engine = self.server.jobs.engine
@@ -2690,7 +2691,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 self.server.update_refresh.release()
         else:
             result = get_update_status(paths)
-        return {**result, "apply_supported": result["apply_supported"] and not engine.store._read_only}
+        return {**result, "apply_supported": result["apply_supported"] and not engine.store._read_only,
+                "client_integrations": client_integrations.summarize_upgrade_integrations(paths)}
 
     def _update_apply(self) -> dict[str, Any]:
         from oksoko import updates
@@ -3450,6 +3452,113 @@ def _panel_key_roots(state_dir: Path | None = None) -> list[Path]:
     if sys.platform == "darwin" and (macos_parent := _macos_panel_runtime_parent()) not in roots:
         roots.append(macos_parent)
     return roots
+
+
+_PANEL_STATE_KEYS = ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+
+
+def _checked_panel_state(values: object) -> dict[str, str]:
+    if not isinstance(values, dict) or any(
+        key not in _PANEL_STATE_KEYS or not isinstance(value, str) or not Path(value).is_absolute()
+        or any(c in value for c in "\n\r\0") for key, value in values.items()
+    ):
+        raise ValueError("Invalid pinned panel state")
+    return values
+
+
+def _owned_panel_file(path: Path) -> bytes:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise ValueError(f"Unsafe panel entry at {path}")
+        return stream.read()
+
+
+def _launch_agent_state(path: Path) -> dict[str, str]:
+    import plistlib
+
+    try:
+        settings = plistlib.loads(_owned_panel_file(path))
+    except Exception as exc:
+        raise ValueError(f"Unsafe or invalid LaunchAgent plist at {path}") from exc
+    if not isinstance(settings, dict) or settings.get("Label") != MACOS_PANEL_LABEL:
+        raise ValueError(f"Unexpected LaunchAgent label at {path}")
+    env = settings.get("EnvironmentVariables", {})
+    if not isinstance(env, dict):
+        raise ValueError(f"Invalid LaunchAgent EnvironmentVariables at {path}")
+    return _checked_panel_state({key: env[key] for key in _PANEL_STATE_KEYS if key in env})
+
+
+def _desktop_panel_state(content: str) -> dict[str, str]:
+    prefix = "# OKSOKO-STATE-ENV="
+    entries = [line[len(prefix):] for line in content.split("\n") if line.startswith(prefix)]
+    if len(entries) > 1:
+        raise ValueError("Duplicate desktop panel state")
+    return _checked_panel_state(json.loads(entries[0])) if entries else {}
+
+
+def _panel_desktop_path(home: Path) -> Path:
+    # A foreground install has no service manager to locate a custom data directory.
+    try:
+        lines = _owned_panel_file(home / ".local/bin/oksoko").decode().split("\n", 3)
+    except FileNotFoundError:
+        lines = []
+    prefix = "# OKSOKO-DESKTOP-DATA="
+    if (len(lines) >= 3 and lines[1] == "# OKSOKO-MANAGED-WRAPPER" and lines[2].startswith(prefix)):
+        data = json.loads(lines[2][len(prefix):])
+        _checked_panel_state({"XDG_DATA_HOME": data})
+        return Path(data) / "applications/oksoko.desktop"
+    return home / ".local/share/applications/oksoko.desktop"
+
+
+def _unit_panel_state(content: str) -> dict[str, str]:
+    values = {}
+    unescape = {"\\": "\\", '"': '"', "n": "\n", "r": "\r", "%": "%"}
+    for line in content.split("\n"):
+        if not line.startswith(tuple(f'Environment="{key}=' for key in _PANEL_STATE_KEYS)):
+            continue
+        match = re.fullmatch(r'Environment="(\w+)=((?:[^\\%"\r]|\\[\\"nr]|%%)*)"', line)
+        if not match or match[1] in values:
+            raise ValueError("Invalid pinned unit state")
+        values[match[1]] = re.sub(r"\\(.)|(%)%", lambda m: unescape[m[1] or m[2]], match[2])
+    return _checked_panel_state(values)
+
+
+def pinned_panel_state_env(port: int) -> dict[str, str]:
+    """Read the installed panel's state binding only for its fixed port."""
+    def managed_text(path: Path) -> str:
+        content = _owned_panel_file(path).decode()
+        if not content.startswith("# OKSOKO-MANAGED-PANEL\n"):
+            raise ValueError("Unmanaged panel entry")
+        return content
+
+    try:
+        if sys.platform == "darwin" and port == MACOS_PANEL_PORT:
+            return _launch_agent_state(Path.home() / "Library/LaunchAgents" / f"{MACOS_PANEL_LABEL}.plist")
+        if not sys.platform.startswith("linux") or port != LINUX_PANEL_PORT:
+            return {}
+        home = Path.home()
+        relative = Path("systemd/user") / LINUX_PANEL_UNIT
+        try:
+            return _unit_panel_state(managed_text(home / ".config" / relative))
+        except FileNotFoundError:
+            pass
+        if systemctl := find_executable_on_path("systemctl"):
+            try:
+                result = subprocess.run(
+                    [systemctl, "--user", "show", "--property=FragmentPath", "--value", LINUX_PANEL_UNIT],
+                    capture_output=True, text=True, timeout=5, stdin=subprocess.DEVNULL, shell=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                result = None
+            if result and result.returncode == 0 and (fragment := result.stdout.rstrip("\n")):
+                unit = Path(fragment)
+                if not unit.is_absolute() or unit.parts[-3:] != relative.parts:
+                    return {}
+                return _unit_panel_state(managed_text(unit))
+        return _desktop_panel_state(managed_text(_panel_desktop_path(home)))
+    except (OSError, ValueError, RecursionError):
+        return {}
 
 
 def macos_panel_starter(port: int):

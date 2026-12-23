@@ -192,6 +192,67 @@ esac
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result
 
+    def test_clean_reinstall_and_web_open_preserve_home(self):
+        self.run_script(str(LAUNCHER))
+        original = self.env.pop("OKSOKO_HOME")
+        self.run_script(str(LAUNCHER))
+        env = plistlib.loads(self.plist.read_bytes())["EnvironmentVariables"]
+        self.assertEqual(env["OKSOKO_HOME"], original)
+        self.assertFalse((self.home / ".local/state/oksoko").exists())
+        override = str(self.home / "new home")
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, self.env, clear=True), patch.object(
+            web, "open_running_panel", return_value=True,
+        ) as opened:
+            self.assertEqual(web.pinned_panel_state_env(8765), {"OKSOKO_HOME": original})
+            self.assertEqual(web.pinned_panel_state_env(8766), {})
+            for home in (original, override):
+                if home == override:
+                    os.environ["OKSOKO_HOME"] = override
+                self.assertEqual(cli.main(["web", "open"]), 0)
+                self.assertEqual(opened.call_args.kwargs["state_dir"], Path(home) / "state")
+        self.run_script(str(LAUNCHER), OKSOKO_HOME=override)
+        self.assertEqual(plistlib.loads(self.plist.read_bytes())["EnvironmentVariables"]["OKSOKO_HOME"], override)
+
+    def test_clean_reinstall_preserves_xdg_and_partial_override(self):
+        self.env.pop("OKSOKO_HOME")
+        state = {key: str(self.home / key) for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")}
+        self.run_script(str(LAUNCHER), **state)
+        for overrides in ({}, {"XDG_STATE_HOME": str(self.home / "changed")}):
+            self.run_script(str(LAUNCHER), **overrides)
+            env = plistlib.loads(self.plist.read_bytes())["EnvironmentVariables"]
+            self.assertEqual({key: env[key] for key in state}, state | overrides)
+            self.assertFalse((self.home / ".local/state/oksoko").exists())
+
+    def test_unsafe_launch_agent_refused_before_writes(self):
+        self.plist.parent.mkdir(parents=True)
+        self.wrapper.parent.mkdir(parents=True)
+        original = b"#!/bin/sh\n# OKSOKO-MANAGED-WRAPPER\n# original\n"
+        self.wrapper.write_bytes(original)
+        valid = {"Label": "io.oksoko.panel", "EnvironmentVariables": {"OKSOKO_HOME": "/valid"}}
+        target = self.root / "other.plist"
+        target.write_bytes(plistlib.dumps(valid))
+        for settings in (b"invalid", [], {}, {"Label": "other"}, valid | {"EnvironmentVariables": []},
+                         valid | {"EnvironmentVariables": {"OKSOKO_HOME": 5}},
+                         valid | {"EnvironmentVariables": {"OKSOKO_HOME": "relative"}}, None):
+            with self.subTest(settings=settings):
+                if settings is None:
+                    self.plist.symlink_to(target)
+                else:
+                    self.plist.write_bytes(settings if isinstance(settings, bytes) else plistlib.dumps(settings))
+                before = self.plist.read_bytes()
+                result = subprocess.run([str(ROOT / "scripts/install.sh"), "--macos-panel"], env=self.env,
+                                        capture_output=True, text=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Oksoko install refused", result.stderr)
+                self.assertEqual(self.wrapper.read_bytes(), original)
+                self.assertEqual(self.plist.read_bytes(), before)
+                self.assertEqual(self.plist.is_symlink(), settings is None)
+                self.assertFalse(Path(self.env["OKSOKO_HOME"]).exists())
+                self.assertFalse(self.log.exists())
+                with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, self.env, clear=True):
+                    self.assertEqual(web.pinned_panel_state_env(8765), {})
+                self.plist.unlink()
+
     def test_double_click_install_reinstall_and_uninstall(self):
         self.assertTrue(LAUNCHER.stat().st_mode & stat.S_IXUSR)
         self.run_script(str(LAUNCHER))

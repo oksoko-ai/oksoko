@@ -784,6 +784,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         help="Integration mode for --apply (default: multi_project_workflows)",
     )
     p_int.add_argument("--profiles", nargs="+", default=None, help="Limit --apply to selected profile IDs")
+    p_int.add_argument(
+        "--skip-blocked", action="store_true",
+        help="Skip client profiles with blocked files during --apply; never skips a blocked owner key",
+    )
     p_int.add_argument("--confirm", action="store_true", help="Confirm writing changes for --apply or --rollback")
     _add_external_mcp_options(p_int)
 
@@ -1207,8 +1211,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             print(json.dumps(result) if args.json else result["code"])
             return 0
         if args.command == "web" and args.web_action == "open":
-            from oksoko.web import open_running_panel
+            from oksoko.config import explicit_path_env as has_explicit_state_env
+            from oksoko.web import open_running_panel, pinned_panel_state_env
 
+            if engine is None and not has_explicit_state_env(os.environ):
+                if pinned := pinned_panel_state_env(args.port):
+                    os.environ.update(pinned)
             paths = engine.paths if engine is not None else resolve_paths()
             if is_managed_worker_readonly(paths.db_file):
                 raise PolicyViolationError("Managed workers cannot invoke Oksoko control operations")
@@ -1345,6 +1353,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.command == "paths":
                 _print_output({"paths": (engine.paths if engine is not None else resolve_paths()).describe()}, args.json)
                 return 0
+            if args.skip_blocked and not args.apply:
+                raise ValueError("--skip-blocked requires --apply")
             if args.audit or args.apply or args.rollback:
                 from oksoko import client_integrations
                 integ_paths = engine.paths if engine is not None else resolve_paths()
@@ -1356,6 +1366,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     data = client_integrations.apply_integration_updates(
                         integ_paths, profiles=args.profiles, mode=args.mode,
                         owner_key_file=args.external_owner_key_file, confirm=args.confirm,
+                        skip_blocked=args.skip_blocked,
                     )
                 else:
                     data = client_integrations.audit_client_integrations(integ_paths)

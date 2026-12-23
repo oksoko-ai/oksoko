@@ -107,18 +107,28 @@ class PanelI18nModesTests(unittest.TestCase):
             "release_url": "https://github.com/oksoko-ai/oksoko/releases/tag/v0.4.9", "apply_supported": False,
         }
         read_status = Mock(return_value=status)
-        with patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=read_status)}):
+        integration_summary = {"status": "needs_attention", "profile_count": 2, "needs_attention_count": 1,
+                               "blocked_count": 1, "summary": {"skills": {"blocked": 1}, "mcp": {"current": 2}},
+                               "recommended_command": "oksoko integrate --audit"}
+        with patch.dict(sys.modules, {"oksoko.updates": SimpleNamespace(get_update_status=read_status)}), \
+                patch("oksoko.client_integrations.summarize_upgrade_integrations", return_value=integration_summary):
             self.assertEqual(self.request("GET", "/api/update?refresh=1", auth=False)[0], 401)
             self.assertEqual(self.request("POST", "/api/update", {"apply": True})[0], 405)
             self.assertEqual(self.request("GET", "/api/update?refresh=1&refresh=1")[0], 400)
             read_status.assert_not_called()
             code, data, headers = self.request("GET", "/api/update")
-            self.assertEqual((code, data), (200, status))
+            self.assertEqual((code, data), (200, {**status, "client_integrations": integration_summary}))
+            self.assertEqual(set(data["client_integrations"]), {"status", "profile_count", "needs_attention_count",
+                             "blocked_count", "summary", "recommended_command"})
+            self.assertNotIn(str(self.engine.paths.state_dir), json.dumps(data))
+            self.assertNotIn(str(self.engine.paths.config_dir), json.dumps(data))
             self.assertEqual(headers["Cache-Control"], "no-store")
-            self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2], (200, status))
+            self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2],
+                             (200, {**status, "client_integrations": integration_summary}))
             # A second caller reads the cache while another refresh owns the lock.
             with self.server.update_refresh:
-                self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2], (200, status))
+                self.assertEqual(self.request("GET", "/api/update?refresh=1")[:2],
+                                 (200, {**status, "client_integrations": integration_summary}))
             self.assertEqual(read_status.call_args_list, [
                 call(self.engine.paths), call(self.engine.paths, refresh=True), call(self.engine.paths),
             ])
