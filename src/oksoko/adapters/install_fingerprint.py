@@ -103,7 +103,8 @@ def capture_install_fingerprint(
         resolved = binary_path.resolve(strict=True)
     except (OSError, RuntimeError):
         resolved = binary_path.absolute()
-    binary_stamp, _, _, _ = _safe_file(resolved, hash_prefix=False)
+    stamp, executable, status, _ = _safe_file(resolved, hash_prefix=False)
+    binary_stamp = stamp if status == "ok" and executable else None
     helpers: list[HelperEntry] = []
     for helper in required_helpers:
         path = Path(helper)
@@ -146,7 +147,10 @@ def format_install_diagnostic(fingerprint: InstallFingerprint) -> str:
     def label(value: str, fallback: str) -> str:
         return value if value and all(ch.isalnum() or ch in "._-" for ch in value) else fallback
 
-    helpers = ", ".join(f"{label(item.name, 'helper')}:{item.status}" for item in fingerprint.required_helpers) or "none"
+    helpers = ", ".join(
+        f"{label(item.name, 'helper')}:{item.status if item.status in _VALID_STATUSES else 'unverified'}"
+        for item in fingerprint.required_helpers
+    ) or "none"
     binary_name = label(Path(fingerprint.resolved_binary).name, "binary")
     profile = "default" if fingerprint.profile_name == "default" else "<profile>"
     version = fingerprint.declared_version

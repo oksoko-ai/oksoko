@@ -524,7 +524,7 @@ const copy = {
       "yönlendirme bu ölçümleri birlikte değerlendirir ve kota engellerini uygular.",
   ],
   updateIntegrationsReview: [
-    "Review Skill/MCP settings for {count} client profiles with",
+    "Review Skill/MCP settings for {count} client profile(s) with",
     "{count} istemci profili için Skill/MCP ayarlarını şu komutla inceleyin:",
   ],
   ollama: ["Ollama local models", "Ollama yerel modelleri"],

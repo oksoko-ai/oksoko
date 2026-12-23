@@ -483,12 +483,18 @@ class AdapterRegistry:
                     disc = adapter.discover_for(cwd) if cwd is not None else adapter.discover()
                 if adapter.uses_native_context and disc.installed and disc.binary_path and prof is not None:
                     helpers: tuple[Path, ...] = ()
-                    binary_path = Path(disc.binary_path)
-                    package_root = binary_path.parent.parent
-                    if type(adapter) is CodexAdapter and (package_root / "codex-package.json").is_file():
-                        helpers = tuple(package_root / "bin" / helper for helper in (
-                            "codex-code-mode-host", "codex-exec-server",
-                        ))
+                    if type(adapter) is CodexAdapter:
+                        binary_path = Path(disc.binary_path)
+                        try:
+                            resolved = binary_path.resolve(strict=True)
+                        except OSError:
+                            resolved = binary_path
+                        package_root = resolved.parent.parent
+                        marker = package_root / "codex-package.json"
+                        if not marker.is_symlink() and marker.is_file():
+                            helpers = tuple(package_root / "bin" / helper for helper in (
+                                "codex-code-mode-host", "codex-exec-server",
+                            ))
                     fingerprint = capture_profile_install_fingerprint(
                         getattr(adapter, "provider_name", None) or adapter.name, prof.profile_id, disc.binary_path,
                         declared_version=disc.version, required_helpers=helpers,

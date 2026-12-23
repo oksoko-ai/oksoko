@@ -3,8 +3,12 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+from oksoko.adapters.base import AdapterDiscovery
+from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.context import ProviderContextError, capture_profile_install_fingerprint, verify_profile_install_fingerprint
 from oksoko.adapters.install_fingerprint import (
     InstallCompatibilityCache,
@@ -12,6 +16,7 @@ from oksoko.adapters.install_fingerprint import (
     fingerprint_digest,
     format_install_diagnostic,
 )
+from oksoko.adapters.registry import AdapterRegistry
 from oksoko.models import Availability, QuotaModelType, QuotaSnapshot
 
 
@@ -57,6 +62,62 @@ class InstallCompatibilityTests(unittest.TestCase):
             verify_profile_install_fingerprint(fingerprint)
             dispatches.append("launched")
         self.assertEqual(dispatches, [])
+
+    def test_discovery_checks_mandatory_helpers_next_to_symlinked_codex_target(self) -> None:
+        package = self.root / "standalone"
+        binary = self.executable(package / "bin/codex")
+        marker = package / "codex-package.json"
+        marker.write_text("{}", encoding="utf-8")
+        self.executable(package / "bin/codex-code-mode-host")
+        helper = package / "bin/codex-exec-server"
+        launcher = self.root / "bin/codex"
+        launcher.parent.mkdir()
+        try:
+            launcher.symlink_to(binary)
+        except OSError as exc:
+            self.skipTest(str(exc))
+
+        adapter = CodexAdapter()
+        registry = AdapterRegistry([adapter])
+        discovered = AdapterDiscovery(
+            provider="codex", installed=True, binary_path=str(launcher), version="1.2.3",
+            authenticated=False, auth_method=None, capabilities=adapter.capabilities(),
+        )
+        with (patch.object(adapter, "discover_for", return_value=discovered),
+              patch.object(adapter, "_find_binary", return_value=str(launcher))):
+            for helper_state in ("missing", "not_executable"):
+                with self.subTest(helper_state=helper_state):
+                    if helper_state == "not_executable":
+                        self.executable(helper).chmod(0o644)
+                    result = registry.safe_discover("codex")
+                    self.assertTrue(result.installed)
+                    self.assertFalse(result.healthy)
+                    self.assertIn("Required provider helper cannot be verified: codex-exec-server", result.notes)
+
+            manifest = marker.rename(package / "manifest.json")
+            marker.symlink_to(manifest)
+            self.assertTrue(registry.safe_discover("codex").healthy)
+
+    def test_invalid_binary_fingerprints_fail_verification(self) -> None:
+        binary = self.executable(self.root / "bin/codex")
+        binary.chmod(0o644)
+        for path in (binary, binary.parent):
+            with self.subTest(path=path):
+                fingerprint = capture_profile_install_fingerprint("codex", "profile-a", path)
+                self.assertIsNone(fingerprint.binary_stamp)
+                with self.assertRaises(ProviderContextError):
+                    verify_profile_install_fingerprint(fingerprint)
+
+        with self.subTest(path="dangling symlink"):
+            dangling = binary.with_name("dangling")
+            try:
+                dangling.symlink_to(binary.with_name("missing"))
+            except OSError as exc:
+                self.skipTest(str(exc))
+            fingerprint = capture_profile_install_fingerprint("codex", "profile-a", dangling)
+            self.assertIsNone(fingerprint.binary_stamp)
+            with self.assertRaises(ProviderContextError):
+                verify_profile_install_fingerprint(fingerprint)
 
     def test_same_version_binary_replacement_invalidates_only_affected_profile(self) -> None:
         a = self.executable(self.root / "a/codex")
@@ -126,6 +187,17 @@ class InstallCompatibilityTests(unittest.TestCase):
         self.assertNotIn("PATH", rendered)
         self.assertNotIn("HOME", rendered)
         self.assertIn("<profile>", rendered)
+
+    def test_diagnostics_limit_helper_status_to_known_labels(self) -> None:
+        binary = self.executable(self.root / "bin/codex")
+        helper = self.executable(self.root / "bin/helper")
+        fingerprint = self.fingerprint("profile-a", binary, (helper,))
+        self.assertIn("helpers=helper:ok", format_install_diagnostic(fingerprint))
+        private_status = "/private/test-status"
+        unexpected = replace(fingerprint.required_helpers[0], status=private_status)
+        rendered = format_install_diagnostic(replace(fingerprint, required_helpers=(unexpected,)))
+        self.assertIn("helpers=helper:unverified", rendered)
+        self.assertNotIn(private_status, rendered)
 
     def test_cache_is_bounded_lru(self) -> None:
         cache = InstallCompatibilityCache(max_entries=2)

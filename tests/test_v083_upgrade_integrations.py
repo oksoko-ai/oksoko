@@ -99,6 +99,40 @@ class UpgradeIntegrationTests(unittest.TestCase):
         self.assertNotIn(MARKER, json.dumps(result))
         self.assertEqual(self.snapshot(self.root), before)
 
+    def test_owner_key_swapped_to_symlink_after_read_blocks_apply(self):
+        key = self.root / "key"
+        target = self.root / "other-key"
+        key_text = "a" * 64 + "\n"
+        for path in (key, target):
+            path.write_text(key_text, encoding="utf-8")
+            path.chmod(0o600)
+        replacement = self.root / "key-link"
+        try:
+            replacement.symlink_to(target)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        original_load = clients.integrations._load
+
+        def load(path):
+            contents = original_load(path)
+            if path == key:
+                replacement.replace(key)
+            return contents
+
+        with (patch.object(clients.integrations, "_load", side_effect=load),
+              patch.object(clients, "_backup") as backup,
+              patch.object(clients.integrations, "_save") as save):
+            result = clients.apply_integration_updates(self.paths, **self.options, profiles=["claude"],
+                                                       owner_key_file=key, confirm=True)
+            backup.assert_not_called()
+            save.assert_not_called()
+        self.assertTrue(result["blocked"])
+        self.assertFalse(result["applied"])
+        self.assertEqual([(c["path"], c["kind"]) for c in result["changes"] if c["action"] == "blocked"],
+                         [(str(key), "owner_key")])
+        self.assertEqual(key.readlink(), target)
+        self.assertEqual(target.read_text(encoding="utf-8"), key_text)
+
     def test_summary_only_returns_counts_and_never_mutates_clients(self):
         key = self.root / "private-owner.key"
         clients.apply_integration_updates(self.paths, **self.options, owner_key_file=key, confirm=True)
@@ -247,9 +281,11 @@ class UpgradeIntegrationTests(unittest.TestCase):
         (self.root / "package.json").write_text('{"type":"module"}')
         scenario = r"""
 const {mountSettings} = await import("./js/views/settings.js");
+const {applyPreferences} = await import("./js/i18n.js");
 location.hash = "#/settings?tab=devices";
 const version = "999.0.0";
-for (const count of [17, 0, undefined, "private-fixture-setting"]) {
+for (const count of [1, 17, 0, undefined, "private-fixture-setting"]) {
+  applyPreferences({lang: count === 1 ? "en" : "tr"});
   globalThis.fetch = async (path, options) => {
     if (path === "/api/update") return json({status: "available", latest_version: version, apply_supported: true});
     assert.equal(path, "/api/update/apply");
@@ -263,7 +299,8 @@ for (const count of [17, 0, undefined, "private-fixture-setting"]) {
   click(dialogs, t("applyUpdate"));
   await flush();
   assert.ok(stage.textContent.includes(t("updateApplied", {version})));
-  assert.equal(stage.textContent.includes("oksoko integrate --audit"), count === 17);
+  assert.equal(stage.textContent.includes("oksoko integrate --audit"), count === 1 || count === 17);
+  if (count === 1) assert.ok(stage.textContent.includes("1 client profile(s) with"));
   assert.equal(stage.textContent.includes("17"), count === 17);
   assert.ok(!stage.textContent.includes("private-fixture-setting"));
 }

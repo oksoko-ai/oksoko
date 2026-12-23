@@ -325,7 +325,9 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         try:
             existing = integrations._load(key)
             if existing is not None:
-                info = key.stat()
+                info = key.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Expected a regular external owner key file")
         except (OSError, ValueError):
             changes.insert(0, _Change(key, "owner_key", None, None, "blocked"))
         else:
