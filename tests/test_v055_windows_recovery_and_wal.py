@@ -6,6 +6,7 @@ import ctypes
 import os
 import re
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
@@ -84,7 +85,7 @@ class ManagedCheckRaceTests(unittest.TestCase):
                    "INSERT INTO sessions VALUES ('s', 'worker')")
         platform = WindowsPlatform()
         self.enterContext(patch("oksoko.store.get_platform", return_value=platform))
-        self.enterContext(patch.object(platform, "lstat", side_effect=Path.lstat))
+        self.lstat = self.enterContext(patch.object(platform, "lstat", side_effect=Path.lstat))
         self.enterContext(patch("oksoko.store.has_managed_worker_marker", return_value=False))
         self.reads = 0
 
@@ -133,6 +134,29 @@ class ManagedCheckRaceTests(unittest.TestCase):
                 self.assertRaisesRegex(StoreError, "stable, checkpointed Oksoko database"):
             is_managed_worker_readonly(self.db, no_state_writes=True)
         self.assertEqual({path.name for path in self.root.iterdir()}, {"state.db", "state.db-wal"})
+
+    def test_checkpointed_check_refuses_unsafe_database_without_sleeping(self):
+        cases = (
+            SimpleNamespace(st_mode=stat.S_IFDIR, st_nlink=1),
+            SimpleNamespace(st_mode=stat.S_IFREG, st_nlink=2),
+        )
+        for info in cases:
+            self.assert_checkpointed_check_fails_immediately(info, "unsafe Oksoko database")
+
+    def test_checkpointed_check_refuses_stat_errors_without_sleeping(self):
+        for error in (FileNotFoundError("database disappeared"), PermissionError("access denied")):
+            self.assert_checkpointed_check_fails_immediately(error, "stable, checkpointed Oksoko database")
+
+    def assert_checkpointed_check_fails_immediately(self, failure, message):
+        parent, database = self.root.lstat(), self.db.lstat()
+        for after_query in (False, True):
+            with self.subTest(failure=failure, after_query=after_query), patch("oksoko.store.time.sleep") as sleep:
+                self.lstat.side_effect = [parent, database, database, failure] if after_query else [
+                    parent, database, failure,
+                ]
+                with self.assertRaisesRegex(StoreError, message):
+                    is_managed_worker_readonly(self.db, no_state_writes=True)
+                sleep.assert_not_called()
 
 
 class SidecarVerificationTests(unittest.TestCase):

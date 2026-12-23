@@ -10,7 +10,7 @@ import stat
 import time
 import unicodedata
 from _thread import LockType
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
@@ -27,6 +27,10 @@ EDITABLE_MEMORY_LAYERS = ("personal", "workspace")
 WORKSPACE_MEMORY_LAYERS = ("workspace", "conversation", "operational")
 MEMORY_REVIEW_ACTIONS = ("keep_left", "keep_right", "keep_both", "dismiss")
 MEMORY_CONFLICT_STATUSES = ("pending", "resolved", "dismissed", "all")
+MAX_CONFLICTS_PER_ENTRY_WRITE = 64
+MAX_PENDING_CONFLICTS_PER_PROJECT = 500
+MAX_REVIEWED_CONFLICT_HISTORY_PER_PROJECT = 500
+_CONFLICT_REASON_PRIORITY = {"matching_key": 0, "duplicate_value": 1, "lexical_overlap": 2}
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS entries (
     layer TEXT NOT NULL,
@@ -365,6 +369,16 @@ def _conflict_reason(left: tuple, right: tuple) -> str | None:
     return None
 
 
+def _ranked_conflicts(claim: tuple, others: Iterable[tuple[dict, tuple]]) -> list[tuple[dict, str]]:
+    candidates = []
+    for other, other_claim in others:
+        reason = _conflict_reason(claim, other_claim)
+        if reason is not None:
+            candidates.append((other, reason))
+    candidates.sort(key=lambda item: (_CONFLICT_REASON_PRIORITY[item[1]], item[0]["id"]))
+    return candidates[:MAX_CONFLICTS_PER_ENTRY_WRITE]
+
+
 class PrivateMemoryStore:
     def __init__(self, data_dir: Path, *, read_only: bool = False) -> None:
         self.path = data_dir / "memory.db"
@@ -617,11 +631,11 @@ class PrivateMemoryStore:
                 )
             if layer == "workspace" and not self._initialize_conflicts(db, workspace_id):
                 entry = {"id": entry_id, "value": value, "version": version}
-                claim = _describe_claim(entry)
-                for other in self._workspace_entries(db, workspace_id):
-                    if other["id"] != entry_id:
-                        self._queue_conflict(db, workspace_id, entry, other,
-                                             _conflict_reason(claim, _describe_claim(other)))
+                others = ((other, _describe_claim(other)) for other in self._workspace_entries(db, workspace_id)
+                          if other["id"] != entry_id)
+                for other, reason in _ranked_conflicts(_describe_claim(entry), others):
+                    self._queue_conflict(db, workspace_id, entry, other, reason)
+                self._prune_conflicts(db, workspace_id)
         return {"id": entry_id, "value": value, "version": version}
 
     def delete(self, layer: str, workspace_id: str, entry_id: str) -> bool:
@@ -649,9 +663,7 @@ class PrivateMemoryStore:
 
     @staticmethod
     def _queue_conflict(db: sqlite3.Connection, project_id: str, first: dict, second: dict,
-                        reason: str | None, conflict_id: str | None = None) -> None:
-        if reason is None:
-            return
+                        reason: str, conflict_id: str | None = None) -> None:
         left, right = sorted((first, second), key=lambda entry: entry["id"])
         db.execute(
             "INSERT INTO memory_conflicts (conflict_id, project_id, left_id, left_version, right_id, "
@@ -660,6 +672,56 @@ class PrivateMemoryStore:
             (conflict_id or f"mc-{uuid4().hex}", project_id, left["id"], left["version"], right["id"], right["version"],
              reason, utc_now_iso()),
         )
+
+    @staticmethod
+    def _prune_conflicts(db: sqlite3.Connection, project_id: str) -> None:
+        pending, reviewed = db.execute(
+            """
+            SELECT COUNT(CASE WHEN status = 'pending' THEN 1 END),
+                   COUNT(CASE WHEN status IN ('resolved', 'dismissed') THEN 1 END)
+            FROM memory_conflicts WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+        if pending > MAX_PENDING_CONFLICTS_PER_PROJECT:
+            db.execute(
+                """
+                DELETE FROM memory_conflicts WHERE project_id = ? AND rowid IN (
+                    SELECT c.rowid FROM memory_conflicts c
+                    LEFT JOIN entries l ON l.layer = 'workspace' AND l.workspace_id = c.project_id
+                        AND l.id = c.left_id AND l.version = c.left_version
+                    LEFT JOIN entries r ON r.layer = 'workspace' AND r.workspace_id = c.project_id
+                        AND r.id = c.right_id AND r.version = c.right_version
+                    WHERE c.project_id = ? AND c.status = 'pending'
+                    ORDER BY (l.version IS NULL OR r.version IS NULL) DESC, c.rowid ASC
+                    LIMIT ?
+                )
+                """,
+                (project_id, project_id, pending - MAX_PENDING_CONFLICTS_PER_PROJECT),
+            )
+        if reviewed > MAX_REVIEWED_CONFLICT_HISTORY_PER_PROJECT:
+            db.execute(
+                """
+                DELETE FROM memory_conflicts WHERE project_id = ? AND rowid IN (
+                    SELECT c.rowid FROM memory_conflicts c
+                    WHERE c.project_id = ? AND c.status IN ('resolved', 'dismissed')
+                      AND NOT (c.status = 'resolved' AND (
+                          (c.action IS 'keep_left' AND EXISTS (
+                              SELECT 1 FROM entries e WHERE e.layer = 'workspace'
+                                  AND e.workspace_id = c.project_id AND e.id = c.right_id
+                                  AND e.version = c.right_version
+                          )) OR (c.action IS 'keep_right' AND EXISTS (
+                              SELECT 1 FROM entries e WHERE e.layer = 'workspace'
+                                  AND e.workspace_id = c.project_id AND e.id = c.left_id
+                                  AND e.version = c.left_version
+                          ))
+                      ))
+                    ORDER BY c.rowid ASC
+                    LIMIT ?
+                )
+                """,
+                (project_id, project_id, reviewed - MAX_REVIEWED_CONFLICT_HISTORY_PER_PROJECT),
+            )
 
     @staticmethod
     def _conflicts_initialized(db: sqlite3.Connection, project_id: str) -> bool:
@@ -675,20 +737,27 @@ class PrivateMemoryStore:
         db.execute(_SCAN_SCHEMA)
         for item in self._legacy_conflicts(db, project_id):
             self._queue_conflict(db, project_id, item["left"], item["right"], item["reason"], item["conflict_id"])
+        self._prune_conflicts(db, project_id)
         db.execute("INSERT INTO memory_conflict_scans VALUES (?)", (project_id,))
         return True
 
     def _legacy_conflicts(self, db: sqlite3.Connection, project_id: str) -> Iterator[dict]:
         claims = [(entry, _describe_claim(entry)) for entry in self._workspace_entries(db, project_id)]
-        for index, (right, right_claim) in enumerate(claims):
-            for previous in range(index):
-                left, left_claim = claims[previous]
-                reason = _conflict_reason(left_claim, right_claim)
-                if reason:
-                    # A read-only legacy projection and its first persisted scan must agree on IDs.
-                    identity = json.dumps([project_id, left["id"], left["version"], right["id"], right["version"]])
-                    yield {"left": left, "right": right, "reason": reason,
-                           "conflict_id": f"mc-{uuid5(NAMESPACE_URL, identity).hex}"}
+        selected = []
+        # Work backward to keep the newest pairs, as pending pruning would, and
+        # stop comparing pairs once the project queue is full.
+        for index in range(len(claims) - 1, 0, -1):
+            remaining = MAX_PENDING_CONFLICTS_PER_PROJECT - len(selected)
+            if remaining <= 0:
+                break
+            right, claim = claims[index]
+            candidates = _ranked_conflicts(claim, claims[:index])
+            selected.extend((left, right, reason) for left, reason in reversed(candidates[:remaining]))
+        for left, right, reason in reversed(selected):
+            # A read-only legacy projection and its first persisted scan must agree on IDs.
+            identity = json.dumps([project_id, left["id"], left["version"], right["id"], right["version"]])
+            yield {"left": left, "right": right, "reason": reason,
+                   "conflict_id": f"mc-{uuid5(NAMESPACE_URL, identity).hex}"}
 
     def list_conflicts(self, project_id: str, *, status: str = "pending") -> list[dict]:
         if status not in MEMORY_CONFLICT_STATUSES:
@@ -747,6 +816,7 @@ class PrivateMemoryStore:
                 "WHERE project_id = ? AND conflict_id = ?",
                 (status, action, reviewed_at, project_id, conflict_id),
             )
+            self._prune_conflicts(db, project_id)
             return {**dict(row), "status": status, "action": action, "reviewed_by": "owner",
                     "reviewed_at": reviewed_at, "stale": False}
 

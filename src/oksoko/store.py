@@ -661,15 +661,26 @@ def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) 
         wal_exists = (lambda: os.path.lexists(wal_path)) if windows else wal_path.exists
         identity = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
 
+        def checked_stat() -> os.stat_result:
+            try:
+                info = platform.lstat(db_path)
+            except OSError as exc:
+                raise StoreError(
+                    "Cannot verify managed worker status without a stable, checkpointed Oksoko database"
+                ) from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StoreError("Cannot verify managed worker status from an unsafe Oksoko database")
+            return info
+
         def _checkpointed_query() -> bool | None:
             """Read a checkpointed file. Return None if a writer was active meanwhile."""
-            before = platform.lstat(db_path)
+            before = checked_stat()
 
             def changed() -> bool:
-                current = platform.lstat(db_path)
+                current = checked_stat()
                 return wal_exists() or any(getattr(current, attr) != getattr(before, attr) for attr in identity)
 
-            if wal_exists() or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            if wal_exists():
                 return None
             try:
                 found = _query(base_uri + "?mode=ro&immutable=1")
