@@ -20,6 +20,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from . import __version__, integrations
 from .adapters.context import SOURCE_MCP_LAUNCHER
@@ -204,6 +205,29 @@ def audit_client_integrations(paths: OksokoPaths, *, home: Path | None = None,
                         "mcp": dict(Counter(p["mcp"]["status"] for p in profiles))}}
 
 
+def unavailable_upgrade_integrations() -> dict[str, Any]:
+    return {"status": "unavailable", "profile_count": 0, "needs_attention_count": 0,
+            "blocked_count": 0, "summary": {"skills": {}, "mcp": {}},
+            "recommended_command": "oksoko integrate --audit"}
+
+
+def summarize_upgrade_integrations(paths: OksokoPaths, *, home: Path | None = None,
+                                   skill_source: Path | None = None,
+                                   oksoko_bin: str | None = None) -> dict[str, Any]:
+    """Report affected profiles and blocked files without exposing client details."""
+    try:
+        audit = audit_client_integrations(paths, home=home, skill_source=skill_source, oksoko_bin=oksoko_bin)
+        count = audit["needs_attention_count"]
+        summary = audit["summary"]
+        return {"status": "needs_attention" if count else "current",
+                "profile_count": len(audit["profiles"]), "needs_attention_count": count,
+                "blocked_count": sum(summary[kind].get("blocked", 0) for kind in ("skills", "mcp")),
+                "summary": summary, "recommended_command": "oksoko integrate --audit"}
+    except Exception:
+        # Diagnostics are advisory. Even exception messages can contain private paths.
+        return unavailable_upgrade_integrations()
+
+
 # Skip complete TOML strings so a '#' in a command or argument never becomes
 # a comment when the owned table is replaced.
 _TOML_TOKENS = re.compile(
@@ -245,7 +269,10 @@ class _Change:
     action: str
 
     def preview(self):
-        return {"path": str(self.path), "kind": self.kind, "action": self.action}
+        result = {"path": str(self.path), "kind": self.kind, "action": self.action}
+        if self.action == "blocked" and self.before is None:
+            result["reason"] = "Cannot safely read this file"
+        return result
 
 
 def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file):
@@ -266,14 +293,22 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         profile = available[name]
         for path in profile.skill_paths:
             targets.add(path)
-            old = integrations._load(path)
+            try:
+                old = integrations._load(path)
+            except (OSError, ValueError):
+                changes.append(_Change(path, "skill", None, None, "blocked"))
+                continue
             if old != skill:
                 changes.append(_Change(path, "skill", old, skill, "create" if old is None else "update"))
         if mode == SKILL_ONLY:
             continue
         path = profile.mcp_path
         targets.add(path)
-        old = integrations._load(path)
+        try:
+            old = integrations._load(path)
+        except (OSError, ValueError):
+            changes.append(_Change(path, "mcp", None, None, "blocked"))
+            continue
         toml = profile.provider == "codex"
         action = "create" if old is None else "repair" if not old.strip() else "update"
         source = old if old and old.strip() else ("" if toml else "{}")
@@ -287,13 +322,17 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
     if selected and mode == WORKFLOWS:
         if key in targets:
             raise ValueError("Owner key overlaps a client file")
-        existing = integrations._load(key)
-        if existing is None:
-            changes.insert(0, _Change(key, "owner_key", None, None, "create"))
+        try:
+            existing = integrations._load(key)
+            if existing is not None:
+                info = key.stat()
+        except (OSError, ValueError):
+            changes.insert(0, _Change(key, "owner_key", None, None, "blocked"))
         else:
-            info = key.stat()
-            if (not re.fullmatch(r"[0-9a-f]{64}\n?", existing)
-                    or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
+            if existing is None:
+                changes.insert(0, _Change(key, "owner_key", None, None, "create"))
+            elif (not re.fullmatch(r"[0-9a-f]{64}\n?", existing)
+                  or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
                 raise ValueError("Invalid or insecure external owner key")
     plan = {"mode": mode, "profiles": selected, "changes": [c.preview() for c in changes],
             "change_count": len(changes), "blocked": any(c.action == "blocked" for c in changes),

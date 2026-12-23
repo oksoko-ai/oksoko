@@ -16,7 +16,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from oksoko import windows_install
+from oksoko import client_integrations, windows_install
+from oksoko.config import resolve_paths
 from oksoko.platform import configured_xdg_path, find_executable_on_path, get_platform
 from oksoko.updates import _REPOSITORY, UpdateError, parse_version, resolve_release
 
@@ -401,9 +402,20 @@ def _install_release(version: str, *, bootstrap: bool = False) -> dict:
                         _rmtree_readonly(release)
                     else:
                         shutil.rmtree(release)
+        # Audit the activated release outside the wrapper lock. A diagnostic
+        # failure must never turn a completed installation into a failed one.
+        try:
+            integrations = client_integrations.summarize_upgrade_integrations(
+                resolve_paths(), home=None if installation.windows else installation.home,
+                skill_source=repo / "src/oksoko/assets/skills/oksoko/SKILL.md",
+                oksoko_bin=str(installation.wrapper),
+            )
+        except Exception:
+            integrations = client_integrations.unavailable_upgrade_integrations()
         return {
             "status": "applied", "version": version, "commit": commit,
             "wrapper_path": str(installation.wrapper), "rollback_path": str(backup),
+            "client_integrations": integrations,
         }
     except windows_install.WrapperChangedError as exc:
         raise UpdateError(str(exc)) from exc

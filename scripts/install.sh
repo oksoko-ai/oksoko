@@ -348,3 +348,12 @@ PY_PLIST
   fi
   printf 'Installed Oksoko panel LaunchAgent at %s\n' "${PLIST}"
 fi
+
+# Only the count leaves this read-only check. An unavailable audit is non-fatal.
+if "${TARGET}" integrate --audit --json 2>/dev/null | "${PYTHON_BIN}" -I -B -c '
+import json, sys
+count = json.load(sys.stdin).get("needs_attention_count")
+sys.exit(0 if type(count) is int and count > 0 else 1)
+' 2>/dev/null; then
+  echo "Run 'oksoko integrate --audit' to review client Skill/MCP entries and decide whether to update them."
+fi

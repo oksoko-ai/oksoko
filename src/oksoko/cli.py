@@ -1235,6 +1235,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 result = offer_job_update(
                     paths, sys.argv[1:] if argv is None else argv,
                     lambda version: main(["update", "apply", version, "--confirm"]),
+                    apply_reports_integrations=True,
                 )
                 if result is not None:
                     return result
@@ -2264,9 +2265,12 @@ def _print_global_config(data: dict[str, Any]) -> None:
 
 
 def _print_update_applied(data: dict[str, Any]) -> None:
+    from oksoko.interactive_update import print_integration_notice
+
     print(f"Updated {data['wrapper_path']} to Oksoko {data['version']} ({data['commit']})")
     print(f"Previous wrapper saved at {data['rollback_path']}")
     print("To roll back, atomically replace the active wrapper with a copy of the saved wrapper.")
+    print_integration_notice(data.get("client_integrations", {}), file=sys.stdout)
 
 
 def _validate_adapter_arguments(args: argparse.Namespace) -> None:

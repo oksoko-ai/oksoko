@@ -9,15 +9,26 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from oksoko import client_integrations
 from oksoko.config import OksokoPaths
 from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.updates import get_update_status
+
+
+def print_integration_notice(summary: dict, *, file) -> None:
+    count = summary.get("needs_attention_count", 0)
+    if type(count) is int and count > 0:
+        print(f"Skill/MCP settings need review for {count} client profile{'s' if count != 1 else ''}. "
+              "Run 'oksoko integrate --audit' for details or 'oksoko integrate --apply' to preview updates.",
+              file=file, flush=True)
 
 
 def offer_job_update(
     paths: OksokoPaths,
     argv: Sequence[str],
     apply: Callable[[str], int],
+    *,
+    apply_reports_integrations: bool = False,
 ) -> int | None:
     """Return None to submit on the current version, or an update exit status."""
     if not (sys.stdin.isatty() and sys.stderr.isatty()):
@@ -50,6 +61,13 @@ def offer_job_update(
         print("The job has not been submitted. Run the original command again to retry.",
               file=sys.stderr)
         return result
+
+    if not apply_reports_integrations:
+        try:
+            print_integration_notice(client_integrations.summarize_upgrade_integrations(paths), file=sys.stderr)
+        except Exception:
+            # A best-effort compatibility notice must not prevent resubmission.
+            pass
 
     if isinstance(get_platform(), WindowsPlatform):
         from oksoko.windows_install import installed_wrapper_path, relaunch_command

@@ -1,7 +1,7 @@
 import {get, post, remove} from "../api.js";
 import {showDemo} from "../components/setup-modal.js";
 import {button, copper, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
-import {dateLabel, locale, t} from "../i18n.js";
+import {dateLabel, hasTranslation, locale, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
 import {qr} from "../qr.js";
 import {store} from "../store.js";
@@ -422,6 +422,14 @@ function devices(ctx) {
           const applied = await post("/api/update/apply", {version, confirm: true});
           dialog.close();
           update.replaceChildren(h("p", null, t("updateApplied", {version: applied.version})));
+          const count = applied?.client_integrations?.needs_attention_count;
+          if (Number.isSafeInteger(count) && count > 0) {
+            const key = "updateIntegrationsReview";
+            const notice = hasTranslation(key) ? t(key, {count}) :
+              `Check Skill/MCP settings for ${count} client profile${count === 1 ? "" : "s"} with`;
+            update.append(h("p", null, pill(t("needs_review"), "warn"), " ", notice, " ",
+              h("code", null, "oksoko integrate --audit")));
+          }
         }));
         const dialog = showDialog(t("applyUpdate"), h("div", {class: "stack"},
           h("p", null, t("confirmUpdate", {version})), error, confirm));

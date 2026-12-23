@@ -108,9 +108,14 @@ class ClientIntegrationTests(unittest.TestCase):
             })
             self.assertEqual(rows["codex"]["skills"][1],
                              {"path": str(skill), "status": "blocked", "reason": "Permission denied"})
-            # A change still stops at the refused file.
-            with self.assertRaisesRegex(UnsafePathError, "unverified owner"):
-                self.apply(profiles=["claude"], mode=clients.READONLY)
+            before = self.snapshot()
+            result = self.apply(profiles=["claude"], mode=clients.READONLY)
+            self.assertTrue(result["blocked"])
+            self.assertFalse(result["applied"])
+            self.assertIsNone(result["backup_id"])
+            self.assertEqual(result["changes"][-1]["action"], "blocked")
+            self.assertNotIn("unverified owner", json.dumps(result))
+            self.assertEqual(self.snapshot(), before)
         self.assertEqual(rows["codex"]["mcp"]["status"], "missing")
         self.assertEqual(rows["agy"]["mcp"]["status"], "missing")
         self.assertTrue(rows["claude"]["needs_attention"])
