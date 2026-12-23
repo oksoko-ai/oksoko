@@ -129,6 +129,8 @@ def _claude_diagnostic(
         else:
             kind = _claude_error(terminal_error)
         retry = metadata.pop("retry_after_seconds", None)
+        if kind == ErrorKind.QUOTA_EXHAUSTED and retry is None:
+            retry = extract_retry_after_seconds(stderr) or proc.stderr_retry_after_seconds
     else:
         # A nonzero exit can have only a CLI diagnostic. Do not scan JSON events for keywords.
         message = stderr or ("" if proc.stdout_truncated else proc.stdout.strip())

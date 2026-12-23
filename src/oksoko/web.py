@@ -2178,6 +2178,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                             if card["state"] == "missing" and card["kind"] in INSTALL_PAGES else None),
             })
         return {"agents": agents, "clock_skew_suspected": quotas["clock_skew_suspected"],
+                "codex_quota_conflict": bool(expert.get("codex_quota_conflict")),
+                "codex_quota_seat_scope_unverified": bool(expert.get("codex_quota_seat_scope_unverified")),
                 "ollama_install": self.server.provider_installer.status("ollama"),
                 "ollama_installed": bool(find_executable_on_path("ollama"))}
 

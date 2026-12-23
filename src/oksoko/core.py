@@ -130,6 +130,7 @@ from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.quota import (
+    _no_eligible_reason,
     QuotaRouter, clock_skew_suspected, merge_quota_observation, observed_account, quota_identity, quota_pool_aliases,
     history_quota_pool,
     stale_codex_seat_peers,
@@ -2735,6 +2736,7 @@ class OksokoEngine:
                 agent_families=self._agent_families_map(), visible_profiles=set(allowed),
             )
         candidates: list[dict[str, Any]] = []
+        conflict_enriched = False
         for candidate in decision.candidates:
             item = {
                 **candidate,
@@ -2748,6 +2750,7 @@ class OksokoEngine:
                 item["note"] += ". " + conflict["message"]
                 item["rejection_reason"] = item["note"]
                 item["quota_observation_conflict"] = conflict
+                conflict_enriched = True
             if (
                 not probe
                 and item["provider"] in unprobed_native
@@ -2767,6 +2770,8 @@ class OksokoEngine:
                         item["usable_pct"] = min(rem)
             candidates.append(item)
         reason = decision.reason
+        if decision.selected_provider is None and conflict_enriched:
+            reason = _no_eligible_reason(candidates)
         if (
             not probe
             and decision.selected_provider is None

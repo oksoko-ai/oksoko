@@ -47,6 +47,21 @@ class ClaudeTerminalTests(unittest.TestCase):
                     self.assertEqual(parse(stdout, stderr).error_kind, ErrorKind.QUOTA_EXHAUSTED)
         self.assertEqual(parse(terminal("", error="rate_limit")).error_kind, ErrorKind.QUOTA_EXHAUSTED)
 
+    def test_terminal_quota_error_uses_stderr_retry_hint_if_missing_from_json(self):
+        for stdout, stderr, cached_retry, expected in (
+            (terminal(), "Retry-After: 42", 90, 42),
+            (terminal(), "", 90, 90),
+            (terminal("Rate limit exceeded. Retry-After: 12"), "Retry-After: 42", 90, 12),
+        ):
+            with self.subTest(stderr=stderr, expected=expected):
+                result = parse(stdout, stderr, stderr_retry_after_seconds=cached_retry)
+                self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+                self.assertEqual(result.retry_after_seconds, expected)
+
+        result = parse(terminal("Tool failed"), "Retry-After: 42", stderr_retry_after_seconds=90)
+        self.assertEqual(result.error_kind, ErrorKind.PROCESS_ERROR)
+        self.assertIsNone(result.retry_after_seconds)
+
     def test_error_envelopes_and_partial_results(self):
         envelope = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": "masked"}})
         for result in (parse(envelope), parse(stderr=envelope)):

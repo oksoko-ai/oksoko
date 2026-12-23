@@ -162,7 +162,7 @@ class AgentsPanelAssetsTests(unittest.TestCase):
     def test_agents_view_separates_installed_and_optional_provider_cards(self):
         view = self.agents.split("function mountAgents", 1)[1]
         self.assertIn('t("optionalProviders")), optionalCards', view)
-        self.assertIn("clock, startHeading, cards, optional, quickChat", view)
+        self.assertIn("clock, quotaConflict, startHeading, cards, optional, quickChat", view)
         self.assertIn('const installed = providers.filter(agent => agent.state !== "missing");', view)
         self.assertIn("const primaryCards = primaryAgents.map(", view)
         self.assertIn("if (telegramConfigured === false) primaryCards.push(telegramShortcutCard())", view)

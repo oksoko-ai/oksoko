@@ -164,7 +164,7 @@ def _security_api(name: str, result, *arguments):
 
 
 @contextmanager
-def _trusted_sids():
+def _trusted_sids(*, shared_directory: bool = False):
     token = w.HANDLE()
     current_process = kernel("GetCurrentProcess", w.HANDLE)()
     if not _security_api("OpenProcessToken", w.BOOL, w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE))(
@@ -215,7 +215,10 @@ def _trusted_sids():
         ancestor_owners = [*trusted_owners, installer.value]
         trusted_aces = [*trusted_owners, owner_rights.value]
         ancestor_aces = [*ancestor_owners, owner_rights.value]
-        yield leaf_owners, ancestor_owners, trusted_aces, ancestor_aces
+        # Shared directories such as the user profile may also belong to LocalSystem
+        # or Administrators. Private state and all files require the user or token owner.
+        allowed_leaf_owners = trusted_owners if shared_directory else leaf_owners
+        yield allowed_leaf_owners, ancestor_owners, trusted_aces, ancestor_aces
     finally:
         try:
             for sid in (installer, owner_rights):
@@ -275,13 +278,10 @@ def _private_acl(handle: int, *, ancestor: bool = False, private: bool = True, d
         raise ctypes.WinError(result)
     try:
         equal_sid = _security_api("EqualSid", w.BOOL, ctypes.c_void_p, ctypes.c_void_p)
-        with _trusted_sids() as (leaf_owners, ancestor_owners, trusted_aces, ancestor_aces):
+        with _trusted_sids(shared_directory=directory and not private) as (
+            leaf_owners, ancestor_owners, trusted_aces, ancestor_aces,
+        ):
             allowed_owners = ancestor_owners if ancestor else leaf_owners
-            if directory and not private and not ancestor:
-                # Windows creates the user profile directory with LocalSystem as its owner.
-                # Shared directories may belong to the principals whose ACEs are trusted
-                # below. Private state and all files still need the user or token owner.
-                allowed_owners = trusted_aces
             if not dacl or not owner:
                 raise UnsafePathError("Windows path has an unverified owner or DACL")
             if not any(equal_sid(owner, sid) for sid in allowed_owners):

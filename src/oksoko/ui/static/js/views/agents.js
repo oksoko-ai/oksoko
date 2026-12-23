@@ -182,7 +182,7 @@ function signIn(ctx, kind, profile, start = async () => profile, name = agentLab
     pending = flow.state === "pending";
     showError(error, null);
     const needsRouting = !pending && flow.signed_in === true && flow.admitted === false &&
-      flow.code !== "billing_unverified";
+      flow.code === "not_allowed";
     const fallback = pending ? "signInWaiting" : flow.admitted ? "verified" :
       flow.signed_in && flow.code === "billing_unverified" ? "signInNeedsConfirm" : "signInNotVerified";
     status.textContent = needsRouting ? t("signInAllowRouting") : flow.message || t(fallback);
@@ -753,6 +753,7 @@ export function mountAgents(ctx) {
     h("summary", null, t("optionalProviders")), optionalCards);
   const startHeading = h("h2", {hidden: true}, t("startWithAgents"));
   const clock = h("p", {class: "muted", hidden: true}, t("clockSkew"));
+  const quotaConflict = h("p", {class: "muted", hidden: true});
   const quickChat = h("div", {class: "quick-chat-bar", hidden: true},
     h("div", {class: "quick-chat-copy"}, svgIcon("spark", 18), h("span", null, t("quickChatPrompt"))),
     h("a", {class: "button copper", href: "#/chat"}, t("goToChat"), svgIcon("arrowRight", 16)));
@@ -762,7 +763,7 @@ export function mountAgents(ctx) {
       h("div", {class: "row"}, h("a", {class: "button", href: "#/settings?tab=routing"}, t("routing")),
         button(t("diagnostics"), () => diagnostics(ctx)),
         primary(t("addAccount"), () => addAccountDialog(ctx)))),
-    connection.element, clock, startHeading, cards, optional, quickChat));
+    connection.element, clock, quotaConflict, startHeading, cards, optional, quickChat));
   let signature;
   let focusedAgent;
   function locationChanged() {
@@ -778,7 +779,8 @@ export function mountAgents(ctx) {
   }
   return {
     locationChanged,
-    update({agents, agentError, jobs = [], workError, clockSkew, telegramConfigured, ollamaInstall, ollamaInstalled}) {
+    update({agents, agentError, jobs = [], workError, clockSkew, codexQuotaConflict, codexQuotaSeatScopeUnverified,
+      telegramConfigured, ollamaInstall, ollamaInstalled}) {
       connection.update(agentError);
       if (!agents) {
         cards.hidden = Boolean(agentError);
@@ -809,6 +811,9 @@ export function mountAgents(ctx) {
         agent.routable && agent.enabled !== false && supportsAutomaticChat(agent));
       locationChanged();
       clock.hidden = !clockSkew;
+      quotaConflict.hidden = !codexQuotaSeatScopeUnverified && !codexQuotaConflict;
+      quotaConflict.textContent = codexQuotaSeatScopeUnverified ? t("codexQuotaSeatScopeUnverified")
+        : codexQuotaConflict ? t("codexQuotaConflict") : "";
       for (const grid of [cards, optionalCards]) {
         for (const timer of grid.querySelectorAll("[data-reset]")) timer.textContent = countdown(timer.dataset.reset);
       }

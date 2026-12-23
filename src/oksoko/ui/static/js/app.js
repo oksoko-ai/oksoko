@@ -199,6 +199,7 @@ function openPanel() {
   const stage = h("main", {class: "stage", id: "panel-content", tabindex: "-1"});
   const state = {
     session, jobs: [], chats: [], agents: null, clockSkew: false, telegramConfigured: null,
+    codexQuotaConflict: false, codexQuotaSeatScopeUnverified: false,
     autoFailover: null, workError: null, agentError: null, connectionError: null,
   };
   const nav = h("nav", {class: "nav"});
@@ -417,6 +418,8 @@ function openPanel() {
         state.ollamaInstall = result.ollama_install;
         state.ollamaInstalled = result.ollama_installed;
         state.clockSkew = result.clock_skew_suspected;
+        state.codexQuotaConflict = Boolean(result.codex_quota_conflict);
+        state.codexQuotaSeatScopeUnverified = Boolean(result.codex_quota_seat_scope_unverified);
       }, problem => {
         if (!session.signal.aborted) state.agentError = problem;
       }).then(() => {

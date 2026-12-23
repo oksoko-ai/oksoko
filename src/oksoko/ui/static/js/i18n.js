@@ -513,6 +513,16 @@ const copy = {
   quotaPending: ["Quota pending", "Kota bilgisi bekleniyor"],
   quotaReset: ["Resets in {time}", "{time} sonra sıfırlanır"],
   clockSkew: ["The server clock may affect reset times.", "Sunucu saati, sıfırlanma zamanlarını etkileyebilir."],
+  codexQuotaConflict: [
+    "Quota readings disagree for the same Codex account. Routing uses the lower shared-pool reading.",
+    "Aynı Codex hesabında kota ölçümleri farklı. Ajan seçiminde ortak havuzun düşük değeri esas alınır.",
+  ],
+  codexQuotaSeatScopeUnverified: [
+    "Quota readings disagree across distinct Codex seats. Separate quota pools could not be verified, " +
+      "so routing groups the readings and enforces quota holds.",
+    "Farklı Codex koltuklarının kota ölçümleri çelişiyor. Ayrı kota havuzları doğrulanamadığı için " +
+      "yönlendirme bu ölçümleri birlikte değerlendirir ve kota engellerini uygular.",
+  ],
   ollama: ["Ollama local models", "Ollama yerel modelleri"],
   discover: ["Discover models", "Modelleri bul"],
   noModels: ["No local models found.", "Yerel model bulunamadı."],

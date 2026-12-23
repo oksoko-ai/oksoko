@@ -499,12 +499,41 @@ await flush();
 assert.ok(document.getElementById("agent-codex").textContent.includes(t("agentReason_verification_timeout")));
 """)
 
-    def test_newly_signed_in_profile_offers_to_allow_routing(self):
+    def test_agents_view_updates_the_codex_quota_conflict_banner(self):
+        self.browser(r"""
+const {applyPreferences} = await import("./js/i18n.js");
+const {mountAgents} = await import("./js/views/agents.js");
+for (const lang of ["en", "tr"]) {
+  applyPreferences({lang});
+  stage.replaceChildren();
+  const view = mountAgents(context);
+  const section = stage.querySelector("section");
+  const [clock, banner] = section.querySelectorAll("p").filter(node =>
+    node.parent === section && node.matches(".muted"));
+  assert.equal(clock.textContent, t("clockSkew"));
+  assert.equal(banner.hidden, true);
+  assert.equal(banner.textContent, "");
+
+  for (const [conflict, seatScopeUnverified, key] of [
+    [true, false, "codexQuotaConflict"],
+    [true, true, "codexQuotaSeatScopeUnverified"],
+    [false, true, "codexQuotaSeatScopeUnverified"],
+    [false, false, ""],
+  ]) {
+    view.update({agents: [], codexQuotaConflict: conflict, codexQuotaSeatScopeUnverified: seatScopeUnverified});
+    assert.equal(banner.hidden, !key);
+    assert.equal(banner.textContent, key ? t(key) : "");
+  }
+}
+""")
+
+    def test_sign_in_offers_routing_only_when_the_profile_is_not_allowed(self):
         self.browser(r"""
 const {applyPreferences} = await import("./js/i18n.js");
 const {mountAgents} = await import("./js/views/agents.js");
 const profile = {id: "codex-work", kind: "codex", state: "blocked", admitted: true,
   routable: false, reason: "not_allowed", next_action: "allow_routing"};
+let flow;
 globalThis.fetch = async (path, options) => {
   if (path === "/api/agents/profiles/create-clean") {
     assert.deepEqual(JSON.parse(options.body), {provider: "codex", name: profile.id});
@@ -515,16 +544,19 @@ globalThis.fetch = async (path, options) => {
     return json({state: "pending", flow_id: "fixture"});
   }
   if (path === "/api/agents/signin/fixture") {
-    return json({state: "completed", code: "disabled", signed_in: true, admitted: false,
-      message: t("signInNotVerified")});
+    return json(flow);
   }
   assert.fail(path);
 };
-for (const [lang, message] of [
-  ["en", "Signed in. Allow routing to use this profile."],
-  ["tr", "Oturum açıldı. Bu profili kullanmak için yönlendirmeye izin verin."],
+for (const [lang, code, message] of [
+  ["en", "not_allowed", "Signed in. Allow routing to use this profile."],
+  ["tr", "not_allowed", "Oturum açıldı. Bu profili kullanmak için yönlendirmeye izin verin."],
+  ["en", "paid_session", "This session uses paid billing. Sign in with a subscription account and verify again."],
 ]) {
   applyPreferences({lang});
+  const needsRouting = code === "not_allowed";
+  flow = {state: "completed", code, signed_in: true, admitted: false,
+    message: t(needsRouting ? "signInNotVerified" : "agentReason_paid_session")};
   location.hash = "#/agents";
   stage.replaceChildren();
   const view = mountAgents({...context, refresh: async () => view.update({agents: [profile]})});
@@ -534,10 +566,10 @@ for (const [lang, message] of [
   accountDialog.querySelector("form").fire("submit");
   await flush();
   const signIn = dialogs.lastElementChild;
-  assert.ok(signIn.textContent.includes(message));
-  assert.ok(!signIn.textContent.includes(t("signInNotVerified")));
+  const status = signIn.querySelectorAll("p").find(node => node.getAttribute("role") === "status");
+  assert.equal(status.textContent, message);
   const action = signIn.querySelector("a");
-  assert.equal(action.textContent, t("openRoutingProfile"));
+  assert.equal(action.textContent, t(needsRouting ? "openRoutingProfile" : "openAgents"));
   assert.equal(action.hidden, false);
   assert.equal(action.href, "#/agents?id=codex-work");
   action.fire("click");

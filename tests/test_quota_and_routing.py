@@ -433,6 +433,7 @@ class TestCodexQuotaConflicts(unittest.TestCase):
                 engine.store.save_quota_snapshot(snapshot)
             route = engine.explain_route(project)
         self.assertIsNone(route["selected_provider"])
+        self.assertIn("Separate quota pools could not be verified", route["reason"])
         candidate, = route["candidates"]
         self.assertEqual(candidate["admission_status"], "shared_pool_exhausted")
         self.assertIn("Separate quota pools could not be verified", candidate["rejection_reason"])

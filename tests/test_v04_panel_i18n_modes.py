@@ -543,6 +543,25 @@ class PanelI18nModesTests(unittest.TestCase):
             self.assertIn("panel.codex_quota_conflict", get_catalog(lang))
             self.assertIn("panel.codex_quota_seat_scope_unverified", get_catalog(lang))
 
+    def test_agents_status_surfaces_codex_conflict_flags_without_a_quota_probe(self):
+        with (
+            patch.object(self.engine, "refresh_quotas", side_effect=AssertionError("Unexpected quota refresh")),
+            patch.object(self.adapter, "probe_quota", side_effect=AssertionError("Unexpected quota probe")),
+            patch.object(self.engine.router, "summarize_quota_pools") as summarize,
+        ):
+            for conflict, seat_scope_unverified in ((False, False), (True, False), (True, True)):
+                with self.subTest(conflict=conflict, seat_scope_unverified=seat_scope_unverified):
+                    pool = {"members": ["codex"]}
+                    if conflict:
+                        pool["observation_conflict"] = {"windows": [{
+                            "name": "7d", "seat_scope_unverified": seat_scope_unverified,
+                        }]}
+                    summarize.return_value = {"codex:shared": pool}
+                    status, payload, _ = self.request("GET", "/api/agents/status")
+                    self.assertEqual(status, 200, payload)
+                    self.assertIs(payload["codex_quota_conflict"], conflict)
+                    self.assertIs(payload["codex_quota_seat_scope_unverified"], seat_scope_unverified)
+
     def test_security_guards_apply_to_preferences_and_catalog(self):
         update = {"lang": "en", "mode": "expert"}
         for method, path, body in (("GET", PREFERENCES, None), ("GET", CATALOG, None), ("POST", PREFERENCES, update)):
