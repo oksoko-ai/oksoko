@@ -21,7 +21,11 @@ from oksoko.adapters.base import (
 from oksoko.adapters.aider import AiderAdapter
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
-from oksoko.adapters.context import ProviderContextError, ProviderSettingsOverrideError
+from oksoko.adapters.context import (
+    ProviderContextError, ProviderSettingsOverrideError, capture_profile_install_fingerprint,
+    verify_profile_install_fingerprint,
+)
+from oksoko.adapters.install_fingerprint import InstallCompatibilityCache
 from oksoko.adapters.deepseek import DeepSeekAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.gemini_api import GeminiAPIAdapter
@@ -97,6 +101,7 @@ class AdapterRegistry:
         self._disabled: set[str] = set(disabled_names or set())
         self._operator_disabled: Callable[[], set[str]] = set
         self._opencode_binary: str | None = None
+        self._install_compatibility_cache = InstallCompatibilityCache()
         self._expected_state_roots: Callable[[], tuple[Path, Path, Path] | None] = lambda: None
         for adapter in adapters or []:
             self.register(adapter, opt_in_approved=opt_in_approved)
@@ -476,6 +481,23 @@ class AdapterRegistry:
                     )
                 else:
                     disc = adapter.discover_for(cwd) if cwd is not None else adapter.discover()
+                if adapter.uses_native_context and disc.installed and disc.binary_path and prof is not None:
+                    helpers: tuple[Path, ...] = ()
+                    binary_path = Path(disc.binary_path)
+                    package_root = binary_path.parent.parent
+                    if type(adapter) is CodexAdapter and (package_root / "codex-package.json").is_file():
+                        helpers = tuple(package_root / "bin" / helper for helper in (
+                            "codex-code-mode-host", "codex-exec-server",
+                        ))
+                    fingerprint = capture_profile_install_fingerprint(
+                        getattr(adapter, "provider_name", None) or adapter.name, prof.profile_id, disc.binary_path,
+                        declared_version=disc.version, required_helpers=helpers,
+                        verified_capabilities=tuple(key for key, value in disc.capabilities.to_dict().items()
+                                                    if value == "supported"),
+                    )
+                    if self._install_compatibility_cache.get(fingerprint) is None:
+                        verify_profile_install_fingerprint(fingerprint)
+                        self._install_compatibility_cache.put(fingerprint)
                 return AdapterDiscovery(
                     provider=name,
                     installed=disc.installed,

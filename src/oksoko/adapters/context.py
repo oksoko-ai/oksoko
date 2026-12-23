@@ -22,6 +22,9 @@ from oksoko.claude_statusline import statusline_supported, valid_statusline_prof
 from oksoko.config import linux_state_dirs
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.security import redact_secrets
+from oksoko.adapters.install_fingerprint import (
+    InstallFingerprint, InstallCompatibilityCache, capture_install_fingerprint,
+)
 
 
 SOURCE_MCP_LAUNCHER = (
@@ -1066,6 +1069,27 @@ def _inspect_and_project_claude_json(
         separators=(",", ":"),
     ).encode()
     return ("present", hashlib.sha256(encoded).hexdigest()), has_oauth_account
+
+
+
+def capture_profile_install_fingerprint(
+    provider_family: str, profile_name: str, binary: str | Path, *, declared_version: str | None = None,
+    required_helpers: Collection[str | Path] = (), verified_capabilities: Collection[str] = (),
+) -> InstallFingerprint:
+    """Capture profile-scoped installation identity without including environment values."""
+    return capture_install_fingerprint(
+        provider_family, profile_name, binary, declared_version=declared_version,
+        required_helpers=required_helpers, verified_capabilities=verified_capabilities,
+    )
+
+
+def verify_profile_install_fingerprint(fingerprint: InstallFingerprint) -> None:
+    """Fail closed when the binary or a required helper is absent or unsafe."""
+    if fingerprint.binary_stamp is None:
+        raise ProviderContextError("Provider executable is missing")
+    for helper in fingerprint.required_helpers:
+        if helper.status != "ok" or not helper.executable:
+            raise ProviderContextError(f"Required provider helper cannot be verified: {helper.name}")
 
 
 @dataclass(frozen=True)
