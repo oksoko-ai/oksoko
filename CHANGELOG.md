@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## Unreleased
+
+- Retry the managed worker check when the panel commits at the same moment, instead of refusing the command with `Cannot verify managed worker status`. A database that does not settle within one second is still refused.
+- Recognize Claude Code's Opus, Sonnet, Fable, usage credit, monthly and organization limits as `quota_exhausted`, including notices that end with a hint or `progress saved`. Read `api_error_status` 429 as well.
+- Roll back an MCP update after the client saved its own settings in the same file. `oksoko integrate --rollback` restores only the Oksoko entry and still refuses if that entry changed.
+
 ## [0.8.3]
 
 - **Panel & quota diagnostics.** Sync `explain_route` top-level `reason` when `seat_scope_unverified` quota conflicts leave no eligible candidate, expose cached `codex_quota_conflict` and `codex_quota_seat_scope_unverified` flags on `/api/agents/status`, and display the conflict warning banner in the v0.8 Agents view.

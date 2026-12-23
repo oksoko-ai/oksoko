@@ -4,6 +4,12 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## Yayımlanmamış
+
+- Panel aynı anda kayıt yaparken yönetilen çalışan denetimi, komutu `Cannot verify managed worker status` hatasıyla reddetmek yerine yeniden denenir. Bir saniye içinde durulmayan veritabanı yine reddedilir.
+- Claude Code'un Opus, Sonnet, Fable, kullanım kredisi, aylık ve kuruluş limitleri `quota_exhausted` olarak tanınır. İpucu veya `progress saved` ile biten bildirimler de buna dahildir. `api_error_status` 429 değeri de okunur.
+- İstemci aynı dosyaya kendi ayarlarını kaydettikten sonra da MCP güncellemesi geri alınabilir. `oksoko integrate --rollback` yalnızca Oksoko girdisini geri yükler; bu girdi değiştiyse yine reddeder.
+
 ## [0.8.3]
 
 - **Panel ve kota tanıları.** `seat_scope_unverified` kota çelişkisi nedeniyle uygun aday kalmadığında `explain_route` üst düzey `reason` alanı senkronlanır; `/api/agents/status` önbellekteki `codex_quota_conflict` ve `codex_quota_seat_scope_unverified` bayraklarını döner ve v0.8 Ajanlar görünümü çelişki uyarısını gösterir.
