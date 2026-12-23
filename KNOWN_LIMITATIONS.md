@@ -29,7 +29,7 @@ Recommended independent verification evidence: run `oksoko verify-readonly --pat
 
 - Multi-project MCP requires an explicit registered path for project operations. Traces stay within that project. Only read-only access and owner-bound shared workflows are supported in this mode. Provider reports may omit model, effort or quota. A transient `web-...` submission that fails before admission has no task trace, so the panel hides the link.
 - ENV1 recovery only updates the directory identity at the registered path. Conflicting identities, active leases and pending or unverifiable restore journals block recovery. Rebinding cannot recover missing files.
-- Integration discovery covers default locations and registered profiles. Rollback refuses to overwrite subsequent file changes. Review interrupted updates against the backup. Codex user settings can contain active MCP servers. Managed workers disable them, and project and system MCP restrictions still apply.
+- Integration discovery covers default locations and registered profiles. Rollback keeps later client changes in an MCP file and restores only the Oksoko entry. It refuses if that entry, a Skill or the owner key changed. Review interrupted updates against the backup. Codex user settings can contain active MCP servers. Managed workers disable them, and project and system MCP restrictions still apply.
 
 ## v0.8.0 panel and client scope
 

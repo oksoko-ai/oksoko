@@ -95,6 +95,17 @@ _NATIVE_QUOTA = re.compile(
     r"|[. ,]+retry[- ]after[: ]+\d+(?: ?(?:s|sec(?:onds?)?|m|min(?:utes?)?|h|hours?))?)?[.!]?",
     re.IGNORECASE,
 )
+# Claude Code builds this notice from a fixed headline and optional " · " hints:
+# a reset time, how to raise the limit, and "progress saved".
+_LIMIT_NOTICE = re.compile(
+    r"(?:you['’]ve (?:hit|reached) your "
+    r"(?:(?:org['’]s )?(?:individual |monthly )?(?:spend |usage )?|session |weekly |usage credit "
+    r"|(?:Opus|Sonnet|Haiku|Fable)(?: \d+(?:\.\d+)?)? )limit"
+    r"|you['’]re out of usage credits|your org is out of usage)"
+    r"(?:\.? (?:Run /usage-credits|/model|Switch to another model)\b[^\r\n]{0,160})?"
+    r"(?: · [^·\r\n]{1,160}){0,3}\.?",
+    re.IGNORECASE,
+)
 _AUTH = re.compile(
     r"\b(?:auth[_ ]error|auth_required|authentication[_ ](?:error|failed|required)|not_logged_in|"
     r"invalid_api_key|invalid token|permission_error|oauth token expired)\b", re.I,
@@ -111,7 +122,8 @@ def _claude_error(message: str) -> ErrorKind:
         return ErrorKind.POLICY_REFUSAL
     if kind == ErrorKind.AUTH_REQUIRED or _AUTH.search(message):
         return ErrorKind.AUTH_REQUIRED
-    if len(message) <= 4096 and _NATIVE_QUOTA.fullmatch(message.strip()):
+    text = message.strip()
+    if len(message) <= 4096 and (_NATIVE_QUOTA.fullmatch(text) or _LIMIT_NOTICE.fullmatch(text)):
         return ErrorKind.QUOTA_EXHAUSTED
     return ErrorKind.NETWORK_ERROR if kind == ErrorKind.NETWORK_ERROR else ErrorKind.PROCESS_ERROR
 
@@ -183,6 +195,7 @@ class _ClaudeJsonObserver(BoundedJsonObserver):
                         if isinstance(field, dict) and isinstance(field.get("message"), str))
         codes = [field.get(key) for field in fields if isinstance(field, dict) for key in ("type", "code")]
         codes.extend(field for field in fields if isinstance(field, str))
+        codes.append(parsed.get("api_error_status"))
         structured = any(code in ("rate_limit", "rate_limit_error", 429) for code in codes)
         text_kind = _claude_error(text)
         kinds = {_claude_error(message) for message in messages}

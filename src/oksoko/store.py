@@ -600,6 +600,10 @@ def has_managed_worker_marker() -> bool:
             or os.environ.get("OKSOKO_MANAGED_ROLE", "").strip().lower() == Role.WORKER.value)
 
 
+# How long the managed worker check waits for a concurrent writer to finish.
+MANAGED_CHECK_WAIT_SECONDS = 1.0
+
+
 def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) -> bool:
     """Detect managed WORKER context strictly read-only without creating state dirs or DB files."""
     if has_managed_worker_marker():
@@ -653,31 +657,47 @@ def is_managed_worker_readonly(db_path: Path, *, no_state_writes: bool = False) 
     def _is_missing_schema(exc: sqlite3.DatabaseError) -> bool:
         return "no such table" in str(exc).lower()
 
-    if windows and not no_state_writes and os.path.lexists(wal_path):
-        # Verify Windows ACLs and sidecars while retaining the conservative
-        # match against any running worker when ancestry is unavailable.
-        with StateStore.live_read(db_path).read_transaction() as conn:
-            return conn.execute(sql, params).fetchone() is not None
-
     if no_state_writes or windows:
-        # SQLite mode=ro can create a shared-memory sidecar for a WAL database.
-        # An immutable connection does not see the WAL, so fail closed if the
-        # database cannot be inspected as a stable, checkpointed file.
-        busy = "Cannot verify managed worker status without a stable, checkpointed Oksoko database"
         wal_exists = (lambda: os.path.lexists(wal_path)) if windows else wal_path.exists
-        if wal_exists():
-            raise StoreError(busy)
-        try:
-            found = _query(base_uri + "?mode=ro&immutable=1")
-        except sqlite3.DatabaseError as exc:
-            if not _is_missing_schema(exc):
-                raise
-            found = False
-        current = platform.lstat(db_path)
         identity = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-        if any(getattr(current, attr) != getattr(info, attr) for attr in identity) or wal_exists():
-            raise StoreError(busy)
-        return found
+
+        def _checkpointed_query() -> bool | None:
+            """Read a checkpointed file. Return None if a writer was active meanwhile."""
+            before = platform.lstat(db_path)
+
+            def changed() -> bool:
+                current = platform.lstat(db_path)
+                return wal_exists() or any(getattr(current, attr) != getattr(before, attr) for attr in identity)
+
+            if wal_exists() or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+                return None
+            try:
+                found = _query(base_uri + "?mode=ro&immutable=1")
+            except sqlite3.DatabaseError as exc:
+                if changed():
+                    return None
+                if not _is_missing_schema(exc):
+                    raise
+                found = False
+            return None if changed() else found
+
+        # SQLite mode=ro can create a shared-memory sidecar for a WAL database.
+        # An immutable connection does not see the WAL, so discard a read that
+        # overlaps a write and retry. Fail closed if the file never settles.
+        deadline = time.monotonic() + MANAGED_CHECK_WAIT_SECONDS
+        while True:
+            if windows and not no_state_writes and wal_exists():
+                # Verify Windows ACLs and sidecars while retaining the conservative
+                # match against any running worker when ancestry is unavailable.
+                with StateStore.live_read(db_path).read_transaction() as conn:
+                    return conn.execute(sql, params).fetchone() is not None
+            found = _checkpointed_query()
+            if found is not None:
+                return found
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StoreError("Cannot verify managed worker status without a stable, checkpointed Oksoko database")
+            time.sleep(min(0.05, remaining))
 
     if wal_path.exists():
         try:
