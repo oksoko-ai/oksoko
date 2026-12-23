@@ -25,7 +25,7 @@ Some independent auditors cannot run the full test suite. `ClaudeAdapter` read-o
 
 Recommended independent verification evidence: run `oksoko verify-readonly --path <repo> --pythonpath src:tests --receipt <file> -- python3 -B -m unittest ...` (which uses Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp` or an isolated `0700` `TMPDIR` + pre/post source tree SHA-256 check on other platforms without loosening provider CLI sandboxes) and combine that receipt with the read-only static audit and immutable, commit-SHA-bound CI matrix logs. Record the commit SHA with each piece of evidence and confirm that it matches the candidate.
 
-## v0.8.1–v0.8.3 project and client boundaries
+## v0.8.1–v0.8.4 project and client boundaries
 
 - Multi-project MCP requires an explicit registered path for project operations. Traces stay within that project. Only read-only access and owner-bound shared workflows are supported in this mode. Provider reports may omit model, effort or quota. A transient `web-...` submission that fails before admission has no task trace, so the panel hides the link.
 - ENV1 recovery only updates the directory identity at the registered path. Conflicting identities, active leases and pending or unverifiable restore journals block recovery. Rebinding cannot recover missing files.

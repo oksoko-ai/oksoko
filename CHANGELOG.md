@@ -2,11 +2,15 @@
 
 Notable changes to Oksoko are documented here.
 
-## Unreleased
+## [0.8.4]
 
-- Retry the managed worker check when the panel commits at the same moment, instead of refusing the command with `Cannot verify managed worker status`. A database that does not settle within one second is still refused.
+- Retry the managed worker check when the panel commits at the same moment, instead of refusing the command with `Cannot verify managed worker status`. A database that does not settle within one second is still refused. Fail closed immediately without sleeping if `state.db` is non-regular, aliased (`st_nlink != 1`), or fails `lstat`.
 - Recognize Claude Code's Opus, Sonnet, Fable, usage credit, monthly and organization limits as `quota_exhausted`, including notices that end with a hint or `progress saved`. Read `api_error_status` 429 as well.
 - Roll back an MCP update after the client saved its own settings in the same file. `oksoko integrate --rollback` restores only the Oksoko entry and still refuses if that entry changed.
+- Add opt-in `oksoko integrate --apply --skip-blocked` to skip client profiles with blocked files atomically while keeping default fail-closed behavior and never skipping a blocked owner key. Report `blocked_profiles`, `eligible_profiles`, and an actionable hint when blocked profiles block default apply.
+- Include the read-only, counts-only `client_integrations` summary in `GET /api/update` and show pre-update Skill/MCP review and blocked-file notices (EN/TR) in Panel Settings, including for current and service-managed installations.
+- Preserve explicit `OKSOKO_HOME` and `XDG_*` state paths across Linux foreground fallback installs (`oksoko.desktop`) and macOS LaunchAgent reinstalls, honor pinned panel state in `oksoko web open` when the caller shell omits it, and keep `update_install.py` compatible with optional `# OKSOKO-DESKTOP-DATA=` wrapper metadata.
+- Bound workspace memory conflict detection and retention (`DB2`) with deterministic per-entry and per-project caps, stale-first pending eviction, highest-priority legacy projection parity, and guaranteed protection for active `keep_left`/`keep_right` suppression records.
 
 ## [0.8.3]
 

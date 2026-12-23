@@ -4,11 +4,15 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
-## Yayımlanmamış
+## [0.8.4]
 
-- Panel aynı anda kayıt yaparken yönetilen çalışan denetimi, komutu `Cannot verify managed worker status` hatasıyla reddetmek yerine yeniden denenir. Bir saniye içinde durulmayan veritabanı yine reddedilir.
+- Panel aynı anda kayıt yaparken yönetilen çalışan denetimi, komutu `Cannot verify managed worker status` hatasıyla reddetmek yerine yeniden denenir. Bir saniye içinde durulmayan veritabanı yine reddedilir. `state.db` regular dosya değilse, `st_nlink != 1` ise veya `lstat` başarısız olursa beklemeden fail-closed reddedilir.
 - Claude Code'un Opus, Sonnet, Fable, kullanım kredisi, aylık ve kuruluş limitleri `quota_exhausted` olarak tanınır. İpucu veya `progress saved` ile biten bildirimler de buna dahildir. `api_error_status` 429 değeri de okunur.
 - İstemci aynı dosyaya kendi ayarlarını kaydettikten sonra da MCP güncellemesi geri alınabilir. `oksoko integrate --rollback` yalnızca Oksoko girdisini geri yükler; bu girdi değiştiyse yine reddeder.
+- Engellenen dosyaları olan istemci profillerini atomik olarak atlamak için isteğe bağlı `oksoko integrate --apply --skip-blocked` eklendi. Varsayılan fail-closed davranış korunur ve engellenen sahip anahtarı asla atlanmaz. Varsayılan `apply` profil nedeniyle engellendiğinde `blocked_profiles`, `eligible_profiles` ve yönlendirme ipucu döner.
+- `GET /api/update` yanıtına salt okunur ve yalnızca sayım içeren `client_integrations` özeti eklendi. Panel Ayarları ekranı, güncel ve servis yönetimli kurulumlar dahil güncelleme öncesinde Skill/MCP inceleme ve engellenen dosya uyarılarını (EN/TR) gösterir.
+- Linux foreground fallback (`oksoko.desktop`) ve macOS LaunchAgent yeniden kurulumlarında açık `OKSOKO_HOME` ve `XDG_*` durum yolları korunur; `oksoko web open` kabukta belirtilmemişse sabitlenmiş panel ortamını okur ve `update_install.py` isteğe bağlı `# OKSOKO-DESKTOP-DATA=` sarmalayıcı üst verisiyle uyumlu kalır.
+- Çalışma alanı bellek çakışma algılaması ve geçmiş saklaması (`DB2`), giriş/proje başı deterministik sınırlar, önce eski (stale) bekleyen satırların temizlenmesi, eski taramalarda öncelik sırasının korunması ve etkin `keep_left`/`keep_right` bastırma kayıtlarının asla silinmemesiyle sınırlandı.
 
 ## [0.8.3]
 

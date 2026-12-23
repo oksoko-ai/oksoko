@@ -33,7 +33,7 @@ Ask the assistant to read [AI_INSTALL.md](AI_INSTALL.md), inspect locally, and s
 
 ## Prerequisites, Official Releases, and Platforms
 
-- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.3` quota conflict UI, upgrade integration audit, owner termination diagnostics, and install compatibility update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.4` WAL/Claude/MCP rollback fixes, `integrate --skip-blocked`, pre-update integration summary, panel env preservation, and bounded conflict retention update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
 - **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
 - **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
