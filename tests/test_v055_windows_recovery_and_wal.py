@@ -5,12 +5,13 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,7 +20,7 @@ from oksoko import _windows, windows_install
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.platform import LinuxPlatformAdapter, UnsafePathError, WindowsPlatform
-from oksoko.store import StateStore, StoreError
+from oksoko.store import StateStore, StoreError, is_managed_worker_readonly
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -70,6 +71,68 @@ class WindowsCrashRecoveryTests(unittest.TestCase):
                 self.assertIs(
                     platform.verify_or_stop_attempt(1234, "windows:filetime:123", 0, verify_only=True), result,
                 )
+
+
+class ManagedCheckRaceTests(unittest.TestCase):
+    """The panel can commit while a command checks for a running worker."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = self.root / "state.db"
+        self.write("CREATE TABLE sessions (session_id, role)",
+                   "CREATE TABLE attempts (session_id, status, pid, pgid)",
+                   "INSERT INTO sessions VALUES ('s', 'worker')")
+        platform = WindowsPlatform()
+        self.enterContext(patch("oksoko.store.get_platform", return_value=platform))
+        self.enterContext(patch.object(platform, "lstat", side_effect=Path.lstat))
+        self.enterContext(patch("oksoko.store.has_managed_worker_marker", return_value=False))
+        self.reads = 0
+
+    def write(self, *statements):
+        with closing(sqlite3.connect(self.db)) as conn:
+            for statement in statements:
+                conn.execute(statement)
+            conn.commit()
+
+    def check(self, *statements, writes=1, wait=5.0):
+        """Commit statements during the first reads of the check."""
+        connect = sqlite3.connect
+
+        def interrupted(*args, **kwargs):
+            conn = connect(*args, **kwargs)
+            self.reads += 1
+            if self.reads <= writes:
+                with closing(connect(self.db)) as writer:
+                    for statement in statements:
+                        writer.execute(statement)
+                    writer.commit()
+                info = self.db.stat()
+                os.utime(self.db, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+            return conn
+
+        with patch("oksoko.store.sqlite3.connect", side_effect=interrupted), \
+                patch("oksoko.store.MANAGED_CHECK_WAIT_SECONDS", wait):
+            return is_managed_worker_readonly(self.db)
+
+    def test_retries_a_read_that_overlaps_a_commit(self):
+        self.assertFalse(self.check("INSERT INTO sessions VALUES ('other', 'director')"))
+        self.assertEqual(self.reads, 2)
+
+    def test_retry_sees_a_worker_started_by_that_commit(self):
+        self.assertTrue(self.check("INSERT INTO attempts VALUES ('s', 'running', 1, 1)"))
+        self.assertEqual(self.reads, 2)
+
+    def test_database_that_never_settles_is_still_refused(self):
+        with self.assertRaisesRegex(StoreError, "stable, checkpointed Oksoko database"):
+            self.check("INSERT INTO sessions VALUES ('other', 'director')", writes=10_000, wait=0.2)
+        self.assertGreater(self.reads, 1)
+
+    def test_check_without_state_writes_refuses_a_lasting_wal(self):
+        self.db.with_name("state.db-wal").write_bytes(b"live")
+        with patch("oksoko.store.MANAGED_CHECK_WAIT_SECONDS", 0.1), \
+                self.assertRaisesRegex(StoreError, "stable, checkpointed Oksoko database"):
+            is_managed_worker_readonly(self.db, no_state_writes=True)
+        self.assertEqual({path.name for path in self.root.iterdir()}, {"state.db", "state.db-wal"})
 
 
 class SidecarVerificationTests(unittest.TestCase):
