@@ -207,7 +207,7 @@ class UpgradeIntegrationTests(unittest.TestCase):
         result = dict(status="applied", version="999.0.0", wrapper_path="wrapper", rollback_path="backup",
                       commit="a" * 40, client_integrations=clients.summarize_upgrade_integrations(
                           self.paths, **self.options))
-        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home)}, clear=True))
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.home), "USERPROFILE": str(self.home)}, clear=True))
         self.enterContext(patch.object(cli, "resolve_paths", return_value=self.paths))
         self.enterContext(patch("oksoko.updates.apply_update", return_value=result))
         args = ["update", "apply", "999.0.0", "--confirm"]
