@@ -2197,6 +2197,8 @@ class OksokoEngine:
             elif (record.status == TaskStatus.SUCCEEDED and attempts and attempts[-1]["status"] == "succeeded"
                     and attempts[-1]["completion_verified"]):
                 result["final_message"] = sanitize_persisted_text(attempts[-1]["output_summary"], 8000)
+            if owner_diags := self.store.get_task_owner_diagnostics(record.task_id):
+                result["owner_diagnostics"] = owner_diags
             return result
 
         if task_id is not None and (task is None or task.task_id != task_id):

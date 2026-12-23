@@ -293,3 +293,39 @@ class OwnerDiagnosticsTests(TestCase):
         with self.store.transaction() as tx:
             tx.execute("UPDATE events SET session_id = 'another-session' WHERE event_type = ?", (EVENT,))
         self.assertEqual(self.store.get_task_owner_diagnostics(task_id), [])
+
+    def test_engine_get_task_status_surfaces_owner_diagnostics(self):
+        from oksoko.adapters.fake import FakeAdapter
+        from oksoko.adapters.registry import AdapterRegistry
+        from oksoko.config import GlobalConfig, resolve_paths
+        from oksoko.core import OksokoEngine
+
+        project_dir = self.root / "engine-project"
+        project_dir.mkdir(mode=0o700)
+        engine = OksokoEngine(
+            paths=resolve_paths(self.root / "engine-state"),
+            config=GlobalConfig(allowed_providers=["fixture"]),
+            registry=AdapterRegistry([FakeAdapter("fixture")]),
+        )
+        project = engine.init_project(project_dir, allowed_providers=["fixture"])
+        session = engine.store.create_director_session(project.project_id, "fixture", Mode.SOLO, pid=999999)
+        task, _ = engine.store.create_task(
+            project_id=project.project_id, session_id=session.session_id,
+            director_provider="fixture", assigned_provider="fixture", role=Role.DIRECTOR,
+            mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
+            description="Engine lookup", working_dir=str(project_dir),
+            idempotency_key="engine-owner-diag",
+        )
+        engine.store.transition_task(
+            task.task_id, TaskStatus.RUNNING, expected_fencing_token=session.fencing_token,
+            expected_session_id=session.session_id,
+        )
+        engine.store.reconcile_stale_leases(
+            project_id=project.project_id, pid_alive_fn=lambda pid: False,
+        )
+        status = engine.get_task_status(project_dir, None, task_id=task.task_id)
+        diagnostics = status["task"]["owner_diagnostics"]
+        self.assertEqual(len(diagnostics), 1)
+        self.assertEqual(diagnostics[0]["liveness_reason"], "owner_process_dead")
+        self.assertEqual(diagnostics[0]["owner_exit_cause"], "unknown")
+        self.assertEqual(diagnostics[0]["owner_exit_evidence_type"], "none")

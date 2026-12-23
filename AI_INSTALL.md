@@ -79,7 +79,7 @@ OKSOKO="$HOME/.local/bin/oksoko"
 "$OKSOKO" --help
 ```
 
-Check that the version matches the approved source. A reviewed v0.8.2 checkout reports `oksoko 0.8.2`. Retain its commit or archive digest. To verify the task and deliverable flow with zero agents, run `"$OKSOKO" try --json` with Git available. It uses fake providers and a disposable local sample. The same simulation is available from the panel's **Try demo**. For the optional read-only MCP check below, use a fresh temporary project and state.
+Check that the version matches the approved source. A reviewed v0.8.3 checkout reports `oksoko 0.8.3`. Retain its commit or archive digest. To verify the task and deliverable flow with zero agents, run `"$OKSOKO" try --json` with Git available. It uses fake providers and a disposable local sample. The same simulation is available from the panel's **Try demo**. For the optional read-only MCP check below, use a fresh temporary project and state.
 
 ```bash
 CHECK=$(mktemp -d "${TMPDIR:-/tmp}/oksoko-check.XXXXXXXX")
@@ -212,7 +212,7 @@ Yeniden kurulumda tek servis kaydı ve tek yanıt veren dinleyici olduğunu kont
 ### 3. Oksoko’yu kur ve çevrimdışı doğrula
 
 1. Yalnızca onaylı yerel planla ilerleyin. Yukarıdaki kurulum bloğunda `SOURCE` değişkenine onaylı mutlak yolu verin. Kurucu `$HOME/.local/bin/oksoko` üzerinde başka bir programa ait dosya nedeniyle durursa çakışmayı bildirin. Mutlak komut yolunu kullanın ve kabuk başlangıç dosyalarını değiştirmeyin.
-2. `--version` ve `--help` sonucunu kontrol edin. v0.8.2 için `oksoko 0.8.2` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
+2. `--version` ve `--help` sonucunu kontrol edin. v0.8.3 için `oksoko 0.8.3` beklenir. Onaylı kaynak commit’ini veya arşiv özetini kaydedin.
 3. Yeni bir kabukta yukarıdaki geçici proje ve izole durum bloğunu çalıştırın. Proje yolunu, boş görev listesini, etkin lease olmamasını ve MCP keşfinde `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını doğrulayın. Araç keşfi bu araçları çağırmaz. Sağlayıcı CLI’larını başlatabilecek `run`, `doctor`, `agents`, `quota` ve MCP kota çağrılarını çevrimdışı kontrolde kullanmayın. Gerçek projede yalnızca kullanıcının onayladığı sağlayıcıları kaydedin.
 
 ### 4. Oturumu doğrula ve yerel MCP yapılandırmasını öner

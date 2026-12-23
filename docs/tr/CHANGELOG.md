@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.3]
+
+- **Panel ve kota tanıları.** `seat_scope_unverified` kota çelişkisi nedeniyle uygun aday kalmadığında `explain_route` üst düzey `reason` alanı senkronlanır; `/api/agents/status` önbellekteki `codex_quota_conflict` ve `codex_quota_seat_scope_unverified` bayraklarını döner ve v0.8 Ajanlar görünümü çelişki uyarısını gösterir.
+- **`v0.8.2` denetim takip maddeleri.** Yapısal JSON `Retry-After` içermeyen Claude kota retlerinde `stderr` `Retry-After` ipucuna düşülür (`P2-1`); `agents.js` içinde `signInAllowRouting` yalnızca `flow.code === "not_allowed"` durumuna daraltılır (`P2-2`); `_windows.py` paylaşılan dizin sahiplik listesinde `OWNER_RIGHTS_SID` hariç tutulur (`Low-3`); kullanılmayan `remove_provider_from_project_allowlists()` kaldırılır (`Low-4`); `test_v076_campaign*` geçici dizinleri `umask 0002` uyumu için `0o700` ile oluşturulur.
+- **Güvenli istemci entegrasyonu ve yükseltme denetimi.** `client_integrations._prepare()` okunamayan veya sembolik bağ olan Skill, MCP ve sahip anahtarı dosyalarını fail-closed `blocked` olarak raporlar. Salt okunur `summarize_upgrade_integrations()` eklendi; `update_install`, CLI `update apply`, `interactive_update`, `scripts/install.sh` ve Ayarlar güncelleme ekranı yükseltme sonrasında `oksoko integrate --audit` önerisi gösterir.
+- **Sahip süreç kapanış tanıları (`HANDOVER-07`).** SQLite şema 9 korunarak sınırlı ve maskelenmiş `recovery.owner_termination_diagnostic` olayları eklenir; sahip süreç canlılık/çıkış kanıtı adaptör makbuzundan ayrı tutulur ve `StateStore.get_task_owner_diagnostics()` ile `OksokoEngine.get_task_status()` üzerinden sunulur.
+- **Profil bazlı CLI ve yardımcı uyumluluğu (`Q08`).** `src/oksoko/adapters/install_fingerprint.py` ile durum tabanlı ikili/yardımcı kimlik doğrulaması (`O_NOFOLLOW`/`O_NONBLOCK`/`O_BINARY`), maskelenmiş tanılar ve sınırlı LRU `InstallCompatibilityCache` eklendi. `AdapterRegistry` keşfi profil bazlı parmak izine bağlanır; eksik/çalıştırılamaz zorunlu Codex yardımcılarında gönderim engellenir ve aynı sürümlü ikili/yardımcı değişikliklerinde yalnızca etkilenen profil geçersiz kılınır.
+
 ## [0.8.2]
 
 - Windows’ta ev dizininin sahibi `SYSTEM` veya `Administrators` olduğunda `oksoko integrate --audit` tamamlanır. Başka bir kullanıcıya ait dosyalar yine reddedilir. Denetim, reddedilen istemci dosyasını kendi satırında nedeniyle bildirir.

@@ -523,6 +523,10 @@ const copy = {
     "Farklı Codex koltuklarının kota ölçümleri çelişiyor. Ayrı kota havuzları doğrulanamadığı için " +
       "yönlendirme bu ölçümleri birlikte değerlendirir ve kota engellerini uygular.",
   ],
+  updateIntegrationsReview: [
+    "Review Skill/MCP settings for {count} client profiles with",
+    "{count} istemci profili için Skill/MCP ayarlarını şu komutla inceleyin:",
+  ],
   ollama: ["Ollama local models", "Ollama yerel modelleri"],
   discover: ["Discover models", "Modelleri bul"],
   noModels: ["No local models found.", "Yerel model bulunamadı."],

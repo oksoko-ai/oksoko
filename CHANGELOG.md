@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.3]
+
+- **Panel & quota diagnostics.** Sync `explain_route` top-level `reason` when `seat_scope_unverified` quota conflicts leave no eligible candidate, expose cached `codex_quota_conflict` and `codex_quota_seat_scope_unverified` flags on `/api/agents/status`, and display the conflict warning banner in the v0.8 Agents view.
+- **`v0.8.2` audit follow-ups.** Fall back to `stderr` `Retry-After` on Claude JSON quota rejections lacking it (`P2-1`); narrow `signInAllowRouting` in `agents.js` to `flow.code === "not_allowed"` so `paid_session` keeps its billing message (`P2-2`); exclude `OWNER_RIGHTS_SID` from shared-directory allowed owners in `_windows.py` (`Low-3`); remove unused `remove_provider_from_project_allowlists()` from `store.py` (`Low-4`); enforce `0o700` fixture directories in `test_v076_campaign*` for `umask 0002` hosts.
+- **Safe client integrations & upgrade checks.** Treat unreadable or symlinked Skill, MCP, and owner-key paths as fail-closed `blocked` entries in `client_integrations._prepare()` (matching `--audit`). Add read-only `summarize_upgrade_integrations()` and show advisory `oksoko integrate --audit` notices after upgrades in `update_install`, CLI `update apply`, `interactive_update`, `scripts/install.sh`, and the Settings update UI.
+- **Owner termination diagnostics (`HANDOVER-07`).** Add bounded, redacted `recovery.owner_termination_diagnostic` events (staying on SQLite schema 9) keeping owner liveness and exit evidence separate from adapter spool receipts, and surface `owner_diagnostics` in `StateStore.get_task_owner_diagnostics()` and `OksokoEngine.get_task_status()`.
+- **Profile-scoped CLI & helper compatibility (`Q08`).** Add `src/oksoko/adapters/install_fingerprint.py` with stat-only binary/helper identity checks (`O_NOFOLLOW`/`O_NONBLOCK`/`O_BINARY`), masked diagnostics, and a bounded LRU `InstallCompatibilityCache`. Bind `AdapterRegistry` discovery so missing/non-executable mandatory Codex helpers fail closed before dispatch and same-version binary or helper swaps invalidate only the affected profile.
+
 ## [0.8.2]
 
 - Complete `oksoko integrate --audit` on Windows when `SYSTEM` or `Administrators` owns the home directory. Files owned by another user are still refused, and the audit reports a refused client file on its own row with a reason.
