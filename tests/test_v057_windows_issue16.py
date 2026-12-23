@@ -103,7 +103,13 @@ class WindowsSandboxAclTests(unittest.TestCase):
         }
         kernel = {"GetComputerNameW": computer_name, "LocalFree": lambda _descriptor: None}
         with (
-            patch.object(_windows, "_trusted_sids", return_value=nullcontext((trusted, machine, machine, machine))),
+            patch.object(
+                _windows,
+                "_trusted_sids",
+                side_effect=lambda *, shared_directory=False: nullcontext(
+                    (machine if shared_directory else trusted, machine, machine, machine),
+                ),
+            ),
             patch.object(_windows, "_security_api", side_effect=lambda name, *_args: security[name]),
             patch.object(_windows, "kernel", side_effect=lambda name, *_args: kernel[name]),
             patch.object(_windows, "_sid_string", return_value="S-1-5-21-1002"),
