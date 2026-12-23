@@ -47,6 +47,43 @@ class ClaudeTerminalTests(unittest.TestCase):
                     self.assertEqual(parse(stdout, stderr).error_kind, ErrorKind.QUOTA_EXHAUSTED)
         self.assertEqual(parse(terminal("", error="rate_limit")).error_kind, ErrorKind.QUOTA_EXHAUSTED)
 
+    def test_claude_code_limit_notices(self):
+        reset = " · resets Jan 1 at 9am (Etc/UTC)"
+        for message in (
+            *(f"You've hit your {name}limit{reset}" for name in (
+                "", "session ", "weekly ", "Opus ", "Sonnet ", "Fable 5 ", "usage ", "usage credit ",
+                "individual spend ", "individual usage ", "org's monthly usage ")),
+            f"You’ve hit your session limit{reset} · progress saved",
+            "You've hit your monthly spend limit · raise it at claude.ai/settings/usage",
+            "You've hit your org's monthly spend limit · run /usage-credits to ask your admin for a higher limit",
+            "You've hit your monthly spend limit. Run /usage-credits to manage your limit and keep using "
+            "Fable 5 or switch models to continue this chat.",
+            "You've hit your monthly spend limit. /model to switch models.",
+            "You've reached your Fable 5 limit.",
+            f"You're out of usage credits{reset} · progress saved",
+            "Your org is out of usage · contact your admin",
+        ):
+            for stdout, stderr in ((terminal(message), ""), ("", message)):
+                with self.subTest(message=message, stderr=bool(stderr)):
+                    result = parse(stdout, stderr)
+                    self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+                    self.assertFalse(result.raw_metadata.get("result_produced"))
+
+    def test_api_error_status_reports_a_limit_with_unknown_wording(self):
+        result = parse(terminal("Please slow down", api_error_status=429))
+        self.assertEqual(result.error_kind, ErrorKind.QUOTA_EXHAUSTED)
+        self.assertEqual(result.raw_metadata["classification_evidence"], "error_code")
+        for status in (None, 400, 500, 529, "429"):
+            with self.subTest(status=status):
+                self.assertEqual(parse(terminal("Tool failed", api_error_status=status)).error_kind,
+                                 ErrorKind.PROCESS_ERROR)
+        self.assertEqual(parse(terminal("authentication_error", api_error_status=429)).error_kind,
+                         ErrorKind.AUTH_REQUIRED)
+        success = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+                              "api_error_status": None})
+        self.assertEqual(ClaudeAdapter().parse_output(
+            ProcessResult(0, success, "", False, False, 0, 1)).error_kind, ErrorKind.NONE)
+
     def test_terminal_quota_error_uses_stderr_retry_hint_if_missing_from_json(self):
         for stdout, stderr, cached_retry, expected in (
             (terminal(), "Retry-After: 42", 90, 42),
@@ -86,7 +123,10 @@ class ClaudeTerminalTests(unittest.TestCase):
 
     def test_ambiguous_output_and_passive_events(self):
         for message in ("", "resets in 5 minutes", "Tool limit reached", "Inspect rate limit settings",
-                        "Could not read the individual spend limit", "usage limit configuration"):
+                        "Could not read the individual spend limit", "usage limit configuration",
+                        "You've hit your tool limit · resets 3pm", "You've hit your recursion limit",
+                        "You've hit your weekly limit when testing the parser",
+                        "Your seat type doesn't include usage"):
             with self.subTest(message=message):
                 self.assertEqual(parse(terminal(message)).error_kind, ErrorKind.PROCESS_ERROR)
                 self.assertEqual(parse(message).error_kind, ErrorKind.PROCESS_ERROR)
