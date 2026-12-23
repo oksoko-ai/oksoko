@@ -1,5 +1,6 @@
 """Offline Claude terminal rejections and SOLO replay safety."""
 
+import gc
 import json
 import os
 import unittest
@@ -169,6 +170,7 @@ class ClaudeSoloTests(unittest.TestCase):
         if os.name == "nt":
             get_platform().ensure_private_directory(self.root / "state")
         engine = self.engine(adapter)
+        self.addCleanup(gc.collect)
         outcome = engine.run_managed_task(project_path=self.repo, prompt="Inspect fixture", mode=Mode.SOLO,
                                           permission_scope=scope, idempotent=False)
         self.assertEqual(len(adapter.calls), 1)
