@@ -1,5 +1,6 @@
 """Offline tests for read-only multi-project MCP with an empty state ledger."""
 
+import gc
 import io
 import json
 import os
@@ -33,6 +34,8 @@ class EmptyStateMCPTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
             dir=os.environ.get("LOCALAPPDATA") if os.name == "nt" else None,
         ))).resolve()
+        # Break cyclic OksokoEngine references before TemporaryDirectory cleanup on Windows.
+        self.addCleanup(gc.collect)
         self.home = self.root / "home"
         self.project = self.root / "project"
         self.project.mkdir()

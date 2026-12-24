@@ -749,6 +749,9 @@ def safe_error_detail(kind: str | None, message: str | None) -> str | None:
 class StateStore:
     """Thread/process-safe transactional SQLite store."""
 
+    _allow_missing: bool = False
+    _schema_verified: bool = False
+
     def __init__(
         self, db_path: Path, *, verify_delivery: Callable[[TaskRecord], Callable[[], None]] | None = None,
         create: bool = True, read_only: bool = False, immutable: bool = False, allow_missing: bool = False,
