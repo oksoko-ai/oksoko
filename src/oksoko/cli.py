@@ -1466,10 +1466,11 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 args.logs_action == "export" or (args.logs_action == "prune" and not args.confirm)
             ))
         )
+        mcp_read_only = (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)
         eng = engine or OksokoEngine(
             require_existing=args.command == "mcp-serve",
-            read_only=(read_only_observability or
-                       (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)),
+            read_only=read_only_observability or mcp_read_only,
+            allow_missing_db=(mcp_read_only and bool(args.multi_project)),
         )
         eng.require_control_context()
         if args.command == "council":

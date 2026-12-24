@@ -4,7 +4,7 @@
 
 > **TD-02 (read-only auditors).** Read-only provider sandboxes (`ClaudeAdapter` `--permission-mode plan`, `CodexAdapter` `-s read-only`) intentionally block temporary-directory writes and are never relaxed to run tests. Use `oksoko verify-readonly` (Linux `bwrap --ro-bind / / --unshare-net --perms 0700 --tmpfs /tmp`, or private `0700` `TMPDIR` + pre/post source tree SHA-256 verification on other platforms) to generate a tamper-evident verification receipt, and combine it with the read-only static audit and immutable commit-SHA-bound CI matrix logs. See [Known Limitations](../KNOWN_LIMITATIONS.md#td-02-read-only-auditor-constraints).
 
-| Threat | Mitigation in Oksoko v0.8.5 |
+| Threat | Mitigation in Oksoko v0.8.6 |
 |---|---|
 | **Shell / Argv Injection** | All subprocess calls use `subprocess.Popen` / `asyncio` with `shell=False` and explicit `list[str]` arguments. Prompt strings are never interpolated into shell commands, and `--` option terminators are used where supported. |
 | **Path & Symlink Traversal** | All project and file paths are resolved via `Path.resolve()` and verified to stay within the registered project root. Escaping symlinks are rejected. |

@@ -4,6 +4,12 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.6]
+
+- Yeni başlatılmış ve sahipliği doğrulanmış durum dizinlerinde `oksoko mcp-serve --multi-project --read-only` artık `state.db` oluşmadan başlayabilir. `oksoko_projects` diske yazmadan `{"projects": []}` döndürür. Proje kaydından sonra sunucu gerektiğinde `lstat` ile sembolik ve sabit bağlantıları reddeder ve veritabanını salt okunur açar. Dizin yoksa veya kullanıcıya ait değilse erişim reddedilir. Tek projeli MCP, yazma ve iş akışı kipleri ile `acp-serve` geçerli durum olmadan çalışmaz.
+- Önceki oturumları hatırlamayan bir yapay zekâyla yapılan temiz kurulum testinin ardından `AI_INSTALL.md` her iki dilde güncellendi. `README.md` ve `AI_INSTALL.md` doğrudan okunur, `/tmp` altında klon bırakılmaz ve salt okunur MCP'de tek proje için 5, çoklu proje için 6 araç (`oksoko_projects` dahil) doğrulanır.
+- `tests/test_v086_multiproject_mcp_empty_state.py` regresyon testlerine ve Windows CI kapsamına eklendi.
+
 ## [0.8.5]
 
 - `README.md`, `docs/tr/README.md` ve `AI_INSTALL.md` belgeleri deterministik ve simetrik EN/TR yapay zekâ destekli kurulum kılavuzuna dönüştürüldü: CLI bloklarının üstünde asistana doğrudan yönlendirme notu, Adım 0 salt okunur inceleme ve varsayılan kalıcı klasör (`~/oksoko` / `%USERPROFILE%\oksoko`), son kararlı sürüm etiketi kılavuzu, amaca göre kurucu tablosu (`--linux-panel`, `--macos-panel`, `-OpenPanel` / `-InstallServices`), tek varsayılan `oksoko integrate --audit` / `--apply --skip-blocked` / `--confirm` akışı, yalnızca AI istemcisi seçildiğinde geçici Panel oturum açma akışı, mutlak sarmalayıcı yolu notu ve yeni oturum/yeniden başlatma doğrulaması eklendi.

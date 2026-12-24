@@ -15,7 +15,7 @@
 | **macOS** (Intel) | `x86_64` | Platform davranışı test düzeneklerinde benzetimle sınandı. Gerçek cihazda doğrulama bekleniyor. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (veya açıkça belirtilen `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Windows üzerinde çalışan CI testleri kullanıcıya özel kurma/kaldırmayı (`-InstallDir` ve Görev Zamanlayıcı hizmetleri dahil), sarmalayıcıyı, yapılandırmayı, durum sahipliğini ve ACL’leri, yönetilen süreç gözetimini, çökme sonrası kurtarmayı, WAL yardımcı dosyalarını, panel/iş/bellek/Telegram işlevlerini ve Git teslimatını kapsar. Fiziksel Windows cihazındaki uçtan uca deneme ertelendi. | Yapılandırma için `%APPDATA%\oksoko\config`, veri ve durum için `%LOCALAPPDATA%\oksoko` veya `OKSOKO_HOME` / Görev Zamanlayıcı |
 
-Oksoko v0.8.5, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v085), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
+Oksoko v0.8.6, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v086), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
 
 Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md#türkçe) bakın.
 
@@ -186,17 +186,17 @@ oksoko integrate --apply --confirm
 
 ## Yükseltme ve geri alma (şema geçişleri)
 
-| Başlangıç sürümü | Ana SQLite şeması | v0.8.5’te ilk yazılabilir açılış |
+| Başlangıç sürümü | Ana SQLite şeması | v0.8.6’da ilk yazılabilir açılış |
 |---|---|---|
 | v0.1.0 | şema 1 | Şema 9’a geçer |
 | v0.2.0 ve v0.3.0 | şema 2 | Şema 9’a geçer |
 | v0.3.1 | şema 5 | Şema 9’a geçer |
 | v0.7.5 | şema 7 | Şema 9’a geçer |
 | v0.7.6 | şema 8 | Şema 9’a geçer |
-| v0.7.7–v0.8.5 | şema 9 | Şema 9’u korur |
+| v0.7.7–v0.8.6 | şema 9 | Şema 9’u korur |
 
 1. **Yedekleyin.** Etkin işlerin bitmesini bekleyin. Paneli, botu, kuyruk çalıştırıcılarını ve MCP ile ACP oturumlarını durdurun. Eski sürümde `oksoko paths` ile yapılandırma, veri ve durum köklerini bulun. Önceki kaynağın veya paketin tam sürümünü saklayın. Panel geçmişi, özel bellek ve saklanan teslimatlar dahil bu dizinleri yedekleyin. Tutarlı SQLite yedekleri alın. SQLite yedekleme API’sini kullanabilir veya Oksoko dururken her veritabanını yardımcı dosyalarıyla birlikte kopyalayabilirsiniz.
-2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.5` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
+2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.6` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
 3. **Geri alın.** Yeni sürümün süreçlerini durdurun ve sonradan inceleyebilmek için durumunu ayrı saklayın. Özgün kök dizinleri ve sahiplik işaretlerini yerinde tutarak yükseltme öncesi eşleşen yedeği özgün konumlara geri yükleyin. Önceki sürümün aynısını yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürümler daha yeni bir şemayı reddedebilir. Bu yüzden yalnızca sarmalayıcıyı geri yüklemek şema geçişini geri almaz.
 
 ## Kaldırma

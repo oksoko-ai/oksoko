@@ -4,9 +4,11 @@
 
 ### Choose the purpose first
 
-Choose **AI client**, **Web Panel**, **optional Telegram**, or an offline demo (any combination). Keep Telegram optional. Use the latest stable release tag, such as `v0.8.5`, unless the user specifically requests `main` or a commit.
+Choose **AI client**, **Web Panel**, **optional Telegram**, or an offline demo (any combination). Keep Telegram optional. Use the latest stable release tag, such as `v0.8.6`, unless the user specifically requests `main` or a commit.
 
 ### Step 0: Read-only local inspection & single local plan
+
+Read `README.md` and `AI_INSTALL.md` directly on GitHub or via raw URLs. Remove any temporary read-only clone you created in `/tmp` for this inspection.
 
 Inspect OS and architecture, Python 3.11+, Git, the existing `oksoko` wrapper and version, port `127.0.0.1:8765`, installed services, and `oksoko --json setup check`. Do not launch provider CLIs, contact providers, change accounts, or write configuration during discovery. Reuse a healthy installation. If cloning is needed, propose `~/oksoko` on Linux/macOS or `%USERPROFILE%\oksoko` on Windows. Never use `/tmp` or clone inside an active user repository. Check out the latest stable release tag by default.
 
@@ -43,9 +45,9 @@ Use the approved persistent source directory and release tag (`GIT_TERMINAL_PROM
 | Desktop Web Panel (login service + launcher shortcut) | `bash "$SOURCE/scripts/install.sh" --linux-panel` | `bash "$SOURCE/scripts/install.sh" --macos-panel` | `.\scripts\install.ps1 -OpenPanel` (`-InstallServices` installs Panel + Telegram tasks) |
 | Headless server | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) |
 
-If `oksoko` is not on the non-interactive shell `PATH`, invoke the absolute wrapper path (`"$HOME/.local/bin/oksoko"` on Linux/macOS, or `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'` on Windows). Verify `oksoko --version` reports `oksoko 0.8.5`, then `oksoko --help`, `oksoko paths`, `oksoko --json setup check`, and `oksoko try --json`. `try` is offline but requires Git. Keep Python 3.11+ and setup-check client discovery instructions in view; do not launch discovered provider CLIs. Antigravity IDE presence is not the same as the `agy` CLI.
+If `oksoko` is not on the non-interactive shell `PATH`, invoke the absolute wrapper path (`"$HOME/.local/bin/oksoko"` on Linux/macOS, or `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'` on Windows). Verify `oksoko --version` reports `oksoko 0.8.6`, then `oksoko --help`, `oksoko paths`, `oksoko --json setup check`, and `oksoko try --json`. `try` is offline but requires Git. Keep Python 3.11+ and setup-check client discovery instructions in view; do not launch discovered provider CLIs. Antigravity IDE presence is not the same as the `agy` CLI.
 
-For an isolated offline read-only MCP tool check, confirm discovery lists `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain`, and `oksoko_read_memory`. Discovery does not call providers.
+For an isolated offline read-only MCP tool check, verify that single-project `oksoko mcp-serve --read-only` lists **5 tools** including `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain`, and `oksoko_read_memory`. Multi-project `oksoko mcp-serve --multi-project --read-only` lists **6 tools** and starts even on a fresh installation with verified state ownership. The sixth tool, `oksoko_projects`, returns `{"projects": []}` until you register a project with `oksoko init`. Discovery does not call providers.
 
 ### Step 2: Set up the selected AI client (one canonical path)
 
@@ -79,9 +81,11 @@ Check for updates before forwarding work using [the Skill update procedure](skil
 
 ### Önce kullanım amacını seçin
 
-**Yapay zekâ istemcisi**, **Web Paneli**, **isteğe bağlı Telegram** veya çevrimdışı demo amaçlarından birini ya da birkaçını seçin. Telegram isteğe bağlıdır. Kullanıcı özellikle `main` veya bir commit istemedikçe `v0.8.5` gibi en son kararlı sürüm etiketini kullanın.
+**Yapay zekâ istemcisi**, **Web Paneli**, **isteğe bağlı Telegram** veya çevrimdışı demo amaçlarından birini ya da birkaçını seçin. Telegram isteğe bağlıdır. Kullanıcı özellikle `main` veya bir commit istemedikçe `v0.8.6` gibi en son kararlı sürüm etiketini kullanın.
 
 ### Adım 0: Salt okunur yerel inceleme ve tek yerel plan
+
+`README.md` ve `AI_INSTALL.md` dosyalarını doğrudan GitHub üzerinden veya ham dosya bağlantılarından okuyun. Bu inceleme için `/tmp` altında oluşturduğunuz geçici salt okunur klonu kaldırın.
 
 İşletim sistemi ve mimariyi, Python 3.11+ sürümünü, Git'i, mevcut `oksoko` sarmalayıcısını ve sürümünü, `127.0.0.1:8765` portunu, kurulu hizmetleri ve `oksoko --json setup check` sonucunu inceleyin. Keşif sırasında sağlayıcı CLI'larını başlatmayın, sağlayıcılara bağlanmayın, hesapları değiştirmeyin veya yapılandırma yazmayın. Sağlıklı kurulumu kullanın. Klon gerekiyorsa Linux/macOS'ta `~/oksoko`, Windows'ta `%USERPROFILE%\oksoko` önerin. `/tmp` kullanmayın ve etkin bir kullanıcı deposunun içine klonlamayın. Varsayılan olarak en son kararlı sürüm etiketini alın.
 
@@ -118,9 +122,9 @@ Onaylı kalıcı kaynak klasörünü ve sürüm etiketini kullanın (`GIT_TERMIN
 | Masaüstü Web Paneli (oturum hizmeti + başlatıcı kısayolu) | `bash "$SOURCE/scripts/install.sh" --linux-panel` | `bash "$SOURCE/scripts/install.sh" --macos-panel` | `.\scripts\install.ps1 -OpenPanel` (`-InstallServices` Panel + Telegram görevlerini kurar) |
 | Ekransız sunucu | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) |
 
-Etkileşimsiz kabukta `oksoko` `PATH` üzerinde değilse mutlak sarmalayıcı yolunu kullanın (Linux/macOS'ta `"$HOME/.local/bin/oksoko"`, Windows'ta `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'`). `oksoko --version` çıktısının `oksoko 0.8.5` olduğunu, ardından `oksoko --help`, `oksoko paths`, `oksoko --json setup check` ve `oksoko try --json` komutlarını doğrulayın. `try` çevrimdışıdır ancak Git ister. Python 3.11+ ve kurulum denetiminin istemci keşfi yönergelerini izleyin; bulunan sağlayıcı CLI'larını başlatmayın. Antigravity IDE, `agy` CLI ile aynı şey değildir.
+Etkileşimsiz kabukta `oksoko` `PATH` üzerinde değilse mutlak sarmalayıcı yolunu kullanın (Linux/macOS'ta `"$HOME/.local/bin/oksoko"`, Windows'ta `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'`). `oksoko --version` çıktısının `oksoko 0.8.6` olduğunu, ardından `oksoko --help`, `oksoko paths`, `oksoko --json setup check` ve `oksoko try --json` komutlarını doğrulayın. `try` çevrimdışıdır ancak Git ister. Python 3.11+ ve kurulum denetiminin istemci keşfi yönergelerini izleyin; bulunan sağlayıcı CLI'larını başlatmayın. Antigravity IDE, `agy` CLI ile aynı şey değildir.
 
-Yalıtılmış çevrimdışı salt okunur MCP araç denetiminde keşif listesinin `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` araçlarını içerdiğini doğrulayın. Keşif sağlayıcı çağrısı yapmaz.
+Yalıtılmış çevrimdışı salt okunur MCP araç denetiminde tek projeli `oksoko mcp-serve --read-only` komutunun `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` olmak üzere **5 araç** listelediğini doğrulayın. Çok projeli `oksoko mcp-serve --multi-project --read-only` komutu **6 araç** listeler ve durum dizinlerinin sahipliği doğrulanmış yeni kurulumlarda da başlar. Altıncı araç `oksoko_projects`, `oksoko init` ile bir proje kaydedene kadar `{"projects": []}` döndürür. Keşif sağlayıcı çağrısı yapmaz.
 
 ### Adım 2: Seçili yapay zekâ istemcisini kur (tek varsayılan yol)
 

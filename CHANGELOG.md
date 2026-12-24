@@ -2,6 +2,12 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.6]
+
+- Allow `oksoko mcp-serve --multi-project --read-only` to start on freshly initialized state roots with verified ownership before `state.db` exists. `oksoko_projects` returns `{"projects": []}` without writing to disk. After project registration, the server opens the database on demand, using `lstat` to reject symlinks and hard links before opening it read-only. Missing or unowned roots, single-project MCP, write and workflow modes, and `acp-serve` still fail closed without valid state.
+- Update both languages in `AI_INSTALL.md` after a fresh installation test with no prior AI memory. Fetch `README.md` and `AI_INSTALL.md` directly, leave no clone in `/tmp`, and verify 5 single-project or 6 multi-project read-only MCP tools (including `oksoko_projects`).
+- Add `tests/test_v086_multiproject_mcp_empty_state.py` to the regression suite and Windows CI.
+
 ## [0.8.5]
 
 - Overhaul `README.md`, `docs/tr/README.md`, and `AI_INSTALL.md` into a deterministic, symmetric EN/TR AI-assisted installation playbook: explicit AI-assistant callout before CLI snippets, Step 0 read-only inspection and default persistent clone directory (`~/oksoko` / `%USERPROFILE%\oksoko`), latest-stable-tag guidance, purpose-to-installer command matrix (`--linux-panel`, `--macos-panel`, `-OpenPanel` / `-InstallServices`), single canonical `oksoko integrate --audit` / `--apply --skip-blocked` / `--confirm` flow, AI-client-only temporary Panel sign-in flow, absolute wrapper path note, and fresh-session restart verification.

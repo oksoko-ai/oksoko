@@ -751,13 +751,17 @@ class StateStore:
 
     def __init__(
         self, db_path: Path, *, verify_delivery: Callable[[TaskRecord], Callable[[], None]] | None = None,
-        create: bool = True, read_only: bool = False, immutable: bool = False,
+        create: bool = True, read_only: bool = False, immutable: bool = False, allow_missing: bool = False,
     ) -> None:
         platform = get_platform()
         self.db_path = db_path
         self._verify_delivery = verify_delivery
         self._immutable = immutable
         self._read_only = read_only or immutable
+        if allow_missing and not self._read_only:
+            raise ValueError("allow_missing requires read_only=True")
+        self._allow_missing = bool(allow_missing)
+        self._schema_verified = False
         if self._read_only:
             create = False
         else:
@@ -772,6 +776,9 @@ class StateStore:
                 os.close(fd)
             except FileExistsError:
                 pass
+        if self._allow_missing:
+            self._db_ready_if_exists()
+            return
         try:
             info = platform.lstat(self.db_path)
         except FileNotFoundError as exc:
@@ -779,10 +786,30 @@ class StateStore:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise StoreError("Unsafe state database path")
         self._init_schema()
+        self._schema_verified = True
+
+    def _db_ready_if_exists(self) -> bool:
+        if self._schema_verified:
+            return True
+        platform = get_platform()
+        try:
+            info = platform.lstat(self.db_path)
+        except FileNotFoundError:
+            return False
+        except UnsafePathError as exc:
+            raise StoreError("Unsafe state database path") from exc
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise StoreError("Unsafe state database path")
+        self._init_schema()
+        self._schema_verified = True
+        return True
 
     def _connect(
         self, *, deadline: float | None = None, busy_timeout_ms: int | None = None,
+        _allow_unverified: bool = False,
     ) -> sqlite3.Connection:
+        if self._allow_missing and not _allow_unverified and not self._db_ready_if_exists():
+            raise StoreError(f"State database is missing: {self.db_path}")
         timeout_ms = SQLITE_BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms
         platform = get_platform()
         use_immutable = False
@@ -908,7 +935,7 @@ class StateStore:
                          (restore_id, project_id))
 
     def _init_schema(self) -> None:
-        conn = self._connect()
+        conn = self._connect(_allow_unverified=True)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
@@ -2337,6 +2364,8 @@ class StateStore:
 
     def get_project_by_path(self, path: Path) -> ProjectRecord | None:
         resolved, identity = self._identify_project(path)
+        if self._allow_missing and not self._db_ready_if_exists():
+            return None
         conn = self._connect()
         try:
             row = self._single_project_alias(self._project_aliases(conn, resolved, identity))
@@ -2485,6 +2514,8 @@ class StateStore:
             return self._row_to_project(row) if row and not self._is_forgotten(row) else None
 
     def list_projects(self) -> list[ProjectRecord]:
+        if self._allow_missing and not self._db_ready_if_exists():
+            return []
         with closing(self._connect()) as conn:
             return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
                     if not self._is_forgotten(row)]
@@ -4589,6 +4620,8 @@ class StateStore:
 
     def is_pid_in_active_worker_tree(self, pids: list[int]) -> bool:
         """Return True if any PID/PGID in `pids` matches an active running WORKER attempt."""
+        if self._allow_missing and not self._db_ready_if_exists():
+            return False
         clean = sorted({int(p) for p in pids if isinstance(p, int) and p > 0})
         if not clean:
             return False

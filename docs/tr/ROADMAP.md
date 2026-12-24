@@ -43,6 +43,7 @@
 - v0.8.0, paneldeki işleri, proje bağlamını ve teslimat incelemesini yeniden düzenledi. Telegram Mini App durum ve kota izleme sunar. v0.8.1–v0.8.2 sürümlerinde çok projeli MCP’de açık proje seçimi, `oksoko integrate --audit` ve `--apply` seçenekleri ve `oksoko rebind` ile dizin kimliği kurtarma (ENV1) eklendi.
 - v0.8.3, sahip sürecin sonlanma tanısını (`HANDOVER-07`) ve profil bazında CLI ile yardımcı araç uyumluluk denetimlerini (`Q08`) ekledi. v0.8.4, eşzamanlı veritabanı kayıtları sırasında yönetilen çalışan denetimini düzeltti, Claude kota tanısını genişletti ve MCP geri almayı Oksoko kaydıyla sınırladı (PR #32). Ayrıca `--skip-blocked` seçeneğini ekledi, bellek çakışmalarının saklanmasına sınır getirdi (`DB2`) ve Linux ile macOS’ta panel yeniden kurulduğunda durum yollarını korudu.
 - v0.8.5, [yapay zekâ destekli kurulumu](../../AI_INSTALL.md#türkçe) ve İngilizce ile Türkçe belgeleri yeniledi.
+- v0.8.6 ile salt okunur çok projeli MCP ilk proje kaydedilmeden çalışabilir. Yapay zekâ destekli kurulum adımları netleştirildi.
 
 Sürüm ayrıntıları için [değişiklik günlüğüne](CHANGELOG.md) bakın.
 

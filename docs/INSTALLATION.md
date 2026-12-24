@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-Oksoko v0.8.5 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v085) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
+Oksoko v0.8.6 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v086) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -288,14 +288,14 @@ verify discovery after applying changes.
 
 ## Upgrade and rollback (schema migrations)
 
-| Starting release | Main SQLite schema | First writable open in v0.8.5 |
+| Starting release | Main SQLite schema | First writable open in v0.8.6 |
 |---|---|---|
 | v0.1.0 | schema 1 | Migrates to schema 9 |
 | v0.2.0 and v0.3.0 | schema 2 | Migrates to schema 9 |
 | v0.3.1 | schema 5 | Migrates to schema 9 |
 | v0.7.5 | schema 7 | Migrates to schema 9 |
 | v0.7.6 | schema 8 | Migrates to schema 9 |
-| v0.7.7–v0.8.5 | schema 9 | Keeps schema 9 |
+| v0.7.7–v0.8.6 | schema 9 | Keeps schema 9 |
 
 1. **Back up.** Let active jobs settle and stop the Panel, bot, queue runners,
    and MCP and ACP sessions. Use the old `oksoko paths` to locate the
@@ -304,7 +304,7 @@ verify discovery after applying changes.
    and retained deliveries. Use consistent SQLite backups, such as the
    SQLite backup API or a copy of each stopped database with its sidecars.
 2. **Install and verify.** Install from a separate reviewed checkout or
-   package and confirm that `oksoko --version` reports `0.8.5`. After the
+   package and confirm that `oksoko --version` reports `0.8.6`. After the
    first writable open, check database integrity, project and task counts,
    recent history, and retained deliveries. Verify service health after
    restarting and before resuming work.

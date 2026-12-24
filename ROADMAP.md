@@ -41,6 +41,7 @@
 - v0.8.0 reorganized Panel jobs, project context, and delivery review alongside Telegram Mini App status and quota monitoring. v0.8.1–v0.8.2 added explicit multi-project MCP selection, `oksoko integrate --audit` and `--apply`, and directory-identity recovery with `oksoko rebind` (ENV1).
 - v0.8.3 added owner termination diagnostics (`HANDOVER-07`) and profile-scoped CLI and helper compatibility checks (`Q08`). v0.8.4 fixed managed-worker checks during concurrent database commits, expanded Claude quota diagnostics, and limited MCP rollback to the Oksoko entry (PR #32). It also added `--skip-blocked`, bounded memory conflict retention (`DB2`), and preserved panel state overrides on Linux and macOS reinstalls.
 - v0.8.5 refreshed [AI-assisted installation](AI_INSTALL.md) and overhauled the English and Turkish documentation.
+- v0.8.6 supports read-only multi-project MCP before the first project is registered and clarifies AI-assisted setup.
 
 See the [changelog](CHANGELOG.md) for release details.
 

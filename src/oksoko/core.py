@@ -514,16 +514,26 @@ class OksokoEngine:
         read_only: bool = False,
         immutable: bool = False,
         state_client: str | None = None,
+        allow_missing_db: bool = False,
     ) -> None:
         state_client = state_client or ("MCP" if require_existing else "Oksoko")
+        allow_missing_db = bool(allow_missing_db and read_only and require_existing)
         read_only = read_only or immutable
         require_existing = require_existing or read_only
         self.paths = paths or resolve_paths()
         lifetime = ExitStack()
         with lifetime:
             if require_existing:
-                missing = [root.path for root in preflight(self.paths) if root.classification == "absent"]
-                if not self.paths.db_file.is_file() or missing:
+                roots = preflight(self.paths)
+                missing = [root.path for root in roots if root.classification == "absent"]
+                if allow_missing_db:
+                    unowned = [root.path for root in roots if root.classification != "owned"]
+                    if unowned:
+                        paths = ", ".join(str(path) for path in (*unowned, self.paths.db_file))
+                        raise StoreError(
+                            f"{state_client} requires existing state at {paths}. Check OKSOKO_HOME and XDG directories."
+                        )
+                elif not self.paths.db_file.is_file() or missing:
                     paths = ", ".join(str(path) for path in (*missing, self.paths.db_file))
                     raise StoreError(
                         f"{state_client} requires existing state at {paths}. Check OKSOKO_HOME and XDG directories."
@@ -540,7 +550,8 @@ class OksokoEngine:
                 self._config_stamp = None
             self._loaded_config = self.config
             self.store = StateStore(self.paths.db_file, verify_delivery=self._verify_checkpoint_delivery,
-                                    create=not require_existing, read_only=read_only, immutable=immutable)
+                                    create=not require_existing, read_only=read_only, immutable=immutable,
+                                    allow_missing=allow_missing_db)
             weakref.finalize(self, lifetime.pop_all().close)
         self.registry = registry or default_registry(
             disabled_names=set(config.disabled_adapters) if config else None,
