@@ -12,10 +12,10 @@ Oksoko Core, kişisel bir yapay zekâ işletim platformu için **aynı girdiye a
 
 ## 2. Katmanlı mimari
 
-Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yerleşik yönetilen sağlayıcılardır. Uygun her sağlayıcı yönetici veya çalışan ajan olabilir. Kabul ve kota kontrollerinden geçerek görevi bir diğerinden devralabilir. Açıkça seçilen, “emin değilse engelle” (fail-closed) kuralını uygulayan bağdaştırıcılar (`opencode`, `grok`) ve geri döngü adresi kullanan `local-*` / Ollama bağdaştırıcıları, varsayılan olarak ücretli hizmete geçmeden yürütme seçeneklerini genişletir. MCP varsayılan olarak projeye bağlı salt okunur araçlar sunar.
+Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yerleşik yönetilen sağlayıcılardır. Uygun her sağlayıcı yönetici veya çalışan ajan olabilir. Kabul ve kota kontrollerinden geçerek görevi bir diğerinden devralabilir. Açıkça seçilen, “emin değilse engelle” (fail-closed) kuralını uygulayan bağdaştırıcılar (`opencode`, `grok`) ve geri döngü adresi kullanan `local-*` / Ollama bağdaştırıcıları, varsayılan olarak ücretli hizmete geçmeden yürütme seçeneklerini genişletir. Tek bir salt okunur MCP bağlantısı birden fazla kayıtlı projeye hizmet verebilir. Her istekte proje açıkça seçilir. Görev göndermek için ayrıca izin gerekir. [Bağdaştırıcı tablosu](ADAPTERS.md)
 
 ```text
- Yerel CLI'ler   Oksoko CLI   Yerel web arayüzü (Basit/Uzman)   Telegram botu ve Mini App   [İsteğe bağlı: Hermes]
+ Yerel CLI'ler   Oksoko CLI   Yerel web arayüzü (Basit/Uzman)   Telegram botu ve Mini App   [Öneri: Hermes]
        \            |                         |                              |                    /
         +---------- Ortak arayüz katmanı (Yerel MCP / ACP / Eşzamanlılık denetimi) --------------+
                                           |
@@ -33,7 +33,7 @@ Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yer
                          /                                           \
       Evrensel AgentAdapter SDK (v1.0)                    Araç bağlayıcısı SDK (v1.0)
            ("Görevi kim yapar?")                       ("Hangi dış araçlar çalışabilir?")
-   Claude | Codex | Agy | OpenCode | Yerel             GitHub | Web Research | Telegram | MCP
+   Claude | Codex | Agy | Grok | OpenCode | Yerel             GitHub | GitLab | Web Research | API
 ```
 
 ## 2.1 Uzun vadede genişletilebilirliği sağlayan mimari sınırlar
@@ -53,10 +53,10 @@ Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yer
 
 ## 3. Yönetilen oturumlar ve yerel CLI oturumları
 
-Yönetilen kodlama CLI'leri (`claude`, `codex`), harici bir düzenleme aracının zaten çalışan etkileşimli TUI oturumuna araya girerek müdahale etmesi veya oturumu dondurması için desteklenen bir API sunmaz. Oksoko bu sınırı açıkça belirtir:
+Yönetilen kodlama CLI'leri (`claude`, `codex`, `agy`), harici bir düzenleme aracının zaten çalışan etkileşimli TUI oturumuna araya girerek müdahale etmesi veya oturumu dondurması için desteklenen bir API sunmaz. Oksoko bu sınırı açıkça belirtir:
 
-- **Yönetilen oturum (`oksoko run --agent <provider> ...`):** Oksoko alt süreç grubunun sahibidir. Sınırlı günlükleri akışla iletir, kota, kimlik doğrulama ve ağ hatalarını sınıflandırır, zaman aşımını uygular. Sayaçla korunan kullanım hakkını devretmeden önce süreci durdurur. Otomatik başka ajana geçişi (failover) ve denetim noktasından kurtarmayı güvenceye alır.
-- **Yerel CLI entegrasyonu (`oksoko mcp-serve`):** Etkileşimli yerel CLI oturumları, proje bağlamını (`devam.md`) okumak, oturum kaydetmek, denetim noktalarını yazmak ve sınırlı `WORKER` alt görevleri vermek için yerel MCP sunucusu olarak Oksoko'ya bağlanır. Oksoko, `oksoko run` dışında yönetilmeyen TUI oturumlarını bir turun ortasında sınıra ulaştıklarında zorla durduramaz. Denetim noktaları, `oksoko resume` veya başka bir CLI ile kaldığı yerden devam etmeyi sağlar.
+- **Yönetilen oturum (`oksoko run --agent <provider> ...`):** Oksoko alt süreç grubunun sahibidir. Sınırlı günlükleri akışla iletir, kota, kimlik doğrulama ve ağ hatalarını sınıflandırır, zaman aşımını uygular. Sayaçla korunan kullanım hakkını devretmeden önce süreci durdurur. Denetim noktasından kurtarmayı ve uygun bir profile otomatik geçişi destekler.
+- **Yerel CLI entegrasyonu (`oksoko mcp-serve`):** Etkileşimli yerel CLI oturumları, proje bağlamını (`devam.md`) okumak, görev gönderimi etkinse sınırlı `WORKER` alt görevleri vermek için yerel MCP sunucusu olarak Oksoko'ya bağlanır. Oksoko, `oksoko run` dışında yönetilmeyen TUI oturumlarını bir turun ortasında sınıra ulaştıklarında zorla durduramaz. Denetim noktaları, `oksoko resume` veya başka bir CLI ile kaldığı yerden devam etmeyi sağlar.
 
 ## 4. Esas alınan durum ve insan eliyle tutulan bellek
 

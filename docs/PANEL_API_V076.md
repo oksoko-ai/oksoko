@@ -1,6 +1,8 @@
 # Panel API: project-bound v0.7.6 routes
 
-These JSON routes give the local panel the v0.7.6 quota history, two-round council evidence and decisions, campaign state and `verify-readonly` receipt summaries. They reuse the existing engine, council, campaign and quota reporting code. They add no new storage and no UI.
+> **Status.** These project-bound JSON routes were introduced in v0.7.6 and remain active in v0.8.x. In v0.8.4, the separate `GET /api/update` endpoint gained a read-only, counts-only `client_integrations` summary.
+
+These JSON routes give the local panel quota history, two-round council evidence and decisions, campaign state and `verify-readonly` receipt summaries. They reuse the existing engine, council, campaign and quota reporting code. They add no new storage and no UI.
 
 ## Common rules
 

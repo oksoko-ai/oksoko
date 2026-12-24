@@ -550,7 +550,9 @@ When reporting a run, separate requested, planned and reported profile, model an
 
 During setup and upgrades, run `oksoko integrate --audit` to check Skill and MCP compatibility in default locations and registered profiles. Always specify the approved profiles and mode. Omitting them selects all discovered profiles and defaults to `multi_project_workflows`, which requires authorization for owner-bound workflows. Choose `skill_only` to leave MCP untouched.
 
-For example, preview a read-only connection for the default Codex profile with `oksoko integrate --apply --profiles codex --mode multi_project_readonly`. Review the affected files and blockers. After approval, run `oksoko integrate --apply --confirm --profiles codex --mode multi_project_readonly`. Save the returned `backup_id` when files change. Reconnect the client, repeat the audit and verify tool discovery and project status.
+For example, preview a read-only connection for the default Codex profile with `oksoko integrate --apply --profiles codex --mode multi_project_readonly`. Review the affected files and blockers. After approval, run `oksoko integrate --apply --confirm --profiles codex --mode multi_project_readonly`. Save the returned `backup_id` when files change. Restart the affected client or open a fresh client session, then repeat the audit and verify tool discovery and project status.
+
+The default apply is fail-closed. When a blocker prevents the apply, the plan reports `blocked_profiles` and `eligible_profiles`. If both lists contain profiles, the `hint` shows how to select the eligible profiles explicitly or use `--skip-blocked`. Since v0.8.4, `oksoko integrate --apply --skip-blocked` skips an entire profile when any of its files is blocked, so its Skill and MCP files are left together as they were. Preview with the approved profiles and mode, then add `--confirm` to apply the eligible changes. The opt-in plan reports `skipped_profiles` and `skipped_changes`. A blocked shared `owner_key` still prevents the apply.
 
 Preview a restore with `oksoko integrate --rollback <id>` using that backup ID. After approval, run `oksoko integrate --rollback <id> --confirm`. If a client saved its own settings in the same MCP file after the update, only the Oksoko entry is restored (`restore_entry` in the preview) and the client's changes stay. If the Oksoko entry, a Skill or the owner key changed, the rollback stops. Review the differences.
 
@@ -615,7 +617,7 @@ managed providers, because those adapters check project customization paths.
 | Client | Personal destination |
 |---|---|
 | Claude Code | `~/.claude/skills/oksoko/` · [Claude Code skills](https://code.claude.com/docs/en/skills) |
-| Codex | `~/.agents/skills/oksoko/` · [Codex skill locations](https://learn.chatgpt.com/docs/build-skills) |
+| Codex | `~/.codex/skills/oksoko/` (Panel default, discovered by Codex 0.179.0) or `~/.agents/skills/oksoko/` · [Codex skill locations](https://learn.chatgpt.com/docs/build-skills) |
 | Antigravity | `~/.gemini/config/skills/oksoko/` · [Antigravity skills](https://antigravity.google/docs/skills) |
 
 In a new session, ask the client to use the Oksoko skill for setup or managed

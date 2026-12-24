@@ -38,11 +38,16 @@
 - Bağdaştırıcı kataloğu, SDK uyumluluk kitleri, kapsamı belirlenmiş bağlayıcılar ve medyadan içerik çıkarma, platform ve kabul sınırları çerçevesinde kullanılabilir.
 - Panelde kota devir kartları, Yapılan kontroller bölümü ve teslimat incelemesi, çalışan ajan raporları, bellekte arama ve çakışma incelemesi, kayıtlı filolar ve yama karşılaştırması bulunur. Çevrimdışı tanıtım ve salt okunur, hazır oturumlu Codex pilotu da kullanılabilir.
 - v0.7.6 kampanya devri, sınırlı kurtarma, konsül iddia takibi, kota kırılımları ve Linux üzerinde yalıtılmış OpenCode 2.5.1 işçileri ekledi.
-- v0.7.5 konsül operatör çözümü, SQLite çekişme yeniden denemeleri, yönetilen sarmalayıcı sahibi `HOME` çözümü, esnek Claude durum satırı kota ayrıştırması ve pasif `rate_limit_event` pilotu, TD-07 bilgilendirme kota sinyalleri ile yerleşik OpenCode canlı ücretsiz model yönlendirmesi, sabitleme ve panel durumunu ekledi.
+- v0.7.7, SQLite şema 9’u ve disk üzerindeki dosyaları koruyarak proje kayıtlarını arşivleyen `oksoko forget` komutunu ekledi. v0.7.8, yerel Apple Silicon OpenCode desteğini genişletti ve Codex haftalık kotasının hangi koltuğa ait olduğunu belirleyen denetimleri iyileştirdi. v0.7.9, adlandırılmış profillerin oluşturulmasını, doğrulanmasını, kaldırılmasını ve kuyruktaki işlerle bağını güçlendirdi.
+- v0.7.10, Claude abonelik tanısını ve sınırlı bir elle kapasite kontrolünü ekledi. v0.7.11–v0.7.12 genel konsül yeter sayısı, ikinci tur kaynak kanıtı ve operatör onaylı kurtarma denetimlerini güçlendirdi.
+- v0.8.0, paneldeki işleri, proje bağlamını ve teslimat incelemesini yeniden düzenledi. Telegram Mini App durum ve kota izleme sunar. v0.8.1–v0.8.2 sürümlerinde çok projeli MCP’de açık proje seçimi, `oksoko integrate --audit` ve `--apply` seçenekleri ve `oksoko rebind` ile dizin kimliği kurtarma (ENV1) eklendi.
+- v0.8.3, sahip sürecin sonlanma tanısını (`HANDOVER-07`) ve profil bazında CLI ile yardımcı araç uyumluluk denetimlerini (`Q08`) ekledi. v0.8.4, eşzamanlı veritabanı kayıtları sırasında yönetilen çalışan denetimini düzeltti, Claude kota tanısını genişletti ve MCP geri almayı Oksoko kaydıyla sınırladı (PR #32). Ayrıca `--skip-blocked` seçeneğini ekledi, bellek çakışmalarının saklanmasına sınır getirdi (`DB2`) ve Linux ile macOS’ta panel yeniden kurulduğunda durum yollarını korudu.
+- v0.8.5, [yapay zekâ destekli kurulumu](../../AI_INSTALL.md#türkçe) ve İngilizce ile Türkçe belgeleri yeniledi.
 
 Sürüm ayrıntıları için [değişiklik günlüğüne](CHANGELOG.md) bakın.
 
 ## v1.0 sürüm kararı
 
 - Kullanılabilirlik, paketleme, veri denetimleri, kurtarma ve güvenlik doğrulamasını tamamlayın. Korumalı alan (sandbox) ve topluluk eklentisi desteğini [sürüm kontrol listesine](docs/RELEASE_V1_CHECKLIST.md) göre değerlendirin.
+- Açık bir `Source files:` sözleşmesi olan konsüller için farklı sağlayıcı ailelerini kapsayan K01 sıkı kaynak kanıtını v1.0.0’da tamamlayın.
 - Bağımsız teknik doğrulamayı ve canlı doğrulamayı bir arada tamamlayın. v1.0 kararından önce bulguları ve platformlara ilişkin kanıtları inceleyin.

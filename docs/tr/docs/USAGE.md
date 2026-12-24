@@ -18,7 +18,11 @@ Kayıtlı projede gerçek `tsk-…` kimliğini veya ilk isteğin tekrarsızlık 
 
 Büyük raporlar dondurulup dizin ve içerik özetiyle parçalara ayrılır. İncelemeci kendisine verilen parçayı değerlendirmelidir. Eksik değerlendirme, değişen girdi veya belirsiz başlatma elle inceleme gerektirebilir. İtirazlar ve görüş değişiklikleri inceleme kayıtlarıdır. Önerilen düzeltmeye dahil etmek için kaynağa bağlı geçerli bir başkan kararı gerekir. Dizin kimliği değişirse özgün yolu doğrulayıp beklenen klasörü geri getirin veya incelenmiş yeni kopyayı ayrı kaydedin. Global tanılama kaydı yeniden bağlamaz.
 
-Varsayılan `oksoko council retry ID` komutu yeniden denenmeye uygun başarısız veya atlanmış üyeleri ve ikinci turda planlanmış işleri ele alır. Bekletilen üyenin eksik değerlendirmesini `round_members` ve `round_2_parts` alanlarında bulun. Özgün çalışma kopyası değişmediyse `oksoko council retry ID --retry-held MEMBER --part PART_ID` yalnızca seçilen uygun değerlendirmeyi ister. `--part` verilmezse üyenin bekleyen parçaları da kapsama girer. Teslimi belirsiz parçanın önce doğrulanması gerekir. Üye tekrarları kota tüketebilir ve önceki sentezi geçersiz kılabilir. Başkan sentezi için ayrı, yetkilendirilmiş bir adım gerekir.
+Varsayılan `oksoko council retry ID` komutu yeniden denenmeye uygun başarısız veya atlanmış üyeleri ve ikinci turda planlanmış işleri ele alır. Bekletilen üyenin eksik değerlendirmesini `round_members` ve `round_2_parts` alanlarında bulun. Özgün çalışma kopyası değişmediyse `oksoko council retry ID --retry-held MEMBER --part PART_ID` yalnızca seçilen uygun değerlendirmeyi ister. `--part` verilmezse üyenin bekleyen parçaları da kapsama girer. Teslimi doğrulanmamış parçanın kayıtları yeniden denemeden önce uzlaştırılmalıdır. Üye tekrarları kota tüketebilir ve önceki sentezi geçersiz kılabilir. Aynı çalışmada en fazla bir yeni salt okunur başkan görevi göndermek için `oksoko council retry ID --resume-chair` ile ayrı yetki verin. Üye veya parça tekrarına verilen yetki bu adımı kapsamaz. Devam adımı önce kayıtlı makbuzları uzlaştırır. Tüm üye değerlendirmelerinin tamamlanmış olması, kayıtlı başkan kaydı ve seçimi, çalışma kopyasıyla sentez girdisinin değişmemiş olması ve güncel iş kabulü gerekir. Başlatılmış olabilecek ancak makbuzu doğrulanamayan görev inceleme bekler. Sonucu `chair_continuation` alanında inceleyin. Bu adımda yazar ve denetçi görevi başlatılmaz.
+
+### Kaynak inceleme kanıtı
+
+İnceleme Git’te izlenen kaynakları gerektiriyorsa operatörün görev açıklamasına `Source files: src/example.py, docs/guide.md` gibi bir satır ekleyin. Temiz bir çalışma kopyasının sabitlenmiş commit’inde, projeye göreli yollarla en fazla 24 farklı normal dosyayı tek bir bildirimde belirtin. Her dosyanın boyutu 1–65.536 bayt olmalıdır. Etiketin ve iki nokta işaretinin çevresinde boşluk ve sekme kullanılabilir. Biçimi hatalı, yinelenen veya boş bildirimler iş gönderilmeden önce durdurulur. Seçilen her incelemeci kaynak okuma makbuzlarını desteklemelidir. Aksi hâlde hiçbir üye başlamadan ekip beklemeye alınır. Okuma kanıtı, boyut sınırına uyan dosyanın tamamını gösteren, tamamlanmış bir `cat -- PATH` araç olayı ile bu yolu bir gözleme bağlayan bir `SOURCE_REVIEW` JSON satırından oluşur. Yalnızca `type`, `path` ve `observation` anahtarlarını kullanın. Sayımları veya diğer ayrıntıları `observation` metnine ekleyin. Oksoko içeriği sabitlenmiş Git blob’uyla karşılaştırır ve projeyi, görevi, denemeyi ve kapsamı kaydeder. Süreç geçerli biçimde sonlansa bile eksik araç kanıtı `source_review` alanında görünür. Rapor saklanır. Yalnızca metin içeren görev açıklamalarında dosya okumak gerekmez.
 
 ### Çözülmemiş konsül bulgularını kapatma
 
@@ -41,7 +45,17 @@ Konsülün çalışması bittikten sonra teslim edilmiş ve ele alınmış her b
 {"type":"CHANGED","sources":["r1-1","r1-3"],"rationale":"runner.py yarış koşulu doğrulandı; başlangıç önceliğimi P2'den P1'e yükseltiyorum."}
 ```
 
-Dondurulmuş 1. tur raporu parçalı teslim edildiğinde, istemdeki tam `part` ve `sha256` değerlerini koruyup kendi gerekçenizle `ROUND_2_EVALUATION` JSON satırını ekleyin. Parçalanmamış 2. tur paketlerinde eski `DISSENT r1-2: açıklama` ve `CHANGED r1-2: açıklama` satırları da desteklenmeye devam eder.
+Yeni bir sürüm 7 planında tek bir `ROUND_2_EVALUATION` JSON satırı döndürün. Verilen `part` değerini, kaynaklardan aynen alıntı yapan `evidence` eşlemesini ve aynı kaynak kimliklerini anahtar olarak kullanan `assessments` eşlemesini ekleyin. Oksoko kayıtlı paketi ve görev gönderimiyle bağını doğrular. İncelemecinin SHA-256 özetini kopyalaması gerekmez.
+
+```json
+{"type":"ROUND_2_EVALUATION","part":"all","evidence":{"r1-1":"The panel shows three buttons."},"assessments":{"r1-1":{"status":"no_findings","criterion":"Control count","observation":"three buttons","reason":"The count matches the brief."},"r1-2":{"status":"unresolved","missing":"The required setup acceptance specification."}}}
+```
+
+`findings` değerlendirmesinde `location` (kaynaktaki metin), `observation` ve `finding` alanlarını verin. `no_findings` değerlendirmesinde `criterion`, `observation` ve `reason` alanlarını verin. Gözlemi, ilgili kaynağın doğrulanmış kanıt alıntısından olduğu gibi kopyalayın. Seçilen bölüm yalnızca boşluk karakterlerinden oluşuyorsa alıntının tamamını kullanın. Gerekçeyi veya bulguyu ayrı açıklayın. Yalnızca cümle sonundaki noktalama işareti değişen bir gözlem metni ayrı bir dayanak sağlamaz. Yapısal denetimler hangi metnin alıntılandığını belirler. Açıklamanın doğruluğu ayrıca incelenmelidir. Gereken kanıtı belirtmek için `unresolved` durumuyla birlikte `missing` alanını kullanın. Alıntı elde edilemiyorsa atlanabilir. Alıntı 12–320 karakter olmalıdır. Kaynak daha kısaysa tamamını alın. Diğer kaynaklar alıntılanan metnin tamamını içermediği sürece alıntı o kaynaklarda bulunmamalıdır. Bir kaynak için verilmiş kabul, başka bir kaynağın değerlendirmesi eksik, geçersiz veya çözümsüz olsa da görünür. Tüm zorunlu kaynaklar kabul edilene kadar paket eksik kalır.
+
+Sürüm 7 yeniden deneme isteği, hedef ve korunan kaynak kimliklerini `ROUND_2_RETRY` başlığında belirtir. Hedefleri değerlendirin. Açıkça düzeltmediğiniz veya geri çekmediğiniz korunan değerlendirmeleri yinelemeyin. Oksoko makbuzları yeniden doğrular, hedef listesini tekrar deneme görevine bağlar ve isteğin tamamının bayt sınırını denetler. Dondurulmuş paketin ve düzeltme isteğinin özet değerleri ayrıdır. Biçimi hatalı veya eksik değerlendirme, önceden geçerli olan kapsamı görünür bırakır ve `last_source_assessments` alanında ayrıca kaydedilir. Değerlendirmeyi ya da alıntıyı değiştiren, değerlendirmeyi geri çeken veya geçersiz kılan açık bir değiştirme isteği, ilgili kaynağı sahibin incelemesi gereken bir çakışmaya dönüştürür. Özgün ve yeni makbuzlar erişilebilir kalır. Üye tekrarına verilen yetki başkan görevi göndermeyi kapsamaz.
+
+Dondurulmuş v1–v6 istemleri ve kabul edilmiş makbuzlar özgün biçim kurallarını kullanır. Parçalanmamış 2. tur paketlerinde eski `DISSENT r1-2: açıklama` ve `CHANGED r1-2: açıklama` satırları da desteklenir.
 
 ### Bağımsız denetimler için izole salt-okunur doğrulama (`TD-02`)
 
@@ -273,6 +287,158 @@ Terminalde salt okunur anlık görüntü için `oksoko tui --once`, panel için 
 
 Elle devirden sonraki otomatik gönderim güncel kota politikasını kullanır. İşi belirli bir uygun sağlayıcıya göndermek istiyorsanız `oksoko run --agent <provider>` ile seçin.
 
+### Çevrimdışı demo ve gerçek sağlayıcı çağrıları
+
+`oksoko try`, geçici bir Git çalışma alanı ve geçici Oksoko durum dizininde sahte sağlayıcılarla (`demo-primary`, `demo-backup`, `demo-director`) **çevrimdışı bir benzetim** çalıştırır. Ağ çağrısı yapmaz, gerçek sağlayıcıların iş kabulünü veya ücretlendirmesini denetlemez ve çıkışta geçici çalışma alanını siler. `oksoko try --apply` örnek yamayı yalnızca bu çalışma kopyasına uygular. Başarılı bir demo, Git ve Oksoko’nun yerel işleyişini doğrular. Gerçek bir sağlayıcı CLI’ında oturum açıldığını veya o sağlayıcıya iş gönderilebildiğini kanıtlamaz.
+
+### Devrin kaydettiği, ilettiği ve açtığı bilgiler
+
+| Aşama | Dahil edilen bilgiler | Sınırlar |
+|---|---|---|
+| **Kaydedilen kontrol noktası (SQLite)** | `checkpoint_id`, `summary`, `next_step`, `completed_items`, `pending_items`, `decisions`, `test_evidence`, `failed_attempts`, `open_issues`. Başarı üzerine otomatik kaydedilen kontrol noktaları, sahibin `decision` kayıtlarını referans kimliğiyle bağlar veya `"No rationale recorded"` kaydını ekler. | Ham ajan yanıtları kalıcı belleğe kopyalanmaz. |
+| **Devralan yöneticinin istemine iletilenler** | İlgili proje, görev ve denemenin kontrol noktası, kaynağını belirten kontrol noktası kimliğiyle iletilir. Her alanın ayrı bir boyut sınırı vardır. Kalan alan insan notlarına ayrılır ve `summary` yinelenmez. Elle çalıştırılan `oksoko handover`, daha kapsamlı bir çalışma kontrol noktasını gölgelemez. | Kısaltılan bölümler açıkça işaretlenir. İlgisiz görevler, başka projeler ve bilerek silinmiş bellek dahil edilmez. |
+| **MCP `oksoko_read_memory`** | Bağlı projenin belleğini kısaltmadan gösterir. Geliştirme çalışma alanları için birleştirilmiş `devam_md` ve `sha256`, diğer çalışma alanları için yapılandırılmış `checkpoint` sözlüğü ve boş `devam_md` döner. | Varsayılan olarak salt okunurdur. Yazma yetkili `oksoko_checkpoint`, isteğe bağlı `failed_attempts` ve `open_issues` alanlarını kabul eder. Ajanın bildirdiği `test_evidence` alanını kabul etmez. |
+
+### Çok projeli kampanya devri
+
+`oksoko campaign`, ortak çalışma belgesini, koordinatörün süreli yetkisini ve
+yalnızca sonuna kayıt eklenen günlüğü Oksoko’nun yerel durumunda tutar. Önce
+projeleri kaydedin ve tam proje kimliklerini kullanın. Çalışma belgesi her
+kayıtlı dizinin kimliğini sabitler ve ilgili projenin tam Git temel SHA’sını
+ve dalını kaydeder. Git referanslarını operatör verir, Oksoko biçimlerini
+doğrular. Kampanya işlemleri Git durumunu değiştirmez.
+
+Aşağıdaki yapıda UTF-8 kodlu bir JSON çalışma belgesi kaydedin. Örnek
+kimlikleri, profilleri ve Git referanslarını kendi değerlerinizle değiştirin.
+
+```json
+{
+  "goal": "Prepare the compatible application and documentation release",
+  "scope": "Coordinate and review the two projects",
+  "acceptance": ["Run the focused offline tests", "Record the independent audit"],
+  "authority": {
+    "coordinators": ["codex", "claude"],
+    "max_scope": "read_only",
+    "allow_quota_takeover": false
+  },
+  "projects": [
+    {"project_id": "app-0123456789ab", "base_sha": "1111111111111111111111111111111111111111", "branch": "development"},
+    {"project_id": "docs-0123456789ab", "base_sha": "2222222222222222222222222222222222222222", "branch": "development"}
+  ]
+}
+```
+
+Kampanya oluşturulurken her proje belirtilen profillere izin vermelidir. Mevcut
+ve devralacak profillerin her biri yazma işleminden önce güncel proje
+ayarlarına göre denetlenir. Varsayılan `max_scope` değeri `read_only` olup
+kampanyaya bağlanabilecek mevcut görevleri sınırlar. Kampanya sahipliği
+yalnızca kampanya kayıtlarına erişim sağlar. İşler için Oksoko’nun mevcut
+görev kabul kuralları ve proje süreli yetkileri geçerlidir.
+
+CLI, operatörün kullandığı güvenilir yerel arayüzdür. Kampanya çıktısı
+koordinatör kimliklerini ve yetki sıra numaralarını (`fence`) gösterir.
+Sahibin yazma işlemleri, geçerli yetki sahibine ait özel kanıt dosyasını da
+gerektirir. Kanıt dosyalarını çalışma kopyalarının dışında, özel bir dizinde
+tutun ve her yeni yetki sahibine ayrı dosya verin. POSIX üzerinde CLI, dosyaları
+geçerli kullanıcıya ait ve grup ya da diğer kullanıcıların erişemediği bir
+dizinde `0600` izinleriyle oluşturur. Dosya yolunu `--holder-file` ile verin.
+CLI durum veritabanına yalnızca özet değeri yazar ve kanıtı çıktıda göstermez.
+Yönetilen işçiler kampanya denetim komutlarını kullanamaz.
+
+```bash
+mkdir -m 700 "$HOME/.campaign-holders"
+holder_a="$HOME/.campaign-holders/release-a"
+holder_b="$HOME/.campaign-holders/release-b"
+oksoko campaign create release --charter charter.json --owner director-a --profile codex \
+  --holder-file "$holder_a"
+oksoko campaign show release
+oksoko campaign renew release --owner director-a --fence 1 --holder-file "$holder_a"
+oksoko campaign checkpoint release --owner director-a --fence 1 \
+  --holder-file "$holder_a" \
+  --kind worker --project-id app-0123456789ab --task-id "$task_id" --summary 'Review already assigned'
+oksoko campaign checkpoint release --owner director-a --fence 1 --holder-file "$holder_a" \
+  --kind test --project-id app-0123456789ab --summary 'Focused offline tests passed'
+oksoko campaign reconcile release --owner director-a --fence 1 --holder-file "$holder_a"
+```
+
+Karar gerekçelerini, test sonuçlarını ve denetim bulgularını kaydetmek için
+sırasıyla `decision`, `test` ve `audit` kontrol noktalarını kullanın.
+`candidate` kontrol noktası `--project-id` ve `--candidate-sha` gerektirir.
+Aynı çalışma belgesi sürümünün ilgili test veya denetim kayıtlarına başvurmak
+için `--evidence SEQUENCE` seçeneğini yineleyin. Aday, incelemeye sunulan bir
+öneridir. Günlüğü sayfalar hâlinde okumak için `show --after SEQUENCE`
+kullanın. Genel `--project PATH` seçeneği verildiğinde seçilen proje kaydı
+kampanyaya dahil olmalıdır.
+
+`reconcile`, açıkça bir `worker` kontrol noktasıyla bağlanan görevleri
+inceler. Görev durumunu, işçi raporlarının referanslarını, başlatma ve
+tamamlanma işaretlerini ve doğrulanmış çıkış makbuzunun üst verilerini
+kaydeder. Tamamlanma, SQLite’ta doğrulanmış görev durumuna bağlıdır. Tek başına
+kuyruk dosyasındaki makbuz yalnızca sürecin çıkışını kanıtlar. Eksik, eşleşmeyen
+veya göreve bağlanmamış makbuzlar tanılama sonuçlarında görünür. Çalıştırma
+durumunu incelemek ve işleme almak için mevcut görev komutlarını kullanın.
+
+Elle devirde, devralacak kişi önce özel kanıt dosyasını oluşturur.
+`successor_proof_digest` değerini güvenilir bir kanaldan yetki sahibine
+iletir ve devir için dosyayı saklar. Yetki sahibi devralacak kişinin tam
+kimliğini, profilini ve özet değerini aday gösterir. Dönen günlük `sequence`
+değerini devir teklifi olarak kullanın. Teklifin süresi mevcut yetkiyle
+birlikte dolar. Yeni bir aday gösterilmesi, teklifin geri çekilmesi veya
+çalışma belgesinin değiştirilmesi de teklifi geçersiz kılar. Devralanın
+kanıtına bağlama özelliği eklenmeden önce oluşturulan teklifleri yenileyin.
+
+```bash
+oksoko campaign prepare-holder --holder-file "$holder_b"
+oksoko campaign nominate release --owner director-a --fence 1 \
+  --holder-file "$holder_a" --successor-proof-digest "$digest" \
+  --target director-b --profile claude --mode manual --reason 'Shift handover' --confirm
+oksoko campaign check-takeover release --owner director-a --fence 1 \
+  --target director-b --profile claude --mode manual --offer "$offer"
+oksoko campaign takeover release --owner director-a --fence 1 \
+  --holder-file "$holder_b" \
+  --target director-b --profile claude --mode manual --offer "$offer" --reason 'Accepted' --confirm
+```
+
+Kota nedeniyle devir için aynı adımları `--mode quota` ile izleyin. Bu kip,
+çalışma belgesinde açık izin, kampanya genelinde kota nedeniyle otomatik
+geçişin açık olması, hedef kaydın etkin olması ve her iki güncel profile
+bağlı yeni kota ölçümleri gerektirir. Kaynak profil kota baskısı altında
+olmalı, ayrı bir hesap ve kanonik kota havuzu kullanan hedef profilin
+kapasitesi ise her projenin eşiğini aşmalıdır. Claude ölçümleri sağlayıcı
+hesabını doğrulanmış bir hesap kimliğiyle tanımlamalıdır. Durum satırında
+bildirilen kota tükenmesi, ilgili dönem sıfırlanana veya kanıtın süresi dolana
+kadar geçerlidir. Dosya tabanlı adlandırılmış profillerde önbellekteki
+ölçümler kimlik doğrulama kök dizininin kimliğini taşımadığından genel
+yapılandırmayı değiştirdikten sonra ölçümleri yenileyin. Oksoko dosya
+tabanlı kayıtları ve kota politikasını aynı güncel yapılandırma anlık
+görüntüsünden alır ve devir işlemi sırasında önbellekteki kanıtlarla yeniden
+denetler. Kaldırılan profil hemen uygunsuz sayılır.
+
+`check-takeover`, kanıt dosyası gerektirmeden uygunluğu önizler. Başarılı
+bir devir, hazırlanmış kanıtı doğrular, yetki sıra numarasını artırır, yeni
+sahibi bağlar ve görev durumlarını karşılaştıran denetimin kanıtını aynı
+işlemde kaydeder. Kuyruk dosyası okunurken görev kanıtı değişirse güncel
+kanıtı almak için yeniden deneyin.
+
+Bir çökmeden sonra son kaydedilen sahibi ve sıra numarasını `show` ile
+öğrenin. Süreli yetki sona erdiğinde operatör bu değerler ve izin verilen bir
+devralan profiliyle `--mode recovery` seçeneğini denetleyip onaylayabilir.
+Kurtarma aynı koordinatör kimliğini yeniden kullanabilir ve teklif gerektirmez.
+Yetki varsayılan olarak 15 dakika sürer ve süresi dolmadan yenilenebilir.
+Kurtarma bekleyen teklifi temizler. Eski kanıt dosyası kaybolmuşsa veya
+kampanya sahip kanıtı özelliğinden önce oluşturulmuşsa süre dolduktan sonra
+kurtarma yapın. `create`, `prepare-holder` ve `takeover --mode recovery`
+komutlarının her biri yeni bir kanıt dosyası yolu gerektirir. Elle veya kota
+nedeniyle devirde önceden hazırlanmış dosya kullanılır. Komut dosyayı
+oluşturduktan sonra başarısız olursa kullanılmayan dosyayı silmeden veya yeni
+bir yolla tekrar denemeden önce `show` ile sahipliği doğrulayın. Sonraki
+yazma işlemlerinde yeni sıra numarasını ve sahip dosyasını kullanın.
+
+`revise --charter FILE --confirm`, çalışma belgesinin yeni sürümünü günlüğe
+ekler ve mevcut sahibin sıra numarasını artırır. Yeni sürümde projelerin
+sabitlenmiş değerleri korunur ve yetki daraltılabilir. Projeleri başka
+değerlere sabitlemek veya yetkiyi genişletmek için ayrı kampanya başlatın.
+
 ### Proje için Guardian
 
 Geçerli kayıtlı projede yerel gözetimi `oksoko config --guardian on` ile açın, `oksoko config --guardian off` ile kapatın. Okunabilir bir rapor için `oksoko guardian check`, yapılandırılmış bulgular için `oksoko guardian check --json` çalıştırın. Başka bir kayıt seçmek için genel `--project /path/to/project` seçeneğini kullanın.
@@ -285,6 +451,28 @@ oksoko --project /path/to/project mcp-serve --read-only
 oksoko integrate --dry-run       # Uyumlu bir istemci için projeye bağlı, salt okunur MCP kaydını önizleyin
 ```
 
+Yardımlı kurulum için hangi istemcilerin ve projelerin kullanılacağını asistana bildirin. Asistan denetimleri çalıştırabilir ve önerilen değişiklikleri sohbet içinde açıklayabilir.
+
+Birden çok kayıtlı proje için kaydı `oksoko integrate --dry-run --multi-project` ile önizleyin. İstemci varsayılan olarak `oksoko mcp-serve --multi-project` komutunu salt okunur kipte başlatır. Hedef belirsizse `oksoko_projects` aracını çağırın ve kullanıcıdan projenin kanonik yolunu seçmesini isteyin. Kota ve iz kaydı sorguları dahil her proje işleminde bu yolu `project_path` olarak verin. Projeyi haber vermeden değiştirmeyin. Başka projeye ait bir görevin iz kaydı alınamaz. Bu kip yalnızca sahibe bağlı ortak iş akışlarıyla genişletilebilir. Doğrudan yazma seçenekleri ve tek işçiye görev gönderme bu kipte kullanılamaz.
+
+Bir çalıştırmayı raporlarken istenen, planlanan ve bildirilen profil, model ve efor düzeyini ayrı ayrı belirtin. Ölçülen kotayı ve ölçüm zamanını, varsa kaydedilen devri ve son sonucu ekleyin. Eksik bilgileri bilinmiyor olarak işaretleyin.
+
+### İstemci entegrasyonlarını güncelleme veya geri yükleme
+
+Kurulum ve yükseltme sırasında varsayılan konumlardaki ve kayıtlı profillerdeki beceri ve MCP uyumluluğunu `oksoko integrate --audit` ile denetleyin. Onaylı profilleri ve kipi her zaman belirtin. Bu seçenekleri vermezseniz Oksoko keşfedilen tüm profilleri seçer ve sahibe bağlı iş akışları için yetki gerektiren `multi_project_workflows` kipini kullanır. Yalnızca beceri dosyalarını güncellemek için `skill_only` kipini seçin.
+
+Örneğin varsayılan Codex profili için salt okunur bağlantıyı `oksoko integrate --apply --profiles codex --mode multi_project_readonly` ile önizleyin. Etkilenen dosyaları ve engelleri inceleyin. Onaydan sonra `oksoko integrate --apply --confirm --profiles codex --mode multi_project_readonly` çalıştırın. Dosyalar değiştiğinde dönen `backup_id` değerini saklayın. Etkilenen istemciyi yeniden başlatın veya yeni bir istemci oturumu açın. Ardından denetimi yineleyip araç keşfini ve proje durumunu doğrulayın.
+
+Varsayılan davranış, bir engel varsa uygulamanın tamamını durdurur (fail-closed). Bu durumda plan `blocked_profiles` ve `eligible_profiles` alanlarını gösterir. İki listede de profil varsa `hint`, uygun profilleri açıkça nasıl seçeceğinizi veya `--skip-blocked` seçeneğini nasıl kullanacağınızı gösterir. v0.8.4’ten beri `oksoko integrate --apply --skip-blocked`, herhangi bir dosyası engellenen profili bütünüyle atlar. Böylece o profilin beceri ve MCP dosyalarına dokunulmaz. Onaylı profiller ve kiple önizleyin, ardından uygun değişiklikleri uygulamak için `--confirm` ekleyin. Bu seçenekle plan `skipped_profiles` ve `skipped_changes` alanlarını gösterir. Ortak `owner_key` dosyası engelliyse uygulama yine durur.
+
+Yedek kimliğini kullanarak geri yüklemeyi `oksoko integrate --rollback <id>` ile önizleyin. Onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. Güncellemeden sonra istemci aynı MCP dosyasına kendi ayarlarını kaydettiyse yalnızca Oksoko kaydı geri yüklenir (önizlemede `restore_entry`). İstemcinin değişiklikleri korunur. Oksoko kaydı, beceri dosyası veya sahip anahtarı değiştiyse geri yükleme durur. Farkları inceleyin.
+
+### Değiştirilen proje dizinini kurtarma (ENV1)
+
+Kayıtlı yoldaki çalışma kopyası değiştirildiyse salt okunur önizleme için `oksoko --project /path/to/project rebind` çalıştırın. Proje kimliğini, yolu, eski ve yeni dizin kimliklerini ve geçmiş kayıtlarının sayılarını doğrulayın. Önce engelleri giderin. Yalnızca `can_rebind` değeri doğruysa ve kullanıcı yeni dizinin bu projeye ait olduğunu onaylarsa `oksoko --project /path/to/project rebind --confirm` çalıştırın. Kimlik değişikliği ve denetim olayı aynı işlemde kaydedilir. Proje kimliği, görevler, kontrol noktaları ve commit edilmemiş değişiklikler korunur. `ok` sonucunu doğrulamak için önizlemeyi yineleyin.
+
+### Dış yönetici önizlemesi
+
 External Director destekleyen bir sürümde operatör, Claude Code, Codex veya Antigravity oturumundan açıkça seçilen bir çalışana yapılan bağlantıyı önizleyebilir. Oksoko’nun çalıştığı makinede sağlayıcının resmî oturum açma yöntemini kullanın. Adlandırılmış profiller `oksoko agents profile-add` ile kaydedilebilir. Çalıştırmaya izin vermeden önce profili ve projenin izin listesini doğrulayın.
 
 ```bash
@@ -295,7 +483,7 @@ oksoko --project /path/to/registered/project integrate --dry-run \
 
 Deneme çalıştırması, yapılandırmayı kurmadan istemci ayarlarını gösterir. Operatöre ait özel anahtar dosyası proje dışında tutulur ve 64 küçük harfli onaltılık karakter içerir. İş akışı araçlarını önizlemek için sahip anahtarıyla `--external-workflows` kullanın. Standart deneme çalıştırması projeye ait salt okunur MCP araçlarını sunar.
 
-Harici çalışan ön denetimi, önbelleğe alınmış sürüm üst verilerini `update` altında verir. Bu erişimin etkinleştirildiği bir çalışan veya ortak iş akışı bağlantısı, `oksoko_update_check` aracını boş argüman nesnesiyle çağırarak verileri açıkça yenileyebilir. Her iki sonuçta da `status`, `current_version`, `latest_version`, `release_url` ve `apply_supported` bulunur. İş için yer ayırmadan veya işi göndermeden önce başlatan ajanın güncelleme yöntemini izleyin. [Oksoko becerisi](../skills/oksoko/SKILL.tr.md#i̇şi-iletmeden-önce-güncellemeleri-kontrol-etme)
+Harici çalışan ön denetimi, önbelleğe alınmış sürüm üst verilerini `update` altında verir. Bu erişimin etkinleştirildiği bir çalışan veya ortak iş akışı bağlantısı, `oksoko_update_check` aracını boş argüman nesnesiyle çağırarak verileri açıkça yenileyebilir. Her iki sonuçta da `status`, `current_version`, `latest_version`, `release_url` ve `apply_supported` bulunur. İş için yer ayırmadan veya işi göndermeden önce başlatan ajanın güncelleme yöntemini izleyin. [Oksoko becerisi](../skills/oksoko/SKILL.tr.md#güncelleme-kontrolü-işi-iletmeden-önce)
 
 Bağlı projeden bir `task_id` ile `oksoko_trace` çağırarak gizli bilgileri maskelenmiş uçuş kaydı zaman çizelgesini okuyun. Yerel panel, aynı çizelgeyi panelin bearer belirteciyle `GET /api/projects/<project_id>/tasks/<task_id>/trace` adresinde sunar. Telegram Mini App’in `GET /api/state` yanıtındaki `jobs_with_task_ids`, gösterilen işler arasında bir Oksoko görevine bağlı olanların sayısıdır. Biten işlerde maskelenmiş yanıt da bulunur.
 
@@ -310,7 +498,7 @@ Elle kurulum için [Oksoko beceri dizinini](../../../skills/oksoko) işi başlat
 | İstemci | Kişisel hedef dizin |
 |---|---|
 | Claude Code | `~/.claude/skills/oksoko/` · [Claude Code becerileri](https://code.claude.com/docs/en/skills) |
-| Codex | `~/.agents/skills/oksoko/` · [Codex beceri konumları](https://learn.chatgpt.com/docs/build-skills) |
+| Codex | `~/.codex/skills/oksoko/` (Panelin varsayılanı, Codex 0.179.0 tarafından keşfedilir) veya `~/.agents/skills/oksoko/` · [Codex beceri konumları](https://learn.chatgpt.com/docs/build-skills) |
 | Antigravity | `~/.gemini/config/skills/oksoko/` · [Antigravity becerileri](https://antigravity.google/docs/skills) |
 
 Yeni bir oturumda istemciden kurulum veya yönetilen görev devri için Oksoko becerisini kullanmasını isteyin. MCP bağlantısı projenin onaylı kapsamını ve çalışan profilini kullanabilir. Operatör sağlayıcının kendi istemcisinde oturum açmayı tamamlar.
@@ -340,10 +528,14 @@ Kayıtlı bir projede salt okunur inceleme başlatın. Onayınıza sunulacak bir
 ```bash
 oksoko council run "Yeniden denemelerde aynı kaydın iki kez yazılıp yazılmadığını inceleyin"
 oksoko council run "Çift yazma hatalarını inceleyip düzeltin" --project /projenizin/yolu \
-  --members claude,codex,agy --chair claude --auditor codex --fix --timeout 600 --json
-oksoko council status ID --project /projenizin/yolu
+  --members claude@sonnet:high,codex@default:highest,agy --chair claude --auditor codex --fix --timeout 600 --json
+oksoko council run "Yeniden deneme davranışını inceleyin" --members codex@default:highest,claude@sonnet:high --rounds 2
+oksoko council status ID --project /projenizin/yolu --json
 oksoko council show ID --project /projenizin/yolu
+oksoko council retry ID --project /projenizin/yolu
 ```
+
+`--members`, `--chair` ve `--auditor` için `profile`, `profile@model` veya `profile@model:effort` biçimini kullanın. `:highest` desteklenen en yüksek eforu ister. Açıkça belirtilen efor düzeyi desteklenmiyorsa iş başlatılmaz. Çalıştırmaya özel seçimler kalıcı genel ayarları ve profil ayarlarını değiştirmez. `council status ID --json`, istenen, planlanan, gönderilen ve çalışma sırasında doğrulanan model ve efor değerlerini (doğrulanamayanlar için `UNKNOWN`), tekilleştirilmiş kota havuzlarını, kaynak kimliğiyle izlenen bulguları (`finding_tracking`, `missing_findings`, `unresolved_loss`) ve hata kodlarını (`spawn_error`, `timeout`, `nonzero_exit`, `eligibility_denied`, `parse_error`, `missing_report`, `truncated_output`, `quota_wait`, `cancelled`) kaydeder. Uygun başarısız veya atlanmış incelemecileri yeniden denemek ve planlı ikinci tur işlerini sürdürmek için `oksoko council retry ID` kullanın. Tamamlanmış raporlar korunur. Rapor kümesindeki değişiklik önceki sentezi geçersiz kılabilir. `oksoko council retry ID --retry-held <member>`, bekletilen üyenin ikinci turdaki güvenli salt okunur eksik değerlendirmelerini yinelemek için operatörün açık iznidir. Bu seçenek verilmezse `held` koruması sürer. `oksoko quota history` yerel geçmişten en fazla 10.000 satır okur ve projenin son 100 denemesini gösterir. Bir profilin neden atlandığını veya başarısız olduğunu anlamak için `oksoko council status ID --json`, `oksoko route explain --json`, `oksoko agents inspect NAME --json`, `oksoko logs --limit 30` ve `oksoko trace TASK_ID --json` komutlarını birlikte kullanın.
 
 Varsayılan olarak, otomatik yönlendirmeye uygun ve güncel kotası ayrılmış payın üzerinde olan tüm proje ajanları incelemeye katılır. İncelemecileri `--members` ile adlandırabilirsiniz. Açık seçim gerektiren ajanları da bu listeye ekleyebilirsiniz. Her ajan projenin izin listesi, kota, ücretlendirme ve sağlayıcı denetimlerinden geçer. Her görevi atandığı ajan yürütür. Özet, atlanan ajanları ve gerekçelerini gösterir. Bulguların birleştirilmesi için ayrı ajan ailelerinden ve ayrı kota havuzlarından en az iki rapor gerekir. İncelemecilerden biri başkan olabilir. `--chair` belirtmezseniz raporları birleştirebilen ilk incelemeci, bulguları önem dereceleriyle birlikte numaralandırır.
 
@@ -507,3 +699,11 @@ Köprü UTF-8 kodlu JSON-RPC 2.0 iletilerini her satıra bir ileti gelecek şeki
 4. Geçerli işi iptal etmek için `sessionId` içeren bir `session/cancel` bildirimi gönderin. Size ait belirli bir işi iptal etmek için `jobId` ekleyin. Son durumu `session/status` ile doğrulayın. Oksoko iptali tamamladığında iptal edilen istem `stopReason: "cancelled"` ile döner.
 
 Varsayılan olarak sahiplik tek ACP oturumu boyunca geçerlidir. Bu oturumda aynı JSON-RPC istek kimliğini yeniden kullanın veya istemde sabit bir `_meta.idempotencyKey` verin. Aynı kimliği farklı metinle kullanmak reddedilir. Yeniden bağlanmak için sunucunun iki başlatılışında da `--owner-key-file /absolute/path/outside/the/project` verin. Sahibine ait özel bir dosyada rastgele 32 baytlık bir anahtarı 64 küçük harfli onaltılık karakter olarak saklayın. Yeni bir ACP oturumu oluşturun ve durum sorgulama veya iptal için önceki `jobId` değerini geçin. İstemi oturumlar arasında tekrar göndermek için aynı açık yinelenmezlik anahtarını, profili ve metni kullanın. Yerel gözetmen, onaylanmış bir işi ACP bağlantısı kapandıktan sonra da bitirebilir.
+
+## Linux’ta OpenCode 2.5.1 işçileri
+
+Oksoko modelleri listelemeden önce CLI’ın tam sürümünü ve çalıştırma seçeneklerini denetler. OpenCode 1.19.6, `run --pure` kullanır. 2.5.1 için sistemin Bubblewrap paketini kurun ve ayrıcalıksız kullanıcı ad alanlarını etkinleştirin. CLI özel bir sunucuyu desteklemeli ve ana makine yerel dinleme soketlerine izin vermelidir. Yalıtımı doğrulanmamış diğer sürümler, desteklenmeyen sistemler ve başarısız katalog denetimleri iş gönderimini engeller.
+
+Her 2.5.1 katalog sorgusu ve işçi, Bubblewrap içinde kendi `--standalone` sunucusunu başlatır. Sunucu geçici bir ev dizini ve sistemin çalışma zamanı dosyalarını görür. Hesap ve proje yapılandırmaları devralınmaz. Yalıtılmış çalışma kopyasını (worktree) yalnızca işçi `/work` altında görür. Çalışma kopyası yoksa burada görev dizini görünür. Alt dizinlere ait görevler ilgili alt dizinde başlar. Salt okunur görevler plan ajanını kullanır ve dizin salt okunur bağlanır. Yazma için yalıtılmış bir çalışma kopyası gerekir. İşçi, geri döngü dahil ana makinenin ağını paylaşır. Yerel hizmetlerde kimlik doğrulamayı zorunlu tutun. Güvenilmeyen görevler için ayrı bir makine veya giden ağ trafiği denetlenen bir sanal makine kullanın. Yalnızca kullanıcının ev dizinine kurulan araçlar ve görev dizini dışındaki Git üst verileri erişilemez.
+
+Yalnızca listelenen `opencode/*-free` modelleri kullanılabilir. Katalog denetiminin başarılı olması kalan kotayı göstermez. Sağlayıcı sınırı görevi yine durdurabilir.

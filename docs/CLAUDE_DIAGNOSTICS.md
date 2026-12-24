@@ -52,10 +52,12 @@ preflight and task dispatch never make a model request.
 and it never changes routing. Its events are not bound to a verified account or seat and a
 registration identity, and the stored observation and the router do not carry that binding in this
 version. Recording them could attribute a reading or a rejection to the wrong account after an account
-switch or a recreated profile. Automatic routing and persistence therefore stay as in v0.7.9: ordinary
+switch or a recreated profile. Automatic routing and persistence therefore remain unchanged: ordinary
 Claude dispatch with unknown quota is still allowed, and a real rejection is still recorded only by a
 normal task or the status line. `quota_recorded` is always `false` and `evidence_scope` is
 `report_only`.
+
+Since v0.8.4, managed Claude runs recognize Opus, Sonnet, Fable, usage credit, monthly and organization limits as quota rejections, including notices ending with a hint or `progress saved`. They also recognize `api_error_status` 429.
 
 Before launch the command requires an enabled Claude profile with a verified subscription (paid API
 sessions are refused) and no stored Oksoko quota hold on the profile, its account or its pool. That hold

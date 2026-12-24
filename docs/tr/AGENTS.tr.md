@@ -8,7 +8,7 @@ Bu depo, kendi sunucunuzda barındırabileceğiniz, sağlayıcıdan bağımsız 
 
 - **Dil:** Kaynak kodu, CLI çıktıları, testler, commit iletileri ve teknik belgeler **İngilizce** yazılır.
 - **Çekirdeğin bağımsızlığı:** `src/oksoko/` içine hiçbir yapay zekâ sağlayıcısının SDK'sına, ücretli API anahtarına veya üçüncü taraf düzenleme aracına (örneğin Hermes Agent) zorunlu bağımlılık eklemeyin.
-- **Sıfır çalışma zamanı bağımlılığı (v0.1):** `src/oksoko/` yalnızca Python 3.11+ standart kütüphanesiyle çalışabilmelidir.
+- **Sıfır çalışma zamanı bağımlılığı (Çekirdek):** `src/oksoko/` yalnızca Python 3.11+ standart kütüphanesiyle çalışabilmelidir.
 - **Önce güvenlik:**
   - Ajan CLI'lerini veya kullanıcıdan gelen istemleri çalıştırırken asla `shell=True` kullanmayın.
   - Kullanıcının kaydedilmemiş değişiklikler içeren Git çalışma ağacını sessizce değiştirmeyin, değişiklikleri stash'e almayın veya ağacı sıfırlamayın.

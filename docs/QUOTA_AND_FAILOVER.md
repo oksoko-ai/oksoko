@@ -5,7 +5,7 @@ participate in managed failover. Eligibility requires project authorization,
 billing evidence, capacity, a valid lease, and safe replay. Antigravity also
 requires its usage and credit checks and an isolated Git worktree.
 
-## Quota history in v0.7.1
+## Quota history
 
 Run these commands from a registered project. Replace each ID with the one printed by Oksoko. The workflow command uses a local job ID.
 

@@ -2,7 +2,7 @@
 
 ## 1. Product definition and audience
 
-Oksoko is an open-source, self-hosted system for coordinating AI agents.
+Oksoko is an source-available, self-hosted system for coordinating AI agents.
 It supports software projects, general chat, research, and other workspace
 types. The goal is to make setup and everyday work accessible to people
 who are unfamiliar with terminals and provider configuration.
@@ -15,7 +15,7 @@ who are unfamiliar with terminals and provider configuration.
 - **Provider independence.** Managed routing supports eligible Claude Code, Codex, and Antigravity profiles. Other adapters have individual admission requirements. Hermes remains an optional integration proposal. [Adapter matrix](ADAPTERS.md)
 - **Quota-Aware & User-Controlled:** `MAX_QUOTA`, `SMART_ROUTING`, `Quota Reserve`, `Shared Quota Pools`, `Proactive Handover`, and `Automatic Failover` operate across both coding tasks and general conversations without silent paid API fallbacks.
 
-## 3. Architectural Pillars (v0.1 → v1.0)
+## 3. Architectural Pillars
 
 ### A. General Workspace Model
 `Development` repositories are a specialized `WorkspaceType`, not the only one. Supported workspace types include `development`, `general_chat`, `personal_assistant`, `research`, `social_media`, `marketing`, `business`, and `custom`.
@@ -69,7 +69,7 @@ including on devices with missing prerequisites. Authenticated remote access
 is available for self-hosted deployments. [Installation and platform evidence](INSTALLATION.md)
 
 ### G. General-Purpose File & Artifact Management
-Oksoko is not limited to text and source code. Future workspaces will manage general artifacts — **PDF, Word, Excel, images, audio, and video** — with:
+The goal is to extend existing workspace file handling to support a wider range of workflows for general artifacts — **PDF, Word, Excel, images, audio, and video** — with:
 - Workspace-scoped artifact storage, strict upload size limits, path/symlink isolation, and resource caps.
 - Authorized agents invoking optional external tools (e.g., **FFmpeg, Whisper, ImageMagick, Python**) rather than embedding bespoke media/document editors inside Oksoko Core.
 

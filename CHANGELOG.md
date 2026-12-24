@@ -2,6 +2,14 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.5]
+
+- Overhaul `README.md`, `docs/tr/README.md`, and `AI_INSTALL.md` into a deterministic, symmetric EN/TR AI-assisted installation playbook: explicit AI-assistant callout before CLI snippets, Step 0 read-only inspection and default persistent clone directory (`~/oksoko` / `%USERPROFILE%\oksoko`), latest-stable-tag guidance, purpose-to-installer command matrix (`--linux-panel`, `--macos-panel`, `-OpenPanel` / `-InstallServices`), single canonical `oksoko integrate --audit` / `--apply --skip-blocked` / `--confirm` flow, AI-client-only temporary Panel sign-in flow, absolute wrapper path note, and fresh-session restart verification.
+- Align `skills/oksoko/SKILL.md`, its packaged copy, and `docs/tr/skills/oksoko/SKILL.tr.md` (single-language clean Turkish mirror) with `--skip-blocked`, entry-only MCP rollback (`restore_entry`), fresh-session restart guidance, and accurate live UI sign-in button labels (`One-click Sign In ↗` / `Tek Tıkla Oturum Aç ↗`).
+- Bring `docs/tr/docs/USAGE.md`, `docs/tr/docs/INSTALLATION.md`, `docs/tr/KNOWN_LIMITATIONS.md`, `docs/tr/docs/ADAPTERS.md`, `docs/tr/ROADMAP.md`, and `docs/tr/docs/SECURITY.md` to full parity with English docs; consolidate legacy schema-migration sections in `docs/INSTALLATION.md` and version-by-version sections in `KNOWN_LIMITATIONS.md`.
+- Clean stale version qualifiers and broken anchors across active Markdown documentation (`AGENTS.md`, `CONTRIBUTING.md`, `docs/BRAND.md`, `docs/PRODUCT_VISION.md`, `docs/QUOTA_AND_FAILOVER.md`, `docs/RELEASE_V1_CHECKLIST.md`, `docs/CLAUDE_DIAGNOSTICS.md`, `docs/PANEL_API_V076.md`, `docs/ARCHITECTURE.md`, `docs/design/EXTERNAL_DIRECTOR.md`, and Turkish mirrors).
+- Add `tests/test_v085_docs_and_ai_install.py` verifying active Markdown relative links, GitHub-compatible anchors, AI-install playbook completeness, Skill parity, and EN/TR version alignment.
+
 ## [0.8.4]
 
 - Retry the managed worker check when the panel commits at the same moment, instead of refusing the command with `Cannot verify managed worker status`. A database that does not settle within one second is still refused. Fail closed immediately without sleeping if `state.db` is non-regular, aliased (`st_nlink != 1`), or fails `lstat`.
@@ -50,7 +58,7 @@ Notable changes to Oksoko are documented here.
 
 ## [0.7.12]
 
-Maintenance update. Existing v0.7.11 databases retain schema 9. See [v0.7.12 verification scope](KNOWN_LIMITATIONS.md#v0712-verification-scope) for evidence and platform limits.
+Maintenance update. Existing v0.7.11 databases retain schema 9. See [council, provider, and runtime boundaries](KNOWN_LIMITATIONS.md#council-provider-and-runtime-boundaries) for evidence and platform limits.
 
 - Validate declared Round 1 sources and roster receipt support before member dispatch. Bind source reviews to observed reads in the same pinned worker attempt.
 - Anchor Round 2 observations in exact source quotes. Version 7 retries identify open and preserved sources and retain verified coverage through malformed or missing replies. Explicit conflicts require owner review. Existing frozen protocols retain their original interpretation.
@@ -104,7 +112,7 @@ Maintenance release for optional provider coverage and quota accuracy. Upgrades 
 - **Quota and Panel.** Inspect missing measurements, shared pools and breakdowns by project, profile, provider and model. [Project APIs](docs/PANEL_API_V076.md) expose quota history, council decisions, campaign state and verification receipts.
 - **Claude.** The Panel accepts Claude’s `code#state` input and keeps submission errors visible. [Quota diagnostics](docs/CLAUDE_DIAGNOSTICS.md) distinguish refused settings from missing measurements.
 - **OpenCode.** Linux workers can run 2.5.1 with trusted Bubblewrap and a private server. The 1.19.6 path keeps `--pure`. Both require verified isolation and a listed free model for free routing.
-- **Upgrade.** [Back up state before upgrading](docs/INSTALLATION.md#upgrade-from-v075). The first writable open migrates schema 7 to schema 8. Restore the matching backup before rolling back.
+- **Upgrade.** [Back up state before upgrading](docs/INSTALLATION.md#upgrade-and-rollback-schema-migrations). The first writable open migrates schema 7 to schema 8. Restore the matching backup before rolling back.
 
 ## [0.7.5]
 
@@ -412,14 +420,14 @@ A council of agents reviewed Oksoko end to end, and an agent that wrote none of 
 - Added the AI Flight Recorder across CLI, MCP and panel, task rerun previews and replay checks, redacted journal export and pruning, and opt-in local Project Guardian checks.
 - Added digest-verified, subprocess-isolated adapter registration, an approved Tool Connector SDK, and a project-scoped artifact registry. Added a loopback OpenAI-compatible adapter and an HTTPS free-tier path with a default-zero spend ledger.
 - Added MCP cancellation notifications and a project-bound ACP stdio bridge for text prompts, owner-scoped job receipts, duplicate suppression, and cancellation through the managed read-only job lifecycle.
-- Updated package metadata and offline packaging checks. The main SQLite database uses schema 7. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v03x) and the [v1.0 validation gates](docs/RELEASE_V1_CHECKLIST.md).
+- Updated package metadata and offline packaging checks. The main SQLite database uses schema 7. See [upgrade and rollback](docs/INSTALLATION.md#upgrade-and-rollback-schema-migrations) and the [v1.0 validation gates](docs/RELEASE_V1_CHECKLIST.md).
 
 ## [0.3.1]
 
 - Added opt-in local External Director over MCP. Claude Code, Codex, and Antigravity can submit a project-bound read-only job to an approved worker profile and retrieve or cancel its receipt after reconnecting. Request replay retains one authorized launch.
 - Added the `oksoko work` CLI and owner-scoped MCP access to all seven panel workflows. The shared queue preserves permission and quota checks and requires digest approval for Autopilot schedules.
 - Added the reusable Oksoko skill and client configuration previews for Claude Code, Codex, and Antigravity.
-- The main SQLite database migrates from schema 2 to schema 5. Back up existing state before upgrading. Restore the schema-2 backup before reopening it with v0.3.0. See [Installation and Rollback](docs/INSTALLATION.md#upgrade-and-rollback-from-v030).
+- The main SQLite database migrates from schema 2 to schema 5. Back up existing state before upgrading. Restore the schema-2 backup before reopening it with v0.3.0. See [Installation and Rollback](docs/INSTALLATION.md#upgrade-and-rollback-schema-migrations).
 
 ## [0.3.0]
 

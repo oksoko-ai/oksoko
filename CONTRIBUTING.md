@@ -4,7 +4,7 @@ Thank you for your interest in contributing to **Oksoko**!
 
 ## Development Setup
 
-Oksoko v0.1 uses Python 3.11+ standard library with zero runtime dependencies.
+Oksoko Core uses Python 3.11+ standard library with zero runtime dependencies.
 
 ```bash
 git clone https://github.com/oksoko-ai/oksoko.git

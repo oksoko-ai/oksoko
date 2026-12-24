@@ -16,6 +16,8 @@ Claude Code ile çalışırken Codex’ten ikinci bir görüş almak mı istiyor
 
 ## Asistanla kurulum
 
+> **Yapay zekâ asistanları: Bir kullanıcı sizden Oksoko'yu kurmanızı istediyse (örneğin yalnızca bu depo bağlantısını ve “Bunu benim için kur.” mesajını verdiyse), komut çalıştırmadan veya aşağıdaki CLI örneklerine geçmeden önce [AI_INSTALL.md Türkçe kılavuzunu](../../AI_INSTALL.md#türkçe) Adım 0'dan okuyun.**
+
 Depoya erişebilen ve bilgisayarınızda komut çalıştırabilen bir asistana şu iki satırı verin.
 
 ```text
@@ -23,11 +25,17 @@ https://github.com/oksoko-ai/oksoko
 Bunu benim için kur.
 ```
 
+İstediğiniz amaçların birleşimini seçin:
+
+- **Claude Code, Codex veya Antigravity içinde.** [Oksoko Skill’ini](../../skills/oksoko/SKILL.md) hedef istemciye ekleyin. Durum sorgusu, inceleme, yalıtılmış değişiklik ve kurtarma adımlarında asistana yol gösterir.
+- **Web Paneli.** Kurulu sistemi açın veya platform başlatıcısını kullanın. Kurulumda amaçları seçin, yerel keşfi inceleyin ve gerçek iş için hazır bir ajanı bağlayın.
+- **İsteğe bağlı Telegram.** Panel açıldıktan sonra özel eşleştirme için **Ayarlar → Telegram** bölümünü kullanın.
+
 Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku, sistemimi değişiklik yapmadan incele, kurulum yerini, kalıcı dosyaları ve otomatik başlayacak hizmetleri göster.” deyin. Yerel planı bir kez onaylayın. Kişisel girişi kendiniz yapın. Ek yazılım, hesap işlemleri, abonelik beyanı, ücret, MCP ayarı, proje aktarımı ve ilk gerçek görev için ayrı karar verin.
 
 ## Önkoşullar, Resmî Sürümler ve Platformlar
 
-- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. Bu kopya `v0.8.0` panel ve kurulum güncellemesini içerir ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
+- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. v0.8.5; yapay zekâ destekli kurulum kılavuzunu, EN/TR belge uyumunu ve v0.8.4 sertleştirmeleriyle birlikte eski/kırık başvuru temizliğini getirir ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 veya üzeri:** Kurulum ve çalıştırma için gereklidir. Çekirdeğin dış çalışma zamanı bağımlılığı yoktur.
 - **Git:** Temel kurulum ve Git kullanmayan sohbet/araştırma alanları için isteğe bağlıdır; çevrimdışı demo (`oksoko try`), doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı ile teslimat geri yükleme kullanan `development` alanları için gereklidir.
 - **Sağlayıcı CLI’ları ve hesapları:** Çevrimdışı simüle edilmiş demo için gerekmez. Yalnızca gerçek sağlayıcı görevleri için gereklidir (Claude Code, OpenAI Codex, Antigravity `agy` veya isteğe bağlı bağdaştırıcılar; bkz. [Yerleşik bağdaştırıcılar ve yetenekleri](docs/ADAPTERS.md)).
@@ -38,15 +46,17 @@ Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku,
 | **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS kurulumu](docs/INSTALLATION.md#macosta-çift-tıklayarak-kurulum) |
 | **Windows** (`x86_64`) | `Install-Oksoko.cmd` (**Oksoko** Başlat menüsü kısayolu ekler) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Görev Zamanlayıcı (`OksokoPanel`) | [Windows kurulumu](docs/INSTALLATION.md#windowsta-kullanıcıya-özel-kurulum) |
 
-Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md#v078-doğrulama-kapsamı) belgelerine bakın.
+Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform desteği](docs/INSTALLATION.md#gereksinimler-ve-platform-desteği) ve [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md) belgelerine bakın.
 
 ## Paneli terminal açmadan kullanın
 
 1. İncelenmiş arşivi saklayacağınız klasöre çıkarıp tablodaki başlatıcıyı açın. Başlatıcı kullanıcı komutunu kurar ve desteklenen sistemlerde arka plan hizmeti kaydedebilir.
 2. Yerel panelde **Ajanlar ve Kota** bölümüne bakın. Hesap hazırsa yetkili olduğunuz projeyi ve profili seçin. Hesap eksikse sağlayıcının komut satırı aracını kontrol edin, girişi kendiniz yapın ve göreve başlamadan önce hesabı doğrulayın.
-3. Aşağıdaki devir ve konsül örnekleri **CLI** kullanır. Claude Code içinden görev devretmek için isteğe bağlı [yerel MCP bağlantısını](docs/USAGE.md) yapılandırıp sınırlı görev devrine izin verin. Salt okunur MCP tek başına işçi başlatmaz.
+3. **Try demo** ile hesap bağlamadan ve gerçek proje seçmeden çevrimdışı deneme yapın. İstemci kurulumu için **Ayarlar → Entegrasyonlar** bölümünü kullanın; isteğe bağlı [Telegram eşleştirmesi](docs/USAGE.md#9-telegram-botu-isteğe-bağlı) yine **Ayarlar → Telegram** altındadır. Salt okunur MCP tek başına işçi başlatmaz.
 
 Hizmet çalışıyorsa `oksoko web open` paneli açar. Hizmet yoksa bu komut da `oksoko web --open` da ön planda kalabilir. Süreci gözetim altında başlatıp yerel yanıtı süre sınırıyla kontrol edin. Ekransız sunucuda [kurulum kılavuzundaki](docs/INSTALLATION.md) özel eşleştirmeyi kullanın.
+
+İstemci yapılandırmasını denetlemek için `oksoko integrate --audit`, uygulamadan önce önizlemek için `oksoko integrate --apply --profiles <profil> --mode <kip>` kullanın; onayla `--confirm` ekleyin. Adlandırılmış profil hedeflerini ve tek projeli seçenekleri [istemci entegrasyonları ve adlandırılmış profiller](../../docs/INSTALLATION.md#client-integrations-and-named-profiles) bölümünden inceleyin. Dizin değişimini onaylı kurtarma için `oksoko rebind` ile önizleyin.
 
 ## CLI Kurulumu, Çevrimdışı Demo, İlk Gerçek Görev ve Konsül
 

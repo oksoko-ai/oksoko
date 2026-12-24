@@ -10,10 +10,10 @@ Oksoko Core is a **deterministic, provider-independent, work-type-agnostic runti
 
 ## 2. Layered Architecture
 
-Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) are the built-in managed providers. Any eligible provider may be Director or Worker and may take over from another under the admission and quota gates. Explicitly selected fail-closed adapters (`opencode`, `grok`) and loopback `local-*` / Ollama adapters extend execution without altering the zero-paid-fallback default. MCP exposes project-bound read-only tools by default.
+Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) are the built-in managed providers. Any eligible provider may be Director or Worker and may take over from another under the admission and quota gates. Explicitly selected fail-closed adapters (`opencode`, `grok`) and loopback `local-*` / Ollama adapters extend execution without altering the zero-paid-fallback default. One read-only MCP connection can serve multiple registered projects. Each request selects a project explicitly. Dispatch requires separate opt-in. [Adapter matrix](ADAPTERS.md)
 
 ```text
-  Native CLIs   Oksoko CLI   Native Web UI (Simple/Expert)   Telegram Bot & Mini App   [Optional: Hermes]
+  Native CLIs   Oksoko CLI   Native Web UI (Simple/Expert)   Telegram Bot & Mini App   [Proposed: Hermes]
        \            |                         |                              |                    /
         +-------------- Unified Interface Layer (Local MCP / ACP / Concurrency Guard) -----------+
                                           |
@@ -31,7 +31,7 @@ Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) a
                          /                                           \
     Universal AgentAdapter SDK (v1.0)                     Tool Connector SDK (v1.0)
      ("Who performs the task?")                        ("Which external tools can run?")
-   Claude | Codex | Agy | OpenCode | Local             GitHub | Web Research | Telegram | MCP
+   Claude | Codex | Agy | Grok | OpenCode | Local             GitHub | GitLab | Web Research | API
 ```
 
 ## 2.1 Architectural Boundaries for Long-Term Extensibility
@@ -51,10 +51,10 @@ Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) a
 
 ## 3. Managed Sessions vs. Native CLI Sessions
 
-Managed coding CLIs (`claude`, `codex`) do not provide a supported API for an external orchestrator to intercept or freeze an already-running interactive TUI session. Oksoko is explicit about this boundary:
+Managed coding CLIs (`claude`, `codex`, `agy`) do not provide a supported API for an external orchestrator to intercept or freeze an already-running interactive TUI session. Oksoko is explicit about this boundary:
 
-- **Managed Session (`oksoko run --agent <provider> ...`):** Oksoko owns the subprocess group, streams bounded logs, classifies quota/auth/network errors, enforces timeouts, stops the process before transferring the fencing lease, and guarantees automatic failover and checkpoint recovery.
-- **Native CLI Integration (`oksoko mcp-serve`):** Native interactive CLI sessions connect to Oksoko as a local MCP server to read project context (`devam.md`), register sessions, record checkpoints, and delegate bounded `WORKER` subtasks. Unmanaged TUI sessions outside `oksoko run` cannot be forcibly halted by Oksoko if they hit a limit mid-turn; instead, checkpoints allow seamless continuation via `oksoko resume` or another CLI.
+- **Managed Session (`oksoko run --agent <provider> ...`):** Oksoko owns the subprocess group, streams bounded logs, classifies quota/auth/network errors, enforces timeouts, stops the process before transferring the fencing lease, and supports checkpoint recovery and automatic failover to an eligible profile.
+- **Native CLI Integration (`oksoko mcp-serve`):** Native interactive CLI sessions connect to Oksoko as a local MCP server to read project context (`devam.md`), and, when dispatch is enabled, delegate bounded `WORKER` subtasks. Unmanaged TUI sessions outside `oksoko run` cannot be forcibly halted by Oksoko if they hit a limit mid-turn; instead, checkpoints allow seamless continuation via `oksoko resume` or another CLI.
 
 ## 4. Authoritative State vs. Human Memory
 

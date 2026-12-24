@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-The [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) records historical evidence. [Known Limitations](../KNOWN_LIMITATIONS.md#v0710-verification-scope) describes the verification scope for v0.7.10. The v0.8.0–v0.8.4 updates use SQLite schema 9. After upgrading, run `oksoko integrate --audit` to review Skill and MCP compatibility across registered client profiles and apply reversible updates with `oksoko integrate --apply --confirm`. Their verification scope is tracked in [Known Limitations](../KNOWN_LIMITATIONS.md#v0712-verification-scope). Consolidated independent validation is planned after feature development and stabilization.
+Oksoko v0.8.5 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v085) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -49,16 +49,17 @@ your login session and restarts it after a failure. The panel listens on
 `127.0.0.1:8765`. When the user service is unavailable, the launcher serves the
 panel locally. Keep the installer window open if it is serving that panel.
 
-Reinstalling the Linux Panel reuses its saved `OKSOKO_HOME` and XDG path
-overrides when those variables are absent from the installer shell. Use an
-absolute path to replace a saved override. When `OKSOKO_HOME` is pinned, it
-takes precedence over XDG for the Oksoko store. To change `XDG_CONFIG_HOME` for an
-existing service, first uninstall the old registration using its original
-XDG settings. For a custom unit the user manager cannot locate, rerun
-with the original `XDG_CONFIG_HOME`. When the menu falls back to serving the
-Panel in the foreground, it uses the launch environment. To serve a custom
-store without the service, launch `oksoko web --open` with the intended state
-variables.
+Starting with v0.8.4, a foreground fallback install records explicit
+`OKSOKO_HOME` and `XDG_*` state paths in `oksoko.desktop` as
+`# OKSOKO-STATE-ENV=` metadata. Reinstalls reuse saved paths from the launcher
+or the service when the installer shell omits them. On the default panel port,
+`oksoko web open` honors the pinned state environment when the caller shell
+supplies no explicit state path overrides. Use an absolute path to replace a
+saved override. Pinned `OKSOKO_HOME` takes precedence over XDG for the Oksoko store. To change
+`XDG_CONFIG_HOME` for an existing service or `XDG_DATA_HOME` for a pinned
+foreground launcher, first uninstall the old registration using its original
+XDG settings. If the user manager cannot locate a custom unit, rerun the
+installer with the original `XDG_CONFIG_HOME`.
 
 During Setup, you can review additional providers, including whether Oksoko
 found the CLI or only the Antigravity desktop app. You can skip the optional
@@ -72,15 +73,12 @@ client locations.
 | Client | Skill directory | MCP configuration |
 |---|---|---|
 | Claude Code | `~/.claude/skills/oksoko/` | `~/.claude.json` |
-| Codex | `~/.codex/skills/oksoko/` | `~/.codex/config.toml` |
+| Codex | `~/.codex/skills/oksoko/` (Panel and CLI), `~/.agents/skills/oksoko/` (also managed by the CLI) | `~/.codex/config.toml` |
 | Antigravity | `~/.gemini/config/skills/oksoko/` | `~/.gemini/config/mcp_config.json` |
 
 Codex 0.179.0 discovered the Skill in the Panel location. For a named client
 profile, resolve the native profile's actual configuration and Skill
-directories. Run `oksoko --project "$PROJECT" --json integrate --dry-run`
-with the intended Oksoko state, then review the generated read-only MCP entry
-and register it in the selected profile after approval. The CLI emits the
-snippet for you to apply, and its output labels show default locations.
+directories.
 
 ## Double-click install on macOS
 
@@ -101,6 +99,11 @@ administrator privileges. The service keeps the panel running on
 Use `~/.local/bin/oksoko web open` to reopen it. The command starts the LaunchAgent
 if needed and can serve a foreground panel when the service is unavailable.
 
+Reinstalling the LaunchAgent preserves explicit `OKSOKO_HOME` and `XDG_*`
+overrides when the installer shell omits them. On the default panel port,
+`oksoko web open` also honors the pinned LaunchAgent state when the caller
+shell supplies no explicit state path overrides.
+
 In **Agents & Quota**, choose **Install** on a missing Claude Code or Codex card
 to review the Homebrew cask, publisher, and command before confirming. The panel
 links to the provider's installation page when Homebrew is unavailable and for
@@ -114,12 +117,19 @@ cd /path/to/oksoko
 ./scripts/install.sh
 ```
 
-What `install.sh` does (idempotent):
+The base installer can be rerun safely and performs these actions.
+
 - Creates a lightweight wrapper executable at `~/.local/bin/oksoko` pointing to `src/oksoko` and pinning the absolute Python 3.11+ interpreter.
 - Creates OS-appropriate directories via `PlatformAdapter` (XDG on Linux, `~/Library/Application Support/oksoko` & `~/Library/Logs/oksoko` on macOS) with `0700` permissions for directories created by Oksoko. Existing directory permissions are preserved.
-- Does **not** modify `~/.claude`, `~/.codex`, `~/.gemini`, systemd/launchd services, Tailscale, or any other project.
+- Leaves client configuration, login services, Tailscale, and other projects untouched.
 
-Verify installation:
+Use `./scripts/install.sh --linux-panel` on Linux to add the applications menu
+launcher and register the systemd user service when available. Use
+`./scripts/install.sh --macos-panel` on macOS to register and start the login
+LaunchAgent. The double-click launchers use these flags and open the panel.
+
+Verify the installation.
+
 ```bash
 oksoko --version
 oksoko paths
@@ -242,61 +252,68 @@ before using apply and reconnect before handing over the pending job.
 
 ## Non-Invasive Native CLI MCP Integration
 
-Inspect the exact configuration snippet without modifying any CLI files:
+Inspect a project-bound read-only MCP entry before registering it in the
+selected native profile. The output labels show the default locations.
+
 ```bash
-oksoko integrate --dry-run
+oksoko --project "$PROJECT" --json integrate --dry-run
 ```
 
-## Upgrade from v0.7.5
+On install or upgrade, audit the Skill and MCP entries for default and
+registered profiles. Preview the changes with `--apply` before confirming.
 
-Stop services and let active tasks finish. Back up the roots listed by `oksoko paths`,
-including consistent SQLite backups of state and memory. Keep the previous release.
-The first writable open migrates schema 7 to schema 9 for campaign records.
-Check database integrity, project and task counts, and service health before resuming work.
-To roll back, stop services, preserve the upgraded state separately, restore the
-matching schema 7 backup and reinstall v0.7.5. Older builds reject schema 9.
+```bash
+oksoko integrate --audit
+oksoko integrate --apply
+oksoko integrate --apply --confirm
+```
 
-## Upgrade and rollback from v0.3.x
+Use `--profiles` to select clients and `--mode` to choose `skill_only`,
+`multi_project_readonly`, or `multi_project_workflows`. Defaults select all
+discovered profiles and enable the owner-bound workflow mode. The default
+apply behavior is fail-closed if a selected file is blocked. To proceed
+with eligible profiles, preview `oksoko integrate --apply --skip-blocked`
+and confirm with `oksoko integrate --apply --skip-blocked --confirm`. This
+skips all updates for a profile with a blocked Skill or MCP file. A blocked
+`owner_key` is never skipped. Keep the backup ID to preview
+`oksoko integrate --rollback <id>` and confirm with
+`oksoko integrate --rollback <id> --confirm`. Reconnect the client and
+verify discovery after applying changes.
 
-1. Stop panel, bot, queue, MCP and ACP processes and let managed jobs settle.
-   Use `oksoko paths` to locate the configuration, data, and state roots.
-   Make a consistent backup of the main SQLite database and keep the panel
-   history, private memory, and retained deliveries with the backup. Keep the
-   exact prior source or package available.
-2. Install v0.7.8 from a separate, reviewed checkout or package. Confirm
-   `oksoko --version` reports `0.7.8`. The first writable state open migrates
-   the main database from schema 2 (v0.3.0), schema 5 (v0.3.1), schema 7 (v0.7.5), or schema 8 (v0.7.6) to schema 9.
-   Verify the registered projects, recent tasks, and retained deliveries before
-   restarting services.
-3. For rollback, stop v0.7.8 and retain a separate copy of its state. Restore
-   the pre-upgrade snapshot to the original state roots, preserving the root
-   directories and their ownership markers. Reinstall the exact v0.3.x version
-   and verify its version, project status, and task history. The older version
-   needs the matching pre-upgrade state because it refuses schema 9.
+<a name="upgrade-from-v075"></a>
+<a name="upgrade-and-rollback-from-v03x"></a>
+<a name="upgrade-and-rollback-from-v030"></a>
+<a name="upgrade-and-rollback-from-v020"></a>
+<a name="upgrade-and-rollback-from-v010"></a>
 
-## Upgrade and rollback from v0.3.0
+## Upgrade and rollback (schema migrations)
 
-Stop Oksoko services, queue runners, and MCP processes. Use `oksoko paths` to locate the configuration, data, and state roots. Back up those roots, the panel history, and retained deliveries. Use a consistent SQLite backup for the main database and keep the exact v0.3.0 installation available.
+| Starting release | Main SQLite schema | First writable open in v0.8.5 |
+|---|---|---|
+| v0.1.0 | schema 1 | Migrates to schema 9 |
+| v0.2.0 and v0.3.0 | schema 2 | Migrates to schema 9 |
+| v0.3.1 | schema 5 | Migrates to schema 9 |
+| v0.7.5 | schema 7 | Migrates to schema 9 |
+| v0.7.6 | schema 8 | Migrates to schema 9 |
+| v0.7.7–v0.8.5 | schema 9 | Keeps schema 9 |
 
-Install v0.3.1 from a separate checkout. It migrates the main database from schema 2 to schema 5. Confirm the version and inspect your projects and recent tasks before resuming work. The local migration rehearsal preserved a registered project and two completed synthetic tasks across the upgrade and rollback.
-
-To roll back, stop v0.3.1, retain its state separately, and restore the v0.3.0 backup in the original state roots. Reinstall v0.3.0 and check the project and task records. v0.3.0 detects schema 5 and refuses to open it, so the backup restore is part of the rollback.
-
-## Upgrade and rollback from v0.2.0
-
-Stop the running Oksoko services. Back up the existing configuration, data, and state roots, including retained deliverables. Use a consistent SQLite backup for the main database. Keep the exact v0.2.0 installation available.
-
-Install v0.3.0 from a separate checkout or wheel and check `oksoko --version`. Confirm that your projects, recent tasks, and retained deliverables are still available. The main database uses schema 2 in both versions. The v0.3 panel stores its conversation and job history separately.
-
-To roll back, stop v0.3.0 and save its state separately before restoring the pre-upgrade backup to the original paths. Reinstall v0.2.0 and confirm the restored project state. Restoring the earlier backup also restores the earlier view of the data.
-
-## Upgrade and Rollback from v0.1.0
-
-Stop the bot, managed sessions, and local MCP servers before upgrading or restoring state. Use `oksoko paths` to locate the configuration, data, and state roots. Back up those roots, including retained deliverables, and keep the exact v0.1.0 checkout available. Take a consistent SQLite backup of `state.db` with the SQLite backup API, or copy the database and any sidecars together while Oksoko is stopped.
-
-Install v0.2.0 from a separate, reviewed checkout. It upgrades the main database from schema 1 to schema 2. Confirm `oksoko --version` and check that existing projects, tasks, and deliverables are listed.
-
-To roll back, stop v0.2.0 and save its state in a separate backup so that work created after the upgrade remains available for later review. Restore the pre-upgrade backup at the original paths, keeping the original state roots in place because their ownership markers bind to the directory identities. Restore the database as a consistent snapshot. Reinstall from the exact v0.1.0 checkout and verify the version and a registered project's status. v0.1.0 refuses the schema 2 database, so reinstalling the wrapper alone cannot roll back the migration.
+1. **Back up.** Let active jobs settle and stop the Panel, bot, queue runners,
+   and MCP and ACP sessions. Use the old `oksoko paths` to locate the
+   configuration, data, and state roots. Keep the exact prior source or
+   package. Back up the roots, including panel history, private memory,
+   and retained deliveries. Use consistent SQLite backups, such as the
+   SQLite backup API or a copy of each stopped database with its sidecars.
+2. **Install and verify.** Install from a separate reviewed checkout or
+   package and confirm that `oksoko --version` reports `0.8.5`. After the
+   first writable open, check database integrity, project and task counts,
+   recent history, and retained deliveries. Verify service health after
+   restarting and before resuming work.
+3. **Roll back.** Stop the newer processes and save their state separately
+   for later review. Restore the matching pre-upgrade snapshot to the
+   original roots, keeping the root directories and ownership markers in
+   place. Reinstall the exact prior release and verify its version, project
+   status, and task history. Earlier releases can refuse a newer schema, so
+   restoring the wrapper alone cannot undo a migration.
 
 ## Uninstall
 

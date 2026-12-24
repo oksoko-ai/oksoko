@@ -36,7 +36,11 @@
 - The adapter catalog, SDK compliance kits, scoped connectors, and media extraction are available with platform and admission limits.
 - The Panel includes quota handoff cards, Proof and delivery review, worker reports, memory search and conflict review, saved fleets, and patch comparison. The offline demo and read-only warm Codex pilot are also available.
 - v0.7.6 added campaign handover, bounded recovery, council claim tracking, quota breakdowns and isolated Linux OpenCode 2.5.1 workers.
-- v0.7.5 added council operator resolution, SQLite contention retries, managed-wrapper owner `HOME` resolution, flexible Claude status-line quota parsing with a passive `rate_limit_event` pilot, TD-07 advisory quota signals, and built-in OpenCode live free-model routing, pinning, and panel status.
+- v0.7.7 introduced SQLite schema 9 and `oksoko forget` for archiving project registrations while keeping files on disk. v0.7.8 expanded native Apple Silicon OpenCode support and refined Codex weekly quota attribution. v0.7.9 hardened named-profile creation, verification, removal, and queued-job bindings.
+- v0.7.10 added Claude subscription diagnostics and a bounded manual capacity check. v0.7.11–v0.7.12 strengthened general council quorum, Round 2 source evidence, and operator-authorized recovery.
+- v0.8.0 reorganized Panel jobs, project context, and delivery review alongside Telegram Mini App status and quota monitoring. v0.8.1–v0.8.2 added explicit multi-project MCP selection, `oksoko integrate --audit` and `--apply`, and directory-identity recovery with `oksoko rebind` (ENV1).
+- v0.8.3 added owner termination diagnostics (`HANDOVER-07`) and profile-scoped CLI and helper compatibility checks (`Q08`). v0.8.4 fixed managed-worker checks during concurrent database commits, expanded Claude quota diagnostics, and limited MCP rollback to the Oksoko entry (PR #32). It also added `--skip-blocked`, bounded memory conflict retention (`DB2`), and preserved panel state overrides on Linux and macOS reinstalls.
+- v0.8.5 refreshed [AI-assisted installation](AI_INSTALL.md) and overhauled the English and Turkish documentation.
 
 See the [changelog](CHANGELOG.md) for release details.
 

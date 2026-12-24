@@ -9,7 +9,7 @@
 
 ## Köken ve doğrulanabilir kaynaklar
 
-Oksoko, Saha (Yakut) Olonho destan geleneğindeki efsanevi çok başlı kartal **Öksökö**'den (Sahaca: Өксөкү) esinlenir. Üç baş, ortak bir hedefe doğru çalışan bağımsız zihinleri ve her birinin yönetimi üstlenmek için eşit fırsata sahip olmasını simgeler. v0.1'de iki yönetilen sağlayıcı olsa da ad, üç başlı simge ve slogan aynıdır.
+Oksoko, Saha (Yakut) Olonho destan geleneğindeki efsanevi çok başlı kartal **Öksökö**'den (Sahaca: Өксөкү) esinlenir. Üç baş, ortak bir hedefe doğru çalışan bağımsız zihinleri ve her birinin yönetimi üstlenmek için eşit fırsata sahip olmasını simgeler. Ad, üç başlı simge ve slogan tüm yönetilen sağlayıcılarda aynıdır.
 
 Bu bağ, ürün için günümüzde kurulmuş bir benzetmedir. Doğrulanabilir bilimsel kaynakların ötesinde tarihsel bir iddia içermez:
 

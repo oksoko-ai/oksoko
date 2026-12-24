@@ -4,7 +4,7 @@
 
 ## 1. Ürün tanımı ve hedef kitle
 
-Oksoko, yapay zekâ ajanlarını koordine etmek için kendi sunucunuzda barındırabileceğiniz açık kaynaklı bir sistemdir. Yazılım projelerini, genel sohbeti, araştırmayı ve başka çalışma alanı türlerini destekler. Amaç, kurulumu ve günlük işleri terminale ve sağlayıcı ayarlarına aşina olmayan kişilerin de yapabilmesidir.
+Oksoko, yapay zekâ ajanlarını koordine etmek için kendi sunucunuzda barındırabileceğiniz kaynak kodu erişime açık bir sistemdir. Yazılım projelerini, genel sohbeti, araştırmayı ve başka çalışma alanı türlerini destekler. Amaç, kurulumu ve günlük işleri terminale ve sağlayıcı ayarlarına aşina olmayan kişilerin de yapabilmesidir.
 
 ## 2. Temel ilkeler ve ticari olmayan yaklaşım
 
@@ -14,7 +14,7 @@ Oksoko, yapay zekâ ajanlarını koordine etmek için kendi sunucunuzda barınd�
 - **Sağlayıcı bağımsızlığı:** Yönetilen yönlendirme, uygun Claude Code, Codex ve Antigravity profillerini destekler. Diğer bağdaştırıcıların kendi kabul koşulları vardır. Hermes isteğe bağlı bir entegrasyon önerisidir. [Bağdaştırıcı matrisi](ADAPTERS.md)
 - **Kotayı gözetme ve kullanıcı denetimi:** `MAX_QUOTA`, `SMART_ROUTING`, `Quota Reserve`, `Shared Quota Pools`, `Proactive Handover` ve `Automatic Failover` hem kodlama görevlerinde hem genel konuşmalarda çalışır. Ücretli API'ye sessizce geçilmez.
 
-## 3. Mimarinin temel bileşenleri (v0.1 → v1.0)
+## 3. Mimarinin temel bileşenleri
 
 ### A. Genel çalışma alanı modeli
 
@@ -52,7 +52,7 @@ Linux, macOS ve Windows'ta kullanıcıya özel kurulum ve panel üzerinden yapı
 
 ### G. Genel amaçlı dosya ve çıktı yönetimi
 
-Oksoko metin ve kaynak koduyla sınırlı değildir. Gelecekte çalışma alanları **PDF, Word, Excel, görsel, ses ve video** gibi genel amaçlı çıktıları şu şekilde yönetecektir:
+Hedef, mevcut dosya yönetimini genişletmektir. Çalışma alanları **PDF, Word, Excel, görsel, ses ve video** gibi genel amaçlı çıktıları şu şekilde yönetecektir:
 
 - Çalışma alanına özel çıktı depolama, kesin yükleme boyutu sınırları, yol ve sembolik bağlantı yalıtımı, kaynak üst sınırları.
 - Yetkili ajanların isteğe bağlı dış araçları (örneğin **FFmpeg, Whisper, ImageMagick, Python**) çağırması. Böylece Oksoko Core içine özel medya veya belge düzenleyicileri gömülmez.

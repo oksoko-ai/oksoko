@@ -4,7 +4,7 @@
 
 Claude Code, OpenAI Codex ve izin listesindeki Antigravity profilleri, yönetilen işlerde başka ajana geçişe katılabilir. Bunun için projenin izni, ücretlendirme kanıtı, kullanılabilir kapasite, geçerli kullanım hakkı ve işlemin güvenle tekrarlanabilmesi gerekir. Antigravity ayrıca kullanım ve kredi denetimlerinin geçmesini ve yalıtılmış bir Git çalışma kopyası (worktree) ister.
 
-## v0.7.1 kota geçmişi
+## Kota geçmişi
 
 Komutları kayıtlı bir projede çalıştırın. Kimliklerin yerine Oksoko’nun verdiği değerleri yazın. İş akışı komutu yerel iş kimliğini kullanır.
 

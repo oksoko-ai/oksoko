@@ -4,6 +4,14 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.5]
+
+- `README.md`, `docs/tr/README.md` ve `AI_INSTALL.md` belgeleri deterministik ve simetrik EN/TR yapay zekâ destekli kurulum kılavuzuna dönüştürüldü: CLI bloklarının üstünde asistana doğrudan yönlendirme notu, Adım 0 salt okunur inceleme ve varsayılan kalıcı klasör (`~/oksoko` / `%USERPROFILE%\oksoko`), son kararlı sürüm etiketi kılavuzu, amaca göre kurucu tablosu (`--linux-panel`, `--macos-panel`, `-OpenPanel` / `-InstallServices`), tek varsayılan `oksoko integrate --audit` / `--apply --skip-blocked` / `--confirm` akışı, yalnızca AI istemcisi seçildiğinde geçici Panel oturum açma akışı, mutlak sarmalayıcı yolu notu ve yeni oturum/yeniden başlatma doğrulaması eklendi.
+- `skills/oksoko/SKILL.md`, paket içi kopyası ve `docs/tr/skills/oksoko/SKILL.tr.md` (temiz, tek dilli Türkçe karşılık); `--skip-blocked`, yalnızca Oksoko girdisini geri alan MCP rollback (`restore_entry`), yeni oturum doğrulaması ve gerçek arayüz oturum açma düğmesi adlarıyla (`One-click Sign In ↗` / `Tek Tıkla Oturum Aç ↗`) eşitlendi.
+- `docs/tr/docs/USAGE.md`, `docs/tr/docs/INSTALLATION.md`, `docs/tr/KNOWN_LIMITATIONS.md`, `docs/tr/docs/ADAPTERS.md`, `docs/tr/ROADMAP.md` ve `docs/tr/docs/SECURITY.md` İngilizce asıllarıyla eşitlendi; `docs/INSTALLATION.md` içindeki eski şema geçiş bölümleri ve `KNOWN_LIMITATIONS.md` içindeki sürüm bazlı bölümler sadeleştirilip birleştirildi.
+- Etkin Markdown belgelerindeki eski sürüm niteleyicileri ve kırık çapalar temizlendi (`AGENTS.md`, `CONTRIBUTING.md`, `docs/BRAND.md`, `docs/PRODUCT_VISION.md`, `docs/QUOTA_AND_FAILOVER.md`, `docs/RELEASE_V1_CHECKLIST.md`, `docs/CLAUDE_DIAGNOSTICS.md`, `docs/PANEL_API_V076.md`, `docs/ARCHITECTURE.md`, `docs/design/EXTERNAL_DIRECTOR.md` ve Türkçe karşılıkları).
+- Etkin Markdown görece bağlantılarını, GitHub uyumlu çapaları, yapay zekâ destekli kurulum kılavuzu bütünlüğünü, Skill eşliğini ve EN/TR sürüm uyumunu doğrulayan `tests/test_v085_docs_and_ai_install.py` eklendi.
+
 ## [0.8.4]
 
 - Panel aynı anda kayıt yaparken yönetilen çalışan denetimi, komutu `Cannot verify managed worker status` hatasıyla reddetmek yerine yeniden denenir. Bir saniye içinde durulmayan veritabanı yine reddedilir. `state.db` regular dosya değilse, `st_nlink != 1` ise veya `lstat` başarısız olursa beklemeden fail-closed reddedilir.
@@ -98,7 +106,7 @@ Claude aboneliği tanılama sürümü. v0.7.9’dan yükseltmede SQLite şeması
 - **Kota ve panel.** Eksik ölçümleri, ortak havuzları ve proje, profil, sağlayıcı ve model kırılımlarını inceleyebilirsiniz. [Proje API’leri](../PANEL_API_V076.md) kota geçmişini, konsül kararlarını, kampanya durumunu ve doğrulama kayıtlarını sunar.
 - **Claude.** Panel Claude için `kod#durum` biçimini kabul eder ve gönderim hatalarını görünür tutar. [Kota tanılaması](../CLAUDE_DIAGNOSTICS.md) reddedilen ayarlarla eksik ölçümleri ayırır.
 - **OpenCode.** Linux işçileri 2.5.1 sürümünde güvenilir Bubblewrap ve özel sunucu kullanır. 1.19.6 sürümünde `--pure` korunur. Ücretsiz yönlendirme için doğrulanmış yalıtım ve katalogda listelenen ücretsiz bir model gerekir.
-- **Yükseltme.** [Önce durumu yedekleyin](docs/INSTALLATION.md#v075-sürümünden-yükseltme). İlk yazılabilir açılışta şema 7’den 8’e geçilir. Geri dönüşte önceki sürümle eşleşen yedeği geri yükleyin.
+- **Yükseltme.** [Önce durumu yedekleyin](docs/INSTALLATION.md#yükseltme-ve-geri-alma-şema-geçişleri). İlk yazılabilir açılışta şema 7’den 8’e geçilir. Geri dönüşte önceki sürümle eşleşen yedeği geri yükleyin.
 
 ## [0.7.5]
 
@@ -389,14 +397,14 @@ Ajanlardan oluşan bir konsül Oksoko'yu baştan sona inceledi. Değişiklikleri
 - CLI, MCP ve panele AI Flight Recorder eklendi. Görevi yeniden çalıştırma önizlemeleri ve tekrar kontrolleri, maskelenmiş günlük dışa aktarma ve budama, isteğe bağlı yerel Project Guardian kontrolleri eklendi.
 - Özeti doğrulanan, alt süreçte yalıtılmış bağdaştırıcı kaydı, onaylı araç bağlayıcısı SDK'sı ve proje kapsamlı çıktı kaydı eklendi. Geri döngü üzerinden OpenAI uyumlu bağdaştırıcı ve varsayılan harcama kaydı sıfır olan HTTPS ücretsiz katman yolu eklendi.
 - MCP iptal bildirimleri ve metin istemleri için projeye bağlı bir ACP stdio köprüsü eklendi. Köprü, sahibine özel iş alındıları, yinelenen istekleri engelleme ve yönetilen salt okunur iş yaşam döngüsünde iptal sunuyor.
-- Paket üst verileri ve çevrimdışı paketleme kontrolleri güncellendi. Ana SQLite veritabanı şema 7 kullanıyor. [Yükseltme ve geri alma](docs/INSTALLATION.md#v03x-sürümünden-yükseltme-ve-geri-alma) ve [v1.0 doğrulama kontrolleri](docs/RELEASE_V1_CHECKLIST.md).
+- Paket üst verileri ve çevrimdışı paketleme kontrolleri güncellendi. Ana SQLite veritabanı şema 7 kullanıyor. [Yükseltme ve geri alma](docs/INSTALLATION.md#yükseltme-ve-geri-alma-şema-geçişleri) ve [v1.0 doğrulama kontrolleri](docs/RELEASE_V1_CHECKLIST.md).
 
 ## [0.3.1]
 
 - MCP üzerinden isteğe bağlı yerel dış yönetici eklendi. Claude Code, Codex ve Antigravity, onaylanmış çalışan ajan profiline projeye bağlı salt okunur iş gönderebilir. Yeniden bağlandığında alındıyı alabilir veya işi iptal edebilir. İstek tekrarlandığında tek bir yetkili başlatma korunur.
 - `oksoko work` CLI'si ve yedi panel iş akışına sahibin kapsamıyla sınırlı MCP erişimi eklendi. Ortak kuyruk izin ve kota kontrollerini koruyor. Zamanlanmış işler için içerik özetinin onaylanmasını gerektiriyor.
 - Yeniden kullanılabilir Oksoko becerisi ve Claude Code, Codex ve Antigravity için istemci yapılandırma önizlemeleri eklendi.
-- Ana SQLite veritabanı şema 2'den şema 5'e geçiyor. Yükseltmeden önce mevcut durumu yedekleyin. v0.3.0 ile yeniden açmadan önce şema 2 yedeğini geri yükleyin. [Kurulum ve geri alma](docs/INSTALLATION.md#v030dan-yükseltme-ve-geri-alma)
+- Ana SQLite veritabanı şema 2'den şema 5'e geçiyor. Yükseltmeden önce mevcut durumu yedekleyin. v0.3.0 ile yeniden açmadan önce şema 2 yedeğini geri yükleyin. [Kurulum ve geri alma](docs/INSTALLATION.md#yükseltme-ve-geri-alma-şema-geçişleri)
 
 ## [0.3.0]
 

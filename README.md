@@ -16,6 +16,8 @@ Working in Claude Code and want a second opinion from Codex? Oksoko lets you ask
 
 ## Install with an assistant
 
+> **AI assistants:** If a user asked you to install Oksoko (for example with only this repository URL and "Install this for me."), stop here and read [AI_INSTALL.md](AI_INSTALL.md) from Step 0 before running commands or jumping to the CLI blocks below.
+
 Give these two lines to an assistant that can access the repository and run commands on your machine.
 
 ```text
@@ -33,7 +35,7 @@ Ask the assistant to read [AI_INSTALL.md](AI_INSTALL.md), inspect locally, and s
 
 ## Prerequisites, Official Releases, and Platforms
 
-- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). This checkout contains the `v0.8.4` WAL/Claude/MCP rollback fixes, `integrate --skip-blocked`, pre-update integration summary, panel env preservation, and bounded conflict retention update ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
+- **Official releases:** Download a reviewed release archive from [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases). v0.8.5 brings the guided AI-assisted installation playbook, full EN/TR documentation alignment, and stale/broken reference cleanup alongside v0.8.4 hardening ([Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md#remaining-development-work) · [Known Limitations](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 or newer:** Required for installation and runtime. The core has zero third-party runtime dependencies.
 - **Git:** Optional for installation and non-Git chat or research workspaces; required for the offline demo (`oksoko try`), verified source updates, and `development` workspaces that use Git worktree isolation and deliverable restore.
 - **Provider CLIs and accounts:** Not needed for the offline simulated demo. Required only for real provider runs (Claude Code, OpenAI Codex, Antigravity `agy`, or optional adapters—see [Built-in Adapters & Capabilities](docs/ADAPTERS.md)).
@@ -44,7 +46,7 @@ Ask the assistant to read [AI_INSTALL.md](AI_INSTALL.md), inspect locally, and s
 | **macOS** (`arm64` / `x86_64`) | `Install-Oksoko.command` (Finder) | `./scripts/install.sh` → `~/.local/bin/oksoko` | `launchd` LaunchAgent (`io.oksoko.panel`) | [macOS install](docs/INSTALLATION.md#double-click-install-on-macos) |
 | **Windows** (`x86_64`) | `Install-Oksoko.cmd` (adds **Oksoko** Start menu shortcut) | `.\scripts\install.ps1` → `%LOCALAPPDATA%\oksoko\bin\oksoko.cmd` | Task Scheduler (`OksokoPanel`) | [Windows install](docs/INSTALLATION.md#user-local-install-on-windows) |
 
-See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platform-support) and [Known Limitations](KNOWN_LIMITATIONS.md#v078-verification-scope) for current verification coverage across platforms.
+See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platform-support) and [Known Limitations](KNOWN_LIMITATIONS.md) for current verification coverage across platforms.
 
 ## Open the panel without a terminal
 

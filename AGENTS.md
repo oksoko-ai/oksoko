@@ -5,7 +5,7 @@ This repository is the source code of **Oksoko**, a self-hosted, provider-indepe
 ## Working Rules
 - **Language:** Source code, CLI output, tests, commit messages, and technical documentation are written in **English**.
 - **Core Independence:** Never introduce a mandatory dependency on any AI provider SDK, paid API key, or third-party orchestrator (such as Hermes Agent) inside `src/oksoko/`.
-- **Zero Runtime Dependencies (v0.1):** Keep `src/oksoko/` runnable with Python 3.11+ standard library only.
+- **Zero Runtime Dependencies (Core):** Keep `src/oksoko/` runnable with Python 3.11+ standard library only.
 - **Safety First:**
   - Never use `shell=True` for executing agent CLIs or user-provided prompts.
   - Never silently modify, stash, or reset a user's dirty Git working tree.

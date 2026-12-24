@@ -6,7 +6,7 @@
 
 ## Geliştirme ortamının kurulumu
 
-Oksoko v0.1, Python 3.11 ve üzerinin standart kütüphanesini kullanır. Çalışma zamanında ek bağımlılığı yoktur.
+Oksoko Çekirdeği, Python 3.11 ve üzerinin standart kütüphanesini kullanır. Çalışma zamanında ek bağımlılığı yoktur.
 
 ```bash
 git clone https://github.com/oksoko-ai/oksoko.git

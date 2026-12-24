@@ -15,7 +15,7 @@
 | **macOS** (Intel) | `x86_64` | Platform davranışı test düzeneklerinde benzetimle sınandı. Gerçek cihazda doğrulama bekleniyor. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (veya açıkça belirtilen `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Windows üzerinde çalışan CI testleri kullanıcıya özel kurma/kaldırmayı (`-InstallDir` ve Görev Zamanlayıcı hizmetleri dahil), sarmalayıcıyı, yapılandırmayı, durum sahipliğini ve ACL’leri, yönetilen süreç gözetimini, çökme sonrası kurtarmayı, WAL yardımcı dosyalarını, panel/iş/bellek/Telegram işlevlerini ve Git teslimatını kapsar. Fiziksel Windows cihazındaki uçtan uca deneme ertelendi. | Yapılandırma için `%APPDATA%\oksoko\config`, veri ve durum için `%LOCALAPPDATA%\oksoko` veya `OKSOKO_HOME` / Görev Zamanlayıcı |
 
-[External Director pilotu](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) önceki doğrulama sonuçlarını belgeler. v0.7.10 doğrulama kapsamı [bilinen sınırlamalar](../KNOWN_LIMITATIONS.md#v0710-doğrulama-kapsamı) belgesinde açıklanır. Yerel v0.7.11 adayı SQLite şema 9 kullanır. Doğrulama kapsamı [bilinen sınırlamalar](../KNOWN_LIMITATIONS.md#v0711-doğrulama-kapsamı) belgesinde yer alır. Özellik geliştirme ve kararlılık çalışmaları bittikten sonra toplu ve bağımsız doğrulama planlanıyor.
+Oksoko v0.8.5, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v085), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
 
 Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md) bakın.
 
@@ -37,7 +37,21 @@ Kurucu PATH üzerinde ve `~/.local/bin` içinde Python 3.11 veya üzerini arar. 
 
 Oksoko hesabınıza kurulur ve panel tarayıcınızda oturumunuz açık olarak açılır. Yeniden açmak için uygulama menüsündeki **Oksoko** öğesini kullanın. `systemctl --user` kullanılabiliyorsa kurucu panelin oturum açtığınızda başlamasını ve hata sonrasında yeniden çalışmasını sağlar. Panel `127.0.0.1:8765` adresini dinler. Kullanıcı hizmeti yoksa başlatıcı paneli yerelde sunar. Paneli kurucu sunuyorsa kurucu penceresini açık tutun.
 
+v0.8.4’ten itibaren paneli ön planda çalıştıran kurulum, açıkça ayarlanmış `OKSOKO_HOME` ve `XDG_*` durum yollarını `oksoko.desktop` dosyasına `# OKSOKO-STATE-ENV=` üst verisiyle kaydeder. Kurucunun çalıştığı kabukta bu değişkenler ayarlanmamışsa yeniden kurulum başlatıcıdaki veya hizmetteki kayıtlı yolları kullanır. Varsayılan panel portunda `oksoko web open`, çağıran kabuk hiçbir durum yolu belirtmediğinde kayıtlı değerleri kullanır. Kayıtlı bir değeri değiştirmek için mutlak yol belirtin. Kayıtlı `OKSOKO_HOME`, Oksoko verilerinin konumunu belirlerken XDG yollarından önceliklidir. Mevcut bir hizmetin `XDG_CONFIG_HOME` yolunu veya ön plan başlatıcısının kayıtlı `XDG_DATA_HOME` yolunu değiştirmeden önce eski kaydı özgün XDG ayarlarıyla kaldırın. Kullanıcı hizmet yöneticisi özel bir hizmet birimini bulamıyorsa kurucuyu özgün `XDG_CONFIG_HOME` ile tekrar çalıştırın.
+
 Kurulum sırasında diğer sağlayıcıları inceleyebilir, Oksoko’nun CLI’ı mı yoksa yalnızca Antigravity masaüstü uygulamasını mı bulduğunu görebilirsiniz. İsteğe bağlı sağlayıcıları atlayıp doğruladığınız sağlayıcıyla başlayabilirsiniz.
+
+## İstemci entegrasyonları ve adlandırılmış profiller
+
+**Ayarlar → Entegrasyonlar**, panel kullanıcısının varsayılan istemci konumlarında yapılacak değişiklikleri önizler.
+
+| İstemci | Skill dizini | MCP yapılandırması |
+|---|---|---|
+| Claude Code | `~/.claude/skills/oksoko/` | `~/.claude.json` |
+| Codex | `~/.codex/skills/oksoko/` (panel ve CLI), `~/.agents/skills/oksoko/` (CLI bu yolu da yönetir) | `~/.codex/config.toml` |
+| Antigravity | `~/.gemini/config/skills/oksoko/` | `~/.gemini/config/mcp_config.json` |
+
+Codex 0.179.0, Skill’i panelin kullandığı konumda buldu. Adlandırılmış bir istemci profili için profilin kullandığı gerçek yapılandırma ve Skill dizinlerini belirleyin.
 
 ## macOS’ta çift tıklayarak kurulum
 
@@ -46,6 +60,8 @@ Kurulum sırasında diğer sağlayıcıları inceleyebilir, Oksoko’nun CLI’�
 Kurucu PATH üzerinde, standart Homebrew konumlarında ve Python.org çatısında Python 3.11 veya üzerini arar. Python gerekiyorsa ve Homebrew varsa `brew install python@3.12` komutunu çalıştırmadan önce onay ister. Python hâlâ eksikse indirip kurucuyu yeniden çalıştırın. [macOS için Python](https://www.python.org/downloads/macos/)
 
 Başlatıcı, yönetici ayrıcalığı gerektirmeden `~/.local/bin/oksoko` dosyasını kurar ve oturumunuz için `~/Library/LaunchAgents/io.oksoko.panel.plist` kaydını oluşturur. Hizmet paneli `127.0.0.1:8765` adresinde çalışır tutar. Kurucu paneli tarayıcınızda oturumunuz açık olarak açar. Tekrar açmak için `~/.local/bin/oksoko web open` kullanın. Bu komut gerektiğinde LaunchAgent’ı başlatır. Hizmet kullanılamıyorsa paneli ön planda sunabilir.
+
+LaunchAgent yeniden kurulurken açıkça belirtilmiş `OKSOKO_HOME` ve `XDG_*` değerleri, kurucunun çalıştığı kabukta ayarlanmamışsa korunur. Varsayılan panel portunda `oksoko web open` da çağıran kabuk hiçbir durum yolu belirtmediğinde LaunchAgent’ta kayıtlı değerleri kullanır.
 
 **Ajanlar & Kota** bölümünde eksik Claude Code veya Codex kartından **Kur** seçeneğini seçin. Onaylamadan önce Homebrew cask paketini, yayımcıyı ve komutu inceleyebilirsiniz. Homebrew yoksa veya Antigravity CLI gerekiyorsa panel, sağlayıcının kurulum sayfasına bağlantı verir. [Claude Code cask paketi](https://formulae.brew.sh/cask/claude-code) · [Codex cask paketi](https://formulae.brew.sh/cask/codex) · [Antigravity CLI](https://antigravity.google/download#antigravity-cli)
 
@@ -56,12 +72,16 @@ cd /path/to/oksoko
 ./scripts/install.sh
 ```
 
-`install.sh` tekrar çalıştırıldığında aynı sonucu verir. Şu işlemleri yapar:
+Temel kurucuyu güvenle tekrar çalıştırabilirsiniz. Kurucu şu işlemleri yapar.
+
 - `~/.local/bin/oksoko` konumunda `src/oksoko` dizinine yönlendiren hafif bir sarmalayıcı oluşturur. Python 3.11+ yorumlayıcısının mutlak yolunu sabitler.
 - `PlatformAdapter` ile işletim sistemine uygun dizinleri oluşturur (Linux’ta XDG, macOS’ta `~/Library/Application Support/oksoko` ve `~/Library/Logs/oksoko`). Oksoko’nun oluşturduğu dizinlerde izin `0700` olur. Mevcut dizin izinleri korunur.
-- `~/.claude`, `~/.codex`, `~/.gemini`, systemd/launchd hizmetleri, Tailscale veya başka herhangi bir projede değişiklik **yapmaz**.
+- İstemci yapılandırmalarını, oturum hizmetlerini, Tailscale’i ve diğer projeleri olduğu gibi bırakır.
 
-Kurulumu doğrulayın:
+Linux’ta `./scripts/install.sh --linux-panel` uygulama menüsü başlatıcısını ekler ve kullanılabiliyorsa systemd kullanıcı hizmetini kaydeder. macOS’ta `./scripts/install.sh --macos-panel` oturuma ait LaunchAgent’ı kaydeder ve başlatır. Çift tıklanan başlatıcılar bu seçenekleri kullanır ve paneli açar.
+
+Kurulumu doğrulayın.
+
 ```bash
 oksoko --version
 oksoko paths
@@ -142,44 +162,42 @@ Denetim, kurulu CLI’ı resmî kararlı sürümle karşılaştırır. Yardımc�
 
 ## Yerel CLI’larla dosyaları değiştirmeden MCP entegrasyonu
 
-CLI dosyalarını değiştirmeden kullanılacak yapılandırma parçasını inceleyin:
+Seçilen yerel profile kaydetmeden önce projeye bağlı salt okunur MCP kaydını inceleyin. Çıktıdaki etiketler varsayılan konumları gösterir.
+
 ```bash
-oksoko integrate --dry-run
+oksoko --project "$PROJECT" --json integrate --dry-run
 ```
 
-## v0.7.5 sürümünden yükseltme
+Kurulum veya yükseltme sırasında varsayılan ve kayıtlı profillerin Skill ve MCP kayıtlarını denetleyin. Onaylamadan önce değişiklikleri `--apply` ile önizleyin.
 
-Etkin görevlerin bitmesini bekleyip hizmetleri durdurun. `oksoko paths` ile gösterilen dizinleri ve önceki sürümü saklayın. Durum ve bellek veritabanlarının tutarlı SQLite yedeklerini alın. İlk yazılabilir açılışta kampanya kayıtları için şema 7’den şema 9’e geçilir. Veritabanı bütünlüğünü, proje ve görev sayılarını ve hizmetleri kontrol edin. Geri dönüş için hizmetleri durdurun, yeni durumu ayrı saklayın, şema 7 yedeğini geri yükleyin ve v0.7.5’i yeniden kurun. Eski sürüm şema 9’i reddeder.
+```bash
+oksoko integrate --audit
+oksoko integrate --apply
+oksoko integrate --apply --confirm
+```
 
-## v0.3.x sürümünden yükseltme ve geri alma
+İstemci seçmek için `--profiles`, `skill_only`, `multi_project_readonly` veya `multi_project_workflows` kipini seçmek için `--mode` kullanın. Varsayılan ayarlar bulunan tüm profilleri seçer ve sahibine bağlı iş akışı kipini açar. Seçilen bir dosya engellenirse varsayılan uygulama işleminin tamamı durur (fail-closed). Uygun profillerle devam etmek için `oksoko integrate --apply --skip-blocked` ile önizleyip `oksoko integrate --apply --skip-blocked --confirm` ile onaylayın. Skill veya MCP dosyası engellenen bir profilin tüm güncellemeleri atlanır. Engellenen bir `owner_key` hiçbir zaman atlanmaz. Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyebilir ve `oksoko integrate --rollback <id> --confirm` ile onaylayabilirsiniz. Değişiklikleri uyguladıktan sonra istemciyi yeniden bağlayın ve araçları bulduğunu doğrulayın.
 
-1. Paneli, botu, kuyruk, MCP ve ACP süreçlerini durdurun. Yönetilen işlerin bitmesini bekleyin. `oksoko paths` ile yapılandırma, veri ve durum dizinlerini bulun. Ana SQLite veritabanının tutarlı bir yedeğini alın. Panel geçmişini, özel belleği ve saklanan teslimatları yedekle birlikte tutun. Önceki kaynağın veya paketin tam olarak aynı sürümünü erişilebilir tutun.
-2. v0.7.8’i ayrı ve incelenmiş bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısında `0.7.8` yazdığını doğrulayın. Durum ilk kez yazılabilir açıldığında ana veritabanı şema 2’den (v0.3.0) veya şema 5’ten (v0.3.1) şema 9’e geçirilir. Hizmetleri yeniden başlatmadan önce kayıtlı projeleri, son görevleri ve saklanan teslimatları doğrulayın.
-3. Geri almak için v0.7.8’i durdurun ve durumunun ayrı bir kopyasını saklayın. Yükseltme öncesi anlık görüntüyü özgün durum dizinlerine geri yükleyin. Kök dizinleri ve sahiplik işaretlerini koruyun. Tam olarak eski v0.3.x sürümünü yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürüm şema 9’i reddettiği için yükseltme öncesinden eşleşen durum verilerine ihtiyaç duyar.
+<a name="v075-sürümünden-yükseltme"></a>
+<a name="v03x-sürümünden-yükseltme-ve-geri-alma"></a>
+<a name="v030dan-yükseltme-ve-geri-alma"></a>
+<a name="v020dan-yükseltme-ve-geri-alma"></a>
+<a name="v010dan-yükseltme-ve-geri-alma"></a>
 
-## v0.3.0’dan yükseltme ve geri alma
+## Yükseltme ve geri alma (şema geçişleri)
 
-Oksoko hizmetlerini, kuyruk çalıştırıcılarını ve MCP süreçlerini durdurun. `oksoko paths` ile yapılandırma, veri ve durum dizinlerini bulun. Bu dizinleri, panel geçmişini ve saklanan teslimatları yedekleyin. Ana veritabanı için tutarlı bir SQLite yedeği kullanın. v0.3.0 kurulumunun aynı kopyasını erişilebilir tutun.
+| Başlangıç sürümü | Ana SQLite şeması | v0.8.5’te ilk yazılabilir açılış |
+|---|---|---|
+| v0.1.0 | şema 1 | Şema 9’a geçer |
+| v0.2.0 ve v0.3.0 | şema 2 | Şema 9’a geçer |
+| v0.3.1 | şema 5 | Şema 9’a geçer |
+| v0.7.5 | şema 7 | Şema 9’a geçer |
+| v0.7.6 | şema 8 | Şema 9’a geçer |
+| v0.7.7–v0.8.5 | şema 9 | Şema 9’u korur |
 
-v0.3.1’i ayrı bir çalışma dizininden kurun. Ana veritabanını şema 2’den şema 5’e geçirir. Çalışmaya dönmeden önce sürümü doğrulayın, projelerinizi ve son görevleri inceleyin. Yerel geçiş denemesinde bir kayıtlı proje ve tamamlanmış iki yapay görev, yükseltme ve geri alma boyunca korundu.
-
-Geri almak için v0.3.1’i durdurun, durumunu ayrı bir yerde saklayın ve v0.3.0 yedeğini özgün durum dizinlerine geri yükleyin. v0.3.0’ı yeniden kurup proje ve görev kayıtlarını denetleyin. v0.3.0 şema 5’i algılayıp açmayı reddeder. Bu yüzden yedeği geri yüklemek geri alma işleminin parçasıdır.
-
-## v0.2.0’dan yükseltme ve geri alma
-
-Çalışan Oksoko hizmetlerini durdurun. Saklanan teslimatlar dahil mevcut yapılandırma, veri ve durum dizinlerini yedekleyin. Ana veritabanı için tutarlı bir SQLite yedeği kullanın. v0.2.0 kurulumunun aynı kopyasını erişilebilir tutun.
-
-v0.3.0’ı ayrı bir çalışma dizininden veya wheel paketinden kurup `oksoko --version` çıktısını denetleyin. Projelerinizin, son görevlerin ve saklanan teslimatların hâlâ erişilebilir olduğunu doğrulayın. Ana veritabanı her iki sürümde de şema 2’yi kullanır. v0.3 paneli sohbet ve iş geçmişini ayrı tutar.
-
-Geri almak için v0.3.0’ı durdurup durumunu ayrı bir yere kaydedin. Ardından yükseltme öncesi yedeği özgün yollara geri yükleyin. v0.2.0’ı yeniden kurup geri yüklenen proje durumunu doğrulayın. Önceki yedeği yüklemek verilerin o zamanki görünümünü de geri getirir.
-
-## v0.1.0’dan yükseltme ve geri alma
-
-Yükseltmeden veya durumu geri yüklemeden önce botu, yönetilen oturumları ve yerel MCP sunucularını durdurun. `oksoko paths` ile yapılandırma, veri ve durum dizinlerini bulun. Saklanan teslimatlar dahil bu dizinleri yedekleyin ve v0.1.0’ın aynı çalışma dizinini erişilebilir tutun. SQLite yedekleme API’siyle `state.db` dosyasının tutarlı bir yedeğini alın veya Oksoko dururken veritabanıyla tüm yardımcı dosyalarını birlikte kopyalayın.
-
-v0.2.0’ı ayrı ve incelenmiş bir çalışma dizininden kurun. Ana veritabanını şema 1’den şema 2’ye yükseltir. `oksoko --version` çıktısını doğrulayın. Mevcut projelerin, görevlerin ve teslimatların listelendiğini denetleyin.
-
-Geri almak için v0.2.0’ı durdurun ve durumunu ayrı bir yedekte saklayın. Böylece yükseltmeden sonra oluşturulan işleri ileride inceleyebilirsiniz. Yükseltme öncesi yedeği özgün yollara geri yüklerken özgün durum dizinlerini yerinde bırakın. Sahiplik işaretleri bu dizinlerin kimliklerine bağlıdır. Veritabanını tutarlı bir anlık görüntü olarak geri yükleyin. v0.1.0’ın aynı çalışma dizininden yeniden kurup sürümü ve kayıtlı bir projenin durumunu doğrulayın. v0.1.0 şema 2 veritabanını reddettiği için yalnızca sarmalayıcıyı yeniden kurmak geçişi geri almaz.
+1. **Yedekleyin.** Etkin işlerin bitmesini bekleyin. Paneli, botu, kuyruk çalıştırıcılarını ve MCP ile ACP oturumlarını durdurun. Eski sürümde `oksoko paths` ile yapılandırma, veri ve durum köklerini bulun. Önceki kaynağın veya paketin tam sürümünü saklayın. Panel geçmişi, özel bellek ve saklanan teslimatlar dahil bu dizinleri yedekleyin. Tutarlı SQLite yedekleri alın. SQLite yedekleme API’sini kullanabilir veya Oksoko dururken her veritabanını yardımcı dosyalarıyla birlikte kopyalayabilirsiniz.
+2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.5` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
+3. **Geri alın.** Yeni sürümün süreçlerini durdurun ve sonradan inceleyebilmek için durumunu ayrı saklayın. Özgün kök dizinleri ve sahiplik işaretlerini yerinde tutarak yükseltme öncesi eşleşen yedeği özgün konumlara geri yükleyin. Önceki sürümün aynısını yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürümler daha yeni bir şemayı reddedebilir. Bu yüzden yalnızca sarmalayıcıyı geri yüklemek şema geçişini geri almaz.
 
 ## Kaldırma
 

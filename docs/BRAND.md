@@ -7,7 +7,7 @@
 
 ## Origin & Verifiable Sources
 
-Oksoko is inspired by **Öksökö** (Sakha: Өксөкү), the mythical multi-headed eagle of the Sakha (Yakut) Olonkho epic tradition. The three heads symbolize independent minds working toward a shared goal and equal opportunity to lead. The name, three-headed mark and slogan stay the same with two managed providers in v0.1.
+Oksoko is inspired by **Öksökö** (Sakha: Өксөкү), the mythical multi-headed eagle of the Sakha (Yakut) Olonkho epic tradition. The three heads symbolize independent minds working toward a shared goal and equal opportunity to lead. The name, three-headed mark and slogan stay the same across all managed providers.
 
 This connection is a modern product metaphor and makes no historical claims beyond verifiable scholarship:
 1. *Ornithomorphic Code of Northern Epic Traditions* (2025): https://doi.org/10.3167/sib.2025.240303
