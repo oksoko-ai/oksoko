@@ -127,11 +127,30 @@ class V085DocsAndAiInstallTests(unittest.TestCase):
         skill_pkg = (ROOT / "src/oksoko/assets/skills/oksoko/SKILL.md").read_bytes()
         self.assertEqual(skill_root, skill_pkg)
 
+        skill_text = skill_root.decode("utf-8")
+        en_section, sep, tr_section = skill_text.partition("\n### Türkçe\n")
+        self.assertTrue(sep, "skills/oksoko/SKILL.md must contain an explicit '### Türkçe' section")
+        for label, section, sign_in in (
+            ("English", en_section, "One-click Sign In ↗"),
+            ("Türkçe", tr_section, "Tek Tıkla Oturum Aç ↗"),
+        ):
+            for token in ("--skip-blocked", "restore_entry", "oksoko web --open", "oksoko web --pair", sign_in):
+                with self.subTest(section=label, token=token):
+                    self.assertIn(token, section)
+
         skill_tr = (ROOT / "docs/tr/skills/oksoko/SKILL.tr.md").read_text(encoding="utf-8")
         self.assertNotIn("### İngilizce", skill_tr)
+        self.assertNotIn("**English**", skill_tr)
         self.assertIn("--skip-blocked", skill_tr)
         self.assertIn("restore_entry", skill_tr)
         self.assertIn("Tek Tıkla Oturum Aç ↗", skill_tr)
+
+        for rel in ("AI_INSTALL.md", "skills/oksoko/SKILL.md", "docs/tr/skills/oksoko/SKILL.tr.md"):
+            content = (ROOT / rel).read_text(encoding="utf-8")
+            with self.subTest(doc=rel):
+                self.assertNotIn("entry-only `restore_entry` option", content)
+                self.assertNotIn("`restore_entry` kullanın", content)
+                self.assertNotIn("`restore_entry` ile geri", content)
 
     def test_turkish_docs_match_current_version(self) -> None:
         for rel in ("docs/tr/README.md", "docs/tr/docs/SECURITY.md", "docs/tr/KNOWN_LIMITATIONS.md"):

@@ -104,7 +104,7 @@ overrides when the installer shell omits them. On the default panel port,
 `oksoko web open` also honors the pinned LaunchAgent state when the caller
 shell supplies no explicit state path overrides.
 
-In **Agents & Quota**, choose **Install** on a missing Claude Code or Codex card
+In **Agents & Quotas**, choose **Install** on a missing Claude Code or Codex card
 to review the Homebrew cask, publisher, and command before confirming. The panel
 links to the provider's installation page when Homebrew is unavailable and for
 Antigravity CLI. [Claude Code cask](https://formulae.brew.sh/cask/claude-code) ·
@@ -152,10 +152,10 @@ stay in place, and double-click `Install-Oksoko.cmd`. It runs
 `oksoko web open` opens the running panel signed in. When no panel answers, it
 starts the `OksokoPanel` task, or serves a panel in the foreground when the task
 is not installed. The access key reaches the browser through a private launcher
-file, never a command line. In the panel, **Ajanlar & Kota** installs a missing
+file, never a command line. In the panel, **Agents & Quotas** installs a missing
 Claude Code, Codex, or Antigravity CLI from its official WinGet package
 (`Anthropic.ClaudeCode`, `OpenAI.Codex`, `Google.AntigravityCLI`) per user after
-you confirm the exact command, and **Hesap ekle** (Add account) connects
+you confirm the exact command, and **Add account** connects
 additional accounts. `uninstall.ps1` removes the shortcut it created.
 
 ### From PowerShell

@@ -81,7 +81,7 @@ The global `--json` flag works before or after a subcommand. For `oksoko --json 
 
 On a desktop with a browser, use `oksoko web open` to start or reopen the Panel and sign in. Use `oksoko web --open` to start a foreground Panel and open its browser page. On a headless machine, run `oksoko web`, use the loopback address with your local browser or a trusted port forward, and enter the access key from the private file shown by the command. Use `--port` to choose another port.
 
-The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. To sign in, open **Agents** in the paired Panel, select the account, and choose **Sign in**. `oksoko auth signin start` returns `panel_required`. Complete any device or return-code step in the Panel. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
+The Turkish home screen opens a new conversation. Write a question, continue with a follow-up, or reopen a conversation from the sidebar. No project registration is required. Oksoko routes chat-only requests using the local configuration and the existing provider admission checks. To sign in, open **Agents & Quotas** in the paired Panel, select the account, and choose **One-click Sign In ↗**. `oksoko auth signin start` returns `panel_required`. Complete any device or return-code step in the Panel. In **Ayarlar**, check which providers are configured and refresh the status if setup changes. Login and billing are checked before inference. Antigravity is eligible for project-free work through a private temporary Git workspace. Ordinary chat uses providers that can run without a Git checkout.
 
 Use the **Chat workspace** selector to start or reopen a chat in a registered
 workspace. Each turn uses a fresh, filtered, read-only copy of the project's
@@ -300,7 +300,7 @@ oksoko config --allow claude,codex,agy,agy-2
 oksoko run --agent agy-2 "Review this project with the second account"
 ```
 
-The example above signs in directly with the native `agy` CLI. If it asks for a return code, enter the code in that CLI session. For a profile already registered with Oksoko, you can instead choose **Sign in** on its account in the paired Panel.
+The example above signs in directly with the native `agy` CLI. If it asks for a return code, enter the code in that CLI session. For a profile already registered with Oksoko, you can instead choose **One-click Sign In ↗** on its account in the paired Panel.
 
 The root must be a private directory that does not contain your home directory, a registered project or Oksoko state, and does not overlap `~/.gemini`. Oksoko runs discovery, `/usage` and `/credits` probes and managed turns with `HOME` set to the root and drops explicit `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME`, so the CLI derives them from the profile home. Your own `~/.gitconfig` and other dotfiles are not visible to that run. A positive credit balance needs its own `oksoko agents billing-ack agy-2 --confirm`.
 

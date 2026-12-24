@@ -57,7 +57,7 @@ The single primary integration flow is:
 
 Modes: `skill_only` installs the Skill without MCP; `multi_project_readonly` adds read-only MCP and is the recommended default when MCP is wanted; `multi_project_workflows` enables workflow tools and requires explicit workflow approval. Default behavior is fail-closed. `--skip-blocked` (v0.8.4) can atomically skip an unrelated profile whose file is symlinked, unreadable, or corrupt; it never skips a blocked `owner_key`.
 
-Keep the backup ID. Preview rollback with `oksoko integrate --rollback <id>` and, after approval, run `oksoko integrate --rollback <id> --confirm`. If the client wrote its own settings afterward, use the entry-only `restore_entry` option to restore only Oksoko's entry.
+Keep the backup ID. Preview rollback with `oksoko integrate --rollback <id>` and, after approval, run `oksoko integrate --rollback <id> --confirm`. If the client wrote its own settings afterward, rollback automatically restores only Oksoko's entry (shown as `restore_entry` in the preview) while preserving later client settings, and stops if Oksoko's entry, a Skill, or the owner key changed.
 
 For multi-project MCP, use `oksoko mcp-serve --multi-project`, ask the user to choose through `oksoko_projects` when needed, and pass the canonical `project_path` on each call. After applying, restart or open a fresh session in Claude Code, Codex, or Antigravity, then confirm the new Skill and MCP tools are discovered.
 
@@ -132,7 +132,7 @@ Tek ana entegrasyon yolu:
 
 Kipler: `skill_only` MCP olmadan Skill kurar; `multi_project_readonly` salt okunur MCP ekler ve MCP isteniyorsa önerilen varsayılandır; `multi_project_workflows` iş akışı araçlarını açar ve açık iş akışı onayı ister. Varsayılan davranış fail-closed'dur. `--skip-blocked` (v0.8.4), sembolik bağlantı, okunamayan dosya veya bozuk dosya nedeniyle engellenmiş ilgisiz bir profili atomik biçimde atlayabilir; engellenmiş `owner_key` hiçbir zaman atlanmaz.
 
-Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyin, onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. İstemci sonradan kendi ayarlarını yazdıysa yalnızca Oksoko girdisini geri yüklemek için `restore_entry` kullanın.
+Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyin, onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. İstemci sonradan kendi ayarlarını yazdıysa geri alma otomatik olarak yalnızca Oksoko girdisini geri yükler (önizlemede `restore_entry` olarak görünür), istemcinin sonraki ayarlarını korur; Oksoko girdisi, bir Skill veya sahip anahtarı değiştiyse durur.
 
 Çok projeli MCP için `oksoko mcp-serve --multi-project` kullanın; gerekirse `oksoko_projects` ile kullanıcıdan seçim alın ve her çağrıda kanonik `project_path` değerini gönderin. Uygulamadan sonra Claude Code, Codex veya Antigravity'yi yeniden başlatın ya da yeni bir oturum açın; yeni Skill ve MCP araçlarının keşfedildiğini doğrulayın.
 

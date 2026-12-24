@@ -6,7 +6,7 @@ Oksoko interacts with every AI agent through the versioned Universal `AgentAdapt
 
 Claude Code, OpenAI Codex, and Antigravity support managed execution subject to admission policy. FakeAdapter is the offline test adapter.
 
-`oksoko auth signin start` points to the paired Panel. For supported accounts, open **Agents**, select the account, and choose **Sign in**.
+`oksoko auth signin start` points to the paired Panel. For supported accounts, open **Agents & Quotas**, select the account, and choose **One-click Sign In ↗**.
 
 | Capability | Claude Code (`claude`) | OpenAI Codex (`codex`) | Antigravity (`agy`) | Fake (`fake`) |
 |---|---|---|---|---|

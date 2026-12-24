@@ -51,7 +51,7 @@ See [Requirements & Platform Support](docs/INSTALLATION.md#requirements--platfor
 ## Open the panel without a terminal
 
 1. Extract the reviewed archive to a folder you will keep. Open the launcher in the table. It installs a user command and can register a background service on supported systems.
-2. Open the local panel in your browser. Select one or more purposes. Review the discovered clients and cached readiness. With one ready account, choose an authorized workspace. If sign-in is needed, use **Agents & Quota** and verify the selected account explicitly.
+2. Open the local panel in your browser. Select one or more purposes. Review the discovered clients and cached readiness. With one ready account, choose an authorized workspace. If sign-in is needed, use **Agents & Quotas** and verify the selected account explicitly.
 3. Use **Try demo** to simulate a run without connecting an account or selecting a real workspace. Use **Settings → Integrations** for client setup and **Settings → Telegram** for optional bot pairing. One read-only MCP connection can serve several registered projects. Choose the project explicitly for each request. Dispatch requires a separate opt-in. [MCP setup](docs/USAGE.md#5-local-mcp-server-for-native-cli-sessions)
 
 Your assistant can [audit and update client integrations](docs/USAGE.md#update-or-restore-client-integrations) during setup or upgrades and keep a backup for rollback. If you replaced a project folder at the same path, ask it to [preview directory recovery](docs/USAGE.md#recover-a-replaced-project-directory-env1) before changing the registration.

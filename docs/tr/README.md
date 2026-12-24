@@ -51,12 +51,12 @@ Platformlar arası güncel doğrulama kapsamı için [Gereksinimler ve platform 
 ## Paneli terminal açmadan kullanın
 
 1. İncelenmiş arşivi saklayacağınız klasöre çıkarıp tablodaki başlatıcıyı açın. Başlatıcı kullanıcı komutunu kurar ve desteklenen sistemlerde arka plan hizmeti kaydedebilir.
-2. Yerel panelde **Ajanlar ve Kota** bölümüne bakın. Hesap hazırsa yetkili olduğunuz projeyi ve profili seçin. Hesap eksikse sağlayıcının komut satırı aracını kontrol edin, girişi kendiniz yapın ve göreve başlamadan önce hesabı doğrulayın.
-3. **Try demo** ile hesap bağlamadan ve gerçek proje seçmeden çevrimdışı deneme yapın. İstemci kurulumu için **Ayarlar → Entegrasyonlar** bölümünü kullanın; isteğe bağlı [Telegram eşleştirmesi](docs/USAGE.md#9-telegram-botu-isteğe-bağlı) yine **Ayarlar → Telegram** altındadır. Salt okunur MCP tek başına işçi başlatmaz.
+2. Yerel panelde **Ajanlar & Kota** bölümüne bakın. Hesap hazırsa yetkili olduğunuz projeyi ve profili seçin. Hesap eksikse sağlayıcının komut satırı aracını kontrol edin, girişi kendiniz yapın ve göreve başlamadan önce hesabı doğrulayın.
+3. **Çevrimdışı simülasyon** ile hesap bağlamadan ve gerçek proje seçmeden çevrimdışı deneme yapın. İstemci kurulumu için **Ayarlar → Entegrasyonlar** bölümünü kullanın; isteğe bağlı [Telegram eşleştirmesi](docs/USAGE.md#9-telegram-botu-isteğe-bağlı) yine **Ayarlar → Telegram** altındadır. Salt okunur MCP tek başına işçi başlatmaz.
 
 Hizmet çalışıyorsa `oksoko web open` paneli açar. Hizmet yoksa bu komut da `oksoko web --open` da ön planda kalabilir. Süreci gözetim altında başlatıp yerel yanıtı süre sınırıyla kontrol edin. Ekransız sunucuda [kurulum kılavuzundaki](docs/INSTALLATION.md) özel eşleştirmeyi kullanın.
 
-İstemci yapılandırmasını denetlemek için `oksoko integrate --audit`, uygulamadan önce önizlemek için `oksoko integrate --apply --profiles <profil> --mode <kip>` kullanın; onayla `--confirm` ekleyin. Adlandırılmış profil hedeflerini ve tek projeli seçenekleri [istemci entegrasyonları ve adlandırılmış profiller](../../docs/INSTALLATION.md#client-integrations-and-named-profiles) bölümünden inceleyin. Dizin değişimini onaylı kurtarma için `oksoko rebind` ile önizleyin.
+İstemci yapılandırmasını denetlemek için `oksoko integrate --audit`, uygulamadan önce önizlemek için `oksoko integrate --apply --profiles <profil> --mode <kip>` kullanın; onayla `--confirm` ekleyin. Adlandırılmış profil hedeflerini ve tek projeli seçenekleri [istemci entegrasyonları ve adlandırılmış profiller](docs/INSTALLATION.md#istemci-entegrasyonları-ve-adlandırılmış-profiller) bölümünden inceleyin. Dizin değişimini onaylı kurtarma için `oksoko rebind` ile önizleyin.
 
 ## CLI Kurulumu, Çevrimdışı Demo, İlk Gerçek Görev ve Konsül
 
@@ -85,17 +85,17 @@ oksoko try --apply
 
 ### 3. İlk gerçek salt okunur görev
 
-İki ajanla da paylaşma izniniz olan temiz bir Git projesinde çalışın. Yolu kendi projenizle değiştirin. Son komuta onay vermeden önce hesapları ve kotayı kontrol edin.
+Doğrulanmış ve izin verilmiş tek bir profil yeterlidir. Codex ile kaydetmeye ve paylaşmaya yetkili olduğunuz temiz bir Git projesinde, seçili hesabın kontrolüne ve ardından gerçek incelemeye açıkça onay verin. Yolu ve profili kendi onaylı seçimlerinizle değiştirin.
 
 ```bash
 cd /path/to/your/project
-oksoko init --allow codex,claude
-oksoko agents
-oksoko quota
-oksoko run --scope read_only --agent codex "Review the retry logic in src/"
+oksoko init --allow codex
+oksoko agents inspect codex --json
+oksoko route explain --mode solo --scope read_only --json
+oksoko run --mode solo --scope read_only --agent codex "Review the retry logic in src/"
 ```
 
-Yönetici değiştirmek için önce `oksoko handover --plan` ile seçeneklere bakın. Claude uygunsa ve devretmek istiyorsanız `oksoko handover --to claude` çalıştırın. `oksoko resume` öncesinde `oksoko status` çıktısını ve [kontrol noktasını](docs/USAGE.md) inceleyin.
+Mevcut bir projede değişiklik yapmadan önce izin listesini gözden geçirip koruyun. Yönetici değiştirmek için önce `oksoko handover --plan` ile seçeneklere bakın. Onayla uygun ve projede izinli bir profile `oksoko handover --to PROFILE` ile devredin. Onaylı proje çapında `oksoko resume` öncesinde `oksoko status` çıktısını ve kayıtlı kontrol noktasını inceleyin. [Kuyruk yönetimi](docs/USAGE.md#4-izleme-devir-ve-kuyruk-yönetimi)
 
 ### 4. İki uygun üyeli konsül
 

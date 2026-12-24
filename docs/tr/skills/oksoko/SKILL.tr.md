@@ -37,7 +37,7 @@ Bu akışları kullanmadan önce kurulu CLI’ın desteğini kontrol edin. Komut
 
 #### İstemci kurulumu, yükseltme ve kurtarma
 
-İlk kurulumda ve yükseltmede `oksoko integrate --audit` çalıştırın. `oksoko integrate --apply` ile önizlerken `--profiles` ve `--mode` değerlerini açıkça verin. `--skip-blocked`, sembolik bağlantılı, okunamayan veya bozuk dosyası bulunan ilgisiz profili atomik olarak atlar; varsayılan davranış fail-closed kalır ve engellenmiş `owner_key` asla atlanmaz. `skill_only` Skill’i kurar; `multi_project_readonly` MCP de isteniyorsa önerilir; `multi_project_workflows` için ayrıca açık iş akışı onayı gerekir. Önizlemeyi inceledikten sonra aynı seçeneklerle `oksoko integrate --apply --confirm` çalıştırın. Ardından Claude Code, Codex veya Antigravity’yi yeniden başlatın ya da yeni oturum açın; Skill ve MCP araçlarının bulunduğunu doğrulayın. Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyip onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. İstemci sonradan kendi ayarını yazdıysa yalnızca Oksoko girdisini `restore_entry` ile geri alın. Sonraki düzenlemelerle çakışmada durun.
+İlk kurulumda ve yükseltmede `oksoko integrate --audit` çalıştırın. `oksoko integrate --apply` ile önizlerken `--profiles` ve `--mode` değerlerini açıkça verin. `--skip-blocked`, sembolik bağlantılı, okunamayan veya bozuk dosyası bulunan ilgisiz profili atomik olarak atlar; varsayılan davranış fail-closed kalır ve engellenmiş `owner_key` asla atlanmaz. `skill_only` Skill’i kurar; `multi_project_readonly` MCP de isteniyorsa önerilir; `multi_project_workflows` için ayrıca açık iş akışı onayı gerekir. Önizlemeyi inceledikten sonra aynı seçeneklerle `oksoko integrate --apply --confirm` çalıştırın. Ardından Claude Code, Codex veya Antigravity’yi yeniden başlatın ya da yeni oturum açın; Skill ve MCP araçlarının bulunduğunu doğrulayın. Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyip onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. İstemci sonradan kendi ayarını yazdıysa geri alma otomatik olarak yalnızca Oksoko girdisini geri yükler (önizlemede `restore_entry` olarak görünür), istemcinin sonraki ayarlarını korur; Oksoko girdisi, bir Skill veya sahip anahtarı değiştiyse durur.
 
 Çok projeli MCP için `oksoko mcp-serve --multi-project` kullanın. Hedef belirsizse `oksoko_projects` çağırıp kullanıcıdan seçim alın. Her proje çağrısında kanonik `project_path` gönderin; iz bulunamadı diye sessizce proje değiştirmeyin.
 
@@ -61,15 +61,6 @@ Kayıtlı yoldaki dizin kimliği değiştiyse (ENV1) o dizinde `oksoko rebind` i
 Gerçek sağlayıcı çağrısı, dosya paylaşımı, yazma, kuyruk değişikliği ve ücret için çalıştırmadan önce onay alın. İstek kimliğini koruyup yeniden denemeden önce mevcut makbuzları inceleyin. Ayar veya faturalama hatasında kurulum kurallarını izleyin; operatör yeni adıma onay verene kadar asıl isteği bekletin.
 
 ### Yalıtılmış işi yalıtılmış tutma
-
-**English**
-
-- Kullanıcı ayrı kopya, incelemeye açık teslimat veya doğrudan değişiklik yapılmamasını isterse TEAM kipinde işçi devredin. Yalıtım başarısızsa SOLO `workspace_write` kipine geçmeyin. Nedeni bildirin ve sorun.
-- Yalıtılmış kopya son commit’ten başlar. Commit edilmemiş değişiklikler kopyada olmayacaksa söyleyin.
-- Yalıtım için en az bir commit içeren Git projesi gerekir. Kullanıcı projesinde `git init`, commit, stash çalıştırmayın veya dal değiştirmeyin; önce dosyaları ve iletiyi belirterek onay isteyin.
-- Oksoko teslimatı çalışma ağacına uygular, commit’i kullanıcıya bırakır. İş sonrası `git status` çalıştırıp değişen gerçek klasörü bildirin.
-
-**Türkçe**
 
 - Kullanıcı ayrı kopya, incelenecek teslimat veya asıl klasöre dokunulmamasını isterse TEAM kipinde işçi devredin. Yalıtım kurulamıyorsa SOLO `workspace_write` kipine geçmeyin. Nedeni bildirin ve sorun.
 - Yalıtılmış kopya son commit’ten başlar. Commit edilmemiş değişiklikler kopyada bulunmayacaksa kullanıcıya söyleyin.

@@ -17,7 +17,7 @@
 
 Oksoko v0.8.5, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v085), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
 
-Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md) bakın.
+Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md#türkçe) bakın.
 
 ## Kurulumu bekletmeden paneli başlatma
 
