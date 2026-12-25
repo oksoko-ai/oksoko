@@ -135,6 +135,35 @@ class ChairJournalTests(CouncilCommandCase):
         self.assertEqual(run["quota_task_keys"][-1], record["member"]["task_key"])
         self.assert_continuation_with_zero_calls(run, "decisions_incomplete")
 
+    def test_only_the_decision_of_the_owner_is_open_after_the_chair_has_answered(self):
+        def handle(request, _):
+            if "Synthesize the indexed" in request.prompt:
+                return FakeScriptStep(stdout="\n".join([
+                    json.dumps({"id": "alpha:F-01", "disposition": "merged", "target": "SYN-04"}),
+                    json.dumps({"id": "beta:F-01", "disposition": "accepted"}),
+                ]))
+            return FakeScriptStep(stdout=_FINDING)
+
+        self.alpha._dynamic_handler = handle
+        run = self.run_with_denials("alpha", ["alpha"])
+        self.assertEqual(run["status"], "stopped")
+        run["reason"] = "The request to the chair needs its own approval."
+        self.runner._save_summary(self.runner.state / run["id"], run)
+
+        run = self.runner.retry(run["id"], resume_chair=True)
+        self.assertEqual((run["status"], run["chair_continuation"]), ("completed", "decisions_incomplete"))
+        self.assertNotIn("reason", run)
+        outcome = council_outcome(self.runner.read(run["id"]))
+        self.assertEqual((outcome["execution_complete"], outcome["complete"]), (True, False))
+
+        for status in ("completed", "stopped"):  # v0.8.6 left the council stopped here.
+            with self.subTest(status=status):
+                self.runner._save_summary(self.runner.state / run["id"], dict(run, status=status))
+                resolved = self.runner.resolve(run["id"], "alpha:F-01", "accept")
+                self.assertEqual((resolved["status"], resolved["chair_continuation"]), ("completed", "completed"))
+                self.assertTrue(council_outcome(self.runner.read(run["id"]))["complete"])
+                self.assert_continuation_with_zero_calls(run, "completed")
+
     def test_swapping_distinct_verified_reviewer_bundles_holds(self):
         source = json.dumps({"type": "SOURCE_REVIEW", "path": "solution.txt", "observation": "Original fixture."})
         proof = turn("cat -- solution.txt", stdout="original\n").output_summary(4096).metadata["source_reads"]

@@ -2,7 +2,7 @@
 
 Oksoko never runs `git reset --hard`, `git checkout --`, or silent `git stash`
 against a user's working tree. Write-worker outputs (including new untracked and
-binary files) are persisted and SHA-256 verified before any worktree cleanup.
+binary files) are persisted and SHA-256 verified separately from the checkout.
 """
 
 from __future__ import annotations
@@ -17,26 +17,29 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 import unicodedata
 import subprocess
 import uuid
 from collections import deque
-from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field, replace
+from itertools import count
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.models import GitSnapshot, utc_now_iso
 from oksoko.free_tier import strip_free_tier_credentials
-from oksoko.platform import PlatformUnsupportedError, UnsafePathError, get_platform, is_reserved_windows_name
+from oksoko.platform import (
+    PlatformUnsupportedError, UnsafePathError, get_platform, is_reserved_windows_name, is_symlink_loop,
+)
 from oksoko.security import (
     contains_private_key_content,
     is_provider_config_path,
     is_sensitive_path,
     redact_secrets,
-    validate_path_within,
 )
 
 
@@ -54,6 +57,13 @@ class GitTimeoutError(GitError):
 
 class DeliverableScopeError(GitError):
     """A worker changed or proposed a link outside its registered project."""
+
+
+class DeliverableAlreadyApplied(GitError):
+    """The approved delivery is in the checkout already."""
+
+    def __init__(self) -> None:
+        super().__init__("Approved deliverable has already been applied")
 
 
 class NoWorktreeChanges(GitError):
@@ -80,6 +90,8 @@ class RestoreApplication:
     pending_id: Callable[[], str | None] | None = None
     set_pending_id: Callable[..., None] | None = None
     verified_receipt: Callable[[str, tuple[str, str]], tuple[str, str, list[str]] | None] | None = None
+    # The identity (device:inode) of the directories that the approval covers, by their resolved path.
+    directories: Mapping[Path, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -110,6 +122,8 @@ _TOOL_CACHE_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".r
 _OKSOKO_PATHS = frozenset({".oksoko", ".oksoko-restore", "devam.md", "devam.oksoko-checkpoint.md"})
 _MAX_DELIVERABLE_FILE_BYTES = 20 * 1024 * 1024
 
+WorktreeContents = dict[Path, tuple[int, ...] | tuple[tuple[int, ...], str] | bytes | None]
+
 
 @dataclass(frozen=True)
 class WorktreeHandle:
@@ -119,6 +133,14 @@ class WorktreeHandle:
     base_ref: str
     main_tree_was_dirty: bool
     project_rel_path: Path = Path(".")
+    initial_contents: WorktreeContents | None = field(default=None, compare=False, repr=False)
+    # The identity of the new checkout and of its Git registration, by their path.
+    directories: Mapping[Path, str] = field(default_factory=dict, compare=False, repr=False)
+
+    def require_directories(self) -> None:
+        """Raise if another directory has taken the place of the checkout or of its Git registration."""
+        _require_directories(self.directories, f"Another directory has taken the place of the checkout at "
+                                               f"{self.worktree_path}. Existing files preserved.")
 
     @property
     def effective_working_dir(self) -> Path:
@@ -218,7 +240,8 @@ def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
     """Inspect Git state strictly read-only. Returns is_git_repo=False if git is absent or not a repo."""
     resolved = project_path.resolve()
     try:
-        top = _run_git(["rev-parse", "--show-toplevel"], cwd=resolved)
+        # In text mode, a carriage return or a space at the end of the path would change it.
+        top = _run_git(["rev-parse", "--show-toplevel"], cwd=resolved, text=False)
     except GitTimeoutError:
         raise  # A slow checkout is not the same as a missing Git or a non-Git directory.
     except GitError:
@@ -226,11 +249,11 @@ def inspect_git(project_path: Path, *, local_only: bool = False) -> GitSnapshot:
             raise
         return GitSnapshot(is_git_repo=False)
     if top.returncode != 0:
-        if local_only and "not a git repository" not in top.stderr:
+        if local_only and b"not a git repository" not in top.stderr:
             raise GitError("Cannot inspect the Git checkout")
         return GitSnapshot(is_git_repo=False)
 
-    repo_root = top.stdout.strip()
+    repo_root = os.fsdecode(top.stdout.removesuffix(b"\n"))
     branch_proc = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=resolved)
     branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else None
 
@@ -281,6 +304,21 @@ def _assert_no_partial_clone(repo_root: Path) -> None:
             raise GitError("Partial or promisor Git clones are unsupported for isolated worktrees")
 
 
+def _tree_attributes(root: Path, tree: str, names: Collection[str], paths: bytes) -> bytes:
+    """Read Git attributes as a checkout of ``tree`` sees them, whatever the present working tree holds."""
+    args = ["--stdin", "-z", *names]
+    found = _run_git(["check-attr", f"--source={tree}", *args], cwd=root, text=False, input_bytes=paths)
+    if found.returncode == 0:
+        return found.stdout
+    # Git before 2.40 has no --source, and its error text may be localized.
+    # Read the same tree into a private index without checking it out; any
+    # failure there still raises, so the check stays fail-closed.
+    with tempfile.TemporaryDirectory(prefix="oksoko-attributes-") as temp:
+        env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
+        _capture_git(root, ["-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "read-tree", tree], env=env)
+        return _capture_git(root, ["check-attr", "--cached", *args], env=env, input_bytes=paths)
+
+
 def _assert_no_external_checkout_filters(repo_root: Path, base_ref: str) -> None:
     """Fail closed before `git worktree add` if any tracked path activates an external Git filter."""
     tracked = sorted(_tree_entries(_capture_git(repo_root, ["ls-tree", "-r", "-z", base_ref])).keys())
@@ -308,28 +346,27 @@ def _assert_no_external_checkout_filters(repo_root: Path, base_ref: str) -> None
         raise GitError("Cannot verify Git filter attributes before worktree creation")
     _check_attr_output(wt_proc.stdout)
 
-    src_proc = _run_git(
-        ["check-attr", f"--source={base_ref}", "--stdin", "-z", "filter"],
-        cwd=repo_root, text=False, input_bytes=stdin_payload,
-    )
-    if src_proc.returncode == 0:
-        _check_attr_output(src_proc.stdout)
-    else:
-        # Git before 2.40 has no --source, and its error text may be localized.
-        # Read the same tree into a private index without checking it out; any
-        # failure there still raises, so the check stays fail-closed.
-        with tempfile.TemporaryDirectory(prefix="oksoko-attributes-") as temp:
-            env = {"GIT_INDEX_FILE": str(Path(temp) / "index")}
-            _capture_git(
-                repo_root,
-                ["-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "read-tree", base_ref],
-                env=env,
-            )
-            raw = _capture_git(
-                repo_root, ["check-attr", "--cached", "--stdin", "-z", "filter"],
-                env=env, input_bytes=stdin_payload,
-            )
-            _check_attr_output(raw)
+    _check_attr_output(_tree_attributes(repo_root, base_ref, ["filter"], stdin_payload))
+
+
+def _move_onto_empty_directory(source: Path, target: Path) -> None:
+    """Move a complete directory to its reserved name. A directory that holds anything is never replaced."""
+    if os.name != "nt":
+        os.rename(source, target)  # POSIX replaces only an empty directory.
+        return
+    for delay in (0.1, 0.2, 0.4, 0.8, 1.6, None):
+        try:
+            with suppress(FileNotFoundError):
+                if not is_real_directory(target.lstat()):
+                    raise NotADirectoryError(errno.ENOTDIR, "Not a directory", str(target))
+                target.rmdir()
+            os.rename(source, target)  # Windows replaces nothing.
+            return
+        except PermissionError:
+            # A virus scanner can still hold one of the new files.
+            if delay is None:
+                raise
+            time.sleep(delay)
 
 
 def create_isolated_worktree(
@@ -374,24 +411,77 @@ def create_isolated_worktree(
     safe_task = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in task_id)
     if not safe_task:
         raise GitError("Invalid worktree task ID")
-    target = worktrees_root.absolute() / safe_task
-    if os.path.lexists(target):
-        raise GitError("Managed worktree location already exists; existing files preserved")
-    target = validate_path_within(worktrees_root, target)
-    branch_name = f"oksoko/{safe_task}"
+    worktrees_root = worktrees_root.resolve(strict=True)
+    for suffix in count(1):
+        name = safe_task if suffix == 1 else f"{safe_task}-{suffix}"
+        target = worktrees_root / name
+        if os.path.lexists(target):
+            continue
+        branch_name = f"oksoko/{name}"
+        ref = f"refs/heads/{branch_name}"
+        found = _run_git(["show-ref", "--verify", "--quiet", ref], cwd=repo_root)
+        if found.returncode == 0:
+            continue
+        # A dangling symbolic branch would look absent to show-ref.
+        symbolic = _run_git(["symbolic-ref", "--quiet", ref], cwd=repo_root)
+        if found.returncode != 1 or symbolic.returncode not in (0, 1):
+            raise GitError("Cannot check the managed worktree branch")
+        if symbolic.returncode == 0:
+            continue
+        # Reserve the public name before creating the branch.
+        try:
+            target.mkdir()
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise GitError(f"Failed to create Git worktree: {exc}") from exc
+        break
     handle = WorktreeHandle(repo_root, target, branch_name, base_ref, snap.is_dirty, project_rel)
-    # The caller must own and durably record the intended location before Git
-    # can create a branch or touch a checkout. A failed reservation creates neither.
+    # Record the public directory before registering or populating the checkout.
     if reserve is not None:
         reserve(handle)
-    proc = _run_git(
-        ["worktree", "add", "-b", branch_name, str(target), base_ref],
-        cwd=repo_root,
-        timeout=30,
-    )
-    if proc.returncode != 0:
-        raise GitError(f"Failed to create Git worktree: {proc.stderr.strip()}")
 
+    staging = staged = None
+    try:
+        # Git writes to its target, and removes it on failure. So it completes the checkout in a private place.
+        staging = Path(tempfile.mkdtemp(prefix=".new-", dir=worktrees_root))
+        staged = staging / target.name
+        proc = _run_git(
+            ["-c", "worktree.useRelativePaths=false", "worktree", "add", "-b", branch_name, str(staged), base_ref],
+            cwd=repo_root, timeout=30, text=False,
+        )
+        if proc.returncode:
+            raise GitError(os.fsdecode(proc.stderr).strip() or "git worktree add failed")
+        git_dir = Path(os.fsdecode(_capture_git(staged, ["rev-parse", "--absolute-git-dir"]).removesuffix(b"\n")))
+        handle = replace(handle, directories={
+            target: _directory_identity(staged.lstat()), git_dir: _directory_identity(git_dir.lstat()),
+        })
+        gitfile = target / ".git"
+        pending = git_dir / "gitdir.lock"
+        with pending.open("xb") as file:
+            file.write((gitfile.as_posix().encode("utf-8") if os.name == "nt" else os.fsencode(gitfile)) + b"\n")
+        try:
+            _move_onto_empty_directory(staged, target)
+            pending.replace(git_dir / "gitdir")
+        except OSError:
+            with suppress(OSError):
+                pending.unlink()
+            raise
+    except (GitError, OSError) as exc:
+        kept = f" The new checkout stays at {staged}." if staged is not None and os.path.lexists(staged) else ""
+        raise GitError(
+            f"Failed to create Git worktree. Existing files at {target} were preserved.{kept} {exc}"
+        ) from exc
+    finally:
+        if staging is not None:
+            with suppress(OSError):
+                staging.rmdir()
+    # A checkout that cannot be read cannot be verified as unchanged.
+    try:
+        handle = replace(handle, initial_contents=worktree_contents(handle))
+    except (GitError, OSError, ValueError, RecursionError):
+        pass
+    handle.require_directories()
     return handle
 
 
@@ -813,26 +903,39 @@ def _bounded_blob(root: Path, oid: str, limit: int, env: dict[str, str]) -> byte
 
 
 def _rmtree_readonly(path: Path) -> None:
-    """Remove a private tree that can contain read-only Git objects."""
+    """Remove a private tree that can contain read-only Git objects.
+
+    What somebody else deletes meanwhile is gone, too, and no error.
+    """
     def retry(func, name, exc):
+        if isinstance(exc, FileNotFoundError):
+            return
         if not isinstance(exc, PermissionError) or func not in (os.unlink, os.rmdir):
             raise exc
         target = Path(name)
-        info = target.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise exc
-        if os.name != "nt" and target != path:
-            # On POSIX, removing an entry requires write access to its parent.
-            parent_mode = target.parent.lstat().st_mode
-            if not parent_mode & stat.S_IWUSR and stat.S_ISDIR(parent_mode):
-                os.chmod(target.parent, stat.S_IMODE(parent_mode) | stat.S_IWUSR)
-        os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        if os.name == "nt":
+            _make_deletable(target, exc)
+        else:
+            # Only the directory around an entry must be writable. The mode of a file can belong to a hard link
+            # outside this tree, and the directory around the tree itself is not ours.
+            mode = target.parent.lstat().st_mode
+            if target == path or mode & stat.S_IWUSR or not stat.S_ISDIR(mode):
+                raise exc
+            os.chmod(target.parent, stat.S_IMODE(mode) | stat.S_IWUSR)
         func(target)
 
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=retry)
     else:
         shutil.rmtree(path, onerror=lambda func, name, exc_info: retry(func, name, exc_info[1]))
+
+
+def _make_deletable(path: Path, exc: PermissionError) -> None:
+    """Clear the Windows read-only attribute only on an entry without other links."""
+    info = path.lstat()
+    if info.st_nlink > 1 or stat.S_ISLNK(info.st_mode) or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise exc
+    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
 
 
 def capture_worktree_deliverable(
@@ -845,8 +948,12 @@ def capture_worktree_deliverable(
     max_diff_summary_bytes: int = 65_536,
     include_diff_stats: bool = False,
     require_changes: bool = False,
+    unfinished: bool = False,
 ) -> DeliverableBundle:
-    """Snapshot worktree bytes against the original base using a private Git index."""
+    """Snapshot worktree bytes against the original base using a private Git index.
+
+    ``unfinished`` marks the changes of a writer that ran out of time. The approved digest covers the mark.
+    """
     excludes = [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])]
     wt = handle.worktree_path
     project = _project_scope(handle.project_rel_path.as_posix())
@@ -1040,6 +1147,7 @@ def capture_worktree_deliverable(
                 "skipped_sensitive_files": sorted(sensitive), "ignored_files": sorted(ignored - sensitive - tool_cache),
                 "tool_cache_files": sorted(tool_cache),
                 "patch_sha256": hashlib.sha256(patch).hexdigest(),
+                **({"unfinished": True} if unfinished else {}),
             }
             index.unlink()
         finally:
@@ -1347,15 +1455,47 @@ def _publish_move(source: Path, target: Path) -> None:
         os.rename(source, target)
 
 
-def _restore_move(root: Path, source: Path, target: Path) -> None:
-    """Move a directory entry without replacing an entry created by another writer."""
+def _directory_identity(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _require_directory(
+    info: os.stat_result | None, identity: str,
+    message: str = "The project directory was replaced while the delivery was being applied. "
+                   "Put the original directory back and apply the delivery again.",
+) -> None:
+    if info is None or _directory_identity(info) != identity:
+        raise GitError(message)
+
+
+def _require_directories(directories: Mapping[Path, str], *message: str) -> None:
+    """Raise if another directory has taken the place of an approved one."""
+    for path, identity in directories.items():
+        try:
+            info = path.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            info = None
+        _require_directory(info, identity, *message)
+
+
+def _restore_move(
+    root: Path, source: Path, target: Path, directories: Mapping[Path, str] | None = None,
+) -> None:
+    """Move a directory entry without replacing an entry created by another writer.
+
+    Nothing is moved into or out of a directory that is not the one in ``directories`` any more.
+    """
+    directories = directories or {}
     if os.name == "nt":
         platform = get_platform()
         for path in (source, target):
             path.relative_to(root)
             platform.verified_acl(path.parent, private=False)
-        platform.lstat(source)
-        _publish_move(source, target)
+        # The move goes by path. Nobody can replace the directories, or one above them, while they are held.
+        with platform.hold_directory(source.parent), platform.hold_directory(target.parent):
+            _require_directories(directories)
+            platform.lstat(source)
+            _publish_move(source, target)
         return
     libc = ctypes.CDLL(None, use_errno=True)
     if sys.platform.startswith("linux"):
@@ -1373,10 +1513,13 @@ def _restore_move(root: Path, source: Path, target: Path) -> None:
         stack.callback(os.close, root_fd)
 
         def parent_fd(path: Path) -> int:
-            fd = root_fd
-            for part in path.relative_to(root).parts[:-1]:
-                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                stack.callback(os.close, fd)
+            fd, current = root_fd, root
+            for part in (None, *path.relative_to(root).parts[:-1]):
+                if part is not None:
+                    fd, current = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd), current / part
+                    stack.callback(os.close, fd)
+                if current in directories:
+                    _require_directory(os.fstat(fd), directories[current])
             return fd
 
         src_fd, dst_fd = parent_fd(source), parent_fd(target)
@@ -1387,8 +1530,12 @@ def _restore_move(root: Path, source: Path, target: Path) -> None:
         os.fsync(src_fd)
 
 
-def _rollback_restore(root: Path, journal: Path, plan: dict[str, Any]) -> None:
+def _rollback_restore(
+    root: Path, journal: Path, plan: dict[str, Any], directories: Mapping[Path, str] | None = None,
+) -> None:
+    """Undo every move. If a directory was replaced meanwhile, the journal stays for the original one."""
     move_root = Path(os.path.commonpath((root, journal)))
+    _require_directories(directories or {})
     for number, entry in reversed(list(enumerate(plan["entries"]))):
         target = _safe_entry(root, entry["path"])
         backup = journal / f"old-{number}"
@@ -1401,22 +1548,23 @@ def _rollback_restore(root: Path, journal: Path, plan: dict[str, Any]) -> None:
             info = target.lstat()
             if actual != entry["after"] or [info.st_dev, info.st_ino] != entry["new_inode"]:
                 raise GitError(f"Concurrent change during restore recovery. Original retained in {journal}")
-            _restore_move(move_root, target, staged)
+            _restore_move(move_root, target, staged, directories)
             # Once removed, detect an editor that wrote before the move completed.
             if _restore_identity(staged, plan["algorithm"], permissions=plan.get("permissions", False)) != entry["after"]:
                 if not os.path.lexists(target):
-                    _restore_move(move_root, staged, target)
+                    _restore_move(move_root, staged, target, directories)
                 raise GitError(f"Concurrent change during restore recovery. Original retained in {journal}")
         if has_backup:
             if os.path.lexists(target):
                 raise GitError(f"Restore destination changed. Original retained in {journal}")
-            _restore_move(move_root, backup, target)
+            _restore_move(move_root, backup, target, directories)
         # A previous recovery may have completed a rename before its fsync.
         _sync_dir(target.parent)
+    _require_directories(directories or {})  # A file that is missing in another directory was not undone.
     _sync_dir(journal)
 
 
-def _retire_restore(journal: Path, restore_id: str | None = None) -> Path | None:
+def _retire_restore(journal: Path, restore_id: str | None = None, *, keep: bool = False) -> Path | None:
     if (journal / "committed").exists() and (restore_id is not None or any(journal.glob("old-*"))):
         # An editor may still hold an open descriptor to an original inode.
         # Keep those inodes recoverable even after a successful publish.
@@ -1424,19 +1572,20 @@ def _retire_restore(journal: Path, restore_id: str | None = None) -> Path | None
         _publish_move(journal, archive)
         _sync_dir(journal.parent)
         return None
-    garbage = journal.with_name(f"retired-{restore_id}" if restore_id is not None else "cleanup")
+    garbage = journal.with_name(f"retired-{restore_id}" if restore_id is not None else f"cleanup-{uuid.uuid4().hex}")
     _publish_move(journal, garbage)
     _sync_dir(journal.parent)
     if restore_id is not None:
         # Keep the retired plan until the database acknowledges retirement.
         return garbage
-    _rmtree_readonly(garbage)
+    if not keep:
+        _rmtree_readonly(garbage)
     return None
 
 
 def _finish_restore(
     journal: Path, application: RestoreApplication | None, pending_id: str | None,
-    *, restore_id: str | None = None, committed: bool = False, retired: bool = False,
+    *, restore_id: str | None = None, committed: bool = False, retired: bool = False, legacy: bool = False,
 ) -> None:
     if retired:
         # The previous process may have stopped before syncing the retirement rename.
@@ -1446,9 +1595,10 @@ def _finish_restore(
         garbage = _retire_restore(journal, restore_id if committed else pending_id)
     if pending_id is not None:
         # Backup removal consults the pending ID under the same checkout lock.
-        application.set_pending_id(pending_id, None, committed=committed)
+        application.set_pending_id(pending_id, None, committed=committed, **({"legacy_journal": True} if legacy else {}))
     if garbage is not None:
-        _rmtree_readonly(garbage)
+        # Only a cleanup name tells another installation that retirement was recorded.
+        _retire_restore(garbage)
 
 
 def _restore_receipt(
@@ -1505,6 +1655,15 @@ def _restore_receipt(
     return task, approval, paths, exists
 
 
+def _journal_changed(journal: Path) -> bool:
+    """Return whether a journal can have changed the checkout.
+
+    An apply moves no file before its plan is published. A journal without a plan, a commit marker or originals
+    cannot have changed files. The next apply sets it aside, and nothing waits for it.
+    """
+    return any(entry in ("plan.json", "committed") or entry.startswith("old-") for entry in os.listdir(journal))
+
+
 def _read_restore_plan(journal: Path) -> tuple[dict[str, Any], str]:
     descriptor = get_platform().open_nofollow(journal / "plan.json", os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     with os.fdopen(descriptor, "rb") as source:
@@ -1526,14 +1685,18 @@ def _read_restore_plan(journal: Path) -> tuple[dict[str, Any], str]:
 
 
 def _recover_restore(
-    root: Path, state: Path, application: RestoreApplication | None,
+    root: Path, state: Path, application: RestoreApplication | None, directories: Mapping[Path, str], *,
+    own: str | None = None, unmoved: bool = False,
 ) -> tuple[str, str, list[str]] | None:
-    pending_id = application.pending_id() if application is not None and application.pending_id else None
-    garbage = state / "cleanup"
-    if pending_id is None and garbage.exists():
-        _rmtree_readonly(garbage)
+    """Finish or roll back a journal. A failed apply may recover only the journal it created."""
     journal = state / "active"
-    retired = not os.path.lexists(journal)
+    if own is not None:
+        try:
+            _require_directory(journal.lstat(), own)
+        except FileNotFoundError:
+            return None
+    pending_id = application.pending_id() if application is not None and application.pending_id else None
+    retired = own is None and not os.path.lexists(journal)
     if retired:
         if pending_id is None:
             return None
@@ -1543,7 +1706,7 @@ def _recover_restore(
         journal = archive if os.path.lexists(archive) else state / f"retired-{pending_id}"
         if not os.path.lexists(journal):
             return None
-    if not stat.S_ISDIR(journal.lstat().st_mode):
+    if not is_real_directory(journal.lstat()):
         raise GitError("Unsafe restore journal directory")
     try:
         marker = (journal / "committed").lstat()
@@ -1556,8 +1719,11 @@ def _recover_restore(
     try:
         plan, restore_id = _read_restore_plan(journal)
     except FileNotFoundError:
-        if not retired and pending_id is None and not committed:
-            _retire_restore(journal)
+        # Without its plan, nobody can tell where an original belongs.
+        if not retired and pending_id is None and not _journal_changed(journal):
+            if own is not None:
+                _require_directories({journal: own})
+            _retire_restore(journal, keep=own is None)
             return None
         raise GitError("Cannot verify the restore journal plan")
     if ((pending_id is not None and restore_id != pending_id)
@@ -1570,7 +1736,12 @@ def _recover_restore(
         raise GitError("Interrupted restore requires apply from its original project")
     recovered = None
     if not committed and not retired:
-        _rollback_restore(root, journal, plan)
+        if pending_id is None and own is None and receipt is not None and application.set_pending_id is not None:
+            # The ledger does not know this journal yet. Without its ID, the restore that wrote it would stay open.
+            application.set_pending_id(None, restore_id)
+            pending_id = restore_id
+        if not unmoved:
+            _rollback_restore(root, journal, plan, directories)
     elif committed and receipt is not None:
         # Establish durability even if the original commit marker sync failed.
         _sync_dir(journal)
@@ -1579,8 +1750,10 @@ def _recover_restore(
         if pending_id is None and application.set_pending_id is not None:
             application.set_pending_id(None, restore_id, receipt=receipt)
             pending_id = restore_id
+    if own is not None:
+        _require_directories({journal: own})
     _finish_restore(journal, application, pending_id, restore_id=restore_id if receipt is not None else None,
-                    committed=committed, retired=retired)
+                    committed=committed, retired=retired, legacy=not committed and "restore_id" not in plan)
     return recovered
 
 
@@ -1756,6 +1929,7 @@ def preview_excluded_inclusion(
 def _stage_restore(
     bundle: Path, root: Path, journal: Path, manifest: dict[str, Any], excludes: list[str],
     *, include: ExcludedInclusion | None = None, source_digest: str = "", preview: bool = False,
+    journal_identity: str | None = None,
 ) -> dict[str, Any]:
     bundle = get_platform().canonical_state_path(bundle)
     project = _project_scope(manifest.get("project_rel_path", "."))
@@ -1805,6 +1979,8 @@ def _stage_restore(
 
     if _check_new_ignored_entries(root, changed - set(base), base) - included.keys():
         raise GitError("Deliverable would introduce ignored files")
+    if journal_identity is not None:
+        _require_directories({journal: journal_identity})
     plan = {"algorithm": identity_algorithm, "permissions": True, "entries": []}
     objects = journal / "objects"
     env = _private_git_objects(root, objects) if manifest.get("format_version") == 3 else None
@@ -1872,15 +2048,7 @@ def _stage_restore(
                         raise GitError(f"Restore checkout violates sensitive-file policy: {path!r}")
                     if include is not None and _canonical_blob(conversion_root, path, checkout, env=env) != oid:
                         raise GitError(f"Restore checkout conversion does not round trip at {path!r}")
-                if include is None:
-                    # Preserve the plain restore's staged copy, fed only by verified bytes.
-                    payload = journal / "payload"
-                    _write_durable(payload, checkout)
-                    _write_durable(destination, b"")
-                    shutil.copyfile(payload, destination)
-                    payload.unlink()
-                else:
-                    _write_durable(destination, checkout)
+                _write_durable(destination, checkout)
                 old_path = "" if rel == Path(".") else rel.as_posix()
                 previous = raw_before.get(old_path) if raw_before is not None else None
                 # Preview uses temporary storage with its own inherited Windows DACL.
@@ -1896,14 +2064,15 @@ def _stage_restore(
                     raise GitError("Combined delivery aliases protected content")
                 final_rows.append({**entry, "mode": mode, "canonical_oid": oid,
                                    "size_bytes": len(checkout), "sha256": hashlib.sha256(checkout).hexdigest()})
-                disk_mode = "100644" if os.name == "nt" and mode == "100755" else mode
-                key = "" if rel == Path(".") else rel.as_posix()
-                approved_stage[key] = [disk_mode, _raw_blob_oid(checkout, identity_algorithm)]
+            disk_mode = "100644" if os.name == "nt" and mode == "100755" else mode
+            key = "" if rel == Path(".") else rel.as_posix()
+            approved_stage[key] = [disk_mode, _raw_blob_oid(checkout, identity_algorithm)]
+        # Only the parents of the approved files may be directories, and a deletion stages nothing at all.
+        directories = {parent.as_posix() for key in approved_stage if key for parent in Path(key).parents}
+        approved_stage.update(dict.fromkeys(("" if key == "." else key for key in directories), ["dir", ""]))
         after = _restore_identity(staged, identity_algorithm, permissions=True)
-        if include is not None:
-            actual_stage = {key: identity[:2] for key, identity in (after or {}).items() if identity[0] != "dir"}
-            if actual_stage != approved_stage:
-                raise GitError("Staged checkout bytes or modes differ from the approval records")
+        if {key: identity[:2] for key, identity in (after or {}).items()} != approved_stage:
+            raise GitError("Staged checkout bytes or modes differ from the approval records")
         info = staged.lstat() if after is not None else None
         plan["entries"].append({"path": name, "before": raw_before, "after": after,
                                 "new_inode": [info.st_dev, info.st_ino] if info else None,
@@ -2046,7 +2215,7 @@ def restore_backups(
     target_root: Path, *, remove: Iterable[str] = (),
     pending_ids: Callable[[], set[str]] | None = None,
 ) -> dict[str, int]:
-    """List completed backup sizes and remove only explicitly selected archives."""
+    """List backup and set-aside journal sizes and remove only explicitly selected archives."""
     root = target_root.resolve(strict=True)
     if git_checkout_root(root) != root:
         raise GitError("Restore backup target must be the Git checkout root")
@@ -2056,12 +2225,12 @@ def restore_backups(
 
     def size(path: Path) -> int:
         info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
+        if is_real_directory(info):
             return sum(size(child) for child in path.iterdir())
         return info.st_size
 
     with ExitStack() as locks:
-        archives = {}
+        archives: dict[str, list[Path]] = {}
         directories = []
         if os.path.lexists(state):
             locks.enter_context(_restore_state_lock(state, create=False))
@@ -2071,25 +2240,30 @@ def restore_backups(
             directories.append(legacy)
         for directory in directories:
             for path in directory.iterdir():
-                if re.fullmatch(r"committed-[0-9a-f]{32}", path.name) and stat.S_ISDIR(path.lstat().st_mode):
+                if not re.fullmatch(r"cleanup|(?:committed|cleanup|retired)-[0-9a-f]{32}", path.name):
+                    continue
+                if not is_real_directory(path.lstat()):
+                    continue
+                if path.name.startswith("committed-"):
                     try:
-                        if stat.S_ISREG((path / "committed").lstat().st_mode):
-                            if path.name in archives:
-                                raise GitError("Multiple restore backups have the same identifier")
-                            archives[path.name] = path
+                        if not stat.S_ISREG((path / "committed").lstat().st_mode):
+                            continue
                     except FileNotFoundError:
                         continue
+                archives.setdefault(path.name, []).append(path)
         if selected - archives.keys():
             raise GitError("Selected restore backup is unavailable")
-        if selected and pending_ids is not None and any(
-            f"committed-{restore_id}" in selected for restore_id in pending_ids()
+        if any(name.startswith("retired-") for name in selected) or (
+            selected and pending_ids is not None and any(f"committed-{key}" in selected for key in pending_ids())
         ):
             raise GitError("Selected backup has a pending restore. Complete it with deliverables apply first.")
+        if any(len(archives[name]) > 1 for name in selected):
+            raise GitError("Multiple restore backups have the same identifier")
         for name in sorted(selected):
-            path = archives.pop(name)
+            path, = archives.pop(name)
             _rmtree_readonly(path)
             _sync_dir(path.parent)
-        return {name: size(path) for name, path in sorted(archives.items())}
+        return {name: sum(size(path) for path in paths) for name, paths in sorted(archives.items())}
 
 
 def _is_restore_downgrade_marker(path: Path) -> bool:
@@ -2101,47 +2275,121 @@ def _is_restore_downgrade_marker(path: Path) -> bool:
         return stat.S_ISREG(os.fstat(marker.fileno()).st_mode) and marker.read(info.st_size + 1) == _RESTORE_DOWNGRADE_MARKER
 
 
-def inspect_restore_journals(project_path: Path) -> tuple[bool, list[Path]]:
-    """Return whether the checkout is verifiable and list its active journal paths."""
-    lstat = get_platform().lstat
+def inspect_restore_journals(
+    project_path: Path, pending_id: str | None = None, *, project_id: str | None = None,
+) -> tuple[bool, list[Path]]:
+    """Return whether the checkout is verifiable and list its active journal paths.
+
+    A journal with ``pending_id`` also counts under the names it gets before the database records its end, and
+    in every repository around this checkout, because a later ``git init`` can hide the one that holds it.
+    With ``project_id``, so does an active journal that names this project, which can be older than the record of
+    pending IDs, and one that names another project does not count in any repository.
+    Other journals there, and repositories that this account cannot read, belong to other projects.
+    A directory without ``.git`` is searched at the older place, where a linked checkout that lost its ``.git`` file
+    during a restore can still hold a journal. Above the project, only one that belongs to it counts there.
+    """
+    verified, journals = None, []
     for directory in (project_path, *project_path.parents):
         try:
-            git_entry = lstat(directory / ".git")
+            git_entry = get_platform().lstat(directory / ".git")
         except (FileNotFoundError, NotADirectoryError):
-            continue
-        top = _run_git(["rev-parse", "--show-toplevel"], directory, text=False)
-        if top.returncode == 0:
-            root = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
-            state = _restore_state_path(root)
-        elif (stat.S_ISDIR(git_entry.st_mode)
-              and top.stderr.strip() == b"fatal: not a git repository (or any of the parent directories): .git"):
-            # An empty .git directory can be a sandbox placeholder. Check for a journal
-            # at the standard paths even if Git cannot recognize the administrative directory.
-            root = directory
-            state = root / ".git" / _RESTORE_STATE
+            git_entry = None
+        except UnsafePathError:
+            # On Windows the adapter can refuse the link before the OS reports the loop.
+            try:
+                os.stat(directory)
+            except OSError as exc:
+                if is_symlink_loop(exc):
+                    continue
+            raise
+        except OSError as exc:
+            if not is_symlink_loop(exc):
+                raise
+            continue  # It leads to no directory, so no journal can be there.
+        if git_entry is None:
+            around, root, state = directory != project_path, directory, directory / ".git" / _RESTORE_STATE
         else:
-            raise GitError("Cannot verify the Git checkout")
-        break
-    else:
-        return False, []
+            around = verified is not None
+            try:
+                top = _run_git(["rev-parse", "--show-toplevel"], directory, text=False)
+                if top.returncode == 0:
+                    root = Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
+                    state = _restore_state_path(root)
+                elif around or (stat.S_ISDIR(git_entry.st_mode) and top.stderr.strip()
+                                == b"fatal: not a git repository (or any of the parent directories): .git"):
+                    # An empty .git directory can be a sandbox placeholder. Check for a journal
+                    # at the standard paths even if Git cannot recognize the administrative directory.
+                    root = directory
+                    state = root / ".git" / _RESTORE_STATE
+                else:
+                    raise GitError("Cannot verify the Git checkout")
+            except GitError:
+                if not around:
+                    raise
+                root, state = directory, directory / ".git" / _RESTORE_STATE
+            if not around:
+                verified = top.returncode == 0 and project_path.is_dir()
+        try:
+            found = _restore_journals(root, state, pending_id)
+        except (OSError, UnsafePathError):
+            if not around:
+                raise
+            continue
+        journals += [path for path in found if (
+            _belongs_to(path, pending_id, project_id) if around else not _names_another(path, pending_id, project_id))]
+        if journals or git_entry is not None and pending_id is None and project_id is None:
+            break
+    return bool(verified), journals
 
-    journals = []
-    legacy = root / _RESTORE_STATE
+
+def _restore_owner(journal: Path) -> tuple[str, object]:
+    """Return the ID of an active journal and the project that its receipt names, if there is one."""
+    plan, restore_id = _read_restore_plan(journal)
+    receipt = plan.get("application")
+    return restore_id, receipt.get("project_id") if isinstance(receipt, dict) else None
+
+
+def _belongs_to(journal: Path, restore_id: str | None, project_id: str | None) -> bool:
+    if journal.name != "active":
+        return journal.name.endswith(f"-{restore_id}")
+    try:
+        found, owner = _restore_owner(journal)
+    except (GitError, OSError, ValueError):
+        return False  # The plan of a pending restore was complete before the database learned its ID.
+    return found == restore_id or owner is not None and owner == project_id
+
+
+def _names_another(journal: Path, restore_id: str | None, project_id: str | None) -> bool:
+    if project_id is None or journal.name != "active":
+        return False
+    try:
+        found, owner = _restore_owner(journal)
+    except (GitError, OSError, ValueError):
+        return False  # It can be the one of this project.
+    return found != restore_id and owner not in (None, project_id)
+
+
+def _restore_journals(root: Path, state: Path, pending_id: str | None) -> list[Path]:
+    lstat, journals, legacy = get_platform().lstat, [], root / _RESTORE_STATE
     for location in (state, legacy):
         try:
             info = lstat(location)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         if not stat.S_ISDIR(info.st_mode):
             if location == legacy and _is_restore_downgrade_marker(legacy):
                 continue
             raise GitError("Unsafe restore state directory")
-        try:
-            lstat(location / "active")
-        except FileNotFoundError:
-            continue
-        journals.append(location / "active")
-    return top.returncode == 0 and project_path.is_dir(), journals
+        for name in ("active", *((f"committed-{pending_id}", f"retired-{pending_id}") if pending_id else ())):
+            try:
+                found = lstat(location / name)
+            except FileNotFoundError:
+                continue
+            if name == "active" and pending_id is None and stat.S_ISDIR(found.st_mode) and not _journal_changed(
+                    location / name):
+                continue
+            journals.append(location / name)
+    return journals
 
 
 def has_pending_restore(project_path: Path) -> bool:
@@ -2177,7 +2425,9 @@ def _linked_restore_guard(marker: Path, state: Path) -> Iterator[None]:
     try:
         yield
     finally:
-        if not os.path.lexists(state / "active") and _is_restore_downgrade_marker(marker):
+        # The marker is gone with its directory if that was replaced meanwhile.
+        if (not os.path.lexists(state / "active") and os.path.lexists(marker)
+                and _is_restore_downgrade_marker(marker)):
             marker.unlink()
             _sync_dir(marker.parent)
 
@@ -2188,6 +2438,7 @@ def restore_deliverable(
     application: RestoreApplication | None = None, include: ExcludedInclusion | None = None,
     expected_include_sha256: str | None = None,
     accept_inclusion: Callable[[StagedInclusion], None] | None = None,
+    directories: Mapping[Path, str] | None = None,
 ) -> list[str]:
     """Restore against Git base identities with durable, restartable rollback."""
     root = target_root.resolve(strict=True)
@@ -2200,9 +2451,12 @@ def restore_deliverable(
         raise GitError("Included restore requires a confirmed approval and acceptance check")
     if application is not None and bool(application.pending_id) != bool(application.set_pending_id):
         raise GitError("Restore tracking requires both read and update access")
+    directories = directories or (application.directories if application is not None else {})
     state = _restore_state_path(root)
     with ExitStack() as locks:
+        _require_directories(directories)  # Before the first write
         locks.enter_context(_restore_state_lock(state))
+        _require_directories(directories)
         legacy = root / _RESTORE_STATE
         linked = state.parent != root / ".git"
         legacy_journal = os.path.lexists(legacy) and not _is_restore_downgrade_marker(legacy)
@@ -2217,8 +2471,8 @@ def restore_deliverable(
             if application is not None:
                 raise GitError("Managed restore requires an approved manifest digest")
             if legacy_journal:
-                _recover_restore(root, legacy, application)
-            _recover_restore(root, state, application)
+                _recover_restore(root, legacy, application, directories)
+            _recover_restore(root, state, application, directories)
         try:
             manifest, digest = verify_deliverable_with_digest(deliverable_dir, sensitive_excludes=sensitive_excludes)
         except (GitError, OSError) as exc:
@@ -2241,11 +2495,11 @@ def restore_deliverable(
                 *_, already_applied = _restore_receipt(application, receipt, committed=False)
         if expected_manifest_sha256 is not None:
             if legacy_journal and os.path.lexists(legacy / "active"):
-                recovered = _recover_restore(root, legacy, application)
+                recovered = _recover_restore(root, legacy, application, directories)
             else:
-                recovered = _recover_restore(root, state, application)
+                recovered = _recover_restore(root, state, application, directories)
                 if recovered is None and legacy_journal:
-                    recovered = _recover_restore(root, legacy, application)
+                    recovered = _recover_restore(root, legacy, application, directories)
             if (application is not None and application.pending_id is not None
                     and application.verified_receipt is not None
                     and recovered is None
@@ -2265,7 +2519,7 @@ def restore_deliverable(
                 if recovered is not None and recovered[:2] == (task_id, expected_include_sha256 or digest):
                     return recovered[2]
                 if already_applied:
-                    raise GitError("Approved deliverable has already been applied")
+                    raise DeliverableAlreadyApplied()
         restore_checkout_changes(root, [*applied_files, *(include.paths if include else ())], reject_conflicts=True)
         if linked and legacy_journal:
             # Keep using the compatible location when a legacy directory already exists.
@@ -2273,12 +2527,15 @@ def restore_deliverable(
         move_root = Path(os.path.commonpath((root, state)))
         journal = state / "active"
         restore_id = uuid.uuid4().hex if application is not None and application.set_pending_id else None
+        _require_directories(directories)
+        unmoved = True
         _mkdir_private(journal)
+        own = _directory_identity(journal.lstat())
         _sync_dir(state)
         try:
             plan = _stage_restore(
                 deliverable_dir, root, journal, manifest, [*DEFAULT_SENSITIVE_EXCLUDES, *(sensitive_excludes or [])],
-                include=include, source_digest=digest,
+                include=include, source_digest=digest, journal_identity=own,
             )
             if include is not None:
                 staged = plan.pop("inclusion")
@@ -2292,7 +2549,7 @@ def restore_deliverable(
                 })
                 *_, already_applied = _restore_receipt(application, receipt, committed=False)
                 if already_applied:
-                    raise GitError("Approved deliverable has already been applied")
+                    raise DeliverableAlreadyApplied()
             if receipt is not None:
                 plan["application"] = receipt
             if restore_id is not None:
@@ -2302,41 +2559,50 @@ def restore_deliverable(
             for directory, _, _ in os.walk(journal, topdown=False):
                 _sync_dir(Path(directory))
             restore_checkout_changes(root, (entry["path"] for entry in plan["entries"]), reject_conflicts=True)
+            _require_directories(directories)
+            unmoved = False
             if restore_id is not None:
                 application.set_pending_id(None, restore_id, receipt=receipt)
             for number, entry in enumerate(plan["entries"]):
                 target = _safe_entry(root, entry["path"])
                 backup = journal / f"old-{number}"
                 if entry["before"] is not None:
-                    _restore_move(move_root, target, backup)
+                    _restore_move(move_root, target, backup, directories)
                     info = backup.lstat()
                     if ([info.st_dev, info.st_ino] != entry["old_inode"]
                             or _restore_identity(backup, plan["algorithm"], permissions=True) != entry["before"]):
                         raise GitError(f"Restore conflict at {entry['path']!r}")
                 if entry["after"] is not None:
                     staged_path = journal / f"new-{number}"
-                    if include is not None:
-                        info = staged_path.lstat()
-                        if ([info.st_dev, info.st_ino] != entry["new_inode"]
-                                or _restore_identity(staged_path, plan["algorithm"], permissions=True) != entry["after"]):
-                            raise GitError("Approved staging changed before publication")
-                    _restore_move(move_root, staged_path, target)
-                    if include is not None:
-                        info = target.lstat()
-                        if ([info.st_dev, info.st_ino] != entry["new_inode"]
-                                or _restore_identity(target, plan["algorithm"], permissions=True) != entry["after"]):
-                            raise GitError("Approved staging changed during publication")
+                    info = staged_path.lstat()
+                    if ([info.st_dev, info.st_ino] != entry["new_inode"]
+                            or _restore_identity(staged_path, plan["algorithm"], permissions=True) != entry["after"]):
+                        raise GitError("Approved staging changed before publication")
+                    _restore_move(move_root, staged_path, target, directories)
+                    info = target.lstat()
+                    if ([info.st_dev, info.st_ino] != entry["new_inode"]
+                            or _restore_identity(target, plan["algorithm"], permissions=True) != entry["after"]):
+                        raise GitError("Approved staging changed during publication")
                 elif os.path.lexists(target):
                     raise GitError(f"Restore conflict at {entry['path']!r}")
             _write_durable(journal / "commit.tmp", b"")
-            _publish_move(journal / "commit.tmp", journal / "committed")
+            # The marker, like the files, must not reach a directory that took the place of the approved one.
+            _restore_move(move_root, journal / "commit.tmp", journal / "committed", directories)
             _sync_dir(journal)
-        except BaseException:
+        except BaseException as exc:
             if (journal / "committed").exists():
+                _require_directories({journal: own})
                 # A failed sync leaves the outcome uncertain. Keep the journal.
                 raise
-            _recover_restore(root, state, application)
+            try:
+                _recover_restore(root, state, application, directories, own=own, unmoved=unmoved)
+            except (GitError, OSError):
+                _require_directories(directories)  # This reason says more than a missing file or a conflict with it.
+                raise
+            if isinstance(exc, (GitError, OSError)):
+                _require_directories(directories)
             raise
+        _require_directories(directories)  # Otherwise the next apply in the original directory records the result.
         if receipt is not None:
             # Keep the committed journal until the fenced receipt is durable.
             _restore_receipt(application, receipt, committed=True, restore_id=restore_id)
@@ -2352,45 +2618,12 @@ def capture_worktree_diff(handle: WorktreeHandle, max_bytes: int = 65_536) -> st
         ).diff_summary
 
 
-def remove_isolated_worktree(
-    handle: WorktreeHandle, delete_branch: bool = True, *, expected_tip: str | None = None,
-) -> bool:
-    """Remove the checkout and compare the recorded tip before deleting its branch."""
-    try:
-        registered = os.path.lexists(handle.worktree_path)
-        if not registered:
-            worktrees = _capture_git(handle.repo_root, ["worktree", "list", "--porcelain", "-z"])
-            registered = b"worktree " + os.fsencode(handle.worktree_path) in worktrees.split(b"\0")
-        if registered:
-            removed = _run_git(["worktree", "remove", "--force", str(handle.worktree_path)], cwd=handle.repo_root)
-            if removed.returncode:
-                return False
-        if delete_branch and handle.branch_name.startswith("oksoko/"):
-            return _delete_worktree_branch(handle, expected_tip if expected_tip is not None else handle.base_ref)
-        return True
-    except (GitError, OSError):
-        return False
-
-
-def _delete_worktree_branch(handle: WorktreeHandle, expected_tip: str) -> bool:
-    ref = f"refs/heads/{handle.branch_name}"
-    refs = _capture_git(handle.repo_root, ["for-each-ref", "--format=%(refname)", ref])
-    if ref.encode() not in refs.splitlines():
-        return True
-    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected_tip):
-        return False
-    worktrees = _capture_git(handle.repo_root, ["worktree", "list", "--porcelain", "-z"])
-    if b"branch " + ref.encode() in worktrees.split(b"\0"):
-        return False
-    return not _run_git(["update-ref", "--no-deref", "-d", ref, expected_tip], cwd=handle.repo_root).returncode
-
-
 def _raise_walk_error(exc: OSError) -> None:
     raise exc
 
 
 def _entry_identity(info: os.stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def project_file_snapshot(
@@ -2443,42 +2676,59 @@ def project_file_snapshot(
     return snapshot
 
 
-def worktree_contents(handle: WorktreeHandle) -> dict[Path, tuple[int, ...] | bytes]:
-    """Fingerprint checkout entries, including ignored files and empty directories."""
+def is_real_directory(info: os.stat_result) -> bool:
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
 
-    if not stat.S_ISDIR(handle.worktree_path.lstat().st_mode):
-        raise GitError("The isolated worktree is no longer a directory")
-    contents: dict[Path, tuple[int, ...] | bytes] = {}
-    for root, dirs, files in os.walk(handle.worktree_path, onerror=_raise_walk_error):
-        for path in (Path(root), *(Path(root) / name for name in (*dirs, *files))):
-            contents[path] = _entry_identity(path.lstat())
-    git_checks = {
-        "HEAD": ["rev-parse", "HEAD"],
-        "branch": ["rev-parse", "--symbolic-full-name", "HEAD"],
-        "index": ["ls-files", "--stage", "-v", "-z"],
-    }
-    for name, args in git_checks.items():
-        result = _run_git(args, cwd=handle.worktree_path, text=False)
+
+def existing_checkout(path: str | Path | None) -> str | None:
+    if path:
+        try:
+            if is_real_directory(Path(path).lstat()):
+                return str(path)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def worktree_contents(handle: WorktreeHandle) -> WorktreeContents:
+    """Fingerprint checkout entries, including ignored files and empty directories."""
+    path = handle.worktree_path
+    contents: WorktreeContents = {}
+    pending = [path]
+    while pending:
+        entry = pending.pop()
+        info = entry.lstat()
+        if is_real_directory(info):
+            pending.extend(entry.iterdir())
+        elif entry == path:
+            raise GitError("Unexpected entry in the isolated checkout")
+        if entry in contents:
+            raise GitError("Ambiguous path in the isolated checkout")
+        identity = _entry_identity(info)
+        contents[entry] = (
+            (identity, _sha256_file(entry)) if os.name == "nt" and stat.S_ISREG(info.st_mode) else identity
+        )
+    for field, args in (
+        ("HEAD", ["rev-parse", "HEAD"]),
+        ("branch", ["rev-parse", "--symbolic-full-name", "HEAD"]),
+        ("index", ["ls-files", "--stage", "-v", "-z"]),
+    ):
+        result = _run_git(args, cwd=path, text=False)
         if result.returncode:
             raise GitError("Cannot verify the isolated worktree's Git state")
-        contents[Path(name)] = result.stdout.strip()
+        contents[Path(field)] = result.stdout.strip()
+    for name in ("config.worktree", "info/sparse-checkout", "logs/HEAD", f"logs/refs/heads/{handle.branch_name}"):
+        location = _capture_git(path, ["rev-parse", "--git-path", name]).removesuffix(b"\n")
+        try:
+            contents[Path(name)] = (path / os.fsdecode(location)).read_bytes()
+        except FileNotFoundError:
+            contents[Path(name)] = None
     return contents
 
 
-def discard_unstarted_worktree(handle: WorktreeHandle) -> bool:
-    """Remove only an untouched managed checkout at the exact creation commit."""
-    if not handle.branch_name.startswith("oksoko/"):
+def worktree_unchanged(handle: WorktreeHandle) -> bool:
+    """Check whether execution can continue without this checkout."""
+    try:
+        return handle.initial_contents is not None and worktree_contents(handle) == handle.initial_contents
+    except (GitError, OSError, ValueError, RecursionError):
         return False
-    status = _run_git(
-        ["status", "--porcelain", "--ignored", "--untracked-files=all"],
-        cwd=handle.worktree_path,
-    )
-    head = _run_git(["rev-parse", "HEAD"], cwd=handle.worktree_path)
-    branch = _run_git(["symbolic-ref", "--short", "HEAD"], cwd=handle.worktree_path)
-    if (status.returncode or status.stdout or head.returncode or head.stdout.strip() != handle.base_ref
-            or branch.returncode or branch.stdout.strip() != handle.branch_name):
-        return False
-    removed = _run_git(["worktree", "remove", str(handle.worktree_path)], cwd=handle.repo_root)
-    if removed.returncode:
-        return False
-    return _delete_worktree_branch(handle, handle.base_ref)

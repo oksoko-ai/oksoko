@@ -28,6 +28,52 @@ def no_findings(observation):
             "observation": observation, "reason": "The extent matches the expected fixture."}
 
 
+class GuidedRequestTests(unittest.TestCase):
+    """Version 8 keeps the rules of version 7 and explains them in the request."""
+
+    REPORTS = {"r1-1": "F-01 | src/a.py:3 | the loop never checks the limit",
+               "r1-2": "I read src/b.py completely and found no defect."}
+
+    def test_a_short_report_with_escaped_characters_can_be_quoted(self):
+        reports = {"r1-1": "Found <x>&y", "r1-2": "A longer report without a finding in src/example.py."}
+        current = packet(reports, 8)
+        self.assertIn("Found &lt;x&gt;&amp;y", current.prompt)
+        self.assertIn("in a quote, write the character itself", current.prompt)
+        for quote, state in (("Found <x>&y", "evaluated"), ("Found &lt;x&gt;&amp;y", "invalid"), ("Found", "invalid")):
+            line = json.dumps({"type": "ROUND_2_EVALUATION", "part": current.id, "evidence": {
+                "r1-1": quote, "r1-2": "A longer report without a finding"}, "assessments": {
+                "r1-1": {"status": "no_findings", "criterion": "scope", "observation": quote, "reason": "Names no defect."},
+                "r1-2": {"status": "unresolved", "missing": "the file"}}})
+            with self.subTest(quote=quote):
+                self.assertEqual(current.source_assessments(line)["r1-1"], state)
+
+    def test_the_template_names_every_field_and_is_not_an_answer(self):
+        current = packet(self.REPORTS, 8)
+        template = next(line for line in current.prompt.splitlines() if line.startswith('{"type":"ROUND_2_EVALUATION"'))
+        self.assertEqual(json.loads(template)["evidence"].keys(), self.REPORTS.keys())
+        self.assertEqual(set(current.source_assessments(template).values()), {"invalid"})
+        filled = json.loads(template)
+        filled["evidence"] = dict(self.REPORTS)
+        for key, body in self.REPORTS.items():
+            filled["assessments"][key].update(location=body[:9], observation=body)
+        self.assertEqual(set(current.source_assessments(json.dumps(filled)).values()), {"invalid"})
+        # Saved version 7 councils never had this template, so their rules stay as they were.
+        self.assertEqual(set(packet(self.REPORTS, 7).source_assessments(json.dumps(filled)).values()), {"evaluated"})
+        for key in self.REPORTS:
+            filled["assessments"][key]["finding"] = "Confirmed against the source file."
+        self.assertEqual(set(current.source_assessments(json.dumps(filled)).values()), {"evaluated"})
+
+    def test_version_7_requests_of_saved_councils_do_not_change(self):
+        # The digest binds the request text of councils saved before 0.8.7.
+        self.assertEqual(sha256(packet(self.REPORTS, 7).prompt.encode()).hexdigest(), VERSION_7_REQUEST_SHA256)
+        reply = evaluation(packet(self.REPORTS, 7), self.REPORTS, {key: no_findings(body) for key, body in self.REPORTS.items()})
+        for version in (7, 8):
+            self.assertTrue(packet(self.REPORTS, version).evaluated(reply))
+
+
+VERSION_7_REQUEST_SHA256 = "267c20410ec33d3806ddac52745cb85e87518779e0b4c5977c6d1f64a055f1df"
+
+
 class RoundTwoEvidenceGuardTests(unittest.TestCase):
     def test_retry_quote_without_assessment_cannot_hide_contradictory_evidence(self):
         reports = {"r1-1": "The panel shows three buttons.", "r1-2": "The setup has two phases."}

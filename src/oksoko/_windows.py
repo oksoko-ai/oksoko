@@ -381,6 +381,26 @@ def _pinned_path(
         yield acl
 
 
+@contextmanager
+def held_directory(path: Path):
+    """Keep a directory, and with it those above it, from being renamed or deleted.
+
+    Windows applies the share mode, which leaves out FILE_SHARE_DELETE here, only to a handle that can read the
+    entries. The handles of _pinned_path cannot.
+    """
+    create = kernel("CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p,
+                    w.DWORD, w.DWORD, w.HANDLE)
+    # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING,
+    # BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    handle = create(str(path), 0x81, 3, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        yield
+    finally:
+        close_handle(handle)
+
+
 def verified_acl(path: Path, *, private: bool = True, share_delete: bool = False) -> bytes:
     if share_delete:
         with _pinned_path(path, private=private, share_delete=True) as acl:

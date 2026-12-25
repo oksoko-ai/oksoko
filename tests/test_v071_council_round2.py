@@ -340,6 +340,97 @@ class RoundTwoTests(CouncilCommandCase):
             part_ids = [json.loads(match[1])["part"] for call in adapter.calls if (match := _PART.search(call.prompt))]
             self.assertEqual(part_ids, list(member["round_2_parts"]))
 
+    def test_round_two_does_not_start_when_the_profile_of_a_round_one_reviewer_changed(self):
+        council = self.scripted_council()
+        self.gamma._dynamic_handler = self.beta._dynamic_handler
+        names, ids, changed, delegate = ["alpha", "beta", "gamma"], [], set(), self.engine.delegate_subtask
+        registration, eligible, prepare = Council._registration, Council._eligible, Council._prepare_round_two
+
+        def registered(council, name):
+            return "0" * 64 if name in changed else registration(council, name)
+
+        def probed(council, *args, **options):
+            self.assertFalse(changed, "no probe after the change")
+            return eligible(council, *args, **options)
+
+        self.enterContext(patch.object(Council, "_registration", registered))
+        self.enterContext(patch.object(Council, "_eligible", probed))
+
+        def interrupt_before_launch(*args, spec, **kwargs):
+            if _PART.search(spec.description):
+                raise KeyboardInterrupt
+            return delegate(*args, spec=spec, **kwargs)
+
+        with patch.object(self.engine, "delegate_subtask", side_effect=interrupt_before_launch), \
+                self.assertRaises(KeyboardInterrupt):
+            council.run("Review", members=names, rounds=2, on_start=ids.append)
+        calls = lambda: [len(adapter.calls) for adapter in (self.alpha, self.beta, self.gamma)]
+        self.assertEqual(calls(), [1, 1, 1])
+        changed.add("alpha")
+        refused = council.retry(ids[0])
+        self.assertEqual(refused["stop_code"], "eligibility_denied")
+        self.assertEqual({m["status"] for m in refused["round_members"]["2"]}, {"skipped"})
+        self.assertIn("alpha. Start a new council", next(
+            row["reason"] for row in refused["skipped"] if row["provider"] == "beta"))
+        self.assertEqual(calls(), [1, 1, 1])
+        changed.clear()
+        self.assertTrue(council.retry(ids[0])["round_2_complete"])
+        # The same check comes before the first Round 2 call of a new council.
+        before = calls()
+
+        def prepared(*args):
+            changed.add("alpha")
+            return prepare(*args)
+
+        with patch.object(Council, "_prepare_round_two", prepared):
+            stopped = council.run("Review", members=names, rounds=2)
+        self.assertEqual((stopped["status"], stopped["stop_code"]), ("stopped", "eligibility_denied"))
+        self.assertIn("alpha. Start a new council", stopped["reason"])
+        self.assertEqual(calls(), [count + 1 for count in before])
+
+    def test_a_profile_that_changes_during_round_two_stops_the_next_request(self):
+        council = self.scripted_council()
+        self.gamma._dynamic_handler = self.beta._dynamic_handler
+        names, registration = ["alpha", "beta", "gamma"], Council._registration
+        changed, delegate, authorize = set(), self.engine.delegate_subtask, self.engine._authorize_launch
+        calls = lambda: [len(adapter.calls) for adapter in (self.alpha, self.beta, self.gamma)]
+        self.enterContext(patch.object(
+            Council, "_registration", lambda council, name: "0" * 64 if name in changed else registration(council, name)))
+
+        def after_the_first_part(*args, spec, **kwargs):
+            result = delegate(*args, spec=spec, **kwargs)
+            if _PART.search(spec.description):
+                changed.add("gamma")
+            return result
+
+        def at_the_launch(*args, **kwargs):
+            if self.alpha.calls:
+                changed.add("gamma")
+            return authorize(*args, **kwargs)
+
+        with patch.object(self.engine, "delegate_subtask", side_effect=after_the_first_part):
+            run = council.run("Review", members=names, rounds=2)
+        self.assertGreater(len(run["round_2_transfer"]["parts"]), 1)
+        self.assertEqual(calls(), [2, 1, 1])
+        self.assertFalse(run["round_2_complete"])
+        self.assertIn("gamma. Start a new council", json.dumps(run["skipped"]))
+        self.assertEqual(council.retry(run["id"])["stop_code"], "eligibility_denied")
+        self.assertEqual(calls(), [2, 1, 1])
+        changed.clear()
+        for adapter in (self.alpha, self.beta, self.gamma):
+            adapter.calls.clear()
+        rounds = council._review_round
+
+        def second_round(directory, summary, session, round_no, *args, **kwargs):
+            if round_no == 2:
+                self.enterContext(patch.object(self.engine, "_authorize_launch", side_effect=at_the_launch))
+            return rounds(directory, summary, session, round_no, *args, **kwargs)
+
+        with patch.object(council, "_review_round", side_effect=second_round):
+            run = council.run("Review", members=names, rounds=2)
+        self.assertIn("gamma. Start a new council", json.dumps(run["skipped"]))
+        self.assertFalse(run["round_2_complete"])
+
     def test_launched_part_with_unknown_delivery_is_held_on_retry(self):
         council = self.scripted_council()
         handle = self.alpha._dynamic_handler
@@ -365,7 +456,7 @@ class RoundTwoTests(CouncilCommandCase):
 
     def test_eight_small_reports_share_packets_just_below_single_request_boundary(self):
         names = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
-        reports = {name: f"Independent evidence from {name}. ".ljust(7700, "x") for name in names}
+        reports = {name: f"Independent evidence from {name}. ".ljust(7500, "x") for name in names}
         single, calls = self.simulate(reports)
         prompt = next(prompt for _, _, prompt in calls if _INDEX.search(prompt))
         sources = tuple(single["round_1_snapshot"])
@@ -384,7 +475,7 @@ class RoundTwoTests(CouncilCommandCase):
             actual = [(source, html.unescape(frame)) for prompt in prompts for source, frame in _FRAME.findall(prompt)]
             self.assertEqual(actual, list(zip(result["round_1_snapshot"], reports.values())))
         self.assertEqual([source for part in parts for source in part["sources"]], result["round_1_snapshot"])
-        self.assertEqual(result["round_2_transfer"]["version"], 7)
+        self.assertEqual(result["round_2_transfer"]["version"], 8)
         by_source = dict(zip(result["round_1_snapshot"], reports.values()))
         for entry in parts:
             if len(entry["sources"]) == 1:

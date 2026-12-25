@@ -3,32 +3,47 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
+import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from oksoko.adapters.codex import CodexAdapter
-from oksoko.conversation import MAX_REPLY_CHARS, _private_directory
+from oksoko.config import CONVERSATION_WORKSPACE_NAME
+from oksoko.conversation import _private_directory
 from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec
-from oksoko.git_utils import GitError, GitExecutableMissing, _run_git
+from oksoko.git_utils import (
+    GitError, GitExecutableMissing, _directory_identity, _rmtree_readonly, _run_git,
+    is_real_directory,
+)
 from oksoko.outcomes import outcome_category
 from oksoko.models import (
     ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, TaskRecord, TaskStatus, WorkspaceType,
     parse_iso, team_recipe, team_worker_key,
 )
 from oksoko.panel_i18n import get_catalog, translate
-from oksoko.security import sanitize_persisted_text
+from oksoko.platform import UnsafePathError, get_platform
+from oksoko.runner import OUTPUT_TRUNCATION_MARKER
+from oksoko.security import MAX_PERSISTED_TEXT_CHARS, MAX_REPLY_CHARS, sanitize_persisted_text
+from oksoko.store import StoreError
+from oksoko.work_folders import FolderError
 
 if TYPE_CHECKING:
     from oksoko.work import WorkService
 
 MODES = frozenset({"analysis", "auto", "council", "court", "tournament", "shadow", "autopilot"})
+WORK_ID = re.compile(r"[0-9a-f]{32}")
+WORKSPACE_IDENTITY_STAGE = "workspace:identity"
 INDEPENDENT_AGENT_COUNTS = {"council": 2, "court": 3}
 TOURNAMENT_LABELS = ("A", "B", "C", "D")
 MIN_TOURNAMENT_CANDIDATES = DEFAULT_TOURNAMENT_CANDIDATES = 2
@@ -79,25 +94,232 @@ class WorkCanceled(Exception):
     pass
 
 
+class IncompleteStage(WorkFailed):
+    """A saved report needs review even when the step itself was optional."""
+
+
+_STORED_CUT = re.compile(r"…\[truncated by Oksoko: ([1-9][0-9]*) chars\]\Z")
+
+
+def _cut_report(text: str, joined: str | None = None) -> bool:
+    suffix = OUTPUT_TRUNCATION_MARKER.strip()
+    if text.rstrip().endswith(suffix):
+        return True
+    # Older attempts could lose the marker on the answer but keep it on the same text in the task.
+    if joined and (record := joined.lstrip()).startswith(answer := text.strip()):
+        rest = record.removeprefix(answer)
+        stored = _STORED_CUT.search(rest)
+        if stored is None and rest.strip() == suffix:
+            return True
+        # The limit of the task record can fall inside this marker.
+        if stored and OUTPUT_TRUNCATION_MARKER.startswith(rest[:stored.start()]) and (
+            stored.start() + int(stored[1]) in (len(OUTPUT_TRUNCATION_MARKER), len(OUTPUT_TRUNCATION_MARKER.rstrip()))
+        ):
+            return True
+    # Recovery strips leading whitespace. A normal stage can have its own, longer reply limit.
+    marker = _STORED_CUT.search(text)
+    return marker is not None and marker.start() <= MAX_PERSISTED_TEXT_CHARS
+
+
+def cut_legacy_report(text: str, joined: str | None = None, *, worker: bool = True) -> bool:
+    """Tell whether an older version can have saved a cut answer without its marker."""
+    if _cut_report(text, joined):
+        return True
+    suffix = OUTPUT_TRUNCATION_MARKER.strip()
+    joined = joined or ""
+    if joined.rstrip().endswith(suffix):
+        return True  # The runner cut this record: the progress notes, or the answer itself.
+    # A long record ends before the marker of the runner. Its full length shows whether there was room for one.
+    stored = _STORED_CUT.search(joined.rstrip())
+    # After a quota pause an older director could get only the stored worker record.
+    if worker and stored is not None:
+        return True
+    total = stored.start() + int(stored[1]) if stored else len(joined)
+    # The older director got the status, the notes and the answer of a worker in one frame of 16,000 characters.
+    if worker and total + len("status=succeeded error_kind=none\nstdout:\n") > 16_000:
+        return True
+    if stored is None:
+        return False
+    marker = _STORED_CUT.search(text)
+    length = marker.start() + int(marker[1]) if marker else len(text.strip())
+    return total - length >= len(suffix)
+
+
+def _cut_worker(worker: Mapping[str, Any], cut: Callable[[str, str | None], bool] = _cut_report) -> bool:
+    # A review uses the worker's final message when available, otherwise its raw output. So does the director,
+    # who gets MAX_REPLY_CHARS characters of it.
+    answer = worker.get("final_message") or worker.get("output") or ""
+    return len(answer) > MAX_REPLY_CHARS or cut(answer, worker.get("output"))
+
+
+def check_stage_output(result: dict[str, Any], cut: Callable[[str, str | None], bool] = _cut_report) -> None:
+    if cut(result.get("output", ""), None) or any(_cut_worker(worker, cut) for worker in result.get("worker_results", ())):
+        raise IncompleteStage(translate("tr", "error.human_review"), status="needs_review")
+
+
 @dataclass
 class StageResult:
     director_provider: str
     task_id: str
     output: str
     worker_results: list[dict[str, Any]]
+    complete: bool = True
+
+
+def work_directory_name(job_id: str) -> str:
+    if not isinstance(job_id, str) or not WORK_ID.fullmatch(job_id):
+        raise ValueError("Invalid job ID")
+    return "work-" + job_id
 
 
 def work_workspace(engine: OksokoEngine, job_id: str, stage: str) -> Path:
-    return engine.paths.conversation_workspace_dir / ("work-" + job_id) / stage
+    name = work_directory_name(job_id)
+    return engine.paths.conversation_workspace_dir / name / stage
+
+
+def attachment_file(name: str) -> str:
+    return "attachment" + Path(name).suffix.lower()
+
+
+@contextmanager
+def _held_workspace(
+    engine: OksokoEngine, *names: str, job_identity: str | None = None,
+) -> Iterator[tuple[Path, int | None]]:
+    """Hold the state directory and each named workspace directory without following links.
+
+    An entry of the last one is reached with the returned path and descriptor. Windows needs no descriptor.
+    """
+    platform = get_platform()
+    state = engine.paths.state_dir
+    try:
+        canonical = platform.canonical_state_path(state)
+    except RuntimeError as exc:  # Older Python raises this for a link loop.
+        raise NotADirectoryError(errno.ENOTDIR, "Not a private directory", str(state)) from exc
+    if canonical != state:
+        raise NotADirectoryError(errno.ENOTDIR, "Not a private directory", str(state))
+    path, fd = state, None
+    with ExitStack() as stack:
+        for name in (state, CONVERSATION_WORKSPACE_NAME, *names):
+            path = path / name
+            if os.name == "nt":
+                stack.enter_context(platform.hold_directory(path))
+                try:
+                    info = platform.lstat(path)
+                except UnsafePathError as exc:
+                    raise NotADirectoryError(errno.ENOTDIR, "Not a private directory", str(path)) from exc
+                if not is_real_directory(info):
+                    raise NotADirectoryError(errno.ENOTDIR, "Not a private directory", str(path))
+            else:
+                fd = platform.open_directory(name, dir_fd=fd)
+                stack.callback(os.close, fd)
+            if job_identity is not None and name == names[0]:
+                if _directory_identity(os.fstat(fd) if fd is not None else info) != job_identity:
+                    raise FileNotFoundError(errno.ENOENT, "Private directory identity changed", str(path))
+        yield (path if fd is None else Path()), fd
+
+
+def stage_context_intact(engine: OksokoEngine, workspace: Path) -> bool:
+    """Tell whether a stage directory with a folder copy holds only plain files and directories."""
+    platform = get_platform()
+
+    def check(directory: int | Path, *, stage_root: bool = False) -> bool:
+        project_found = False
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    if isinstance(directory, int):
+                        info = entry.stat(follow_symlinks=False)
+                    else:
+                        # lstat can follow a reparse point, and DirEntry.stat omits the hard-link count.
+                        platform._check_file_attributes(Path(entry.path))
+                        info = os.lstat(entry.path)
+                        if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                            return False
+                except FileNotFoundError:
+                    continue  # A client can remove its own temporary file meanwhile.
+                project = stage_root and entry.name == "project"
+                if is_real_directory(info):
+                    with ExitStack() as resources:
+                        if isinstance(directory, int):
+                            try:
+                                child = platform.open_directory(entry.name, dir_fd=directory)
+                            except FileNotFoundError:
+                                continue
+                            resources.callback(os.close, child)
+                        else:
+                            child = directory / entry.name
+                            try:
+                                resources.enter_context(platform.hold_directory(child))
+                            except FileNotFoundError:
+                                continue
+                            platform._check_file_attributes(child)
+                            if not is_real_directory(child.lstat()):
+                                return False
+                        if not check(child):
+                            return False
+                    project_found |= project
+                elif project or not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                    return False
+        return not stage_root or project_found
+
+    try:
+        with _held_workspace(engine, workspace.parent.name, workspace.name) as (directory, fd):
+            return check(directory if fd is None else fd, stage_root=True)
+    except (OSError, ValueError, RecursionError):
+        return False
+
+
+def remove_attachment(
+    engine: OksokoEngine, job_id: str, name: str, *, identity: str | None = None, confirmed_by_user: bool = False,
+) -> None:
+    """Delete the copy of an attached image."""
+    job_directory = work_directory_name(job_id)
+    if identity is None and not confirmed_by_user:
+        return
+    with _held_workspace(engine, job_directory, "image", job_identity=identity) as (directory, fd):
+        os.unlink(directory / attachment_file(name), dir_fd=fd)
+
+
+def remove_folder_copy(
+    engine: OksokoEngine, job_id: str, *, identity: str | None = None, confirmed_by_user: bool = False,
+) -> None:
+    """Remove the private copy of a job's folder with its stages and their checkouts."""
+    name = work_directory_name(job_id)
+    if identity is None and not confirmed_by_user:
+        return
+    # Older Python versions remove a tree recursively. A very deep one must not stop the queue.
+    with suppress(OSError, RecursionError), _held_workspace(engine) as (directory, fd):
+        copy = directory / name
+        if fd is not None:
+            with _held_workspace(engine, name, job_identity=identity) as (_, job_fd):
+                # rmtree cannot remove "." itself. Remove the empty directory through its parent.
+                shutil.rmtree(".", ignore_errors=True, dir_fd=job_fd)
+                if os.path.samestat(os.lstat(name, dir_fd=fd), os.fstat(job_fd)):
+                    os.rmdir(name, dir_fd=fd)
+            return
+        if identity is not None and _directory_identity(copy.lstat()) != identity:
+            return
+        try:
+            _rmtree_readonly(copy)  # Windows deletes no read-only Git object without this.
+            return
+        except OSError:
+            if identity is not None and _directory_identity(copy.lstat()) != identity:
+                return
+        shutil.rmtree(copy, ignore_errors=True)
 
 
 def stage_key(job_id: str, stage: str) -> str:
     return f"panel-work-{job_id}-{stage}"
 
 
-def work_providers(engine: OksokoEngine, allowed: list[str] | None = None) -> list[str]:
+def work_providers(
+    engine: OksokoEngine, allowed: list[str] | None = None, *, has_folder: bool | None = None,
+) -> list[str]:
+    # The quota view has no job. A folder job must use the checked copy, not a private Git checkout.
+    exclude_agy = has_folder is not None and (has_folder or not engine.config.os_readonly_sandbox)
     return [name for name in dict.fromkeys(engine.config.allowed_providers if allowed is None else allowed)
-            if not engine.registry.requires_explicit_selection(name)]
+            if not engine.registry.requires_explicit_selection(name)
+            and not (exclude_agy and engine.registry.is_native_agy(name))]
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -145,11 +367,25 @@ def _outcome_text(engine: OksokoEngine, outcome: RunOutcome) -> str:
     value = outcome.final_message
     if not value and not isinstance(engine.registry.get(outcome.director_provider), CodexAdapter):
         value = outcome.final_output
-    return _clean(value) if isinstance(value, str) else ""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _stored_worker(
+    engine: OksokoEngine, child: TaskRecord, *, cut: Callable[[str, str | None], bool] = _cut_report,
+) -> dict[str, Any] | None:
+    attempts = engine.store.list_attempts(child.task_id)
+    attempt = attempts[-1] if attempts else None
+    final = attempt["output_summary"] if attempt and attempt["status"] == "succeeded" else None
+    worker = {
+        "provider": child.assigned_provider, "task_id": child.task_id, "status": child.status.value,
+        "output": child.result_summary or "", "final_message": final,
+    }
+    return None if _cut_worker(worker, cut) else worker
 
 
 def recovered_stage(
-    engine: OksokoEngine, task: TaskRecord, attempts: list[dict[str, Any]], children: list[TaskRecord],
+    engine: OksokoEngine, task: TaskRecord, attempts: list[dict[str, Any]], children: list[TaskRecord], *,
+    complete_frame: bool,
 ) -> StageResult | None:
     """Rebuild the panel result from terminal Core evidence and the original TEAM recipe."""
     if (task.status != TaskStatus.SUCCEEDED or not attempts
@@ -158,7 +394,11 @@ def recovered_stage(
     value = attempts[-1]["output_summary"]
     if not value and not isinstance(engine.registry.get(task.director_provider), CodexAdapter):
         value = task.result_summary
-    if not value or not (output := _clean(value)):
+    if not value:
+        return None
+    cut = (_cut_report(value, task.result_summary) if complete_frame
+           else cut_legacy_report(value, task.result_summary, worker=False))
+    if cut or not (output := _clean(value)):
         return None
     workers = []
     by_key = {child.idempotency_key: child for child in children}
@@ -166,13 +406,9 @@ def recovered_stage(
         child = by_key.get(team_worker_key(task.task_id, index, subtask.get("idempotency_key")))
         if child is None:
             continue
-        child_attempts = engine.store.list_attempts(child.task_id)
-        attempt = child_attempts[-1] if child_attempts else None
-        workers.append({
-            "provider": child.assigned_provider, "task_id": child.task_id, "status": child.status.value,
-            "output": child.result_summary or "",
-            "final_message": attempt["output_summary"] if attempt and attempt["status"] == "succeeded" else None,
-        })
+        if (worker := _stored_worker(engine, child, cut=_cut_report if complete_frame else cut_legacy_report)) is None:
+            return None
+        workers.append(worker)
     return StageResult(task.director_provider, task.task_id, output, workers)
 
 
@@ -209,10 +445,15 @@ class WorkExecution:
         self.candidate_count = job.get("candidate_count") or DEFAULT_TOURNAMENT_CANDIDATES
         self.attachment = json.loads(job["attachment"] or "null")
         self.folder = json.loads(job.get("folder") or "null")
+        if job.get("folder") is not None and not (isinstance(self.folder, dict) and self.folder):
+            raise FolderError(translate("tr", "error.folder_changed"))  # Never run the job without its folder.
         self.owner_project_id = job.get("owner_project_id")
         self.chat_workspace_id = job.get("chat_workspace_id")
+        self.engine.refresh_config()
         self.owner = service.folder_project(self.folder, self.owner_project_id, chat_workspace_id=self.chat_workspace_id)
-        self.allowed = work_providers(self.engine, self.owner.allowed_providers if self.owner else None)
+        allowed = self.owner.allowed_providers if self.owner else self.engine.config.allowed_providers
+        self.allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
+        self.agy_excluded = not self.allowed and any(self.engine.registry.is_native_agy(name) for name in allowed)
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
         self.category = outcome_category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
@@ -247,44 +488,97 @@ class WorkExecution:
         return [name for name in self.allowed
                 if family_for(name) not in families and self.engine.registry.quota_pool_for(name) not in pools]
 
+    def _made_here(self, directory: Path) -> bool:
+        """Tell whether a job directory is empty or holds a stage that this installation registered there."""
+        stages = list(directory.iterdir())
+        for stage in stages:
+            with suppress(StoreError):  # A link or another directory at a registered path proves nothing.
+                if (is_real_directory(stage.lstat())
+                        and self.engine.store.registered_directory_identity(stage) is not None):
+                    return True
+        return not stages
+
     def _workspace(self, stage: str, providers: list[str] | None = None, *, include_folder: bool = False) -> Path:
         workspace = work_workspace(self.engine, self.job_id, stage)
-        for directory in (workspace.parent.parent, workspace.parent, workspace):
+        for directory in (workspace.parent.parent, workspace.parent):
             _private_directory(directory)
+        # Keep the first decision, before a stage can register itself in a foreign directory.
+        identity = _directory_identity(workspace.parent.lstat()) if self._made_here(workspace.parent) else None
+        self.service.save_stage(self.job_id, WORKSPACE_IDENTITY_STAGE, {"identity": identity})
+        _private_directory(workspace)
         selected = workspace / "project"
-        copied = False
         if self.folder and include_folder:
             snapshot = workspace.parent / "snapshot"
-            copied = not selected.exists()
+            changed = translate("en", "error.folder_context_changed")
+            try:
+                selected.lstat()
+                copied = False
+            except FileNotFoundError:
+                copied = True
+            except OSError:
+                raise FolderError(changed) from None
             self.service.folders.snapshot(
                 self.folder, snapshot, project_id=self.owner.project_id if self.owner else None, reuse_only=not copied,
             )
-        if copied:
-            with tempfile.TemporaryDirectory(prefix=".context-", dir=workspace) as directory:
-                temporary = Path(directory) / "project"
-                shutil.copytree(snapshot, temporary)
-                temporary.rename(selected)
+
+            def check_entries(path: str | Path, names: list[str]) -> set[str]:
+                if not is_real_directory(os.lstat(path)):
+                    raise FolderError(changed)
+                for name in names:
+                    info = os.lstat(Path(path) / name)
+                    if not (is_real_directory(info) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+                        raise FolderError(changed)
+                return set()
+
+            try:
+                if copied:
+                    with tempfile.TemporaryDirectory(prefix=".context-", dir=workspace) as directory:
+                        temporary = Path(directory) / "project"
+                        # A cached DirEntry can still describe a file replaced by a link after the check.
+                        shutil.copytree(snapshot, temporary, symlinks=True, ignore=check_entries,
+                                        copy_function=partial(shutil.copy2, follow_symlinks=False))
+                        temporary.rename(selected)
+            except (OSError, RecursionError):
+                raise FolderError(changed) from None
+            if not stage_context_intact(self.engine, workspace):
+                raise FolderError(changed)
         if any(self.engine.registry.is_native_agy(name) for name in providers or ()):
             try:
-                commands = []
-                if not (workspace / ".git").exists():
-                    commands.append(["init", "--template=", "--initial-branch=main"])
-                if copied:
-                    commands.append(["add", "-f", "--", "project"])
-                if commands:
+                git = workspace / ".git"
+                if not git.is_symlink() and git.is_dir():
+                    # Routing can prepare an empty commit before the folder is copied.
+                    head = _run_git(["--git-dir=.git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], workspace)
+                    if head.returncode == 0 and (not selected.exists() or not _run_git(
+                        ["--git-dir=.git", "cat-file", "-e", "HEAD:project"], workspace,
+                    ).returncode):
+                        return workspace
+                    if (git / "worktrees").exists():
+                        raise WorkFailed(translate("tr", "error.agy_workspace"), status="needs_review")
+                # A Git child can outlive the runner. Give each attempt its own repository and locks.
+                with tempfile.TemporaryDirectory(prefix=".git-", dir=workspace, ignore_cleanup_errors=True) as temp:
+                    new = Path(temp) / ".git"
+                    target = [f"--git-dir={new}", f"--work-tree={workspace}"]
+                    commands = [["init", "--template=", "--initial-branch=main", temp]]
+                    if selected.exists():
+                        commands.append([*target, "add", "-f", "--", "project"])
                     commands.append([
-                        "-c", "user.name=Oksoko", "-c", "user.email=local@example.invalid",
+                        *target, "-c", "user.name=Oksoko", "-c", "user.email=local@example.invalid",
                         "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "Prepare private work",
                     ])
-                if any(_run_git(command, workspace).returncode != 0 for command in commands):
-                    raise WorkFailed(translate("tr", "error.agy_workspace"))
+                    if any(_run_git(command, workspace).returncode != 0 for command in commands):
+                        raise WorkFailed(translate("tr", "error.agy_workspace"))
+                    if git.is_symlink() or git.exists():
+                        git.rename(f"{temp}-old")  # Its Git child can still run, so keep its files and locks.
+                    new.rename(git)
             except GitExecutableMissing:
                 raise WorkFailed(translate("tr", "error.agy_git")) from None
-            except GitError:
+            except (GitError, OSError):
                 raise WorkFailed(translate("tr", "error.agy_workspace")) from None
         return workspace
 
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
+        self.engine.refresh_config()
+        allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
         if not allowed:
             return None
         path = self._workspace("plan", allowed)
@@ -330,6 +624,19 @@ class WorkExecution:
                 # The stage still observes cancellation between phases if the store is temporarily busy.
                 continue
 
+    def _saved_stage(self, name: str) -> dict[str, Any] | None:
+        saved = self.service.completed_stage(self.job_id, name)
+        if saved and self.folder:
+            workspace = work_workspace(self.engine, self.job_id, name)
+            if os.path.lexists(workspace / "project") and not stage_context_intact(self.engine, workspace):
+                raise FolderError(translate("en", "error.folder_context_changed"))
+        if saved and saved.get("complete") is not True and saved.get("task_id"):
+            # A stage saved before the upgrade kept only the answer. The task may still show the cut.
+            task = self.engine.store.get_task(saved["task_id"])
+            if task and cut_legacy_report(saved["output"], task.result_summary, worker=False):
+                raise IncompleteStage(translate("tr", "error.human_review"), status="needs_review")
+        return saved
+
     def _stage(
         self, name: str, prompt: str, *, allowed: list[str] | None = None,
         pinned: str | None = None, workers: list[SubtaskSpec] | None = None,
@@ -337,13 +644,24 @@ class WorkExecution:
     ) -> tuple[StageResult, str]:
         if self.service.stopping(self.job_id):
             raise WorkCanceled
-        if completed := self.service.completed_stage(self.job_id, name):
+        if completed := self._saved_stage(name):
+            if self.folder:
+                # A resumed job can finish using only saved stages even if its directory is unavailable.
+                with suppress(OSError, UnsafePathError):
+                    if work_workspace(self.engine, self.job_id, name).parent.is_dir():
+                        self._workspace(name)
             return StageResult(**completed), completed["output"]
         self.engine.refresh_config()
         self.owner = self.service.folder_project(
             self.folder, self.owner_project_id, chat_workspace_id=self.chat_workspace_id,
         )
-        current = work_providers(self.engine, self.owner.allowed_providers if self.owner else None)
+        current = work_providers(self.engine, self.owner.allowed_providers if self.owner else None,
+                                 has_folder=bool(self.folder))
+        if self.folder or not self.engine.config.os_readonly_sandbox:
+            required = [pinned, *(worker.provider for worker in workers or ())]
+            if (any(self.engine.registry.is_native_agy(name) for name in required)
+                    or not current and any(self.engine.registry.is_native_agy(name) for name in self.allowed)):
+                raise WorkFailed(translate("tr", "error.agy_shared"))
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.allowed = [provider for provider in self.allowed if provider in current]
         providers = self.allowed if allowed is None else [provider for provider in allowed if provider in self.allowed]
@@ -356,30 +674,57 @@ class WorkExecution:
             workspace, allowed_providers=providers,
             auto_failover=self.engine.config.auto_failover and (self.owner is None or self.owner.auto_failover),
             auto_resume=False, quota_reserves=self.reserves, workspace_type=WorkspaceType.GENERAL_CHAT,
+            _internal_workspace=True,
             routing_policy=self.owner.routing_policy if self.owner else self.engine.config.routing_policy,
         )
         key = stage_key(self.job_id, name)
         self.service.bind_stage(self.job_id, name, project.project_id, key)
+        task = self.engine.store.find_task_by_idempotency_key(project.project_id, key)
+        if workers and task:
+            keys = {team_worker_key(task.task_id, index, spec.idempotency_key) for index, spec in enumerate(workers)}
+            for child in self.engine.store.list_child_tasks(task.task_id, project_id=project.project_id):
+                if (child.status == TaskStatus.SUCCEEDED and child.idempotency_key in keys
+                        and _stored_worker(self.engine, child) is None):
+                    raise IncompleteStage(translate("tr", "error.human_review"), status="needs_review")
+        if task is None or task.status != TaskStatus.SUCCEEDED:
+            self.service.save_stage(self.job_id, f"{name}:frame", {"complete": True})
         director_rank = self.service.performance(self.category, "director") if rank else None
         worker_rank = self.service.performance(self.category, "worker") if rank and workers else None
         before = self.engine._routing_snapshots(providers, None)
         self.service.progress(self.job_id, name, "running", provider=pinned)
+        context_changed = threading.Event()
+
+        def folder_guard() -> str | None:
+            # A sibling may remove an unsafe entry after a launch has already been refused.
+            if not stage_context_intact(self.engine, workspace):
+                context_changed.set()
+            return translate("en", "error.folder_context_changed") if context_changed.is_set() else None
+
         done = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(workspace, project.project_id, key, done), name="oksoko-work-cancel",
         )
         watcher.start()
+        outcome = None
         try:
-            outcome = self.engine.run_managed_task(
-                project_path=workspace, prompt=prompt, director_provider=pinned,
-                mode=Mode.TEAM if workers else Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
-                subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
-                expected_project_id=project.project_id,
-                allow_paid_api_fallback=False, conversation_work=True,
-                director_performance=director_rank, worker_performance=worker_rank, input_image=image,
-                _source_project_id=self.owner.project_id if self.owner is not None else None,
-                _independent_workers=independent_workers,
-            )
+            try:
+                outcome = self.engine.run_managed_task(
+                    project_path=workspace, prompt=prompt, director_provider=pinned,
+                    mode=Mode.TEAM if workers else Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
+                    subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
+                    expected_project_id=project.project_id,
+                    allow_paid_api_fallback=False, conversation_work=True,
+                    director_performance=director_rank, worker_performance=worker_rank, input_image=image,
+                    _source_project_id=self.owner.project_id if self.owner is not None else None,
+                    _independent_workers=independent_workers, _launch_guard=folder_guard if self.folder else None,
+                )
+            finally:
+                if self.folder and (reason := folder_guard()) and (
+                    outcome is None or outcome.task.status != TaskStatus.CANCELED
+                ):
+                    if self.service.stopping(self.job_id):
+                        raise WorkCanceled from None
+                    raise FolderError(reason) from None
         except QuotaAdmissionDenied:
             self.service.progress(self.job_id, name, "paused_quota", provider=pinned)
             raise WorkFailed("Uygun ajan kotası dolu.", status="paused_quota") from None
@@ -420,9 +765,11 @@ class WorkExecution:
             {key: child.get(key) for key in ("provider", "task_id", "status", "final_message", "output")}
             for child in outcome.worker_results
         ]
-        result = StageResult(outcome.director_provider, outcome.task.task_id, output, worker_results)
+        # Check the original suffix before the panel's longer reply limit can replace it.
+        check_stage_output({"output": output, "worker_results": worker_results})
+        result = StageResult(outcome.director_provider, outcome.task.task_id, _clean(output), worker_results)
         self.service.save_stage(self.job_id, name, asdict(result))
-        return result, output
+        return result, result.output
 
     def _metrics(self, stage: str, outcome: RunOutcome, before: dict[str, QuotaSnapshot]) -> None:
         # Account snapshots are observations around the complete stage, which can include concurrent use.
@@ -436,7 +783,8 @@ class WorkExecution:
         }
         providers = sorted({item["provider"] for values in attempts.values() for item in values
                             if item["launch_authorized"]})
-        after = self.engine.refresh_quotas(providers) if providers else {}
+        targets = self.engine._probe_targets(providers, PermissionScope.CHAT_ONLY)
+        after = self.engine.refresh_quotas(targets) if targets else {}
         pools = [after[name].effective_quota_pool for name in providers if name in after]
         deltas = {name: _observation_delta(before.get(name), after[name]) for name in providers
                   if name in after and pools.count(after[name].effective_quota_pool) == 1}
@@ -466,14 +814,21 @@ class WorkExecution:
         attachment = self.attachment
         if not attachment or "data" not in attachment:
             return
-        if cached := self.service.completed_stage(self.job_id, "image"):
+        try:
+            location = self._workspace("image") / attachment_file(attachment["name"])
+        except UnsafePathError as exc:
+            raise OSError("Unsafe conversation directory") from exc
+        identity = self.service.private_workspace_identity(self.job_id)
+        # A run that was stopped before it removed the image leaves it behind, also when the stage is saved.
+        with suppress(FileNotFoundError):
+            remove_attachment(self.engine, self.job_id, attachment["name"], identity=identity)
+        if cached := self._saved_stage("image"):
             self._add_visual_context(attachment["name"], cached["output"])
             return
         compatible = [name for name in self.allowed if getattr(self.engine.registry.get(name), "accepts_image_input", False)]
         provider = self._choose(compatible)
         if provider is None:
             raise WorkFailed("Bu görseli incelemek için görsel destekli bir ajan ayarlanmalı.")
-        location = self._workspace("image") / ("attachment" + Path(attachment["name"]).suffix.lower())
         with location.open("xb") as file:
             location.chmod(0o600)
             file.write(base64.b64decode(attachment["data"], validate=True))
@@ -484,7 +839,8 @@ class WorkExecution:
                 allowed=compatible, pinned=provider, image=location,
             )
         finally:
-            location.unlink(missing_ok=True)
+            with suppress(FileNotFoundError):
+                remove_attachment(self.engine, self.job_id, attachment["name"], identity=identity)
         self._add_visual_context(attachment["name"], description)
 
     def _add_visual_context(self, name: str, description: str) -> None:
@@ -557,6 +913,8 @@ class WorkExecution:
                     {"label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor", "passed": None}]
         try:
             checks, passed = self._review("verify", output, allowed)
+        except IncompleteStage:
+            raise
         except WorkFailed:
             return [{"label": "Bağımsız değerlendirme tamamlanamadı", "passed": None}]
         if passed is not None:
@@ -600,6 +958,8 @@ class WorkExecution:
             phase = f"verify-worker-{index}"
             try:
                 checks, verdict = self._review(phase, output, reviewers, critique=f"Worker subtask: {plan[index - 1]}")
+            except IncompleteStage:
+                raise
             except WorkFailed:
                 continue
             if verdict is not None:
@@ -690,10 +1050,20 @@ class WorkExecution:
 
     def run(self) -> tuple[str, list[dict[str, Any]]]:
         self.engine.require_control_context()
+        if self.agy_excluded:
+            raise WorkFailed(translate("tr", "error.agy_shared"))
         if not self.allowed:
             raise WorkFailed("Bu iş için kullanılabilir bir ajan ayarlanmalı.")
         if self.folder:
             self.service.folders.check(self.folder)
+            # Recovery may finish from saved answers alone, without opening another stage.
+            snapshot = work_workspace(self.engine, self.job_id, "snapshot")
+            if os.path.lexists(snapshot):
+                with _held_workspace(self.engine, snapshot.parent.name):
+                    self.service.folders.snapshot(
+                        self.folder, snapshot, project_id=self.owner.project_id if self.owner else None,
+                        saved_answer=True,
+                    )
         self._read_image()
         if self.mode == "court":
             return self._court()

@@ -28,14 +28,12 @@ from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence, claude_billing, codex_billing
 from oksoko.cli import main as cli_main
-from oksoko.config import OksokoPaths, resolve_paths
+from oksoko.config import GlobalConfig, OksokoPaths, resolve_paths
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, requires_original_prompt
 from oksoko.git_utils import (
     capture_worktree_deliverable,
     create_isolated_worktree,
-    discard_unstarted_worktree,
     inspect_git,
-    remove_isolated_worktree,
     restore_deliverable,
 )
 from oksoko.mcp_server import OksokoMCPServer
@@ -231,10 +229,9 @@ class GitHookSafetyTests(unittest.TestCase):
                     self.assertFalse((wt.worktree_path / "polluted.txt").exists())
                     (wt.worktree_path / "keep.txt").write_text("v2-from-worker\n", encoding="utf-8")
                     bundle = capture_worktree_deliverable(wt, root / "deliv/tsk-hook-1", "tsk-hook-1")
-                    remove_isolated_worktree(wt, delete_branch=True)
 
                     wt2 = create_isolated_worktree(repo, root / "wts", "tsk-hook-2")
-                    self.assertTrue(discard_unstarted_worktree(wt2))
+                    self.assertTrue(wt2.worktree_path.is_dir())
 
                     applied = restore_deliverable(bundle.deliverable_dir, repo)
                     self.assertEqual(applied, ["keep.txt"])
@@ -437,7 +434,8 @@ class RedactionConsistencyAndPerformanceTests(unittest.TestCase):
 
     def assert_scales_linearly(self, func, unit, *, clock=None):
         """Warm up both sizes, then take paired interleaved trials and compare per-size medians."""
-        timer = time.perf_counter if clock is None else clock
+        # Processor time: another program on the machine must not count as a slow pattern.
+        timer = time.process_time if clock is None else clock
         small_size, large_size = self.SCALING_SIZES
         small = (unit * (small_size // len(unit) + 1))[:small_size]
         large = (unit * (large_size // len(unit) + 1))[:large_size]
@@ -773,7 +771,8 @@ class AntigravityFailClosedTests(unittest.TestCase):
                 self.assertNotIn("GOOGLE_APPLICATION_CREDENTIALS", probed_env)
                 self.assertNotIn("GOOGLE_GEMINI_BASE_URL", probed_env)
 
-                eng = OksokoEngine(paths=paths, registry=AdapterRegistry([adapter]))
+                eng = OksokoEngine(paths=paths, registry=AdapterRegistry([adapter]),
+                                    config=GlobalConfig(os_readonly_sandbox=True))
                 eng.init_project(repo, allowed_providers=["agy"])
                 with self.assertRaises(PolicyViolationError):
                     eng.acknowledge_billing("agy", confirm=True, revoke=False)

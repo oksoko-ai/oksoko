@@ -13,7 +13,7 @@ import test_v04_reconcile_sandbox_handover as fixture
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main as cli_main
 from oksoko.core import PolicyViolationError
-from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree, remove_isolated_worktree
+from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree
 from oksoko.models import Mode
 from oksoko.panel_i18n import translate
 from oksoko.store import LeaseConflictError, StoreError
@@ -45,7 +45,8 @@ class DeliveryDiscardTests(fixture.OfflineFixture):
                 worktree, self.core.paths.deliverables_dir / self.project.project_id, task_id,
             )
         finally:
-            remove_isolated_worktree(worktree)
+            self.git("worktree", "remove", "--force", str(worktree.worktree_path))
+            self.git("branch", "-D", worktree.branch_name)
 
     def discard(self, task_id=None, digest=None, **kwargs):
         return self.core.discard_deliverable(

@@ -12,6 +12,7 @@ from typing import Any
 from oksoko.config import resolve_paths
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine
+from oksoko.panel_i18n import english_job
 from oksoko.security import redact_data
 from oksoko.store import CheckpointedReadBusyError, StateStore, StoreError
 from oksoko.work import WorkService
@@ -84,11 +85,10 @@ def render_tui_snapshot(
     data["quota_pools"] = engine.quota_summary(project_id=project_id, refresh=False)["quota_pools"]
     work = WorkService(ConversationService(engine, read_only=True), start=False)
     try:
-        jobs = work.list(project_id=project_id)
-        data["jobs"] = jobs
+        data["jobs"] = [english_job(job) for job in work.list(project_id=project_id)]
         if job_id is not None:
             try:
-                data["selected_job"] = work.get(job_id, project_id=project_id)
+                data["selected_job"] = english_job(work.get(job_id, project_id=project_id))
             except ConversationError as exc:
                 if exc.status != 404:
                     raise

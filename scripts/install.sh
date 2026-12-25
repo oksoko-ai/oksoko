@@ -2,6 +2,8 @@
 # Safe, idempotent user-local installer for Oksoko on Linux and macOS (Apple Silicon & Intel).
 # The desktop launchers opt in to registering the user panel service.
 set -euo pipefail
+# The updater refuses directories that a group or other accounts can write to. Existing ones are only named below.
+umask g-w,o-w
 
 MACOS_PANEL=0
 LINUX_PANEL=0
@@ -103,12 +105,22 @@ BIN_DIR="${HOME}/.local/bin"
 TARGET="${BIN_DIR}/oksoko"
 MARKER="# OKSOKO-MANAGED-WRAPPER"
 
+# Tell whether the target is free (0) or an Oksoko wrapper (1).
 # P2-11: Refuse to overwrite an existing target that was NOT created by Oksoko!
-if [ -e "${TARGET}" ] || [ -L "${TARGET}" ]; then
+target_is_free() {
+  if [ ! -e "${TARGET}" ] && [ ! -L "${TARGET}" ]; then
+    return 0
+  fi
   if [ -L "${TARGET}" ] || [ ! -f "${TARGET}" ] || [ "$(sed -n "2p" "${TARGET}" 2>/dev/null)" != "${MARKER}" ]; then
     echo "Refusing to overwrite existing non-Oksoko executable at ${TARGET}" >&2
     exit 1
   fi
+  return 1
+}
+
+TARGET_WAS_FREE=0
+if target_is_free; then
+  TARGET_WAS_FREE=1
 fi
 
 SYSTEMD=0
@@ -131,6 +143,7 @@ source, wrapper, linux_panel, systemd, macos_panel = sys.argv[1:]
 sys.path.insert(0, source)
 from oksoko.config import resolve_paths
 from oksoko.state_ownership import preflight
+from oksoko.update_install import permission_hint
 
 marker = "# OKSOKO-MANAGED-PANEL\n"
 state_keys = ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
@@ -149,11 +162,18 @@ def read_entry(path):
     return content
 
 
+def make_directory(path):
+    """Create a directory that only its owner can write to. The mode also limits a default ACL, unlike the umask."""
+    if not path.is_dir():
+        make_directory(path.parent)
+        path.mkdir(mode=0o755, exist_ok=True)
+
+
 def write_entry(path, previous, content):
     content = marker + content
     if previous == content:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_directory(path.parent)
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
         pending = Path(file.name)
         try:
@@ -233,10 +253,15 @@ try:
             state.update(explicit)
         os.environ.update(state)
     paths = resolve_paths()
+    preflight(paths)  # A refused installation creates nothing.
+    for directory in (Path(wrapper), paths.config_dir, paths.data_dir, paths.state_dir):
+        make_directory(directory.parent)
     paths.ensure_all()
     for root in preflight(paths):
         if root.classification == "mixed" or root.foreign_count:
             print(f"Oksoko state retains mixed contents at {root.path}", file=sys.stderr)
+    if hint := permission_hint():
+        print(f"Warning:{hint}", file=sys.stderr)
 
     if linux_panel == "1":
         # Keep the same web open entry point used by the double-click installer.
@@ -307,7 +332,52 @@ if desktop_data.startswith('"'):
 Path(file).write_text("\n".join(lines) + "\n")
 PY_WRAPPER
 chmod 755 "${TMP_FILE}"
-mv -f "${TMP_FILE}" "${TARGET}"
+# Another program can take the name while the installer runs. Only an Oksoko wrapper is replaced.
+if [ "${TARGET_WAS_FREE}" -eq 0 ] && ! target_is_free; then
+  mv -f "${TMP_FILE}" "${TARGET}"
+else
+  # One rename that replaces nothing. The wrapper never has two names, and it does not go into a directory.
+  status=0
+  "${PYTHON_BIN}" -I -B - "${REPO_ROOT}/src" "${TMP_FILE}" "${TARGET}" <<'PY_PUBLISH' || status=$?
+import errno
+import os
+import sys
+from pathlib import Path
+
+source, pending, target = sys.argv[1:]
+sys.path.insert(0, source)
+from oksoko.git_utils import GitError, _restore_move
+
+directory = Path(os.path.realpath(Path(target).parent))  # The bin directory can be a link.
+try:
+    _restore_move(directory, directory / Path(pending).name, directory / Path(target).name)
+except FileExistsError:
+    raise SystemExit(4)
+except (GitError, OSError) as exc:
+    if not os.path.lexists(pending):
+        raise SystemExit(0)  # Only the flush after the rename failed.
+    if isinstance(exc, GitError) or exc.errno in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP):
+        raise SystemExit(3)
+    raise SystemExit(f"Oksoko install refused: {exc}")
+PY_PUBLISH
+  case "${status}" in
+    0) ;;
+    3)
+      # This system or file system has no such rename. Only a check directly before the move is left.
+      if ! target_is_free; then
+        echo "Refusing to overwrite the Oksoko wrapper that another installation put at ${TARGET}" >&2
+        exit 1
+      fi
+      mv -f "${TMP_FILE}" "${TARGET}"
+      ;;
+    4)
+      target_is_free || true  # It stops for another program.
+      echo "Refusing to overwrite the Oksoko wrapper that another installation put at ${TARGET}" >&2
+      exit 1
+      ;;
+    *) exit 1 ;;
+  esac
+fi
 trap - EXIT
 
 echo "Installed oksoko wrapper -> ${TARGET}"

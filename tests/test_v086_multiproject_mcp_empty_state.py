@@ -15,6 +15,7 @@ from oksoko.cli import main
 from oksoko.config import resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import OksokoMCPServer
+from oksoko.models import Mode, Role, utc_now_iso
 from oksoko.store import StateStore, StoreError
 
 
@@ -114,6 +115,32 @@ class EmptyStateMCPTests(unittest.TestCase):
         status = self.tool_result(server.handle_message(tool_call(4, "status", project_path=str(self.project))))
         self.assertEqual(status["project"]["project_id"], project.project_id)
         self.assertEqual(status["tasks"], [])
+
+    def test_running_server_refuses_calls_once_its_process_tree_belongs_to_a_worker(self):
+        self.own_empty_state()
+        server = self.server()
+        self.assertEqual(self.tool_result(server.handle_message(tool_call(2, "projects"))), {"projects": []})
+
+        writer = OksokoEngine(paths=self.paths)
+        project_id = writer.init_project(self.project).project_id
+        lead = writer.store.create_director_session(project_id, "fixture", Mode.TEAM)
+        worker = writer.store.create_worker_session(project_id, lead.session_id, lead.fencing_token, "fixture")
+        task, _ = writer.store.create_task(
+            project_id=project_id, session_id=worker.session_id, director_provider="fixture",
+            assigned_provider="fixture", role=Role.WORKER, mode=Mode.TEAM, description="Fixture task",
+            working_dir=str(self.project),
+        )
+        with writer.store.transaction() as db:
+            db.execute(
+                """INSERT INTO attempts (attempt_id, task_id, session_id, provider, attempt_number, status, pid, started_at)
+                   VALUES ('fixture-attempt', ?, ?, 'fixture', 1, 'running', ?, ?)""",
+                (task.task_id, worker.session_id, os.getpid(), utc_now_iso()),
+            )
+        self.assert_tool_error(server.handle_message(tool_call(3, "projects")), "Managed workers")
+        with writer.store.transaction() as db:
+            db.execute("UPDATE attempts SET status = 'failed'")
+        row, = self.tool_result(server.handle_message(tool_call(4, "projects")))["projects"]
+        self.assertEqual(row["project_id"], project_id)
 
     def test_absent_roots_are_refused(self):
         _, stderr = self.cli(MULTI_READ_ONLY, expected=1)

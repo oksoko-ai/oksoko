@@ -38,6 +38,8 @@ EVENT_CATALOG = {
     "checkpoint.recovered": "Recovery published a staged completion checkpoint.",
     "checkpoint.review_required": "A staged checkpoint requires manual review.",
     "checkpoint.saved": "A checkpoint was published.",
+    "council.trial_checkout": ("A council reserved a trial checkout to compare its declared sources, "
+                               "or finished comparing the sources."),
     "deliverable.discarded": "Operator discarded a captured deliverable.",
     "deliverable.applied": "Operator applied a captured deliverable.",
     "external_job.canceled": "An external job receipt was canceled.",
@@ -88,9 +90,9 @@ EVENT_CATALOG = {
     "task.rerun_of": "A new task was created from an earlier task and optional checkpoint.",
     "task.transitioned": "A task changed state, optionally recording a delivery digest or staged checkpoint ID.",
     "worker.reported": "A worker sent an advisory update, coalesced by attempt and kind.",
-    "worktree.cleanup_completed": "A retained worktree was cleaned up.",
-    "worktree.cleanup_fingerprint": "Recorded a worktree fingerprint for a safe cleanup retry.",
-    "worktree.cleanup_pending": "A completed task has a worktree pending cleanup.",
+    "worktree.cleanup_completed": "An earlier version cleaned up a retained worktree.",
+    "worktree.cleanup_fingerprint": "An earlier version recorded a worktree fingerprint.",
+    "worktree.cleanup_pending": "An earlier version scheduled worktree cleanup.",
     "worktree.created": "An isolated worker worktree was created.",
     "team.worker_skipped": "A worker was skipped because a prerequisite did not succeed.",
 }

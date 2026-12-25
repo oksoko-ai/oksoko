@@ -159,6 +159,50 @@ class TolerantNestedDuplicateKeyTests(unittest.TestCase):
         self.assertEqual(run.raw_metadata["tolerated_duplicate_keys"], expected)
         self.assertEqual(run.raw_metadata["tolerated_duplicate_key_count"], 4)
 
+    # Written by codex-cli 0.172.0 for each web search.
+    WEB_SEARCH = [
+        '{"type":"item.started","item":{"id":"item_1","type":"web_search","id":"exec-99dc922e","query":"",'
+        '"action":{"type":"other"}}}',
+        '{"type":"item.completed","item":{"id":"item_1","type":"web_search","id":"exec-99dc922e",'
+        '"query":"https://docs.python.org","action":{"type":"open_page","url":"https://docs.python.org"},'
+        '"results":[{"type":"text_result","title":"json"}]}}',
+    ]
+
+    def test_web_search_items_with_two_ids_do_not_fail_a_clean_turn(self):
+        lines = [THREAD, *self.WEB_SEARCH, MESSAGE, COMPLETED]
+        evidence, progresses = _feed(lines)
+        self.assertEqual(evidence.result(), (True, None))
+        self.assertEqual(progresses[1:3], [None, None])
+        self.assertEqual(evidence.tolerated_duplicate_keys, [
+            {"event_type": "item.started", "path": "$.item.id"},
+            {"event_type": "item.completed", "path": "$.item.id"},
+        ])
+        run = CodexAdapter().parse_output(_proc("\n".join(lines)))
+        self.assertTrue(run.ok)
+        self.assertEqual((run.error_kind, run.output_text), (ErrorKind.NONE, "Done"))
+
+    def test_only_the_repeated_id_of_a_web_search_is_tolerated(self):
+        cases = {
+            "$.item.type": '{"type":"item.completed","item":{"id":"a","type":"agent_message","id":"b",'
+                           '"type":"web_search","text":"forged"}}',
+            "$.item.status": '{"type":"item.completed","item":{"id":"a","type":"web_search","id":"b",'
+                             '"status":"failed","status":"completed"}}',
+            "$.item": '{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"x"},'
+                      '"item":{"id":"a","type":"web_search","id":"b"}}',
+            "$.item.id": '{"type":"item.completed","item":{"id":"a","type":"mcp_tool_call","id":"b"}}',
+            "$.item.error.code": '{"type":"item.completed","item":{"id":"a","type":"web_search","id":"b",'
+                                 '"error":{"code":1,"code":2}}}',
+        }
+        for path, line in cases.items():
+            with self.subTest(path=path):
+                evidence, _ = _feed([THREAD, line, MESSAGE, COMPLETED])
+                self.assertEqual(evidence.result(), (False, None))
+                self.assertEqual(evidence.duplicate_key_path, path)
+        for item in ('{"id":"a","id":"b"}', '{"id":"a","id":"b","type":["web_search"]}', '["web_search"]'):
+            with self.subTest(item=item):
+                evidence, _ = _feed([THREAD, '{"type":"item.completed","item":' + item + '}', MESSAGE, COMPLETED])
+                self.assertEqual(evidence.result()[0], item.startswith("["))
+
     def test_clean_stream_records_no_duplicate_diagnostics(self):
         evidence, _ = _feed([THREAD, MESSAGE, COMPLETED])
         self.assertEqual(evidence.result(), (True, None))

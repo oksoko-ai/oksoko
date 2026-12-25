@@ -44,11 +44,12 @@
 - v0.8.3, sahip sürecin sonlanma tanısını (`HANDOVER-07`) ve profil bazında CLI ile yardımcı araç uyumluluk denetimlerini (`Q08`) ekledi. v0.8.4, eşzamanlı veritabanı kayıtları sırasında yönetilen çalışan denetimini düzeltti, Claude kota tanısını genişletti ve MCP geri almayı Oksoko kaydıyla sınırladı (PR #32). Ayrıca `--skip-blocked` seçeneğini ekledi, bellek çakışmalarının saklanmasına sınır getirdi (`DB2`) ve Linux ile macOS’ta panel yeniden kurulduğunda durum yollarını korudu.
 - v0.8.5, [yapay zekâ destekli kurulumu](../../AI_INSTALL.md#türkçe) ve İngilizce ile Türkçe belgeleri yeniledi.
 - v0.8.6 ile salt okunur çok projeli MCP ilk proje kaydedilmeden çalışabilir. Yapay zekâ destekli kurulum adımları netleştirildi.
+- v0.8.7, takılan proje kayıtlarını kurtarır ve süresi dolan yazma işlerinin yarım kalan değişikliklerini saklar.
 
 Sürüm ayrıntıları için [değişiklik günlüğüne](CHANGELOG.md) bakın.
 
 ## v1.0 sürüm kararı
 
 - Kullanılabilirlik, paketleme, veri denetimleri, kurtarma ve güvenlik doğrulamasını tamamlayın. Korumalı alan (sandbox) ve topluluk eklentisi desteğini [sürüm kontrol listesine](docs/RELEASE_V1_CHECKLIST.md) göre değerlendirin.
-- Açık bir `Source files:` sözleşmesi olan konsüller için farklı sağlayıcı ailelerini kapsayan K01 sıkı kaynak kanıtını v1.0.0’da tamamlayın.
+- Açık `Source files:` sözleşmeli canlı konsülü macOS ve Windows’ta tekrarlayın. Linux’ta iki farklı sağlayıcı ailesinden inceleyiciler, v0.8.7 için böyle bir konsülü her kaynakta doğrulanmış makbuzla tamamladı.
 - Bağımsız teknik doğrulamayı ve canlı doğrulamayı bir arada tamamlayın. v1.0 kararından önce bulguları ve platformlara ilişkin kanıtları inceleyin.

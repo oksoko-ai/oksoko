@@ -7,12 +7,16 @@ import hmac
 import http.client
 import io
 import json
+import shutil
 import socket
+import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 from oksoko import telegram_bot as tb
@@ -329,6 +333,26 @@ class MiniAppServerTests(unittest.TestCase):
 
 
 class RealReadOnlyStoreProviderTests(unittest.TestCase):
+    def test_a_job_that_finishes_between_queries_appears_once(self):
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "bot.db"
+        writer = tb.BotStore(db)
+        self.addCleanup(writer.close)
+        writer.conn.execute("PRAGMA journal_mode=WAL")
+        job = writer.add_job(OWNER, "/p", "project", "Review", 10.0)
+        writer.update_job(job, status="running")
+
+        class Reader(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if "status NOT IN" in sql:
+                    writer.update_job(job, status="completed", finished_at=20.0)
+                return super().execute(sql, *args)
+
+        connect = sqlite3.connect
+        with patch.object(ma.sqlite3, "connect", lambda *args, **kw: connect(*args, factory=Reader, **kw)):
+            jobs = ma.read_bot_jobs(db, OWNER)
+        self.assertEqual([(row["id"], row["status"]) for row in jobs], [(job, "running")])
+        self.assertEqual(ma.read_bot_jobs(db, OWNER)[0]["status"], "completed")
+
     def test_make_state_provider_reads_bot_db_and_quota_store_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = resolve_paths(Path(tmp))
@@ -374,6 +398,68 @@ class RealReadOnlyStoreProviderTests(unittest.TestCase):
             self.assertEqual(state["quotas"][0]["remaining_pct"], 74.0)
             self.assertEqual(state["quotas"][0]["availability"], "available")
             self.assertIsNotNone(state["quotas"][0]["reset_at"])
+
+    def test_a_busy_bot_database_is_an_error_and_not_an_empty_list(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths, db = resolve_paths(root / "state"), root / "bot.db"
+        self.assertEqual(ma.read_bot_jobs(db, OWNER), [])  # A missing database means no jobs.
+        writer = tb.BotStore(db)
+        self.addCleanup(writer.close)
+        writer.add_job(OWNER, "/p", "project", "Review", 10.0)
+        holder = sqlite3.connect(db, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN EXCLUSIVE")
+        connect = sqlite3.connect
+        # The reader fails at once instead of waiting for the lock.
+        self.enterContext(patch.object(ma.sqlite3, "connect",
+                                       lambda *args, **kw: connect(*args, **{**kw, "timeout": 0})))
+        with self.assertRaises(sqlite3.OperationalError):
+            ma.read_bot_jobs(db, OWNER)
+        provide = ma.make_state_provider(paths, db, allowed_user_id=OWNER, token=TOKEN, clock=lambda: 20.0)
+        server, thread = ma.start_miniapp_server(0, bot_token=TOKEN, allowed_user_id=OWNER, state_provider=provide,
+                                                 clock=lambda: 20.0)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5.0)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/api/state", headers={"X-Telegram-Init-Data": build_init_data(auth_date=10)})
+        response = conn.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())["code"]), (500, "unexpected_error"))
+        holder.execute("ROLLBACK")
+        self.assertEqual([job["text"] for job in provide()["jobs"]], ["Review"])
+
+    def test_a_bot_database_that_cannot_be_reached_is_an_error_and_not_an_empty_list(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        paths, db = resolve_paths(root / "state"), root / "bot.db"
+        writer = tb.BotStore(db)
+        self.addCleanup(writer.close)
+        writer.add_job(OWNER, "/p", "project", "Review", 10.0)
+        stat, exists = Path.stat, Path.exists
+
+        def denied(path, *args, **kwargs):  # As in a directory that this account cannot search.
+            if path == db:
+                raise PermissionError(13, "Permission denied", str(path))
+            return stat(path, *args, **kwargs)
+
+        def hidden(path, *args, **kwargs):  # Since Python 3.14, Path.exists() answers False there.
+            return path != db and exists(path, *args, **kwargs)
+
+        provide = ma.make_state_provider(paths, db, allowed_user_id=OWNER, token=TOKEN, clock=lambda: 20.0)
+        server, thread = ma.start_miniapp_server(0, bot_token=TOKEN, allowed_user_id=OWNER, state_provider=provide,
+                                                 clock=lambda: 20.0)
+        self.addCleanup(thread.join, 2.0)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=5.0)
+        self.addCleanup(conn.close)
+        with patch.object(Path, "stat", denied), patch.object(Path, "exists", hidden):
+            with self.assertRaises(PermissionError):
+                ma.read_bot_jobs(db, OWNER)
+            conn.request("GET", "/api/state", headers={"X-Telegram-Init-Data": build_init_data(auth_date=10)})
+            response = conn.getresponse()
+            self.assertEqual((response.status, json.loads(response.read())["code"]), (500, "unexpected_error"))
+        self.assertEqual([job["text"] for job in provide()["jobs"]], ["Review"])
 
     def test_miniapp_module_never_uses_shell(self) -> None:
         source = Path(ma.__file__).read_text(encoding="utf-8")
@@ -480,3 +566,84 @@ class MiniAppQuotaFreshnessTests(unittest.TestCase):
             provide()
             self.assertTrue(done.wait(5))
         self.assertEqual(len(calls), 2)
+
+
+class MiniAppQueueTests(unittest.TestCase):
+    def test_projects_with_one_name_in_two_directories_keep_their_own_queues(self):
+        def job(number, directory, status):
+            return {"id": number, "chat_id": OWNER, "project_path": f"/home/owner/{directory}/demo",
+                    "project_name": "demo", "text": f"Job {number}", "status": status, "created_at": float(number)}
+
+        rows = [job(1, "b", "running"), job(2, "b", "queued"), job(3, "a", "running"), job(4, "a", "queued"),
+                job(5, "a", "queued"), job(6, "a", "paused_quota")]
+        payload = ma.build_state_payload(rows, [], allowed_user_id=OWNER, now=10.0)
+        self.assertEqual([(queue["project"], queue["running_count"], [item["id"] for item in queue["queued"]])
+                          for queue in payload["queues"]], [("demo (1)", 1, [4, 5]), ("demo (2)", 1, [2])])
+        self.assertEqual({item["project"] for item in payload["jobs"]}, {"demo"})
+        self.assertNotIn("/home/owner", json.dumps(payload))
+        # A single directory keeps its plain name.
+        payload = ma.build_state_payload(rows[:2], [], allowed_user_id=OWNER, now=10.0)
+        self.assertEqual([queue["project"] for queue in payload["queues"]], ["demo"])
+
+
+MINIAPP_PAGE = r"""
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+
+class Node {
+  constructor(tag) { Object.assign(this, {tag, children: [], style: {}, dataset: {}, text: "", listeners: {}}); }
+  get firstChild() { return this.children[0]; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join("\n"); }
+  set textContent(value) { this.children = []; this.text = String(value); }
+  appendChild(child) { this.children.push(child); return child; }
+  removeChild(child) { this.children = this.children.filter(item => item !== child); }
+  addEventListener(type, listener) { this.listeners[type] = listener; }
+  setAttribute() {}
+  querySelectorAll() { return []; }
+  get classList() { return {add() {}, remove() {}, toggle() {}}; }
+}
+const nodes = new Map();
+globalThis.document = Object.assign(new Node("document"), {
+  createElement: tag => new Node(tag),
+  getElementById: id => nodes.get(id) ?? nodes.set(id, new Node("div")).get(id),
+  documentElement: new Node("html"), body: new Node("body"), visibilityState: "visible",
+});
+const responses = [new Response(process.argv[2], {status: 200}),
+                   new Response(JSON.stringify({error: "Failed", code: "unexpected_error"}), {status: 500})];
+globalThis.window = {Telegram: {WebApp: {initData: "fixture", ready() {}, expand() {}, onEvent() {}, themeParams: {}}},
+  setInterval() {}, addEventListener() {}};
+globalThis.fetch = async () => responses.shift();
+const settle = async () => {
+  for (let count = 0; count < 10; count++) await new Promise(resolve => setImmediate(resolve));
+};
+const shown = () => ["activeList", "finishedList", "quotaList"].map(id => nodes.get(id).textContent);
+new Function(readFileSync(process.argv[3], "utf8"))();
+await settle();
+const before = shown();
+document.listeners.visibilitychange();
+await settle();
+assert.equal(responses.length, 0);
+console.log(JSON.stringify({before, after: shown(), banner: nodes.get("banner").textContent}));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is required to run the Mini App script")
+class MiniAppPageTests(unittest.TestCase):
+    def test_the_page_keeps_its_last_state_after_an_error(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        html = ma._render_html("fixture-nonce").decode("utf-8")
+        (root / "page.js").write_text(html.split('<script nonce="fixture-nonce">', 1)[1].split("</script>", 1)[0],
+                                      encoding="utf-8")
+        (root / "run.mjs").write_text(MINIAPP_PAGE, encoding="utf-8")
+        state = {"jobs": [{"id": 7, "project": "demo", "status": "running", "text": "Review"},
+                          {"id": 6, "project": "demo", "status": "succeeded", "text": "Done"}],
+                 "quotas": [{"name": "codex", "availability": "available", "remaining_pct": 50}]}
+        result = subprocess.run(["node", str(root / "run.mjs"), json.dumps(state), str(root / "page.js")],
+                                capture_output=True, text=True, timeout=20, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        shown = json.loads(result.stdout)
+        self.assertIn("#7", shown["before"][0])
+        self.assertIn("#6", shown["before"][1])
+        self.assertIn("codex", shown["before"][2])
+        self.assertEqual(shown["after"], shown["before"])
+        self.assertIn("Durum alınamadı", shown["banner"])

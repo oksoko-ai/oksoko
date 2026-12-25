@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -25,8 +26,8 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, _unresolved_deliveries
 from oksoko.models import Mode, Role, TaskStatus
 from oksoko.observability import EVENT_CATALOG
-from oksoko.platform import get_platform
-from oksoko.store import StateStore, StoreError
+from oksoko.platform import UnsafePathError, get_platform
+from oksoko.store import FencingTokenError, StateStore, StoreError
 from oksoko.web import PanelJobs
 from oksoko.work import WorkService
 
@@ -116,6 +117,91 @@ class ForgetTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(stdout)["project_id"], restored.project_id)
 
+    def test_forget_by_path_does_not_archive_a_new_registration(self):
+        other = OksokoEngine(paths=self.paths, registry=AdapterRegistry([]))
+
+        def register_again(project_id):
+            other.forget_project(project_id, confirm=True)
+            replacement = other.init_project(self.project)
+            delivery = self.paths.delivery_location(replacement.project_id, "waiting")
+            delivery.mkdir(parents=True)
+            (delivery / "manifest.json").write_bytes(b'{"task_id":"waiting","files":[]}')
+
+        with patch.object(self.store, "_release_dead_owners", register_again):
+            with self.assertRaisesRegex(StoreError, "project at this path changed"):
+                self.engine.forget_project(self.project, confirm=True, discard_deliverables=True)
+        self.assertNotEqual(self.engine.require_project(self.project).project_id, self.project_id)
+        self.assertFalse(self.store.list_events(event_type="deliverable.discarded"))
+
+    def test_forget_refuses_a_path_registered_during_only_one_lookup(self):
+        with self.store.read_transaction() as db:
+            row = self.store._forget_target(db, self.project)
+        for lookups in ((None, row), (row, None)):
+            with self.subTest(initially_registered=lookups[0] is not None):
+                with patch.object(self.store, "_forget_target", side_effect=lookups):
+                    with self.assertRaisesRegex(StoreError, "project at this path changed"):
+                        self.engine.forget_project(self.project, confirm=True)
+        self.assertEqual(self.engine.require_project(self.project).project_id, self.project_id)
+
+    def test_forget_refuses_a_rebind_between_lookups(self):
+        other = OksokoEngine(paths=self.paths, registry=AdapterRegistry([]))
+
+        def rebind(project_id):
+            self.project.rename(self.root / "original")
+            self.project.mkdir()
+            self.assertTrue(other.rebind_project(self.project, confirm=True)["rebound"])
+
+        with patch.object(self.store, "_release_dead_owners", rebind):
+            with self.assertRaisesRegex(StoreError, "project at this path changed"):
+                self.forget()
+        self.assertEqual(self.engine.require_project(self.project).project_id, self.project_id)
+
+    def test_forget_refuses_a_first_record_of_the_directory_identity_until_it_is_repeated(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET directory_identity = NULL WHERE project_id = ?", (self.project_id,))
+
+        def record(project_id):
+            self.assertEqual(self.engine.init_project(self.project).project_id, project_id)
+
+        with patch.object(self.store, "_release_dead_owners", record):
+            with self.assertRaisesRegex(StoreError, "project at this path changed"):
+                self.forget()
+        self.assertEqual(self.engine.require_project(self.project).project_id, self.project_id)
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_forget_lists_waiting_tasks_after_an_interrupted_cancel(self):
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        tasks = {self.task(session).task_id: status for status in ("pending", "paused_quota", "blocked")}
+        self.store.release_session(session.session_id)
+        with self.store.transaction() as db:
+            db.executemany("UPDATE tasks SET status = ? WHERE task_id = ?",
+                           [(status, task_id) for task_id, status in tasks.items()])
+        for task_id in tasks:
+            self.store.request_task_cancel(task_id, project_id=self.project_id)
+        blocked = self.forget()
+        self.assertEqual(blocked["blockers"], ["blocked_task", "paused_quota_task", "queued_task"])
+        self.assertCountEqual(blocked["waiting_tasks"], [{"task_id": key, "status": value}
+                                                         for key, value in tasks.items()])
+        self.assertEqual(list(self.store.iter_resume_candidates(self.project_id)), [])
+        for task_id in tasks:
+            self.engine.cancel_task(task_id, project_path=self.project)
+        self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_forget_names_a_worker_task_that_a_stopped_runner_left_before_its_lease(self):
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        worker = self.task(session)
+        self.store.release_session(session.session_id)
+        with self.store.transaction() as db:  # Like the task of an External Director job whose runner was killed
+            db.execute("UPDATE tasks SET role = 'worker' WHERE task_id = ?", (worker.task_id,))
+        shutil.rmtree(self.project)
+        blocked = self.forget()
+        self.assertEqual(blocked["blockers"], ["queued_task"])
+        self.assertEqual(blocked["waiting_tasks"], [{"task_id": worker.task_id, "status": "pending"}])
+        with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()):
+            rc = main(["--project", str(self.project), "--json", "cancel", worker.task_id], engine=self.engine)
+        self.assertEqual((rc, json.loads(stdout.getvalue())["status"]), (0, "canceled"))
+        self.assertEqual(self.forget()["status"], "forgotten")
+
     def test_active_lease_task_and_reservation_each_block(self):
         session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
         self.assertIn("lease", self.forget()["blockers"])
@@ -137,6 +223,49 @@ class ForgetTests(unittest.TestCase):
         with self.store.transaction() as db:
             db.execute("UPDATE tasks SET status = 'needs_review' WHERE task_id = ?", (task.task_id,))
         self.assertEqual(self.forget()["blockers"], ["lease"])
+
+    def test_a_chat_that_was_killed_before_its_launch_does_not_block_for_good(self):
+        private = self.root / "scratch"
+        private.mkdir()
+        project = self.engine.init_project(private)
+        session = self.store.create_director_session(project.project_id, "fixture", Mode.SOLO)
+        task = self.task(session, project.project_id, source_id=self.project_id)
+        with self.store.transaction() as db:
+            db.execute("UPDATE tasks SET status = 'running' WHERE task_id = ?", (task.task_id,))
+        self.assertEqual(self.forget()["blockers"], ["lease", "running_task"])
+        with self.store.transaction() as db:
+            db.execute("UPDATE sessions SET owner_pid = 999999999, owner_start_id = 'gone' WHERE session_id = ?",
+                       (session.session_id,))
+            db.execute("UPDATE leases SET owner_pid = 999999999, owner_start_id = 'gone', pid = 999999999 "
+                       "WHERE session_id = ?", (session.session_id,))
+        # Nobody can resume or cancel a task of an internal workspace, so it must not hold the project.
+        self.assertEqual(self.forget()["status"], "forgotten")
+        self.assertEqual(self.store.get_task(task.task_id).status, TaskStatus.PENDING)
+
+    def test_a_damaged_recipe_of_another_task_blocks_without_an_internal_error(self):
+        private = self.root / "scratch"
+        private.mkdir()
+        project = self.engine.init_project(private)
+        session = self.store.create_director_session(project.project_id, "fixture", Mode.SOLO)
+        task = self.task(session, project.project_id, source_id=self.project_id)
+        for damaged in ("not json", "[" * 100_000 + "]" * 100_000, "[]", '{"source_project_id": 7}'):
+            with self.subTest(recipe=damaged[:20]):
+                with self.store.transaction() as db:
+                    db.execute("UPDATE tasks SET execution_spec_json = ? WHERE task_id = ?", (damaged, task.task_id))
+                blocked = self.forget()
+                self.assertEqual(blocked["status"], "blocked")
+                self.assertIn(f"damaged_task_recipe:{project.project_id}:{task.task_id}", blocked["blockers"])
+                with self.store.read_transaction() as db:
+                    # It could use this project, so its lease counts for a rebind, too.
+                    leases = self.store._leases_using_project(db, self.project_id)
+                    self.assertIn(project.project_id, [lease["project_id"] for lease in leases])
+                    row = db.execute("SELECT * FROM tasks WHERE task_id = ?", (task.task_id,)).fetchone()
+                    # A launch must not leave out a source project that the recipe could name.
+                    with self.assertRaisesRegex(FencingTokenError, "recipe of this task is damaged"):
+                        self.store._launch_source_project(db, row)
+        self.assertEqual(self.store.get_project(self.project_id).project_id, self.project_id)
+        decoded = StateStore._decode_quota_snapshot("fixture", "[" * 100_000 + "]" * 100_000)
+        self.assertEqual(decoded.error_message, "Stored quota snapshot is invalid")
 
     def test_stale_claims_settle_and_unverifiable_claim_blocks(self):
         session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
@@ -224,6 +353,43 @@ class ForgetTests(unittest.TestCase):
         with patch.object(self.store, "append_event", side_effect=interrupt_receipt):
             with self.assertRaisesRegex(sqlite3.OperationalError, "interrupted receipt"):
                 apply()
+
+    def test_an_apply_killed_right_after_it_created_its_journal_blocks_neither_rebind_nor_forget(self):
+        checkout, _, _ = self.restore_fixture()
+        session = self.store.create_director_session(self.project_id, "deliverable-restore", Mode.SOLO)
+        with self.store.transaction() as db:  # Its process is gone.
+            db.execute("UPDATE sessions SET owner_pid = 999999999, owner_start_id = 'gone' WHERE session_id = ?",
+                       (session.session_id,))
+            db.execute("UPDATE leases SET owner_pid = 999999999, owner_start_id = 'gone', pid = 999999999 "
+                       "WHERE session_id = ?", (session.session_id,))
+        journal = git_utils._restore_state_path(checkout) / "active"
+        journal.mkdir(parents=True)
+        (journal / "plan.tmp").write_bytes(b"{")  # Staging can have begun, but no plan was published.
+        # A copy of the checkout takes its place, with the journal.
+        shutil.copytree(checkout.rename(checkout.with_name("original-checkout")), checkout, symlinks=True)
+        self.assertEqual(self.engine.rebind_project(self.project)["blockers"], [])
+        self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+        self.assertEqual(self.forget(discard_deliverables=True)["status"], "forgotten")
+        # A journal with a plan, a commit marker or an original still waits.
+        for entry in ("plan.json", "committed", "old-0"):
+            (journal / entry).write_bytes(b"")
+            with self.subTest(entry=entry):
+                self.assertEqual(git_utils.inspect_restore_journals(self.project)[1], [journal])
+            (journal / entry).unlink()
+
+    def test_apply_keeps_an_original_whose_plan_was_lost(self):
+        checkout, _, apply = self.restore_fixture()
+        state = git_utils._restore_state_path(checkout)
+        with git_utils._restore_state_lock(state):  # Creates the private directory as an apply does.
+            pass
+        journal = state / "active"
+        git_utils._mkdir_private(journal)
+        (journal / "old-0").write_text("Only copy of the original.", encoding="utf-8")
+        self.assertEqual(git_utils.inspect_restore_journals(self.project)[1], [journal])
+        with self.assertRaisesRegex(Exception, "Cannot verify the restore journal plan"):
+            apply()
+        self.assertEqual((journal / "old-0").read_text(encoding="utf-8"), "Only copy of the original.")
+        self.assertEqual(self.file.read_text(encoding="utf-8"), "Keep this file.")
 
     def test_interrupted_restore_blocks_forget_even_with_discard(self):
         checkout, _, apply = self.restore_fixture()
@@ -371,6 +537,67 @@ class ForgetTests(unittest.TestCase):
     def test_missing_checkout_without_restore_history_can_be_forgotten(self):
         shutil.rmtree(self.project)
         self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_unsafe_path_is_only_ignored_for_a_directory_loop(self):
+        platform = type(get_platform())
+        lstat = platform.lstat
+
+        def refuse(own, path):
+            if path == self.project / ".git":
+                raise UnsafePathError("unsafe link")
+            return lstat(own, path)
+
+        with patch.object(platform, "lstat", refuse):
+            with self.assertRaisesRegex(StoreError, "Cannot verify restore journal"):
+                self.forget()
+            self.project.rename(self.root / "original")
+            with self.assertRaisesRegex(StoreError, "Cannot verify restore journal"):
+                self.forget()
+            try:
+                self.project.symlink_to(self.project, target_is_directory=True)
+            except OSError:
+                self.skipTest("Directory symlinks need a privilege here")
+            self.assertEqual(self.forget()["status"], "forgotten")
+
+    @unittest.skipIf(os.name == "nt", "Directory symlinks require elevated privileges on Windows")
+    def test_project_replaced_by_link_to_itself_is_found(self):
+        shutil.rmtree(self.project)
+        self.project.symlink_to(self.project, target_is_directory=True)
+        loop = self.root / "loop"
+        loop.symlink_to(loop, target_is_directory=True)
+
+        def cli(selector):
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                rc = main(["forget", str(selector), "--confirm", "--json"], engine=self.engine)
+            return rc, stdout.getvalue(), stderr.getvalue()
+
+        rc, stdout, stderr = cli(loop)
+        self.assertEqual((rc, json.loads(stdout)), (1, {"status": "not_registered"}), stderr)
+        # The loop leads to no directory, as if it were missing. Another error still stops forget.
+        self.assertIsNone(StateStore._directory_identity(self.project))
+        windows = OSError(errno.EINVAL, "The name of the file cannot be resolved by the system")
+        windows.winerror = 1921
+        with patch.object(Path, "stat", side_effect=windows):
+            self.assertIsNone(StateStore._directory_identity(self.project))
+        lstat = Path.lstat
+        for error in (errno.EACCES, errno.EIO):
+            def failing(path, *args, error=error, **kwargs):
+                if path == self.project / ".git":
+                    raise OSError(error, os.strerror(error))
+                return lstat(path, *args, **kwargs)
+
+            with self.subTest(error=errno.errorcode[error]):
+                with patch.object(Path, "lstat", failing):
+                    rc, _, stderr = cli(self.project_id)
+                self.assertEqual(rc, 1)
+                self.assertIn("Cannot verify restore journal state before forgetting this project.", stderr)
+                with patch.object(Path, "stat", side_effect=OSError(error, os.strerror(error))), \
+                        self.assertRaises(OSError):
+                    StateStore._directory_identity(self.project)
+        self.assertIsNotNone(self.store.get_project(self.project_id))
+        rc, stdout, stderr = cli(self.project)
+        self.assertEqual((rc, json.loads(stdout)["project_id"]), (0, self.project_id), stderr)
+        self.assertEqual(json.loads(cli(self.project_id)[1])["status"], "forgotten")
 
     def test_restore_retirement_precedes_pending_clear_and_backup_removal(self):
         checkout, _, apply = self.restore_fixture()
@@ -612,6 +839,94 @@ class ForgetTests(unittest.TestCase):
             self.assertIn("telegram_job", self.forget()["blockers"])
             bot.update_job(job_id, status="canceled")
         self.assertEqual(self.forget()["status"], "forgotten")
+
+    def test_deleted_archived_directory_does_not_hide_the_reused_identity(self):
+        self.check_stale_archive_copy(replaced=False)
+
+    def test_replaced_archived_directory_filters_neither_the_old_identity_nor_the_old_path(self):
+        self.check_stale_archive_copy(replaced=True)
+
+    def check_stale_archive_copy(self, *, replaced):
+        self.assertEqual(self.forget()["status"], "forgotten")
+        picker = self.project.parent
+        collision = picker / "other" / "new"
+        collision.mkdir(parents=True)
+        (collision / "new.txt").write_text("New files", encoding="utf-8")
+        (collision.parent / "other.txt").write_text("Other files", encoding="utf-8")
+        replacement = self.root / "replacement"
+        replacement.mkdir()
+        (replacement / "replacement.txt").write_text("Replacement files", encoding="utf-8")
+        shutil.rmtree(self.project)
+        if replaced:
+            replacement.rename(self.project)
+        with self.store.transaction() as db:
+            db.execute("UPDATE projects SET directory_identity = ? WHERE project_id = ?",
+                       (self.store._directory_identity(collision), self.project_id))
+
+        copies = []
+
+        def reply(request, _):
+            copy = request.working_dir / "project"
+            copies.append({path.relative_to(copy).as_posix(): path.read_text(encoding="utf-8")
+                           for path in copy.rglob("*.txt")})
+            return FakeScriptStep(stdout="Files checked")
+
+        cases = [
+            (picker, "other", {"other.txt": "Other files", "new/new.txt": "New files"}),
+            (picker, "other/new", {"new.txt": "New files"}),
+        ]
+        if replaced:
+            cases.extend([
+                (picker, "demo", {"replacement.txt": "Replacement files"}),
+                (picker.parent, picker.name, {"demo/replacement.txt": "Replacement files",
+                                             "other/other.txt": "Other files", "other/new/new.txt": "New files"}),
+            ])
+        with closing(self.work()) as work, patch.object(self.adapter, "_dynamic_handler", reply):
+            for root, folder, expected in cases:
+                with self.subTest(folder=folder):
+                    work.folders.root = root
+                    job = work.submit(None, {"text": "Review the selected files", "mode": "shadow",
+                                             "request_id": folder, "folder": folder})
+                    claimed = work._claim()
+                    self.assertEqual(claimed["id"], job["id"])
+                    before = len(copies)
+                    work._run(claimed)
+                    result = work.get(job["id"])
+                    self.assertEqual(result["status"], "succeeded", result)
+                    self.assertEqual(copies[before:], [expected])
+
+    def test_archived_directory_at_its_original_path_is_copied_only_from_its_parent(self):
+        self.assertEqual(self.forget()["status"], "forgotten")
+        picker = self.project.parent
+        (picker / "notes.txt").write_text("Other files", encoding="utf-8")
+        copies = []
+
+        def reply(request, _):
+            copy = request.working_dir / "project"
+            copies.append({path.relative_to(copy).as_posix() for path in copy.rglob("*.txt")})
+            return FakeScriptStep(stdout="Files checked")
+
+        with closing(self.work()) as work, patch.object(self.adapter, "_dynamic_handler", reply):
+            work.folders.root = picker.parent
+            job = work.submit(None, {"text": "Review the selected files", "mode": "shadow",
+                                     "request_id": "intact-archive", "folder": picker.name})
+            claimed = work._claim()
+            self.assertEqual(claimed["id"], job["id"])
+            work._run(claimed)
+            result = work.get(job["id"])
+            self.assertEqual(result["status"], "succeeded", result)
+            parent = self.engine.init_project(picker)
+            scope = {"workspace_id": parent.project_id}
+            chat = work.conversations.create_chat(**scope)
+            reply = work.conversations.send(chat["id"], "Review the project", "archive", **scope)
+            self.assertEqual(reply["messages"][-1]["text"], "Files checked")
+
+            with self.assertRaises(ConversationError) as refused:
+                work.submit(None, {"text": "Review the selected files", "mode": "shadow",
+                                   "request_id": "direct-archive", "folder": "checkouts/demo"})
+            self.assertEqual(refused.exception.code, "work_binding_unresolved")
+        expected = {"notes.txt", "demo/project.txt"}
+        self.assertEqual(copies, [expected, expected])
 
     def test_invalid_legacy_queue_entry_does_not_stop_later_work(self):
         work = self.work()

@@ -17,7 +17,7 @@ Claude Code, OpenAI Codex ve Antigravity, kabul politikası izin verdiğinde yö
 | `streaming` | `supported` | `supported` | `unsupported` | `supported` |
 | `structured_json` | `supported` (`--output-format json`) | `supported` (`--json`) | `supported` (`--output-format json`) | `supported` |
 | `session_resume` | `supported` (`--resume`) | `supported` (`exec resume`) | `unsupported` | `supported` |
-| `readonly_sandbox` | `partial` (`--permission-mode plan`) | `supported` (`-s read-only`) | `supported` (yalıtılmış çalışma kopyasında plan kipi) | `supported` |
+| `readonly_sandbox` | `partial` (`--permission-mode plan`) | `supported` (`-s read-only`) | `partial` (yalıtılmış çalışma kopyasında plan kipi, yalnızca `os_readonly_sandbox` açıkken iş verilir) | `supported` |
 | `workspace_isolation` | `partial` | `supported` | `supported` | `supported` |
 | `mcp_client` | `supported` | `supported` | `partial` (salt okunur MCP önizlemesi) | `unsupported` |
 | `acp_support` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
@@ -38,7 +38,20 @@ Desteklenmeyen yetenekler çekirdeği çökertmez. Bu sınırlar yönlendirmede 
 
 Codex, denemeyi sonlandıran yapılandırılmış hata iletisi boş değilse onu temel alır. Standart hata akışındaki açık politika ret kodları başka ajana geçişi durdurabilir. Yapılandırılmış hata nedeni boşsa kota, kimlik doğrulama ve ağ hataları standart hata akışından belirlenir.
 
-Claude Code varsayılan olarak `--output-format json` kullanır. `OKSOKO_CLAUDE_STREAM_JSON_PILOT=1` ayarı yönetilen çalıştırmaları `--output-format stream-json --verbose` kipine geçirir; sınırlı bir gözlemci terminal sonucu çıkarır ve pasif `rate_limit_event` gözlemlerini eşleşen profil için aynı özel durum satırı ölçümüne yazar. OAuth veya Keychain verisini okumaz, kullanım uçlarına çağrı yapmaz ve yalnızca sıfırlama içeren olaylarda tüketim uydurmaz. Tur içi kota uyarıları bilgilendirme amaçlıdır; sert eşik aşımı `stopped: false` ile kaydedilir ve etkin sağlayıcı turunu sonlandırmaz.
+Claude Code varsayılan olarak `--output-format json` kullanır. `Source files:` bildirimi olan konsül incelemesi, okuma makbuzlarını toplamak için `--output-format stream-json --verbose` kullanır. Akış pilotu açık değilse bu akıştan kota gözlemi kaydetmez. `OKSOKO_CLAUDE_STREAM_JSON_PILOT=1` ayarı yönetilen çalıştırmaları `--output-format stream-json --verbose` kipine geçirir; sınırlı bir gözlemci terminal sonucu çıkarır ve pasif `rate_limit_event` gözlemlerini eşleşen profil için aynı özel durum satırı ölçümüne yazar. OAuth veya Keychain verisini okumaz, kullanım uçlarına çağrı yapmaz ve yalnızca sıfırlama içeren olaylarda tüketim uydurmaz. Tur içi kota uyarıları bilgilendirme amaçlıdır; sert eşik aşımı `stopped: false` ile kaydedilir ve etkin sağlayıcı turunu sonlandırmaz.
+
+### Kurulu CLI paketleri
+
+Codex, Claude Code ve Antigravity için Oksoko, CLI programının çevresindeki dosyalara bakar ve süreç başlamadan önce biri değişirse veya başlatıcı artık başka bir paketi seçecekse başlatmayı durdurur. Her sağlayıcı CLI’ı için `oksoko agents inspect AD --json` kurulumu `installation` altında anlatır:
+
+| Alan | Anlamı |
+| --- | --- |
+| `layout` | `single_file`, `npm_package`, `codex_package`, `codex_npm_package` veya `unrecognized_package`. Tanınmayan paket yine çalışabilir. Bildirimi bozuk veya kayıpsa ya da başka bir giriş noktası gösteriyorsa bilinen düzenin yardımcıları gerekir. Başka bir düzenin sağlam bildirimi ek koşul getirmez. |
+| `evidence` | `none`: bu profil kaydedildiğinden beri doğrulanmış çalıştırma yok. `current`: bu kurulum bir çalıştırmayı tamamladı. `updated`: o zamandan beri sürüm değişti. `changed_same_version`: sürüm aynı, bir dosya değişti. `version_unknown`: bir dosya değişti ve sürüm okunamadı. Her kurulumun kendi kaydı vardır. Kaydı olmayan kurulum, en son kaydedilen kurulumla karşılaştırılır. Node mimarisi bilinmiyorsa (örneğin bir sürüm yöneticisi kullanılıyorsa) ve kurulu birden çok Codex platform paketinden biri çalışamıyorsa Codex başlar ama kanıt bırakmaz. Codex veya npm paketinin bildirimi geçerli değilse, Codex paketi Oksoko'nun bilmediği bir düzen sürümü taşıyorsa ya da bu Node'un gerek duymadığı bir platform paketi veya başlatıcının üstündeki bir `node_modules` dizini okunamıyorsa da aynısı geçerlidir. |
+| `proven` | `managed_run`, ayrıca makbuzları bildirilen her kaynakla eşleşen bir çalıştırmadan sonra `source_read_receipt`. `evidence` değeri `current` değilse boştur. |
+| `verified_version`, `verified_at` | `evidence` değerinin dayandığı kaydın sürümü ve zamanı. |
+
+Bu kanıt bilgi içindir, işi engellemez. Güncellenen CLI hemen çalışabilir ve sonraki doğrulanmış çalıştırma kanıtı yeniler. Codex’in zorunlu bir yardımcısının eksik olması farklıdır: Başlatma durur ve dosyanın adı bildirilir. Düzeltmek için o CLI’ı yeniden kurun veya güncelleyin.
 
 ## OpenCode CLI bağdaştırıcısı
 

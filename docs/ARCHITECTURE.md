@@ -10,7 +10,7 @@ Oksoko Core is a **deterministic, provider-independent, work-type-agnostic runti
 
 ## 2. Layered Architecture
 
-Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) are the built-in managed providers. Any eligible provider may be Director or Worker and may take over from another under the admission and quota gates. Explicitly selected fail-closed adapters (`opencode`, `grok`) and loopback `local-*` / Ollama adapters extend execution without altering the zero-paid-fallback default. One read-only MCP connection can serve multiple registered projects. Each request selects a project explicitly. Dispatch requires separate opt-in. [Adapter matrix](ADAPTERS.md)
+Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) are the built-in managed providers. Any eligible provider may be Director or Worker and may take over from another under the admission and quota gates. Antigravity takes read-only work, including the TEAM director role, only with `os_readonly_sandbox` on. Explicitly selected fail-closed adapters (`opencode`, `grok`) and loopback `local-*` / Ollama adapters extend execution without altering the zero-paid-fallback default. One read-only MCP connection can serve multiple registered projects. Each request selects a project explicitly. Dispatch requires separate opt-in. [Adapter matrix](ADAPTERS.md)
 
 ```text
   Native CLIs   Oksoko CLI   Native Web UI (Simple/Expert)   Telegram Bot & Mini App   [Proposed: Hermes]
@@ -37,6 +37,7 @@ Claude Code (`claude`), OpenAI Codex (`codex`), and Google Antigravity (`agy`) a
 ## 2.1 Architectural Boundaries for Long-Term Extensibility
 
 - **Workspace Generalization:** `WorkspaceType` separates `development` (Git inspection, worktree isolation, `devam.md`) from `general_chat`, `personal_assistant`, `research`, `social_media`, `marketing`, `business`, and `custom` workspaces. Non-development workspaces never require Git or `devam.md`.
+- **Isolated checkouts.** Oksoko keeps the checkout, Git registration and branch for isolated runs in your projects. Retries choose an unused name, and `oksoko status` lists the directories on disk, including those in use.
 - **Agent Adapter vs. Tool Connector:** Agent Adapters execute reasoning/tasks (and participate in quota routing/failover). Tool Connectors (SDK `1.0`, including approval-gated GitHub and SSRF-protected Web Research) expose external capabilities with workspace/action-scoped permissions and explicit approval gates for external side effects.
 - **Multi-Layer Memory Authoritative Sources:**
   - *Operational State* (leases, tasks, quotas, approvals) → SQLite authoritative.

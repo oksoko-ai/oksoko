@@ -96,6 +96,8 @@ class InstallCompatibilityTests(unittest.TestCase):
 
             manifest = marker.rename(package / "manifest.json")
             marker.symlink_to(manifest)
+            self.assertFalse(registry.safe_discover("codex").healthy)
+            self.executable(helper)
             self.assertTrue(registry.safe_discover("codex").healthy)
 
     def test_invalid_binary_fingerprints_fail_verification(self) -> None:

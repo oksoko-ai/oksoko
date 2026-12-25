@@ -36,7 +36,7 @@ Check the installed CLI for support before using these flows. If a command is un
 
 - Use `claude`, `codex`, or `agy` as the profile ID for the provider's default native login. Clean profiles use private, user-owned absolute directories with mode `0700` on POSIX. Keep them separate from default provider configuration, other profiles, registered projects, and Oksoko state. The profile root must not contain the user's home directory. Keep credential files out of prompts, logs, and project checkouts.
 - With approval for checks that may contact the provider, check sign-in and billing evidence for the intended profile using `oksoko agents inspect <profile> --json`. If the operator opted into Panel setup, use **Verify selected profiles** for the same profile. Keep raw account details private. Leave any unavailable or unverified profile out and repeat verification after account changes or a Panel restart.
-- Register or update the intended project allowlist with operator approval using `oksoko init --allow` or `oksoko config --allow`. Preserve existing approved entries. Antigravity requires a Git checkout with a commit and passing usage and credit checks.
+- Register or update the intended project allowlist with operator approval using `oksoko init --allow` or `oksoko config --allow`. Preserve existing approved entries. Antigravity requires a Git checkout with a commit and passing usage and credit checks. It takes isolated `workspace_write` work. It takes read-only and chat-only work only if the owner has turned on `os_readonly_sandbox` (Linux). Choose another agent for reviews.
 
 #### Client setup, upgrades and recovery
 
@@ -73,7 +73,7 @@ Bu işlemlere başlamadan önce kurulu komutun gerekli özellikleri desteklediğ
 
 - Varsayılan oturum için profil kimliği olarak `claude`, `codex` veya `agy` kullanın. Temiz profiller, kullanıcıya ait ve mutlak yolu olan özel dizinlerde tutulur. POSIX sistemlerde bu dizinlerin izinleri `0700` olmalıdır. Bu dizinleri varsayılan sağlayıcı ayarlarından, diğer profillerden, kayıtlı projelerden ve Oksoko durumundan ayrı tutun. Profil dizini kullanıcının ev dizinini kapsamamalıdır. Kimlik bilgisi dosyalarını istemlere, günlüklere veya proje kopyalarına taşımayın.
 - Sağlayıcıya bağlanabilecek kontroller için onay alın ve `oksoko agents inspect <profile> --json` ile yalnızca hedef profilin oturumunu ve faturalama bilgilerini kontrol edin. Kullanıcı Panel kurulumunu seçtiyse aynı profil için **Seçili profilleri doğrula** düğmesini kullanın. Ham hesap bilgilerini gizli tutun. Erişilemeyen veya doğrulanamayan profilleri dışarıda bırakın. Hesap değişince veya Panel yeniden açılınca doğrulamayı tekrarlayın.
-- Projenin izinli profil listesini kullanıcı onayıyla `oksoko init --allow` veya `oksoko config --allow` ile düzenleyin. Mevcut onaylı profilleri koruyun. Antigravity için commit içeren bir Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir.
+- Projenin izinli profil listesini kullanıcı onayıyla `oksoko init --allow` veya `oksoko config --allow` ile düzenleyin. Mevcut onaylı profilleri koruyun. Antigravity için commit içeren bir Git projesi ve başarılı kullanım ve kredi kontrolleri gerekir. Yalıtılmış `workspace_write` işlerini alır. Salt okunur ve yalnızca sohbet kapsamındaki işleri ancak sahibi `os_readonly_sandbox` ayarını açtıysa alır (Linux). İncelemeler için başka bir ajan seçin.
 
 #### İstemci kurulumu, yükseltme ve kurtarma
 

@@ -7,12 +7,12 @@ import binascii
 import hashlib
 import hmac
 import json
+import os
 import re
-import shutil
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from itertools import islice
@@ -30,14 +30,17 @@ from oksoko.outcomes import OutcomeEvidence
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
-from oksoko.store import ProjectIdentityError, StateStore, StoreError, safe_error_detail
+from oksoko.store import ProjectIdentityError, StateStore, StoreError, is_sqlite_contention, safe_error_detail
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
-    MIN_TOURNAMENT_CANDIDATES, MODES, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
-    blocked_stage_message, quota_stage_message, stage_key, work_providers, work_workspace,
+    MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
+    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
+    attachment_file, blocked_stage_message, check_stage_output, cut_legacy_report, quota_stage_message,
+    remove_attachment, remove_folder_copy, stage_context_intact, stage_key, work_directory_name, work_providers,
+    work_workspace,
 )
 from oksoko.work_folders import FolderError, WorkFolders, project_root_for_folder
 
@@ -45,7 +48,6 @@ MAX_ATTACHMENT_TEXT = 20_000
 MAX_IMAGE_BYTES = 2_000_000
 MAX_WORK_BODY_BYTES = 2_800_000
 MAX_PENDING = 24
-WORK_ID = re.compile(r"[0-9a-f]{32}")
 TEXT_SUFFIXES = {".txt", ".md", ".csv", ".json", ".log"}
 IMAGE_MEDIA = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
@@ -54,6 +56,7 @@ PENDING = ("awaiting_approval", "scheduled", "queued", "running", "canceling")
 ACTIVE = ("running", "canceling")
 _APPROVAL_EXPIRED = translate("tr", "error.schedule_expired")
 _RECOVERY_REVIEW = translate("tr", "error.human_review")
+_UNCONFIRMED = translate("tr", "error.work_request_unconfirmed")
 _RECOVERY_RUNNING = "Core bu adımı hâlâ çalıştırıyor. Sonuç yeniden kontrol edilecek."
 _RECOVERY_CANCELING = "Core bu adımı hâlâ çalıştırıyor. İptal doğrulanmalı."
 _FILE_REFERENCE = re.compile(r"\b[\w./-]+\.(?:md|txt|csv|json|ya?ml|py|tsx?|jsx?)\b", re.IGNORECASE)
@@ -61,6 +64,30 @@ _DOCUMENT_COMMAND = re.compile(
     r"^\s*(?:please\s+)?(?:read|open|inspect|review)\b|\b(?:incele|oku|aç)(?=\s*(?:[,;:]|ve\b|ardından\b|$))",
     re.IGNORECASE,
 )
+
+
+def continues_after_restart(job: Mapping[str, Any]) -> bool:
+    """Tell whether the next start of the panel can continue or must end a job that does not count as pending."""
+    return (job["status"] == "interrupted" and job.get("phase", "") is not None
+            or job["status"] == "needs_review" and job.get("error") in (_RECOVERY_RUNNING, _RECOVERY_CANCELING))
+
+
+def _cancel_change(row: sqlite3.Row, *, single: bool = True, has_copy: bool = False) -> tuple[str, str | None] | None:
+    status, error = row["status"], row["error"]
+    if status == "running":
+        return "canceling", error
+    if status == "needs_review" and error == _RECOVERY_RUNNING:
+        # Core can still run its step. Recovery ends the job after that.
+        return status, _RECOVERY_CANCELING
+    if (single and status in ("blocked", "needs_review") and error != _RECOVERY_CANCELING
+            and (row["folder"] or has_copy)):
+        return "canceled", error
+    if status in ("awaiting_approval", "scheduled", "queued", "paused_quota") or (
+        status == "interrupted" and row["phase"] is not None
+    ):
+        return "canceled", error
+    return None
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS panel_work (
@@ -162,6 +189,31 @@ _METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens
 _ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
 
 
+def _may_exist(path: Path) -> bool:
+    """Tell whether a path exists. One that cannot be checked counts as existing."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def _stage_record(raw: bytes | None) -> dict[str, Any] | None:
+    try:
+        record = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (ValueError, RecursionError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def _workspace_identity(raw: bytes | None) -> str | None:
+    identity = (_stage_record(raw) or {}).get("identity")
+    # Some filesystems cannot report an inode.
+    return identity if isinstance(identity, str) and not identity.endswith(":0") else None
+
+
 def _digest(data: Any) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -171,7 +223,15 @@ def _valid_digest(value: Any, expected: str) -> bool:
 
 
 def _load_steps(encoded: str) -> list[dict[str, Any]]:
-    steps = json.loads(encoded)
+    # The steps are only a display, so damaged ones must not stop the reader of a job.
+    try:
+        steps = json.loads(encoded)
+    except (TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(steps, list) or not all(
+        isinstance(step, dict) and isinstance(step.get("phase"), str) and "label" in step for step in steps
+    ):
+        return []
     labels = phase_labels.copy()
     # The first step of each phase is the stage itself, followed by its numbered subtasks.
     for step in steps:
@@ -384,6 +444,15 @@ class WorkService:
             "scope": "read_only", "runs": 1,
         }
 
+    def _private_copy_path(self, row: sqlite3.Row) -> Path | None:
+        attached = isinstance(row["attachment_name"], str)
+        if ((row["folder"] or attached) and row["status"] not in (*PENDING, "paused_quota")
+                and not continues_after_restart(dict(row))
+                and isinstance(row["id"], str) and WORK_ID.fullmatch(row["id"])):
+            image = work_workspace(self.engine, row["id"], "image")
+            return image.parent if row["folder"] else image / attachment_file(row["attachment_name"])
+        return None
+
     def _public(
         self, connection: sqlite3.Connection, row: sqlite3.Row, *, metric_columns: str = _METRIC_COLUMNS,
     ) -> dict[str, Any]:
@@ -392,6 +461,12 @@ class WorkService:
             "result", "error", "selection", "share_state", "created_at", "updated_at",
         )}
         data["workspace_id"] = row["chat_workspace_id"]
+        copy = self._private_copy_path(row)
+        has_copy = copy is not None and _may_exist(copy)
+        change = _cancel_change(row, has_copy=has_copy)
+        data["cancelable"] = change is not None or has_copy
+        if change and change[0] == "canceled" and row["status"] in ("blocked", "needs_review"):
+            data["deletes_folder_copy"] = True
         data["project_id"] = row["owner_project_id"] or row["chat_workspace_id"]
         if row["mode"] == "tournament":
             data["candidate_count"] = row["candidate_count"] or DEFAULT_TOURNAMENT_CANDIDATES
@@ -399,9 +474,24 @@ class WorkService:
             data["error"] = translate_service_text("tr", data["error"])
         steps = _load_steps(row["steps"])
         data["steps"] = self._active_steps(row, steps)
-        data["verification"] = json.loads(row["verification"])
+        # Like the steps, these values are only shown here. A damaged one must not hide the job or the list.
+        try:
+            verification = json.loads(row["verification"])
+            json.dumps(verification, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            verification = None
+        data["verification"] = verification if isinstance(verification, list) and all(
+            isinstance(check, dict) for check in verification) else []
         data["attachment"] = {"name": row["attachment_name"]} if row["attachment_name"] else None
-        data["folder"] = json.loads(row["folder"])["path"] if row["folder"] else None
+        try:
+            folder = json.loads(row["folder"]) if row["folder"] else None
+        except (TypeError, ValueError, RecursionError):
+            folder = None
+        data["folder"] = folder["path"] if isinstance(folder, dict) and isinstance(folder.get("path"), str) else None
+        data.update(private_copy=str(copy) if has_copy else None, older_copies=[])
+        if copy is not None and row["folder"]:
+            data["older_copies"] = [str(path) for path in self.engine.store.workspace_checkouts(copy)
+                                    if copy not in path.parents and _may_exist(path)]
         data["approval"] = self._approval(row) if row["status"] == "awaiting_approval" else None
         data["error_detail"] = None
         if (row["error"] and row["phase"] and (
@@ -433,7 +523,7 @@ class WorkService:
             return steps
         try:
             project = self.engine.store.get_project_by_path(work_workspace(self.engine, row["id"], phase))
-        except ProjectIdentityError:
+        except (ProjectIdentityError, ValueError):
             return steps
         if project is None:
             return steps
@@ -484,8 +574,11 @@ class WorkService:
             return False
         if row["folder"] is None:
             return True  # Folderless jobs are part of the shared operator queue.
-        folder = json.loads(row["folder"])
-        path = self.folders.root.resolve() / folder["path"]
+        try:
+            folder = json.loads(row["folder"])
+            path = self.folders.root.resolve() / folder["path"]
+        except (TypeError, ValueError, KeyError, RecursionError):
+            return False  # A damaged folder cannot show that the job belongs to this project.
         project = self._project_for_folder(path, projects)
         if project is None or project.project_id != project_id:
             return False
@@ -639,11 +732,11 @@ class WorkService:
         with self._job_database(owner_scope) as (connection, columns, metrics):
             if connection is None:
                 return []
-            scope = "WHERE owner_scope = ?" if owner_scope is not None else ""
+            scope = "AND owner_scope = ?" if owner_scope is not None else ""
             params = (owner_scope,) if owner_scope is not None else ()
             limit = "LIMIT 100" if project_id is None else ""
             rows = connection.execute(
-                f"""SELECT {columns} FROM panel_work {scope} ORDER BY
+                f"""SELECT {columns} FROM panel_work WHERE typeof(id) = 'text' {scope} ORDER BY
                    CASE WHEN status IN ('awaiting_approval','scheduled','queued','running','canceling')
                         THEN 0 ELSE 1 END, created_at DESC, id {limit}""", params,
             )
@@ -656,10 +749,10 @@ class WorkService:
         self, folder: dict[str, str] | None, owner_project_id: str | None = None, *,
         chat_workspace_id: str | None = None,
     ) -> tuple[list[str], dict[str, float]]:
+        config = self.engine.refresh_config()
         project = self.folder_project(folder, owner_project_id, chat_workspace_id=chat_workspace_id)
-        if project is not None:
-            return work_providers(self.engine, project.allowed_providers), project.quota_reserves
-        return work_providers(self.engine), self.engine.config.quota_reserves
+        policy = project or config
+        return work_providers(self.engine, policy.allowed_providers, has_folder=bool(folder)), policy.quota_reserves
 
     def folder_project(
         self, folder: dict[str, str] | None, owner_project_id: str | None, *,
@@ -709,10 +802,7 @@ class WorkService:
             "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count", "workspace_id",
         } or ("workspace_id" in data and (owner_scope is not None or not isinstance(data["workspace_id"], str))):
             raise ConversationError(400, "İş isteği geçersiz.")
-        # Work from a project chat names that project, like its messages.
         workspace_id = data.get("workspace_id")
-        if workspace_id is not None:
-            self.conversations._validate_workspace(workspace_id)
         text = _checked_text(data["text"], "request", MAX_MESSAGE_BYTES)
         text = sanitize_persisted_text(text.strip(), MAX_MESSAGE_BYTES) or ""
         request_id = _checked_text(data["request_id"], "request ID", 128)
@@ -742,35 +832,58 @@ class WorkService:
         attachment = _attachment(data.get("attachment"))
         key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
         with self.conversations._database() as connection:
-            if chat_id is not None:
-                chat = self.conversations._chat_row(connection, chat_id, workspace_id=workspace_id)
-                workspace_id = chat["workspace_id"]
-            folder = None
-            if data.get("folder") is not None:
-                try:
-                    folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
-                except FolderError as exc:
-                    raise ConversationError(400, str(exc)) from None
-            if owner_project_id is not None or workspace_id is not None:
-                self.folder_project(folder, owner_project_id, chat_workspace_id=workspace_id)
-            digest_inputs = [mode, text, stamp, attachment]
-            if folder:
-                digest_inputs.append(folder)
-            if candidate_count != DEFAULT_TOURNAMENT_CANDIDATES:
-                digest_inputs.append({"candidate_count": candidate_count})
-            digest = _digest(digest_inputs)
-            connection.execute("BEGIN IMMEDIATE")
-            if chat_id is None:
-                prev = connection.execute(
-                    f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE request_key = ?
-                         AND owner_scope IS ? AND chat_workspace_id IS ? LIMIT 1""", (key, owner_scope, workspace_id),
-                ).fetchone()
-            else:
-                prev = connection.execute(
+
+            def earlier() -> sqlite3.Row | None:
+                if chat_id is None:
+                    return connection.execute(
+                        f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE request_key = ?
+                            AND owner_scope IS ? AND chat_workspace_id IS ? LIMIT 1""",
+                        (key, owner_scope, workspace_id),
+                    ).fetchone()
+                return connection.execute(
                     f"SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE chat_id = ? AND request_key = ?", (chat_id, key),
                 ).fetchone()
+
+            try:
+                # Work from a project chat names that project, like its messages.
+                if workspace_id is not None:
+                    self.conversations._validate_workspace(workspace_id)
+                if chat_id is not None:
+                    chat = self.conversations._chat_row(connection, chat_id, workspace_id=workspace_id)
+                    workspace_id = chat["workspace_id"]
+                folder = None
+                if data.get("folder") is not None:
+                    try:
+                        folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
+                    except FolderError as exc:
+                        raise ConversationError(400, str(exc)) from None
+                if owner_project_id is not None or workspace_id is not None:
+                    self.folder_project(folder, owner_project_id, chat_workspace_id=workspace_id)
+            except ConversationError:
+                # The answer to an earlier copy of this request may have been lost. Then its ID must stay usable.
+                if earlier() is None:
+                    raise
+                raise ConversationError(409, _UNCONFIRMED, code="work_request_unconfirmed") from None
+
+            def request_digest(binding: dict[str, str] | None) -> str:
+                inputs = [mode, text, stamp, attachment]
+                if binding:
+                    inputs.append(binding)
+                if candidate_count != DEFAULT_TOURNAMENT_CANDIDATES:
+                    inputs.append({"candidate_count": candidate_count})
+                return _digest(inputs)
+
+            digest = request_digest(folder)
+            connection.execute("BEGIN IMMEDIATE")
+            prev = earlier()
             if prev is not None:
                 if not hmac.compare_digest(prev["request_digest"], digest):
+                    if folder and prev["folder"]:
+                        saved = json.loads(prev["folder"])
+                        if isinstance(saved, dict) and saved.get("path") == folder["path"] and hmac.compare_digest(
+                            prev["request_digest"], request_digest(saved)
+                        ):
+                            raise ConversationError(409, _UNCONFIRMED, code="work_request_unconfirmed")
                     raise ConversationError(409, "Bu iş isteği daha önce başka bilgilerle gönderildi.")
                 return self._public(connection, prev)
             context = "" if chat_id is None or mode == "autopilot" else recent_context(connection, chat_id)
@@ -846,16 +959,36 @@ class WorkService:
         self._wake.set()
         return self.get(job_id, owner_scope=owner_scope)
 
-    def cancel(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
+    def cancel(
+        self, job_id: str, *, owner_scope: str | None = None, delete_copy: bool | None = None,
+    ) -> dict[str, Any]:
+        self._cancel(job_id, owner_scope, single=True, delete_copy=delete_copy)
+        return self.get(job_id, owner_scope=owner_scope)
+
+    def _cancel(
+        self, job_id: str, owner_scope: str | None, *, single: bool, delete_copy: bool | None = None,
+    ) -> str | None:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id, owner_scope)
-            if row["status"] in (*PENDING, "paused_quota"):
-                status = "canceling" if row["status"] in ACTIVE else "canceled"
-                connection.execute("UPDATE panel_work SET status = ?, updated_at = ? WHERE id = ?",
-                                   (status, _timestamp(), job_id))
+            status = row["status"]
+            copy = self._private_copy_path(row) if single else None
+            has_copy = copy is not None and _may_exist(copy)
+            if change := _cancel_change(row, single=single, has_copy=has_copy):
+                if delete_copy is False and change[0] == "canceled" and status in ("blocked", "needs_review"):
+                    raise ConversationError(409, translate("tr", "error.confirm_copy_deletion"))
+                status, error = change
+                connection.execute("UPDATE panel_work SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+                                   (status, error, _timestamp(), job_id))
+        if has_copy or status == "canceled" and (row["folder"] or row["attachment_name"]):
+            confirmed = has_copy and delete_copy is True
+            with suppress(ConversationError, StoreError, sqlite3.Error):
+                self._remove_private_copy(
+                    job_id, row["folder"], row["attachment_name"], confirmed_by_user=confirmed,
+                    identity=None if confirmed else self.private_workspace_identity(job_id),
+                )
         self._wake.set()
-        return self.get(job_id, owner_scope=owner_scope)
+        return status if change else None
 
     def resume(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
         with self.conversations._database() as connection:
@@ -1026,13 +1159,20 @@ class WorkService:
             ).rowcount
             return link if claimed else None
 
-    def _thread_jobs(self, link: sqlite3.Row) -> list[dict[str, Any]]:
+    def _thread_jobs(self, link: sqlite3.Row) -> tuple[list[dict[str, Any]], list[str]]:
+        """Return the newest jobs of the conversation and every job of it that can still be canceled."""
+        thread = (link["conversation_id"], link["owner_scope"])
         with self.conversations._database() as connection:
             rows = connection.execute(
                 f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE chat_id = ? AND owner_scope IS ?
-                    ORDER BY created_at DESC, id LIMIT 20""", (link["conversation_id"], link["owner_scope"]),
+                    ORDER BY created_at DESC, id LIMIT 20""", thread,
             ).fetchall()
-            return [self._public(connection, row, metric_columns="") for row in rows]
+            # A job that waits for its time or its quota can be older than the shown ones.
+            cancelable = [row["id"] for row in connection.execute(
+                """SELECT id, status, error, phase FROM panel_work WHERE chat_id = ? AND owner_scope IS ?
+                   ORDER BY created_at DESC, id""", thread,
+            ) if _cancel_change(row, single=False) is not None]
+            return [self._public(connection, row, metric_columns="") for row in rows], cancelable
 
     def telegram_follow_up(
         self, *, user_id: int, update_id: int, chat_id: int, message_id: int, text: str, bot_binding: str,
@@ -1063,11 +1203,10 @@ class WorkService:
                                       action="status", bot_binding=bot_binding)
             if link is None:
                 return {"duplicate": True}
-        jobs = self._thread_jobs(link)
-        pending = [job for job in jobs if job["status"] in (*PENDING, "paused_quota")]
+        jobs, cancelable = self._thread_jobs(link)
         return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
                 "jobs": [{"id": job["id"], "title": job["title"], "status": job["status"]} for job in jobs],
-                "cancelable": [job["id"] for job in pending]}
+                "cancelable": cancelable}
 
     def telegram_cancel(
         self, *, user_id: int, update_id: int | None, chat_id: int, message_id: int, bot_binding: str,
@@ -1083,12 +1222,11 @@ class WorkService:
             if link is None:
                 return {"duplicate": True}
         scope = link["owner_scope"]
-        canceled = [
-            self.cancel(job["id"], owner_scope=scope)
-            for job in self._thread_jobs(link) if job["status"] in (*PENDING, "paused_quota")
-        ]
+        # A selected job can settle before the transaction that cancels it.
+        canceled = [{"id": job_id, "status": status} for job_id in self._thread_jobs(link)[1]
+                    if (status := self._cancel(job_id, scope, single=False))]
         return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
-                "canceled": [{"id": job["id"], "status": job["status"]} for job in canceled]}
+                "canceled": canceled}
 
     def link_telegram_reply(
         self, *, user_id: int, chat_id: int, source_message_id: int, reply_message_id: int, text: str,
@@ -1115,8 +1253,8 @@ class WorkService:
             now = _timestamp()
             self._expire_approvals(connection, now)
             row = connection.execute(
-                """SELECT * FROM panel_work WHERE status = 'queued' OR
-                   (status = 'scheduled' AND julianday(run_at) <= julianday(?))
+                """SELECT * FROM panel_work WHERE typeof(id) = 'text'
+                   AND (status = 'queued' OR (status = 'scheduled' AND julianday(run_at) <= julianday(?)))
                    ORDER BY COALESCE(run_at, created_at), created_at LIMIT 1""", (now,),
             ).fetchone()
             if row is None:
@@ -1129,49 +1267,86 @@ class WorkService:
     def _recover(self) -> bool:
         with self.conversations._database() as connection:
             jobs = connection.execute(
-                """SELECT w.id, w.phase, w.status, w.error, w.steps, d.project_id, d.idempotency_key, s.result
-                   FROM panel_work w
+                """SELECT w.id, w.phase, w.status, w.error, w.steps, w.folder, d.project_id, d.idempotency_key,
+                   CAST(s.result AS BLOB) AS result, CAST(f.result AS BLOB) AS frame FROM panel_work w
                    LEFT JOIN panel_work_dispatches d ON d.work_id = w.id AND d.stage = w.phase
                    LEFT JOIN panel_work_stages s ON s.work_id = w.id AND s.stage = w.phase
-                   WHERE w.status IN ('running', 'canceling', 'interrupted')
-                   OR (w.status = 'needs_review' AND w.error IN (?, ?))""",
+                   LEFT JOIN panel_work_stages f ON f.work_id = w.id AND f.stage = w.phase || ':frame'
+                   WHERE typeof(w.id) = 'text' AND (w.status IN ('running', 'canceling', 'interrupted')
+                   OR (w.status = 'needs_review' AND w.error IN (?, ?)))""",
                 (_RECOVERY_RUNNING, _RECOVERY_CANCELING),
             ).fetchall()
             connection.execute("UPDATE panel_work SET share_state = 'unknown' WHERE share_state = 'sending'")
         waiting = False
         for job in jobs:
             try:
-                status, error, result = self._recover_stage(job)
-            except ProjectIdentityError:
-                status, error, result = "needs_review", _RECOVERY_REVIEW, None
-            waiting |= error in (_RECOVERY_RUNNING, _RECOVERY_CANCELING)
-            if status == job["status"] and error == job["error"] and result is None:
-                continue
-            steps = _load_steps(job["steps"])
-            phase = job["phase"]
-            label = phase_labels.get(phase)
-            for step in steps:
-                if step["phase"] == phase and step["label"] == label:
-                    if result is not None:
-                        step.update(status="succeeded", provider=result["director_provider"])
-                    elif status != "queued":
-                        step["status"] = status
-            if result is not None:
-                steps = [step for step in steps if step["phase"] != phase or step["label"] == label]
-                steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
-                              "provider": child["provider"]}
-                             for index, child in enumerate(result["worker_results"], start=1))
+                try:
+                    status, error, result = self._recover_stage(job)
+                except ProjectIdentityError:
+                    status, error, result = "needs_review", _RECOVERY_REVIEW, None
+                waiting |= error in (_RECOVERY_RUNNING, _RECOVERY_CANCELING)
+                if status == job["status"] and error == job["error"] and result is None:
+                    continue
+                steps = _load_steps(job["steps"])
+                phase = job["phase"]
+                label = phase_labels.get(phase)
+                for step in steps:
+                    if step["phase"] == phase and step["label"] == label:
+                        if result is not None:
+                            step.update(status="succeeded", provider=result["director_provider"])
+                        elif status != "queued":
+                            step["status"] = status
+                if result is not None:
+                    steps = [step for step in steps if step["phase"] != phase or step["label"] == label]
+                    steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
+                                  "provider": child["provider"]}
+                                 for index, child in enumerate(result["worker_results"], start=1))
+                steps = json.dumps(steps)
+            except (ValueError, TypeError, KeyError, RecursionError):
+                # A damaged job must not keep the others from their recovery.
+                status, error, result, steps = "needs_review", _RECOVERY_REVIEW, None, job["steps"]
             with self.conversations._database() as connection:
                 updated = connection.execute(
                     """UPDATE panel_work SET status = ?, error = ?, steps = ?, updated_at = ?
                        WHERE id = ? AND status = ? AND error IS ?""",
-                    (status, error, json.dumps(steps), _timestamp(), job["id"], job["status"], job["error"]),
+                    (status, error, steps, _timestamp(), job["id"], job["status"], job["error"]),
                 )
                 waiting |= not updated.rowcount
                 if result is not None and updated.rowcount:
                     connection.execute("INSERT OR IGNORE INTO panel_work_stages VALUES (?, ?, ?)",
                                        (job["id"], job["phase"], json.dumps(result, ensure_ascii=False)))
+        self._cleanup_stopped_jobs()
         return waiting
+
+    def _cleanup_stopped_jobs(self) -> None:
+        # A process can stop after saving a status but before removing the folder copy or the image. A job that
+        # stopped before its first step is not continued. The image step writes its copy again when it runs.
+        with self.conversations._database() as connection:
+            stopped = connection.execute(
+                f"""SELECT id, folder IS NOT NULL AND (status IN ('succeeded', 'failed', 'canceled')
+                                                       OR status = 'interrupted' AND phase IS NULL), attachment_name,
+                          CAST(s.result AS BLOB)
+                   FROM panel_work w LEFT JOIN panel_work_stages s ON s.work_id = w.id AND s.stage = ?
+                   WHERE (folder IS NOT NULL OR attachment_name IS NOT NULL)
+                   AND status NOT IN ({", ".join("?" * len(PENDING))})
+                   AND NOT (status = 'needs_review' AND COALESCE(error, '') IN (?, ?))""",
+                (WORKSPACE_IDENTITY_STAGE, *PENDING, _RECOVERY_RUNNING, _RECOVERY_CANCELING),
+            ).fetchall()
+        for job_id, folder, attachment, record in stopped:
+            if isinstance(job_id, str) and WORK_ID.fullmatch(job_id):
+                self._remove_private_copy(job_id, folder, attachment, identity=_workspace_identity(record))
+
+    def _remove_private_copy(
+        self, job_id: str, folder: object, attachment: object, *,
+        identity: str | None = None, confirmed_by_user: bool = False,
+    ) -> None:
+        if folder:
+            remove_folder_copy(self.engine, job_id, identity=identity, confirmed_by_user=confirmed_by_user)
+        if isinstance(attachment, str):
+            with suppress(OSError, ValueError):
+                remove_attachment(
+                    self.engine, job_id, attachment, identity=identity, confirmed_by_user=confirmed_by_user,
+                )
 
     def _recover_stage(self, job: sqlite3.Row) -> tuple[str, str | None, dict[str, Any] | None]:
         canceling = job["status"] == "canceling" or job["error"] == _RECOVERY_CANCELING
@@ -1181,6 +1356,8 @@ class WorkService:
             return ("canceled" if canceling else "interrupted",
                     None if canceling else "Önceki çalıştırma kesildi.", None)
         if job["result"] is not None:
+            if _stage_record(job["result"]) is None:
+                return "needs_review", _RECOVERY_REVIEW, None
             return idle
         store = self.engine.store
         project = store.get_project_by_path(work_workspace(self.engine, job["id"], phase))
@@ -1198,8 +1375,18 @@ class WorkService:
             return idle
         attempts = store.list_attempts(task.task_id)
         children = store.list_child_tasks(task.task_id, project_id=project.project_id)
-        if not canceling and (result := recovered_stage(self.engine, task, attempts, children)) is not None:
-            return "queued", None, asdict(result)
+        if not canceling:
+            frame = _stage_record(job["frame"]) or {}
+            result = recovered_stage(
+                self.engine, task, attempts, children, complete_frame=frame.get("complete") is True,
+            )
+            if result is not None:
+                # The program can stop before the check that follows the last agent.
+                if job["folder"] is not None and not stage_context_intact(
+                    self.engine, work_workspace(self.engine, job["id"], phase),
+                ):
+                    return "failed", translate("tr", "error.folder_context_changed"), None
+                return "queued", None, asdict(result)
         if task.status == TaskStatus.NEEDS_REVIEW or any(
             attempt["launch_authorized"]
             and (not attempt["launch_acknowledged"] or attempt["status"] in {"running", "launch_uncertain"})
@@ -1243,21 +1430,55 @@ class WorkService:
                     break
                 except (ConversationError, StoreError, sqlite3.Error):
                     self._stop.wait(0.4)
+            unfinished: set[str] = set()  # Jobs that a busy history stopped. Core has ended every step they started.
             while not self._stop.is_set():
                 self._wake.clear()
+                job = None
                 try:
                     if waiting:
+                        if unfinished:
+                            # Recovery ends a job that stopped before its first step, as after a crash. This one
+                            # started nothing, so it runs again.
+                            with self.conversations._database() as connection:
+                                connection.executemany(
+                                    """UPDATE panel_work SET status = 'queued', updated_at = ?
+                                       WHERE id = ? AND status = 'running' AND phase IS NULL""",
+                                    [(_timestamp(), job_id) for job_id in unfinished],
+                                )
+                            unfinished.clear()
                         waiting = self._recover()
                     job = self._claim()
                     if job is not None:
                         self._run(job)
+                        # A busy history can postpone cleanup without putting the finished job back in recovery.
+                        with suppress(ConversationError, StoreError, sqlite3.Error):
+                            self._cleanup_stopped_jobs()
                         continue
-                except (ConversationError, StoreError, sqlite3.Error):
-                    pass
+                except (ConversationError, StoreError, sqlite3.Error) as exc:
+                    # A job whose end was not written would stay running. Its saved stages let recovery end it.
+                    waiting = True
+                    if job is not None and (getattr(exc, "code", None) == "chat_busy" or is_sqlite_contention(exc)):
+                        unfinished.add(job["id"])
+                    self._stop.wait(0.4)  # New work must not end this pause, or the job could start again at once.
+                    continue
+                except (ValueError, TypeError, KeyError, RecursionError):
+                    # A damaged job must not end the thread that runs all the others.
+                    waiting = True
+                    if job is not None:
+                        with suppress(ConversationError, StoreError, sqlite3.Error), \
+                                self.conversations._database() as connection:
+                            connection.execute(
+                                """UPDATE panel_work SET status = 'needs_review', error = ?, updated_at = ?
+                                   WHERE id = ? AND status IN ('running', 'canceling')""",
+                                (_RECOVERY_REVIEW, _timestamp(), job["id"]),
+                            )
+                    self._stop.wait(0.4)
+                    continue
                 self._wake.wait(0.4)
 
     def _run(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
+        work_directory_name(job_id)  # A damaged row must not reach any file.
         try:
             result, verification = WorkExecution(self, job).run()
             status, error = "succeeded", None
@@ -1266,10 +1487,14 @@ class WorkService:
         except WorkFailed as exc:
             result, verification, status, error = None, [], exc.status, str(exc)
         except ConversationError as exc:
+            if exc.code == "chat_busy":
+                raise  # Core has kept what the step did. Recovery continues the job from there.
             result, verification, status, error = None, [], "failed", str(exc)
         except FolderError as exc:
             result, verification, status, error = None, [], "failed", str(exc)
-        except Exception:
+        except Exception as exc:
+            if is_sqlite_contention(exc):
+                raise
             result, verification, status, error = None, [], "failed", "İş tamamlanamadı. Yeniden deneyebilirsiniz."
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1285,7 +1510,8 @@ class WorkService:
                     (job["chat_id"], job_id, job["text"][:1500], result[:3500]),
                 )
         if job.get("folder") and status not in {"blocked", "paused_quota", "interrupted", "needs_review"}:
-            shutil.rmtree(work_workspace(self.engine, job_id, "snapshot").parent, ignore_errors=True)
+            with suppress(ConversationError, StoreError, sqlite3.Error):
+                remove_folder_copy(self.engine, job_id, identity=self.private_workspace_identity(job_id))
 
     def stopping(self, job_id: str) -> bool:
         if self._stop.is_set():
@@ -1298,7 +1524,7 @@ class WorkService:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
-            steps = json.loads(row["steps"])
+            steps = _load_steps(row["steps"])
             entry = {"phase": phase, "label": phase_labels[phase], "status": status, "provider": provider}
             steps = [step for step in steps if step["phase"] != phase] + [entry]
             if children:
@@ -1320,11 +1546,28 @@ class WorkService:
                 ({"model": None, "effort": None, **entry} for entry in entries),
             )
 
+    def private_workspace_identity(self, job_id: str) -> str | None:
+        with self.conversations._database() as connection:
+            row = connection.execute(
+                "SELECT CAST(result AS BLOB) FROM panel_work_stages WHERE work_id = ? AND stage = ?",
+                (job_id, WORKSPACE_IDENTITY_STAGE),
+            ).fetchone()
+        return _workspace_identity(row[0]) if row else None
+
     def completed_stage(self, job_id: str, phase: str) -> dict[str, Any] | None:
         with self.conversations._database() as connection:
-            row = connection.execute("SELECT result FROM panel_work_stages WHERE work_id = ? AND stage = ?",
-                                     (job_id, phase)).fetchone()
-            return json.loads(row["result"]) if row is not None else None
+            row = connection.execute(
+                "SELECT CAST(result AS BLOB) FROM panel_work_stages WHERE work_id = ? AND stage = ?",
+                (job_id, phase),
+            ).fetchone()
+            if row is None:
+                return None
+            result = _stage_record(row[0])
+            if result is None:
+                raise IncompleteStage(_RECOVERY_REVIEW, status="needs_review")
+            if result.get("complete") is not True:
+                check_stage_output(result, cut_legacy_report)
+            return result
 
     def bind_stage(self, job_id: str, phase: str, project_id: str, key: str) -> None:
         with self.conversations._database() as connection:

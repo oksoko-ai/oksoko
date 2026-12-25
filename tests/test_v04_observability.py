@@ -40,7 +40,9 @@ class EventCatalogTests(unittest.TestCase):
                 branches = (event_arg.body, event_arg.orelse) if isinstance(event_arg, ast.IfExp) else (event_arg,)
                 literals.update(branch.value for branch in branches
                                 if isinstance(branch, ast.Constant) and isinstance(branch.value, str))
-        self.assertEqual(set(EVENT_CATALOG), literals)
+        # The records of an earlier version keep their explanation.
+        earlier = {f"worktree.cleanup_{kind}" for kind in ("completed", "fingerprint", "pending")}
+        self.assertEqual(set(EVENT_CATALOG), literals | earlier)
         self.assertEqual(list_event_types(), tuple(sorted(EVENT_CATALOG)))
         self.assertTrue(is_known_event_type("task.created"))
         self.assertFalse(is_known_event_type("fixture.unknown"))

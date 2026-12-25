@@ -7,6 +7,9 @@ import os
 import shutil
 import subprocess
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -15,8 +18,9 @@ from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine, PolicyViolationError
+from oksoko.council import Council
 from oksoko.models import CheckpointRecord, Mode, Role, TaskStatus, utc_now_iso
-from oksoko.store import ProjectDirectoryChangedError, ProjectIdentityError
+from oksoko.store import _RESTORE_TRACKING_COLUMNS, ProjectDirectoryChangedError, ProjectIdentityError
 from oksoko.cli import main
 
 
@@ -158,6 +162,40 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(json.loads(output.getvalue())["status"], "symlink_refused")
 
+    def test_preview_of_older_database_asks_to_update_it_first(self):
+        self.replace_directory()
+        engine = partial(OksokoEngine, paths=self.paths, registry=AdapterRegistry([FakeAdapter("fixture")]),
+                         config=GlobalConfig(allowed_providers=["fixture"]))
+
+        def run(*args):
+            with (patch("oksoko.cli.OksokoEngine", engine), redirect_stdout(io.StringIO()) as stdout,
+                  redirect_stderr(io.StringIO()) as stderr):
+                return main(["--project", str(self.project), *args]), stdout.getvalue(), stderr.getvalue()
+
+        for legacy in ("restore_tracking", "schema_8"):
+            with self.subTest(legacy=legacy):
+                with self.store.transaction() as db:
+                    if legacy == "schema_8":
+                        db.execute("DROP TABLE project_activities")
+                        db.execute("PRAGMA user_version = 8")
+                    else:
+                        for table, columns in _RESTORE_TRACKING_COLUMNS.items():
+                            for column in columns:
+                                db.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+                before = self.snapshot()
+                result, _, stderr = run("rebind", "--json")
+                self.assertEqual(result, 1)
+                self.assertIn("An older version of Oksoko last used this state database. "
+                              "Run `oksoko status` in this directory to update it first.", stderr)
+                self.assertEqual(self.snapshot(), before)
+                result, _, stderr = run("status")
+                self.assertEqual(result, 1)
+                self.assertIn("directory identity has changed", stderr)
+                result, stdout, stderr = run("rebind", "--json")
+                self.assertEqual(result, 0, stderr)
+                self.assertEqual(json.loads(stdout)["status"], "changed_identity")
+                self.assertTrue(json.loads(stdout)["can_rebind"])
+
     def test_missing_unregistered_and_non_directory_targets(self):
         unregistered = self.root / "unregistered"
         unregistered.mkdir()
@@ -193,6 +231,88 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
         self.replace_directory()
         self.assert_blocked("active_lease")
 
+    def test_rebind_at_project_lookup_refuses_the_request(self):
+        require = self.engine.require_project
+
+        def rebind(*args, **kwargs):
+            project = require(*args, **kwargs)
+            self.replace_directory()
+            self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+            return project
+
+        with patch.object(self.engine, "require_project", rebind):
+            with self.assertRaises(ProjectDirectoryChangedError):
+                self.engine.run_managed_task(project_path=self.project, prompt="Inspect the fixture", mode=Mode.SOLO)
+        self.assertIsNone(self.store.get_lease(self.project_id))
+        self.assertEqual(self.engine.registry.get("fixture").calls, [])
+
+    def test_handover_cannot_take_a_lease_created_after_rebind(self):
+        require = self.engine.require_project
+
+        def rebind(*args, **kwargs):
+            project = require(*args, **kwargs)
+            self.replace_directory()
+            self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+            self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+            return project
+
+        with patch.object(self.engine, "require_project", rebind):
+            with self.assertRaises(ProjectDirectoryChangedError):
+                self.engine.handover(self.project, "fixture")
+        self.assertTrue(self.store.get_lease(self.project_id).active)
+
+    def test_rebind_after_council_selection_stops_before_the_lease(self):
+        council = Council(self.engine, self.project)
+
+        def rebind(council_id):
+            self.replace_directory()
+            self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+
+        result = council.run("Review the fixture", on_start=rebind)
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("directory identity has changed", result["reason"])
+        self.assertIsNone(self.store.get_lease(self.project_id))
+
+    def test_rebind_during_quota_check_refuses_shared_and_exclusive_sessions(self):
+        refresh = self.engine.refresh_quotas
+
+        def rebind(*args, **kwargs):
+            self.replace_directory()
+            self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+            return refresh(*args, **kwargs)
+
+        for exclusive in (False, True):
+            with self.subTest(exclusive=exclusive), patch.object(self.engine, "refresh_quotas", rebind):
+                with self.assertRaises(ProjectDirectoryChangedError):
+                    self.engine.run_managed_task(
+                        project_path=self.project, prompt="Inspect the fixture", mode=Mode.SOLO,
+                        has_external_side_effects=exclusive,
+                    )
+                self.assertIsNone(self.store.get_lease(self.project_id))
+                self.assertEqual(self.store.list_tasks(project_id=self.project_id), [])
+            (self.root / "original-project").rename(self.root / f"previous-{exclusive}")
+
+    def test_resume_and_rerun_keep_the_directory_chosen_before_dispatch(self):
+        run = self.engine.run_managed_task
+        task = run(project_path=self.project, prompt="Inspect the fixture", mode=Mode.SOLO, idempotent=True,
+                   idempotency_key="original").task
+
+        def rebind(**kwargs):
+            self.replace_directory()
+            self.assertTrue(self.engine.rebind_project(self.project, confirm=True)["rebound"])
+            return run(**kwargs)
+
+        with patch.object(self.engine, "run_managed_task", rebind):
+            with self.subTest(command="rerun"), self.assertRaises(ProjectDirectoryChangedError):
+                self.engine.rerun_task(task.task_id, project_path=self.project, confirm=True)
+            (self.root / "original-project").rename(self.root / "before-rerun")
+            with self.store.transaction() as db:
+                db.execute("UPDATE tasks SET status = 'pending' WHERE task_id = ?", (task.task_id,))
+            with self.subTest(command="resume"), self.assertRaises(ProjectDirectoryChangedError):
+                self.engine.resume_project(self.project)
+        self.assertEqual(self.store.get_task(task.task_id).status, TaskStatus.PENDING)
+        self.assertEqual(len(self.engine.registry.get("fixture").calls), 1)
+
     def test_active_lease_using_this_project_as_source_blocks_rebind(self):
         workspace = self.root / "execution-workspace"
         workspace.mkdir()
@@ -218,6 +338,7 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
         self.git("init", "-q")
         journal = self.project / ".git" / ".oksoko-restore" / "active"
         journal.mkdir(parents=True)
+        (journal / "plan.json").write_text("{}")
         self.assert_blocked("pending_restore_journal")
         self.assertTrue(journal.is_dir())
 
@@ -251,9 +372,10 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
     def test_directory_replaced_during_confirmation_is_refused(self):
         self.replace_directory()
         before = self.snapshot()
+        number = count()
 
-        def replace_during_journal_check(path):
-            path.rename(self.root / "first-replacement")
+        def replace_during_journal_check(path, **_options):
+            path.rename(self.root / f"replacement-{next(number)}")
             path.mkdir()
             return False, []
 
@@ -261,3 +383,18 @@ class ProjectDirectoryRebindTests(unittest.TestCase):
             with self.assertRaisesRegex(ProjectIdentityError, "changed during rebind"):
                 self.engine.rebind_project(self.project, confirm=True)
         self.assertEqual(self.snapshot(), before)
+
+    def test_a_second_replacement_while_waiting_for_dead_owners_is_refused(self):
+        self.replace_directory()
+        seen = self.store.inspect_project_rebind(self.project)["current_identity"]
+        before = self.snapshot()
+
+        def replace_again(_project_id):
+            self.project.rename(self.root / "first-replacement")
+            self.project.mkdir()
+
+        with patch.object(self.store, "_release_dead_owners", replace_again):
+            with self.assertRaisesRegex(ProjectIdentityError, "changed during rebind"):
+                self.engine.rebind_project(self.project, confirm=True)
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotEqual(self.store.inspect_project_rebind(self.project)["current_identity"], seen)

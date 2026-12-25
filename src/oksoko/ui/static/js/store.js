@@ -80,6 +80,18 @@ export function saveChatReceipts() {
   saveSession("chatReceipts", [...store.chatReceipts]);
 }
 
+// The first message of an interrupted chat can be sent again from an empty composer. That ends
+// when the owner sees the chat or, without IDs, asks for a new one in the selected workspace.
+export function settleStartedChats(ids) {
+  const started = [...store.chatReceipts].filter(([id, receipt]) => receipt?.startsChat && (ids ? ids.includes(id)
+    : (receipt.scope?.workspace_id || "") === (store.chatWorkspace || ""))).map(([id]) => id);
+  for (const id of started) {
+    const {startsChat, ...receipt} = store.chatReceipts.get(id);
+    store.chatReceipts.set(id, receipt);
+  }
+  if (started.length) saveChatReceipts();
+}
+
 export const chatQuery = workspace => workspace ? "?workspace_id=" + encodeURIComponent(workspace) : "";
 
 const terminal = new Set(["succeeded", "failed", "canceled", "cancelled", "interrupted", "timed_out"]);
@@ -151,6 +163,9 @@ export function markProjectSubmission(id, pending) {
 }
 
 export function projectSubmissionWasRefused(problem) {
+  // A busy chat database answered before the request was read, or the server found an earlier copy that it cannot
+  // check now. The request may have arrived either way.
+  if (problem.code === "chat_busy" || problem.code === "work_request_unconfirmed") return false;
   return [400, 401, 403, 404, 409, 413, 422].includes(problem.status)
     || (problem.status === 503 && problem.code === "error.queue_full");
 }

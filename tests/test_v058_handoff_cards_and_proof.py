@@ -193,9 +193,10 @@ class TimelineAndDeliveryTests(unittest.TestCase):
         self.alpha.enqueue(FakeScriptStep(stdout="Tests passed. Build succeeded. Lint clean.",
                                           write_file=("solution.txt", "alpha\n")))
         self.beta.enqueue(FakeScriptStep(stdout="Tests passed.", write_file=("solution.txt", "beta\n")))
-        return self.engine.compare_worktree_patches(
-            self.root, "Update the solution", candidates=["alpha", "beta"], acceptance_criteria=checks,
-        )["candidates"]
+        with patch("oksoko.core._COMPARISON_CHECKS", True):
+            return self.engine.compare_worktree_patches(
+                self.root, "Update the solution", candidates=["alpha", "beta"], acceptance_criteria=checks,
+            )["candidates"]
 
     def test_delivery_api_cli_proof_parity_with_real_acceptance_evidence(self):
         script = (

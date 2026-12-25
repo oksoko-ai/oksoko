@@ -21,10 +21,10 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from enum import Enum
 from pathlib import Path, PureWindowsPath
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 
 from oksoko.free_tier import strip_free_tier_credentials
@@ -47,6 +47,11 @@ class PlatformUnsupportedError(ValueError):
 
 class UnsafePathError(ValueError):
     """A path cannot be used without following an unsafe filesystem entry."""
+
+
+def is_symlink_loop(error: OSError) -> bool:
+    """Tell whether a path leads through a link to itself. Windows has no errno for that, only its own code."""
+    return error.errno == errno.ELOOP or getattr(error, "winerror", None) == 1921
 
 
 def is_reserved_windows_name(part: str) -> bool:
@@ -448,8 +453,8 @@ class PlatformAdapter(ABC):
         """Gracefully terminate a child process group; return True only when verified stopped."""
 
     @abstractmethod
-    def lock_file(self, file_obj: Any) -> None:
-        """Acquire an exclusive advisory lock on an open file object."""
+    def lock_file(self, file_obj: Any, *, blocking: bool = True) -> None:
+        """Acquire an exclusive advisory lock on an open file object, or raise BlockingIOError without waiting."""
 
     @abstractmethod
     def unlock_file(self, file_obj: Any) -> None:
@@ -553,7 +558,13 @@ class PosixPlatformAdapter(PlatformAdapter):
         flags |= os.O_NOFOLLOW
         if nonblocking:
             flags |= os.O_NONBLOCK
-        return os.open(path, flags, mode, dir_fd=dir_fd)
+        try:
+            return os.open(path, flags, mode, dir_fd=dir_fd)
+        except FileNotFoundError:
+            if not flags & os.O_CREAT:
+                raise
+            # macOS can report this while somebody else creates the same file.
+            return os.open(path, flags, mode, dir_fd=dir_fd)
 
     def is_pid_alive(self, pid: int | None) -> bool:
         if pid is None or pid <= 0:
@@ -612,10 +623,8 @@ class PosixPlatformAdapter(PlatformAdapter):
             time.sleep(0.05)
         return not self.is_process_group_alive(pid)
 
-    def lock_file(self, file_obj: Any) -> None:
-        import fcntl
-
-        fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX)
+    def lock_file(self, file_obj: Any, *, blocking: bool = True) -> None:
+        self.lock_file_descriptor(file_obj.fileno(), exclusive=True, blocking=blocking)
 
     def unlock_file(self, file_obj: Any) -> None:
         import fcntl
@@ -760,6 +769,7 @@ class LinuxPlatformAdapter(PosixPlatformAdapter):
             home / ".local" / "bin",
             home / "bin",
             Path("/usr/local/bin"),
+            home / ".grok" / "bin",
         ]
 
     def seal_executable_fd(self, fd: int) -> None:
@@ -911,6 +921,7 @@ class MacOSPlatformAdapter(PosixPlatformAdapter):
             home / "bin",
             Path("/opt/homebrew/bin"),
             Path("/usr/local/bin"),
+            home / ".grok" / "bin",
         ]
 
 
@@ -941,7 +952,8 @@ class WindowsPlatform(PlatformAdapter):
 
     def candidate_bin_dirs(self, home: Path) -> list[Path]:
         local = configured_xdg_path(os.environ, "LOCALAPPDATA") or home / "AppData" / "Local"
-        return [home / ".local" / "bin", home / "bin", local / "Microsoft" / "WinGet" / "Links"]
+        return [home / ".local" / "bin", home / "bin", local / "Microsoft" / "WinGet" / "Links",
+                local / "agy" / "bin", home / ".grok" / "bin"]
 
     def path_is_within(self, path: Path, root: Path) -> bool:
         normalized = PureWindowsPath(ntpath.normcase(ntpath.normpath(path)))
@@ -1047,6 +1059,12 @@ class WindowsPlatform(PlatformAdapter):
             if not stat.S_ISDIR(info.st_mode):
                 raise NotADirectoryError(errno.ENOTDIR, "Expected a directory", path)
             yield info
+
+    def hold_directory(self, path: Path) -> AbstractContextManager[None]:
+        """Keep a directory from being renamed, deleted or replaced. Entries in it can still change."""
+        from oksoko._windows import held_directory
+
+        return held_directory(path)
 
     def ensure_private_directory(self, path: Path, *, parents: bool = False) -> None:
         """Create a directory under a verified parent and check its inherited ACL."""
@@ -1382,6 +1400,42 @@ def get_platform() -> PlatformAdapter:
     return _DEFAULT_PLATFORM
 
 
+def _is_file(path: Path) -> bool:
+    """Tell whether a file is there. One in a directory that cannot be searched is not found, as on a PATH."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def find_windows_cli(name: str, found: str | None, directories: Iterable[Path]) -> str | None:
+    """Return the CLI that managed Windows jobs should use: ``found`` on PATH or one in ``directories``.
+
+    Managed jobs start only .exe files. An .exe in any directory therefore goes before every script launcher.
+    """
+    directories = list(directories)
+    if found is not None and Path(found).suffix.lower() == ".exe":
+        return found
+    extensions = [suffix.lower() for suffix in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
+                  if re.fullmatch(r"\.[A-Za-z0-9]+", suffix)]
+    named = Path(name).suffix.lower() in extensions
+    executables = [directory / (name if named else f"{name}.exe") for directory in directories]
+    if native := next(filter(_is_file, executables), None):
+        return str(native)
+    if found is not None or named:
+        return found
+    scripts = (directory / f"{name}{suffix}" for directory in directories for suffix in extensions)
+    return next(map(str, filter(_is_file, scripts)), None)
+
+
+def find_posix_cli(name: str, found: str | None, directories: Iterable[Path]) -> str | None:
+    """Return the CLI that managed Linux and macOS jobs use: ``found`` on PATH or the first one in ``directories``."""
+    if found is not None:
+        return found
+    return next((str(path) for path in (directory / name for directory in directories)
+                 if path.is_absolute() and _is_file(path) and os.access(path, os.X_OK)), None)
+
+
 def find_executable_on_path(name: str) -> str | None:
     """Locate an executable using only absolute PATH entries."""
     if os.name == "nt":
@@ -1389,15 +1443,18 @@ def find_executable_on_path(name: str) -> str | None:
         directories = [Path(part.strip('"')) for part in os.get_exec_path()]
         extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
         extensions = [suffix for suffix in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", suffix)]
-        names = [name] if Path(name).suffix.upper() in {suffix.upper() for suffix in extensions} else []
+        named = Path(name).suffix.upper() in {suffix.upper() for suffix in extensions}
+        names = [name] if named else []
         names.extend(name + suffix for suffix in extensions)
-        for directory in directories:
-            if not directory.is_absolute():
-                continue
-            for candidate in names:
-                path = directory / candidate
-                if path.is_file():
-                    return str(path)
+        # Managed jobs start only .exe files. A script launcher in an earlier directory must not hide one.
+        for candidates in ([name + ".exe"] if not named else [], names):
+            for directory in directories:
+                if not directory.is_absolute():
+                    continue
+                for candidate in candidates:
+                    path = directory / candidate
+                    if _is_file(path):
+                        return str(path)
         return None
     search = os.pathsep.join(part for part in os.get_exec_path() if os.path.isabs(part))
     return shutil.which(name, path=search) if search else None

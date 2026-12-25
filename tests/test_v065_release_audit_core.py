@@ -1,5 +1,6 @@
 """Regressions for project approval, launch fencing, and recovery races."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -116,50 +117,46 @@ class ReleaseAuditTests(unittest.TestCase):
         self.assertEqual(refused.exception.status, 409)
         self.assertEqual(self.engine.require_project(new_project).allowed_providers, ["second"])
 
-    def test_cleanup_retry_compares_tip_at_ref_deletion_after_scratch_checkout_is_gone(self):
+    def test_legacy_cleanup_events_never_remove_a_checkout_on_reuse_or_apply(self):
         self.init_git()
         self.adapter.explicit_dispatch_only = True
+        self.adapter.enqueue(FakeScriptStep(write_file=("example.txt", "delivered\n")))
 
         def run():
             return self.engine.run_managed_task(
-                project_path=self.repo, director_provider="fixture", prompt="Inspect",
-                permission_scope=PermissionScope.WORKSPACE_WRITE, idempotency_key="cleanup", allow_no_changes=True,
+                project_path=self.repo, director_provider="fixture", prompt="Write",
+                permission_scope=PermissionScope.WORKSPACE_WRITE, idempotency_key="write",
             )
 
-        with patch("oksoko.core.remove_isolated_worktree", return_value=False):
-            task = run().task
+        task = run().task
+        path = Path(task.worktree_path)
         branch = f"oksoko/{task.task_id}"
-        ref = f"refs/heads/{branch}"
-        tip = self.git(self.repo, "rev-parse", ref)
-        self.git(self.repo, "worktree", "remove", "--force", task.worktree_path)
-        self.commit(self.repo)
-        advanced = self.git(self.repo, "rev-parse", "HEAD")
-        run_git = git_utils._run_git
+        tip = self.git(path, "rev-parse", "HEAD")
+        handle = git_utils.WorktreeHandle(self.repo, path, branch, tip, False)
+        digest = hashlib.sha256(repr(sorted(git_utils.worktree_contents(handle).items())).encode()).hexdigest()
+        for kind, payload in (("fingerprint", {"sha256": digest, "branch_tip": tip}), ("pending", {"branch": branch})):
+            self.engine.store.append_event(f"worktree.cleanup_{kind}", "oksoko.core", payload,
+                                           project_id=task.project_id, session_id=task.session_id, task_id=task.task_id)
+        self.assertEqual(run().task.task_id, task.task_id)
+        self.assertTrue(path.is_dir())
+        approved = self.engine.inspect_deliverable(self.repo, task.task_id)["manifest_sha256"]
 
-        def advance_at_deletion(args, *call_args, **kwargs):
-            if args[:2] == ["branch", "-D"] or (args[0] == "update-ref" and "-d" in args):
-                moved = run_git(["update-ref", ref, advanced, tip], self.repo)
-                self.assertEqual(moved.returncode, 0, moved.stderr)
-            return run_git(args, *call_args, **kwargs)
+        def apply():
+            return self.engine.apply_deliverable(self.repo, task.task_id, confirm=True,
+                                                 expected_manifest_sha256=approved)
 
-        with patch.object(git_utils, "_run_git", side_effect=advance_at_deletion):
-            run()
-        self.assertEqual(self.git(self.repo, "rev-parse", ref), advanced)
-        cleanup = self.engine.store.inspect_project_queue(task.project_id)[0]
-        self.assertTrue(cleanup["cleanup_pending"])
-        event, = self.engine.store.list_events(task_id=task.task_id, event_type="worktree.cleanup_fingerprint")
-        self.assertEqual(event["payload"]["branch_tip"], tip)
-        pending, = self.engine.store.list_events(task_id=task.task_id, event_type="worktree.cleanup_pending")
-        self.assertEqual(pending["payload"]["branch"], branch)
-
-    def test_cleanup_leaves_branch_checked_out_elsewhere_at_the_recorded_tip(self):
-        self.init_git()
-        handle = git_utils.create_isolated_worktree(self.repo, self.root / "trees", "fixture")
-        self.git(self.repo, "worktree", "remove", str(handle.worktree_path))
-        reused = self.root / "operator"
-        self.git(self.repo, "worktree", "add", str(reused), handle.branch_name)
-        self.assertFalse(git_utils.remove_isolated_worktree(handle))
-        self.assertEqual(self.git(reused, "symbolic-ref", "--short", "HEAD"), handle.branch_name)
+        self.assertEqual(apply()["applied_files"], ["example.txt"])
+        self.assertEqual((path / "example.txt").read_text(), "delivered\n")
+        with self.assertRaisesRegex(git_utils.GitError, "already been applied"):
+            apply()
+        self.assertEqual(self.git(path, "rev-parse", "HEAD"), tip)
+        other = path.rename(path.with_name("moved"))
+        (other / "later.txt").write_text("keep")
+        run()
+        with self.assertRaisesRegex(git_utils.GitError, "already been applied"):
+            apply()
+        self.assertEqual((other / "later.txt").read_text(), "keep")
+        self.assertTrue(self.git(self.repo, "branch", "--list", branch))
 
     def test_named_profile_changes_at_durable_gate_and_reloads_registry(self):
         old_home = self.home / "old-profile"
@@ -356,8 +353,8 @@ from oksoko import git_utils
 target = Path(sys.argv[2])
 move = git_utils._restore_move
 
-def crash(root, source, destination):
-    move(root, source, destination)
+def crash(root, source, destination, *directories):
+    move(root, source, destination, *directories)
     if source == target / "example.txt":
         os._exit(91)
 

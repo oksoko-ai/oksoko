@@ -219,7 +219,7 @@ class TestDeliveryPreview(unittest.TestCase):
         from types import SimpleNamespace
 
         from oksoko.config import GlobalConfig
-        from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree, remove_isolated_worktree
+        from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree
         from oksoko.web import LOOPBACK
 
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -248,7 +248,8 @@ class TestDeliveryPreview(unittest.TestCase):
             self.bundle = capture_worktree_deliverable(
                 worktree, self.core.paths.deliverables_dir / self.project.project_id, self.task_id)
         finally:
-            remove_isolated_worktree(worktree)
+            git("worktree", "remove", "--force", str(worktree.worktree_path))
+            git("branch", "-D", worktree.branch_name)
         host = f"{LOOPBACK}:3100"
         self.server = SimpleNamespace(host=host, origin=f"http://{host}", token="fixture-token",
                                       jobs=SimpleNamespace(engine=self.core))

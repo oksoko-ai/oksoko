@@ -4,7 +4,8 @@ import {button, connectionBanner, copper, errorBox, field, h, pill, primary, sho
 import {applyPreferences, locale, t} from "./i18n.js";
 import {svgIcon} from "./icons.js";
 import {agentLink, route, routeParam, routes} from "./router.js";
-import {chatQuery, isActive, jobGroup, saveChatLocation, savePendingMessages, startPolling, store} from "./store.js";
+import {chatQuery, isActive, jobGroup, saveChatLocation, savePendingMessages, settleStartedChats,
+  startPolling, store} from "./store.js";
 import {agentPill, mountAgents, starterAgents} from "./views/agents.js";
 import {mountChat} from "./views/chat.js";
 import {mountJobs} from "./views/jobs.js";
@@ -300,6 +301,7 @@ function openPanel() {
 
   function openChat(id) {
     historyMenu.open = false;
+    settleStartedChats(id ? [id] : undefined);
     store.chatId = id;
     saveChatLocation();
     if (state.route !== "chat") return;
@@ -571,11 +573,13 @@ function openPanel() {
       const workspace = routeParam("workspace") || "";
       if (!force && name === state.route) {
         if (store.chatId !== id || store.chatWorkspace !== workspace || routeParam("project")) {
+          if (id) settleStartedChats([id]);
           store.chatWorkspace = workspace;
           state.view.selectChat(id);
         }
         return;
       }
+      if (id) settleStartedChats([id]);
       store.chatId = id;
       store.chatWorkspace = workspace;
     } else if (!force && name === state.route) {

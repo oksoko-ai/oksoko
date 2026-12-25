@@ -622,7 +622,8 @@ function deliveryPreview(ctx, project, item) {
     const unrelated = preview.unrelated_changed_files?.length
       ? h("section", {class: "stack tight"}, h("h3", null, t("unrelatedLocalChanges")),
         h("ul", null, preview.unrelated_changed_files.map(path => h("li", {class: "wrap"}, path)))) : null;
-    content.replaceChildren(proofSummary(preview.proof), ...[exclusionDetails, unreadable, unrelated].filter(Boolean),
+    const unfinished = delivery.unfinished ? h("p", {class: "error"}, t("deliveryUnfinishedHint")) : null;
+    content.replaceChildren(proofSummary(preview.proof), ...[unfinished, exclusionDetails, unreadable, unrelated].filter(Boolean),
       renderDiff(preview),
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
         (canApply || canReject) && h("footer", {class: "delivery-actions stack"}, reviewError,
@@ -635,6 +636,7 @@ function deliveryPreview(ctx, project, item) {
 export function deliverable(ctx, project, item) {
   return h("article", {class: "card"}, h("h3", null, item.title || (locale.mode === "expert" ? item.branch_name || item.task_id : t("deliverable"))),
     item.verified ? h("div", {class: "row"}, pill(t(item.applied ? "applied" : "verified"), "ok"),
+      item.unfinished && !item.applied && pill(t("deliveryUnfinished"), "warn"),
       h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
     item.verified && h("details", null, h("summary", null, t("files", {count: item.file_count})),
       h("ul", null, item.files.map(file => h("li", null, t("fileChange_" + file.status), " · ", file.path)))),

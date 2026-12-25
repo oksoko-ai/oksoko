@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -93,15 +94,38 @@ class CodexPackageIntegrityTests(unittest.TestCase):
                     path.unlink()
                     displaced.rename(path)
 
-    def test_package_member_directories_reject_symlinks(self):
-        for name in ("bin", "codex-path", "codex-resources"):
+    def test_a_linked_member_directory_is_checked_behind_its_link(self):
+        for name, member in (("bin", None), ("codex-path", "rg"), ("codex-resources", "bwrap")):
             with self.subTest(directory=name):
                 path = self.package / name
                 displaced = self.root / name
                 path.rename(displaced)
                 path.symlink_to(displaced, target_is_directory=True)
                 try:
-                    with self.assertRaises(ProviderContextError):
+                    if member is None:  # The executable must lie in the package itself.
+                        with self.assertRaises(ProviderContextError):
+                            self.capture()
+                        continue
+                    context = self.capture()
+                    context.verify()
+                    content = (displaced / member).read_bytes()
+                    (displaced / member).write_bytes(content.lower())
+                    with self.assertRaisesRegex(ProviderContextError, "changed before launch"):
+                        context.verify()
+                    with self.assertRaisesRegex(ProviderContextError, f"cannot verify {name}/{member}"):
+                        self.capture()
+                    (displaced / member).write_bytes(content)
+                    # The same content behind another link target is another installation.
+                    context = self.capture()
+                    copy = self.root / "copy"
+                    shutil.copytree(displaced, copy)
+                    path.unlink()
+                    path.symlink_to(copy, target_is_directory=True)
+                    with self.assertRaisesRegex(ProviderContextError, "changed before launch"):
+                        context.verify()
+                    self.capture().verify()
+                    shutil.rmtree(copy)
+                    with self.assertRaisesRegex(ProviderContextError, "cannot verify"):
                         self.capture()
                 finally:
                     path.unlink()

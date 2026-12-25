@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
+import tempfile
 import unittest
+from unittest.mock import patch
 
 from oksoko.config import resolve_paths
 from oksoko.platform import LinuxPlatformAdapter, MacOSPlatformAdapter, detect_platform
@@ -71,6 +74,29 @@ class TestPlatformPortability(unittest.TestCase):
             text = py_file.read_text(encoding="utf-8")
             self.assertNotIn("import fcntl", text, f"Direct fcntl import found in {py_file}")
             self.assertNotIn("os.killpg", text, f"Direct os.killpg call found in {py_file}")
+
+
+class TestSharedFileCreation(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX file creation")
+    def test_a_file_that_somebody_else_creates_at_the_same_time_is_opened(self) -> None:
+        path = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "shared.lock"
+        open_file, calls = os.open, []
+
+        def race(*args, **options):
+            calls.append(args[1])
+            if len(calls) == 1:
+                os.close(open_file(path, os.O_WRONLY | os.O_CREAT, 0o600))
+                raise FileNotFoundError(2, "No such file or directory")
+            return open_file(*args, **options)
+
+        platform = MacOSPlatformAdapter()
+        with patch("oksoko.platform.os.open", race):
+            os.close(platform.open_nofollow(path, os.O_RDWR | os.O_CREAT))
+            self.assertEqual(len(calls), 2)
+            calls.clear()
+            with self.assertRaises(FileNotFoundError):  # A plain read is not repeated.
+                platform.open_nofollow(path, os.O_RDONLY)
+        self.assertEqual(len(calls), 1)
 
 
 class TestOwnProcessGroupGuard(unittest.TestCase):

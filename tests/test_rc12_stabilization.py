@@ -868,6 +868,9 @@ class RC12StabilizationTests(unittest.TestCase):
             self.assertEqual(done_after.status, TaskStatus.SUCCEEDED)
             self.assertFalse(done_after.cancel_requested)
             self.assertEqual(done_after.updated_at, done_before.updated_at)
+            config = load_global_config(engine.paths)
+            config.os_readonly_sandbox = True
+            save_global_config(engine.paths, config)
             with self.assertRaisesRegex(PolicyViolationError, "unavailable or unhealthy"):
                 engine.run_managed_task(project_path=self.repo, prompt="no-agy", director_provider="agy")
 

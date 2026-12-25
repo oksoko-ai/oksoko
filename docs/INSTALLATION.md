@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-Oksoko v0.8.6 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v086) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
+Oksoko v0.8.7 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v087) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -205,6 +205,15 @@ source and a copy of the previous wrapper. The command prints the backup
 location. When rolling back, restore the saved wrapper atomically and use the
 matching state backup if the newer release migrated the database.
 
+The updater refuses `~`, `~/.local`, `~/.local/bin` and `~/.local/share` when
+other accounts can write to them, because they could then replace the `oksoko`
+command. The installer on Linux and macOS uses an existing directory as it is.
+The installer prints the `chmod` command to run. `oksoko update check` prints
+it only if the installation otherwise supports `update apply`. It omits the
+command for installations with a Panel or bot service.
+With `--json`, `apply_blocker` gives the reason why `update apply` cannot run
+here, or `null`.
+
 On Windows, make Git for Windows available on PATH and run through the installed
 wrapper:
 
@@ -214,6 +223,11 @@ $Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
 & $Oksoko update apply VERSION --confirm
 & $Oksoko --version
 ```
+
+If Task Scheduler starts the Panel or the bot (`Install-Oksoko.cmd`, `-OpenPanel` or
+`-InstallServices`), `update apply` refuses, because these tasks would keep running the
+old version. Run `scripts\uninstall.ps1 -RemoveServices` from the installed source and
+then the installer of the new release. Your data stays.
 
 Update apply keeps the verified source and `previous-wrapper.cmd` under
 `%LOCALAPPDATA%\oksoko\updates`. To restore a saved wrapper, stop Oksoko
@@ -288,14 +302,14 @@ verify discovery after applying changes.
 
 ## Upgrade and rollback (schema migrations)
 
-| Starting release | Main SQLite schema | First writable open in v0.8.6 |
+| Starting release | Main SQLite schema | First writable open in v0.8.7 |
 |---|---|---|
 | v0.1.0 | schema 1 | Migrates to schema 9 |
 | v0.2.0 and v0.3.0 | schema 2 | Migrates to schema 9 |
 | v0.3.1 | schema 5 | Migrates to schema 9 |
 | v0.7.5 | schema 7 | Migrates to schema 9 |
 | v0.7.6 | schema 8 | Migrates to schema 9 |
-| v0.7.7–v0.8.6 | schema 9 | Keeps schema 9 |
+| v0.7.7–v0.8.7 | schema 9 | Keeps schema 9 |
 
 1. **Back up.** Let active jobs settle and stop the Panel, bot, queue runners,
    and MCP and ACP sessions. Use the old `oksoko paths` to locate the
@@ -304,7 +318,7 @@ verify discovery after applying changes.
    and retained deliveries. Use consistent SQLite backups, such as the
    SQLite backup API or a copy of each stopped database with its sidecars.
 2. **Install and verify.** Install from a separate reviewed checkout or
-   package and confirm that `oksoko --version` reports `0.8.6`. After the
+   package and confirm that `oksoko --version` reports `0.8.7`. After the
    first writable open, check database integrity, project and task counts,
    recent history, and retained deliveries. Verify service health after
    restarting and before resuming work.

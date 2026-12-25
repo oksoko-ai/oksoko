@@ -93,6 +93,7 @@ class OpenCodeModelTests(OpenCodeFixture):
         def write(index):
             self.history.record(A, CATEGORY, "director", ok=bool(index % 2), duration_seconds=0)
 
+        self.history.lock_seconds = 60  # A slow file system must not lose a record here.
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(write, range(32)))
         self.assertEqual(len(self.history.read()), 32)

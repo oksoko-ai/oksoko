@@ -111,10 +111,10 @@ class FifthRemediationTests(unittest.TestCase):
         target.write_text("before\n")
         move = git_utils._restore_move
 
-        def fail_publish(root, source, destination):
+        def fail_publish(root, source, destination, *directories):
             if destination == target and source.name.startswith("new-"):
                 raise OSError("fixture publication failure")
-            return move(root, source, destination)
+            return move(root, source, destination, *directories)
 
         with patch.object(git_utils, "_restore_move", side_effect=fail_publish):
             with self.assertRaisesRegex(OSError, "fixture publication failure"):
@@ -211,10 +211,10 @@ class FifthRemediationTests(unittest.TestCase):
         journal = repo / ".git/.oksoko-restore/active"
         move = git_utils._restore_move
 
-        def interrupt_rollback(root, source, destination):
+        def interrupt_rollback(root, source, destination, *directories):
             if destination == target and source.name == "new-0":
                 raise OSError("fixture publication failure")
-            move(root, source, destination)
+            move(root, source, destination, *directories)
             if destination == target and source.name == "old-0":
                 raise OSError("fixture rollback interruption")
 

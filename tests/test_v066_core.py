@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import test_second_remediation as fixtures
+from oksoko import git_utils
 from oksoko.acp_bridge import OksokoACPBridge
 from oksoko.adapters.base import RunResult
 from oksoko.adapters.codex import CodexAdapter
@@ -48,6 +49,7 @@ class AdmissionTests(unittest.TestCase):
     def test_non_native_worker_and_director_keep_only_classified_prelaunch_reasons(self):
         marker = "private provider transcript"
         for worker in (False, True):
+            self.worker.explicit_dispatch_only = worker
             for curated in (True, False):
                 with self.subTest(worker=worker, curated=curated):
                     metadata = {"admission_denied": True, "prelaunch_phase": "billing",
@@ -66,6 +68,9 @@ class AdmissionTests(unittest.TestCase):
                     self.assertEqual((attempt["error_message"], task.error_message), (expected, expected))
                     self.assertEqual(attempt["launch_authorized"], 0)
                     self.assertNotIn(marker, outcome.task.error_message)
+                    if worker:
+                        self.assertIsNone(task.worktree_path)
+                        self.assertTrue(Path(outcome.worker_results[0]["kept_checkout"]).is_dir())
 
     def test_provider_failure_after_launch_uses_only_error_kind(self):
         from oksoko.adapters.fake import FakeScriptStep
@@ -176,27 +181,203 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(cached.final_output, "Final answer")
         self.assertIn("[workspace_write]", outcome.task.result_summary)
 
-    def test_completed_delivery_cleanup_retries_without_discarding_later_edits(self):
-        self.worker.explicit_dispatch_only = True
-        options = dict(director_provider="fixture", mode=Mode.SOLO, permission_scope=PermissionScope.WORKSPACE_WRITE,
-                       idempotency_key="cleanup-fixture", allow_no_changes=True)
-        with patch("oksoko.core.remove_isolated_worktree", return_value=False):
-            outcome = self.run_task(**options)
-        task = outcome.task
-        path = Path(task.worktree_path)
-        self.assertEqual(task.status, TaskStatus.SUCCEEDED)
-        self.assertTrue(self.engine.store.inspect_project_queue(task.project_id)[0]["cleanup_pending"])
-        self.run_task(**options)
-        self.assertFalse(path.exists())
-        self.assertFalse(self.engine.store.inspect_project_queue(task.project_id)[0]["cleanup_pending"])
+    def test_write_checkouts_survive_capture_and_cached_results(self):
+        write = PermissionScope.WORKSPACE_WRITE
 
-        options["idempotency_key"] = "retained-fixture"
-        with patch("oksoko.core.remove_isolated_worktree", return_value=False):
-            later = self.run_task(**options)
-        addition = Path(later.task.worktree_path) / "later.txt"
-        addition.write_text("keep this")
-        self.run_task(**options)
-        self.assertEqual(addition.read_text(), "keep this")
+        def capture(handle, *args, **kwargs):
+            path = handle.worktree_path
+            (path / ".pytest_cache").mkdir()
+            (path / ".pytest_cache/note").write_text("keep")
+            (path / "edit.txt").write_text("delivered")
+            bundle = git_utils.capture_worktree_deliverable(handle, *args, **kwargs)
+            (path / "later.txt").write_text("added")
+            (path / "edit.txt").write_text("changed")
+            return bundle
+
+        for worker in (False, True):
+            self.worker.explicit_dispatch_only = not worker
+            options = dict(director_provider="director" if worker else "fixture",
+                           mode=Mode.TEAM if worker else Mode.SOLO,
+                           subtasks=[SubtaskSpec("Write", "fixture", write)] if worker else [],
+                           permission_scope=write, idempotency_key=f"write-{worker}")
+            with self.subTest(worker=worker), patch("oksoko.core.capture_worktree_deliverable", capture):
+                outcome = self.run_task(**options)
+                self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+                if worker:
+                    result, = outcome.worker_results
+                    task = self.engine.store.get_task(result["task_id"])
+                    self.assertFalse(result.get("worktree_preserved"))
+                    self.assertEqual(result.get("kept_checkout"), task.worktree_path)
+                else:
+                    task = outcome.task
+                    self.assertEqual(outcome.kept_checkout, task.worktree_path)
+                self.assertTrue(task.deliverable_path)
+                cached = self.run_task(**options)
+                self.assertEqual(cached.task.task_id, outcome.task.task_id)
+                if worker:
+                    self.assertEqual([(item["task_id"], item["kept_checkout"]) for item in cached.worker_results],
+                                     [(task.task_id, task.worktree_path)])
+                path = Path(task.worktree_path)
+                self.assertEqual((path / ".pytest_cache/note").read_text(), "keep")
+                self.assertEqual((path / "later.txt").read_text(), "added")
+                self.assertEqual((path / "edit.txt").read_text(), "changed")
+                item = next(t for t in self.engine.get_status(self.repo)["tasks"] if t["task_id"] == task.task_id)
+                self.assertNotIn("cleanup_pending", item)
+                self.assertNotIn("cleanup_path", item)
+
+    def test_run_and_forget_show_kept_paths(self):
+        from oksoko.cli import main
+
+        self.worker.explicit_dispatch_only = True
+        args = ["--project", str(self.repo), "run", "--agent", "fixture", "--scope", "workspace_write",
+                "--allow-no-changes", "--idempotency-key", "kept", "Write"]
+        with patch("sys.stdout", new_callable=io.StringIO) as shown:
+            self.assertEqual(main(["--json", *args], engine=self.engine), 0)
+            data = json.loads(shown.getvalue())
+        checkout = Path(data["kept_checkout"])
+        self.assertTrue(checkout.is_dir())
+        with patch("sys.stdout", new_callable=io.StringIO) as shown:
+            self.assertEqual(main(args, engine=self.engine), 0)
+        self.assertIn(f"Kept checkout: {checkout}", shown.getvalue().splitlines())
+        with patch("sys.stdout", new_callable=io.StringIO) as shown:
+            self.assertEqual(main(["forget", str(self.repo), "--confirm", "--discard-deliverables"],
+                                  engine=self.engine), 0)
+        self.assertIn(str(checkout.parent), shown.getvalue())
+        self.assertTrue(checkout.is_dir())
+
+    def test_read_only_checkout_keeps_a_file_added_after_the_last_run_check(self):
+        self.worker.explicit_dispatch_only = True
+        clean = self.run_task(director_provider="fixture")
+        self.assertEqual(clean.task.status, TaskStatus.SUCCEEDED)
+        self.assertTrue(Path(clean.kept_checkout).is_dir())
+        transition = self.engine.store.transition_task
+
+        def add_file(task_id, status, **kwargs):
+            task = transition(task_id, status, **kwargs)
+            if status == TaskStatus.SUCCEEDED:
+                (Path(task.worktree_path) / "late.txt").write_text("keep")
+            return task
+
+        with patch.object(self.engine.store, "transition_task", add_file):
+            outcome = self.run_task(director_provider="fixture")
+        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+        self.assertTrue((Path(outcome.task.worktree_path) / "late.txt").exists())
+        self.assertEqual(outcome.kept_checkout, outcome.task.worktree_path)
+
+    def test_a_failed_read_keeps_the_successful_delivery_and_checkout(self):
+        self.worker.explicit_dispatch_only = True
+        with patch.object(git_utils, "worktree_contents", side_effect=PermissionError):
+            task = self.run_task(director_provider="fixture", permission_scope=PermissionScope.WORKSPACE_WRITE,
+                                 allow_no_changes=True).task
+        self.assertEqual(task.status, TaskStatus.SUCCEEDED)
+        self.assertTrue(Path(task.deliverable_path).is_dir())
+        self.assertTrue(Path(task.worktree_path).is_dir())
+        self.assertNotIn("cleanup_pending", self.engine.get_status(self.repo)["tasks"][0])
+        self.assertFalse(self.engine.store.list_events(task_id=task.task_id, event_type="worktree.cleanup_fingerprint"))
+
+    def test_status_and_guardian_name_the_retained_checkout(self):
+        from oksoko.cli import _print_status
+
+        self.worker.explicit_dispatch_only = True
+        self.engine.update_project_config(self.repo, guardian_enabled=True)
+        outcome = self.run_task(director_provider="fixture")
+        path = Path(outcome.kept_checkout)
+        self.assertNotIn("kept_checkouts", self.engine.get_status(self.repo))
+        status = self.engine.get_status(self.repo, include_kept_checkouts=True)
+        self.assertNotIn("cleanup_pending", status["tasks"][0])
+        kept = status["kept_checkouts"]
+        size = sum(p.lstat().st_size for p in path.iterdir())
+        self.assertEqual((kept["directory"], kept["total_bytes"]), (str(path.parent), size))
+        item, = kept["checkouts"]
+        self.assertEqual(item, {
+            "path": str(path), "task_id": outcome.task.task_id, "size_bytes": size, "in_use": False,
+        })
+        with patch("sys.stdout", new_callable=io.StringIO) as shown:
+            _print_status(status)
+        self.assertIn(str(path.parent), shown.getvalue())
+        self.assertIn("0 may be in use. Oksoko does not delete them.", shown.getvalue())
+        findings = self.engine.guardian_check(self.repo)["findings"]
+        self.assertEqual([item["path"] for item in findings if item["kind"] == "retained_worktree"], [str(path)])
+
+    def test_cached_team_result_after_checkout_deletion(self):
+        self.director.explicit_dispatch_only = self.worker.explicit_dispatch_only = True
+        options = dict(director_provider="director", subtasks=[SubtaskSpec("Inspect", "fixture")],
+                       idempotency_key="cached-team")
+        outcome = self.run_task(**options)
+        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+        worker, = outcome.worker_results
+        for task in (outcome.task, self.engine.store.get_task(worker["task_id"])):
+            path = Path(task.worktree_path)
+            if path.is_dir():
+                self.git(self.repo, "worktree", "remove", str(path))
+        cached = self.run_task(**options)
+        self.assertEqual((cached.task.task_id, cached.final_output), (outcome.task.task_id, outcome.final_output))
+        self.assertIsNone(cached.kept_checkout)
+
+    def test_text_result_names_failed_worker_checkout_once(self):
+        from oksoko.adapters.fake import FakeScriptStep
+        from oksoko.cli import main
+
+        self.worker.explicit_dispatch_only = True
+        self.worker.enqueue(FakeScriptStep(returncode=1, stderr="fixture failure"))
+        args = ["--project", str(self.repo), "run", "--agent", "director", "--delegate",
+                "fixture:Inspect", "Inspect fixture"]
+        with patch("sys.stdout", new_callable=io.StringIO) as shown:
+            self.assertEqual(main(args, engine=self.engine), 2)
+        child = next(t for t in self.engine.store.list_tasks() if t.worktree_path)
+        self.assertTrue(Path(child.worktree_path).is_dir())
+        self.assertEqual(shown.getvalue().splitlines().count(f"Kept checkout: {child.worktree_path}"), 1)
+
+    def test_status_keeps_unknown_sizes_and_marks_active_checkouts(self):
+        project = self.engine.require_project(self.repo)
+        root = self.paths.worktrees_dir / project.project_id
+        for name in ("good", "unreadable", "damaged"):
+            (root / name).mkdir(parents=True)
+            (root / name / f"{name}.txt").write_bytes(b"keep")
+        if os.name != "nt":
+            (root / "link").symlink_to(self.repo, target_is_directory=True)
+            (root / "good/link").symlink_to(self.repo, target_is_directory=True)
+        size = sum(p.lstat().st_size for p in (root / "good").iterdir())
+        lstat = os.lstat
+
+        def damaged(path, **kwargs):
+            if Path(path).name == "damaged.txt":
+                raise FileNotFoundError()
+            if Path(path).name == "unreadable.txt":
+                raise PermissionError()
+            return lstat(path, **kwargs)
+
+        self.worker.explicit_dispatch_only = True
+        older = self.run_task(director_provider="fixture")
+        execute = self.worker.execute
+        seen = []
+
+        def inspect(request, *args, **kwargs):
+            seen.append(self.engine.get_status(self.repo, include_kept_checkouts=True)["kept_checkouts"])
+            return execute(request, *args, **kwargs)
+
+        with patch.object(self.worker, "execute", inspect):
+            outcome = self.run_task(director_provider="fixture")
+        kept, = seen
+        self.assertEqual(len(kept["checkouts"]), 5)
+        self.assertEqual([item["path"] for item in kept["checkouts"] if not item["in_use"]], [older.kept_checkout])
+        self.assertTrue(next(item for item in kept["checkouts"] if item["path"] == outcome.kept_checkout)["in_use"])
+        self.assertEqual(kept["total_bytes"], sum(item["size_bytes"] for item in kept["checkouts"]))
+        with patch.object(os, "lstat", damaged):
+            kept = self.engine.get_status(self.repo, include_kept_checkouts=True)["kept_checkouts"]
+        self.assertIsNone(kept["total_bytes"])
+        listed = {Path(item["path"]).name: item["size_bytes"] for item in kept["checkouts"]}
+        for result in (older, outcome):
+            path = Path(result.kept_checkout)
+            self.assertEqual(listed.pop(path.name), sum(item.lstat().st_size for item in path.iterdir()))
+        self.assertEqual(listed, {"good": size, "unreadable": None, "damaged": None})
+        self.assertFalse(any(item["in_use"] for item in kept["checkouts"]))
+        with patch("oksoko.core._CHECKOUT_SIZE_LIMIT", 1):
+            kept = self.engine.get_status(self.repo, include_kept_checkouts=True)["kept_checkouts"]
+        self.assertEqual([entry["size_bytes"] for entry in kept["checkouts"]], [4, None, None, None, None])
+        self.assertIsNone(kept["total_bytes"])
+        if os.name != "nt":
+            self.assertEqual(self.paths.worktrees_dir.stat().st_mode & 0o777, 0o700)
 
     def test_apply_preview_includes_only_unrelated_checkout_changes(self):
         self.worker.explicit_dispatch_only = True
@@ -210,6 +391,8 @@ class AdmissionTests(unittest.TestCase):
             outcome = self.run_task(director_provider="fixture", mode=Mode.SOLO,
                                     permission_scope=PermissionScope.WORKSPACE_WRITE)
         self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+        self.assertTrue(Path(outcome.task.worktree_path).exists())
+        self.assertNotIn("cleanup_pending", self.engine.get_status(self.repo)["tasks"][0])
         (self.repo / "unrelated.txt").write_text("outside the delivery")
         (self.repo / "delivered.txt").write_text("conflicts with the delivery")
         handler = Mock()

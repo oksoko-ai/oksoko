@@ -90,7 +90,7 @@ class AgyAdapter(BaseAdapter):
     def capabilities(self) -> AdapterCapabilities:
         supported = CapabilitySupport.SUPPORTED
         return AdapterCapabilities(
-            headless_exec=supported, structured_json=supported, readonly_sandbox=supported,
+            headless_exec=supported, structured_json=supported, readonly_sandbox=CapabilitySupport.PARTIAL,
             workspace_isolation=supported, quota_telemetry=supported, reset_time_reporting=supported,
             file_editing=supported, director_capable=supported, worker_capable=supported,
             mcp_client=CapabilitySupport.PARTIAL,

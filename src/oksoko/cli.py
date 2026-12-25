@@ -43,8 +43,8 @@ from oksoko.models import (
     Mode, PermissionScope, RoutingPolicy, TaskPriority, TaskRecord, TaskStatus, WorkspaceType, parse_iso,
 )
 from oksoko.observability import REPLAY_RISKS, format_timeline
-from oksoko.panel_i18n import translate
-from oksoko.platform import find_executable_on_path, get_platform
+from oksoko.panel_i18n import english_job, translate, translate_service_text
+from oksoko.platform import find_executable_on_path, find_posix_cli, find_windows_cli, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.state_ownership import runtime_guard
 from oksoko.store import (
@@ -224,7 +224,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     )
     p_forget.add_argument("project_id_or_path")
     p_forget.add_argument("--confirm", action="store_true", help="Confirm removal of the registration")
-    p_forget.add_argument("--discard-deliverables", action="store_true", help="Discard pending verified packages")
+    p_forget.add_argument("--discard-deliverables", action="store_true", help="Discard pending verified packages and leave unreviewed checkouts behind")
+    p_forget.add_argument("--abandon-restore", action="store_true", help="Give up an interrupted restore whose checkout no longer exists")
     p_forget.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
     p_init = sub.add_parser("init", help="Register the current project safely with Oksoko")
@@ -302,11 +303,11 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
 
     # doctor / agents / adapters / quota / status
     sub.add_parser("paths", help="Describe Oksoko state directories without creating them")
-    p_restore_backups = sub.add_parser("restore-backups", help="List or remove completed restore backups")
+    p_restore_backups = sub.add_parser("restore-backups", help="List or remove restore backups and set-aside journals")
     p_restore_backups.add_argument("--root", type=Path, required=True, help="Git checkout root")
     p_restore_backups.add_argument("--remove", action="append", default=[], metavar="NAME",
-                                   help="Remove a completed backup (repeatable; requires --confirm)")
-    p_restore_backups.add_argument("--confirm", action="store_true", help="Confirm removal of selected backups")
+                                   help="Remove a listed backup or journal (repeatable; requires --confirm)")
+    p_restore_backups.add_argument("--confirm", action="store_true", help="Confirm removal of backups or journals")
     p_restore_backups.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     p_doctor = sub.add_parser("doctor", help="Check environment, store, CLI versions, and auth status")
     p_doctor.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
@@ -521,7 +522,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
             command.add_argument("id")
             if action == "retry":
                 command.add_argument("--retry-held", metavar="MEMBER",
-                                     help="Retry only a held Round 2 reviewer by provider or report ID")
+                                     help="Retry only a held Round 2 reviewer, or a Round 1 reviewer with "
+                                          "unverified source readings, by provider or report ID")
                 command.add_argument("--part", metavar="PART_ID",
                                      help="Limit --retry-held to one missing Round 2 evaluation")
                 command.add_argument("--resume-chair", action="store_true",
@@ -672,7 +674,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                         help="Candidate as profile[@model[:effort]], repeat for compare")
     p_deliv.add_argument("--prompt", help="Shared coding task for compare")
     p_deliv.add_argument("--checks", type=Path, metavar="JSON_FILE",
-                         help="Optional JSON array of acceptance check objects for compare")
+                         help="Acceptance checks for compare (switched off in this version)")
     p_deliv.add_argument("--timeout", type=int, metavar="SECONDS", help="Per-candidate timeout for compare")
     p_deliv.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
@@ -858,7 +860,7 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 return 0
         elif args.action == "list":
-            _print_output({"jobs": service.list()}, args.json)
+            _print_output({"jobs": [english_job(job) for job in service.list()]}, args.json)
         elif args.action == "submit":
             data: dict[str, Any] = {"text": args.text, "mode": args.mode, "request_id": args.request_id or uuid4().hex}
             if args.folder is not None:
@@ -872,18 +874,18 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["run_at"] = args.run_at
             if args.candidate_count is not None:
                 data["candidate_count"] = args.candidate_count
-            _print_output(service.submit(None, data), args.json)
+            _print_output(english_job(service.submit(None, data)), args.json)
         elif args.action == "approve":
-            _print_output(service.approve(args.job_id, args.digest), args.json)
+            _print_output(english_job(service.approve(args.job_id, args.digest)), args.json)
         elif args.action == "status":
             job = service.get(args.job_id, include_attribution=args.attribution)
             if args.quota_history:
                 from oksoko.quota_reporting import work_history
 
                 job["quota_history"] = work_history(service, args.job_id)
-            _print_output(job, args.json)
+            _print_output(english_job(job), args.json)
         else:
-            _print_output(getattr(service, args.action)(args.job_id), args.json)
+            _print_output(english_job(getattr(service, args.action)(args.job_id)), args.json)
         return 0
     finally:
         service.close()
@@ -950,8 +952,9 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
             print(label, member["provider"], member["status"] + code,
                   f"({member['agent']}, {member['effective_quota_pool']})", selection)
             if review := member.get("source_review"):
+                older = " (older evidence)" if review.get("observed_read") and "evidence_version" not in review else ""
                 for source, state in review["sources"].items():
-                    print(f"  Source {source}: {state}")
+                    print(f"  Source {source}: {state}{older}")
 
         print(_council_text("started", id=summary["id"]), summary["status"], f"({summary['phase']})")
         if continuation := summary.get("chair_continuation"):
@@ -993,6 +996,8 @@ def _run_council_command(engine: OksokoEngine, project_path: Path, args: argpars
         for item in summary["skipped"]:
             code = f" [{item['code']}]" if "code" in item else ""
             print(_council_text("skipped"), item["provider"] + code, item["reason"])
+            if path := item.get("kept_checkout"):
+                print(f"Kept checkout: {path}")
         if summary.get("reason"):
             print(summary["reason"])
         for item in summary["reviewers"]:
@@ -1073,15 +1078,21 @@ def _run_task_status(engine: OksokoEngine, project_path: Path, args: argparse.Na
         # With both arguments the ID is always a guard on the exact request key.
         if key is None and not _TASK_ID.fullmatch(task_id or ""):
             return failure("wrong_id_type", "Expected a task ID (tsk-...) or an idempotency key")
-        if task_id is None and _OTHER_ID.fullmatch(key):
-            # Preserve literal request keys that look like IDs. Do not reconcile unknown IDs.
-            project = engine.require_project(project_path)
-            if engine.store.find_task_by_idempotency_key(project.project_id, key) is None:
-                if not _TASK_ID.fullmatch(key):
-                    return failure("wrong_id_type", "Expected a task ID (tsk-...) or an idempotency key")
+        if task_id is None:
+            # A request key names its task also if the project directory is gone. The task ID finds it again then.
+            project = engine.store.get_stranded_project(project_path, request_key=key)
+            if project is None and _OTHER_ID.fullmatch(key):
+                project = engine.store.get_stranded_project(project_path, key) or engine.require_project(project_path)
+            named = engine.store.find_task_by_idempotency_key(project.project_id, key) if project is not None else None
+            if named is not None:
+                task_id = named.task_id
+            elif _TASK_ID.fullmatch(key):
                 task_id, key = key, None
+            elif _OTHER_ID.fullmatch(key):
+                # Preserve literal request keys that look like IDs. Do not reconcile unknown IDs.
+                return failure("wrong_id_type", "Expected a task ID (tsk-...) or an idempotency key")
         data = engine.get_task_status(project_path, key, reconcile=args.reconcile, task_id=task_id)
-    except (StoreError, OSError, sqlite3.DatabaseError):
+    except (StoreError, OSError, RuntimeError, sqlite3.DatabaseError):
         return failure("task_unavailable", "Task or project unavailable, or request key does not match")
     if key is None and data["task"] is None:
         return failure("task_not_found", "Task not found in the requested project")
@@ -1230,7 +1241,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
             paths = engine.paths if engine is not None else resolve_paths()
             if args.update_action == "check":
-                _print_output(get_update_status(paths, refresh=args.refresh), args.json, _print_update_status)
+                from oksoko.update_install import apply_blocker
+
+                data = get_update_status(paths, refresh=args.refresh)
+                blocked = not data["apply_supported"] and not has_managed_worker_marker()
+                _print_output({**data, "apply_blocker": apply_blocker() if blocked else None}, args.json,
+                              _print_update_status)
             else:
                 _print_output(apply_update(paths, args.version, confirm=args.confirm), args.json, _print_update_applied)
             return 0
@@ -1278,7 +1294,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             # Rebind reports missing targets itself.
             project_path = project.absolute()
         except (RuntimeError, OSError) as exc:
-            raise ValueError("Cannot resolve project path. Check for a symlink loop.") from exc
+            if args.command not in ("cancel", "task-status"):
+                raise ValueError("Cannot resolve project path. Check for a symlink loop.") from exc
+            project_path = project.absolute()
         if args.command == "acp-serve":
             from oksoko.acp_bridge import OksokoACPBridge
 
@@ -1629,6 +1647,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 for name in eng.registry.names():
                     discovery = eng.registry.safe_discover(name)
                     info = discovery.to_dict()
+                    if eng.registry.is_native_agy(name):
+                        info["capabilities"] = eng._effective_capabilities(name).to_dict()
                     info["billing_ack"] = eng.billing_acknowledged(name, discovery)
                     info["enabled"] = eng.registry.is_enabled(name)
                     info["account_binding"] = _account_binding(eng, name)
@@ -1659,7 +1679,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if action == "capabilities":
                 if eng.registry.get(args.target) is None:
                     raise KeyError(f"Unknown agent/adapter: {args.target}")
-                caps = eng.registry.safe_capabilities(args.target).to_dict()
+                caps = eng._effective_capabilities(args.target).to_dict()
                 _print_output({"agent": args.target, "capabilities": caps}, args.json)
                 return 0
             if action == "enable":
@@ -1748,14 +1768,23 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
         if args.command == "forget":
             result = eng.forget_project(args.project_id_or_path, confirm=args.confirm,
-                                        discard_deliverables=args.discard_deliverables)
+                                        discard_deliverables=args.discard_deliverables,
+                                        abandon_restore=args.abandon_restore)
             status = result["status"]
             if args.json:
                 _print_output(result, True)
             elif status == "forgotten":
-                print(f"Forgot project {result['project_id']}.")
+                print(f"Forgot project {result['project_id']}."
+                      + (" Its interrupted restore was given up." if result.get("abandoned_restore") else ""))
+                if directory := result.get("kept_checkouts_dir"):
+                    print(f"Checkouts remain in {directory}. Inspect each one before deleting it.")
             elif status == "blocked":
                 print("Project removal blocked by " + ", ".join(result["blockers"]) + ".")
+                if waiting := result.get("waiting_tasks"):
+                    print("Cancel the listed tasks first" + _cancel_hint(result["canonical_path"], windows=os.name == "nt"))
+                    print("Tasks: " + ", ".join(f"{task['task_id']} ({task['status']})" for task in waiting))
+                for item in result.get("retained_checkouts", ()):
+                    print(f"Task {item['task_id']} left a checkout without a delivery: {item['worktree_path']}")
             else:
                 print("Project is not registered.")
             return int(status != "forgotten")
@@ -1917,12 +1946,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "status":
-            data = eng.get_status(project_path)
+            data = eng.get_status(project_path, include_kept_checkouts=True)
             _print_output(data, args.json, lambda d: _print_status(d))
             return 0
 
         if args.command == "task-status":
-            return _run_task_status(eng, project_path, args)
+            # As for cancel, a link that now stands at the registered path must not hide the task.
+            return _run_task_status(eng, project.absolute(), args)
 
         if args.command == "run":
             if args.result_envelope and args.idempotency_key:
@@ -2004,6 +2034,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 "checkpoint_id": outcome.checkpoint_id,
                 "failovers": outcome.failovers,
                 "worker_results": outcome.worker_results,
+                **({"kept_checkout": outcome.kept_checkout} if outcome.kept_checkout else {}),
                 "output": outcome.final_output,
                 **({"final_message": outcome.final_message} if outcome.final_message else {}),
                 "needs_human_action": outcome.needs_human_action,
@@ -2037,6 +2068,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     + (f"Effort: {'; '.join(map(_effort_text, d['effort']))}\n" if isinstance(d["effort"], list) else "")
                     + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
+                    + _kept_checkout_lines([d, *d["worker_results"], *d["failovers"],
+                                            *(entry for worker in d["worker_results"]
+                                              for entry in worker.get("failovers", ()))])
                 ),
             )
             return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
@@ -2092,7 +2126,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             return 0
 
         if args.command == "cancel":
-            task = eng.cancel_task(args.task_id, project_path=project_path)
+            # The registered path can now be a link to another place, and the task still belongs to the path itself.
+            task = eng.cancel_task(args.task_id, project_path=project.absolute())
             _print_output({"task_id": task.task_id, "status": task.status.value}, args.json)
             return 0
 
@@ -2244,7 +2279,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         KeyError,
         ValueError,
     ) as exc:
-        message = redact_secrets(str(exc))
+        # Shared work reports in Turkish for the panel. The CLI speaks English.
+        message = redact_secrets(translate_service_text("en", str(exc)) if isinstance(exc, ConversationError)
+                                 else str(exc))
         print(f"oksoko error: {message}", file=sys.stderr)
         if json_run:
             print(json.dumps({"status": "failed", "error": safe_error_detail(None, message) or ""}))
@@ -2268,7 +2305,8 @@ def _print_update_status(data: dict[str, Any]) -> None:
     else:
         print("The latest release is unknown. Use 'oksoko update check --refresh' to check GitHub.")
     if not data["apply_supported"]:
-        print("Use your package manager or original deployment method to apply updates for this installation.")
+        print(data["apply_blocker"]
+              or "Use your package manager or original deployment method to apply updates for this installation.")
 
 
 def _print_global_config(data: dict[str, Any]) -> None:
@@ -2301,32 +2339,43 @@ def _validate_adapter_arguments(args: argparse.Namespace) -> None:
         raise ValueError("--executable, --contract-version, and --permission require adapters register")
 
 
+def _cancel_hint(path: str, *, windows: bool) -> str:
+    if windows:
+        # PowerShell takes a single-quoted string literally, also with & or $ in the path.
+        return " (in PowerShell): oksoko --project '" + path.replace("'", "''") + "' cancel TASK_ID"
+    return ": " + shlex.join(["oksoko", "--project", path, "cancel", "TASK_ID"])
+
+
 def _setup_check() -> dict[str, Any]:
     host = get_platform()
     tools = {}
     provider_options = {}
     for name in _SETUP_TOOLS:
-        path = find_executable_on_path(name)
-        source = "PATH" if path else None
-        if path is None and name != "git" and (sys.platform.startswith("linux") or sys.platform == "darwin"):
-            # All three native installers place their launcher in ~/.local/bin.
-            candidate = Path.home() / ".local" / "bin" / name
-            if candidate.is_absolute() and candidate.is_file() and os.access(candidate, os.X_OK):
-                path, source = str(candidate), "default install"
+        on_path = path = find_executable_on_path(name)
+        if name != "git":
+            # Adapters use the same search.
+            search = find_windows_cli if sys.platform == "win32" else find_posix_cli
+            path = search(name, path, host.candidate_bin_dirs(Path.home()))
+        source = None if path is None else "PATH" if path == on_path else "default install"
         tools[name] = {"status": "found" if path else "missing", "path": path, "source": source}
         if name not in _SETUP_INSTALL_URLS:
             continue
         ide_path = _find_antigravity_ide() if name == "agy" and path is None else None
+        launcher = bool(path) and sys.platform == "win32" and Path(path).suffix.lower() != ".exe"
         guidance = "If selected, confirm the account and verify the CLI before enabling managed jobs."
-        if path is None:
+        if launcher:
+            guidance = ("Managed Windows jobs start only .exe files and cannot use this script launcher. If selected, "
+                        "install the official native release and get approval before downloading it.")
+        elif path is None:
             guidance = ("If selected, review the official CLI installer for this host "
                         "and get approval before downloading or installing it.")
         provider_options[name] = {
             "label": _SETUP_TOOLS[name],
             "optional": True,
-            "client_status": "cli_found" if path else ("ide_only" if ide_path else "cli_missing"),
+            "client_status": ("launcher_only" if launcher else "cli_found" if path else
+                              "ide_only" if ide_path else "cli_missing"),
             "ide_path": ide_path,
-            "next_action": "verify_cli_and_account" if path else "offer_cli_install",
+            "next_action": "verify_cli_and_account" if path and not launcher else "offer_cli_install",
             "install_url": _SETUP_INSTALL_URLS[name],
             "guidance": guidance,
         }
@@ -2543,6 +2592,12 @@ def _print_quota(data: dict[str, Any]) -> None:
                               f"reset={observation['reset_at'] or 'unknown'}")
 
 
+def _kept_checkout_lines(results: list[dict[str, Any]]) -> str:
+    paths = dict.fromkeys(path for item in results for key in ("kept_checkout", "worktree_preserved")
+                          if (path := item.get(key)))
+    return "".join(f"\nKept checkout: {path}" for path in paths)
+
+
 def _print_status(data: dict[str, Any]) -> None:
     p = data["project"]
     lease = data["lease"]
@@ -2554,10 +2609,20 @@ def _print_status(data: dict[str, Any]) -> None:
         print(f"  Lease:   active={lease['active']} director={lease['provider']}")
     else:
         print("  Lease:   none")
+    kept = data.get("kept_checkouts")
+    if kept and kept["checkouts"]:
+        size = kept["total_bytes"]
+        display = "size unknown"
+        if size is not None:
+            for unit in ("B", "KB", "MB", "GB", "TB"):
+                if size < 1000 or unit == "TB":
+                    display = f"{size} B" if unit == "B" else f"{size:.1f} {unit}"
+                    break
+                size /= 1000
+        print(f"  Kept checkouts: {len(kept['checkouts'])} in {kept['directory']}, {display}")
+        print(f"    {sum(item['in_use'] for item in kept['checkouts'])} may be in use. Oksoko does not delete them.")
     print(f"  Tasks:   {len(data['tasks'])} recent")
     for t in data["tasks"][:5]:
         print(f"    - {t['task_id']} [{t['status']}] dir={t['director']} assigned={t['assigned']} {t['description']}")
-        if t.get("cleanup_pending"):
-            print("      Worktree cleanup pending")
         if switch := t.get("account_switch"):
             print(f"      Account switch {switch['from']} -> {switch['to']}")

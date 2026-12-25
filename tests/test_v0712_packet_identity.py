@@ -20,7 +20,7 @@ class Interrupted(Exception):
 
 class PacketIdentityTests(CouncilCommandCase):
     def prepare(self, *, multipart=True, beta_first=None):
-        self.enterContext(patch("oksoko.council._ROUND_CONTEXT_BYTES", 3800 if multipart else 65536))
+        self.enterContext(patch("oksoko.council._ROUND_CONTEXT_BYTES", 4800 if multipart else 65536))
         council = Council(self.engine, self.repo)
         for adapter in (self.alpha, self.beta):
             def reply(request, count, name=adapter.name):

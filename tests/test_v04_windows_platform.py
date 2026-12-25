@@ -9,11 +9,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from oksoko.config import resolve_paths
+from oksoko.git_utils import _publish_move, _restore_move
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, detect_platform
 from oksoko.runner import ProcessRunner
 from oksoko.state_ownership import StateOwnershipError, classify_state_root
@@ -151,6 +153,47 @@ class WindowsPlatformTests(unittest.TestCase):
             self.platform.unlock_file(contender)
             self.assertEqual(path.stat().st_size, 0)
 
+    @unittest.skipUnless(os.name == "nt", "requires native Windows")
+    def test_held_directory_cannot_be_replaced_during_a_move_in_it(self) -> None:
+        project = self.root / "project"
+        for name in ("journal", "docs"):
+            (project / name).mkdir(parents=True)
+        source = project / "journal" / "new.txt"
+        source.write_text("fixture")
+        with self.platform.hold_directory(source.parent), self.platform.hold_directory(project / "docs"):
+            for path in (project / "docs", project):
+                with self.assertRaises(PermissionError):
+                    path.rename(self.root / "elsewhere")
+            _publish_move(source, project / "docs" / "new.txt")
+        self.assertEqual((project / "docs" / "new.txt").read_text(), "fixture")
+        project.rename(self.root / "elsewhere")
+        with self.assertRaises(FileNotFoundError):
+            with self.platform.hold_directory(project):
+                pass
+
+    @unittest.skipIf(os.name == "nt", "the native move is tested above")
+    def test_windows_move_compares_the_directories_while_they_are_held(self) -> None:
+        source, target = self.root / "journal" / "new.txt", self.root / "docs" / "new.txt"
+        for path in (source, target):
+            path.parent.mkdir()
+        source.write_text("fixture")
+        calls = []
+
+        @contextmanager
+        def hold(path):
+            calls.append(f"hold {path.name}")
+            yield
+            calls.append(f"release {path.name}")
+
+        platform = SimpleNamespace(verified_acl=lambda path, private: calls.append(f"acl {path.name}"),
+                                   lstat=lambda path: calls.append("lstat"), hold_directory=hold)
+        with patch("oksoko.git_utils.os.name", "nt"), patch("oksoko.git_utils.get_platform", return_value=platform), \
+                patch("oksoko.git_utils._require_directories", side_effect=lambda expected: calls.append("compare")), \
+                patch("oksoko.git_utils._publish_move", side_effect=lambda *paths: calls.append("move")):
+            _restore_move(self.root, source, target, {self.root: "1:1"})
+        self.assertEqual(calls, ["acl journal", "acl docs", "hold journal", "hold docs", "compare", "lstat", "move",
+                                 "release docs", "release journal"])
+
     @unittest.skipIf(os.name == "nt", "non-native Windows adapter cannot create jobs")
     def test_process_group_operations_and_launch_fail_before_spawn(self) -> None:
         self.assertEqual(self.platform.info()["process_isolation"], "unsupported")
@@ -174,6 +217,7 @@ import os
 import shutil
 import sys
 import uuid
+import zoneinfo
 
 sys.path.insert(0, sys.argv[1])
 sys.platform = "win32"

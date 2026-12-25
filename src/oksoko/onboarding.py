@@ -35,7 +35,9 @@ from oksoko.conversation import PROJECT_ID, is_conversation_project
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import render_integration_dry_run
 from oksoko.models import AgentProfile, ProjectRecord, RoutingPolicy, WorkspaceType
-from oksoko.platform import UnsafePathError, find_executable_on_path, get_platform
+from oksoko.platform import (
+    UnsafePathError, find_executable_on_path, find_posix_cli, find_windows_cli, get_platform,
+)
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import LeaseConflictError, ProjectApprovalChanged, ProjectIdentityError
 from oksoko.work_folders import FolderError, WorkFolders
@@ -71,7 +73,8 @@ _OPTIONAL_INSTALL = {
     "codex": ("https://developers.openai.com/codex/cli/", {
         "darwin": "Install the Codex Homebrew cask or the official npm package @openai/codex.",
         "linux": "Install the official npm package @openai/codex or download the Linux release binary.",
-        "win32": "Install the official npm package @openai/codex or download the Windows release binary.",
+        "win32": ("Download and extract the official Windows release package and add its bin directory to PATH. "
+                  "Managed jobs cannot start the codex.cmd launcher of the npm package."),
     }),
     "agy": ("https://antigravity.google/download#antigravity-cli", {
         "darwin": "Use Google's macOS installer from the Antigravity CLI section.",
@@ -153,26 +156,18 @@ def discover_optional_providers(
         home = Path.home()
     except (OSError, RuntimeError):
         home = None
-    defaults = {}
-    if home is not None and host in {"darwin", "linux"}:
-        defaults = {name: home / ".local" / "bin" / name for name in _OPTIONAL_INSTALL}
-        defaults["grok"] = home / ".grok" / "bin" / "grok"
-    elif home is not None and host == "win32":
-        appdata = _windows_local_appdata(home)
-        defaults = {
-            "claude": home / ".local" / "bin" / "claude.exe",
-            "grok": home / ".grok" / "bin" / "grok.exe",
-        }
-        if appdata is not None:
-            defaults["agy"] = appdata / "agy" / "bin" / "agy.exe"
-
     providers = {}
     for name, (url, instructions) in _OPTIONAL_INSTALL.items():
-        path = _optional_executable(name)
-        source = "PATH" if path else None
-        default = defaults.get(name)
-        if path is None and default is not None and _is_executable(default):
-            path, source = str(default), "default install"
+        on_path = path = _optional_executable(name)
+        if home is not None:
+            # Adapters use the same search.
+            search = find_windows_cli if host == "win32" else find_posix_cli
+            path = search(name, path, get_platform().candidate_bin_dirs(home))
+        source = None if path is None else "PATH" if path == on_path else "default install"
+        # Managed Windows jobs start only .exe files, so a script launcher alone is not a usable CLI.
+        launcher, launcher_source = None, None
+        if path and host == "win32" and Path(path).suffix.lower() != ".exe":
+            launcher, launcher_source, path, source = path, source, None, None
         ide_path = _antigravity_ide(host, home) if name == "agy" and path is None else None
         blocker = None
         if path is None:
@@ -182,9 +177,10 @@ def discover_optional_providers(
                 blocker = "unsupported_platform"
         providers[name] = {
             "optional": True,
-            "client_status": "cli_found" if path else ("ide_only" if ide_path else "cli_missing"),
-            "cli_path": path,
-            "source": source,
+            "client_status": ("cli_found" if path else "launcher_only" if launcher else
+                              "ide_only" if ide_path else "cli_missing"),
+            "cli_path": path or launcher,
+            "source": source or launcher_source,
             "ide_path": ide_path,
             "next_action": "verify_cli_and_account" if path else ("skip" if blocker else "offer_cli_install"),
             "blocker": blocker,

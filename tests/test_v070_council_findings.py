@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeScriptStep
-from oksoko.council import Council
+from oksoko.council import Council, council_outcome
 from oksoko.models import PermissionScope
 from test_v068_council_command import CouncilCommandCase
 
@@ -226,6 +226,76 @@ class FindingTests(CouncilCommandCase):
         self.assertFalse(result["writer_input_complete"])
         self.assertTrue(result["unresolved_loss"])
         self.assertFalse(any(scope == PermissionScope.WORKSPACE_WRITE for _, scope, _ in self.requests))
+
+    def test_repeated_fields_contradict_every_named_finding(self):
+        reports = {"alpha": finding("first"), "beta": finding("second")}
+        lines = [json.dumps(dict(id=key, decision="verified", delivery_id="verified", evidence="+corrected"))
+                 for key in ("alpha:F-01", "beta:F-01")]
+        for extra, missing in ((r'"i\u0064":"beta:F-01",', ["alpha:F-01", "beta:F-01"]),
+                               ('"decision":"unresolved",', ["alpha:F-01"]), ('"evidence":[],', ["alpha:F-01"])):
+            with self.subTest(extra=extra):
+                output = "\n".join((lines[0], "{" + extra + lines[0][1:], lines[1]))
+                result = self.simulate(reports, fix=True, audit_output=output)
+                self.assertEqual(result["audit_missing_findings"], missing)
+                self.assertFalse(council_outcome(result)["audit_complete"])
+
+    def test_each_fix_needs_verification_somewhere_and_no_unresolved_excerpt(self):
+        reports = {"alpha": finding("first"), "beta": finding("second")}
+        diff = "+first\n" + " " * 18000 + "\n+last"
+
+        def review(prompt):
+            span = re.search(r"Verified patch excerpt (\d+-\d+)", prompt)[1]
+            judgments = []
+            for key, line in (("alpha:F-01", "+first"), ("beta:F-01", "+last")):
+                decision, evidence = "no_relevant_change", span
+                if line in prompt and (key == "alpha:F-01" or verify_last):
+                    decision, evidence = "verified", line
+                elif key == "beta:F-01" and "+first" in prompt and dispute_first:
+                    decision, evidence = "unresolved", "+first"
+                judgments.append(json.dumps(dict(id=key, decision=decision, evidence=evidence, delivery_id="verified")))
+            return "\n".join(judgments)
+
+        for verify_last, dispute_first, expected in (
+            (False, False, "unresolved"), (True, False, "valid"), (True, True, "unresolved"),
+        ):
+            with self.subTest(verified=verify_last, disputed=dispute_first), patch(
+                "oksoko.council._DELIVERY_BYTES", 12000,
+            ):
+                result = self.simulate(reports, fix=True, diff=diff, audit_output=review)
+                self.assertGreater(result["audit_packets"], 1)
+                self.assertEqual(result["audit_status"], expected)
+                self.assertEqual(result["audit_missing_findings"], [])
+                self.assertEqual(council_outcome(result)["audit_complete"], expected == "valid")
+                saved = Council(self.engine, self.repo).read(result["id"])
+                self.assertEqual(saved["audit_findings"], result["audit_findings"])
+                self.assertEqual(saved["audit_status"], expected)
+
+    def test_a_missing_or_changed_report_makes_a_saved_fix_review_stale(self):
+        run = self.simulate({"alpha": finding("first"), "beta": finding("second")}, fix=True)
+        council = Council(self.engine, self.repo)
+        path = Path(run["directory"]) / "audit.md"
+        original = path.read_bytes()
+        self.assertEqual(council.read(run["id"], show=True)["audit_status"], "valid")
+        for data in (b"changed", b"\xff", None):
+            with self.subTest(data=data):
+                if data is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(data)
+                for show in (False, True):
+                    saved = council.read(run["id"], show=show)
+                    self.assertEqual(saved["audit_status"], "stale")
+                    self.assertFalse(council_outcome(saved)["audit_complete"])
+                    self.assertNotIn("audit", saved)
+        path.write_bytes(original)
+        path.chmod(0o600)
+        self.assertEqual(council.read(run["id"], show=True)["audit"], original.decode().replace("\r\n", "\n"))
+        summary = path.with_name("summary.json")
+        legacy = json.loads(summary.read_text(encoding="utf-8"))
+        del legacy["audit_sha256"]
+        summary.write_text(json.dumps(legacy), encoding="utf-8")
+        path.write_bytes(b"legacy")
+        self.assertEqual(council.read(run["id"], show=True)["audit"], "legacy")
 
     def test_auditor_omission_keeps_delivery_and_blocks_positive_result(self):
         result = self.simulate({"alpha": finding("first"), "beta": finding("second")}, fix=True,

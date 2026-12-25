@@ -9,12 +9,16 @@ import subprocess
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.adapters.context import NativeContext, ProviderContextError
+from oksoko.adapters.install_fingerprint import InstalledFiles
 from oksoko.billing import BillingEvidence
 from oksoko.models import (
     AgentProfile,
@@ -26,7 +30,7 @@ from oksoko.models import (
     QuotaSnapshot,
     utc_now_iso,
 )
-from oksoko.platform import find_executable_on_path, get_platform
+from oksoko.platform import find_executable_on_path, find_posix_cli, find_windows_cli, get_platform
 from oksoko.security import sanitize_persisted_text, validate_option_operand
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES,
@@ -61,6 +65,43 @@ def default_task_timeouts(
     multiplier = 3 if effort in ("high", "xhigh", "max", "ultra") else 2
     hard = min(ceiling, multiplier * idle)
     return hard, idle if idle < hard else None
+
+
+# For example "0.172.0", "codex-cli 0.180.0-alpha.2" or "2.1.332 (Claude Code)".
+_CLI_VERSION = re.compile(
+    r"(?:codex-cli )?(\d{1,6})\.(\d{1,6})\.(\d{1,6})(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?(?: \(Claude Code\))?")
+
+_RECEIPTS_REQUIRED: ContextVar[bool] = ContextVar("oksoko_source_receipts_required", default=False)
+
+
+class SourceReceiptVersionError(ProviderContextError):
+    """The CLI that would start cannot prove source readings."""
+
+    def __init__(self, message: str, version: str | None) -> None:
+        super().__init__(message)
+        self.version = version
+
+
+# The source of a quota snapshot for a CLI that was not asked, because it cannot prove its readings.
+SOURCE_RECEIPT_REFUSED = "source_receipt_refused"
+RECEIPT_SANDBOX_REFUSAL = (
+    "This CLI keeps the record that proves a source reading in its own home, which the os_readonly_sandbox setting "
+    "makes read-only. Turn the setting off for this review or choose another reviewer."
+)
+
+
+def receipt_version_required() -> bool:
+    return _RECEIPTS_REQUIRED.get()
+
+
+@contextmanager
+def require_receipt_version(required: bool) -> Iterator[None]:
+    """Let every probe stop after the version of the CLI, before it asks about the account, for a source review."""
+    token = _RECEIPTS_REQUIRED.set(required)
+    try:
+        yield
+    finally:
+        _RECEIPTS_REQUIRED.reset(token)
 
 
 _PRELAUNCH_DENIALS = frozenset({
@@ -159,6 +200,62 @@ _NETWORK_PATTERNS = re.compile(
 
 
 _POLICY_CODES = re.compile(r"\b(?:cyber_policy|content_policy_violation|prohibited_content)\b", re.IGNORECASE)
+
+
+# A document starts with an object or array at the beginning of a line, or directly after another document.
+_DOCUMENT = re.compile(r"(?m)^[ \t]*(?=[\[{])")
+_ADJACENT = re.compile(r"[ \t]*(?=[\[{])")
+# Text after an array on its line, other than another document: "[429] Too many requests".
+_PROSE = re.compile(r"[^\S\n]*[^\s\[{]")
+# A broken document that starts like a record, also inside up to two arrays.
+_BROKEN_RECORD = re.compile(r'(?:\[\s*){0,2}\{\s*(?:["}]|\Z)')
+# The decoder points to the first unconsumed character, even when a token ends at the cut.
+_CUT_LITERALS = {word[:i] for word in ("true", "false", "null", "NaN", "Infinity", "-Infinity")
+                 for i in range(1, len(word))}
+_CUT_SUFFIX = re.compile(r"(?<=[0-9])(?:\.|[eE][+-]?)|(?<=\\)u[0-9a-fA-F]{0,4}")
+
+
+def without_records(stdout: str) -> str:
+    """Keep the plain lines of the output. Its JSON records quote files and answers, which are no diagnosis.
+
+    A record can take several lines. What follows one that was cut off, or a broken record, belongs to it.
+    """
+    stdout = stdout.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    stdout = stdout.removesuffix(OUTPUT_TRUNCATION_MARKER)
+    kept, position, adjacent = [], 0, False
+    text_end = len(stdout.rstrip())
+    decoder = json.JSONDecoder()
+    while found := adjacent and _ADJACENT.match(stdout, position) or _DOCUMENT.search(stdout, position):
+        kept.append(stdout[position:found.start()])
+        position, start = found.start(), found.end()
+        try:
+            end = decoder.raw_decode(stdout, start)[1]
+        except (ValueError, RecursionError) as exc:
+            # Cut off: too deep, a number with too many digits, or the text ends inside it. Or a broken record.
+            if (not isinstance(exc, json.JSONDecodeError) or exc.pos >= text_end
+                    or exc.msg.startswith("Unterminated string") or _BROKEN_RECORD.match(stdout, start)
+                    or _CUT_SUFFIX.fullmatch(stdout, exc.pos, text_end)
+                    or (exc.msg == "Expecting value" and text_end - exc.pos < len("-Infinity")
+                        and stdout[exc.pos:text_end] in _CUT_LITERALS)):
+                return "".join(kept).strip()
+            # The lines before the one with the error belonged to the broken document, which is plain text again.
+            # Each attempt ends at the line of its error, so no text is decoded more than about twice.
+            end = exc.pos
+            if line := stdout.rfind("\n", start, end) + 1:
+                position, adjacent = line, False
+                continue
+        else:
+            # In a decoded array a quote or opening brace at any depth means it contains a string or object.
+            if (stdout.find("{", start, end) >= 0 or stdout.find('"', start, end) >= 0
+                    or stdout.find("\n", start, end) >= 0 or not _PROSE.match(stdout, end)):
+                position, adjacent = end, True
+                continue
+        # An error on the first line, or text after a numeric or literal array: the line is plain.
+        line_end = stdout.find("\n", end)
+        position, adjacent = len(stdout) if line_end < 0 else line_end, False
+        kept.append(stdout[found.start():position])
+    kept.append(stdout[position:])
+    return "".join(kept).strip()
 
 
 def classify_cli_error(returncode: int, stdout: str, stderr: str, timed_out: bool, canceled: bool) -> ErrorKind:
@@ -541,6 +638,10 @@ class RunRequest:
     profile_id: str | None = None
     env_overrides: dict[str, str] | None = None
     billing_check: Callable[[AdapterDiscovery], str | None] | None = field(default=None, repr=False, compare=False)
+    # Receives the installation of a native CLI from each passed check directly before the process starts.
+    on_installation: Callable[[InstalledFiles], None] | None = field(default=None, repr=False, compare=False)
+    # Raises if a native CLI must not start any more. It is the last call before the process gate opens.
+    launch_guard: Callable[[], None] | None = field(default=None, repr=False, compare=False)
     binary_path: str | None = field(default=None, repr=False, compare=False)
     project_root: Path | None = field(default=None, repr=False, compare=False)
     isolated_worktree: Path | None = field(default=None, repr=False, compare=False)
@@ -552,6 +653,9 @@ class RunRequest:
         default=None, repr=False, compare=False,
     )
     idle_timeout_seconds: int | None = None
+    # Declared project-relative sources whose complete readings the adapter must report, with the
+    # SHA-256 of their pinned content.
+    source_receipts: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -680,7 +784,7 @@ def parse_json_terminal(
     output = summary.text if summary else ""
     metadata = dict(summary.metadata) if summary else {}
     if output and "final_message" not in metadata:
-        metadata["final_message"] = output.removesuffix(OUTPUT_TRUNCATION_MARKER).strip()
+        metadata["final_message"] = output.strip()
     diagnostic = None
     if not (proc.output_incomplete or proc.canceled or proc.timed_out):
         if stderr_diagnostic is not None and stderr_diagnostic.kind == ErrorKind.POLICY_REFUSAL:
@@ -826,11 +930,44 @@ class BaseAdapter(ABC):
     uses_live_model_catalog: bool = False
     supports_progress_timeout: bool = False
     supports_source_read_receipt: bool = False
+    # Oldest CLI version whose read events were checked against a real installation.
+    source_receipt_min_version: tuple[int, ...] | None = None
+    source_reads_normalize_text: bool = False
+    # Largest source the CLI can show its model in one reading, if below the general limit.
+    source_receipt_max_bytes: int | None = None
+    # Whether the proof lies in a record that the CLI writes to its own home. The OS read-only sandbox prevents that.
+    source_receipt_needs_home_writes = False
     startup_stderr_banner: str | None = None
     managed_execution_block: str | None = None
     explicit_dispatch_only: bool = False
     config_root: Path | None = None
     _config_root_env_key: str | None = None
+
+    def source_record_refusal(self) -> str | None:
+        """Explain why a record that holds the proof cannot be relied on, or return None. No CLI starts."""
+        return None
+
+    def source_receipt_refusal(self, version: str | None) -> str | None:
+        """Explain why the CLI with this reported version cannot prove source readings, or return None."""
+        return self._version_refusal(version) or self.source_record_refusal()
+
+    def _version_refusal(self, version: str | None) -> str | None:
+        minimum = self.source_receipt_min_version
+        if minimum is None:
+            return None
+        match = _CLI_VERSION.fullmatch((version or "").strip())
+        number = tuple(map(int, match.group(1, 2, 3))) if match else None
+        # A prerelease of the oldest supported version is older than that version.
+        if number is not None and (number > minimum or number == minimum and not match[4]):
+            return None
+        return ("Source-read receipts need CLI version " + ".".join(map(str, minimum)) + " or later; the installed "
+                + ("version is older." if match else "version could not be verified."))
+
+    def _receipt_denial(self, reason: str, version: str | None) -> RunResult:
+        diagnostic = (("version_probe", "metadata_probe_failed") if self._version_refusal(version)
+                      else ("provider_context", "provider_context_invalid"))
+        return RunResult(self.name, False, "", ErrorKind.PROCESS_ERROR, reason, returncode=-1,
+                         raw_metadata=prelaunch_denial_metadata(*diagnostic))
 
     def model_catalog(self) -> tuple[ModelOption, ...]:
         """Return supported model overrides and their effort levels without probing."""
@@ -941,6 +1078,14 @@ class BaseAdapter(ABC):
             expected_state_roots=expected_state_roots,
         )
 
+    def native_version(self, context: NativeContext, *, cwd: Path | None = None) -> str | None:
+        """Read the version line of the CLI without looking at its account."""
+        rc, out, _ = run_probe_cmd([context.binary, "--version"], context=context, cwd=cwd)
+        version = out.splitlines()[0] if rc == 0 and out else None
+        if _RECEIPTS_REQUIRED.get() and (reason := self.source_receipt_refusal(version)):
+            raise SourceReceiptVersionError(reason, version)
+        return version
+
     def discover_native(self, context: NativeContext | None) -> AdapterDiscovery:
         return self.discover()
 
@@ -1044,7 +1189,8 @@ class BaseAdapter(ABC):
                 if context is None:
                     raise ProviderContextError("Native provider executable is unavailable")
                 diagnostic = ("metadata_discovery", "provider_context_changed")
-                discovery = self.discover_native(context)
+                with require_receipt_version(bool(request.source_receipts)):
+                    discovery = self.discover_native(context)
                 context.verify()
                 if self.config_root is not None and discovery.authenticated is False:
                     diagnostic = discovery.prelaunch_diagnostic or ("provider_context", "provider_context_invalid")
@@ -1052,6 +1198,9 @@ class BaseAdapter(ABC):
                 if not discovery.healthy:
                     diagnostic = ("version_probe", "metadata_probe_failed")
                     raise ProviderContextError("Native provider version cannot be verified")
+            except SourceReceiptVersionError as exc:
+                # The CLI can have changed since the review was planned.
+                return self._receipt_denial(str(exc), exc.version)
             except ProviderContextError as exc:
                 return RunResult(
                     self.name, False, "", ErrorKind.AUTH_REQUIRED, str(exc),
@@ -1063,6 +1212,8 @@ class BaseAdapter(ABC):
                 )
         else:
             discovery = self.discover()
+        if request.source_receipts and (reason := self.source_receipt_refusal(discovery.version)):
+            return self._receipt_denial(reason, discovery.version)
         reported = request.billing_check(discovery) if request.billing_check else None
         if discovery.billing.mode == "paid_api":
             reason = "Paid API or Console sessions are blocked"
@@ -1103,6 +1254,13 @@ class BaseAdapter(ABC):
             if request.billing_check and (reason := request.billing_check(discovery)):
                 launch_diagnostic = ("launch_billing", "billing_denied")
                 raise ProviderContextError(reason)
+            context.verify()  # The check of the account takes time, in which the CLI or its settings can change.
+            if request.launch_guard:
+                # This compares the reviewers and the sources. Only a short look at the files of the CLI may follow.
+                request.launch_guard()
+                context.verify_files()
+            if request.on_installation and (installed := context.installed_files()) is not None:
+                request.on_installation(installed)
 
         preparation = (
             {
@@ -1159,23 +1317,9 @@ class BaseAdapter(ABC):
         return ()
 
     def _find_binary(self) -> str | None:
-        found = find_executable_on_path(self.binary_name)
-        if found:
-            return found
-        platform = get_platform()
-        if platform.os_family == "windows":
-            extensions = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
-            extensions = [ext.lower() for ext in extensions if re.fullmatch(r"\.[A-Za-z0-9]+", ext)]
-            names = [self.binary_name] if Path(self.binary_name).suffix.lower() in extensions else []
-            names.extend(f"{self.binary_name}{ext}" for ext in (".exe", *(e for e in extensions if e != ".exe")))
-        else:
-            names = [self.binary_name]
-        for directory in platform.candidate_bin_dirs(Path.home()):
-            for name in names:
-                candidate = directory / name
-                if candidate.is_file() and (platform.os_family == "windows" or os.access(candidate, os.X_OK)):
-                    return str(candidate)
-        return None
+        found, platform = find_executable_on_path(self.binary_name), get_platform()
+        search = find_windows_cli if platform.os_family == "windows" else find_posix_cli
+        return search(self.binary_name, found, platform.candidate_bin_dirs(Path.home()))
 
 
 # Public SDK alias matching architectural specification

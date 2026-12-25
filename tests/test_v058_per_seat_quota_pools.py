@@ -85,7 +85,9 @@ class PerSeatQuotaPoolTests(unittest.TestCase):
             )
             context = Mock(binary="/fake/claude")
             with patch.object(adapter, "native_context", return_value=context), patch(
-                "oksoko.adapters.claude.run_probe_cmd", side_effect=[(0, "2.1.42", ""), (0, json.dumps(status), "")],
+                "oksoko.adapters.base.run_probe_cmd", side_effect=[(0, "2.1.42", "")],
+            ), patch(
+                "oksoko.adapters.claude.run_probe_cmd", side_effect=[(0, json.dumps(status), "")],
             ), patch("oksoko.adapters.claude.read_quota", return_value=snapshot):
                 snapshot = adapter.probe_quota_for(profile=profile)
         else:

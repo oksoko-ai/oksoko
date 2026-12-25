@@ -33,7 +33,7 @@ Bu akışları kullanmadan önce kurulu CLI’ın desteğini kontrol edin. Komut
 
 - Varsayılan yerel oturum için `claude`, `codex` veya `agy` profil kimliğini kullanın. Temiz profiller POSIX’te `0700` izinli, kullanıcıya ait mutlak yollar olsun. Varsayılan ayarlardan, diğer profillerden, kayıtlı projelerden ve Oksoko durumundan ayrı tutun; profil kökü ev dizinini kapsamasın. Kimlik dosyalarını istemlere, günlüklere veya proje kopyalarına taşımayın.
 - Sağlayıcıya bağlanabilecek denetimler için onay alın ve hedef profilin oturum/faturalama kanıtını `oksoko agents inspect <profile> --json` ile inceleyin. Panel kurulumu seçildiyse aynı profil için **Seçili profilleri doğrula** kullanın. Ham hesap ayrıntılarını gizli tutun. Erişilemeyen/doğrulanamayan profili dışarıda bırakın; hesap değişince veya Panel yeniden başlayınca tekrarlayın.
-- Kullanıcı onayıyla hedef projenin izin listesini `oksoko init --allow` veya `oksoko config --allow` ile kaydedin/güncelleyin. Mevcut onaylı girdileri koruyun. Antigravity için commit içeren Git checkout’u ve başarılı kullanım/kredi kontrolleri gerekir.
+- Kullanıcı onayıyla hedef projenin izin listesini `oksoko init --allow` veya `oksoko config --allow` ile kaydedin/güncelleyin. Mevcut onaylı girdileri koruyun. Antigravity için commit içeren Git checkout’u ve başarılı kullanım/kredi kontrolleri gerekir. Yalıtılmış `workspace_write` işlerini alır. Salt okunur ve yalnızca sohbet kapsamındaki işleri ancak sahibi `os_readonly_sandbox` ayarını açtıysa alır (Linux). İncelemeler için başka bir ajan seçin.
 
 #### İstemci kurulumu, yükseltme ve kurtarma
 

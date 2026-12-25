@@ -12,7 +12,7 @@ Oksoko Core, kişisel bir yapay zekâ işletim platformu için **aynı girdiye a
 
 ## 2. Katmanlı mimari
 
-Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yerleşik yönetilen sağlayıcılardır. Uygun her sağlayıcı yönetici veya çalışan ajan olabilir. Kabul ve kota kontrollerinden geçerek görevi bir diğerinden devralabilir. Açıkça seçilen, “emin değilse engelle” (fail-closed) kuralını uygulayan bağdaştırıcılar (`opencode`, `grok`) ve geri döngü adresi kullanan `local-*` / Ollama bağdaştırıcıları, varsayılan olarak ücretli hizmete geçmeden yürütme seçeneklerini genişletir. Tek bir salt okunur MCP bağlantısı birden fazla kayıtlı projeye hizmet verebilir. Her istekte proje açıkça seçilir. Görev göndermek için ayrıca izin gerekir. [Bağdaştırıcı tablosu](ADAPTERS.md)
+Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yerleşik yönetilen sağlayıcılardır. Uygun her sağlayıcı yönetici veya çalışan ajan olabilir. Kabul ve kota kontrollerinden geçerek görevi bir diğerinden devralabilir. Antigravity, TEAM yöneticiliği dahil salt okunur işleri yalnızca `os_readonly_sandbox` açıkken alır. Açıkça seçilen, “emin değilse engelle” (fail-closed) kuralını uygulayan bağdaştırıcılar (`opencode`, `grok`) ve geri döngü adresi kullanan `local-*` / Ollama bağdaştırıcıları, varsayılan olarak ücretli hizmete geçmeden yürütme seçeneklerini genişletir. Tek bir salt okunur MCP bağlantısı birden fazla kayıtlı projeye hizmet verebilir. Her istekte proje açıkça seçilir. Görev göndermek için ayrıca izin gerekir. [Bağdaştırıcı tablosu](ADAPTERS.md)
 
 ```text
  Yerel CLI'ler   Oksoko CLI   Yerel web arayüzü (Basit/Uzman)   Telegram botu ve Mini App   [Öneri: Hermes]
@@ -39,6 +39,7 @@ Claude Code (`claude`), OpenAI Codex (`codex`) ve Google Antigravity (`agy`) yer
 ## 2.1 Uzun vadede genişletilebilirliği sağlayan mimari sınırlar
 
 - **Genel çalışma alanları:** `WorkspaceType`, `development` türünü (Git incelemesi, çalışma kopyası (worktree) yalıtımı, `devam.md`) `general_chat`, `personal_assistant`, `research`, `social_media`, `marketing`, `business` ve `custom` çalışma alanlarından ayırır. Geliştirme dışındaki çalışma alanları Git veya `devam.md` gerektirmez.
+- **Yalıtılmış çalışma kopyaları.** Oksoko projelerdeki yalıtılmış çalışmaların kopyalarını, Git kayıtlarını ve dallarını yerinde bırakır. Yeni denemelerde boşta olan bir ad seçilir. `oksoko status` kullanımda olanlar dahil diskteki kopyaları listeler.
 - **Ajan bağdaştırıcısı ve araç bağlayıcısı:** Ajan bağdaştırıcıları akıl yürütür ve görevleri yerine getirir. Kotaya göre yönlendirmeye ve başka ajana geçişe (failover) katılır. Araç bağlayıcıları (onay gerektiren GitHub ve SSRF korumalı Web Research dahil SDK `1.0`), dış hizmetlerin yeteneklerini çalışma alanı ve eylem kapsamındaki izinlerle sunar. Dışarıda yan etki doğuran işlemler için açık onay ister.
 - **Çok katmanlı belleğin belirleyici kaynakları:**
   - *İşletim durumu* (kullanım hakları, görevler, kotalar, onaylar) → belirleyici kaynak SQLite.

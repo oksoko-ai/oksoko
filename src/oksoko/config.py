@@ -632,7 +632,7 @@ def load_global_config(paths: OksokoPaths) -> GlobalConfig:
         return GlobalConfig()
     try:
         data = json.loads(paths.config_file.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"Cannot read Oksoko configuration at {paths.config_file}") from exc
     if not isinstance(data, dict):
         raise ValueError("Oksoko configuration must be a JSON object")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import ntpath
 import os
 import stat
 import sys
@@ -12,6 +13,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
+
+from oksoko.adapters.install_layout import describe_install
 
 
 @dataclass(frozen=True)
@@ -96,8 +99,13 @@ def capture_install_fingerprint(
     required_helpers: Iterable[str | os.PathLike[str]] = (),
     verified_capabilities: Iterable[str] = (),
     platform: str | None = None,
+    hash_helpers: bool = True,
 ) -> InstallFingerprint:
-    """Capture stat-only identity, rejecting symlinked mandatory helpers without reading them."""
+    """Capture stat-only identity, rejecting symlinked mandatory helpers without reading them.
+
+    The stamp already changes with every replacement. ``hash_helpers`` adds a content prefix,
+    which reads each helper completely.
+    """
     binary_path = Path(binary)
     try:
         resolved = binary_path.resolve(strict=True)
@@ -108,7 +116,7 @@ def capture_install_fingerprint(
     helpers: list[HelperEntry] = []
     for helper in required_helpers:
         path = Path(helper)
-        stamp, executable, status, digest = _safe_file(path, hash_prefix=True)
+        stamp, executable, status, digest = _safe_file(path, hash_prefix=hash_helpers)
         helpers.append(HelperEntry(
             name=path.name, path=str(path.absolute()), stamp=stamp, executable=executable,
             status=status, sha256_prefix_or_none=digest,
@@ -140,6 +148,75 @@ def fingerprint_digest(fingerprint: InstallFingerprint) -> str:
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+@dataclass(frozen=True)
+class InstallIdentity:
+    """A stored comparison value for one profile's installation. It names no path."""
+
+    kind: str
+    digest: str
+
+
+_WINDOWS = os.name == "nt"
+
+
+def _identity_path(path: Path) -> str:
+    if not _WINDOWS:
+        return str(path)
+    # A walk over links and Path.resolve() can name one file with the \\?\ prefix or in another letter case.
+    text = ntpath.join(ntpath.realpath(ntpath.dirname(str(path))), ntpath.basename(str(path)))
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    return ntpath.normcase(text)
+
+
+@dataclass(frozen=True)
+class InstalledFiles:
+    """The files of one installation with their metadata at one moment. None marks an absent file."""
+
+    provider: str
+    kind: str
+    members: tuple[tuple[Path, tuple[int, ...] | None], ...]
+
+    def identity(self, profile_name: str) -> InstallIdentity:
+        """Bind the installation to a profile.
+
+        The device number is left out because it can change at a restart. Inode, size, mode and both
+        times still change when any file is replaced, also when the version stays the same.
+        """
+        members = [(_identity_path(path), stamp and stamp[1:]) for path, stamp in self.members]
+        payload = json.dumps([f"{os.name}:{sys.platform}", self.provider, profile_name, self.kind, members],
+                             ensure_ascii=True)
+        return InstallIdentity(self.kind, hashlib.sha256(payload.encode("ascii")).hexdigest())
+
+
+def install_identity(provider: str, profile_name: str, binary: str | os.PathLike[str]) -> InstallIdentity | None:
+    """Identify the installation behind a launcher from file metadata, or return None if that is not possible."""
+    try:
+        entry = Path(binary).resolve(strict=True)
+        layout = describe_install(provider, entry)
+        if not layout.complete:
+            return None
+        members = []
+        for path in layout.members(entry):
+            try:
+                members.append((path, _stamp(path.lstat())))
+            except (FileNotFoundError, NotADirectoryError):
+                members.append((path, None))
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return InstalledFiles(provider, layout.kind, tuple(members)).identity(profile_name)
+
+
+def install_kind(provider: str, binary: str | os.PathLike[str]) -> str | None:
+    """Name the layout of an installation, also of one that cannot be identified."""
+    try:
+        return describe_install(provider, Path(binary).resolve(strict=True)).kind
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def format_install_diagnostic(fingerprint: InstallFingerprint) -> str:

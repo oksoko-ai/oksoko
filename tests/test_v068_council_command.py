@@ -11,6 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+from oksoko import git_utils
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.billing import BillingEvidence
@@ -67,7 +68,8 @@ class CouncilCommandCase(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             code = main(["council", *args, "--project", str(project or self.repo), "--json"],
                         engine=engine or self.engine)
-        self.assertEqual(code, expected, err.getvalue() + out.getvalue())
+        if expected is not None:
+            self.assertEqual(code, expected, err.getvalue() + out.getvalue())
         return json.loads(out.getvalue())
 
 
@@ -135,6 +137,41 @@ class CouncilCommandTests(CouncilCommandCase):
         self.assertEqual(delivery["manifest_sha256"], result["manifest_sha256"])
         self.engine.apply_deliverable(self.repo, task_id, confirm=True, expected_manifest_sha256=result["manifest_sha256"])
         self.assertEqual(self.file.read_text(), "corrected\n")
+        self.assertTrue(Path(task.worktree_path).is_dir())
+
+    def test_applying_a_council_delivery_keeps_the_writer_checkout(self):
+        def capture(handle, *args, **kwargs):
+            path = handle.worktree_path
+            (path / ".pytest_cache").mkdir()
+            (path / ".pytest_cache/note").write_text("keep")
+            bundle = git_utils.capture_worktree_deliverable(handle, *args, **kwargs)
+            (path / "later.txt").write_text("added")
+            (path / "solution.txt").write_text("changed")
+            return bundle
+
+        for step in ("alpha report", '{"id": "alpha:SEG-1", "disposition": "accepted"}\n'
+                     '{"id": "beta:SEG-1", "disposition": "accepted"}'):
+            self.alpha.enqueue(FakeScriptStep(stdout=step))
+        self.alpha.enqueue(FakeScriptStep(write_file=("solution.txt", "delivered\n")))
+        with patch("oksoko.core.capture_worktree_deliverable", capture):
+            result = self.council("run", "Correct the solution", "--members", "alpha,beta", "--chair", "alpha",
+                                  "--auditor", "gamma", "--fix", expected=None)
+        task = self.engine.store.get_task(result["deliverable_task_ids"][0], project_id=self.project.project_id)
+        self.assertEqual(task.status, TaskStatus.NEEDS_REVIEW)
+        checkout = Path(task.worktree_path)
+
+        def apply():
+            return self.engine.apply_deliverable(self.repo, task.task_id, confirm=True,
+                                                 expected_manifest_sha256=result["manifest_sha256"])
+
+        apply()
+        self.assertEqual(self.file.read_text(), "delivered\n")
+        with self.assertRaisesRegex(git_utils.GitError, "already been applied"):
+            apply()
+        self.assertEqual((checkout / ".pytest_cache/note").read_text(), "keep")
+        self.assertEqual((checkout / "later.txt").read_text(), "added")
+        self.assertEqual((checkout / "solution.txt").read_text(), "changed")
+        self.assertTrue(self.git("branch", "--list", f"oksoko/{task.task_id}"))
 
     def test_preflight_skips_unknown_reserved_unavailable_and_paid(self):
         extras = [

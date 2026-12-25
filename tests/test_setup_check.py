@@ -38,7 +38,7 @@ class SetupCheckTests(unittest.TestCase):
             for name in ("SystemRoot", "PROCESSOR_ARCHITECTURE", "PROCESSOR_ARCHITEW6432"):
                 if name in os.environ:
                     self.env[name] = os.environ[name]
-            self.env.update(USERPROFILE=str(self.home), PATHEXT=".cmd")
+            self.env.update(USERPROFILE=str(self.home), PATHEXT=".exe;.cmd")
 
     def run_setup(self, *flags: str, **env: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -55,20 +55,19 @@ class SetupCheckTests(unittest.TestCase):
             path.chmod(permissions)
 
     def test_reports_presence_and_missing_tools_without_running_or_writing(self) -> None:
-        suffix = ".cmd" if os.name == "nt" else ""
+        suffix = ".exe" if os.name == "nt" else ""
         git = self.bin_dir / ("git" + suffix)
         claude = self.bin_dir / ("claude" + suffix)
         self.trap(git)
         self.trap(claude)
         self.trap(self.bin_dir / "codex", permissions=0o644)
         self.trap(self.root / "relative-bin" / ("codex" + suffix))
-        self.trap(self.home / "bin" / ("codex" + suffix))
+        self.trap(self.home / "other-bin" / ("codex" + suffix))
         local_agy = self.home / ".local" / "bin" / "agy"
         if os.name == "nt":
             self.trap(self.root / "codex.cmd")
-            self.trap(local_agy.with_suffix(".cmd"))
-        else:
-            self.trap(local_agy)
+            local_agy = local_agy.with_suffix(".cmd")
+        self.trap(local_agy)
         original_paths = set(self.root.rglob("*"))
 
         result = self.run_setup("--json")
@@ -81,8 +80,7 @@ class SetupCheckTests(unittest.TestCase):
             "git": {"status": "found", "path": str(git), "source": "PATH"},
             "claude": {"status": "found", "path": str(claude), "source": "PATH"},
             "codex": {"status": "missing", "path": None, "source": None},
-            "agy": ({"status": "missing", "path": None, "source": None} if os.name == "nt" else
-                    {"status": "found", "path": str(local_agy), "source": "default install"}),
+            "agy": {"status": "found", "path": str(local_agy), "source": "default install"},
         })
         self.assertEqual(report["provider_checks"], {
             "authentication": "unchecked", "billing": "unchecked", "managed_readiness": "unchecked",
@@ -191,8 +189,10 @@ class SetupCheckTests(unittest.TestCase):
             INSERT INTO sessions VALUES ('session', 'worker');
         """)
         # Windows conservatively blocks any recorded running worker until ancestry is available.
+        # A PID namespace reports 0 for a process group created outside it. Match this process instead.
         group = os.getpgrp() if os.name != "nt" else None
-        connection.execute("INSERT INTO attempts VALUES ('session', 'running', NULL, ?)", (group,))
+        pid = os.getpid() if group == 0 else None
+        connection.execute("INSERT INTO attempts VALUES ('session', 'running', ?, ?)", (pid, group or None))
         connection.commit()
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         shutil.copyfile(original, db)

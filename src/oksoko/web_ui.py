@@ -443,6 +443,7 @@ function renderDeliverables(project, items) {
       deliverables.append(row);
       continue;
     }
+    if (item.unfinished) row.append(node('p', t('panel.deliverable_unfinished')));
     const counts = item.diff_summary;
     row.append(node('p', t('panel.deliverable_files', {
       count: item.file_count, added: counts.added, modified: counts.modified, deleted: counts.deleted,

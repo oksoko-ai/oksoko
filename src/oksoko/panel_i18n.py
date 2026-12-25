@@ -6,6 +6,7 @@ import html
 import json
 import re
 from collections.abc import Mapping
+from typing import Any
 
 DEFAULT_LANGUAGE = "tr"
 DEFAULT_UI_MODE = "simple"
@@ -354,6 +355,7 @@ _TRANSLATIONS = {
     'panel.deliverable_apply_confirm': ('Bu {count} dosyalık değişiklik projeye uygulanacak. Devam edilsin mi?', 'This change to {count} files will be applied to the project. Continue?'),
     'panel.deliverable_applied': ('{count} dosya projeye uygulandı.', '{count} files applied to the project.'),
     'panel.deliverable_done': ('Uygulandı', 'Applied'),
+    'panel.deliverable_unfinished': ('Ajanın süresi doldu; bu değişiklikler yarım kalmış olabilir.', 'The agent ran out of time. These changes may be incomplete.'),
     'panel.deliverable_unverified': ('Doğrulanamadı; uygulanamaz.', 'Could not be verified; cannot be applied.'),
     'panel.eligible_agents': ('Uygun ajanlar', 'Eligible agents'),
     'panel.routing_policy': ('Yönlendirme politikası', 'Routing policy'),
@@ -480,9 +482,24 @@ _TRANSLATIONS = {
     'error.admission_worker': ('Alt işin incelenmesi gerekiyor', 'Worker subtask requires attention'),
     'error.no_output': ('Ajan kullanılabilir bir yanıt vermeden bitirdi.', 'The agent finished without returning a usable answer.'),
     'error.no_changes': ('Ajan hiçbir dosyayı değiştirmeden bitirdi.', 'The agent finished without changing any file.'),
+    'error.unfinished_delivery': ('Ajanın süresi doldu. Yarım kalan değişiklikleri incelemeniz için kaydedildi.', 'The agent ran out of time. Its unfinished changes were captured for review.'),
+    'error.changes_not_captured': ('Ajanın süresi doldu ve değişiklikleri kaydedilemedi. Ajanın çalışma kopyasını inceleyin.', 'The agent ran out of time and its changes could not be captured. Review its retained checkout.'),
     'error.write_changes_unverified': ('Oksoko proje dosyalarındaki değişiklikleri doğrulayamadı.', 'Oksoko could not verify project file changes.'),
     'error.admission_lease': ('İş başlatılmadan önce kilit yenilemesi zaman aşımına uğradı.', 'Timed out renewing the launch lease'),
     'error.admission_plugin': ('Kayıtlı süreç eklentileri doğrudan seçilmelidir.', 'Registered process plugins require explicit selection'),
+    'error.agy_readonly': (
+        'Antigravity salt okunur işleri yalnızca işletim sisteminin salt okunur korumalı alanında '
+        '(os_readonly_sandbox, Linux) alır, çünkü plan kipi yazmayı güvenilir biçimde engellemez. '
+        'Başka bir ajan seçin.',
+        'Antigravity takes read-only work only inside the read-only system sandbox (os_readonly_sandbox, Linux), '
+        'because its plan mode does not reliably stop writes. Choose another agent.',
+    ),
+    'error.agy_shared': (
+        'Antigravity bu sürümde bu ortak işe katılamaz. '
+        'Claude Code veya Codex gibi başka bir ajanla yeni bir iş başlatın.',
+        'Antigravity cannot take part in this shared job in this version. '
+        'Start a new job with another agent, such as Claude Code or Codex.',
+    ),
     'error.admission_sandbox': ('Salt okunur işletim sistemi yalıtımı ayrı bir süreçte çalışan ajan gerektirir.', 'OS read-only sandbox requires an out-of-process adapter'),
     'error.admission_sandbox_changed': ('Salt okunur yalıtım politikası iş başlatılmadan önce değişti.', 'The read-only sandbox policy changed before launch'),
     'error.admission_unauthorized': ('Ajanın bu işi başlatma yetkisi artık yok.', 'Provider is no longer authorized for dispatch'),
@@ -530,7 +547,7 @@ _TRANSLATIONS = {
     'error.workspace_read': ('Çalışma alanı seçimi sohbet geçmişi okunurken kullanılabilir.', 'Workspace selection is available for chat history reads.'),
     'error.workspace_selection': ('Çalışma alanı seçimi geçersiz.', 'Invalid workspace selection.'),
     'error.workspace_one': ('Bir çalışma alanı kimliği belirtin.', 'Provide one workspace ID.'),
-    'error.workspace_optional': ('İsterseniz bir çalışma alanı kimliği belirtin.', 'Provide an optional workspace ID.'),
+    'error.workspace_optional': ('Yalnızca isteğe bağlı çalışma alanı ve sohbet kimliği belirtilebilir.', 'Provide only an optional workspace ID and chat ID.'),
     'error.chat_missing': ('Sohbet bulunamadı.', 'Conversation not found.'),
     'error.message_request': ('Mesaj metni veya istek kimliği geçersiz.', 'Invalid message text or request ID.'),
     'error.method': ('Bu işlem burada kullanılamıyor.', 'This action is unavailable here.'),
@@ -542,6 +559,7 @@ _TRANSLATIONS = {
     'error.page_missing': ('Sayfa bulunamadı.', 'Page not found.'),
     'error.local_state': ('Yerel Oksoko verileri okunamadı veya güncellenemedi.', 'Could not read or update local Oksoko state.'),
     'error.chat_busy': ('Sohbet şu anda meşgul. Biraz sonra tekrar deneyin.', 'Chat is busy. Try again in a moment.'),
+    'error.chat_directory_changed': ('Projenin klasörü değişti. Projeyi kontrol edip mesajı yeniden gönderin.', 'The project directory changed. Check the project, then send the message again.'),
     'error.chat_duplicate': ('Bu mesaj daha önce gönderildi. Son yanıtı görmek için sohbeti yeniden açın.', 'This chat request was already submitted.'),
     'error.chat_history': ('Sohbet geçmişine ulaşılamadı.', 'Could not access local conversation history.'),
     'error.chat_no_service': ('Sohbet için kullanılabilir bir hizmet bulunamadı.', 'Chat needs an eligible provider. Ask the operator to check provider setup, login, and billing.'),
@@ -558,9 +576,10 @@ _TRANSLATIONS = {
     'error.request_id_invalid': ('Geçerli bir istek kimliği girin.', 'Enter a valid request ID.'),
     'error.request_id_long': ('İstek kimliği çok uzun.', 'The request ID is too long.'),
     'error.request_id_utf8': ('İstek kimliği geçerli UTF-8 olmalı.', 'The request ID must be valid UTF-8.'),
+    'error.chat_id': ('Sohbet kimliği geçersiz.', 'Invalid conversation ID.'),
     'error.workspace_id': ('Çalışma alanı kimliği geçersiz.', 'Invalid workspace ID.'),
     'error.workspace_missing': ('Çalışma alanı kayıtlı değil.', 'Workspace is not registered.'),
-    'error.chat_active_work': ('Sohbette bekleyen veya çalışan bir iş var.', 'Conversation has pending or active work.'),
+    'error.chat_active_work': ('Sohbette bekleyen veya çalışan bir iş var. İşi iptal edin ya da bitmesini bekleyin, sonra yeniden deneyin.', 'Conversation has pending or active work. Cancel the job or let it finish, then try again.'),
     'error.attachment': ('Geçerli bir dosya ekleyin.', 'Attach a valid file.'),
     'error.file_name': ('Dosya adı geçersiz.', 'Invalid file name.'),
     'error.image_data': ('Görsel verisi geçersiz.', 'Invalid image data.'),
@@ -576,6 +595,7 @@ _TRANSLATIONS = {
     'error.invalid_time': ('Çalıştırma zamanı geçersiz.', 'Invalid run time.'),
     'error.schedule_mode': ('Zamanlama yalnızca Autopilot için kullanılabilir.', 'Scheduling is only available for Autopilot.'),
     'error.work_duplicate': ('Bu iş isteği daha önce başka bilgilerle gönderildi.', 'This work request was already submitted with different details.'),
+    'error.work_request_unconfirmed': ('Bu iş isteği daha önce ulaşmış olabilir, ancak şu anda doğrulanamıyor. İş listesine bakın ya da klasörünü ve projesini denetleyip yeniden gönderin.', 'This work request may have arrived earlier, but it cannot be checked now. Look for it in the job list, or check its folder and project and send it again.'),
     'error.files_required': ('Bu iş dosya incelemesi istiyor. Proje veya klasör seçin ya da dosyayı ekleyin.', 'This job requires file inspection. Select a project or folder, or attach the file.'),
     'error.agent_count': ('Bu çalışma biçimi için {count} farklı ajan gerekiyor. Tek ajanla Analiz ekibi seçeneğini kullanabilirsiniz.', 'This workflow needs {count} different agents. You can use Analysis team with one agent.'),
     'error.time_range': ('Önümüzdeki 30 gün içinde bir zaman seçin.', 'Choose a time within the next 30 days.'),
@@ -596,6 +616,12 @@ _TRANSLATIONS = {
     'error.folder_private': ('Oksoko veri klasörü iş bağlamı olarak kullanılamaz.', 'The Oksoko data directory cannot be used as job context.'),
     'error.folder_changed': ('İşin seçildiği klasör değişti. Yeni bir iş başlatın.', 'The selected folder has changed. Start a new job.'),
     'error.folder_project_boundary': ('Uygulanan proje kurallarına uygun bir klasör seçin.', 'Select a folder covered by the project policy for this job.'),
+    'error.folder_moved_project': (
+        'Bir alt klasör, taşınmış veya silinmiş kayıtlı bir projeden ayırt edilemiyor. '
+        'O projeyi `oksoko rebind` ile yenileyin veya `oksoko forget` ile kaldırın, sonra yeni bir iş başlatın.',
+        'A subfolder cannot be told apart from a registered project that was moved or deleted. '
+        'Renew that project with `oksoko rebind` or remove it with `oksoko forget`, then start a new job.',
+    ),
     'error.folder_context_changed': ('Klasör kopyasının sınırları doğrulanamadı. Yeni bir iş başlatın.', 'The folder snapshot boundaries could not be verified. Start a new job.'),
     'error.folder_size': ('Klasör çok büyük. Daha dar bir alt klasör seçin.', 'The folder is too large. Select a smaller subfolder.'),
     'error.folder_depth': ('Klasör ağacı çok derin. Daha dar bir alt klasör seçin.', 'The folder tree is too deep. Select a smaller subfolder.'),
@@ -608,6 +634,8 @@ _TRANSLATIONS = {
     'error.agent_permission': ('Bu rol için seçilen ajanın proje izni değişti.', 'Project access changed for the agent selected for this role.'),
     'error.agent_quota': ('Uygun ajan kotası dolu.', 'Eligible agents are out of quota.'),
     'error.human_review': ('Bu adımın sonucu insan incelemesi gerektiriyor.', 'This step requires human review.'),
+    'error.confirm_copy_deletion': ('İşi iptal etmek için özel kopyanın silinmesini onaylayın.',
+                                    'Confirm deletion of the private copy to cancel this job.'),
     'error.recovery_running': ('Core bu adımı hâlâ çalıştırıyor. Sonuç yeniden kontrol edilecek.',
                                'Core is still running this step. The result will be checked again.'),
     'error.recovery_canceling': ('Core bu adımı hâlâ çalıştırıyor. İptal doğrulanmalı.',
@@ -829,6 +857,17 @@ def translate_service_text(lang: str, text: str) -> str:
     if len(text) > 4 and text[:4] in ("A · ", "B · "):
         return text[:4] + translate_service_text(lang, text[4:])
     return text
+
+
+def english_job(job: dict[str, Any]) -> dict[str, Any]:
+    # Translate only service labels, leaving the saved result and review details alone.
+    if job["error"]:
+        job["error"] = translate_service_text("en", job["error"])
+    for field in ("steps", "verification"):
+        for item in job.get(field, ()):
+            if isinstance(label := item.get("label"), str):
+                item["label"] = " · ".join(translate_service_text("en", part) for part in label.split(" · "))
+    return job
 
 
 _PREFERENCES_HTML = """

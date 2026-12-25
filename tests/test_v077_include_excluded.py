@@ -192,6 +192,113 @@ class IncludedDeliveryTests(unittest.TestCase):
                 self.apply(task, bundle, preview, "cache.ignored")
         self.assertFalse((self.repo / "cache.ignored").exists())
 
+    def test_plain_apply_checks_the_staged_tree_before_recording_it(self):
+        task, _, bundle = self.delivery({"added/file": b"approved\n"})
+        set_mode = git_utils._restore_file_mode
+
+        def change(path, *args):
+            set_mode(path, *args)
+            path.write_bytes(b"tampered\n")
+
+        with patch.object(git_utils, "_restore_file_mode", change):
+            with self.assertRaisesRegex(git_utils.GitError, "Staged checkout bytes or modes differ"):
+                self.apply(task, bundle)
+        self.assertFalse((self.repo / "added").exists())
+        self.assertFalse(git_utils.has_pending_restore(self.repo))
+        self.apply(task, bundle)
+        self.assertEqual((self.repo / "added/file").read_bytes(), b"approved\n")
+
+    def test_plain_apply_checks_the_directories_of_the_staged_tree(self):
+        identity, set_mode = git_utils._restore_identity, git_utils._restore_file_mode
+
+        def directory_at_a_deletion(path, *args, **kwargs):
+            if path.name == "new-0" and not os.path.lexists(path):
+                path.mkdir()
+            return identity(path, *args, **kwargs)
+
+        def extra_directory(path, *args):
+            set_mode(path, *args)
+            (path.parent / "extra").mkdir(exist_ok=True)
+
+        task, _, addition = self.delivery({"added/file": b"approved\n"})
+        with patch.object(git_utils, "_restore_file_mode", extra_directory):
+            with self.assertRaisesRegex(git_utils.GitError, "Staged checkout bytes or modes differ"):
+                self.apply(task, addition)
+        self.assertFalse((self.repo / "added").exists())
+        self.assertFalse(git_utils.has_pending_restore(self.repo))
+
+        task, handle = self.worker()
+        (handle.worktree_path / "b.txt").unlink()
+        deletion = self.capture(task, handle)
+        with patch.object(git_utils, "_restore_identity", directory_at_a_deletion):
+            with self.assertRaisesRegex(git_utils.GitError, "Staged checkout bytes or modes differ"):
+                self.apply(task, deletion)
+        self.assertEqual((self.repo / "b.txt").read_bytes(), b"base b\n")
+        self.assertFalse(git_utils.has_pending_restore(self.repo))
+        self.apply(task, deletion)
+        self.assertFalse(os.path.lexists(self.repo / "b.txt"))
+
+    def test_plain_restore_accepts_legacy_modes_and_links(self):
+        task, handle = self.worker()
+        root = handle.worktree_path
+        (root / "plain").write_bytes(b"plain\n")
+        (root / "program").write_bytes(b"program\n")
+        if os.name != "nt":
+            (root / "link").symlink_to("program")
+        bundle = self.capture(task, handle, record=False)
+        manifest = json.loads(bundle.manifest_path.read_bytes())
+        manifest["format_version"] = 1
+        for entry in manifest["files"]:
+            entry.pop("canonical_oid")
+            if entry["path"] == "plain":
+                entry.pop("mode")
+            elif entry["path"] == "program":
+                entry["mode"] = "100755"
+        bundle.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        (bundle.deliverable_dir / "manifest.sha256").unlink()
+        git_utils.restore_deliverable(bundle.deliverable_dir, self.repo)
+        self.assertEqual((self.repo / "plain").read_bytes(), b"plain\n")
+        self.assertEqual((self.repo / "program").read_bytes(), b"program\n")
+        if os.name != "nt":
+            self.assertTrue(os.access(self.repo / "program", os.X_OK))
+            self.assertEqual(os.readlink(self.repo / "link"), "program")
+
+    def test_plain_apply_rolls_back_before_publishing_a_changed_staged_file(self):
+        task, _, bundle = self.delivery({"a.txt": b"new a\n", "b.txt": b"new b\n"})
+        stage, move = git_utils._stage_restore, git_utils._restore_move
+
+        def changed(*args, **kwargs):
+            plan = stage(*args, **kwargs)
+            (args[2] / "new-1").write_bytes(b"other\n")
+            return plan
+
+        with patch.object(git_utils, "_stage_restore", changed), \
+                patch.object(git_utils, "_restore_move", wraps=move) as moves:
+            with self.assertRaisesRegex(git_utils.GitError, "changed before publication"):
+                self.apply(task, bundle)
+        self.assertNotIn("new-1", [call.args[1].name for call in moves.call_args_list])
+        self.assertEqual((self.repo / "a.txt").read_bytes(), b"base a\n")
+        self.assertEqual((self.repo / "b.txt").read_bytes(), b"base b\n")
+        self.assertFalse(git_utils.has_pending_restore(self.repo))
+        self.assertEqual(self.apply(task, bundle)["applied_files"], ["a.txt", "b.txt"])
+
+    def test_plain_apply_preserves_a_concurrent_edit_and_the_original_during_publication(self):
+        task, _, bundle = self.delivery({"a.txt": b"new a\n"})
+        move = git_utils._restore_move
+
+        def edited(root, source, target, directories):
+            move(root, source, target, directories)
+            if source.name == "new-0":
+                target.write_bytes(b"concurrent edit\n")
+
+        with patch.object(git_utils, "_restore_move", edited):
+            with self.assertRaisesRegex(git_utils.GitError, "Concurrent change"):
+                self.apply(task, bundle)
+        journal = git_utils._restore_state_path(self.repo) / "active"
+        self.assertEqual((journal / "old-0").read_bytes(), b"base a\n")
+        self.assertEqual((self.repo / "a.txt").read_bytes(), b"concurrent edit\n")
+        self.assertFalse((journal / "committed").exists())
+
     def test_include_rejects_original_row_oid_mismatch(self):
         task, _, bundle = self.delivery({"extra.txt": b"worker\r\n", "cache.ignored": b"selected\n"})
         (self.repo / ".gitattributes").write_bytes(b"extra.txt text eol=lf\n")

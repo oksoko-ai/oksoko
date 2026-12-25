@@ -146,6 +146,9 @@ class WebConversationsTests(unittest.TestCase):
             self.assertEqual(status, 201)
             chat = payload["chat"]
             self.assertEqual(chat["messages"], [])
+            self.assertEqual(self.request(server, "POST", "/api/chats", {"chat_id": chat["id"]})[1]["chat"], chat)
+            for invalid in ({"chat_id": 1}, {"chat_id": "x"}, {"chat_id": chat["id"], "title": "x"}):
+                self.assertEqual(self.request(server, "POST", "/api/chats", invalid)[0], 400)
             path = f"/api/chats/{chat['id']}/messages"
             status, payload, _ = self.request(server, "POST", path, {
                 "text": "Bir örnek ver.", "request_id": uuid.uuid4().hex,

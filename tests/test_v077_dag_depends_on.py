@@ -13,7 +13,8 @@ from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine, SubtaskSpec
-from oksoko.models import Availability, QuotaSnapshot, QuotaWindow, Role, TaskStatus, utc_now_iso
+from oksoko.git_utils import _run_git
+from oksoko.models import Availability, PermissionScope, QuotaSnapshot, QuotaWindow, Role, TaskStatus, utc_now_iso
 
 
 class TeamDagTests(unittest.TestCase):
@@ -223,14 +224,21 @@ class TeamDagTests(unittest.TestCase):
     def test_resume_reuses_verified_prerequisite_and_retries_quota_paused_node(self):
         for name, adapter in self.adapters.items():
             adapter.set_quota_snapshot(self.available_quota(name))
+        for args in (["init", "--template="], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                              "commit", "--allow-empty", "-m", "Fixture"]):
+            result = _run_git(args, self.project, isolated_config=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
         engine = self.engine()
+        self.adapters["a"].enqueue(FakeScriptStep(write_file=("first.txt", "keep")))
         self.adapters["b"].enqueue(FakeScriptStep(returncode=1, stderr="429 quota exceeded"))
         self.adapters["b"].enqueue(FakeScriptStep(stdout="Recovered"))
         plan = [
             self.sub("C", "B"), self.sub("B", "key-a", mandatory=False),
-            SubtaskSpec("Review A", provider="a", idempotency_key="key-a"),
+            SubtaskSpec("Write A", provider="a", idempotency_key="key-a",
+                        permission_scope=PermissionScope.WORKSPACE_WRITE),
         ]
-        paused = self.run_team(engine, plan, idempotency_key="dag-parent")
+        paused = self.run_team(engine, plan, idempotency_key="dag-parent",
+                               permission_scope=PermissionScope.WORKSPACE_WRITE)
         self.assertEqual(paused.task.status, TaskStatus.PAUSED_QUOTA)
         self.assertEqual(paused.task.execution_spec["subtasks"][1]["depends_on"], ["key-a"])
         self.assertEqual(paused.worker_results[0]["error_message"], "Dependency 'B' is paused_quota.")
@@ -252,6 +260,9 @@ class TeamDagTests(unittest.TestCase):
         self.assertEqual(len(self.adapters["b"].calls), 2)
         self.assertEqual(len(self.adapters["c"].calls), 1)
         self.assertEqual(paused.worker_results[2]["task_id"], resumed.worker_results[2]["task_id"])
+        path = Path(paused.worker_results[2]["kept_checkout"])
+        self.assertEqual(resumed.worker_results[2]["kept_checkout"], str(path))
+        self.assertEqual((path / "first.txt").read_text(), "keep")
 
     def test_rerun_preserves_local_references_without_reusing_worker_keys(self):
         for name, adapter in self.adapters.items():

@@ -5,9 +5,11 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
@@ -189,6 +191,8 @@ class DeliverableVerificationTests(unittest.TestCase):
         )
         self.assertEqual(applied["applied_files"], ["output.txt"])
         self.assertEqual((self.project / "output.txt").read_text(), "fixture")
+        checkout = Path(self.engine.store.get_task(task_id).worktree_path)
+        self.assertEqual((checkout / "output.txt").read_text(), "fixture")
 
     def test_fails_closed_on_tampering_even_with_rewritten_checksum(self):
         task_id, delivery, digest = self.captured_delivery()
@@ -213,6 +217,23 @@ class DeliverableVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(PolicyViolationError, "Deliverable manifest changed"):
             self.engine.apply_deliverable(self.project, task_id, confirm=True, expected_manifest_sha256=rewritten)
         self.assertFalse((self.project / "output.txt").exists())
+
+    def test_checks_run_in_their_own_copy_of_the_delivery_and_keep_it(self):
+        handle = create_isolated_worktree(self.project, self.paths.worktrees_dir, "candidate")
+        (handle.worktree_path / "output.txt").write_text("delivered")
+        bundle = capture_worktree_deliverable(handle, self.paths.delivery_location(self.record.project_id), "candidate")
+        task = SimpleNamespace(task_id="candidate", timeout_seconds=30)
+        command = ("from pathlib import Path; p = Path('output.txt'); "
+                   "assert p.read_text() == 'delivered'; p.write_text('check output')")
+        for name in ("candidate-checks", "candidate-checks-2"):
+            report = self.engine._check_comparison_acceptance(
+                self.record, task, bundle, bundle.manifest_sha256,
+                [{"id": "check", "argv": [sys.executable, "-c", command]}],
+            )
+            self.assertTrue(report.passed)
+            path = self.paths.worktrees_dir / self.record.project_id / name
+            self.assertEqual((path / "output.txt").read_text(), "check output")
+        self.assertEqual((handle.worktree_path / "output.txt").read_text(), "delivered")
 
     def test_empty_changes_fail_acceptance(self):
         task_id = "empty"

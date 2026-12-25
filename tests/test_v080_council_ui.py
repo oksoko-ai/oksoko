@@ -20,6 +20,7 @@ globalThis.location = {hash:""};
 Object.defineProperty(globalThis, "navigator", {value:{language:"en"}});
 const {projectRows} = await import("./views/jobs.js");
 const {councilResult, councilStatus} = await import("./views/councils.js");
+const {locale} = await import("./i18n.js");
 const finding = {disposition:"unresolved", delivered:true};
 const council = {council_id:"c", status:"needs_review", complete:false, synthesis_status:"valid",
   fix:true, audit_status:"unresolved", resolution_revision:0, outcome:{execution_complete:true},
@@ -28,6 +29,11 @@ const group = (changes, writable=true) => projectRows({id:"p", writable}, {
   tasks:{writable:true}, councils:{councils:[{...council, ...changes}]}})[0].group;
 assert.equal(councilResult(council), "Partial result");
 assert.equal(councilStatus(council), "Synthesis · valid · Audit · unresolved");
+locale.lang = "tr";
+assert.equal(councilStatus(council), "Sentez · geçerli · Denetim · açık");
+assert.equal(councilStatus({...council, fix:false, synthesis_status:"pending"}), "Sentez · bekliyor");
+assert.equal(councilStatus({...council, fix:false, synthesis_status:"later"}), "Sentez · later");
+locale.lang = "en";
 assert.equal(group({}), "decision");
 assert.equal(group({synthesis_status:"incomplete"}), "decision");
 assert.equal(group({status:"running"}), "active");

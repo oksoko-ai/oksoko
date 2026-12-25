@@ -59,7 +59,7 @@ class CodexPackageContextTests(unittest.TestCase):
         self.write_executable(self.helper)
         alias = self.root / "codex"
         alias.symlink_to(self.binary)
-        for version in ("0.172.0", "0.179.0"):
+        for version in ("0.172.0", "0.179.0", "0.180.0"):
             with self.subTest(version=version):
                 self.write_manifest(version=version)
                 context = self.capture(binary=alias)
@@ -81,9 +81,14 @@ class CodexPackageContextTests(unittest.TestCase):
             self.capture()
         self.helper.rmdir()
 
-        self.helper.symlink_to(self.binary)
+        self.helper.symlink_to(self.root / "missing")
         with self.assertRaisesRegex(ProviderContextError, "codex-code-mode-host"):
             self.capture()
+        self.helper.unlink()
+
+        # A link counts if it leads to an executable file.
+        self.helper.symlink_to(self.binary)
+        self.capture().verify()
 
     def test_same_version_replacements_invalidate_all_shared_profiles(self):
         self.write_manifest()
@@ -103,7 +108,7 @@ class CodexPackageContextTests(unittest.TestCase):
 
     def test_plain_binaries_wrappers_and_other_layouts_do_not_require_helper(self):
         self.capture().verify()
-        for overrides in ({"layoutVersion": 2}, {"version": "0.180.0"}, {"variant": "other"}):
+        for overrides in ({"layoutVersion": 2}, {"version": "0.999.0"}, {"variant": "other"}):
             with self.subTest(overrides=overrides):
                 self.write_manifest(**overrides)
                 self.capture().verify()

@@ -16,7 +16,7 @@ from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
-from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree, remove_isolated_worktree
+from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree
 from oksoko.models import Mode, TaskStatus, WorkspaceType
 from oksoko.web import CSP, LOOPBACK, _PanelHandler
 from oksoko.workspace_workflows import (
@@ -103,7 +103,8 @@ class DeliveryPreviewTests(unittest.TestCase):
                 worktree, self.engine.paths.deliverables_dir / self.project.project_id, self.task_id,
             )
         finally:
-            remove_isolated_worktree(worktree)
+            self.git("worktree", "remove", "--force", str(worktree.worktree_path))
+            self.git("branch", "-D", worktree.branch_name)
         host = f"{LOOPBACK}:3100"
         self.server = SimpleNamespace(host=host, origin=f"http://{host}", token="fixture-bearer-token",
                                       jobs=SimpleNamespace(engine=self.engine))

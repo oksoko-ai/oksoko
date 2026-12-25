@@ -5,6 +5,7 @@ import os
 import subprocess
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeScriptStep
@@ -176,6 +177,51 @@ class CouncilFixTests(CouncilCommandCase):
         after = council_outcome(self.service.read(cid))
         self.assertEqual(after, prior)
         self.assertNotIn("incomplete_reports", self.raw_summary())
+
+    def test_a_retried_cut_off_review_no_longer_blocks_the_chair(self):
+        self.alpha.enqueue(FakeScriptStep(stdout=REPORT))
+        self.beta.enqueue(FakeScriptStep(stdout="Finding from beta"))
+        self.gamma.enqueue(FakeScriptStep(stdout="large review " * 5_000))
+        self.beta.enqueue(FakeScriptStep(stdout="# Synthesis"))
+        with patch.object(self.engine.runner, "max_output_bytes", 4096):
+            result = self.service.run("Review", members=["alpha", "beta", "gamma"], chair="beta")
+        self.directory = Path(result["directory"])
+        self.assertEqual(result["incomplete_reports"], ["gamma"])
+        saved = []
+        store = self.service._save_summary
+
+        def observe(directory, summary):
+            store(directory, summary)
+            recorded = any(row["provider"] == "gamma" for row in summary["round_reports"]["1"])
+            saved.append((recorded, "gamma" in summary.get("incomplete_reports", ())))
+
+        self.gamma.enqueue(FakeScriptStep(stdout="Finding from gamma"))
+        with patch.object(self.service, "_save_summary", observe):
+            retried = self.service.retry(result["id"])
+        # Every saved state either still names the missing report or already holds the complete one.
+        self.assertEqual(set(saved), {(False, True), (True, False)})
+        self.assertEqual(retried["incomplete_reports"], [])
+        # These are the member conditions that the chair continuation checks first.
+        saved = self.service.read(result["id"])
+        self.assertTrue(council_outcome(dict(saved, chair_continuation=None))["participation_complete"])
+        self.assertFalse(saved["incomplete_reports"])
+
+    def test_a_cut_off_answer_of_the_chair_names_no_incomplete_review(self):
+        self.alpha.enqueue(FakeScriptStep(stdout=REPORT))
+        self.beta.enqueue(FakeScriptStep(stdout="Finding from beta"))
+        self.beta.enqueue(FakeScriptStep(stdout="large synthesis " * 5_000))
+        with patch.object(self.engine.runner, "max_output_bytes", 4096):
+            result = self.service.run("Review", members=["alpha", "beta"], chair="beta")
+        self.assertNotIn("incomplete_reports", result)
+        self.assertEqual((result["status"], result["chair_continuation"], result["unresolved_loss"]),
+                         ("stopped", "delivery_uncertain", True))
+        self.directory = Path(result["directory"])
+        before = self.calls()
+        resumed = self.service.retry(result["id"], resume_chair=True)
+        # The hold names the answer of the chair and not the reviewers, whose reports are complete.
+        self.assertEqual(resumed["chair_continuation"], "receipt_unverified")
+        self.assertEqual(self.calls(), before)
+        self.assertFalse(council_outcome(resumed)["coverage_complete"])
 
     # P2: a split can still count as complete after losing evidence.
     def test_shortened_child_span_with_intact_hash_is_not_complete(self):

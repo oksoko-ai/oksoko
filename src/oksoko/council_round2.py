@@ -30,6 +30,7 @@ _EVALUATION_INSTRUCTIONS = (
     "unseen material as unresolved.\n"
 )
 _ASSESSMENT_PLACEHOLDER = "your assessment"
+_JUDGMENT_PLACEHOLDER = "<your judgment>"
 _SOURCE_EVALUATION_V3_INSTRUCTIONS = (
     "Return one evaluation JSON line for this packet. Set assessment to findings, no_findings, "
     "or unresolved. Explain your assessment in rationale. For every evidence key, quote an exact "
@@ -63,6 +64,28 @@ _GROUNDED_INSTRUCTIONS = (
     "Quotes must be absent from other sources unless they contain this entire source. "
     "An unresolved source may omit its quote. Evaluate every source unless this request lists retry targets.\n"
 )
+_GUIDED_INSTRUCTIONS = (
+    "Each source below is the text of one Round 1 report, or a part of one. Give your evaluation of every source in "
+    "one JSON line, on a line of its own in your final answer. Copy the ROUND_2_EVALUATION template below, keep type, "
+    "part and the source keys, and replace every text in angle brackets:\n"
+    "- evidence: for each source, a quote that you copy from its text below. Use 12–320 characters of the exact "
+    "original text, or the entire text if it is shorter. The quote must not occur in another source, unless that "
+    "source contains this entire text.\n"
+    "- assessments: for each source, one of these objects with exactly these keys:\n"
+    '  {"status":"findings","location":"...","observation":"...","finding":"..."} if the text names a defect that '
+    "you confirm, correct or dispute. location is a phrase that occurs in the text, such as its file and line.\n"
+    '  {"status":"no_findings","criterion":"...","observation":"...","reason":"..."} if the text names no defect. '
+    "criterion is what you checked.\n"
+    '  {"status":"unresolved","missing":"..."} if you cannot judge the text. missing is the evidence you need. '
+    "Leave that source out of evidence.\n"
+    "Copy character by character, including marks such as backticks and asterisks. The texts below show the "
+    "characters &, < and > as &amp;, &lt; and &gt;. Prefer phrases without them; in a quote, write the character "
+    "itself.\n"
+    "observation is your quote or a part of it, copied without a change. If a text has only whitespace, quote all of "
+    "it and use the same quote as observation. finding and reason are your own judgment in other words. You may check "
+    "the project files that the texts name. Evaluate every source unless this request lists retry targets. "
+    "Details can follow after the JSON line.\n"
+)
 _RETRY_INSTRUCTIONS = (
     "For this authorized retry, evaluate the targets below. Omit preserved assessments unless explicitly "
     "withdrawing or correcting one. The frozen source text follows.\n"
@@ -71,9 +94,11 @@ _EVALUATION_MARKER = re.compile(r'"type"\s*:\s*"ROUND_2_EVALUATION"')
 STRUCTURED_EVALUATION_VERSION = 5
 RECONCILABLE_EVALUATION_VERSION = 6
 GROUNDED_EVALUATION_VERSION = 7
-REVISION_EVALUATION_VERSIONS = (RECONCILABLE_EVALUATION_VERSION, GROUNDED_EVALUATION_VERSION)
+GUIDED_EVALUATION_VERSION = 8  # The rules of version 7 with a request that explains them.
+GROUNDED_EVALUATION_VERSIONS = (GROUNDED_EVALUATION_VERSION, GUIDED_EVALUATION_VERSION)
+REVISION_EVALUATION_VERSIONS = (RECONCILABLE_EVALUATION_VERSION, *GROUNDED_EVALUATION_VERSIONS)
 STRUCTURED_EVALUATION_VERSIONS = (STRUCTURED_EVALUATION_VERSION, *REVISION_EVALUATION_VERSIONS)
-SOURCE_EVALUATION_VERSION = GROUNDED_EVALUATION_VERSION
+SOURCE_EVALUATION_VERSION = GUIDED_EVALUATION_VERSION
 SOURCE_EVALUATION_VERSIONS = (3, 4, *STRUCTURED_EVALUATION_VERSIONS)
 
 
@@ -113,11 +138,20 @@ class RoundTwoPacket:
         selected = set(targets)
         preserved = [key for key in self.sources if key not in selected]
         context = _json({"type": "ROUND_2_RETRY", "targets": list(targets), "preserved": preserved})
-        return _RETRY_INSTRUCTIONS + context + "\n\n" + self.prompt
+        prompt = self.prompt
+        if self.version == GUIDED_EVALUATION_VERSION and preserved:
+            # A returned placeholder of a preserved source would count as a contradiction. The template stands last,
+            # because the source texts after it are escaped.
+            before, template, after = prompt.rpartition(_evaluation(self.id, None, self.evidence, self.version))
+            if not template:
+                raise ValueError("The Round 2 request does not hold its template.")
+            rows = tuple(row for row in self.evidence if row[0] in selected)
+            prompt = before + _evaluation(self.id, None, rows, self.version) + after
+        return _RETRY_INSTRUCTIONS + context + "\n\n" + prompt
 
     def request_bytes(self):
         # Putting every source in one list gives the longest context (one more comma).
-        prompt = self.retry_prompt(self.sources) if self.version == GROUNDED_EVALUATION_VERSION else self.prompt
+        prompt = self.retry_prompt(self.sources) if self.version in GROUNDED_EVALUATION_VERSIONS else self.prompt
         return len(prompt.encode("utf-8"))
 
     def evaluated(self, response):
@@ -163,7 +197,10 @@ class RoundTwoPacket:
 
         records = []
         for line in response.splitlines():
-            if not _EVALUATION_MARKER.search(line):
+            # An unescaped marker in prose still invalidates the response, as in saved reviews.
+            if not _EVALUATION_MARKER.search(line) and (
+                self.version < GUIDED_EVALUATION_VERSION or not _evaluation_record_line(line)
+            ):
                 continue
             pairs = object_pairs(line)
             if not pairs or len(dict(pairs)) != len(pairs):
@@ -189,7 +226,7 @@ class RoundTwoPacket:
             pairs, quote = assessments.get(source), evidence.get(source)
             if self.version in REVISION_EVALUATION_VERSIONS and source not in assessments:
                 state = "omitted"
-                if (self.version == GROUNDED_EVALUATION_VERSION and source in evidence
+                if (self.version in GROUNDED_EVALUATION_VERSIONS and source in evidence
                         and not self._source_quote_applies(source, text, quote)):
                     state = "invalid"
             elif self.version in REVISION_EVALUATION_VERSIONS and pairs is None:
@@ -229,7 +266,7 @@ class RoundTwoPacket:
         if not fields or assessment.keys() != fields | {"status"} or any(
             not isinstance(assessment[key], str) or (
                 not assessment[key].strip() and not (
-                    self.version == GROUNDED_EVALUATION_VERSION and key == "observation"
+                    self.version in GROUNDED_EVALUATION_VERSIONS and key == "observation"
                     and not text.strip() and assessment[key] == text
                 )
             ) for key in fields
@@ -245,7 +282,9 @@ class RoundTwoPacket:
         if self.version in REVISION_EVALUATION_VERSIONS and status != "unresolved":
             basis = assessment["finding" if status == "findings" else "reason"]
             observation = assessment["observation"]
-            if self.version == GROUNDED_EVALUATION_VERSION:
+            if self.version == GUIDED_EVALUATION_VERSION and basis.strip() == _JUDGMENT_PLACEHOLDER:
+                return "invalid"
+            if self.version in GROUNDED_EVALUATION_VERSIONS:
                 if observation not in quote or (not text.strip() and observation != quote):
                     return "invalid"
                 if _grounded_comparison(basis) == _grounded_comparison(observation):
@@ -325,7 +364,14 @@ def _can_group(evidence):
 
 def _evaluation(part_id, digest, evidence, version):
     record = {"type": "ROUND_2_EVALUATION", "part": part_id}
-    if version in STRUCTURED_EVALUATION_VERSIONS:
+    if version == GUIDED_EVALUATION_VERSION:
+        record["evidence"] = {source: f"<exact quote from {source}>" for source, _ in evidence}
+        record["assessments"] = {
+            source: {"status": "findings", "location": f"<text in {source}>",
+                     "observation": "<your quote or a part of it>", "finding": _JUDGMENT_PLACEHOLDER}
+            for source, _ in evidence
+        }
+    elif version in STRUCTURED_EVALUATION_VERSIONS:
         record["evidence"] = dict.fromkeys((source for source, _ in evidence), "")
         record["assessments"] = {}
     elif evidence:
@@ -358,6 +404,7 @@ def round_two_packets(brief, binding, reports, budget, *, version=SOURCE_EVALUAT
     evaluation_instructions = _EVALUATION_INSTRUCTIONS
     if source_evaluation:
         evaluation_instructions = (_SOURCE_EVALUATION_V3_INSTRUCTIONS if version == 3
+                                   else _GUIDED_INSTRUCTIONS if version == GUIDED_EVALUATION_VERSION
                                    else _GROUNDED_INSTRUCTIONS if version == GROUNDED_EVALUATION_VERSION
                                    else _REVISION_INSTRUCTIONS if version == RECONCILABLE_EVALUATION_VERSION
                                    else _STRUCTURED_INSTRUCTIONS if version == STRUCTURED_EVALUATION_VERSION

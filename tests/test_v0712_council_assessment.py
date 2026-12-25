@@ -7,7 +7,7 @@ from hashlib import sha256
 from unittest import TestCase
 from unittest.mock import patch
 from test_v068_council_command import CouncilCommandCase
-from test_v071_council_round2 import evaluation_for_prompt
+from test_v071_council_round2 import _PART, evaluation_for_prompt
 from oksoko.adapters.fake import FakeScriptStep
 from oksoko.council import Council, council_outcome
 
@@ -96,6 +96,17 @@ class StructuredAssessmentTests(TestCase):
         assessment = dict(NO_FINDING, observation="two lights")
         reply = response(current, evidence={"r1-1": REPORTS["r1-1"]}, assessments={"r1-1": assessment})
         self.assertEqual(current.source_assessments(reply), {"r1-1": "invalid"})
+
+    def test_an_escaped_type_counts_for_evaluation_and_contradiction_from_version_eight(self):
+        for version in (5, 6, 7, 8):
+            with self.subTest(version=version):
+                current = packet(version)
+                valid = response(current, assessments={"r1-1": NO_FINDING, "r1-2": FINDING})
+                escaped = valid.replace("EVALUATION", r"EVALUATIO\u004e").replace('"type"', r'"t\u0079pe"')
+                conflict = escaped.replace("No recovery phase", "A recovery phase")
+                self.assertEqual(current.evaluated(valid + "\n" + conflict), version < 8)
+                self.assertEqual(current.evaluated(escaped), version >= 8)
+                self.assertTrue(current.evaluated(valid + "\n" + escaped))
 
     def test_nested_evaluation_marker_cannot_substitute_for_the_envelope_type(self):
         current = packet()
@@ -216,6 +227,13 @@ class StructuredCouncilTests(CouncilCommandCase):
         directory = Path(summary["directory"])
         original_receipt = directory / "round-2-r2-1-all.md"
         original = original_receipt.read_bytes()
+        calls, registration = len(self.alpha.calls), Council._registration
+        for changed in ("beta", "alpha"):  # The chair would refuse a result that needs another review of a changed profile.
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "profile.* changed"), \
+                    patch.object(Council, "_registration", lambda council, name: (
+                        "0" * 64 if name == changed else registration(council, name))):
+                council.retry(summary["id"], retry_held="alpha", retry_part="all")
+        self.assertEqual(len(self.alpha.calls), calls)
         council.retry(summary["id"], retry_held="alpha", retry_part="all")
         reopened = self.council("status", summary["id"], "--strict", expected=3)
         member = reopened["round_members"]["2"][0]
@@ -226,7 +244,13 @@ class StructuredCouncilTests(CouncilCommandCase):
         self.assertEqual(dispatch["targets"], ["r1-2"])
         self.assertEqual(dispatch["frozen_prompt_sha256"], original_dispatch["prompt_sha256"])
         self.assertNotEqual(dispatch["prompt_sha256"], original_dispatch["prompt_sha256"])
-        self.assertIn('"preserved":["r1-1"]', self.alpha.calls[-1].prompt)
+        prompt = self.alpha.calls[-1].prompt
+        self.assertIn('"preserved":["r1-1"]', prompt)
+        # The template asks for the targets only. A copied entry of a preserved source would count as an answer.
+        template = json.loads(_PART.search(prompt)[1])
+        self.assertEqual([list(template[key]) for key in ("evidence", "assessments")], [["r1-2"]] * 2)
+        self.assertIn(REPORTS["r1-1"], prompt)
+        self.assertEqual(list(json.loads(_PART.search(self.alpha.calls[1].prompt)[1])["evidence"]), list(REPORTS))
         self.assertEqual(part["prompt_bytes"], len(self.alpha.calls[-1].prompt.encode("utf-8")))
         self.assertNotEqual(part["attempt_id"], part["previous_revisions"][0]["attempt_id"])
         self.assertEqual(self.engine.store.count_attempts(part["task_id"]), 1)
@@ -238,6 +262,22 @@ class StructuredCouncilTests(CouncilCommandCase):
         self.assertEqual(len(chair), 1)
         self.assertIn(NO_FINDING["reason"], chair[0])
         self.assertIn(FINDING["finding"], chair[0])
+
+    def test_only_the_current_version_changes_the_template_of_a_retry(self):
+        # A report may quote the template.
+        quoted = {"r1-1": _PART.search(packet().prompt)[1], "r1-2": REPORTS["r1-2"]}
+        for version, reports in ((3, REPORTS), (5, REPORTS), (6, REPORTS), (7, REPORTS), (8, REPORTS), (8, quoted)):
+            current = packet(version, reports)
+            for targets in (["r1-1", "r1-2"], ["r1-2"]):
+                with self.subTest(version=version, targets=targets, quoted=reports is quoted):
+                    prompt = current.retry_prompt(targets)
+                    if version < 8 or len(targets) == 2:
+                        self.assertTrue(prompt.endswith("\n\n" + current.prompt))
+                        continue
+                    self.assertFalse(prompt.endswith("\n\n" + current.prompt))
+                    changed = [line for line in prompt.splitlines() if line not in current.prompt.splitlines()]
+                    template = json.loads(changed[-1])
+                    self.assertEqual((template["part"], list(template["assessments"])), (current.id, targets))
 
     def test_retry_targets_the_first_source_when_only_the_second_is_preserved(self):
         chair = self.install_replies({"r1-1": UNRESOLVED, "r1-2": FINDING})

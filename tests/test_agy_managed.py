@@ -5,24 +5,40 @@ import os
 import sys
 import unittest
 from contextlib import redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 from oksoko.adapters.agy import AgyAdapter
 from oksoko.adapters.base import RunRequest
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
-from oksoko.config import load_global_config, resolve_paths, set_agy_model
+from oksoko.config import (
+    load_global_config, resolve_paths, save_global_config, set_agy_model, set_cross_account_failover,
+)
+from oksoko.conversation import ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
+from oksoko.council import Council
+from oksoko.git_utils import _run_git
 from oksoko.adapters.context import NativeContext, ProviderContextError
 from oksoko.models import AgentProfile, Availability, ErrorKind, Mode, PermissionScope, TaskStatus
-from oksoko.runner import ProcessResult
+from oksoko.mcp_server import EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_START, EXTERNAL_WORKER_PREFLIGHT, OksokoMCPServer
+from oksoko.runner import ProcessResult, ProcessRunner
+from oksoko.web import PanelJobs
+from oksoko.work import WorkService
+from oksoko.work_execution import WorkExecution, WorkFailed, remove_folder_copy
+from oksoko.work_folders import FolderError
 import test_rc5_stabilization as fixtures
 
 
+_REFUSAL = (
+    "Antigravity takes read-only work only inside the read-only system sandbox (os_readonly_sandbox, Linux), "
+    "because its plan mode does not reliably stop writes. Choose another agent."
+)
 _READ_ONLY_GUIDANCE = (
     "Headless read-only mode: interactive command approvals are unavailable. "
     "Never run shell/terminal commands (such as run_command); inspect repository files only with "
@@ -134,7 +150,24 @@ class AgyManagedTests(unittest.TestCase):
         self.configure()
         registry = AdapterRegistry([self.adapter, FakeAdapter("claude")])
         self.eng = OksokoEngine(paths=resolve_paths(self.root / "state-agy"), registry=registry)
+        wrapper = self.home / "sandbox"
+        wrapper.write_text(
+            f"#!{sys.executable} -IB\nimport os, sys\n"
+            "assert '--ro-bind' in sys.argv\n"
+            "args = sys.argv[sys.argv.index('--') + 1:]\n"
+            "os.execv(args[0], args)\n"
+        )
+        wrapper.chmod(0o755)
+        self.verify = self.enterContext(
+            patch.object(ProcessRunner, "verify_readonly_sandbox", return_value=str(wrapper))
+        )
+        self.sandbox(True)
         self.eng.init_project(self.repo, allowed_providers=["agy", "claude"], auto_failover=False, auto_resume=True)
+
+    def sandbox(self, enabled, **options):
+        config = replace(load_global_config(self.eng.paths), os_readonly_sandbox=enabled, **options)
+        save_global_config(self.eng.paths, config)
+        self.eng.refresh_config()
 
     def configure(self, **updates):
         self.config.update(updates)
@@ -151,9 +184,298 @@ class AgyManagedTests(unittest.TestCase):
     def run_pin(self, **kwargs):
         return self.eng.run_managed_task(project_path=self.repo, prompt="fixture", director_provider="agy", **kwargs)
 
+    def test_unsandboxed_pins_are_refused_before_probes(self):
+        root, _ = self.agy_profile()
+        self.eng.update_project_config(self.repo, allowed_providers=["agy", "agy-2", "claude"])
+        self.sandbox(False)
+        for options in (
+            {"mode": Mode.SOLO}, {"mode": Mode.CHAT},
+            {"mode": Mode.TEAM, "permission_scope": PermissionScope.WORKSPACE_WRITE},
+            {"director_provider": "agy-2"},
+            {"director_provider": "claude", "subtasks": [SubtaskSpec("Read", "agy")]},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(PolicyViolationError) as refused:
+                    self.eng.run_managed_task(project_path=self.repo, prompt="Read",
+                                              **{"director_provider": "agy", **options})
+                self.assertEqual(str(refused.exception), _REFUSAL)
+        with redirect_stderr(StringIO()) as error:
+            self.assertNotEqual(main(["--project", str(self.repo), "run", "--agent", "agy", "Read"],
+                                     engine=self.eng), 0)
+        self.assertIn(_REFUSAL, error.getvalue())
+        self.assertFalse((root / "calls.jsonl").exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_unsandboxed_automatic_routes_and_reruns_use_another_profile(self):
+        codex = self.routing_project()
+        self.sandbox(False)
+        for mode in (Mode.SOLO, Mode.CHAT):
+            result = self.eng.run_managed_task(project_path=self.repo, prompt="Read", mode=mode)
+            self.assertEqual(result.director_provider, "codex")
+            candidate = next(c for c in result.routing_decision.candidates if c["provider"] == "agy")
+            self.assertEqual((candidate["status"], candidate["note"]), ("unsupported_capability", _REFUSAL))
+        plan = self.eng.rerun_task(result.task.task_id, project_path=self.repo)
+        self.assertEqual(plan["candidate_providers"], ["codex"])
+        team = self.eng.run_managed_task(project_path=self.repo, prompt="Read", subtasks=[SubtaskSpec("Read")])
+        self.assertEqual(team.worker_results[0]["provider"], "codex")
+        self.assertEqual(len(codex.calls), 4)
+        self.assertEqual(self.calls(), [])
+
+    def test_unsandboxed_council_skips_review_and_keeps_selection_for_retry(self):
+        self.sandbox(False)
+        model = self.adapter.model_catalog()[0]
+        council = Council(self.eng, self.repo)
+        summary = council.run("Read", members=[f"agy@{model.id}:highest", "claude"])
+        self.assertIn(("agy", _REFUSAL), [(row["provider"], row["reason"]) for row in summary["skipped"]])
+        self.assertEqual(self.turns(), [])
+        self.sandbox(True)
+        council.retry(summary["id"])
+        call, = self.turns()
+        argv = call["argv"]
+        self.assertIn("--model", argv)
+        self.assertEqual(argv[argv.index("--model") + 1], f"{model.id}-{model.efforts[-1]}")
+
+    def test_unsandboxed_external_worker_refuses_preflight_reserve_and_start(self):
+        server = OksokoMCPServer(self.eng, bound_project_path=self.repo, external_worker="agy",
+                                 external_dispatch=True, external_owner_fingerprint="a" * 64)
+        args = {"description": "Read", "request_id": "fixture"}
+        receipt = server._external_job_receipt(EXTERNAL_JOB_RESERVE, args)
+        self.sandbox(False)
+        with patch.object(server, "_external_launcher") as launch:
+            for name, request in (
+                (EXTERNAL_WORKER_PREFLIGHT, {}),
+                (EXTERNAL_JOB_RESERVE, args),
+                (EXTERNAL_JOB_START, {"description": "Read", "job_id": receipt["job_id"]}),
+            ):
+                with self.subTest(name=name):
+                    with self.assertRaises(PolicyViolationError) as refused:
+                        if name == EXTERNAL_WORKER_PREFLIGHT:
+                            server._external_worker_preflight()
+                        else:
+                            server._external_job_receipt(name, request)
+                    self.assertEqual(str(refused.exception), _REFUSAL)
+            launch.assert_not_called()
+        self.assertEqual(self.calls(), [])
+
+    def test_unsandboxed_panel_and_telegram_candidates_keep_quota_and_write_capability(self):
+        self.sandbox(False, allowed_providers=["agy"])
+        panel = PanelJobs(self.eng)
+        try:
+            state = panel.quota_state(expert=True)
+        finally:
+            panel.stop_accepting()
+            panel.join()
+        self.assertEqual([q["name"] for q in state["quotas"]], ["agy"])
+        self.assertEqual(state["expert"]["eligible_agents"], [])
+        code, data = fixtures.RC5StabilizationTests.cli(self, self.eng, "agents", "list")
+        self.assertEqual(code, 0)
+        caps = next(row["capabilities"] for row in data["adapters"] if row["provider"] == "agy")
+        self.assertEqual(caps["readonly_sandbox"], "unsupported")
+        self.assertEqual(caps["file_editing"], "supported")
+        self.assertEqual(self.adapter.capabilities().readonly_sandbox.value, "partial")
+
+    def test_unsandboxed_resume_after_quota_pause_is_blocked_then_uses_another_profile(self):
+        codex = self.routing_project(allow=["agy"])
+        self.configure(exhausted_isolated=True)
+        task = self.run_pin().task
+        self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
+        before = self.calls()
+        self.configure(exhausted_isolated=False)
+        self.sandbox(False)
+        self.eng.resume_project(self.repo, task_id=task.task_id, force=True)
+        blocked = self.eng.store.get_task(task.task_id)
+        self.assertEqual(blocked.status, TaskStatus.BLOCKED)
+        self.assertIn(_REFUSAL, blocked.error_message)
+        self.assertEqual(self.eng.resume_project(self.repo, triggered_by_auto=True), [])
+        self.eng.update_project_config(self.repo, allowed_providers=["agy", "codex"])
+        resumed, = self.eng.resume_project(self.repo, task_id=task.task_id, force=True)
+        self.assertEqual(resumed.task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(len(codex.calls), 1)
+        self.assertEqual(self.calls(), before)
+
+    def test_unsandboxed_resume_records_director_refusal_with_unassigned_worker(self):
+        self.routing_project(allow=["agy"])
+        bucket = self.config["usage"]["groups"][0]["buckets"][1]
+        bucket.update(remaining_fraction=0, reset_time="2020-01-01T00:00:00Z")
+        self.configure()
+        task = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", subtasks=[SubtaskSpec("Review")],
+        ).task
+        self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
+        self.assertEqual(task.assigned_provider, "agy")
+        before = self.calls()
+        bucket.update(remaining_fraction=0.8)
+        self.configure()
+        self.sandbox(False)
+        self.eng.resume_project(self.repo, task_id=task.task_id, force=True)
+        blocked = self.eng.store.get_task(task.task_id)
+        self.assertEqual(blocked.status, TaskStatus.BLOCKED)
+        self.assertEqual(blocked.error_message, _REFUSAL)
+        self.assertEqual(self.eng.resume_project(self.repo, triggered_by_auto=True), [])
+        self.assertEqual(self.calls(), before)
+
+    def test_refused_director_resumes_with_unassigned_worker_and_missing_alternative(self):
+        self.routing_project(allow=["agy"])
+        bucket = self.config["usage"]["groups"][0]["buckets"][1]
+        bucket.update(remaining_fraction=0, reset_time="2020-01-01T00:00:00Z")
+        self.configure()
+        task = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", subtasks=[SubtaskSpec("Review")],
+        ).task
+        self.assertEqual((task.status, task.assigned_provider), (TaskStatus.PAUSED_QUOTA, "agy"))
+        self.eng.registry.register(FakeAdapter("missing", installed=False))
+        self.eng.update_project_config(self.repo, allowed_providers=["agy", "missing"])
+        bucket.update(remaining_fraction=0.8)
+        self.configure()
+        self.sandbox(False)
+        outcomes = self.eng.resume_project(self.repo, task_id=task.task_id, force=True)
+        blocked = self.eng.store.get_task(task.task_id)
+        self.assertEqual((blocked.status, blocked.error_message), (TaskStatus.BLOCKED, _REFUSAL))
+        self.assertEqual([outcome.needs_human_action for outcome in outcomes], [_REFUSAL])
+        self.assertEqual(self.eng.resume_project(self.repo, triggered_by_auto=True), [])
+        self.assertEqual(self.turns(), [])
+
+        self.sandbox(True)
+        resumed, = self.eng.resume_project(self.repo, task_id=task.task_id, force=True)
+        self.assertEqual((resumed.task.task_id, resumed.task.status), (task.task_id, TaskStatus.SUCCEEDED))
+        self.assertEqual(resumed.director_provider, "agy")
+        self.assertEqual(resumed.worker_results[0]["status"], "succeeded")
+        self.assertEqual(len(self.turns()), 2)
+
+    def test_unsandboxed_resume_records_refusal_for_required_paused_worker(self):
+        self.configure(exhausted_isolated=True)
+        paused = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", director_provider="claude", subtasks=[SubtaskSpec("Read", "agy")],
+        )
+        self.assertEqual(paused.task.status, TaskStatus.PAUSED_QUOTA)
+        before = self.calls()
+        self.sandbox(False)
+        outcomes = self.eng.resume_project(self.repo, task_id=paused.task.task_id, force=True)
+        self.assertEqual([outcome.task.status for outcome in outcomes], [TaskStatus.BLOCKED])
+        self.assertEqual(outcomes[0].needs_human_action, _REFUSAL)
+        task = self.eng.store.get_task(paused.task.task_id)
+        self.assertEqual(task.error_message, _REFUSAL)
+        self.assertIsNone(task.next_retry_at)
+        events = self.eng.store.list_events(task_id=task.task_id)
+        self.assertEqual(events[0]["payload"]["reason"], _REFUSAL)
+        self.assertEqual(self.eng.resume_project(self.repo, triggered_by_auto=True), [])
+        self.assertEqual(self.eng.store.get_task(task.task_id), task)
+        self.assertEqual(self.eng.store.list_events(task_id=task.task_id), events)
+        self.assertEqual(self.calls(), before)
+
+    def pause_team_before_dependent(self):
+        first = FakeAdapter("first", quota_snapshot=fixtures.quota("first", 80),
+                            script=[FakeScriptStep(returncode=1, stderr="429 quota exceeded")])
+        self.eng.registry.register(first)
+        self.eng.registry.register(FakeAdapter("lead", quota_snapshot=fixtures.quota("lead", 100)))
+        self.eng.update_project_config(self.repo, allowed_providers=["lead", "first", "agy"])
+        paused = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", director_provider="lead", subtasks=[
+                SubtaskSpec("Collect", "first", subtask_id="collect"),
+                SubtaskSpec("Review", "agy", depends_on=("collect",)),
+            ],
+        )
+        self.assertEqual(paused.task.status, TaskStatus.PAUSED_QUOTA)
+        self.assertEqual([row["status"] for row in paused.worker_results], ["paused_quota", "blocked"])
+        self.assertEqual(len(first.calls), 1)
+        self.assertEqual(self.turns(), [])
+        first.set_quota_snapshot(fixtures.quota("first", 90))
+        return paused.task.task_id, first
+
+    def test_unsandboxed_resume_records_refusal_before_dependency_finishes(self):
+        task_id, first = self.pause_team_before_dependent()
+        before = self.calls()
+        self.sandbox(False)
+        outcomes = self.eng.resume_project(self.repo, task_id=task_id, force=True)
+        task = self.eng.store.get_task(task_id)
+        self.assertEqual(task.status, TaskStatus.BLOCKED)
+        self.assertEqual(task.error_message, _REFUSAL)
+        self.assertIsNone(task.next_retry_at)
+        self.assertEqual([outcome.needs_human_action for outcome in outcomes], [_REFUSAL])
+        events = self.eng.store.list_events(task_id=task_id)
+        self.assertEqual(events[0]["payload"]["reason"], _REFUSAL)
+        self.assertEqual(self.eng.resume_project(self.repo, triggered_by_auto=True), [])
+        self.assertEqual(self.eng.store.get_task(task_id), task)
+        self.assertEqual(self.eng.store.list_events(task_id=task_id), events)
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(len(first.calls), 1)
+
+    def test_refused_dependent_resumes_without_repeating_completed_worker(self):
+        done = FakeAdapter("done", quota_snapshot=fixtures.quota("done", 70))
+        collect = FakeAdapter("collect", quota_snapshot=fixtures.quota("collect", 0))
+        self.eng.registry.register(done)
+        self.eng.registry.register(collect)
+        self.eng.registry.register(FakeAdapter("lead", quota_snapshot=fixtures.quota("lead", 100)))
+        self.eng.update_project_config(self.repo, allowed_providers=["lead", "done", "collect", "agy"])
+        paused = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", director_provider="lead", subtasks=[
+                SubtaskSpec("Prepare", "done", subtask_id="prepare"),
+                SubtaskSpec("Collect", "collect", subtask_id="collect", depends_on=("prepare",)),
+                SubtaskSpec("Review", "agy", depends_on=("collect",)),
+            ],
+        )
+        task_id = paused.task.task_id
+        self.assertEqual(paused.task.status, TaskStatus.PAUSED_QUOTA)
+        self.assertEqual([row["status"] for row in paused.worker_results], ["succeeded", "paused_quota", "blocked"])
+        collect.set_quota_snapshot(fixtures.quota("collect", 90))
+        self.sandbox(False)
+        blocked, = self.eng.resume_project(self.repo, task_id=task_id, force=True)
+        self.assertEqual((blocked.task.status, blocked.needs_human_action), (TaskStatus.BLOCKED, _REFUSAL))
+        self.assertEqual((len(done.calls), len(collect.calls), len(self.turns())), (1, 0, 0))
+
+        self.sandbox(True)
+        resumed, = self.eng.resume_project(self.repo, task_id=task_id, force=True)
+        self.assertEqual((resumed.task.task_id, resumed.task.status), (task_id, TaskStatus.SUCCEEDED))
+        self.assertEqual(resumed.worker_results[0]["task_id"], paused.worker_results[0]["task_id"])
+        self.assertTrue(resumed.worker_results[0]["reused_cached"])
+        self.assertEqual((len(done.calls), len(collect.calls), len(self.turns())), (1, 1, 1))
+
+    def test_worker_refusal_preserves_leased_and_canceled_tasks(self):
+        task_id, _ = self.pause_team_before_dependent()
+        store = self.eng.store
+        task = store.get_task(task_id)
+        session = store.create_director_session(task.project_id, "lead", Mode.TEAM)
+        for state in ("leased", "cancel_requested", "canceled"):
+            with self.subTest(state=state):
+                if state == "cancel_requested":
+                    store.release_session(session.session_id)
+                    task = store.request_task_cancel(task_id)
+                elif state == "canceled":
+                    task = store.finalize_task_cancel(task_id)
+                events = store.list_events(task_id=task_id)
+                self.assertIsNone(store.quarantine_legacy_team(task_id, task.project_id, reason=_REFUSAL, block=True))
+                self.assertEqual(store.get_task(task_id), task)
+                self.assertEqual(store.list_events(task_id=task_id), events)
+
+    def test_sandboxed_resume_retries_prerequisite_then_runs_dependent(self):
+        task_id, first = self.pause_team_before_dependent()
+        resumed, = self.eng.resume_project(self.repo, task_id=task_id, force=True)
+        self.assertEqual(resumed.task.task_id, task_id)
+        self.assertEqual(resumed.task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual([row["status"] for row in resumed.worker_results], ["succeeded", "succeeded"])
+        self.assertEqual(len(first.calls), 2)
+        self.assertEqual(len(self.turns()), 1)
+
+    def test_unsandboxed_launch_rechecks_configuration(self):
+        for owner, method in ((self.eng, "_safe_execute_adapter"), (self.eng.store, "authorize_attempt_launch")):
+            with self.subTest(method=method):
+                self.sandbox(True)
+                execute = getattr(owner, method)
+
+                def switch_off(*args, **kwargs):
+                    save_global_config(self.eng.paths, replace(self.eng.config, os_readonly_sandbox=False))
+                    return execute(*args, **kwargs)
+
+                with patch.object(owner, method, switch_off):
+                    outcome = self.run_pin()
+                self.assertEqual(outcome.task.status, TaskStatus.BLOCKED)
+                self.assertEqual(outcome.task.error_message, _REFUSAL)
+                self.assertEqual(self.turns(), [])
+
     def test_pin_read_only_argv_environment_and_probe_order(self):
         result = self.run_pin(mode=Mode.SOLO, timeout_seconds=60, model="gemini-4-neon")
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
+        self.verify.assert_called()
         self.assertEqual(result.final_output.strip(), "OKSOKO_AGY_OK")
         call, = self.turns()
         self.assertEqual(call["argv"][:-1], [
@@ -165,7 +487,13 @@ class AgyManagedTests(unittest.TestCase):
         self.assertTrue(call["argv"][-1].endswith("User Goal:\nfixture"))
         self.assertEqual(self.eng.store.get_task(result.task.task_id).description, "fixture")
         self.assertTrue(Path(call["cwd"]).is_relative_to(self.eng.paths.worktrees_dir))
-        self.assertFalse(Path(call["cwd"]).exists())
+        self.assertEqual(result.kept_checkout, call["cwd"])
+        self.assertTrue(Path(result.kept_checkout).is_dir())
+        branch = f"oksoko/{result.task.task_id}"
+        self.assertEqual(self.git(self.repo, "branch", "--format=%(refname:short)", "--list", branch).strip(),
+                         branch.encode())
+        registered = self.git(self.repo, "worktree", "list", "--porcelain", "-z").split(b"\0")
+        self.assertIn(f"worktree {result.kept_checkout}".encode(), registered)
         self.assertIsNone(result.task.deliverable_path)
         launch_probes = [row["argv"][-1] for row in self.calls() if row["cwd"] == call["cwd"]][:-1]
         self.assertEqual(launch_probes[:3], ["--version", "-p=/usage", "-p=/credits"])
@@ -186,6 +514,8 @@ class AgyManagedTests(unittest.TestCase):
         worker, = team.worker_results
         self.assertEqual(worker["status"], "succeeded", worker)
         call, = self.turns()
+        self.assertEqual(worker["kept_checkout"], call["cwd"])
+        self.assertTrue(Path(worker["kept_checkout"]).is_dir())
         argv = call["argv"]
         sandbox = argv.index("--sandbox")
         self.assertEqual(argv[sandbox:sandbox + 3], ["--sandbox", "--mode", "plan"])
@@ -217,11 +547,14 @@ class AgyManagedTests(unittest.TestCase):
         self.assertTrue(worker_request.prompt.startswith("Oksoko Role: WORKER"))
 
     def test_pin_and_delegate_write_deliver_verified_patch(self):
+        self.sandbox(False)
         self.configure(write="agy-output.txt")
         outcome = self.run_pin(permission_scope=PermissionScope.WORKSPACE_WRITE)
         self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED, outcome.needs_human_action)
         self.assertTrue(self.eng.inspect_deliverable(self.repo, outcome.task.task_id)["verified"])
         self.assertFalse((self.repo / "agy-output.txt").exists())
+        self.assertEqual(outcome.kept_checkout, outcome.task.worktree_path)
+        self.assertTrue((Path(outcome.kept_checkout) / "agy-output.txt").is_file())
 
         code, team = fixtures.RC5StabilizationTests.cli(
             self, self.eng, "run", "--agent", "claude", "--scope", "workspace_write",
@@ -231,6 +564,7 @@ class AgyManagedTests(unittest.TestCase):
         self.assertEqual(team["status"], "succeeded")
         worker, = team["worker_results"]
         self.assertEqual(worker["provider"], "agy")
+        self.assertTrue((Path(worker["kept_checkout"]) / "agy-output.txt").is_file())
         self.assertTrue(self.eng.inspect_deliverable(self.repo, worker["task_id"])["verified"])
         for turn in self.turns():
             self.assertEqual(turn["argv"][-4:-1], ["--mode", "accept-edits", "--disable-slash-commands"])
@@ -510,6 +844,7 @@ class AgyManagedTests(unittest.TestCase):
         paths = resolve_paths(self.root / "routing")
         set_agy_model(paths, model)
         self.eng = OksokoEngine(paths=paths, registry=AdapterRegistry([codex, self.adapter]))
+        self.sandbox(True)
         self.eng.init_project(self.repo, allowed_providers=allow or ["codex", "agy"],
                               auto_failover=True, auto_resume=True)
         return codex
@@ -559,13 +894,217 @@ class AgyManagedTests(unittest.TestCase):
     def test_agy_quota_failover_to_codex_records_group_hold(self):
         self.routing_project()
         self.configure(turn_error="quota exhausted")
-        result = self.eng.run_managed_task(project_path=self.repo, prompt="fixture")
+        request = {"project_path": self.repo, "prompt": "fixture", "idempotency_key": "cached-failover"}
+        result = self.eng.run_managed_task(**request)
         self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
         self.assertEqual([(f["from"], f["to"]) for f in result.failovers], [("agy", "codex")])
         self.assertIsNone(result.task.worktree_path)
+        self.assertEqual(result.failovers[0]["kept_checkout"], self.turns()[0]["cwd"])
+        self.assertTrue(Path(result.failovers[0]["kept_checkout"]).is_dir())
         observed = self.eng.refresh_quotas(["agy"])["agy"]
         self.assertEqual(observed.availability, Availability.EXHAUSTED)
         self.assertEqual(observed.effective_quota_pool, "agy:default:Gemini Models")
+        self.assertEqual(self.eng.run_managed_task(**request).failovers, result.failovers)
+
+    def test_read_only_failover_to_another_profile_keeps_both_checkouts(self):
+        self.agy_profile(remaining_fraction=0.5)
+        self.eng.update_project_config(self.repo, allowed_providers=["agy", "agy-2"], auto_failover=True)
+        set_cross_account_failover(self.eng.paths, True)
+        self.configure(turn_error="quota exhausted")
+        result = self.run_pin()
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
+        failover, = result.failovers
+        self.assertEqual((failover["from"], failover["to"]), ("agy", "agy-2"))
+        first, second = map(Path, (failover["kept_checkout"], result.kept_checkout))
+        self.assertEqual((first.name, second.name), (result.task.task_id, f"{result.task.task_id}-2"))
+        for path in (first, second):
+            self.assertTrue(path.is_dir())
+            self.assertIn(f"oksoko/{path.name}".encode(), self.git(self.repo, "branch", "--list"))
+
+    def test_read_only_worker_failover_keeps_the_checkout_of_the_first_attempt(self):
+        self.routing_project(allow=["agy", "codex"])
+        self.configure(turn_error="quota exhausted")
+        request = dict(
+            project_path=self.repo, prompt="fixture", director_provider="codex",
+            subtasks=[SubtaskSpec("Inspect fixture", permission_scope=PermissionScope.READ_ONLY)],
+            idempotency_key="cached-worker-failover",
+        )
+        result = self.eng.run_managed_task(**request)
+        self.assertEqual(result.task.status, TaskStatus.SUCCEEDED, result.needs_human_action)
+        worker, = result.worker_results
+        failover, = worker["failovers"]
+        self.assertEqual((failover["from"], failover["to"]), ("agy", "codex"))
+        self.assertIsNone(self.eng.store.get_task(worker["task_id"]).worktree_path)
+        self.assertTrue(Path(failover["kept_checkout"]).is_dir())
+        cached, = self.eng.run_managed_task(**request).worker_results
+        self.assertEqual(cached["failovers"], worker["failovers"])
+
+    def test_cached_delegation_reports_the_first_checkout_after_failover(self):
+        lead = self.routing_project()
+        self.configure(turn_error="quota exhausted")
+        project = self.eng.require_project(self.repo)
+        session = self.eng.store.create_director_session(project.project_id, lead.name, Mode.TEAM)
+        self.addCleanup(self.eng.store.release_session, session.session_id)
+        request = dict(project_path=self.repo, parent_session_id=session.session_id,
+                       parent_fencing_token=session.fencing_token, parent_task_id=None,
+                       spec=SubtaskSpec("Inspect fixture", idempotency_key="cached-delegation"))
+        worker = self.eng.delegate_subtask(**request)
+        self.assertEqual(worker["status"], "succeeded", worker)
+        failover, = worker["failovers"]
+        self.assertTrue(Path(failover["kept_checkout"]).is_dir())
+        cached = self.eng.delegate_subtask(**request)
+        self.assertTrue(cached["reused_cached"])
+        self.assertEqual(cached["failovers"], worker["failovers"])
+
+    def test_shared_metrics_keep_past_attempts_but_probe_only_eligible_profiles(self):
+        outcome = self.eng.run_managed_task(
+            project_path=self.repo, prompt="Read", director_provider="claude", subtasks=[SubtaskSpec("Read", "agy")],
+        )
+        self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+        self.sandbox(False, allowed_providers=["agy", "claude"])
+        work = WorkService(ConversationService(self.eng), start=False)
+        self.addCleanup(work.close)
+        job = work.submit(None, {"text": "Review", "mode": "analysis", "request_id": "metrics"})
+        execution = WorkExecution(work, work._claim())
+        with patch.object(self.eng, "refresh_quotas", return_value={}) as refresh:
+            execution._metrics("team", outcome, {})
+        refresh.assert_called_once_with(["claude"])
+        self.assertCountEqual([row["provider"] for row in work.get(job["id"])["metrics"]], ["agy", "claude"])
+
+    def test_shared_folder_preparation_continues_after_an_interrupted_git_command(self):
+        projects = self.root / "projects"
+        folder = projects / "source"
+        folder.mkdir(parents=True)
+        (folder / "note.txt").write_bytes(b"fixture\n")
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(projects)}))
+        work = WorkService(ConversationService(self.eng), start=False)
+        self.addCleanup(work.close)
+        work.submit(None, {"text": "Summarize", "mode": "auto", "request_id": uuid4().hex, "folder": folder.name})
+        execution = WorkExecution(work, work._claim())
+        for step in ("partial", "init", "add", "empty", "file", "link"):
+            with self.subTest(step=step):
+                stage = execution._workspace(step, include_folder=True)
+                if step == "file":
+                    (stage / ".git").write_bytes(b"incomplete")
+                elif step == "link":
+                    try:
+                        (stage / ".git").symlink_to(stage / "missing", target_is_directory=True)
+                    except OSError as exc:
+                        self.skipTest(str(exc))
+                elif step == "partial":
+                    (stage / ".git").mkdir()
+                    (stage / ".git/config.lock").touch()
+                else:
+                    self.git(stage, "init", "--template=", "--initial-branch=main")
+                    if step == "add":
+                        self.git(stage, "add", "project")
+                    if step == "empty":
+                        self.git(stage, "commit", "--allow-empty", "-m", "Before the copy")
+                    (stage / ".git/index.lock").touch()
+                if step == "link":
+                    with self.assertRaises(FolderError):
+                        execution._workspace(step, [self.adapter.name], include_folder=True)
+                    self.assertTrue((stage / ".git").is_symlink())
+                    self.assertEqual(list(stage.glob(".git-*")), [])
+                    continue
+                execution._workspace(step, [self.adapter.name], include_folder=True)
+                self.assertEqual(self.git(stage, "show", "HEAD:project/note.txt"), b"fixture\n")
+                kept, = stage.glob(".git-*")
+                if step == "file":
+                    self.assertEqual(kept.read_bytes(), b"incomplete")
+                else:
+                    self.assertTrue((kept / ("config.lock" if step == "partial" else "index.lock")).exists())
+                head = self.git(stage, "rev-parse", "HEAD")
+                execution._workspace(step, [self.adapter.name], include_folder=True)
+                self.assertEqual(self.git(stage, "rev-parse", "HEAD"), head)
+
+    def test_failed_private_commit_leaves_the_old_repository_and_lock_alone(self):
+        work = WorkService(ConversationService(self.eng), start=False)
+        self.addCleanup(work.close)
+        work.submit(None, {"text": "Summarize", "mode": "auto", "request_id": uuid4().hex})
+        execution = WorkExecution(work, work._claim())
+        stage = execution._workspace("plan")
+        self.git(stage.parent, "init", "-b", "main")
+        self.git(stage.parent, "commit", "--allow-empty", "-m", "Outer")
+        self.git(stage, "init", "-b", "main")
+        lock = stage / ".git/index.lock"
+        lock.write_bytes(b"unfinished")
+        (stage / "project").mkdir()
+        (stage / "project/note.txt").write_bytes(b"fixture\n")
+
+        def stop_before_commit(command, cwd):
+            if "commit" in command:
+                raise OSError
+            return _run_git(command, cwd)
+
+        with patch.dict(os.environ, {"GIT_DIR": str(stage.parent / ".git")}):
+            with patch("oksoko.work_execution._run_git", stop_before_commit), self.assertRaises(WorkFailed):
+                execution._workspace("plan", [self.adapter.name])
+            self.assertTrue(lock.exists())
+            self.assertEqual(lock.read_bytes(), b"unfinished")
+            self.assertFalse((stage / ".git/index").exists())
+            execution._workspace("plan", [self.adapter.name])
+        self.assertEqual(self.git(stage, "show", "HEAD:project/note.txt"), b"fixture\n")
+        self.assertEqual(self.git(stage.parent, "log", "-1", "--format=%s").strip(), b"Outer")
+
+    def test_shared_checkout_stays_with_the_stage_until_the_job_finishes(self):
+        self.sandbox(True, allowed_providers=["agy"])
+        work = WorkService(ConversationService(self.eng), start=False)
+        self.addCleanup(work.close)
+        self.configure(exhausted_isolated=True)
+        job = work.submit(None, {"text": "Summarize", "mode": "auto", "request_id": uuid4().hex})
+        claim = work._claim()
+        # Seed the private repository directly. A shared job with a selected folder cannot use this profile.
+        stage = WorkExecution(work, claim)._workspace("author")
+        (stage / "project").mkdir()
+        (stage / "project/note.txt").write_bytes(b"fixture\n")
+        seen = []
+        run = self.eng.run_managed_task
+
+        def observe(**request):
+            outcome = run(**request)
+            if outcome.kept_checkout:
+                checkout = Path(outcome.kept_checkout)
+                seen.append((request, checkout, (checkout / "project/note.txt").read_bytes()))
+            return outcome
+
+        with patch.object(self.eng, "run_managed_task", observe):
+            work._run(claim)
+            self.assertEqual(work.get(job["id"])["status"], "paused_quota")
+            (request, first, body), = seen
+            stage = request["project_path"]
+            self.assertTrue(first.is_dir())
+            if os.name != "nt":
+                self.assertEqual(first.parent.stat().st_mode & 0o777, stage.stat().st_mode & 0o777)
+            kept = self.eng.get_status(stage, include_kept_checkouts=True)["kept_checkouts"]
+            self.assertEqual([entry["path"] for entry in kept["checkouts"]], [str(first)])
+            self.configure(exhausted_isolated=False)
+            work.resume(job["id"])
+            work._run(work._claim())
+        self.assertEqual(work.get(job["id"])["status"], "succeeded")
+        self.assertEqual(body, b"fixture\n")
+        self.assertEqual(first.parent, stage.with_name(stage.name + "-checkouts"))
+        self.assertEqual(seen[1][1], first.with_name(first.name + "-2"))
+        remove_folder_copy(self.eng, job["id"], identity=work.private_workspace_identity(job["id"]))
+        self.assertFalse(stage.parent.exists())
+        self.assertEqual(list(self.eng.paths.worktrees_dir.glob("*/*")), [])
+        task = self.eng.store.find_task_by_idempotency_key(request["expected_project_id"], request["idempotency_key"])
+        self.assertTrue(task.worktree_path)
+        self.assertIsNone(self.eng._cached_director_outcome(task).kept_checkout)
+
+    def test_prelaunch_quota_refusal_keeps_the_checkout_and_can_resume(self):
+        self.configure(exhausted_isolated=True)
+        paused = self.run_pin()
+        self.assertEqual(paused.task.status, TaskStatus.PAUSED_QUOTA)
+        self.assertIsNone(paused.task.worktree_path)
+        self.assertEqual(self.turns(), [])
+        old = Path(paused.kept_checkout)
+        self.assertTrue(old.is_dir())
+        self.configure(exhausted_isolated=False)
+        resumed, = self.eng.resume_project(self.repo, task_id=paused.task.task_id, force=True)
+        self.assertEqual(resumed.task.status, TaskStatus.SUCCEEDED, resumed.needs_human_action)
+        self.assertEqual(Path(resumed.kept_checkout), old.with_name(f"{old.name}-2"))
+        self.assertTrue(old.is_dir())
 
     def test_agy_quota_with_possible_result_requires_review(self):
         codex = self.routing_project()
@@ -773,7 +1312,7 @@ class AgyManagedTests(unittest.TestCase):
 
     def test_director_records_launch_gate_context_and_billing_denials(self):
         marker = "/private/launch-settings/FIXTURE_CREDENTIAL"
-        run = self.eng.runner.run
+        run = ProcessRunner.run
         cases = (
             ("launch_verification", "provider_context_changed",
              patch("oksoko.adapters.context.NativeContext.verify", side_effect=ProviderContextError(marker))),
@@ -786,7 +1325,7 @@ class AgyManagedTests(unittest.TestCase):
                     with gate_change:
                         return run(*args, **kwargs)
 
-                with patch.object(self.eng.runner, "run", side_effect=run_with_changed_admission):
+                with patch.object(ProcessRunner, "run", run_with_changed_admission):
                     outcome = self.run_pin()
                 self.assertEqual(outcome.task.status, TaskStatus.BLOCKED)
                 self.assert_prelaunch_attempt(outcome.task.task_id, phase, reason, private_marker=marker)

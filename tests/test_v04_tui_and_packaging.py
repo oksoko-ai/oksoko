@@ -24,6 +24,7 @@ from oksoko.config import resolve_paths
 from oksoko.conversation import ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow, TaskStatus, WorkspaceType
+from oksoko.panel_i18n import english_job
 from oksoko.tui import render_tui_snapshot
 from oksoko.work import WorkService
 
@@ -95,7 +96,7 @@ class TerminalViewerTests(unittest.TestCase):
         reopened_work = WorkService(ConversationService(reopened), start=False)
         self.addCleanup(reopened_work.close)
         expected_jobs = json.loads(self.cli("--json", "work", "list", engine=reopened)[0])["jobs"]
-        self.assertEqual(expected_jobs, reopened_work.list())
+        self.assertEqual(expected_jobs, [english_job(job) for job in reopened_work.list()])
         self.assertEqual([(item["id"], item["status"], item["result"]) for item in expected_jobs], [
             (queued, "queued", None), (finished, "succeeded", "Stored job result"),
         ])
@@ -121,7 +122,7 @@ class TerminalViewerTests(unittest.TestCase):
         self.assertEqual(snapshot["project"], expected_status["project"])
         self.assertEqual(snapshot["lease"], expected_status["lease"])
         self.assertEqual(snapshot["jobs"], expected_jobs)
-        self.assertEqual(snapshot["selected_job"], reopened_work.get(finished))
+        self.assertEqual(snapshot["selected_job"], english_job(reopened_work.get(finished)))
         for actual, expected in zip(snapshot["tasks"], expected_status["tasks"], strict=True):
             del expected["description"]
             self.assertEqual({key: actual[key] for key in expected}, expected)

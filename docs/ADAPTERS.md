@@ -15,7 +15,7 @@ Claude Code, OpenAI Codex, and Antigravity support managed execution subject to 
 | `streaming` | `supported` | `supported` | `unsupported` | `supported` |
 | `structured_json` | `supported` (`--output-format json`) | `supported` (`--json`) | `supported` (`--output-format json`) | `supported` |
 | `session_resume` | `supported` (`--resume`) | `supported` (`exec resume`) | `unsupported` | `supported` |
-| `readonly_sandbox` | `partial` (`--permission-mode plan`) | `supported` (`-s read-only`) | `supported` (plan mode in an isolated worktree) | `supported` |
+| `readonly_sandbox` | `partial` (`--permission-mode plan`) | `supported` (`-s read-only`) | `partial` (plan mode in an isolated worktree, dispatched only with `os_readonly_sandbox`) | `supported` |
 | `workspace_isolation` | `partial` | `supported` | `supported` | `supported` |
 | `mcp_client` | `supported` | `supported` | `partial` (read-only MCP preview) | `unsupported` |
 | `acp_support` | `unsupported` | `unsupported` | `unsupported` | `unsupported` |
@@ -41,7 +41,20 @@ Unsupported capabilities never crash Core; they are enforced during routing and 
 
 Codex uses a nonempty structured terminal error as the primary failure diagnosis. Explicit policy refusal codes on stderr can still stop failover. For a structured failure with an empty reason, stderr supplies the quota, authentication, or network diagnosis.
 
-Claude Code uses `--output-format json` by default. Setting `OKSOKO_CLAUDE_STREAM_JSON_PILOT=1` opts managed runs into `--output-format stream-json --verbose`; a bounded observer extracts the terminal result and records passive `rate_limit_event` observations into the same private status-line snapshot for the matching profile. It does not read OAuth or Keychain data, call usage endpoints, or invent consumption for reset-only events. Mid-turn quota warnings are advisory; a hard threshold crossing is recorded with `stopped: false` and does not terminate the active provider turn.
+Claude Code uses `--output-format json` by default. A council review with declared `Source files:` uses `--output-format stream-json --verbose` to collect read receipts, and records no quota observation from that stream unless the stream pilot is enabled. Setting `OKSOKO_CLAUDE_STREAM_JSON_PILOT=1` opts managed runs into `--output-format stream-json --verbose`; a bounded observer extracts the terminal result and records passive `rate_limit_event` observations into the same private status-line snapshot for the matching profile. It does not read OAuth or Keychain data, call usage endpoints, or invent consumption for reset-only events. Mid-turn quota warnings are advisory; a hard threshold crossing is recorded with `stopped: false` and does not terminate the active provider turn.
+
+### Installed CLI packages
+
+For Codex, Claude Code and Antigravity, Oksoko looks at the files around the CLI executable and stops the launch if one of them changes before the process starts, or if the launcher would now choose another package. For every provider CLI, `oksoko agents inspect NAME --json` describes the installation under `installation`:
+
+| Field | Meaning |
+| --- | --- |
+| `layout` | `single_file`, `npm_package`, `codex_package`, `codex_npm_package` or `unrecognized_package`. An unrecognized package can still run. If its manifest is damaged or lost or names another entry point, it needs the helpers of the known layout. An intact manifest of another layout adds no requirement. |
+| `evidence` | `none`: no verified run since this profile was registered. `current`: this installation completed one. `updated`: the version changed since then. `changed_same_version`: a file changed under the same version. `version_unknown`: a file changed and a version could not be read. Each installation has its own record. One without a record is compared with the one that was recorded last. If the architecture of Node is unknown, for example behind a version manager, and one of several installed Codex platform packages cannot run, Codex starts but leaves no evidence. The same applies if the manifest of the Codex or npm package is not valid, if a Codex package has a layout version that Oksoko does not know, or if a platform package that this Node does not need, or a `node_modules` directory above the launcher, cannot be read. |
+| `proven` | `managed_run`, and `source_read_receipt` after a run whose receipts matched every declared source. Empty unless `evidence` is `current`. |
+| `verified_version`, `verified_at` | Version and time of the record that `evidence` refers to. |
+
+The evidence is information, not a gate. An updated CLI can run at once, and its next verified run renews the evidence. A missing required helper of Codex is different: it stops the launch and names the file. Reinstall or update that CLI to restore it.
 
 ## OpenCode CLI adapter
 

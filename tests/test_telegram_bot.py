@@ -1003,7 +1003,7 @@ class TelegramBotTests(unittest.TestCase):
         self.bot.tick()
         return [button["callback_data"] for button in self.api.buttons()]
 
-    def configure_agy_quota(self):
+    def configure_agy_quota(self, *, sandbox=True):
         self.allowed = ["agy", "agy-2"]
         default = AgyAdapter()
         alternate = AgyAdapter(config_root=self.root / "agy-2", auth_profile="agy-2")
@@ -1011,8 +1011,8 @@ class TelegramBotTests(unittest.TestCase):
         registry.register(alternate, profile=alternate.default_profile())
         project = self.root / "quota-project"
         project.mkdir()
-        engine = OksokoEngine(paths=self.oksoko_paths, registry=registry,
-                              config=GlobalConfig(agy_model="gemini-4-neon-medium"))
+        config = GlobalConfig(agy_model="gemini-4-neon-medium", os_readonly_sandbox=sandbox)
+        engine = OksokoEngine(paths=self.oksoko_paths, registry=registry, config=config)
         engine.init_project(project, allowed_providers=self.allowed)
         observed = datetime.now(timezone.utc).replace(microsecond=0)
         self.now = observed.timestamp()
@@ -1032,10 +1032,14 @@ class TelegramBotTests(unittest.TestCase):
         ):
             self.assertEqual(cli_main(["--project", str(project), "--json", "quota"], engine=engine), 0)
         self.quota = json.loads(stdout.getvalue())
+        stdout = StringIO()
+        with patch.object(AgyAdapter, "native_context", return_value=None), redirect_stdout(stdout):
+            self.assertEqual(cli_main(["--json", "agents", "list"], engine=engine), 0)
+        caps = {entry["provider"]: entry["capabilities"] for entry in json.loads(stdout.getvalue())["adapters"]}
         self.adapters = [{
             "provider": name, "enabled": True, "installed": True, "authenticated": True,
             "healthy": True, "billing_mode": "hybrid", "billing_ack": True,
-            "account_binding": f"binding-{name}", "capabilities": registry.get(name).capabilities().to_dict(),
+            "account_binding": f"binding-{name}", "capabilities": caps[name],
             "profile": registry.get_profile(name).to_dict(),
         } for name in self.allowed]
         pool = self.quota["quotas"]["agy-2"]["quota_pool"]
@@ -1065,6 +1069,15 @@ class TelegramBotTests(unittest.TestCase):
 
     def test_agy_model_group_quota_for_worker(self):
         self.assert_agy_fresh_run(worker_pause=True)
+
+    def test_unsandboxed_agy_alternate_is_available_only_for_the_write_worker(self):
+        self.configure_agy_quota(sandbox=False)
+        self.paused_job(assigned="agy", worker_pause=True)
+        job = self.store.job(1)
+        director = {"role": "director", "assigned": "agy"}
+        worker = self.status_tasks[0]["children"][0]
+        self.assertIsNone(self.bot._alternate_agent(job, director, self.allowed))
+        self.assertEqual(self.bot._alternate_agent(job, worker, self.allowed), ("agy-2", "binding-agy-2"))
 
     def test_agy_quota_refuses_unresolved_stale_exhausted_or_mismatched_snapshots(self):
         pool = self.configure_agy_quota()

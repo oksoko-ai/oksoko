@@ -67,8 +67,8 @@ def _bounded_text(text: str, max_bytes: int, *, secrets: tuple[str, ...] = ()) -
     if len(data) <= max_bytes:
         return data.decode("utf-8")
     marker = OUTPUT_TRUNCATION_MARKER.encode("utf-8")
-    if max_bytes < len(marker):
-        return data[:max_bytes].decode("utf-8", errors="ignore")
+    if max_bytes <= len(marker):
+        return data[:max_bytes].decode("utf-8", errors="ignore") + OUTPUT_TRUNCATION_MARKER
     return data[:max_bytes - len(marker)].decode("utf-8", errors="ignore") + OUTPUT_TRUNCATION_MARKER
 
 

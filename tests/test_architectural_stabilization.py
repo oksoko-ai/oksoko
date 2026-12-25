@@ -51,10 +51,21 @@ class StabilizationTests(unittest.TestCase):
         self.assertEqual((self.repo / "b").read_text(), "manual")
 
     def test_f01_restore_disk_failure_preserves_existing_files(self):
+        from oksoko import git_utils
+
         bundle = self.changed_bundle()
-        with patch("shutil.copyfile", side_effect=OSError(errno.ENOSPC, "fixture")):
-            with self.assertRaises(OSError):
+        write = git_utils._write_durable
+
+        def full_disk(path, data):
+            if path.name == "new-1":
+                self.assertEqual(data, b"worker")
+                raise OSError(errno.ENOSPC, "fixture")
+            write(path, data)
+
+        with patch.object(git_utils, "_write_durable", full_disk):
+            with self.assertRaises(OSError) as caught:
                 restore_deliverable(bundle, self.repo)
+        self.assertEqual(caught.exception.errno, errno.ENOSPC)
         self.assertEqual([(self.repo / name).read_text() for name in ("a", "b")], ["base", "base"])
 
     def test_f02_terminal_result_required_for_each_builtin(self):
@@ -198,10 +209,10 @@ class StabilizationTests(unittest.TestCase):
         bundle = self.changed_bundle()
         move = git_utils._restore_move
 
-        def fail_second_publish(root, source, target):
+        def fail_second_publish(root, source, target, *directories):
             if source.name == "new-1" and target.name == "b":
                 raise OSError(errno.ENOSPC, "fixture")
-            move(root, source, target)
+            move(root, source, target, *directories)
 
         with patch.object(git_utils, "_restore_move", side_effect=fail_second_publish):
             with self.assertRaises(OSError):
@@ -217,8 +228,8 @@ import os, sys
 from pathlib import Path
 from oksoko import git_utils
 move = git_utils._restore_move
-def interrupted(root, source, target):
-    move(root, source, target)
+def interrupted(root, source, target, *directories):
+    move(root, source, target, *directories)
     if source.name == 'new-0':
         os._exit(73)
 git_utils._restore_move = interrupted
@@ -327,10 +338,10 @@ git_utils.restore_deliverable(Path(sys.argv[1]), Path(sys.argv[2]))
 
         edited = self.repo.resolve() / "b"
 
-        def edit_before_move(root, source, target):
+        def edit_before_move(root, source, target, *directories):
             if source == edited and target.name == "old-1":
                 source.write_text("manual during publish")
-            move(root, source, target)
+            move(root, source, target, *directories)
 
         with patch.object(git_utils, "_restore_move", side_effect=edit_before_move):
             with self.assertRaises(GitError):

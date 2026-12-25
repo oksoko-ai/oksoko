@@ -9,7 +9,7 @@ from subprocess import TimeoutExpired
 from typing import Any
 
 from oksoko.adapters.context import ProviderContextError, inspect_provider_project_paths
-from oksoko.git_utils import GitError, inspect_git
+from oksoko.git_utils import GitError, existing_checkout, inspect_git
 from oksoko.models import ProjectRecord, TaskStatus, parse_iso
 from oksoko.security import redact_data
 from oksoko.store import StateStore
@@ -90,11 +90,9 @@ def inspect_project(
             findings.append({"kind": "needs_review", "task_id": task_id})
         if task["status"] == TaskStatus.BLOCKED.value:
             findings.append({"kind": "blocked", "task_id": task_id})
-        if (task["worktree_path"] and task["status"] not in (TaskStatus.LEASED.value, TaskStatus.RUNNING.value)
-                and Path(task["worktree_path"]).is_dir()):
-            findings.append({
-                "kind": "retained_worktree", "task_id": task_id, "path": task["worktree_path"],
-            })
+        if task["status"] not in (TaskStatus.LEASED.value, TaskStatus.RUNNING.value):
+            if path := existing_checkout(task["worktree_path"]):
+                findings.append({"kind": "retained_worktree", "task_id": task_id, "path": path})
         if task["deliverable_path"] and not task["delivery_applied"]:
             findings.append({
                 "kind": "unapplied_deliverable", "task_id": task_id, "path": task["deliverable_path"],

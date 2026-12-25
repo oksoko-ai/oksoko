@@ -4,7 +4,8 @@ import {dateLabel, effortLabel, locale, percentLabel, reasonLabel, t} from "../i
 import {svgIcon} from "../icons.js";
 import {routeParam} from "../router.js";
 import {activeProjectSubmissions, chatQuery, isActive, markProjectSubmission, projectSubmissionUnconfirmed,
-  projectSubmissionWasRefused, requestId, saveChatLocation, savePendingMessages, saveChatReceipts, store} from "../store.js";
+  projectSubmissionWasRefused, requestId, saveChatLocation, savePendingMessages, saveChatReceipts, settleStartedChats,
+  store} from "../store.js";
 import {agentLabel, supportsAutomaticChat} from "./agents.js";
 import {chooseFolder} from "./projects.js";
 
@@ -39,7 +40,6 @@ const composerLabels = {
 const copy = key => composerLabels[key][locale.lang === "tr" ? 1 : 0];
 const inFlight = new Set();
 const projectJobsLink = (project, id) => "#/jobs?" + new URLSearchParams({project, type: "task", ...(id && {id})});
-const cancelable = new Set(["awaiting_approval", "scheduled", "queued", "running", "paused_quota"]);
 const textExtensions = [".txt", ".md", ".csv", ".json", ".log"];
 const imageTypes = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"};
 const modeLabel = mode => t("workMode_" + mode);
@@ -195,7 +195,8 @@ function attemptFailed(attempt) {
 export function openWorkDetails(ctx, initialJob, showFailure = false) {
   const endpoint = workPath(initialJob.id);
   const version = job => JSON.stringify([
-    job.status, job.updated_at, job.review?.passed, job.share_state, canApprove(job), missedSchedule(job), job.error_detail,
+    job.status, job.updated_at, job.cancelable, job.review?.passed, job.share_state,
+    canApprove(job), missedSchedule(job), job.error_detail, job.private_copy, job.older_copies,
   ]);
   let latest = version(initialJob);
   let busy = false;
@@ -210,11 +211,13 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
     function action(label, route, body = {}, done = load) {
       const control = button(t(label), () => {
         if (busy || loading) return;
+        const deleteCopy = route === "/cancel" && Boolean(job.deletes_folder_copy || job.private_copy);
+        if (deleteCopy && job.deletes_folder_copy && !window.confirm(t("workCancelCopyConfirm"))) return;
         busy = true;
         controls.inert = preview.inert = true;
         void run(control, error, async () => {
           try {
-            const data = await post(endpoint + route, body);
+            const data = await post(endpoint + route, deleteCopy ? {delete_copy: true} : body);
             if (dialog.open) await done(data);
           } catch (problem) {
             if (dialog.open) await load();
@@ -241,7 +244,8 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
     }
     const verdict = job.review?.passed;
     controls.append(...[
-      cancelable.has(job.status) && action("cancel", "/cancel"),
+      job.cancelable && action(job.deletes_folder_copy ? "workCancelCopy" : job.private_copy ? "int_remove" : "cancel",
+        "/cancel"),
       job.status === "paused_quota" && action("resume", "/resume"),
       canApprove(job) && action("workApproveSchedule", "/approve", {digest: job.approval.digest}),
       job.status === "succeeded" && job.review?.digest && verdict == null
@@ -265,6 +269,9 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
         job.candidate_count && " · " + t("workCandidateCount", {count: job.candidate_count})),
       workSchedule(job),
       job.folder && h("p", {class: "wrap"}, t("context"), " · ", job.folder),
+      job.private_copy && h("p", {class: "wrap"},
+        t(job.deletes_folder_copy && job.folder ? "workCopyKept" : "workCopyRetry"), " · ", job.private_copy),
+      job.older_copies?.map(path => h("p", {class: "wrap"}, t("workCopyOlder"), " · ", path)),
       job.attachment && h("p", {class: "wrap"}, t("workAttachment"), " · ", job.attachment.name),
       h("details", null, h("summary", null, t("assignment")), h("p", {class: "wrap"}, job.text)),
       job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", {class: "wrap"},
@@ -626,6 +633,7 @@ export function mountChat(ctx) {
     if (read === threadRead && !inFlight.has(draftKey())) {
       if (chatResult.status === "fulfilled") {
         chat = chatResult.value?.chat ?? null;
+        if (chat?.messages?.length) settleStartedChats([id]);
         showError(threadError, null);
       } else if (chatResult.reason.name !== "AbortError") {
         showError(threadError, chatResult.reason);
@@ -701,6 +709,12 @@ export function mountChat(ctx) {
     }
   }
 
+  // An expired session returns to an empty composer. If the same first message is sent again,
+  // continue the chat it already created so the server can recognize the request.
+  // settleStartedChats() ends that.
+  const interruptedChats = (scope) => Array.from(store.chatReceipts).filter(([id, receipt]) => receipt?.startsChat
+    && !inFlight.has(id) && JSON.stringify(receipt.scope) === JSON.stringify(scope));
+
   async function sendChat() {
     const text = editor.value.trim();
     const source = sourceContext();
@@ -713,13 +727,26 @@ export function mountChat(ctx) {
     sending = {text, visible: source.visible};
     render();
     let id = source.id;
+    let newId;
     let request;
     try {
+      const digest = await requestFingerprint(text);
+      if (ctx.sessionSignal.aborted) return;
       if (!id) {
-        const created = (await post("/api/chats", source.scope)).chat;
+        // Save the ID first. If the reply is lost, sending the message again repeats the same request:
+        // it returns that chat, or creates it if the first request never arrived.
+        newId = interruptedChats(source.scope).find(([, receipt]) => receipt.digest === digest)?.[0];
+        if (!newId) {
+          newId = requestId();
+          store.chatReceipts.set(newId, {request_id: requestId(), digest, scope: source.scope, startsChat: true});
+          saveChatReceipts();
+        }
+        const created = (await post("/api/chats", {...source.scope, chat_id: newId})).chat;
         id = created.id;
         inFlight.add(id);
         if (ctx.sessionSignal.aborted) return;
+        // The first message of this chat arrived, also if another view is open now.
+        if (created.messages?.length) settleStartedChats([id]);
         store.drafts.set(id, source.visible() ? editor.value : text);
         if (source.visible()) {
           store.drafts.delete(source.key);
@@ -730,15 +757,14 @@ export function mountChat(ctx) {
         }
       }
       const saved = pendingMessages.get(id);
-      const digest = await requestFingerprint(text);
-      if (ctx.sessionSignal.aborted) return;
       const receipt = store.chatReceipts.get(id);
       const receiptMatches = receipt?.digest === digest && JSON.stringify(receipt.scope) === JSON.stringify(source.scope);
       request = saved?.text === text && !saved.failed ? saved
         : receiptMatches ? {text, request_id: receipt.request_id} : {text, request_id: requestId()};
       pendingMessages.set(id, request);
       savePendingMessages();
-      store.chatReceipts.set(id, {request_id: request.request_id, digest, scope: source.scope});
+      const startsChat = receiptMatches && receipt.startsChat;
+      store.chatReceipts.set(id, {request_id: request.request_id, digest, scope: source.scope, ...(startsChat && {startsChat})});
       saveChatReceipts();
       const response = await post(chatPath(id) + "/messages", {text: request.text, request_id: request.request_id, ...source.scope});
       if (source.visible()) threadRead++;
@@ -757,6 +783,10 @@ export function mountChat(ctx) {
         editor.value = store.drafts.get(id) || "";
       }
     } catch (problem) {
+      if (!id && newId && problem.status !== 401 && projectSubmissionWasRefused(problem)) {
+        store.chatReceipts.delete(newId);
+        saveChatReceipts();
+      }
       const setupBlocked = Object.hasOwn(chatAvailabilityErrors, problem.code);
       const retryAllowed = problem.retryable && (!problem.code || problem.code === "chat_attempt_failed" || setupBlocked);
       if (retryAllowed && request && store.chatReceipts.get(id)?.request_id === request.request_id) {
@@ -791,12 +821,21 @@ export function mountChat(ctx) {
     const request = saved?.digest === digest ? saved : {digest, request_id: requestId()};
     store.chatReceipts.set(key, request);
     saveChatReceipts();
-    const {job} = await post(source.id ? chatPath(source.id) + "/work" : "/api/work",
-      {...body, request_id: request.request_id, ...source.scope});
-    if (store.chatReceipts.get(key) === request) {
+    const settle = () => {
+      if (store.chatReceipts.get(key) !== request) return;
       store.chatReceipts.delete(key);
       saveChatReceipts();
+    };
+    let job;
+    try {
+      ({job} = await post(source.id ? chatPath(source.id) + "/work" : "/api/work",
+        {...body, request_id: request.request_id, ...source.scope}));
+    } catch (problem) {
+      // Reusing the ID of a refused request would repeat the same refusal. Keep it when the session expired.
+      if (problem.status !== 401 && projectSubmissionWasRefused(problem)) settle();
+      throw problem;
     }
+    settle();
     if (ctx.sessionSignal.aborted) return;
     clearDraft(source, body.text);
     if (source.visible()) {

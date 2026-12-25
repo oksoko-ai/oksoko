@@ -17,6 +17,8 @@ from oksoko.adapters.base import (
     AdapterDiscovery,
     AdapterManifest,
     BaseAdapter,
+    SOURCE_RECEIPT_REFUSED,
+    SourceReceiptVersionError,
 )
 from oksoko.adapters.aider import AiderAdapter
 from oksoko.adapters.claude import ClaudeAdapter
@@ -25,7 +27,10 @@ from oksoko.adapters.context import (
     ProviderContextError, ProviderSettingsOverrideError, capture_profile_install_fingerprint,
     verify_profile_install_fingerprint,
 )
-from oksoko.adapters.install_fingerprint import InstallCompatibilityCache
+from oksoko.adapters.install_fingerprint import (
+    InstallCompatibilityCache, InstallIdentity, install_identity, install_kind,
+)
+from oksoko.adapters.install_layout import describe_install
 from oksoko.adapters.deepseek import DeepSeekAdapter
 from oksoko.adapters.fake import FakeAdapter
 from oksoko.adapters.gemini_api import GeminiAPIAdapter
@@ -102,6 +107,7 @@ class AdapterRegistry:
         self._operator_disabled: Callable[[], set[str]] = set
         self._opencode_binary: str | None = None
         self._install_compatibility_cache = InstallCompatibilityCache()
+        self._observed_versions: dict[str, tuple[InstallIdentity, str | None]] = {}
         self._expected_state_roots: Callable[[], tuple[Path, Path, Path] | None] = lambda: None
         for adapter in adapters or []:
             self.register(adapter, opt_in_approved=opt_in_approved)
@@ -223,6 +229,7 @@ class AdapterRegistry:
         existed = name in self._adapters
         self._adapters.pop(name, None)
         self._profiles.pop(name, None)
+        self._observed_versions.pop(name, None)
         self._manifests.pop(name, None)
         self._disabled.discard(name)
         return existed
@@ -472,6 +479,7 @@ class AdapterRegistry:
         # (or any other error) is still reported.
         for attempt in (1, 2):
             try:
+                identity = self._identity_or_none(name)
                 state_roots = self._expected_state_roots()
                 if adapter.uses_native_context:
                     disc = adapter.discover_for(
@@ -482,28 +490,24 @@ class AdapterRegistry:
                 else:
                     disc = adapter.discover_for(cwd) if cwd is not None else adapter.discover()
                 if adapter.uses_native_context and disc.installed and disc.binary_path and prof is not None:
-                    helpers: tuple[Path, ...] = ()
-                    if type(adapter) is CodexAdapter:
-                        binary_path = Path(disc.binary_path)
-                        try:
-                            resolved = binary_path.resolve(strict=True)
-                        except OSError:
-                            resolved = binary_path
-                        package_root = resolved.parent.parent
-                        marker = package_root / "codex-package.json"
-                        if not marker.is_symlink() and marker.is_file():
-                            helpers = tuple(package_root / "bin" / helper for helper in (
-                                "codex-code-mode-host", "codex-exec-server",
-                            ))
+                    try:
+                        entry = Path(disc.binary_path).resolve(strict=True)
+                    except OSError:
+                        entry = Path(disc.binary_path)
+                    helpers = describe_install(adapter.name, entry).required
                     fingerprint = capture_profile_install_fingerprint(
                         getattr(adapter, "provider_name", None) or adapter.name, prof.profile_id, disc.binary_path,
                         declared_version=disc.version, required_helpers=helpers,
                         verified_capabilities=tuple(key for key, value in disc.capabilities.to_dict().items()
                                                     if value == "supported"),
+                        hash_helpers=False,
                     )
                     if self._install_compatibility_cache.get(fingerprint) is None:
                         verify_profile_install_fingerprint(fingerprint)
                         self._install_compatibility_cache.put(fingerprint)
+                # An update during the discovery leaves open from which installation the version was read.
+                if identity is not None and self._identity_or_none(name) == identity:
+                    self._observed_versions[name] = (identity, disc.version)
                 return AdapterDiscovery(
                     provider=name,
                     installed=disc.installed,
@@ -530,11 +534,15 @@ class AdapterRegistry:
                 if context_refused:
                     with suppress(Exception):
                         binary = adapter._find_binary()
+                    version = getattr(exc, "version", None)
+                    if (identity is not None and (version or self.observed_version(name, identity) is None)
+                            and self._identity_or_none(name) == identity):
+                        self._observed_versions[name] = (identity, version)
                 return AdapterDiscovery(
                     provider=name,
                     installed=binary is not None,
                     binary_path=binary,
-                    version=None,
+                    version=getattr(exc, "version", None) if context_refused else None,
                     authenticated=None if binary is not None else False,
                     auth_method=None,
                     capabilities=self.safe_capabilities(name) if binary is not None else AdapterCapabilities(),
@@ -547,6 +555,64 @@ class AdapterRegistry:
                     settings_override_blocked=isinstance(exc, ProviderSettingsOverrideError),
                     settings_override_names=getattr(exc, "settings", ()),
                 )
+
+    def cli_version(self, name: str, *, cwd: Path) -> str | None:
+        """Read the version of a native CLI, and nothing about its account. None means that it is unknown."""
+        adapter = self._adapters.get(name)
+        if adapter is None or not adapter.uses_native_context:
+            return None
+        # The first start of a CLI can create its own settings files, which ends one attempt.
+        for _ in range(2):
+            try:
+                context = adapter.native_context(
+                    cwd, project_root=cwd, expected_state_roots=self._expected_state_roots())
+                return adapter.native_version(context) if context else None
+            except (ProviderContextError, OSError, RuntimeError):
+                continue
+        return None
+
+    def native_context_block(self, name: str, *, cwd: Path) -> str | None:
+        """Return ``missing`` or ``blocked`` if a native CLI cannot start for a local reason. Nothing is started."""
+        adapter = self._adapters.get(name)
+        if adapter is None or not adapter.uses_native_context:
+            return None
+        for _ in range(2):  # Another run of the CLI can write its settings meanwhile.
+            try:
+                context = adapter.native_context(
+                    cwd, project_root=cwd, expected_state_roots=self._expected_state_roots())
+                return None if context is not None else "missing"
+            except ProviderContextError as exc:
+                if "changed before launch" not in str(exc):
+                    break
+        return "blocked"
+
+    def install_identity(self, name: str) -> InstallIdentity | None:
+        """Identify the installed CLI of a profile from file metadata. Nothing is started."""
+        binary = self._installed_binary(name)
+        return install_identity(self._adapters[name].name, name, binary) if binary else None
+
+    def _identity_or_none(self, name: str) -> InstallIdentity | None:
+        """Identify the installation without an error, because only the advisory evidence depends on it."""
+        try:
+            return self.install_identity(name)
+        except Exception:
+            return None
+
+    def install_kind(self, name: str) -> str | None:
+        """Name the layout of the installed CLI, also if its files do not identify it."""
+        binary = self._installed_binary(name)
+        return install_kind(self._adapters[name].name, binary) if binary else None
+
+    def _installed_binary(self, name: str) -> str | None:
+        adapter = self._adapters.get(name)
+        if adapter is None or not adapter.binary_name or self.is_registered_process_plugin(name):
+            return None
+        return adapter._find_binary()
+
+    def observed_version(self, name: str, identity: InstallIdentity) -> tuple[str | None] | None:
+        """Return the version discovery already read from this installation, or None if it read none."""
+        seen = self._observed_versions.get(name)
+        return (seen[1],) if seen is not None and seen[0] == identity else None
 
     def bind_quota_observation(self, name: str, snap: QuotaSnapshot) -> QuotaSnapshot:
         profile = self._profiles.get(name)
@@ -602,6 +668,12 @@ class AdapterRegistry:
             else:
                 snap = adapter.probe_quota()
             return self.bind_quota_observation(name, snap)
+        except SourceReceiptVersionError as exc:
+            # The account was not asked, so nothing is known about its quota.
+            return QuotaSnapshot(
+                provider=name, availability=Availability.OFFLINE, observed_at=utc_now_iso(), source=SOURCE_RECEIPT_REFUSED,
+                confidence="high", quota_pool=pool, quota_model=QuotaModelType.UNKNOWN, error_message=str(exc),
+            )
         except Exception as exc:
             # A settings refusal keeps the fault source and offline availability so admission stays
             # refused and the next working probe replaces it; only the report names the refusal.

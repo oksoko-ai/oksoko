@@ -15,7 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_v055_windows_recovery_and_wal as recovery
-from oksoko import _windows, context_bundle, interactive_update, memory, telegram_bot, update_install, windows_install
+from oksoko import (
+    _windows, context_bundle, interactive_update, memory, telegram_bot, update_install, windows_install, windows_services,
+)
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES
 from oksoko.platform import LinuxPlatformAdapter, PlatformUnsupportedError, UnsafePathError, WindowsPlatform
 from oksoko.security import SecurityError
@@ -224,6 +226,7 @@ class CustomWindowsInstallTests(unittest.TestCase):
         self.wrapper = self.custom / "bin" / "oksoko.cmd"
         self.enterContext(patch.dict(os.environ, {"LOCALAPPDATA": str(self.root / "Local")}, clear=True))
         self.find = self.enterContext(patch.object(windows_install, "find_executable_on_path", return_value=None))
+        self.tasks = self.enterContext(patch.object(windows_services, "service_status", return_value="missing"))
 
     def test_uninstall_forwards_install_dir_for_all_actions(self):
         script = (ROOT / "scripts" / "uninstall.ps1").read_text(encoding="utf-8")
@@ -264,6 +267,26 @@ class CustomWindowsInstallTests(unittest.TestCase):
         self.assertEqual(installation.wrapper, self.wrapper)
         self.assertEqual(installation.home, self.custom)
         self.assertEqual(update_install._storage(installation, create=False), self.custom / "updates")
+
+    def test_updater_refuses_a_source_that_a_scheduled_task_runs(self):
+        error = windows_services.WindowsServiceError
+        cases = {
+            "panel": lambda service: "ready" if service == "panel" else "missing",
+            "bot": lambda service: "disabled" if service == "bot" else "missing",
+            "a task of another definition": error("Refusing to manage an unverified OksokoPanel task."),
+            "no answer": error("Could not execute schtasks.exe /Query."),
+        }
+        for name, effect in cases.items():
+            for bootstrap in (False, True):
+                with (
+                    self.subTest(name, bootstrap=bootstrap),
+                    patch.object(sys, "argv", [str(self.wrapper), "update", "apply"]),
+                    patch.object(windows_install, "read_wrapper", return_value=(b"wrapper", self.root.stat())),
+                    patch.object(windows_install, "wrapper_paths", return_value=(Path(sys.executable), ROOT / "src")),
+                    patch.object(windows_services, "service_status", side_effect=effect),
+                    self.assertRaisesRegex(update_install.UpdateError, "uninstall.ps1 -RemoveServices"),
+                ):
+                    update_install._windows_installation(bootstrap=bootstrap)
 
     def test_bootstrap_can_find_an_explicit_custom_root_but_direct_apply_requires_a_wrapper(self):
         with (

@@ -135,7 +135,7 @@ class ConnectorContractChecks:
 # Offline compatibility verifier
 # ---------------------------------------------------------------------------
 
-_PROBE_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+_PROBE_SECRET = "ghp_" + "A1b2C3d4E5f6" * 3
 _SCOPE = ("verifier-workspace", "verifier-project")
 
 

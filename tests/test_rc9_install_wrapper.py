@@ -3,6 +3,7 @@
 import os
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import unittest
@@ -40,6 +41,93 @@ class PythonDiscoveryTests(unittest.TestCase):
     def run_installer(self):
         return subprocess.run([self.bash, str(self.installer)], env=self.env,
                               capture_output=True, text=True, timeout=10)
+
+    def test_new_directories_are_closed_to_the_group_under_a_shared_umask(self):
+        (self.first_bin / "python3").symlink_to(self.python)
+        self.env["PATH"] = os.pathsep.join((str(self.first_bin), os.defpath))
+        result = subprocess.run([self.bash, "-c", 'umask 0002 && exec "$0" "$1"', self.bash, str(self.installer)],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Warning:", result.stderr)
+        local = self.wrapper.parent.parent
+        for directory in (local / "bin", local, *([] if sys.platform == "darwin" else [local / "share"])):
+            with self.subTest(directory=directory.name):
+                self.assertEqual(directory.stat().st_mode & 0o022, 0)
+        # An existing one belongs to the owner's setup. It is named, not changed.
+        self.wrapper.parent.chmod(0o775)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Run: chmod go-w ~/.local/bin", result.stderr)
+        self.assertEqual(self.wrapper.parent.stat().st_mode & 0o777, 0o775)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses Linux ACLs")
+    def test_new_directories_are_closed_under_a_shared_default_acl(self):
+        home = Path(self.env["HOME"])
+        entries = ((1, 7), (4, 7), (0x20, 7))  # The owner, the group and all others may write.
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, bits, 0xFFFFFFFF) for tag, bits in entries)
+        try:
+            os.setxattr(home, "system.posix_acl_default", acl)
+        except OSError as exc:
+            self.skipTest(f"no ACL support: {exc}")
+        (home / "probe").mkdir()
+        self.assertEqual((home / "probe").stat().st_mode & 0o022, 0o022)
+        (self.first_bin / "python3").symlink_to(self.python)
+        self.env["PATH"] = os.pathsep.join((str(self.first_bin), os.defpath))
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        local = home / ".local"
+        for directory in (local, local / "bin", local / "share", local / "state", home / ".config"):
+            with self.subTest(directory=directory.name):
+                self.assertEqual(directory.stat().st_mode & 0o022, 0)
+
+    def test_a_program_put_at_the_wrapper_path_during_the_installation_is_kept(self):
+        (self.first_bin / "python3").symlink_to(self.python)
+        self.env["PATH"] = os.pathsep.join((str(self.first_bin), os.defpath))
+        trigger, folder = self.first_bin.parent / "trigger", self.first_bin.parent / "folder"
+        other = "#!/bin/sh\necho other program\n"
+        # The installer sets the mode of the new wrapper right before it publishes it.
+        chmod = self.first_bin / "chmod"
+        chmod.write_text(f'#!/bin/sh\n{shlex.quote(shutil.which("chmod"))} "$@" || exit\n'
+                         f'if [ -e {shlex.quote(str(trigger))} ]; then rm -f {shlex.quote(str(trigger))}; '
+                         f'printf %s {shlex.quote(other)} >{shlex.quote(str(self.wrapper))}; fi\n'
+                         f'if [ -e {shlex.quote(str(folder))} ]; then rm -f {shlex.quote(str(folder))}; '
+                         f'rm -f {shlex.quote(str(self.wrapper))}; mkdir {shlex.quote(str(self.wrapper))}; fi\n')
+        os.chmod(chmod, 0o755)
+        # A copy whose system knows no rename that replaces nothing.
+        unsupported = self.first_bin.parent / "unsupported"
+        for name in ("src", "scripts"):
+            shutil.copytree(self.installer.parents[1] / name, unsupported / name,
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        with (unsupported / "src/oksoko/git_utils.py").open("a", encoding="utf-8") as module:
+            module.write("\n\ndef _restore_move(*_args, **_kwargs):\n"
+                         "    raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))\n")
+
+        def install(installer, *, intruder):
+            if intruder:
+                intruder.touch()
+            result = subprocess.run([self.bash, str(installer)], env=self.env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual([path.name for path in self.wrapper.parent.iterdir() if path != self.wrapper], [])
+            return result
+
+        for installer in (self.installer, unsupported / "scripts/install.sh"):
+            for earlier in (False, True):  # Without a wrapper at the start, and with one of an earlier installation.
+                for intruder in (trigger, folder):
+                    with self.subTest(installer=installer.parents[1].name, earlier=earlier, intruder=intruder.name):
+                        if earlier:
+                            result = install(installer, intruder=None)
+                            self.assertEqual(result.returncode, 0, result.stderr)
+                            self.assertEqual(self.wrapper.read_text().splitlines()[1], "# OKSOKO-MANAGED-WRAPPER")
+                            self.assertEqual(self.wrapper.stat().st_nlink, 1)
+                        result = install(installer, intruder=intruder)
+                        self.assertEqual(result.returncode, 1, result.stdout)
+                        self.assertIn("Refusing to overwrite", result.stderr)
+                        if intruder == folder:
+                            self.assertEqual(list(self.wrapper.iterdir()), [])  # Nothing went into it.
+                            self.wrapper.rmdir()
+                        else:
+                            self.assertEqual(self.wrapper.read_text(), other)
+                            self.wrapper.unlink()
 
     def test_skips_outdated_python_for_supported_path_candidates(self):
         self.add_outdated_python()

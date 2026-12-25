@@ -37,14 +37,14 @@ class CodexUserMCPContextTests(unittest.TestCase):
             + ", ".join('"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"' for value in args)
             + "]\n", encoding="utf-8")
 
-    def write_wrapper_entry(self, tail):
+    def write_wrapper_entry(self, tail, notes=()):
         from oksoko.adapters import context
         wrapper = self.root / "oksoko"
         interp = str(Path(sys.executable).resolve())
         src = str(context._RUNNING_SOURCE_ROOT)
         import shlex
         lines = [
-            "#!/bin/sh", "# OKSOKO-MANAGED-WRAPPER",
+            "#!/bin/sh", "# OKSOKO-MANAGED-WRAPPER", *notes,
             f"if [ ! -x {shlex.quote(interp)} ]; then",
             "  printf '%s\\n' 'Pinned Python is unavailable. Run install.sh again.' >&2",
             "  exit 127", "fi",
@@ -93,6 +93,18 @@ class CodexUserMCPContextTests(unittest.TestCase):
             with self.subTest(tail=tail):
                 self.write_wrapper_entry(tail)
                 self.assertIsNotNone(self.capture(project=self.project))
+
+    @unittest.skipIf(os.name == "nt", "POSIX shell wrapper")
+    def test_accepts_the_wrapper_of_an_installation_without_a_service_manager(self):
+        tail, prefix = ["mcp-serve", "--multi-project", "--read-only"], "# OKSOKO-DESKTOP-DATA="
+        self.write_wrapper_entry(tail, [prefix + '"/custom/share"'])
+        self.assertIsNotNone(self.capture(project=self.project))
+        for notes in ([prefix + '"relative"'], [prefix + "7"], [prefix + "{"], ["# Another note"], ["touch /tmp/x"],
+                      [prefix + '"/custom/share"'] * 2, [prefix + '"/custom/share"\rtouch /tmp/x']):
+            with self.subTest(notes=notes):
+                self.write_wrapper_entry(tail, notes)
+                with self.assertRaises(ProviderContextError):
+                    self.capture(project=self.project)
 
     def test_app_server_spawn_disables_user_mcp_servers(self):
         with patch("oksoko.adapters.codex.subprocess.Popen", side_effect=OSError("offline")) as popen:

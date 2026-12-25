@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
@@ -169,16 +170,22 @@ class FleetAndComparisonTests(unittest.TestCase):
             "from pathlib import Path; p = Path('solution.txt'); "
             "ok = p.read_text().startswith('alpha'); p.write_text('check output'); raise SystemExit(not ok)",
         ]}]), encoding="utf-8")
-        report = self.cli("deliverables", "compare", "--fleet", "review", "--prompt", "Update the solution.",
-                          "--checks", str(check_path), "--json")
+        with patch("oksoko.core._COMPARISON_CHECKS", True):
+            report = self.cli("deliverables", "compare", "--fleet", "review", "--prompt", "Update the solution.",
+                              "--checks", str(check_path))  # JSON is also the default format here.
         first, second = report["candidates"]
         self.assertTrue(report["approval_required"])
         self.assertEqual(report["base_commit"], self.base)
         self.assertNotEqual(self.git("rev-parse", "HEAD"), self.base)
         self.assertEqual([text for _, text in seen], ["original\n", "original\n"])
         self.assertEqual(len({path for path, _ in seen}), 2)
-        self.assertTrue(all(not path.exists() for path, _ in seen))
-        self.assertEqual(len(self.git("worktree", "list", "--porcelain").splitlines()), 3)
+        # The checkouts of the writers and of the checks stay.
+        kept = {path: (path / "solution.txt").read_text(encoding="utf-8") for path, _ in seen}
+        self.assertEqual(list(kept.values()), ["alpha\nsecond line\n", "beta\n"])
+        checked = [path.with_name(f"{path.name}-checks") for path in kept]
+        self.assertEqual([(path / "solution.txt").read_text(encoding="utf-8") for path in checked], ["check output"] * 2)
+        listed = self.git("worktree", "list", "--porcelain").splitlines()
+        self.assertEqual(sum(line.startswith("worktree ") for line in listed), 5)
         self.assertEqual(self.file.read_text(encoding="utf-8"), "original\n")
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual((self.alpha.calls[0].model, self.alpha.calls[0].effort), ("fake-model", "high"))
@@ -188,6 +195,8 @@ class FleetAndComparisonTests(unittest.TestCase):
             self.assertEqual(result["diff_stats"], {"files_changed": 1, "insertions": insertions,
                                                    "deletions": 1, "binary_files": 0})
             self.assertEqual(result["acceptance"]["passed"], passed)
+            self.assertIn(Path(result["kept_checkout"]), kept)
+            self.assertIn(Path(result["checks_checkout"]), checked)
             self.assertEqual(result["acceptance"]["bound_to"], result["manifest_sha256"])
             self.assertRegex(result["acceptance"]["digest"], "^[0-9a-f]{64}$")
             info = self.engine.inspect_deliverable(self.root, result["task_id"])

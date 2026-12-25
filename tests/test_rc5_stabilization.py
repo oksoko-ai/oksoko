@@ -370,10 +370,10 @@ class RC5StabilizationTests(unittest.TestCase):
         bundle = self.capture(handle)
         move = git_utils._restore_move
 
-        def chmod_before_move(root, source, target):
+        def chmod_before_move(root, source, target, *directories):
             if source == edit and target.name.startswith("old-"):
                 source.chmod(0o600)
-            move(root, source, target)
+            move(root, source, target, *directories)
 
         with patch.object(git_utils, "_restore_move", side_effect=chmod_before_move):
             with self.assertRaisesRegex(GitError, "Restore conflict"):

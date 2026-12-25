@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -278,6 +279,125 @@ class SourceUpdateTests(unittest.TestCase):
             with self.assertRaisesRegex(updates.UpdateError, "wrapper changed"):
                 updates.apply_update(self.paths, "999.0.0", confirm=True)
         self.assertEqual(self.wrapper.read_bytes(), foreign)
+
+    def blocker(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--json", "update", "check"]), 0)
+        return json.loads(output.getvalue())["apply_blocker"]
+
+    def test_directory_open_to_a_group_names_the_command_that_fixes_it(self):
+        (self.home / ".local/share").mkdir(mode=0o700)
+        for name in (".local", ".local/share"):
+            (self.home / name).chmod(0o775)
+        self.assertFalse(updates.get_update_status(self.paths)["apply_supported"])
+        fix = "chmod go-w ~/.local && chmod go-w ~/.local/share"
+        with self.assertRaisesRegex(updates.UpdateError, fix):
+            updates.apply_update(self.paths, "999.0.0", confirm=True)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["update", "check"]), 0)
+        self.assertIn(fix, output.getvalue())
+        self.assertNotIn("package manager", output.getvalue())
+        self.assertIn(fix, self.blocker())
+        self.assertEqual((self.home / ".local").stat().st_mode & 0o777, 0o775)
+        # Only the owner can use chmod. For everybody else the ownership comes first.
+        owner = (self.home / ".local").stat().st_uid
+        with patch("oksoko.update_install.os.geteuid", return_value=owner + 1):
+            hint = update_install.permission_hint()
+        self.assertRegex(hint, "Another account owns .*~/.local, .*~/.local/share. Make your account the owner")
+        self.assertNotIn("chmod", hint)
+        linked = self.home.with_name("linked-home")
+        linked.symlink_to(self.home)
+        with patch.dict(os.environ, HOME=str(linked)), \
+                patch("oksoko.update_install.Path.home", return_value=linked), \
+                patch("oksoko.update_install.os.geteuid", return_value=owner + 1):
+            self.assertIn("Another account owns ~, ~/.local", update_install.permission_hint(2))
+        # A directory that cannot even be opened names the same remedy, and only then.
+        for name in (".local", ".local/share"):
+            (self.home / name).chmod(0o700)
+        platform = type(update_install.get_platform())
+        opened = platform.open_directory
+
+        def closed(platform, path, *args, **kwargs):
+            if str(path) == "bin":
+                raise PermissionError(13, "Permission denied")
+            return opened(platform, path, *args, **kwargs)
+
+        with patch.object(platform, "open_directory", closed):
+            self.assertIsNone(self.blocker())
+            with patch("oksoko.update_install.permission_hint", return_value=" Another account owns ~/.local/bin."):
+                self.assertIn("Another account owns ~/.local/bin", self.blocker())
+            # A directory that is not on the way did not cause it.
+            (self.home / ".local/share").chmod(0o777)
+            self.assertIsNone(self.blocker())
+            (self.home / ".local/share").chmod(0o700)
+        self.release.assert_not_called()
+
+        subprocess.run(["sh", "-c", fix], check=True, env={"PATH": os.defpath, "HOME": str(self.home)})
+        self.assertTrue(updates.get_update_status(self.paths)["apply_supported"])
+        self.assertIsNone(self.blocker())
+
+    def test_a_missing_git_is_named(self):
+        with patch("oksoko.update_install._find_git", return_value=None):
+            self.assertFalse(updates.get_update_status(self.paths)["apply_supported"])
+            self.assertEqual(self.blocker(), "Install system Git before applying an Oksoko update.")
+            with self.assertRaisesRegex(updates.UpdateError, "Install system Git"):
+                updates.apply_update(self.paths, "999.0.0", confirm=True)
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main(["update", "check"]), 0)
+            self.assertIn("Install system Git", output.getvalue())
+            self.assertNotIn("package manager", output.getvalue())
+            # Git does not help an installation of another kind.
+            self.wrapper.write_bytes(b"#!/bin/sh\nexit 0\n")
+            self.assertIsNone(self.blocker())
+
+    def test_missing_git_precedes_directory_permission_hints(self):
+        storage = self.home / ".local/share/oksoko-updates"
+        storage.mkdir(parents=True)
+        for directory in (storage, self.wrapper.parent):
+            directory.chmod(0o775)
+            with self.subTest(directory=directory.name), patch.object(update_install, "_find_git", return_value=None):
+                with self.assertRaisesRegex(updates.UpdateError, "Install system Git") as caught:
+                    updates.apply_update(self.paths, "999.0.0", confirm=True)
+                self.assertEqual(self.blocker(), str(caught.exception))
+            directory.chmod(0o700)
+        self.release.assert_not_called()
+
+    def test_macos_panel_service_blocks_updates(self):
+        plist = self.home / "Library/LaunchAgents/io.oksoko.panel.plist"
+        self.service.side_effect = self.detect_service
+        with patch.object(os.path, "lexists", side_effect=lambda path: path == plist):
+            self.assertFalse(updates.get_update_status(self.paths)["apply_supported"])
+            with self.assertRaisesRegex(updates.UpdateError, "Service-managed"):
+                updates.apply_update(self.paths, "999.0.0", confirm=True)
+        self.release.assert_not_called()
+
+    @unittest.skipIf(os.name == "nt", "uses a shell script in place of systemctl")
+    def test_a_panel_unit_under_the_xdg_directory_of_the_installation_blocks_updates(self):
+        other = self.root / "other"
+        # The installation ran without the variable, and the update runs with it.
+        for variable, directory in (("XDG_CONFIG_HOME", self.home / ".config"),
+                                    ("XDG_DATA_HOME", self.home / ".local/share")):
+            unit = directory / "systemd/user/oksoko-panel.service"
+            unit.parent.mkdir(parents=True)
+            unit.touch()
+            with self.subTest(variable=variable), patch.dict(os.environ, {variable: str(other)}):
+                self.assertTrue(self.detect_service(self.home, self.source))
+            unit.unlink()
+        # The other way round, only the user manager knows the unit.
+        fake = self.root / "fake bin"
+        fake.mkdir()
+        log = self.root / "systemctl.log"
+        systemctl = fake / "systemctl"
+        systemctl.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(log))}\n'
+                             'printf "%s" "$FAKE_ANSWER"\nexit "$FAKE_STATUS"\n')
+        systemctl.chmod(0o755)
+        answer = f"\n\n{other}/systemd/user/oksoko-panel.service\n"
+        for status, output, expected in ((0, answer, True), (0, "\n\n\n", False), (1, answer, False)):
+            with self.subTest(status=status, output=output), patch.dict(os.environ, {
+                    "PATH": str(fake), "FAKE_ANSWER": output, "FAKE_STATUS": str(status)}):
+                self.assertEqual(self.detect_service(self.home, self.source), expected)
+        self.assertEqual(log.read_text().splitlines(), [
+            "--user show --property=FragmentPath --value oksoko.service oksoko-bot.service oksoko-panel.service"] * 3)
 
     def test_service_and_foreign_wrappers_cannot_contact_release_endpoint(self):
         unit = self.home / ".config/systemd/user/oksoko-panel.service"

@@ -800,6 +800,265 @@ assert.deepEqual(JSON.parse(storage.get("oksoko.chatReceipts")), []);
 process.exit(0);
 """)
 
+    def test_relock_resumes_the_chat_created_by_an_interrupted_first_message(self):
+        self.browser(r"""
+const chats = new Map();
+const sent = [];
+const created = [];
+const requested = [];
+let creation = 0;
+let lostReply = false;
+let lostRequest = false;
+let beforeCreation = null;
+let failure = 401;
+const receipts = () => JSON.parse(storage.get("oksoko.chatReceipts"));
+globalThis.fetch = async (url, options) => {
+  const path = url.split("?")[0];
+  if (path === "/api/auth/session" || path === "/api/access/pair") return json({csrf_token: "fixture"});
+  if (path === "/api/ui/preferences") return json({lang: "tr", mode: "simple"});
+  if (path === "/api/projects") return json({projects: []});
+  if (path === "/api/agents/status") return json({agents: []});
+  if (path === "/api/setup/status") return json({ready: true});
+  if (path === "/api/telegram/status") return json({configured: false});
+  if (path === "/api/settings/runtime") return json({auto_failover: false});
+  if (path === "/api/work") return json({jobs: []});
+  if (path === "/api/chats" && options?.method === "POST") {
+    const {chat_id: id} = JSON.parse(options.body);
+    if (creation) return json({error: "Hata"}, creation);
+    requested.push(id);
+    await beforeCreation?.();
+    if (lostRequest) throw new TypeError("network");
+    if (!chats.has(id)) {
+      created.push(id);
+      chats.set(id, {id, title: "Fixture", messages: []});
+    }
+    if (lostReply) throw new TypeError("network");
+    return json({chat: chats.get(id)});
+  }
+  if (path === "/api/chats") return json({chats: [...chats.values()]});
+  const id = path.split("/")[3];
+  if (path === "/api/chats/" + id) return chats.has(id) ? json({chat: chats.get(id)}) : json({error: "Yok"}, 404);
+  if (path === "/api/chats/" + id + "/messages") {
+    sent.push([id, JSON.parse(options.body).request_id]);
+    if (failure) return json({error: "Kilitli"}, failure);
+    return json({chat: chats.get(id)});
+  }
+  assert.fail(path);
+};
+const settle = async () => { for (let count = 0; count < 20; count++) await flush(); };
+async function send(text) {
+  const editor = app.querySelector("textarea");
+  editor.value = text;
+  editor.fire("input");
+  app.querySelector("form").fire("submit");
+  await settle();
+}
+async function unlock() {
+  app.querySelector("input").value = "ABCD-1234";
+  app.querySelector("form").fire("submit");
+  await settle();
+  assert.equal(location.hash, "#/chat");
+}
+const {store} = await import("./js/store.js");
+await import("./js/app.js");
+await flush();
+await send("Disposable first message");
+assert.equal(app.querySelector("textarea"), undefined);
+assert.ok(!storage.get("oksoko.chatReceipts").includes("Disposable"));
+await unlock();
+failure = 0;
+await send("Disposable first message");
+assert.equal(created.length, 1);
+assert.match(created[0], /^[0-9a-f]{32}$/);
+assert.deepEqual(sent[1], sent[0]);
+assert.equal(location.hash, "#/chat?id=" + created[0]);
+assert.deepEqual(receipts(), []);
+
+// A different message starts its own chat. A chat that is gone is created again under its ID.
+app.querySelectorAll("button").find(node => node.getAttribute("aria-label") === t("newChat")).fire("click");
+await settle();
+failure = 401;
+await send("Second message");
+await unlock();
+failure = 0;
+await send("Another message");
+assert.equal(created.length, 3);
+const fresh = async () => {
+  app.querySelectorAll("button").find(node => node.getAttribute("aria-label") === t("newChat")).fire("click");
+  await settle();
+};
+await fresh();
+failure = 401;
+await send("Fifth message");
+await unlock();
+failure = 0;
+chats.delete(created[3]);
+await send("Fifth message");
+assert.equal(created.length, 5);
+assert.equal(created[4], created[3]);
+assert.deepEqual(sent.at(-1), sent.at(-2));
+
+// A new chat that the owner asks for is not an interrupted one, although it starts with the same words.
+await fresh();
+await send("Second message");
+assert.equal(created.length, 6);
+assert.notEqual(created[5], created[1]);
+
+// Neither is one that starts after the owner has seen the answer of the interrupted one.
+await fresh();
+failure = 502;
+await send("Sixth message");
+assert.equal(created.length, 7);
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 1);
+chats.get(created[6]).messages.push({role: "user", text: "Sixth message"}, {role: "assistant", text: "Answer"});
+location.hash = "#/settings";
+window.dispatchEvent(new Event("hashchange"));
+await settle();
+location.hash = "#/chat?id=" + created[6];
+window.dispatchEvent(new Event("hashchange"));
+await settle();
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 0);
+failure = 0;
+
+// A lost reply to the creation itself leads back to the chat that the server created.
+await fresh();
+lostReply = true;
+const before = receipts().length;
+await send("Third message");
+assert.equal(created.length, 8);
+assert.equal(receipts().length, before + 1);
+lostReply = false;
+await send("Third message");
+assert.equal(created.length, 8);
+assert.equal(sent.at(-1)[0], created[7]);
+assert.equal(receipts().length, before);
+
+// A request that can still arrive is repeated with the same ID, never with a second one.
+await fresh();
+lostRequest = true;
+await send("Delayed message");
+lostRequest = false;
+await send("Delayed message");
+assert.equal(requested.at(-1), requested.at(-2));
+assert.equal(created.length, 9);
+assert.equal(receipts().length, before);
+
+// A refused creation leaves nothing to find.
+await fresh();
+creation = 409;
+await send("Fourth message");
+assert.deepEqual([created.length, receipts().length], [9, before]);
+creation = 0;
+
+// The repeated creation can return a chat that already has its answer. The owner sees it, so that ends too,
+// also if the repeated message fails again.
+await fresh();
+failure = 401;
+await send("Seventh message");
+chats.get(created[9]).messages.push({role: "user", text: "Seventh message"}, {role: "assistant", text: "Answer"});
+await unlock();
+failure = 502;
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 1);
+await send("Seventh message");
+assert.equal(created.length, 10);
+assert.deepEqual(sent.at(-1), sent.at(-2));
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 0);
+
+// It ends as well if the owner has opened another view before the reply arrives.
+await fresh();
+failure = 401;
+await send("Eighth message");
+chats.get(created[10]).messages.push({role: "user", text: "Eighth message"}, {role: "assistant", text: "Answer"});
+await unlock();
+failure = 502;
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 1);
+beforeCreation = async () => {
+  location.hash = "#/settings";
+  window.dispatchEvent(new Event("hashchange"));
+};
+await send("Eighth message");
+beforeCreation = null;
+assert.equal(created.length, 11);
+assert.deepEqual(sent.at(-1), sent.at(-2));
+assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 0);
+
+// Opening the interrupted chat ends it too, also if its first message never arrived. The message keeps its
+// request ID there, and an empty composer starts a chat of its own.
+const visit = async hash => {
+  location.hash = hash;
+  window.dispatchEvent(new Event("hashchange"));
+  await settle();
+};
+for (const [text, from] of [["Ninth message", "#/chat"], ["Tenth message", "#/settings"], ["Last message", null]]) {
+  await visit("#/chat");
+  await fresh();
+  failure = 401;
+  await send(text);
+  const [id, count] = [created.at(-1), created.length];
+  assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 1);
+  failure = 0;
+  if (from) {
+    await unlock();
+    await visit(from);
+    await visit("#/chat?id=" + id);
+  } else {
+    // The page is loaded with the address of the chat, so nothing is left to change.
+    location.hash = "#/chat?id=" + id;
+    store.chatId = id;
+    app.querySelector("input").value = "ABCD-1234";
+    app.querySelector("form").fire("submit");
+    await settle();
+  }
+  assert.equal(receipts().filter(([, receipt]) => receipt.startsChat).length, 0);
+  await visit("#/chat");
+  await send(text);
+  assert.equal(created.length, count + 1);
+  assert.notEqual(created.at(-1), id);
+  await visit("#/chat?id=" + id);
+  await send(text);
+  assert.equal(created.length, count + 1);
+  assert.deepEqual(sent.at(-1), sent.at(-3));
+}
+
+// A new chat in one workspace says nothing about an interrupted one in another.
+const interrupted = () => receipts().filter(([, receipt]) => receipt.startsChat).map(([id]) => id);
+for (const [id, scope] of [["a", {}], ["b", {workspace_id: "first"}], ["c", {workspace_id: "second"}]])
+  store.chatReceipts.set(id, {request_id: id, digest: id, scope, startsChat: true});
+for (const [workspace, left] of [["second", ["a", "b"]], ["", ["b"]], ["first", []]]) {
+  await visit("#/chat" + (workspace && "?workspace=" + workspace));
+  await fresh();
+  assert.deepEqual(interrupted(), left);
+}
+process.exit(0);
+""")
+
+    def test_refused_work_gets_a_new_request_id_and_an_unconfirmed_one_keeps_it(self):
+        self.browser(r"""
+const {mountChat} = await import("./js/views/chat.js");
+const replies = [[409, "Önceki istek farklı"], [502, "Sonuç belirsiz"], [200]];
+const ids = [];
+globalThis.fetch = async (path, options) => {
+  assert.equal(path, "/api/work");
+  ids.push(JSON.parse(options.body).request_id);
+  const [status, error] = replies.shift();
+  return status === 200 ? json({job: {id: "work", title: "İş", chat_id: "chat", status: "queued", mode: "analysis"}})
+    : json({error}, status);
+};
+mountChat(context);
+click(stage, t("assignShort"));
+stage.querySelector("form").fire("submit");
+const dialog = dialogs.lastElementChild;
+dialog.querySelector("textarea").value = "Aynı iş";
+for (let attempt = 0; attempt < 3; attempt++) {
+  dialog.querySelector("form").fire("submit");
+  for (let count = 0; count < 5; count++) await flush();
+  assert.equal(JSON.parse(storage.get("oksoko.chatReceipts")).length, attempt === 1 ? 1 : 0);
+}
+assert.equal(ids.length, 3);
+assert.notEqual(ids[0], ids[1]);
+assert.equal(ids[1], ids[2]);
+""")
+
     def test_polling_backs_off_and_slow_endpoints_stay_on_own_cadence(self):
         self.browser(r"""
 let now = 100000;

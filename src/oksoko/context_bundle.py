@@ -48,13 +48,16 @@ def _json_size(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def _read_context_file(root: Path, relative: Path) -> bytes:
-    """Walk the resolved path using directory handles so a swapped link cannot redirect a read."""
+def read_context_file(root: Path, relative: Path, limit: int = _MAX_SOURCE_BYTES) -> bytes:
+    """Walk the resolved path using directory handles so a swapped link cannot redirect a read.
+
+    A longer file gives one byte more than ``limit``.
+    """
     platform = get_platform()
     if isinstance(platform, WindowsPlatform):
         fd = platform.open_nofollow(root / relative, os.O_RDONLY, private=False)
         with os.fdopen(fd, "rb") as file:
-            return file.read(_MAX_SOURCE_BYTES + 1)
+            return file.read(limit + 1)
     parent = platform.open_directory(root)
     try:
         for part in relative.parts[:-1]:
@@ -65,7 +68,7 @@ def _read_context_file(root: Path, relative: Path) -> bytes:
         with os.fdopen(fd, "rb") as file:
             if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
                 raise SecurityError("Context source must be a regular file")
-            return file.read(_MAX_SOURCE_BYTES + 1)
+            return file.read(limit + 1)
     finally:
         os.close(parent)
 
@@ -108,7 +111,7 @@ def _source_content(root: Path, source: str | Path | ContextSource) -> tuple[str
         return "file", requested.as_posix(), "", True
 
     try:
-        raw = _read_context_file(root, resolved)
+        raw = read_context_file(root, resolved)
     except (OSError, ValueError) as exc:
         raise SecurityError("Cannot safely read context source") from exc
     if len(raw) > _MAX_SOURCE_BYTES:

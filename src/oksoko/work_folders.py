@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
 import unicodedata
@@ -15,7 +16,9 @@ from pathlib import Path
 from typing import Iterator
 
 from oksoko.adapters.opencode import opencode_user_paths
+from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.git_utils import sensitive_deliverable_path
+from oksoko.models import WorkspaceType
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import PROVIDER_PATH_ENV, contains_private_key_content, redact_secrets
@@ -58,9 +61,13 @@ def _provider_path_key(path: Path) -> Path:
 class _SnapshotFilters:
     projects: dict[Path, tuple[str, str | None]]
     identities: dict[str, set[str]]
+    moved_identities: set[str]
     provider_paths: set[Path]
     provider_names: set[str]
     fingerprint: str
+    legacy_paths: set[Path]
+    legacy_identities: set[str]
+    legacy_archives: dict[str, Path]
 
 
 class WorkFolders:
@@ -172,8 +179,11 @@ class WorkFolders:
         if self.store is None:
             return "", False
         projects = {path: (project_id, True) for project_id, path, _ in self.store.list_project_directories()}
-        for project_id, path, _ in reversed(self.store.archived_project_directories()):
-            projects.setdefault(path, (project_id, False))
+        for project_id, path, recorded in reversed(self.store.archived_project_directories()):
+            if path in projects or not selected.is_relative_to(path):
+                continue
+            if recorded is None or StateStore._directory_identity(path) == recorded:
+                projects[path] = (project_id, False)
         root = project_root_for_folder(selected, projects)
         return projects[root] if root is not None else ("", True)
 
@@ -257,21 +267,42 @@ class WorkFolders:
         if self.store is None:
             raise FolderError(translate("en", "error.folder_context_changed"))
         platform = get_platform()
-        projects = {}
+        projects, user_projects = {}, []
         identities: dict[str, set[str]] = {}
-        user_projects = []
+        moved, intact = set(), set()
         state_roots = tuple(root.resolve() for root in self.state_roots)
-        active = self.store.list_project_directories()
-        active_paths = {path for _, path, _ in active}
-        archived = [record for record in self.store.archived_project_directories() if record[1] not in active_paths]
-        for project_id, path, recorded in (*archived, *active):
+        workspaces = state_roots[2] / CONVERSATION_WORKSPACE_NAME if len(state_roots) > 2 else None
+        active = self.store.project_directory_records()
+        active_paths = {path for _, path, _, _, _ in active}
+        archived = [(*record, None, None) for record in self.store.archived_project_directories()
+                    if record[1] not in active_paths]
+        legacy_paths, legacy_ids, legacy_archives = set(), set(), {}
+        for project_id, path, recorded, purpose, internal_identity in (*archived, *active):
             current = StateStore._directory_identity(path)
-            projects[path] = (project_id, recorded or current)
-            for identity in {recorded, current} - {None}:
-                identities.setdefault(identity, set()).add(project_id)
-            # The job's own stage registrations do not change its source filters.
+            # Keep archived projects in the fingerprint so paused jobs can resume.
             if not any(platform.path_is_within(path, root) for root in state_roots):
                 user_projects.append((project_id, str(path), recorded, current))
+            # The old copy skipped both the path and the numbers of these directories.
+            # Keep them only to check a retained copy made before this distinction.
+            if purpose is None:
+                legacy_paths.add(path)
+                if recorded is not None and recorded == current:
+                    legacy_archives[recorded] = path
+                else:
+                    legacy_ids.update({recorded, current} - {None})
+                continue
+            if recorded is not None and current != recorded:
+                # Users can choose both the workspace type and the path during registration.
+                if (internal_identity == recorded and purpose == WorkspaceType.GENERAL_CHAT.value
+                        and workspaces is not None and path.is_relative_to(workspaces)):
+                    legacy_ids.update({recorded, current} - {None})
+                    continue
+                moved.add(recorded)
+            elif current is not None:
+                intact.add(current)
+            projects[path] = (project_id, recorded or current)
+            if current is not None:
+                identities.setdefault(current, set()).add(project_id)
 
         configured = [Path(value) for key in PROVIDER_PATH_ENV if (value := os.environ.get(key))]
         provider_names = {path.name.casefold() for path in configured}
@@ -284,7 +315,8 @@ class WorkFolders:
         fingerprint = hashlib.sha256(json.dumps([
             sorted(user_projects), sorted(map(str, provider_paths)), sorted(provider_names), self.excludes,
         ]).encode("utf-8")).hexdigest()
-        return _SnapshotFilters(projects, identities, provider_paths, provider_names, fingerprint)
+        return _SnapshotFilters(projects, identities, moved - intact, provider_paths, provider_names, fingerprint,
+                                legacy_paths, legacy_ids, legacy_archives)
 
     def _check_snapshot_root(
         self, source: int | Path, info: os.stat_result, selected: Path, project_id: str | None,
@@ -303,6 +335,8 @@ class WorkFolders:
         with ExitStack() as resources:
             for path in (selected, *selected.parents):
                 identity = self._identity(info)
+                if identity in filters.moved_identities:
+                    raise FolderError(translate("en", "error.folder_moved_project"))
                 owners = filters.identities.get(identity, set())
                 if not info.st_ino or owners - {project_id} or (path == root and identity != expected_identity):
                     raise FolderError(boundary_error)
@@ -317,21 +351,22 @@ class WorkFolders:
 
     def _copy_context(
         self, source: int | Path, selected: Path, destination: Path, filters: _SnapshotFilters,
+        *, legacy_stamp_ns: int | None = None,
     ) -> int:
-        """Copy regular project text from pinned directories without following links."""
+        """Copy eligible text, or just check the directories an older copy could have missed."""
         platform = get_platform()
         budget = {"files": 0, "bytes": 0, "entries": 0}
+        changed = translate("en", "error.folder_context_changed") if legacy_stamp_ns is not None else None
 
-        def visit(directory: int | Path, target: Path, prefix: str, depth: int) -> None:
+        def visit(directory: int | Path, target: Path, prefix: str, depth: int, omitted: bool = False) -> None:
             with os.scandir(directory) as entries:
                 for entry in entries:
                     budget["entries"] += 1
                     if budget["entries"] > _MAX_ENTRIES:
-                        raise FolderError("Klasör çok büyük. Daha dar bir alt klasör seçin.")
+                        raise FolderError(changed or "Klasör çok büyük. Daha dar bir alt klasör seçin.")
                     path = f"{prefix}/{entry.name}" if prefix else entry.name
                     absolute = selected / path
                     if (not self._allowed(path) or entry.name.casefold() in filters.provider_names
-                            or absolute in filters.projects
                             or (filters.provider_paths and _provider_path_key(absolute) in filters.provider_paths)):
                         continue
                     if entry.is_dir(follow_symlinks=False):
@@ -345,19 +380,64 @@ class WorkFolders:
                                     resources.callback(os.close, child)
                                     info = os.fstat(child)
                             except (OSError, UnsafePathError):
+                                if legacy_stamp_ns is None or not (
+                                    filters.legacy_paths or filters.legacy_identities or filters.moved_identities
+                                ):
+                                    continue
+                                # A directory can be identifiable even when we cannot read its contents.
+                                child = None
+                                try:
+                                    info = (platform.lstat(Path(entry.path)) if isinstance(directory, Path)
+                                            else entry.stat(follow_symlinks=False))
+                                except (OSError, UnsafePathError):
+                                    info = None
+                            if info is None or not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+                                if legacy_stamp_ns is not None and (omitted or absolute in filters.legacy_paths):
+                                    raise FolderError(changed)
                                 continue
-                            if not info.st_ino or self._identity(info) in filters.identities:
+                            identity = self._identity(info)
+                            if identity in filters.moved_identities:
+                                raise FolderError(translate("en", "error.folder_moved_project"))
+                            if identity in filters.identities or absolute in filters.projects:
+                                continue
+                            skipped = omitted
+                            if legacy_stamp_ns is not None:
+                                # Only the original archive at its recorded path was intentionally skipped.
+                                archive = filters.legacy_archives.get(identity)
+                                if identity in filters.legacy_identities or (
+                                    (archive is not None or absolute in filters.legacy_paths) and archive != absolute
+                                ):
+                                    raise FolderError(changed)
+                                skipped = omitted or archive is not None
+                                # A removal can leave an excluded subtree empty after the stamp was written.
+                                if skipped and max(info.st_mtime_ns, info.st_ctime_ns) > legacy_stamp_ns:
+                                    raise FolderError(changed)
+                            if child is None:
+                                if skipped:
+                                    raise FolderError(changed)
                                 continue
                             if depth >= 24:
-                                raise FolderError("Klasör ağacı çok derin. Daha dar bir alt klasör seçin.")
-                            visit(child, target / entry.name, path, depth + 1)
-                    elif entry.is_file(follow_symlinks=False):
-                        copy_text(directory, entry.name, target)
+                                raise FolderError(changed or "Klasör ağacı çok derin. Daha dar bir alt klasör seçin.")
+                            visit(child, target / entry.name, path, depth + 1, skipped)
+                            if skipped:
+                                # An entry may have disappeared before scandir could return it.
+                                after = platform.lstat(child) if isinstance(child, Path) else os.fstat(child)
+                                if (not os.path.samestat(info, after) or info.st_mtime_ns != after.st_mtime_ns
+                                        or info.st_ctime_ns != after.st_ctime_ns):
+                                    raise FolderError(changed)
+                    elif absolute not in filters.projects and entry.is_file(follow_symlinks=False):
+                        if legacy_stamp_ns is not None and absolute in filters.legacy_paths:
+                            raise FolderError(changed)
+                        if legacy_stamp_ns is None or omitted:
+                            copy_text(directory, entry.name, target)
 
         def copy_text(directory: int | Path, name: str, target: Path) -> None:
             lowered = name.casefold()
             if Path(lowered).suffix not in _TEXT_SUFFIXES and lowered not in _TEXT_NAMES:
                 return
+            # Current contents and permissions cannot prove an omitted file was ineligible.
+            if legacy_stamp_ns is not None:
+                raise FolderError(changed)
             try:
                 path, parent_fd = (directory / name, None) if isinstance(directory, Path) else (name, directory)
                 file = platform.open_nofollow(path, os.O_RDONLY, dir_fd=parent_fd, nonblocking=True)
@@ -392,14 +472,15 @@ class WorkFolders:
 
     def snapshot(
         self, binding: dict[str, str], destination: Path, *, project_id: str | None = None,
-        reuse_only: bool = False,
+        reuse_only: bool = False, saved_answer: bool = False,
     ) -> None:
         self.check(binding)
         with self._open(binding["path"]) as (source, info):
             selected = source if isinstance(source, Path) else self.root.resolve() / binding["path"]
             if self._identity(info) != binding["identity"] or self._overlaps_state(selected):
                 raise FolderError("İşin seçildiği klasör değişti. Yeni bir iş başlatın.")
-            self._snapshot(source, info, selected, project_id, destination, cached=True, reuse_only=reuse_only)
+            self._snapshot(source, info, selected, project_id, destination, cached=True,
+                           reuse_only=reuse_only, saved_answer=saved_answer)
 
     def snapshot_project(self, project: Path, identity: str | None, destination: Path, project_id: str) -> None:
         """Snapshot the canonical registered path independently of the folder picker root."""
@@ -413,7 +494,7 @@ class WorkFolders:
 
     def _snapshot(
         self, source: int | Path, info: os.stat_result, selected: Path, project_id: str | None, destination: Path,
-        *, cached: bool = False, reuse_only: bool = False,
+        *, cached: bool = False, reuse_only: bool = False, saved_answer: bool = False,
     ) -> None:
         filters = self._snapshot_filters(selected)
         self._check_snapshot_root(source, info, selected, project_id, filters)
@@ -426,13 +507,26 @@ class WorkFolders:
                     fd = platform.open_nofollow(stamp, os.O_RDONLY, nonblocking=True)
                     with os.fdopen(fd, "rb") as stored:
                         stamp_info = os.fstat(fd)
-                        if (stat.S_ISREG(stamp_info.st_mode) and stamp_info.st_nlink == 1
-                                and stored.read(65) == filters.fingerprint.encode("ascii")):
-                            return
+                        if stat.S_ISREG(stamp_info.st_mode) and stamp_info.st_nlink == 1:
+                            evidence = stored.read(68)
+                            expected = filters.fingerprint.encode("ascii")
+                            # Returning a saved answer does not give a provider access to a copy. An unrelated
+                            # registration can change the digest. Every new stage still requires an exact match.
+                            if evidence == b"v2:" + expected or (
+                                saved_answer and re.fullmatch(b"v2:[0-9a-f]{64}", evidence)
+                            ):
+                                return
+                            if evidence == expected or (saved_answer and re.fullmatch(b"[0-9a-f]{64}", evidence)):
+                                # The old digest proves the registration list, not that every subfolder was copied.
+                                self._copy_context(source, selected, destination, filters,
+                                                   legacy_stamp_ns=stamp_info.st_mtime_ns)
+                                if filters == self._snapshot_filters(selected):
+                                    self._check_snapshot_root(source, info, selected, project_id, filters)
+                                    return
             except (OSError, UnsafePathError):
                 pass
             raise FolderError(changed)
-        if reuse_only:
+        if reuse_only or saved_answer:
             raise FolderError(changed)
         with tempfile.TemporaryDirectory(prefix=".folder-", dir=destination.parent) as directory:
             copy = Path(directory) / "project"
@@ -445,7 +539,7 @@ class WorkFolders:
             if cached:
                 pending_stamp = Path(directory) / "filters"
                 with open(pending_stamp, "x", encoding="ascii", opener=_private_file) as output:
-                    output.write(filters.fingerprint)
+                    output.write("v2:" + filters.fingerprint)
                 os.replace(pending_stamp, stamp)
             os.rename(copy, destination)
 

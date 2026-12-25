@@ -164,7 +164,7 @@ class R2RegressionTests(unittest.TestCase):
                     stale.provider, project, self.engine.store.list_quota_snapshots(), TaskPriority.NORMAL,
                 )
 
-    def test_cleanup_retries_after_journal_pruning(self):
+    def test_legacy_cleanup_events_survive_pruning_until_completed(self):
         for args in (["init", "--template="], ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                              "commit", "--allow-empty", "-m", "Fixture"]):
             result = _run_git(args, self.repo, isolated_config=True)
@@ -177,16 +177,20 @@ class R2RegressionTests(unittest.TestCase):
             )
 
         self.fixture.explicit_dispatch_only = True
-        with patch("oksoko.core.remove_isolated_worktree", return_value=False):
-            task = run().task
+        task = run().task
+        for kind in ("fingerprint", "pending"):
+            self.engine.store.append_event(f"worktree.cleanup_{kind}", "oksoko.core", {}, project_id=task.project_id,
+                                           task_id=task.task_id)
         self.assertEqual(task.status, TaskStatus.SUCCEEDED)
         worktree = Path(task.worktree_path)
         before = datetime.now(timezone.utc) + timedelta(days=1)
         scope = {"task_id": task.task_id, "event_type": "worktree.cleanup_fingerprint"}
         self.engine.store.prune_events(before, project_id=task.project_id, confirm=True)
         self.assertEqual(len(self.engine.store.list_events(**scope)), 1)
-        run()
-        self.assertFalse(worktree.exists())
+        self.assertEqual(run().kept_checkout, str(worktree))
+        self.assertTrue(worktree.is_dir())
+        self.engine.store.append_event("worktree.cleanup_completed", "oksoko.core", {}, project_id=task.project_id,
+                                       task_id=task.task_id)
         self.engine.store.prune_events(before, project_id=task.project_id, confirm=True)
         self.assertEqual(self.engine.store.list_events(**scope), [])
 

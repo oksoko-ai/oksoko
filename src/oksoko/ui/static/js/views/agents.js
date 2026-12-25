@@ -695,7 +695,8 @@ function diagnostics(ctx) {
       group("diagnosticsStore", [t(store.read_only ? "diagnosticsReadOnly" : "diagnosticsWritable"),
         t("diagnosticsWorkspaces", {count: store.workspaces})]),
       group("diagnosticsTools", Object.entries(tools).map(([name, item]) =>
-        [displayNames[name] ?? name, " · ", item.path || t(item.status === "ide_only" ? "diagnosticsIdeOnly" : "missing")])),
+        [displayNames[name] ?? name, " · ", item.path || t(item.status === "ide_only" ? "diagnosticsIdeOnly" : "missing"),
+          item.status === "launcher_only" && " · " + t("diagnosticsLauncherOnly")])),
       group("diagnosticsAuth", rows),
       h("details", null, h("summary", null, t("diagnosticsSummary")),
         field(t("diagnosticsSummary"), report), copy));

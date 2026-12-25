@@ -97,13 +97,13 @@ class _TerminalReport:
         if not isinstance(value, dict):
             return
         kind = value.get("type")
-        if event_stream and kind not in ("thread.started", "turn.completed"):
+        if event_stream and kind not in ("thread.started", "turn.completed", "result"):
             return
         for key in ("model", "reasoning_effort"):
             if isinstance(value.get(key), str):
                 self.fields[key] = value[key]
         usage = value.get("usage")
-        if isinstance(usage, dict) and (not event_stream or kind == "turn.completed"):
+        if isinstance(usage, dict) and (not event_stream or kind in ("turn.completed", "result")):
             for key in ("input_tokens", "output_tokens"):
                 count = usage.get(key)
                 if type(count) is int and 0 <= count < 2**60:
@@ -888,11 +888,15 @@ class ProcessRunner:
         destination = _terminal_report.get()
         report = _TerminalReport(stdout_observer) if destination is not None and stdout_observer is not None else None
         observer = report or stdout_observer
+        long_record = getattr(stdout_observer, "feed_long_record", None)
         last_progress: tuple[float, ProcessProgress] | None = None
         stopped_at: float | None = None
 
         def observe_stdout(chunk: bytes | None) -> None:
             nonlocal last_progress
+            if long_record is not None and chunk is not None and len(chunk) > MAX_RECORD_BYTES:
+                long_record(chunk)
+                return
             progress = observer.feed(chunk)
             if isinstance(progress, ProcessProgress) and stopped_at is None:
                 last_progress = time.monotonic(), progress
@@ -906,7 +910,8 @@ class ProcessRunner:
             args=(out_tail_stream if out_tail_stream is not None else proc.stdout,
                   raw_capture_limit, out_chunks, "stdout", on_output_chunk,
                   observe_stdout if observer else None, out_stats),
-            kwargs={"line_oriented": getattr(observer, "line_oriented", True)},
+            kwargs={"line_oriented": getattr(observer, "line_oriented", True),
+                    "truncate_long_records": long_record is not None},
             daemon=True,
         )
         t_err = threading.Thread(
@@ -956,14 +961,21 @@ class ProcessRunner:
                             launch_check()
 
                         def launch() -> None:
-                            if windows and should_cancel():
-                                raise _WindowsStartupCanceled()
-                            if launch_check is not None:
-                                launch_check()
-                            remaining = min(5.0, deadline - time.monotonic())
-                            if remaining <= 0:
-                                raise _StartupTimeout("Startup deadline expired before gate release")
-                            os.write(gate_write, b"1")
+                            closed = True
+                            try:
+                                if windows and should_cancel():
+                                    raise _WindowsStartupCanceled()
+                                if launch_check is not None:
+                                    launch_check()
+                                remaining = min(5.0, deadline - time.monotonic())
+                                if remaining <= 0:
+                                    raise _StartupTimeout("Startup deadline expired before gate release")
+                                closed = False  # An interruption from here on does not tell whether the gate opened.
+                                os.write(gate_write, b"1")
+                            except BaseException as exc:
+                                # While the gate is closed, the agent receives nothing. A failed write leaves it closed.
+                                exc.launch_refused = closed or isinstance(exc, OSError)
+                                raise
                             if windows:
                                 try:
                                     _wait_windows_ack(ack_read, remaining, should_cancel)

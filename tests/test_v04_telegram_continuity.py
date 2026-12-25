@@ -261,6 +261,32 @@ class TelegramContinuityTests(unittest.TestCase):
         self.assertEqual(phone.sent()[-1]["text"], tb.msg("thread_canceled", count=1))
         self.assertEqual(sum(p["text"] == tb.msg("thread_canceled", count=1) for p in phone.sent()), 2)
 
+    def test_an_older_waiting_job_than_the_shown_ones_can_be_canceled(self):
+        job, message_id = self.shared_report(self.service())
+        work, binding = self.service(), tb.bot_binding(TOKEN)
+
+        def submit(text, status, created_at=None):
+            item = work.submit(job["chat_id"], {"text": text, "mode": "analysis", "request_id": uuid4().hex})
+            with work.conversations._database() as connection:
+                connection.execute(
+                    "UPDATE panel_work SET status = ?, created_at = COALESCE(?, created_at) WHERE id = ?",
+                    (status, created_at, item["id"]),
+                )
+            return item
+
+        waiting = submit("Kota bekleyen iş", "paused_quota", "2000-01-01T00:00:00+00:00")
+        for index in range(20):
+            submit(f"Biten iş {index}", "succeeded")
+        status = work.telegram_status(user_id=OWNER, update_id=None, chat_id=OWNER, message_id=message_id,
+                                      bot_binding=binding)
+        self.assertEqual(len(status["jobs"]), 20)
+        self.assertNotIn(waiting["id"], [item["id"] for item in status["jobs"]])
+        self.assertEqual(status["cancelable"], [waiting["id"]])
+        canceled = work.telegram_cancel(user_id=OWNER, update_id=None, chat_id=OWNER, message_id=message_id,
+                                        bot_binding=binding)
+        self.assertEqual(canceled["canceled"], [{"id": waiting["id"], "status": "canceled"}])
+        self.assertEqual(work.get(waiting["id"])["status"], "canceled")
+
     def test_uncertain_share_is_marked_for_review_and_never_resent(self):
         work = self.service()
         job = work.submit(None, {"text": "Compare two approaches", "mode": "analysis", "request_id": uuid4().hex})

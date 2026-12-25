@@ -52,6 +52,23 @@ class ConversationTests(unittest.TestCase):
         self.assertEqual(caught.exception.status, status)
         return caught.exception
 
+    def test_repeated_creation_with_a_chosen_id_finds_the_same_chat(self) -> None:
+        service = self.service()
+        chosen = "0123456789abcdef" * 2
+        first = service.create_chat(chat_id=chosen)
+        self.assertEqual((first["id"], service.create_chat(chat_id=chosen)), (chosen, first))
+        service.send(chosen, "Hello", "first")
+        self.assertEqual(len(service.create_chat(chat_id=chosen)["messages"]), 2)
+        self.assertEqual([chat["id"] for chat in service.list_chats()], [chosen])
+        with patch.object(service, "status", return_value={"status": "setup_required", "providers": []}):
+            self.assertEqual(service.create_chat(chat_id=chosen)["id"], chosen)
+            with self.assertRaises(ConversationError) as refused:
+                service.create_chat(chat_id="f" * 32)
+            self.assertEqual(refused.exception.status, 503)
+        for invalid in ("", "0" * 31, "G" * 32, chosen + "\n", "../" + chosen[3:]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ConversationError, "Invalid conversation ID"):
+                service.create_chat(chat_id=invalid)
+
     def test_lazy_private_projects_and_ordered_persistent_redacted_history(self) -> None:
         service = self.service()
         self.assertEqual(service.status(), {"status": "ready", "providers": ["fixture"]})
@@ -159,7 +176,13 @@ class ConversationTests(unittest.TestCase):
             )
         self.assert_error(500, service.send, chat["id"], "Hello", "first")
         self.assertEqual(service.get_chat(chat["id"]), chat)
-        self.assert_error(409, service.send, chat["id"], "Hello", "first")
+        # The same request repeats only the write, also if it fails again.
+        self.assert_error(500, service.send, chat["id"], "Hello", "first")
+        self.assertEqual(service.get_chat(chat["id"]), chat)
+        with closing(sqlite3.connect(db)) as connection, connection:
+            connection.execute("DROP TRIGGER fail_update")
+        saved = service.send(chat["id"], "Hello", "first")
+        self.assertEqual([message["role"] for message in saved["messages"]], ["user", "assistant"])
         self.assertEqual(len(self.adapter.calls), 1)
 
     def test_codex_events_without_an_assistant_message_are_not_a_reply(self) -> None:

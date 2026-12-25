@@ -15,7 +15,7 @@
 | **macOS** (Intel) | `x86_64` | Platform davranışı test düzeneklerinde benzetimle sınandı. Gerçek cihazda doğrulama bekleniyor. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (veya açıkça belirtilen `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Windows üzerinde çalışan CI testleri kullanıcıya özel kurma/kaldırmayı (`-InstallDir` ve Görev Zamanlayıcı hizmetleri dahil), sarmalayıcıyı, yapılandırmayı, durum sahipliğini ve ACL’leri, yönetilen süreç gözetimini, çökme sonrası kurtarmayı, WAL yardımcı dosyalarını, panel/iş/bellek/Telegram işlevlerini ve Git teslimatını kapsar. Fiziksel Windows cihazındaki uçtan uca deneme ertelendi. | Yapılandırma için `%APPDATA%\oksoko\config`, veri ve durum için `%LOCALAPPDATA%\oksoko` veya `OKSOKO_HOME` / Görev Zamanlayıcı |
 
-Oksoko v0.8.6, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v086), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
+Oksoko v0.8.7, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v087), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
 
 Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md#türkçe) bakın.
 
@@ -128,6 +128,8 @@ oksoko --version
 
 `VERSION` yerine seçtiğiniz kararlı sürümü yazın. Güncelleme, resmî Git etiketini doğrulanmış commit’inde ayrı bir yerel depolama alanında hazırlar. Paket sürümünü denetler ve önceki kaynakla sarmalayıcının bir kopyasını saklayarak sarmalayıcıyı tek işlemde değiştirir. Komut yedeğin konumunu gösterir. Geri alırken kaydedilen sarmalayıcıyı tek işlemde geri yükleyin. Yeni sürüm veritabanı şemasını yükselttiyse eşleşen durum yedeğini kullanın.
 
+Başka hesaplar `~`, `~/.local`, `~/.local/bin` veya `~/.local/share` klasörüne yazabiliyorsa güncelleyici işlemi reddeder, çünkü o hesaplar `oksoko` komutunu değiştirebilir. Linux ve macOS kurulum betiği var olan klasörü olduğu gibi kullanır. Kurulum betiği çalıştırmanız gereken `chmod` komutunu gösterir. `oksoko update check` bu komutu yalnızca izinler dışında `update apply` için gereken koşullar sağlanıyorsa gösterir. Panel veya bot hizmeti bulunan kurulumlarda bu komutu göstermez. `--json` ile `apply_blocker` alanı, `update apply` komutunun burada neden çalışamayacağını veya `null` değerini içerir.
+
 Windows’ta Git for Windows’u PATH üzerinden erişilebilir kılın ve kurulu sarmalayıcıyla çalıştırın:
 
 ```powershell
@@ -136,6 +138,8 @@ $Oksoko = Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'
 & $Oksoko update apply VERSION --confirm
 & $Oksoko --version
 ```
+
+Paneli veya botu Görev Zamanlayıcı başlatıyorsa (`Install-Oksoko.cmd`, `-OpenPanel` veya `-InstallServices`) `update apply` güncellemeyi reddeder, çünkü bu görevler eski sürümü çalıştırmaya devam ederdi. Kurulu kaynaktan `scripts\uninstall.ps1 -RemoveServices`, ardından yeni sürümün kurucusunu çalıştırın. Verileriniz korunur.
 
 Güncelleme uygulandığında doğrulanmış kaynak ve `previous-wrapper.cmd` dosyası `%LOCALAPPDATA%\oksoko\updates` altında tutulur. Kaydedilen sarmalayıcıyı geri yüklemek için Oksoko oturumlarını durdurun, önceki kaynağı erişilebilir tutun ve güncelleme sırasında gösterilen yedek yolunu kullanın. Yedeği etkin sarmalayıcının yanına kopyalayıp etkin sarmalayıcıyı tek işlemde değiştirin:
 
@@ -186,17 +190,17 @@ oksoko integrate --apply --confirm
 
 ## Yükseltme ve geri alma (şema geçişleri)
 
-| Başlangıç sürümü | Ana SQLite şeması | v0.8.6’da ilk yazılabilir açılış |
+| Başlangıç sürümü | Ana SQLite şeması | v0.8.7’de ilk yazılabilir açılış |
 |---|---|---|
 | v0.1.0 | şema 1 | Şema 9’a geçer |
 | v0.2.0 ve v0.3.0 | şema 2 | Şema 9’a geçer |
 | v0.3.1 | şema 5 | Şema 9’a geçer |
 | v0.7.5 | şema 7 | Şema 9’a geçer |
 | v0.7.6 | şema 8 | Şema 9’a geçer |
-| v0.7.7–v0.8.6 | şema 9 | Şema 9’u korur |
+| v0.7.7–v0.8.7 | şema 9 | Şema 9’u korur |
 
 1. **Yedekleyin.** Etkin işlerin bitmesini bekleyin. Paneli, botu, kuyruk çalıştırıcılarını ve MCP ile ACP oturumlarını durdurun. Eski sürümde `oksoko paths` ile yapılandırma, veri ve durum köklerini bulun. Önceki kaynağın veya paketin tam sürümünü saklayın. Panel geçmişi, özel bellek ve saklanan teslimatlar dahil bu dizinleri yedekleyin. Tutarlı SQLite yedekleri alın. SQLite yedekleme API’sini kullanabilir veya Oksoko dururken her veritabanını yardımcı dosyalarıyla birlikte kopyalayabilirsiniz.
-2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.6` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
+2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.7` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
 3. **Geri alın.** Yeni sürümün süreçlerini durdurun ve sonradan inceleyebilmek için durumunu ayrı saklayın. Özgün kök dizinleri ve sahiplik işaretlerini yerinde tutarak yükseltme öncesi eşleşen yedeği özgün konumlara geri yükleyin. Önceki sürümün aynısını yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürümler daha yeni bir şemayı reddedebilir. Bu yüzden yalnızca sarmalayıcıyı geri yüklemek şema geçişini geri almaz.
 
 ## Kaldırma

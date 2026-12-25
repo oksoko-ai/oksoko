@@ -9,6 +9,7 @@ import html
 import os
 import re
 import unicodedata
+from bisect import bisect_left
 from pathlib import Path
 
 
@@ -54,6 +55,7 @@ _URL_CREDENTIALS = re.compile(r"""(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]*://
 
 REDACTION_PREFIX = "[REDACTED"
 MAX_PERSISTED_TEXT_CHARS = 4096
+MAX_REPLY_CHARS = 16_000  # The answer of a chat, of a shared step and of its workers
 _PEM_DELIMITER = re.compile(r"-----(BEGIN|END) ([A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?)-----")
 _ASSIGNMENT = re.compile(r"""(?<![\w-])(?P<key>[\w-]+)(?P<key_quote>["']?)\s*(?P<sep>[:=])\s*""")
 _SECRET_WORD = re.compile(r"secret|token|password|passwd|passphrase|(?:api|private|access|auth|account)[_-]?key|authorization|cookie", re.I)
@@ -66,7 +68,7 @@ _CREDENTIAL_HEADER = re.compile(
     r"""(?i)(?:(?<!\w)authorization|(?<![\w-])(?:set-cookie|cookie))(?P<key_quote>["']?)[ \t]*:[ \t]*"""
 )
 _LINE_BREAK = re.compile(r"[\r\n]")
-_QUOTE_SPECIAL = {quote: re.compile("[" + quote + r"\\\r\n]") for quote in ('"', "'")}
+_QUOTE_SPECIAL = {quote: re.compile("[" + quote + r"\\\r\n]") for quote in ('"', "'", "`")}
 _JSON_HEADER_END = re.compile(r"""[}\]]|,(?=[ \t]*["'][^"'\r\n]*["'][ \t]*:)""")
 
 _JWT_PREFIX = re.compile(r"\beyJ")
@@ -250,6 +252,15 @@ def _redact_credential_headers(text: str) -> str:
     return "".join(chunks) + text[copied_to:] if chunks else text
 
 
+def _basic_payload(token: str) -> bytes:
+    if len(token.rstrip("=")) % 4 == 1:
+        return b""
+    try:
+        return base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+    except binascii.Error:
+        return b""
+
+
 def _redact_provider_tokens(text: str) -> str:
     chunks = []
     copied_to = 0
@@ -258,17 +269,9 @@ def _redact_provider_tokens(text: str) -> str:
         position = prefix.end()
         if prefix[0].lower() == "basic":
             basic = _BASIC_AUTH.match(text, prefix.start())
-            if basic is not None:
-                token = basic[1]
-                payload = b""
-                if len(token.rstrip("=")) % 4 != 1:
-                    try:
-                        payload = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
-                    except binascii.Error:
-                        payload = b""
-                if b":" in payload:
-                    chunks.extend((text[copied_to:basic.start()], "Basic [REDACTED]"))
-                    copied_to = position = basic.end()
+            if basic is not None and b":" in _basic_payload(basic[1]):
+                chunks.extend((text[copied_to:basic.start()], "Basic [REDACTED]"))
+                copied_to = position = basic.end()
             continue
         for pattern, replacement in _SECRET_PATTERNS:
             match = pattern.match(text, prefix.start())
@@ -417,6 +420,294 @@ def redact_secrets(text: str) -> str:
         text = out
     # Unexpected interactions must not return a partially redacted value.
     return "[REDACTED]"
+
+
+# Words, also joined as in access_token or AccessToken, and placeholders such as YOUR_TOKEN. Random letters are none.
+_SCHEME_PROSE = re.compile(
+    r"\b[Bb](?:earer|EARER|asic|ASIC)\s+(?=(?:[A-Z]?[a-z]{1,20}(?:[-_][A-Z]?[a-z]{1,20}|[A-Z][a-z]{2,20}){0,5}"
+    r"|[A-Z]{1,20}(?:_[A-Z]{1,20}){1,5})\.?(?:[^\w.~+/=-]|$))"
+)
+# Formats that redact_secrets() masks only behind a name. They would change saved, masked texts.
+_SERVICE_TOKEN = re.compile(
+    r"\b(?:(?:xapp|xoxe\.xox[bp]|nvapi|pplx|tvly|PMAK|gl(?:rt|dt|ptt|cbt|soat|ft|imt|agent))-(?=[\w-]{0,40}[0-9])[\w-]{20,}"
+    r"|(?:rk_(?:live|test)|whsec|shp(?:at|ca|pa|ss)|sbp|lin_api|ntn)_(?=[A-Za-z]{0,40}[0-9])[A-Za-z0-9]{20,}"
+    r"|r8_[A-Za-z0-9]{37}|(?:GOCSPX|sq0(?:atp|csp))-[\w-]{20,}|(?:key-|fw_)(?=[A-Za-z]{0,40}[0-9])[A-Za-z0-9]{24,}"
+    r"|AT[AC]TT3[\w=-]{40,}|AGE-SECRET-KEY-1[0-9A-Z]{40,}|hvb\.[\w-]{20,}|(?:dapi|SK)[0-9a-f]{32}\b"
+    r"|(?<=[?&]sig=)(?:[\w-]|%[0-9A-Fa-f]{2}){43,}|https://(?:\w+\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[\w-]{40,})"
+)
+_NAME = re.compile(r"(?<![\w-])[\w-]+")
+_NO_SECRET_NAME = re.compile(r"tokeni[sz](?:e[drs]?|ers|ing|ation)(?![a-z])", re.IGNORECASE)
+# These are also ordinary words. Alone they name a value only if a quote or an operator follows.
+_WORD_NAME = re.compile(r"(?:auth|pass|pwd)", re.IGNORECASE)
+_AFTER_NAME = re.compile(r"""["']|\s*[:=]""")
+_MORE_SECRET_NAMES = re.compile(
+    r"(?:^|[_-]|require)(?:auth|pass|pwd)$|(?:signing|encryption|master|client|service|shared)[_-]?key$", re.IGNORECASE)
+_SPACED_NAME = re.compile(
+    r"\b(?:api|access|private|secret|account|signing|encryption|master|client|service|shared) key\b", re.IGNORECASE)
+# What can stand between a name and its value. A string literal can follow a subscript, a type, an operator, an
+# opening bracket or a comma, also on the next line. A bare value follows an operator, a tag or an option name.
+_LITERAL_START = re.compile(
+    r"""\\{0,3}(?:["'`],[ \t]*\r?\n[ \t]*|["'`]?[^"'`;\r\n]{0,60}(?:(?<=[=:(\[{>|+-])[ \t]*\r?\n[ \t]*)?)"""
+    r"""[A-Za-z]{0,2}(?P<quote>"{3}|'{3}|["'`])"""
+)
+_BARE_START = re.compile(
+    r"""["'*]{0,2}\s*(?:(?:[?+]=|[:=][=>]{0,2})\*{0,2}\s*(?:[|>][+-]?[0-9]?[ \t]*\r?\n\s*)?|(?P<tag>>))"""
+)
+_TYPED_START = re.compile(r"""["']?\s*:[\w.\[\]| ]{1,60}=\s*""")
+_OPTION_START = re.compile(r"[ \t]+")
+_NEXT_NAME = re.compile(r"[A-Za-z_]\w*=[^=]")
+_NEXT_PARAMETER = re.compile(r"&(?:amp;)?[\w.-]+=")
+_ESCAPE_OR_BREAK = re.compile(r"[\\\r\n]")
+_BARE_CHUNK = re.compile(r"""[^\s"'`]{1,513}""")
+_PLAIN_CHUNK = re.compile(r"[A-Za-z0-9+/_.-]+={0,2}")
+# ${NAME}, {{ name }}, %(name)s and <your-token> stand for a value. In a string literal {name} does too.
+_PLACEHOLDER = re.compile(
+    r"""\$\{[A-Za-z_][\w.()\[\]"']*\}|(?<!\w)\$[A-Za-z_]\w*|\{\{\s*[\w.]+\s*\}\}|%\(\w+\)s"""
+    r"""|<[a-z][a-z0-9_.-]*>|<[A-Z][A-Z0-9_.-]*>"""
+)
+_LITERAL_PLACEHOLDER = re.compile(r"\{[A-Za-z_][\w.()\[\]]*\}")
+_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+_PATTERN_PART = re.compile(r"A-Z|a-z|0-9|a-f|A-F|\(\?[:=!<]|\\[bdsw]")
+_TWO_KINDS = (re.compile("[0-9]"), re.compile("[A-Za-z]"))
+_THREE_KINDS = (re.compile("[0-9]"), re.compile("[a-z]"), re.compile("[A-Z]"))
+_VARIABLE_NAME = re.compile(r"(?=(?:[^0-9]*[0-9]){0,2}[^0-9]*$)[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+_DIGITS_IN_WORD = re.compile(r"[0-9]+[A-Za-z]|(?<=[A-Za-z])[0-9]+")
+_SEPARATOR = re.compile(r"[_/+-]")
+_WORD_PART = re.compile(r"[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_ONE_CASE_RUN = re.compile(r"[a-z0-9]{20,}|[A-Z0-9]{20,}")
+# A longer bare run with punctuation is packed code. The start of a longer plain one is enough.
+_MAX_BARE_VALUE = 512
+
+# How JSON, a string literal or an address writes another character, the colors of a terminal and the marks of a diff.
+_ESCAPED = re.compile(
+    r"(?:\x1b|(?<!\\)\\++(?:u001[bB]|x1[bB]|033|e))\[[0-9;]*+[A-Za-z]"
+    r"|(?<!\\)\\++(?:u([0-9A-Fa-f]{4})|x([0-9A-Fa-f]{2})|(?P<control>[abfnrtv]))|%([0-9A-Fa-f]{2})|(?m:^[+-]{1,3}(?=[^\s+-]))"
+)
+
+# A value that looks random counts wherever it stands. These pieces of a file can hold one.
+_PIECE = re.compile(r"""[^\s"'`<>\\]{20,}""")
+_PLAIN_RUN = re.compile(r"[A-Za-z0-9+/_-]{20,}")
+_URL_RUN = re.compile(r"[A-Za-z0-9+_-]{20,}")
+# Digests, public keys and embedded files look random too, but they are no secrets.
+_PUBLIC_BEFORE = re.compile(
+    r"""(?:(?:\bsha(?:-?[0-9]{1,3})?|md5|h1|hash|digest|checksum|integrity|commit|revision|fingerprint|etag)\w*["']?[ \t]*"""
+    r"""[:=@-]{0,2}[ \t]*["']?(?:sha-?[0-9]{1,3}[:=-])?|\b(?:ssh|ecdsa|sk)-[\w.@-]+[ \t]+|;base64,)$""", re.IGNORECASE)
+_DIGEST = re.compile(r"sha-?[0-9]{1,3}-", re.IGNORECASE)
+_PUBLIC_BLOCK = re.compile(
+    r"""-----BEGIN (?P<label>(?:[A-Z0-9]+ ){0,3}(?:CERTIFICATE(?: REQUEST)?|PUBLIC KEY(?: BLOCK)?|SIGNATURE|PARAMETERS"""
+    r"""|CRL|PKCS7|CMS))-----[\s\\"'A-Za-z0-9+/]++(?:={1,2}[\s\\"'rn+]*+)?(?:=[A-Za-z0-9+/]{4}[\s\\"'rn+]*+)?"""
+    r"""-----END (?P=label)-----""")
+# A digest behind a name such as "token_sha256" or "commit", or after "sha256:" or "sha256-". Its digits have one
+# letter case, which a random value rarely has. A name such as "password_hash" marks a value worth protecting.
+_MARKED_DIGEST = re.compile(
+    r"""(?i:(?P<mark>(?:sha[-_]?[0-9]{1,3}|md5|digest|checksum|fingerprint|commit|revision|etag)(?:\\{0,3}["'])?"""
+    r"""[ \t]*[:=][ \t]*(?:\\{0,3}["'])?|sha-?[0-9]{1,3}-))"""
+    r"""(?=(?:\w{32}|\w{40}|\w{56}|\w{64}|\w{96}|\w{128})(?!\w))(?:[0-9a-f]+|[0-9A-F]+)(?!\w)""")
+# How far a secret name can stand from the value that it belongs to.
+_NAME_DISTANCE = 200
+_NAME_LINES = 3
+
+
+def _has(value: str, kinds: tuple[re.Pattern[str], ...]) -> bool:
+    return len(value) >= 20 and all(kind.search(value) for kind in kinds)
+
+
+def _is_random(value: str) -> bool:
+    """Tell a random value from an identifier, which can also hold both letter cases and digits."""
+    return _has(value, _THREE_KINDS) and len(_DIGITS_IN_WORD.findall(value)) > 2
+
+
+def _is_mixed(value: str, kinds: tuple[re.Pattern[str], ...], limit: float) -> bool:
+    """Tell a random value from words and names.
+
+    Its runs of one kind of character are short on average, and few of its characters are separators.
+    """
+    if not _has(value, kinds) or len(_SEPARATOR.findall(value)) > len(value) / 8:
+        return False
+    parts = _WORD_PART.findall(value)
+    return sum(map(len, parts)) < limit * len(parts)
+
+
+def _looks_random(value: str, kinds: tuple[re.Pattern[str], ...] = _TWO_KINDS) -> bool:
+    """Tell a random value directly behind a secret name from a path, an option, a model name and an identifier.
+
+    An unbroken run with digits and one letter case is no name, so the length of its parts does not matter.
+    Groups such as those of a license key are short enough to allow more separators.
+    """
+    if not _has(value, kinds):
+        return False
+    if _is_mixed(value, kinds, 3.5) or kinds is _TWO_KINDS and any(
+            _has(run[0], kinds) for run in _ONE_CASE_RUN.finditer(value)):
+        return True
+    parts = _WORD_PART.findall(value)
+    return len(_SEPARATOR.findall(value)) <= len(value) / 5 and sum(map(len, parts)) < 2.5 * len(parts)
+
+
+def _without_placeholders(value: str, pattern: re.Pattern[str]) -> str:
+    return pattern.sub(lambda match: match[0] if _is_random(match[0]) else "", value)
+
+
+def _is_pattern(value: str) -> bool:
+    """Tell a regular expression, which source code also assigns to a name such as ``TOKEN``."""
+    return len(_PATTERN_PART.findall(value)) > 1
+
+
+def _is_code(value: str) -> bool:
+    """Tell an expression such as ``read(tokens[2],``, whose brackets match or stay open at its end."""
+    if re.search(r"\w[#$!^~@%\\]+\w|[)\]}]\w", value):
+        return False
+    opened = []
+    for char in value:
+        if char in "([{":
+            opened.append(char)
+        elif char in ")]}" and opened:
+            opened.pop()
+    return bool(re.search(r"[(\[{)\]}]", value)) and (not opened or value[-1] in "([{,:")
+
+
+def _is_opaque_literal(value: str) -> bool:
+    """Tell a random value in quotes from a word, a short value, an address and a pattern."""
+    words = value.split()
+    # A sentence can hold a name or an address. A credential stands alone or after a scheme such as "Bearer".
+    for word in words if len(words) <= 3 else words[:1]:
+        word = _without_placeholders(_without_placeholders(word, _PLACEHOLDER), _LITERAL_PLACEHOLDER)
+        if _URL.match(word):
+            if any(_looks_random(part, _THREE_KINDS) for part in re.split(r"[/?&=#:@]", word)):
+                return True
+        elif _looks_random(word) and not _VARIABLE_NAME.fullmatch(word) and not _is_pattern(word) and not (
+                _PLAIN_CHUNK.fullmatch(word) is None and _is_code(word) and not _is_random(word)):
+            return True
+    return False
+
+
+def _is_opaque_bare(value: str) -> bool:
+    """Tell a random value without quotes from an expression such as ``settings.token_v2`` or a call."""
+    whole = _without_placeholders(value, _PLACEHOLDER)
+    value = whole.rstrip(".,;")
+    if _PLAIN_CHUNK.fullmatch(value):
+        if "." in value:
+            return (_is_random(value) and _looks_random(value, _THREE_KINDS)
+                    or any(_looks_random(part, _THREE_KINDS) for part in value.split(".")))
+        return _looks_random(value)
+    if _URL.match(value):
+        return any(_looks_random(part, _THREE_KINDS) for part in re.split(r"[/?&=#:@]", value))
+    return (len(value) <= _MAX_BARE_VALUE and not _is_code(whole) and not _is_pattern(value)
+            and _looks_random(value, _TWO_KINDS if re.search(r"\w[#$!^~@%]+\w", value) else _THREE_KINDS))
+
+
+def _has_opaque_value(text: str, name_end: int) -> bool:
+    """Look for an opaque value in each place directly after the name that ends at ``name_end``."""
+    if literal := _LITERAL_START.match(text, name_end):
+        if text[literal.start("quote") - 1] == "\\":  # JSON inside a string ends its values with an escaped quote.
+            stop = _ESCAPE_OR_BREAK.search(text, literal.end())
+            end = stop.start() if stop else len(text)
+        else:
+            end, _ = _quoted_extent(text, literal.end(), literal["quote"])
+        if _is_opaque_literal(text[literal.end():end]):
+            return True
+    for pattern in (_BARE_START, _TYPED_START, _OPTION_START):
+        start = pattern.match(text, name_end)
+        value = _BARE_CHUNK.match(text, start.end()) if start else None
+        if value is not None:
+            found = value[0]
+            if pattern is _BARE_START and start["tag"]:
+                found = found.split("<", 1)[0]
+            # In "TOKEN= OTHER=value" and "token OTHER=value" the value belongs to the other name.
+            other = re.fullmatch(r"=?[ \t]+", start[0]) and _NEXT_NAME.match(found)
+            if (not other and (_is_opaque_bare(found) or _is_opaque_bare(_NEXT_PARAMETER.split(found, maxsplit=1)[0]))
+                    and (pattern is not _OPTION_START or _is_mixed(found, _TWO_KINDS, 3.5))):
+                return True
+    return False
+
+
+def _has_random_value(text: str, names: list[tuple[int, int]]) -> bool:
+    """Look for a value that looks random: anywhere if it mixes all kinds of characters, else near a secret name."""
+    starts = [start for start, _ in names]
+
+    def near_name(start: int, end: int) -> bool:
+        before, after = bisect_left(starts, start) - 1, bisect_left(starts, end)
+        gaps = []
+        if before >= 0 and start - names[before][1] <= _NAME_DISTANCE:
+            gaps.append(text[names[before][1]:start])
+        if after < len(names) and starts[after] - end <= _NAME_DISTANCE:
+            gaps.append(text[end:starts[after]])
+        return any(gap.count("\n") <= _NAME_LINES for gap in gaps)
+
+    for piece in _PIECE.finditer(text):
+        # An address holds paths and often the ID of a commit. Only a part that mixes everything counts there.
+        plain = address = "://" in piece[0]
+        for run in (_URL_RUN if address else _PLAIN_RUN).finditer(piece[0]):
+            start, end = piece.start() + run.start(), piece.start() + run.end()
+            anywhere = _is_mixed(run[0], _THREE_KINDS, 3)
+            if (anywhere or not address and _is_mixed(run[0], _TWO_KINDS, 3.5)) and not _DIGEST.match(run[0]) \
+                    and not _VARIABLE_NAME.fullmatch(run[0]) and not _PUBLIC_BEFORE.search(text, max(0, start - 60), start):
+                plain = True
+                if anywhere or near_name(start, end):
+                    return True
+        if (not plain and _PLAIN_CHUNK.fullmatch(piece[0]) is None and _is_opaque_bare(piece[0])
+                and _is_mixed(piece[0], _TWO_KINDS, 3) and near_name(*piece.span())):
+            return True
+    return False
+
+
+def _is_secret_name(text: str, match: re.Match[str]) -> bool:
+    name = _NO_SECRET_NAME.sub("", match[0].replace(" ", "_"))
+    if _WORD_NAME.fullmatch(name):
+        return _AFTER_NAME.match(text, match.end()) is not None
+    return _is_secret_assignment_key(name) or _MORE_SECRET_NAMES.search(name) is not None
+
+
+def _unescape(match: re.Match[str]) -> str:
+    if control := match["control"]:
+        return {"n": "\n", "r": "\r", "t": "\t"}.get(control, " ")
+    code = int(match[match.lastindex], 16) if match.lastindex else 0
+    return chr(code) if 32 < code < 127 else " "
+
+
+def contains_credential(text: str) -> bool:
+    """Tell whether a file holds a credential: a private key, a token of a known service or a random-looking value.
+
+    redact_secrets() also masks every value with a name like ``token``. That is right for a log, but it
+    would find a credential in almost every source file.
+    """
+    # The letter of an escape, as in "line\\nTOKEN", must not hide where a name or a value starts.
+    return (contains_private_key_content(text.encode("utf-8", errors="replace"))
+            or any(map(_shows_credential, dict.fromkeys((text, _ESCAPED.sub(_unescape, text))))))
+
+
+def _without_scheme(match: re.Match[str]) -> str:
+    """Drop the scheme in front of a word, unless the word is the base64 form of a readable user name and password."""
+    basic = _BASIC_AUTH.match(match.string, match.start())
+    return match[0] if basic and re.fullmatch(rb"[ -~]+:[ -~]*", _basic_payload(basic[1])) else " "
+
+
+def _shows_credential(text: str) -> bool:
+    # In "the Basic Output format" or "Bearer access_token" the scheme makes no credential of the next word. That word
+    # stays and can still be a known token.
+    text = _SCHEME_PROSE.sub(_without_scheme, text)
+    if _SERVICE_TOKEN.search(text) or _redact_provider_tokens(text) != text or _redact_jwt(text) != text:
+        return True
+    # The form of a value says nothing in a certificate, a public key or a marked digest. The formats above are never
+    # excepted. Only the digits of a digest go. Its name and the rest of the line are still checked.
+    text = _MARKED_DIGEST.sub(r"\g<mark>", _PUBLIC_BLOCK.sub(" ", text))
+    names = sorted(match.span() for pattern in (_NAME, _SPACED_NAME) for match in pattern.finditer(text)
+                   if _is_secret_name(text, match))
+    if any(_has_opaque_value(text, end) for _, end in names) or _has_random_value(text, names):
+        return True
+    checked = 0
+    for header in _CREDENTIAL_HEADER.finditer(text):
+        if header.end() >= checked:
+            # Only a real header line can be folded. In JSON the indented lines after it are other fields.
+            line_end = _LINE_BREAK.search(text, header.end())
+            checked = (_header_extent(text, header.end()) if not header["key_quote"] else
+                       line_end.start() if line_end else len(text))
+            for chunk in _BARE_CHUNK.finditer(text, header.end(), checked):
+                parts = [chunk[0]]
+                for pair in chunk[0].split(";"):
+                    parts += pair, pair.partition("=")[2]
+                if any(map(_is_opaque_bare, parts)):
+                    return True
+    return False
 
 
 def sanitize_persisted_text(text: str | None, limit: int = MAX_PERSISTED_TEXT_CHARS) -> str | None:

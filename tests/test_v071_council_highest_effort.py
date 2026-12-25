@@ -21,6 +21,7 @@ from oksoko.core import OksokoEngine
 from oksoko.council import Council
 from oksoko.fleets import parse_fleet_member
 from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
+from oksoko.runner import ProcessRunner
 
 
 def _forbid_live_probe(*args, **kwargs):
@@ -89,7 +90,8 @@ class CouncilHighestEffortUnitTests(unittest.TestCase):
         self.engine = OksokoEngine(
             paths=resolve_paths(root / "state"),
             registry=registry,
-            config=GlobalConfig(allowed_providers=providers, provider_priority=providers, agy_model="gemini-4-carbon"),
+            config=GlobalConfig(allowed_providers=providers, provider_priority=providers,
+                                agy_model="gemini-4-carbon", os_readonly_sandbox=True),
         )
         save_global_config(self.engine.paths, self.engine.config)
         self.engine.init_project(self.repo, allowed_providers=providers)
@@ -294,11 +296,15 @@ class CouncilHighestEffortEndToEndTests(unittest.TestCase):
             config=GlobalConfig(
                 allowed_providers=["codex", "agy"],
                 provider_priority=["codex", "agy"],
-                agy_model="gemini-4-carbon-xhigh",
+                agy_model="gemini-4-carbon-xhigh", os_readonly_sandbox=True,
             ),
         )
         save_global_config(self.engine.paths, self.engine.config)
         self.engine.init_project(self.repo, allowed_providers=["codex", "agy"])
+        wrapper = self.root / "sandbox"
+        wrapper.write_text("#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n")
+        wrapper.chmod(0o700)
+        self.enterContext(patch.object(ProcessRunner, "verify_readonly_sandbox", return_value=str(wrapper)))
         self.ledger = self.root / "argv.jsonl"
         self.codex_out = self.root / "codex_stdout.txt"
         self.agy_out = self.root / "agy_stdout.txt"

@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import os
 import re
-import stat
-import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
@@ -14,7 +10,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from oksoko.platform import get_platform
+from oksoko.private_state import PrivateJsonState
 from oksoko.security import redact_secrets
 
 _FREE_MODEL = re.compile(r"opencode/[A-Za-z0-9][A-Za-z0-9._-]{0,113}-free")
@@ -22,7 +18,6 @@ _CATEGORIES = {"analysis:" + label for label in ("comparison", "summary", "revie
 _ROLES = {"director", "worker", "council"}
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00")
 _MAX_OUTCOMES = 512
-_MAX_BYTES = 192 * 1024
 
 
 def is_free_model(value: object) -> bool:
@@ -71,50 +66,22 @@ def _valid_outcome(row: object) -> bool:
     )
 
 
-class OpenCodeModelHistory:
+class OpenCodeModelHistory(PrivateJsonState):
     """Keep bounded, private outcomes. Unreadable state is advisory and fails closed."""
 
     def __init__(self, state_dir: Path) -> None:
-        self.path = state_dir / "opencode-model-history.json"
+        super().__init__(state_dir / "opencode-model-history.json")
 
-    def _check_directory(self) -> None:
-        platform = get_platform()
-        directory = self.path.parent
-        info = platform.lstat(directory)
-        if (not stat.S_ISDIR(info.st_mode) or not platform.verify_owned_path(directory, info)
-                or (platform.os_family != "windows" and info.st_mode & 0o022)):
-            raise OSError("Unsafe OpenCode history directory")
-
-    @staticmethod
-    def _check_file(path: Path, info: os.stat_result) -> None:
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or not get_platform().verify_private_path(path, info, 0o600)):
-            raise OSError("Unsafe OpenCode history file")
-
-    def _read(self) -> list[dict[str, Any]]:
-        platform = get_platform()
-        try:
-            self._check_file(self.path, platform.lstat(self.path))
-            fd = platform.open_nofollow(self.path, os.O_RDONLY, nonblocking=True)
-        except FileNotFoundError:
-            return []
-        with os.fdopen(fd, "rb") as source:
-            self._check_file(self.path, os.fstat(source.fileno()))
-            content = source.read(_MAX_BYTES + 1)
-        if len(content) > _MAX_BYTES:
-            return []
-        try:
-            rows = json.loads(content)
-        except (ValueError, RecursionError):
-            return []
+    def _read(self, directory: int | None) -> list[dict[str, Any]]:
+        rows = self._load(directory)
         if not isinstance(rows, list) or not all(_valid_outcome(row) for row in rows):
             return []
         return rows[-_MAX_OUTCOMES:]
 
     def read(self) -> list[dict[str, Any]]:
         try:
-            self._check_directory()
-            return self._read()
+            with self._directory() as directory:
+                return self._read(directory)
         except (OSError, ValueError):
             return []
 
@@ -126,32 +93,7 @@ class OpenCodeModelHistory:
         }
         if not _valid_outcome(row):
             raise ValueError("Invalid OpenCode outcome")
-        self._check_directory()
-        platform = get_platform()
-        lock_path = self.path.with_suffix(".lock")
-        fd = platform.open_nofollow(lock_path, os.O_RDWR | os.O_CREAT, nonblocking=True)
-        with os.fdopen(fd, "r+b") as lock:
-            self._check_file(lock_path, os.fstat(lock.fileno()))
-            platform.lock_file(lock)
-            try:
-                rows = self._read()
-                rows.append(row)
-                self._replace(rows[-_MAX_OUTCOMES:])
-            finally:
-                platform.unlock_file(lock)
-
-    def _replace(self, rows: list[dict[str, Any]]) -> None:
-        platform = get_platform()
-        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=".opencode-history-")
-        temp = Path(name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as target:
-                json.dump(rows, target, separators=(",", ":"))
-                target.flush()
-                os.fsync(target.fileno())
-            if platform.os_family == "windows":
-                platform.verified_acl(temp)
-            self._check_file(temp, platform.lstat(temp))
-            os.replace(temp, self.path)
-        finally:
-            temp.unlink(missing_ok=True)
+        with self._locked() as directory:
+            rows = self._read(directory)
+            rows.append(row)
+            self._replace(rows[-_MAX_OUTCOMES:], directory)

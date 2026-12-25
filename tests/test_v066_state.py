@@ -303,7 +303,7 @@ class StateRegressionTests(unittest.TestCase):
             self.conversations.send(chat, "Question", "new-attempt")
         self.assertEqual(caught.exception.code, "chat_history_erased")
 
-    def test_refused_worktree_cleanup_preserves_branch_and_retry_clears_pending(self):
+    def test_unlocking_a_changed_checkout_preserves_the_branch_and_files(self):
         repo = self.repo()
         handle = self.bundle(repo, "cleanup", "delivered\n")
         bundle = self.capture(handle, "cleanup")
@@ -312,15 +312,11 @@ class StateRegressionTests(unittest.TestCase):
         task, session = self.task(project, worktree_path=str(handle.worktree_path))
         self.transition(task, session, TaskStatus.FAILED)
         self.store.release_session(session.session_id, status="failed")
-        self.store.record_worktree_cleanup(task.task_id, succeeded=git_utils.remove_isolated_worktree(handle))
         self.assertIn(handle.branch_name, self.git(repo, "branch", "--list"))
-        self.assertTrue(self.store.inspect_project_queue(project.project_id)[0]["cleanup_pending"])
+        self.assertNotIn("cleanup_pending", self.store.inspect_project_queue(project.project_id)[0])
         self.git(repo, "worktree", "unlock", str(handle.worktree_path))
-        self.assertTrue(git_utils.remove_isolated_worktree(handle))
-        self.store.record_worktree_cleanup(task.task_id, succeeded=True)
-        self.assertFalse(self.store.inspect_project_queue(project.project_id)[0]["cleanup_pending"])
         self.assertTrue(bundle.deliverable_dir.is_dir())
-        self.assertTrue(git_utils.remove_isolated_worktree(handle))
+        self.assertEqual((handle.worktree_path / "app.py").read_text(), "delivered\n")
 
     def test_live_reader_sees_committed_wal_without_mutating_database(self):
         with closing(self.store._connect()) as writer:

@@ -54,6 +54,29 @@ class ProjectChatContextTests(unittest.TestCase):
     def send(self, text, request_id):
         return self.service.send(self.chat["id"], text, request_id, workspace_id=self.project.project_id)
 
+    def test_a_message_does_not_cross_a_rebind(self):
+        read, done = self.engine.store.get_project_and_directory, []
+
+        def rebind_after_the_first_read(project_id):
+            found = read(project_id)
+            if not done:
+                done.append(self.project_dir.rename(self.root / "old"))
+                self.project_dir.mkdir()
+                (self.project_dir / "notes.txt").write_text("Fixture", encoding="utf-8")
+                self.assertTrue(self.engine.rebind_project(self.project_dir, confirm=True)["rebound"])
+            return found
+
+        with patch.object(self.engine.store, "get_project_and_directory", side_effect=rebind_after_the_first_read):
+            with self.assertRaises(ConversationError) as refused:
+                self.send("Read the notes.", "first")
+        self.assertEqual((refused.exception.status, refused.exception.retryable), (409, True))
+        self.assertEqual(str(refused.exception), translate("en", "error.chat_directory_changed"))
+        self.assertEqual(self.scoped.calls, [])
+        with closing(self.engine.store._connect()) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM project_activities").fetchone())
+        self.scoped.enqueue(FakeScriptStep(stdout="The notes are read."))
+        self.assertEqual(self.send("Read the notes.", "second")["messages"][-1]["text"], "The notes are read.")
+
     def test_project_turns_use_fresh_filtered_context_and_project_policy(self):
         (self.project_dir / "notes.txt").write_text("First fixture", encoding="utf-8")
         nested = self.project_dir / "docs"

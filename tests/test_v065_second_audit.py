@@ -219,6 +219,15 @@ class CoreAuditTests(unittest.TestCase):
         self.assertEqual((auth.error_kind, auth.retry_after_seconds), (ErrorKind.AUTH_REQUIRED, None))
         self.assertEqual(auth.error_message, "Native session refresh failed. Sign in again in the provider CLI.")
 
+    def test_codex_refresh_failure_on_stdout_is_named_when_stderr_is_only_white_space(self):
+        for stderr in ("", "\n", " \r\n\t"):
+            with self.subTest(stderr=stderr):
+                result = CodexAdapter().parse_output(ProcessResult(
+                    1, "Error: failed to refresh the session token\n", stderr, False, False, 0, 1,
+                ))
+                self.assertEqual((result.error_kind, result.error_message), (
+                    ErrorKind.AUTH_REQUIRED, "Native session refresh failed. Sign in again in the provider CLI."))
+
     def test_refresh_reinstates_identical_profile_readded_by_another_engine(self):
         profile_root = self.home / "profile"
         profile_root.mkdir(mode=0o700)

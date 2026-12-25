@@ -929,6 +929,7 @@ class OksokoMCPServer:
         project = self.engine.require_project(self.bound_project_path)
         if project.project_id != self._bound_project_id or worker not in project.allowed_providers:
             raise SecurityError("External worker is not allowed for the bound project")
+        self.engine.refresh_config()
         profile = self.engine.registry.get_profile(worker)
         if profile is None or not profile.enabled:
             raise SecurityError("External worker profile is unavailable")
@@ -936,6 +937,7 @@ class OksokoMCPServer:
 
     def _external_worker_preflight(self) -> dict[str, Any]:
         project, profile = self._require_external_worker()
+        self.engine._require_adapter_capabilities(profile.profile_id, Role.WORKER, PermissionScope.READ_ONLY)
         snapshot = self.engine.store.get_quota_snapshot(profile.profile_id)
         observation: dict[str, str] = {"state": "missing"}
         if snapshot is not None:
@@ -981,6 +983,7 @@ class OksokoMCPServer:
         scope = {"project_id": project.project_id, "owner_fingerprint": owner, "worker_profile": worker}
         if name in (EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_START):
             self._require_external_worker()
+            self.engine._require_adapter_capabilities(worker, Role.WORKER, PermissionScope.READ_ONLY)
             description = args["description"].strip()
             if not description or len(description) > 4096 or "\0" in description:
                 raise MCPInvalidParamsError("External request description must contain 1 to 4096 text characters")

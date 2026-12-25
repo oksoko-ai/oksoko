@@ -109,6 +109,22 @@ class AuditRemediationTests(unittest.TestCase):
 
 
 class AuditRemediationCouncilTests(CouncilCommandCase):
+    def test_a_saved_review_with_only_excerpt_ranges_leaves_the_fixes_open(self):
+        import json
+        from oksoko.council import Council
+
+        reports = {"alpha": finding("first"), "beta": finding("second")}
+        result = FindingTests.simulate(self, reports, fix=True, diff="unchanged")
+        path = Path(result["directory"]) / "summary.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["audit_status"] = "valid"
+        saved.pop("audit_sha256", None)
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        reopened = Council(self.engine, self.repo).read(result["id"], show=True)
+        self.assertEqual(reopened["audit_status"], "unresolved")
+        self.assertEqual(reopened["audit_missing_findings"], [])
+        self.assertIn("no_relevant_change", reopened["audit"])
+
     def test_a02_structured_audit_rejects_ungrounded_or_wrong_delivery_and_accepts_grounded(self):
         import json as _json
         import re as _re

@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -11,9 +12,10 @@ from unittest.mock import patch
 
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main as cli_main
-from oksoko.config import resolve_paths
+from oksoko.config import load_global_config, resolve_paths
 from oksoko.core import OksokoEngine
-from oksoko.models import MAX_SQLITE_INTEGER
+from oksoko.git_utils import GitError
+from oksoko.models import MAX_SQLITE_INTEGER, Mode
 
 
 class EventJournalTests(unittest.TestCase):
@@ -49,6 +51,39 @@ class EventJournalTests(unittest.TestCase):
 
     def event_ids(self, **options):
         return [event["event_id"] for event in self.store.list_events(project_id=self.project_id, **options)]
+
+    def test_unreadable_numbers_and_nesting_are_quarantined_without_losing_other_events(self):
+        self.addCleanup(sys.set_int_max_str_digits, sys.get_int_max_str_digits())
+        sys.set_int_max_str_digits(640)
+        depth = 100_000
+        for value in ("9" * 641, "[" * depth + "]" * depth):
+            with self.subTest(prefix=value[0]):
+                with self.store.transaction() as connection:
+                    connection.execute("UPDATE events SET payload_json = ? WHERE event_id = ?", (value, self.last))
+                damaged, good = self.store.list_events(project_id=self.project_id, limit=2)
+                self.assertEqual(damaged["payload"], {"_corrupt_payload_quarantined": True})
+                self.assertNotIn("payload_json", damaged)
+                self.assertEqual(good["event_id"], self.other_type)
+
+    def test_an_unreadable_receipt_still_blocks_replay(self):
+        event = self.append_event(event_type="deliverable.applied")
+        depth = 100_000
+        with self.store.transaction() as connection:
+            connection.execute("UPDATE events SET payload_json = ? WHERE event_id = ?",
+                               ("[" * depth + "]" * depth, event))
+        session = self.store.create_director_session(self.project_id, "fixture", Mode.SOLO)
+        self.addCleanup(self.store.release_session, session.session_id)
+        receipt = {"task_id": "task-a", "manifest_sha256": "a" * 64, "applied_files": []}
+        with self.subTest(reader="store"):
+            self.assertTrue(self.store.delivery_applied(session, "task-a", receipt["manifest_sha256"], None))
+        with self.subTest(reader="core"), self.assertRaisesRegex(GitError, "conflicts"):
+            self.engine._write_delivery_receipt(session, receipt, committed=True)
+
+    def test_excessive_nesting_is_reported_as_an_unreadable_configuration(self):
+        depth = 100_000
+        self.engine.paths.config_file.write_text("[" * depth + "]" * depth, encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Cannot read Oksoko configuration"):
+            load_global_config(self.engine.paths)
 
     def test_default_order_and_limit(self):
         self.assertEqual(self.event_ids(), [

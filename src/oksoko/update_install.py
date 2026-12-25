@@ -17,7 +17,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from oksoko import client_integrations, windows_install
+from oksoko import client_integrations, windows_install, windows_services
 from oksoko.config import resolve_paths
 from oksoko.platform import configured_xdg_path, find_executable_on_path, get_platform
 from oksoko.updates import _REPOSITORY, UpdateError, parse_version, resolve_release
@@ -33,7 +33,13 @@ _LAUNCHER = (
     "from oksoko.cli import main; raise SystemExit(main())"
 )
 _MANUAL = "Use the original installation method to update this Oksoko installation."
+_NO_GIT = "Install system Git before applying an Oksoko update."
 _SERVICE = "Service-managed Oksoko requires an update through its service deployment procedure."
+_WINDOWS_SERVICE = (
+    "Task Scheduler starts the Oksoko Panel or bot from this source, or could not be checked. An in-place update "
+    "would leave them on the old version. Run scripts\\uninstall.ps1 -RemoveServices from this source and then the "
+    "installer of the new release. Your data stays."
+)
 
 
 @dataclass(frozen=True)
@@ -71,9 +77,59 @@ def _wrapper_contents(interpreter: Path, source: Path, *, desktop_data: str | No
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
+_UNSAFE = "The source wrapper or update storage has unsafe ownership or permissions."
+
+
+class UnsafeDirectoryError(UpdateError):
+    """An installation directory that its owner must repair before an in-place update."""
+
+
+class _MissingGitError(UpdateError):
+    """The source updater needs system Git."""
+
+
 def _owned_directory(info: os.stat_result, *, private: bool = False) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (0o077 if private else 0o022):
-        raise UpdateError("The source wrapper or update storage has unsafe ownership or permissions.")
+        raise UnsafeDirectoryError(_UNSAFE + permission_hint())
+
+
+def permission_hint(depth: int | None = None) -> str:
+    """Name the directories that other accounts own or can write to, and how to close them.
+
+    ``depth`` limits it to the first directories on the way to the wrapper.
+    """
+    commands, foreign = [], []
+    for name, unsafe, change in (
+        ("~", 0o022, "go-w"), ("~/.local", 0o022, "go-w"), ("~/.local/bin", 0o022, "go-w"),
+        ("~/.local/share", 0o022, "go-w"), ("~/.local/share/oksoko-updates", 0o077, "go-rwx"),
+    )[:depth]:
+        try:
+            info = (Path.home().resolve() / name.removeprefix("~").removeprefix("/")).lstat()
+        except (OSError, RuntimeError):
+            continue
+        if stat.S_ISDIR(info.st_mode) and info.st_uid != os.geteuid():
+            foreign.append(name)
+        elif stat.S_ISDIR(info.st_mode) and info.st_mode & unsafe:
+            commands.append(f"chmod {change} {name}")
+    hint = ""
+    if foreign:
+        hint = " Another account owns " + ", ".join(foreign) + ". Make your account the owner, or ask an administrator."
+    if commands:
+        hint += " Other accounts can access an installation directory. Run: " + " && ".join(commands)
+    return hint
+
+
+def apply_blocker() -> str | None:
+    """Return what the owner must repair before this installation can update in place."""
+    try:
+        installation = _installation()
+        _require_git()
+        _storage(installation, create=False)
+    except (UnsafeDirectoryError, _MissingGitError) as exc:
+        return str(exc)
+    except (OSError, ValueError, RuntimeError):
+        return None  # Another kind of installation.
+    return None
 
 
 def _service_managed(home: Path, source: Path) -> bool:
@@ -83,18 +139,37 @@ def _service_managed(home: Path, source: Path) -> bool:
         "oksoko" in os.environ.get(name, "").lower() for name in ("LAUNCH_JOBKEY_LABEL", "XPC_SERVICE_NAME")
     ):
         return True
-    config_home = configured_xdg_path(os.environ, "XDG_CONFIG_HOME") or home / ".config"
-    data_home = configured_xdg_path(os.environ, "XDG_DATA_HOME") or home / ".local/share"
-    units = (config_home / "systemd/user", data_home / "systemd/user", *(
+    # The installation can have run with another XDG_CONFIG_HOME or XDG_DATA_HOME than this process.
+    homes = (configured_xdg_path(os.environ, "XDG_CONFIG_HOME"), home / ".config",
+             configured_xdg_path(os.environ, "XDG_DATA_HOME"), home / ".local/share")
+    directories = (*(base / "systemd/user" for base in homes if base is not None), *(
         Path(base) / scope for base in ("/etc/systemd", "/usr/lib/systemd", "/lib/systemd")
         for scope in ("system", "user")
     ))
-    if any(os.path.lexists(directory / unit) for directory in units
-           for unit in ("oksoko.service", "oksoko-bot.service", "oksoko-panel.service")):
+    units = ("oksoko.service", "oksoko-bot.service", "oksoko-panel.service")
+    if any(os.path.lexists(directory / unit) for directory in directories for unit in units):
         return True
+    if systemctl := find_executable_on_path("systemctl"):
+        # The user manager knows a unit wherever it is. A failure or an empty answer tells nothing.
+        try:
+            found = subprocess.run([systemctl, "--user", "show", "--property=FragmentPath", "--value", *units],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        else:
+            if found.returncode == 0 and found.stdout.strip():
+                return True
     return any(os.path.lexists(directory / plist) for directory in (
         home / "Library/LaunchAgents", Path("/Library/LaunchAgents"), Path("/Library/LaunchDaemons"),
-    ) for plist in ("org.oksoko.oksoko.plist", "com.oksoko.oksoko.plist"))
+    ) for plist in ("io.oksoko.panel.plist", "org.oksoko.oksoko.plist", "com.oksoko.oksoko.plist"))
+
+
+def _windows_service_managed() -> bool:
+    """Tell whether a scheduled task runs Oksoko. Without an answer of Task Scheduler, assume one."""
+    try:
+        return any(windows_services.service_status(service) != "missing" for service in ("panel", "bot"))
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return True
 
 
 def _read_wrapper(directory_fd: int) -> tuple[bytes, os.stat_result]:
@@ -113,8 +188,13 @@ def _wrapper_directory(home: Path):
     platform = get_platform()
     with ExitStack() as stack:
         directory_fd = None
-        for directory in (home, ".local", "bin"):
-            directory_fd = platform.open_directory(directory, dir_fd=directory_fd)
+        for depth, directory in enumerate((home, ".local", "bin"), 1):
+            try:
+                directory_fd = platform.open_directory(directory, dir_fd=directory_fd)
+            except PermissionError as exc:
+                if hint := permission_hint(depth):  # For example a directory of another account
+                    raise UnsafeDirectoryError(_UNSAFE + hint) from exc
+                raise
             stack.callback(os.close, directory_fd)
             _owned_directory(os.fstat(directory_fd))
         yield directory_fd
@@ -159,6 +239,10 @@ def _installation(*, bootstrap: bool = False) -> _Installation:
                 return _Installation(
                     home, wrapper, interpreter, installed_source, contents, info, desktop_data=desktop_data,
                 )
+    except UnsafeDirectoryError:
+        # The wrapper check can fail before we reach the Git check. Only suggest chmod if Git is available.
+        _require_git()
+        raise
     except UpdateError:
         raise
     except (OSError, ValueError, IndexError, RuntimeError, SyntaxError) as exc:
@@ -180,6 +264,8 @@ def _windows_installation(*, bootstrap: bool = False) -> _Installation:
             if (source.name == "src"
                     and interpreter.resolve(strict=True) == Path(sys.executable).resolve(strict=True)
                     and (bootstrap or source == Path(__file__).resolve().parents[1])):
+                if _windows_service_managed():
+                    raise UpdateError(_WINDOWS_SERVICE)
                 _declared_version(source.parent)
                 return _Installation(wrapper.parents[1], wrapper, interpreter, source, contents, info, windows=True)
     except UpdateError:
@@ -195,13 +281,21 @@ def _find_git() -> str | None:
     return shutil.which("git", path=os.defpath)
 
 
+def _require_git() -> str:
+    git = _find_git()
+    if git is None:
+        raise _MissingGitError(_NO_GIT)
+    return git
+
+
 def supports_apply(*, bootstrap: bool = False) -> bool:
     try:
         installation = _installation(bootstrap=True) if bootstrap else _installation()
+        _require_git()
         _storage(installation, create=False)
     except (OSError, ValueError, RuntimeError):
         return False
-    return _find_git() is not None
+    return True
 
 
 def _git(git: str, repo: Path, *args: str, timeout: int = 15) -> bytes:
@@ -390,9 +484,7 @@ def _install_release(version: str, *, bootstrap: bool = False) -> dict:
     """Stage a verified release and retain the previous source and wrapper for rollback."""
     try:
         installation = _installation(bootstrap=True) if bootstrap else _installation()
-        git = _find_git()
-        if git is None:
-            raise UpdateError("Install system Git before applying an Oksoko update.")
+        git = _require_git()
         with _locked_wrapper(installation) as directory_fd:
             if parse_version(version) <= parse_version(_declared_version(installation.source.parent)):
                 raise UpdateError("Choose a stable release newer than the installed Oksoko version.")

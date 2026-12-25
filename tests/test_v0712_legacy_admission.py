@@ -20,6 +20,7 @@ class LegacyAdmissionTests(unittest.TestCase):
         council.state = Path("/state")
         council.project = SimpleNamespace(project_id="project")
         council.lang = "en"
+        council.directory_identity = None
         self.engine.store.find_task_by_idempotency_key.return_value = None
         self.engine.store.list_attempts.return_value = []
         self.engine.delegate_subtask.side_effect = self.finish_task

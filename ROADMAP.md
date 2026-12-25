@@ -42,11 +42,12 @@
 - v0.8.3 added owner termination diagnostics (`HANDOVER-07`) and profile-scoped CLI and helper compatibility checks (`Q08`). v0.8.4 fixed managed-worker checks during concurrent database commits, expanded Claude quota diagnostics, and limited MCP rollback to the Oksoko entry (PR #32). It also added `--skip-blocked`, bounded memory conflict retention (`DB2`), and preserved panel state overrides on Linux and macOS reinstalls.
 - v0.8.5 refreshed [AI-assisted installation](AI_INSTALL.md) and overhauled the English and Turkish documentation.
 - v0.8.6 supports read-only multi-project MCP before the first project is registered and clarifies AI-assisted setup.
+- v0.8.7 recovers blocked project registrations and captures unfinished changes from writers that time out.
 
 See the [changelog](CHANGELOG.md) for release details.
 
 ## v1.0 release decision
 
 - Finish usability, packaging, data controls, recovery, and security validation. Assess sandbox and community plugin coverage against the [release checklist](docs/RELEASE_V1_CHECKLIST.md).
-- Complete K01 cross-family strict evidence for councils with an explicit `Source files:` contract in v1.0.0.
+- Repeat the live council with an explicit `Source files:` contract on macOS and Windows. On Linux, reviewers from two provider families completed one for v0.8.7 with verified receipts for every source.
 - Complete consolidated independent technical and live validation. Review the findings and platform evidence before deciding on v1.0.

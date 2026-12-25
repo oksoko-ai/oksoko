@@ -10,6 +10,7 @@ import subprocess
 import time
 from collections import deque
 from contextlib import suppress
+from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
@@ -31,7 +32,9 @@ from oksoko.adapters.base import (
     extract_retry_after_seconds,
     reported_usage_tokens,
     run_probe_cmd,
+    without_records,
 )
+from oksoko.adapters.codex_sessions import OUTPUT_TOKEN_LIMIT, shown_reads, unusable_sessions
 from oksoko.adapters.context import NativeContext, has_git_marker, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import codex_billing
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
@@ -365,6 +368,9 @@ _PROTECTED_EVENT_SUBTREES = frozenset({
 _PROTECTED_ITEM_SUBTREES = frozenset({
     "type", "id", "text", "status", "exit_code", "command", "error", "changes", "server", "tool",
 })
+# ``codex exec --json`` writes the ID of the item and then the ID of the search under the same key.
+# The observer derives nothing from these items, so neither ID can change what it reports.
+_REPEATED_ID_ITEMS = frozenset({"web_search"})
 _DIAGNOSTIC_JSON_KEYS = _PROTECTED_EVENT_SUBTREES | _PROTECTED_ITEM_SUBTREES | frozenset({
     "item", "metadata", "arguments", "result", "content", "items", "aggregated_output", "path", "kind",
     "input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "input_tokens_details",
@@ -379,11 +385,16 @@ _MAX_KEY_PATH_CHARS = 128
 _MAX_DUPLICATE_DIAGNOSTICS = 16
 
 
-def _duplicate_key_protected(path: tuple[str | int, ...]) -> bool:
+def _duplicate_key_protected(event: object, path: tuple[str | int, ...], name: str) -> bool:
     if not path:
         return True
     if path[0] in _PROTECTED_EVENT_SUBTREES:
         return True
+    if path == ("item",) and name == "id":
+        # A repeated ``type`` or ``item`` is refused as a duplicate of its own.
+        item = event.get("item") if isinstance(event, dict) else None
+        kind = item.get("type") if isinstance(item, dict) else None
+        return not (isinstance(kind, str) and kind in _REPEATED_ID_ITEMS)
     return path[0] == "item" and (len(path) == 1 or path[1] in _PROTECTED_ITEM_SUBTREES)
 
 
@@ -457,9 +468,13 @@ class CodexTurnEvidence:
         self._errors: dict[ErrorKind, tuple[str, TerminalDiagnostic]] = {}
         self._transient_errors: dict[ErrorKind, tuple[str, TerminalDiagnostic]] = {}
         self.session_id: str | None = None
+        self._thread: str | None = None
+        self._started_thread: str | None = None
+        self._turn_thread: str | None = None
+        self._mixed_threads = False
         self.usage_tokens: int | None = None
         self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
-        self._source_reads: deque[SourceRead] = deque(maxlen=48)
+        self._source_reads: deque[SourceRead] = deque(maxlen=1024)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
         self._dropped_messages = False
@@ -522,6 +537,33 @@ class CodexTurnEvidence:
         if not isinstance(kind, str) or not kind.strip():
             self._invalidate("missing_event_type")
             return
+        thread, named = event.get("thread_id"), event.get("session_id")
+        session = thread if isinstance(thread, str) and thread else named
+        item = event.get("item")
+        message_event = kind == "item.completed" and isinstance(item, dict) and item.get("type") == "agent_message"
+        if isinstance(session, str):
+            # Benign events return before session_id is set, so the first thread that any event names counts.
+            # One event that names two different threads mixes them too.
+            conflict = isinstance(thread, str) and isinstance(named, str) and thread != named
+            owner = self._turn_thread or self._started_thread
+            if (kind == "thread.started" and owner is not None and (self.completed or self._turn_failed)
+                    and (conflict or session != owner)):
+                return  # The turn has ended, so the start of another thread says nothing about its answer.
+            self._mixed_threads |= self._thread not in (None, session) or conflict
+            if self._thread is None:
+                self._thread = session
+            if kind == "thread.started":
+                if self._started_thread is None:
+                    self._started_thread = self.session_id = session
+                elif session != self._started_thread:
+                    # Until the turn closes, an unnamed answer or completion could belong to either thread.
+                    self._invalidate("mixed_threads")
+                    return
+            if message_event or kind in ("turn.completed", "turn.failed"):
+                if conflict or self._turn_thread not in (None, session) or self._started_thread not in (None, session):
+                    self._invalidate("mixed_threads")
+                    return
+                self._turn_thread = session
         if not (kind == "error" or kind.startswith(("thread.", "turn.", "item.", "error."))):
             if _BENIGN_CODEX_EVENT_RE.fullmatch(kind):
                 if kind.endswith((".error", ".failed")) or event.get("error") is not None:
@@ -529,12 +571,10 @@ class CodexTurnEvidence:
                 return
             self._invalidate("unexpected_event_type:<event>")
             return
-        session = event.get("thread_id") or event.get("session_id")
         if self.session_id is None and isinstance(session, str):
             self.session_id = session
         if kind == "item.completed":
-            item = event.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message":
+            if message_event:
                 if self.completed or self._turn_failed:
                     self._post_terminal_message = True
                     return
@@ -577,7 +617,7 @@ class CodexTurnEvidence:
     ) -> bool:
         """Fail closed on protocol-level duplicates; record benign nested ones by safe path only."""
         for path, name in duplicates:
-            if _duplicate_key_protected(path):
+            if _duplicate_key_protected(event, path, name):
                 if self.invalid_reason is None:
                     self.duplicate_key_path = safe_json_key_path((*path, name))
                 self._invalidate("duplicate_json_key")
@@ -625,6 +665,11 @@ class CodexTurnEvidence:
         return ProcessProgress(kind)
 
     def result(self) -> tuple[bool, str | None]:
+        # A benign event can precede thread.started. Only use the first name if no start arrived.
+        if self._turn_thread not in (None, self._started_thread or self._thread):
+            self._invalidate("mixed_threads")
+        if self.invalid_reason == "mixed_threads":
+            return False, None
         for kind in (ErrorKind.POLICY_REFUSAL, ErrorKind.AUTH_REQUIRED, ErrorKind.QUOTA_EXHAUSTED,
                      ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
             if kind in self._errors:
@@ -655,9 +700,11 @@ class CodexTurnEvidence:
             text += OUTPUT_TRUNCATION_MARKER
         metadata = {}
         ok, _ = self.result()
+        if self.invalid_reason == "mixed_threads":
+            return JsonTerminalOutput("", self.session_id, {"invalid_reason": self.invalid_reason})
         if self.usage_tokens is not None:
             metadata["usage_tokens"] = self.usage_tokens
-        if self._source_reads and ok:
+        if self._source_reads and ok and not self._mixed_threads:
             metadata["source_reads"] = tuple(self._source_reads)
         if self._check_commands and ok:
             metadata["check_commands"] = list(self._check_commands)
@@ -670,7 +717,8 @@ class CodexTurnEvidence:
             metadata["tolerated_duplicate_key_count"] = self.tolerated_duplicate_key_count
         if self._messages and not self._empty_final_message:
             # The last agent message is the answer; earlier ones are progress notes.
-            metadata["final_message"] = self._messages[-1][:max_bytes].decode("utf-8", errors="ignore").strip()
+            final = self._messages[-1]
+            metadata["final_message"] = text if len(final) > max_bytes else final.decode("utf-8").strip()
         if self._empty_final_message:
             metadata["empty_final_message"] = True
         if self._post_terminal_message:
@@ -679,7 +727,10 @@ class CodexTurnEvidence:
 
 
 class CodexAdapter(BaseAdapter):
-    supports_source_read_receipt = True
+    # Codex runs PowerShell on Windows, which rewrites the text of a file and offers no `cat -- PATH` to observe.
+    supports_source_read_receipt = os.name != "nt"
+    # The oldest version whose session record was checked to hold each command between its call and result.
+    source_receipt_min_version = (0, 172, 0)
     accepts_image_input = True
     name = "codex"
     binary_name = "codex"
@@ -689,6 +740,9 @@ class CodexAdapter(BaseAdapter):
     supports_progress_timeout = True
     startup_stderr_banner = "Reading additional input from stdin"
     _config_root_env_key = "CODEX_HOME"
+    # One tool result must fit OUTPUT_TOKEN_LIMIT, which Codex counts as four bytes per token.
+    source_receipt_max_bytes = 36 * 1024
+    source_receipt_needs_home_writes = True
 
     def __init__(self, *, config_root: Path | None = None) -> None:
         self.config_root = config_root
@@ -832,8 +886,7 @@ class CodexAdapter(BaseAdapter):
             )
 
         binary = context.binary
-        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context)
-        version = out_v.splitlines()[0] if rc_v == 0 and out_v else None
+        version = self.native_version(context)
 
         rc_a, out_a, err_a = run_probe_cmd(
             [binary, "login", "status"], context=context
@@ -911,6 +964,9 @@ class CodexAdapter(BaseAdapter):
         validate_option_operand(request.resume_session_id, "session ID")
         binary = request.binary_path or self._find_binary() or self.binary_name
         argv = [binary, "exec", "-c", "mcp_servers={}", "--json"]
+        if request.source_receipts:
+            # Neither the profile's settings nor a model's default may cut a reading earlier than expected.
+            argv.extend(["-c", f"tool_output_token_limit={OUTPUT_TOKEN_LIMIT}"])
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
             argv.extend(["-s", "read-only"])
         else:
@@ -938,6 +994,23 @@ class CodexAdapter(BaseAdapter):
             argv.extend(["--", request.prompt])
         return argv
 
+    def _home(self) -> Path:
+        return self.config_root or Path.home() / ".codex"
+
+    def source_record_refusal(self) -> str | None:
+        return unusable_sessions(self._home())
+
+    def execute(self, request: RunRequest, runner: ProcessRunner, **kwargs: Any) -> RunResult:
+        result = super().execute(request, runner, **kwargs)
+        if not request.source_receipts or not (reads := result.raw_metadata.get("source_reads")):
+            return result
+        # The event stream shows what a command printed. Count only what the model received of it.
+        shown = shown_reads(self._home(), result.provider_session_id, frozenset(reads))
+        metadata = {key: value for key, value in result.raw_metadata.items() if key != "source_reads"}
+        if shown:
+            metadata["source_reads"] = tuple(read for read in reads if read in shown)
+        return replace(result, raw_metadata=metadata)
+
     def stdout_observer(self) -> CodexTurnEvidence:
         return CodexTurnEvidence()
 
@@ -960,7 +1033,8 @@ class CodexAdapter(BaseAdapter):
                 completed, error = evidence.result()
                 validation = (completed and not proc.stdout_truncated, error)
         completed, terminal_error = validation
-        err_kind = classify_terminal_result(proc, terminal_error)
+        notices = without_records(proc.stdout)
+        err_kind = classify_terminal_result(replace(proc, stdout=notices), terminal_error)
         if err_kind == ErrorKind.NONE and not completed:
             err_kind = ErrorKind.PROCESS_ERROR
             detail = summary.metadata.get("invalid_reason")
@@ -989,13 +1063,14 @@ class CodexAdapter(BaseAdapter):
             metadata["tolerated_duplicate_key_count"] = summary.metadata.get("tolerated_duplicate_key_count")
         output_text = summary.text
         # The raw transcript can contain an agent message discarded at the turn boundary.
-        if not output_text and not summary.metadata.get("post_terminal_message"):
+        if (not output_text and not summary.metadata.get("post_terminal_message")
+                and summary.metadata.get("invalid_reason") != "mixed_threads"):
             output_text = proc.stdout.strip()
         stderr_fallback = terminal_error is not None and not terminal_error.strip()
         primary = proc.stderr if stderr_fallback else terminal_error
         retry_after = None
         if err_kind == ErrorKind.QUOTA_EXHAUSTED:
-            retry_after = extract_retry_after_seconds(primary if primary is not None else f"{proc.stderr}\n{output_text}")
+            retry_after = extract_retry_after_seconds(primary if primary is not None else f"{proc.stderr}\n{notices}")
             if stderr_fallback and retry_after is None:
                 retry_after = proc.stderr_retry_after_seconds
             metadata["result_produced"] = bool(summary.text)
@@ -1012,7 +1087,7 @@ class CodexAdapter(BaseAdapter):
                 metadata["final_message"] = message
             elif err_kind in (ErrorKind.NETWORK_ERROR, ErrorKind.PROCESS_ERROR):
                 # Codex can report a websocket idle failure as a generic process error.
-                diagnostic = (terminal_error or proc.stderr).strip().lower()
+                diagnostic = ((terminal_error or "").strip() or proc.stderr).strip().lower()
                 if diagnostic and (err_kind == ErrorKind.NETWORK_ERROR
                                    or "stream disconnected before completion" in diagnostic
                                    or ("websocket" in diagnostic and any(
@@ -1021,7 +1096,8 @@ class CodexAdapter(BaseAdapter):
                     metadata["partial_message"] = message
         err_msg = None
         if not ok:
-            diagnostic = TerminalDiagnostic.classify(primary if primary is not None else proc.stderr or proc.stdout)
+            # Like the classification above, an error output of only white space leaves the notices.
+            diagnostic = TerminalDiagnostic.classify(primary if primary is not None else proc.stderr.strip() or notices)
             refresh_failed = err_kind == ErrorKind.AUTH_REQUIRED and (
                 diagnostic.refresh_failed or (stderr_fallback and proc.stderr_refresh_failed)
             )

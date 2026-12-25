@@ -249,6 +249,10 @@ class RC6StabilizationTests(unittest.TestCase):
 
     def test_fenced_reservation_precedes_branch_creation_and_allows_retry(self):
         engine, project, request = self.worker_context()
+        writer = engine.registry.get("w")
+        writer.enqueue(FakeScriptStep(write_file=("result.txt", "previous edit")))
+        first = engine.delegate_subtask(**{**request, "spec": replace(request["spec"], idempotency_key="earlier")})
+        kept = Path(first["kept_checkout"])
         transition = engine.store.transition_task
 
         def fail_reservation(task_id, status, **kwargs):
@@ -266,6 +270,11 @@ class RC6StabilizationTests(unittest.TestCase):
         engine.registry.get("w").enqueue(FakeScriptStep(write_file=("result.txt", "retried edit")))
         result = engine.delegate_subtask(**request)
         self.assertEqual((result["task_id"], result["status"]), (child.task_id, "succeeded"))
+        self.assertNotEqual(result["kept_checkout"], str(kept))
+        self.assertEqual((kept / "result.txt").read_text(), "previous edit")
+        cached = engine.delegate_subtask(**request)
+        self.assertEqual(cached["kept_checkout"], result["kept_checkout"])
+        self.assertEqual((Path(cached["kept_checkout"]) / "result.txt").read_text(), "retried edit")
 
     def test_cancellation_during_reservation_prevents_checkout(self):
         engine, project, request = self.worker_context()
@@ -290,8 +299,9 @@ class RC6StabilizationTests(unittest.TestCase):
 
         def fail_after_git(args, *pos, **kwargs):
             result = run_git(args, *pos, **kwargs)
-            if args[:2] == ["worktree", "add"] and result.returncode == 0:
-                (Path(args[-2]) / "operator-notes").write_text("keep")
+            if "-b" in args and result.returncode == 0:
+                child = engine.store.find_task_by_idempotency_key(project.project_id, "worker")
+                (Path(child.worktree_path) / "operator-notes").write_text("keep")
                 raise GitError("fixture interrupted creation")
             return result
 

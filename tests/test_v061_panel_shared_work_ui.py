@@ -293,7 +293,7 @@ const {store} = await import("./js/store.js");
 Date.now = () => Date.parse("2040-01-02T10:00:00Z");
 const stage = new Element("main");
 const requests = [];
-let current = {id: "job", chat_id: "chat", title: "Fixture", mode: "analysis", status: "queued", text: "Prompt"};
+let current = {id: "job", chat_id: "chat", title: "Fixture", mode: "analysis", status: "queued", cancelable: true, text: "Prompt"};
 const quota = {profile: "fixture", observed_at: "2040-01-02T09:00:00Z",
   windows: [{name: "Weekly", remaining_pct: 42, stale: true}]};
 let submitted;
@@ -317,8 +317,8 @@ globalThis.fetch = async (path, {method, body}) => {
   else if (path.endsWith("/share")) response = {share: {destination: "Fixture owner", message: "<b>Literal result</b>", digest: "share"}};
   else if (method === "POST" && path.startsWith("/api/work/job/")) {
     if (path.endsWith("/approve")) current = {...current, status: "scheduled", approval: null};
-    if (path.endsWith("/cancel")) current = {...current, status: "canceled"};
-    if (path.endsWith("/resume")) current = {...current, status: "queued"};
+    if (path.endsWith("/cancel")) current = {...current, status: "canceled", cancelable: false};
+    if (path.endsWith("/resume")) current = {...current, status: "queued", cancelable: true};
     if (path.endsWith("/review")) current = {...current, review: {...current.review, passed: Number(data.passed)}};
     if (path.endsWith("/share/confirm")) current = {...current, share_state: "sent"};
     response = {job: current};
@@ -453,7 +453,7 @@ await tick();
 assert.match(panel.textContent, /Running/);
 panel.close();
 
-panel = await open({status: "succeeded", result: "Fixture", review: {digest: "review", passed: null}});
+panel = await open({status: "succeeded", cancelable: false, result: "Fixture", review: {digest: "review", passed: null}});
 assert.equal(named(panel, "Cancel"), undefined);
 click(panel, "Record verdict");
 await expectPost(panel, "Failed", "/review", {digest: "review", passed: false});
@@ -469,6 +469,12 @@ assert.equal(named(panel, "Share to Telegram"), undefined);
 assert.ok(requests.some(([method, path]) => method === "GET" && path === "/api/work/job?include=attribution"));
 panel.close();
 
+panel = await open({status: "succeeded", cancelable: true, private_copy: "/fixture/work-job"});
+assert.match(panel.textContent, /\/fixture\/work-job/);
+await expectPost(panel, "Remove", "/cancel", {delete_copy: true});
+panel.close();
+current = {...current, private_copy: null};
+
 change(stage.querySelector("select"), "workspace");
 const composer = stage.querySelector("form");
 assert.ok(!composer.hidden);
@@ -480,7 +486,7 @@ composer.dispatchEvent(new Event("submit", {cancelable: true}));
 await tick();
 await tick();
 const scopedPosts = requests.filter(([method]) => method === "POST").slice(-2);
-assert.deepEqual(scopedPosts[0], ["POST", "/api/chats", {workspace_id: "workspace"}]);
+assert.deepEqual([scopedPosts[0][1], scopedPosts[0][2].workspace_id], ["/api/chats", "workspace"]);
 assert.equal(scopedPosts[1][1], "/api/chats/scoped/messages");
 assert.equal(scopedPosts[1][2].text, "Project question");
 assert.equal(scopedPosts[1][2].workspace_id, "workspace");

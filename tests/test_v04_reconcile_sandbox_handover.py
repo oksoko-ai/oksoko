@@ -19,15 +19,16 @@ from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, resolve_paths
-from oksoko.conversation import ConversationService
+from oksoko.conversation import MAX_REPLY_CHARS, ConversationService
 from oksoko.core import OksokoEngine, SubtaskSpec
-from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree, remove_isolated_worktree
+from oksoko.git_utils import capture_worktree_deliverable, create_isolated_worktree
 from oksoko.models import AgentProfile, Availability, Mode, PermissionScope, QuotaSnapshot, QuotaWindow, Role, TaskStatus
 from oksoko.platform import LinuxPlatformAdapter, PlatformUnsupportedError
-from oksoko.runner import ProcessRunner
+from oksoko.runner import OUTPUT_TRUNCATION_MARKER, ProcessRunner
+from oksoko.security import sanitize_persisted_text
 from oksoko.web import LOOPBACK, _PanelHandler
-from oksoko.work import WorkService
-from oksoko.work_execution import WorkExecution, stage_key, work_workspace
+from oksoko.work import _RECOVERY_REVIEW, WorkService
+from oksoko.work_execution import IncompleteStage, WorkExecution, WorkFailed, recovered_stage, stage_key, work_workspace
 
 
 class OfflineFixture(unittest.TestCase):
@@ -76,12 +77,14 @@ class PanelRecoveryTests(OfflineFixture):
                     (self.job_id, "author"),
                 ).fetchone()
             self.assertEqual(tuple(binding), (project.project_id, self.key))
+            self.assertEqual(self.work.completed_stage(self.job_id, "author:frame"), {"complete": True})
             self.assertEqual(kwargs["expected_project_id"], project.project_id)
             self.assertEqual(kwargs["idempotency_key"], self.key)
             return original(**kwargs)
 
         with patch.object(self.core, "run_managed_task", side_effect=check_dispatch):
-            with patch.object(self.work, "save_stage", side_effect=crash_after_core), self.assertRaises(SimulatedCrash):
+            with patch.object(WorkExecution, "_metrics", side_effect=crash_after_core), \
+                    self.assertRaises(SimulatedCrash):
                 WorkExecution(self.work, self.job)._stage("author", "Summarize this.", pinned="fixture")
         project = self.core.store.get_project_by_path(self.workspace)
         task = self.core.store.find_task_by_idempotency_key(project.project_id, self.key)
@@ -148,7 +151,7 @@ class PanelRecoveryTests(OfflineFixture):
 
         spec = SubtaskSpec("Review the source.", provider="worker", permission_scope=PermissionScope.CHAT_ONLY)
         with report(self.adapter, "Director answer"), report(worker, "Worker evidence"):
-            with patch.object(self.work, "save_stage", side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
+            with patch.object(WorkExecution, "_metrics", side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
                 WorkExecution(self.work, self.job)._stage("team", "Synthesize findings.", pinned="fixture", workers=[spec])
 
         self.work._recover()
@@ -160,6 +163,138 @@ class PanelRecoveryTests(OfflineFixture):
         self.assertEqual(self.core.store.count_attempts(child["task_id"]), 1)
         steps = self.work.get(self.job_id)["steps"]
         self.assertEqual([step["provider"] for step in steps], ["fixture", "worker"])
+
+    def assert_cut_text_waits_for_review(self, director, finding):
+        """Lose the save of a TEAM stage whose Core task succeeded with these texts, then recover the job."""
+        worker = FakeAdapter("worker")
+        self.core.registry.register(worker)
+        self.core.config.allowed_providers.append("worker")
+
+        def report(adapter, message):
+            parse_output = adapter.parse_output
+            return patch.object(adapter, "parse_output", side_effect=lambda proc: replace(
+                parse_output(proc), raw_metadata={"final_message": message},
+            ))
+
+        class SimulatedCrash(BaseException):
+            pass
+
+        spec = SubtaskSpec("Review the source.", provider="worker", permission_scope=PermissionScope.CHAT_ONLY)
+        with report(self.adapter, director), report(worker, finding):
+            with patch.object(WorkExecution, "_metrics", side_effect=SimulatedCrash), self.assertRaises(SimulatedCrash):
+                WorkExecution(self.work, self.job)._stage("team", "Synthesize.", pinned="fixture", workers=[spec])
+        project = self.core.store.get_project_by_path(work_workspace(self.core, self.job_id, "team"))
+        task = self.core.store.find_task_by_idempotency_key(project.project_id, stage_key(self.job_id, "team"))
+        self.assertEqual(task.status, TaskStatus.SUCCEEDED)
+        for _ in range(2):
+            self.work._recover()
+        self.assertIsNone(self.work.completed_stage(self.job_id, "team"))
+        # The owner sees that the step needs a look. The finished call is not repeated.
+        job = self.work.get(self.job_id)
+        self.assertEqual((job["status"], job["error"]), ("needs_review", _RECOVERY_REVIEW))
+        self.assertIsNone(self.work._claim())
+        self.assertEqual(self.core.store.count_attempts(task.task_id), 1)
+
+    def test_an_answer_that_the_task_record_cut_is_not_recovered_as_the_result_of_a_stage(self):
+        self.assert_cut_text_waits_for_review("Long answer. " * 400, "Worker evidence")  # The record keeps 4,096.
+
+    def test_a_worker_report_that_the_task_record_cut_is_not_recovered_for_a_later_review(self):
+        self.assert_cut_text_waits_for_review("Director answer", "Long finding. " * 400)
+
+    def test_a_saved_stage_rebuilt_from_a_shortened_report_waits_for_review(self):
+        cut = sanitize_persisted_text("Long finding. " * 400)
+        finding = "a" * 4093 + "."
+        joined = "Note.\n" + finding
+        raw = "Answer" + OUTPUT_TRUNCATION_MARKER
+        execution = WorkExecution(self.work, self.job)
+        long_answer = sanitize_persisted_text("Long answer. " * 1500, MAX_REPLY_CHARS)
+        for case, answer, output, final, review in (
+            ("answer", cut, "Report", None, True), ("fallback", "Answer", cut, None, True),
+            ("final", "Answer", "Report", cut, True), ("runner", "Answer", raw, None, True),
+            ("runner answer", raw.strip(), "Report", None, True),
+            # The record of an older version leaves open whether its notes or its report were cut.
+            ("notes", "Answer", cut, "Report", True), ("complete", "Answer", cut, "Report", False),
+            ("stored cut", "Answer", sanitize_persisted_text(joined), finding, True),
+            ("full output", "Answer", joined, finding, False),
+            ("quoted", cut + " is an example.", raw + " is another one.", None, False),
+            ("reply limit", long_answer, "Report", None, False),
+        ):
+            with self.subTest(case=case):
+                stage = {"director_provider": "fixture", "task_id": "task", "output": answer,
+                         "worker_results": [{"output": output, "final_message": final}],
+                         **({"complete": True} if case == "complete" else {})}
+                with self.history._database() as connection:
+                    connection.execute("INSERT OR REPLACE INTO panel_work_stages VALUES (?, 'team', ?)",
+                                       (self.job_id, json.dumps(stage)))
+                if review:
+                    with self.assertRaises(WorkFailed) as caught:
+                        execution._stage("team", "Continue.")
+                    self.assertEqual(caught.exception.status, "needs_review")
+                    self.assertEqual(str(caught.exception), _RECOVERY_REVIEW)
+                else:
+                    self.assertEqual(execution._stage("team", "Continue.")[1], answer)
+        self.work.save_stage(self.job_id, "verify", {**stage, "output": cut, "worker_results": []})
+        with patch.object(execution, "_choose", return_value="fixture"), self.assertRaises(WorkFailed):
+            execution._review_task("Answer", set(), "task")
+        self.assertEqual(self.adapter.calls, [])
+
+    def test_damaged_frame_does_not_prevent_recovery_or_the_next_job(self):
+        with patch.object(WorkExecution, "_metrics", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.work._run(self.job)
+        good = self.work.submit(None, {"text": "Summarize this.", "mode": "auto", "request_id": "good"})
+        for frame in ("[]", "7", "null", "{", b"\xff", '{"complete": 1}'):
+            with self.subTest(frame=frame):
+                with self.history._database() as db:
+                    db.execute("DELETE FROM panel_work_stages WHERE stage = 'author'")
+                    db.execute("UPDATE panel_work SET status = 'running', error = NULL WHERE id = ?", (self.job_id,))
+                    db.execute("UPDATE panel_work_stages SET result = CAST(? AS TEXT) WHERE stage = 'author:frame'",
+                               (frame,))
+                with patch("oksoko.work.recovered_stage", wraps=recovered_stage) as recover:
+                    self.assertFalse(self.work._recover())
+                self.assertIs(recover.call_args.kwargs["complete_frame"], False)
+                self.assertEqual(self.work.get(self.job_id)["status"], "queued")
+                self.assertEqual(self.work.completed_stage(self.job_id, "author")["output"], "Recovered answer")
+        for _ in range(2):
+            self.work._run(self.work._claim())
+        self.assertEqual(self.work.get(self.job_id)["status"], "succeeded")
+        self.assertEqual(self.work.get(good["id"])["status"], "succeeded")
+
+    def test_a_saved_list_sends_only_its_job_to_review(self):
+        self.work.progress(self.job_id, "author", "running")
+        with self.history._database() as db:
+            db.execute("INSERT INTO panel_work_stages VALUES (?, 'author', '[]')", (self.job_id,))
+        good = self.work.submit(None, {"text": "Summarize this.", "mode": "auto", "request_id": "good"})
+        self.assertFalse(self.work._recover())
+        job = self.work.get(self.job_id)
+        self.assertEqual((job["status"], job["error"]), ("needs_review", _RECOVERY_REVIEW))
+        with self.assertRaises(IncompleteStage) as caught:
+            self.work.completed_stage(self.job_id, "author")
+        self.assertEqual(caught.exception.status, "needs_review")
+        self.work._run(self.work._claim())
+        self.assertEqual(self.work.get(good["id"])["status"], "succeeded")
+
+    def test_a_nonfinite_saved_check_does_not_break_the_job_list(self):
+        with self.history._database() as connection:
+            connection.execute("UPDATE panel_work SET verification = ? WHERE id = ?",
+                               ('[{"label":"Check","detail":[1e999]}]', self.job_id))
+        jobs = self.work.list()
+        self.assertEqual(jobs[0]["verification"], [])
+        json.dumps(jobs, allow_nan=False)
+
+    def test_the_cli_translates_saved_steps_and_checks_only_for_display(self):
+        self.work.progress(self.job_id, "team", "succeeded", children=[{"status": "succeeded", "provider": "fixture"}])
+        checks = [{"label": "Alt görev 1 değerlendirmesi"}, {"label": "D · Dayanak", "detail": "Dayanak"}]
+        with self.history._database() as connection:
+            connection.execute("UPDATE panel_work SET verification = ? WHERE id = ?", (json.dumps(checks), self.job_id))
+        with redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(main(["--json", "work", "status", self.job_id], engine=self.core), 0)
+        job = json.loads(stdout.getvalue())
+        self.assertEqual([s["label"] for s in job["steps"]], ["Run and combine subtasks", "Subtask 1"])
+        self.assertEqual(job["verification"], [
+            {"label": "Subtask 1 review"}, {"label": "D · Grounding", "detail": "Dayanak"},
+        ])
+        self.assertEqual(self.work.get(self.job_id)["verification"], checks)
 
     def test_bound_stage_without_launch_can_be_queued(self):
         self.workspace.mkdir(parents=True)
@@ -214,7 +349,8 @@ class PanelDeliveryTests(OfflineFixture):
                 worktree, core.paths.deliverables_dir / project.project_id, self.task_id,
             )
         finally:
-            remove_isolated_worktree(worktree)
+            self.git("worktree", "remove", "--force", str(worktree.worktree_path))
+            self.git("branch", "-D", worktree.branch_name)
         host = f"{LOOPBACK}:3100"
         self.server = SimpleNamespace(host=host, origin=f"http://{host}", token="fixture-token",
                                       jobs=SimpleNamespace(engine=core))

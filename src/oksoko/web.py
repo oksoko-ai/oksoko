@@ -79,7 +79,7 @@ from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
 from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
-from oksoko.store import LeaseConflictError, StoreError, safe_error_detail
+from oksoko.store import ANY_DIRECTORY, LeaseConflictError, ProjectDirectoryChangedError, StoreError, safe_error_detail
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
 from oksoko.ui.assets import load_asset, render_index_html
@@ -96,6 +96,7 @@ LINUX_PANEL_PORT = 8765
 MAX_BODY = 16_384
 MAX_PROMPT = 2_000
 MAX_WAITING = 8
+WORK_START_RETRY_SECONDS = 3
 ATTEMPT_TIMEOUT = 120
 WRITE_TIMEOUT = 1800
 SUBMISSION_SCOPES = (PermissionScope.READ_ONLY.value, PermissionScope.WORKSPACE_WRITE.value)
@@ -470,6 +471,8 @@ _AGENT_REASON_KEYS = {
 def _agent_reason_text(lang: str, kind: str, reason: str | None, action: str,
                        usable: float | None = None, threshold: float | None = None,
                        settings: Sequence[str] = ()) -> str:
+    if kind == "agy" and reason == "unsupported_capability":
+        return translate(lang, "error.agy_readonly")
     if reason == "paid_session":
         return translate(lang, "signin.paid_session")
     if reason == "settings_override":
@@ -501,6 +504,8 @@ def _task_payload(task: TaskRecord, lang: str = "en") -> dict[str, Any]:
     if (task.assigned_provider == "grok" and task.permission_scope == PermissionScope.CHAT_ONLY
             and detail == "process_error (phase=isolation, reason=isolation_required)"):
         detail = translate(lang, "agent.grok_chat_only")
+    elif detail == translate("en", "error.agy_readonly"):
+        detail = translate(lang, "error.agy_readonly")
     elif detail == translate("en", "error.quota_after_result"):
         detail = translate(lang, "error.quota_after_result")
     return {
@@ -570,6 +575,7 @@ def _deliverable_payload(item: dict[str, Any]) -> dict[str, Any]:
     counts = Counter(entry["status"] for entry in files)
     payload.update({
         "manifest_sha256": item["manifest_sha256"],
+        "unfinished": item.get("unfinished") is True,
         "created_at": redact_data(manifest.get("created_at")),
         "base_ref": redact_data(manifest.get("base_ref")),
         "branch_name": redact_data(manifest.get("branch_name")),
@@ -686,14 +692,18 @@ class PanelJobs:
 
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
                scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
-               effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL) -> str:
+               effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL,
+               directory_identity: str | None | object = ANY_DIRECTORY) -> str:
         job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority)
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
                 raise RequestError(503, "error.queue_full")
             try:
-                activity_id = self.engine.store.start_project_activity(project.project_id, "panel_job")
+                activity_id = self.engine.store.start_project_activity(
+                    project.project_id, "panel_job", directory_identity=directory_identity)
+            except ProjectDirectoryChangedError as exc:
+                raise RequestError(409, "error.chat_directory_changed") from exc
             except (StoreError, OSError, sqlite3.Error) as exc:
                 raise RequestError(409, "error.project_busy") from exc
             lane.append(replace(job, activity_id=activity_id))
@@ -778,7 +788,9 @@ class PanelJobs:
             return "error.project_quota_denied"
         except BillingAdmissionDenied as exc:
             return "error.project_paid_session" if exc.reason == "paid_session" else "error.project_billing_unverified"
-        except WorkerUnavailable:
+        except WorkerUnavailable as exc:
+            if str(exc) == translate("en", "error.agy_readonly"):
+                return "error.agy_readonly"
             return "error.project_no_eligible_provider"
         except PolicyViolationError:
             return "error.project_policy"
@@ -1115,6 +1127,9 @@ class PanelServer(http.server.ThreadingHTTPServer):
         self._connector_lock = threading.Lock()
         self._connector_registry: ConnectorRegistry | None = None
         self._custom_api_hosts: tuple[str, ...] = ()
+        self._work_lock = threading.Lock()
+        self._work_stop = threading.Event()
+        self._work_starter: threading.Thread | None = None
         super().__init__((LOOPBACK, port), _PanelHandler)
         self.host = LOOPBACK if self.server_port == 80 else f"{LOOPBACK}:{self.server_port}"
         self.origin = f"http://{self.host}"
@@ -1140,11 +1155,30 @@ class PanelServer(http.server.ThreadingHTTPServer):
             self._telegram_token_lock = threading.Lock()
             self._telegram_token: tuple[str, str, float] | None = None
             self._config_lock = threading.Lock()
+            if self.work is None:
+                self._work_starter = threading.Thread(target=self._start_work, name="oksoko-work-start", daemon=True)
+                self._work_starter.start()
         except BaseException:
             if (work := getattr(self, "work", None)) is not None:
                 work.close()
             super().server_close()
             raise
+
+    def _start_work(self) -> None:
+        # The history can be busy or unreadable for a moment while the panel starts.
+        while not self._work_stop.wait(WORK_START_RETRY_SECONDS):
+            try:
+                work = WorkService(self.conversations, start=False)
+            except ConversationError:
+                continue
+            with self._work_lock:
+                if not self._work_stop.is_set():
+                    work._thread.start()
+                    self.onboarding.folders = work.folders
+                    self.work = work
+                    return
+            work.close()  # The server closed while the service was created.
+            return
 
     def connector_registry(self) -> ConnectorRegistry:
         with self._connector_lock:
@@ -1246,7 +1280,10 @@ class PanelServer(http.server.ThreadingHTTPServer):
                 service.shutdown()
             if (flows := getattr(self, "auth_flows", None)) is not None:
                 flows.shutdown()
-            if (work := getattr(self, "work", None)) is not None:
+            with self._work_lock:
+                self._work_stop.set()  # A service that the retry creates from now on closes itself.
+                work = getattr(self, "work", None)
+            if work is not None:
                 work.close()
             if jobs is not None:
                 jobs.join()
@@ -2307,12 +2344,16 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         _validate_project_prompt(prompt)
         if any(self.server.token in value for value in data.values()):
             raise RequestError(400, "error.key_in_prompt")
-        project = self._project(data["project_id"])
+        found = self.server.jobs.engine.store.get_project_and_directory(self._project(data["project_id"]).project_id)
+        if found is None:
+            raise RequestError(404, "error.project_removed")
+        project, directory_identity = found
         provider = data.get("provider")
         if provider is not None and provider not in project.allowed_providers:
             raise RequestError(400, "error.provider_not_allowed")
         options = {key: data[key] for key in ("provider", "scope", "model", "effort") if key in data}
         options["priority"] = TaskPriority(data.get("priority", TaskPriority.NORMAL.value))
+        options["directory_identity"] = directory_identity
         for key in ("model", "effort"):
             validate_option_operand(options.get(key), key)
         return project, prompt.strip(), options
@@ -2338,9 +2379,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "GET":
                 return 200, {"chats": service.list_chats(workspace_id=workspace_id)}
             data = self._read_json()
-            if data and (data.keys() != {"workspace_id"} or not isinstance(data["workspace_id"], str)):
+            if not data.keys() <= {"workspace_id", "chat_id"} or not all(isinstance(value, str) for value in data.values()):
                 raise RequestError(400, "error.workspace_optional")
-            return 201, {"chat": service.create_chat(workspace_id=data.get("workspace_id"))}
+            return 201, {"chat": service.create_chat(**data)}
 
         if match is None:
             raise RequestError(404, "error.chat_missing")
@@ -2415,8 +2456,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             data = self._read_json()
             if action == "/approve" and set(data) == {"digest"}:
                 return 200, {"job": service.approve(key, data["digest"])}
-            if action == "/cancel" and not data:
-                return 200, {"job": service.cancel(key)}
+            if action == "/cancel" and (not data or data.keys() == {"delete_copy"} and data["delete_copy"] is True):
+                return 200, {"job": service.cancel(key, delete_copy=bool(data))}
             if action == "/resume" and not data:
                 return 200, {"job": service.resume(key)}
             if action == "/review" and set(data) == {"digest", "passed"}:

@@ -174,14 +174,21 @@ def read_bot_jobs(
     *,
     limit_finished: int = MAX_FINISHED_JOBS,
 ) -> list[dict[str, Any]]:
-    """Read jobs for the allowed owner from the bot SQLite database in read-only mode."""
-    if not db_path.exists():
+    """Read jobs for the allowed owner from the bot SQLite database in read-only mode.
+
+    A database that cannot be read raises its error, because a busy one is not one without jobs.
+    """
+    try:
+        # Path.exists() also answers False for a directory that cannot be searched, since Python 3.14.
+        db_path.stat()
+    except FileNotFoundError:
         return []
     uri = f"file:{quote(str(db_path), safe='/')}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=2.0)
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")  # Both lists must see the same job states.
         active = conn.execute(
             "SELECT * FROM jobs WHERE chat_id=? AND status IN ('staging_attachment', 'running', 'queued', 'paused_quota') "
             "ORDER BY id ASC",
@@ -193,8 +200,6 @@ def read_bot_jobs(
             (allowed_user_id, limit_finished),
         ).fetchall()
         return [dict(row) for row in (*active, *finished)]
-    except sqlite3.Error:
-        return []
     finally:
         conn.close()
 
@@ -335,6 +340,7 @@ def build_state_payload(
     ref = time.time() if now is None else float(now)
     active_jobs: list[dict[str, Any]] = []
     finished_jobs: list[dict[str, Any]] = []
+    directories: dict[int, tuple[str, str]] = {}
     task_id_count = 0
     for row in jobs_rows:
         if row.get("chat_id") != allowed_user_id:
@@ -363,6 +369,7 @@ def build_state_payload(
                                             project_path=project_path, multiline=True)
         if status in _ACTIVE_STATUSES:
             active_jobs.append(entry)
+            directories[entry["id"]] = (str(project_path), "") if project_path else ("", entry["project"])
         else:
             finished_jobs.append(entry)
 
@@ -373,12 +380,13 @@ def build_state_payload(
     )
     finished_jobs = finished_jobs[:MAX_FINISHED_JOBS]
 
-    queue_map: dict[str, dict[str, Any]] = {}
+    # The bot runs the jobs of each project directory on their own, also of two directories with one name.
+    queue_map: dict[tuple[str, str], dict[str, Any]] = {}
     for job in active_jobs:
         if job["status"] not in ("running", "queued"):
             continue
         bucket = queue_map.setdefault(
-            job["project"],
+            directories[job["id"]],
             {"project": job["project"], "running": [], "queued": []},
         )
         summary = {"id": job["id"], "text": job["text"], "scope": job["scope"], "agent": job["agent"]}
@@ -386,15 +394,23 @@ def build_state_payload(
             bucket["running"].append(summary)
         else:
             bucket["queued"].append(summary)
+    # The paths stay private, so equal names get a number in the order of their directories.
+    named: dict[str, list[dict[str, Any]]] = {}
+    for _, info in sorted(queue_map.items()):
+        named.setdefault(info["project"], []).append(info)
+    for same in named.values():
+        if len(same) > 1:
+            for number, info in enumerate(same, 1):
+                info["project"] += f" ({number})"
     queues = [
         {
-            "project": project,
+            "project": info["project"],
             "running": info["running"],
             "queued": info["queued"],
             "running_count": len(info["running"]),
             "queued_count": len(info["queued"]),
         }
-        for project, info in sorted(queue_map.items())
+        for _, info in sorted(queue_map.items(), key=lambda item: (item[1]["project"], item[0]))
     ]
 
     jobs = [*active_jobs, *finished_jobs]
@@ -761,6 +777,8 @@ summary {{ cursor: pointer; color: var(--hint); font-size: 0.85rem; }}
     if (quotas.length === 0) {{
       quotaList.appendChild(el("div", "empty", "Kayıtlı kota bilgisi yok."));
     }} else {{
+      // A job names its profile but not the quota pool it uses. Show it once per profile.
+      const listedProfiles = new Set();
       quotas.forEach(function (q) {{
         const card = el("div", "card");
         const top = el("div", "row");
@@ -774,8 +792,11 @@ summary {{ cursor: pointer; color: var(--hint); font-size: 0.85rem; }}
           ? "exhausted" : (q.availability || "unknown");
         top.appendChild(el("span", "badge b-" + av, AVAIL_LABELS[av] || av));
         card.appendChild(top);
-        const assigned = active.filter(j => j.assigned && j.status === "running" && j.agent === q.name?.split(" · ")[0]);
-        if (assigned.length) card.appendChild(el("div", "meta", "Aktif işler · " + assigned.map(j => "#" + j.id).join(", ")));
+        const agent = q.name?.split(" · ")[0];
+        const assigned = listedProfiles.has(agent) ? []
+          : active.filter(j => j.assigned && j.status === "running" && j.agent === agent);
+        listedProfiles.add(agent);
+        if (assigned.length) card.appendChild(el("div", "meta", "Bu profildeki aktif işler · " + assigned.map(j => "#" + j.id).join(", ")));
         const known = hasPct && av !== "unknown";
         const value = known ? "%" + q.remaining_pct.toLocaleString("tr-TR") : "bilinmiyor";
         card.appendChild(el("div", "reading", (stale ? "Son okuma · " : "Kalan · ") + value));

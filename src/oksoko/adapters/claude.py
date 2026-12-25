@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -25,7 +26,9 @@ from oksoko.adapters.base import (
     parse_json_terminal,
     run_bounded_json,
     run_probe_cmd,
+    without_records,
 )
+from oksoko.adapters.claude_reads import ClaudeReadCollector
 from oksoko.adapters.context import NativeContext, quota_digest, quota_identifier, unique_provider_json
 from oksoko.billing import BillingEvidence, claude_billing
 from oksoko import claude_statusline
@@ -69,6 +72,9 @@ CLAUDE_AUTH_MESSAGE = "Claude is not logged in with a verified subscription acco
 CLAUDE_PAID_API_MESSAGE = "Claude uses paid API billing; subscription quota is not measured and stays unknown."
 _OBSERVATION_CONTEXT: ContextVar[tuple[Path, str] | None] = ContextVar(
     "oksoko_claude_stream_observation", default=None,
+)
+_SOURCE_CONTEXT: ContextVar[tuple[tuple[str, ...], tuple[Path, ...]] | None] = ContextVar(
+    "oksoko_claude_source_receipts", default=None,
 )
 
 
@@ -134,7 +140,9 @@ def _claude_diagnostic(
     stderr = proc.stderr.strip()
     # A warning containing an incidental HTTP number is weaker than a terminal error.
     warning = stderr.lower().startswith("warning:")
-    stderr_kind = _claude_error(re.sub(r"\b(?:401|403)\b", "", stderr) if warning else stderr)
+    if warning:
+        stderr = re.sub(r"\b(?:401|403)\b", "", stderr)
+    stderr_kind = _claude_error(stderr)
     if terminal_error:
         if "classification_evidence" in metadata:
             kind = ErrorKind(terminal_error)
@@ -144,8 +152,9 @@ def _claude_diagnostic(
         if kind == ErrorKind.QUOTA_EXHAUSTED and retry is None:
             retry = extract_retry_after_seconds(stderr) or proc.stderr_retry_after_seconds
     else:
-        # A nonzero exit can have only a CLI diagnostic. Do not scan JSON events for keywords.
-        message = stderr or ("" if proc.stdout_truncated else proc.stdout.strip())
+        # A nonzero exit can have only a CLI diagnostic.
+        notice = "" if proc.stdout_truncated else without_records(proc.stdout)
+        message = notice or stderr if warning else stderr or notice
         if not message and proc.stderr_error_kind is not None:
             # The capacity check deliberately discards both raw streams.
             return TerminalDiagnostic(proc.stderr_error_kind, proc.stderr_retry_after_seconds, proc.stderr_refresh_failed)
@@ -158,7 +167,7 @@ def _claude_diagnostic(
             kind = ErrorKind(diagnostic) if diagnostic else ErrorKind.PROCESS_ERROR
         retry = extract_retry_after_seconds(message)
         if kind == ErrorKind.QUOTA_EXHAUSTED:
-            metadata["classification_evidence"] = "stderr" if stderr else "stdout"
+            metadata["classification_evidence"] = "stdout" if message == notice else "stderr"
 
     if ErrorKind.POLICY_REFUSAL in (stderr_kind, proc.stderr_error_kind):
         return TerminalDiagnostic(ErrorKind.POLICY_REFUSAL)
@@ -169,15 +178,26 @@ def _claude_diagnostic(
     return TerminalDiagnostic(kind, retry if kind == ErrorKind.QUOTA_EXHAUSTED else None)
 
 
+def _is_terminal(record: dict[str, Any]) -> bool:
+    """Tell whether a record ends the run. Claude can print an error without a type."""
+    kind = record.get("type")
+    return kind in ("result", "error") or not kind and "error" in record
+
+
 class _ClaudeJsonObserver(BoundedJsonObserver):
     def __init__(self) -> None:
         super().__init__("claude")
 
+    @classmethod
+    def _decode_object(cls, raw: bytes) -> dict[str, Any]:
+        # JSON refuses a leading byte order mark, which would hide even a terminal error record.
+        return super()._decode_object(raw.removeprefix(codecs.BOM_UTF8))
+
     def _parse_object(self, parsed: dict[str, Any]) -> tuple[bool, str | None]:
-        if parsed.get("type") == "error" or (not parsed.get("type") and "error" in parsed):
-            parsed = {**parsed, "type": "result", "is_error": True}
-        if parsed.get("type") != "result":
+        if not _is_terminal(parsed):
             return False, None
+        if parsed.get("type") != "result":
+            parsed = {**parsed, "type": "result", "is_error": True}
         completed, error = super()._parse_object(parsed)
         if error is None:
             return completed, None
@@ -231,6 +251,7 @@ class ClaudeStreamObserver(_ClaudeJsonObserver):
         self._profile = profile
         self._accumulator = RateLimitAccumulator()
         self._recorded = False
+        self._incomplete_result = False
         self._pending = bytearray()
         self._received_at = None
 
@@ -292,7 +313,7 @@ class ClaudeStreamObserver(_ClaudeJsonObserver):
                 self._accumulator.feed(single, observed_at=self._received_at)
             self._output = None
             return False, None
-        if single.get("type") in ("result", "error"):
+        if _is_terminal(single):
             return self._parse_object(single)
         self._output = None
         return False, None
@@ -307,8 +328,7 @@ class ClaudeStreamObserver(_ClaudeJsonObserver):
                 event = self._decode_object(line)
             except (ValueError, RecursionError):
                 continue
-            kind = event.get("type")
-            if kind in ("result", "error"):
+            if _is_terminal(event):
                 saw_result = True
                 try:
                     previous = self._output
@@ -317,9 +337,80 @@ class ClaudeStreamObserver(_ClaudeJsonObserver):
                         self._output.metadata["result_produced"] = True
                 except (ValueError, RecursionError):
                     outcome = (False, None)
+                if not outcome[0]:
+                    self._incomplete_result = True
         if not saw_result:
             self._output = None
         return outcome
+
+
+class ClaudeSourceObserver(ClaudeStreamObserver):
+    """Collect source-read receipts from complete stream records without retaining the transcript.
+
+    ProcessRunner feeds one record at a time. File contents pass through here, so only terminal
+    and quota records reach the bounded buffer of the parent class. For oversized records the
+    runner sends only a prefix, which can rule out a lost terminal result.
+    """
+
+    line_oriented = True
+
+    def __init__(
+        self, reads: ClaudeReadCollector, state_dir: Path | None = None, profile: str | None = None,
+    ) -> None:
+        super().__init__(state_dir, profile)
+        self._reads = reads
+        self._terminal = False
+        self._sessions: set[object] = set()
+        self._completed = False
+
+    def feed_long_record(self, prefix: bytes) -> None:
+        self._reads.interrupt()
+        self._check_lost_result(prefix)
+
+    def _check_lost_result(self, prefix: bytes) -> None:
+        # Only a leading type can identify a nonterminal record without parsing its missing tail.
+        match = re.match(rb'\s*\{\s*"type"\s*:\s*"([^"\\]+)"', prefix.removeprefix(codecs.BOM_UTF8))
+        if not match or match[1] in (b"result", b"error"):
+            self._incomplete_result = True
+
+    def feed(self, chunk: bytes | str | None) -> None:
+        if chunk is None:
+            self._reads.interrupt()
+            return
+        raw = chunk.encode("utf-8", errors="replace") if isinstance(chunk, str) else chunk
+        for record in raw.split(b"\n"):
+            if not record.strip():
+                continue
+            try:
+                event = self._decode_object(record)
+            except (ValueError, RecursionError):
+                # Each message has an "id", also if escapes hide its letters. A plain notice has none.
+                self._reads.interrupt(record.count(b'"id"') + record.count(b"\\u"))
+                if record.removeprefix(codecs.BOM_UTF8).lstrip().startswith(b"{"):
+                    self._check_lost_result(record)
+                continue
+            terminal = _is_terminal(event)
+            if terminal or event.get("type") == "rate_limit_event":
+                if terminal:
+                    self._terminal = True
+                    session = event.get("session_id")
+                    self._sessions.add(session if isinstance(session, str) else None)
+                super().feed(record + b"\n")
+            elif not self._terminal:
+                self._reads.feed(event)
+
+    def result(self) -> tuple[bool, str | None]:
+        outcome = super().result()
+        self._completed = outcome == (True, None) and not self._incomplete_result
+        return outcome
+
+    def output_summary(self, max_bytes: int) -> JsonTerminalOutput | None:
+        summary = super().output_summary(max_bytes)
+        if summary is None or not self._completed or len(self._sessions) != 1:
+            return summary
+        (session,) = self._sessions
+        reads = self._reads.receipts(session)
+        return replace(summary, metadata={**summary.metadata, "source_reads": reads}) if reads else summary
 
 
 class _CapacityCheckObserver(ClaudeStreamObserver):
@@ -391,6 +482,9 @@ class ClaudeAdapter(BaseAdapter):
     binary_name = "claude"
     provider_name = "anthropic"
     uses_native_context = True
+    supports_source_read_receipt = True
+    source_receipt_min_version = (2, 1, 332)
+    source_reads_normalize_text = True
     _config_root_env_key = "CLAUDE_CONFIG_DIR"
 
     def __init__(self, *, config_root: Path | None = None) -> None:
@@ -451,6 +545,9 @@ class ClaudeAdapter(BaseAdapter):
             self.native_context(cwd, project_root=project_root, expected_state_roots=expected_state_roots)
         )
 
+    def native_version(self, context: NativeContext, *, cwd: Path | None = None) -> str | None:
+        return super().native_version(context, cwd=cwd or _probe_cwd())
+
     def discover_native(self, context: NativeContext | None) -> AdapterDiscovery:
         if context is None:
             return AdapterDiscovery(
@@ -467,8 +564,7 @@ class ClaudeAdapter(BaseAdapter):
         binary = context.binary
         # These commands do not need a project and may reject the managed launch flags.
         probe_cwd = _probe_cwd()
-        rc_v, out_v, _ = run_probe_cmd([binary, "--version"], context=context, cwd=probe_cwd)
-        version = out_v.splitlines()[0] if rc_v == 0 and out_v else None
+        version = self.native_version(context)
 
         rc_a, out_a, err_a = run_probe_cmd(
             [binary, "auth", "status"], context=context, cwd=probe_cwd
@@ -653,10 +749,23 @@ class ClaudeAdapter(BaseAdapter):
 
     def execute(self, request: RunRequest, runner: ProcessRunner, **kwargs: Any) -> RunResult:
         token = _OBSERVATION_CONTEXT.set(self._observation_target(request))
+        source_token = _SOURCE_CONTEXT.set(self._source_target(request))
         try:
             return super().execute(request, runner, **kwargs)
         finally:
+            _SOURCE_CONTEXT.reset(source_token)
             _OBSERVATION_CONTEXT.reset(token)
+
+    @staticmethod
+    def _source_target(request: RunRequest) -> tuple[tuple[str, ...], tuple[Path, ...]] | None:
+        if not request.source_receipts:
+            return None
+        # The CLI reports absolute paths below its own, resolved working directory.
+        names, root = tuple(request.source_receipts), request.working_dir.absolute()
+        try:
+            return names, (root, root.resolve())
+        except (OSError, RuntimeError):
+            return names, (root,)
 
     def build_command(self, request: RunRequest) -> list[str]:
         validate_option_operand(request.model, "model")
@@ -664,9 +773,9 @@ class ClaudeAdapter(BaseAdapter):
         if request.effort is not None:
             self.validate_model_selection(request.model, request.effort)
         binary = request.binary_path or self._find_binary() or self.binary_name
-        pilot = _stream_json_pilot_enabled()
-        argv = [binary, "-p", "--output-format", "stream-json" if pilot else "json"]
-        if pilot:
+        stream = _stream_json_pilot_enabled() or bool(request.source_receipts)
+        argv = [binary, "-p", "--output-format", "stream-json" if stream else "json"]
+        if stream:
             argv.append("--verbose")
         argv.extend(CLAUDE_ISOLATION_ARGS)
         if request.permission_scope in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY):
@@ -683,10 +792,12 @@ class ClaudeAdapter(BaseAdapter):
         return argv
 
     def stdout_observer(self) -> BoundedJsonObserver:
-        if not _stream_json_pilot_enabled():
-            return _ClaudeJsonObserver()
-        target = _OBSERVATION_CONTEXT.get()
-        return ClaudeStreamObserver(*target) if target is not None else ClaudeStreamObserver()
+        pilot, sources = _stream_json_pilot_enabled(), _SOURCE_CONTEXT.get()
+        # Quota observations stay part of the pilot. A source review alone records none.
+        target = (_OBSERVATION_CONTEXT.get() or ()) if pilot else ()
+        if sources is not None:
+            return ClaudeSourceObserver(ClaudeReadCollector(*sources), *target)
+        return ClaudeStreamObserver(*target) if pilot else _ClaudeJsonObserver()
 
     def parse_output(self, proc: ProcessResult) -> RunResult:
         result = parse_json_terminal(
@@ -698,6 +809,10 @@ class ClaudeAdapter(BaseAdapter):
             if result.output_text.strip():
                 evidence["result_produced"] = True
             return replace(result, output_text="", provider_session_id=None, raw_metadata=evidence)
+        if not result.ok and "source_reads" in result.raw_metadata:
+            return replace(result, raw_metadata={
+                key: value for key, value in result.raw_metadata.items() if key != "source_reads"
+            })
         return result
 
 

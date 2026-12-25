@@ -11,6 +11,11 @@ const labels = {
   split: () => text("Split", "Bölündü"),
 };
 const display = value => Object.hasOwn(labels, value) ? labels[value]() : t("unknown");
+const stagesTr = {
+  pending: "bekliyor", valid: "geçerli", incomplete: "eksik", stale: "güncel değil",
+  accepted: "kabul", rejected: "ret", unresolved: "açık",
+};
+const stage = value => locale.lang === "tr" && Object.hasOwn(stagesTr, value) ? stagesTr[value] : value;
 
 export const councilActive = council => ["running", "active", "locked"].includes(council.status);
 
@@ -20,10 +25,10 @@ export function councilResult(council) {
 }
 
 export function councilStatus(council) {
-  const audit = council.audit_status || (council.outcome?.audit_complete === true ? text("Complete", "Tamamlandı")
+  const audit = stage(council.audit_status) || (council.outcome?.audit_complete === true ? text("Complete", "Tamamlandı")
     : council.outcome?.audit_complete === false ? text("Pending", "Bekliyor") : t("unknown"));
   return [
-    text("Synthesis", "Sentez") + " · " + (council.synthesis_status || t("unknown")),
+    text("Synthesis", "Sentez") + " · " + (stage(council.synthesis_status) || t("unknown")),
     council.fix && text("Audit", "Denetim") + " · " + audit,
   ].filter(Boolean).join(" · ");
 }

@@ -200,6 +200,21 @@ const copy = {
   workDetails: ["Workflow details", "İş akışı ayrıntıları"],
   workRefreshDetails: ["Reload details", "Ayrıntıları yeniden yükle"],
   workVerification: ["Verification", "Doğrulama"],
+  workCancelCopy: ["Cancel job and delete copy", "İşi iptal et ve kopyayı sil"],
+  workCopyKept: ["Oksoko keeps this private copy until you cancel the job.",
+    "Oksoko bu özel kopyayı siz işi iptal edene kadar saklar."],
+  workCopyRetry: [
+    "If Oksoko can verify this private copy's directory, it will retry deletion with the next job and on restart.",
+    "Oksoko bu özel kopyanın dizinini doğrulayabilirse sonraki işte ve yeniden başlatıldığında silmeyi tekrar dener."
+  ],
+  workCopyOlder: [
+    "An earlier version of Oksoko left this copy of the folder. You can delete it when you no longer need it.",
+    "Oksoko’nun önceki bir sürümü klasörün bu kopyasını bıraktı. Gerekmediğinde silebilirsiniz."
+  ],
+  workCancelCopyConfirm: [
+    "Cancel this job and delete its private copy? Saved steps and results will remain available.",
+    "İş iptal edilsin ve özel kopyası silinsin mi? Kayıtlı adımlara ve sonuçlara yine ulaşabilirsiniz."
+  ],
   workReview: ["Record verdict", "Değerlendirmeyi kaydet"],
   workShare: ["Share to Telegram", "Telegram'da paylaş"],
   workSharePreview: ["Telegram share preview", "Telegram paylaşım önizlemesi"],
@@ -421,6 +436,9 @@ const copy = {
   deliverySelectIgnored: ["Select ignored files to include in the delivery.", "Teslimata eklemek istediğiniz yok sayılan dosyaları seçin."],
   deliveryReviewSelection: ["Review selection", "Seçimi incele"],
   deliveryEligible: ["Can be included", "Eklenebilir"],
+  deliveryUnfinished: ["Unfinished", "Yarım kalmış"],
+  deliveryUnfinishedHint: ["The agent ran out of time. Check these changes before you apply them, because they may be incomplete.",
+    "Ajanın süresi doldu. Değişiklikler yarım kalmış olabilir, uygulamadan önce kontrol edin."],
   deliveryUnavailable: ["Protected or unavailable", "Korumalı veya erişilemiyor"],
   deliveryIgnoredPaths: ["Ignored paths", "Yok sayılan yollar"],
   deliveryCheckoutUnreadable: ["Oksoko cannot safely check this folder for other changes, for example because the project uses external Git filters. Review the change here and apply it yourself with Git.", "Oksoko bu klasörde başka değişiklik olup olmadığını güvenle denetleyemiyor. Proje harici Git filtreleri kullanıyor olabilir. Değişikliği burada inceleyin ve Git ile kendiniz uygulayın."],
@@ -507,6 +525,7 @@ const copy = {
   diagnosticsSignedIn: ["Sign-in verified", "Oturum doğrulandı"],
   diagnosticsUnchecked: ["Unchecked", "Kontrol edilmedi"],
   diagnosticsIdeOnly: ["Desktop app detected", "Masaüstü uygulaması algılandı"],
+  diagnosticsLauncherOnly: ["script launcher only, managed jobs need the .exe release", "yalnızca betik başlatıcı, yönetilen işler .exe sürümünü gerektirir"],
   billingCheck: ["I confirmed this profile uses my subscription.", "Bu profilin aboneliğimi kullandığını doğruladım."],
   quota: ["Quota remaining", "Kalan kota"],
   quotaUnknown: ["Quota unavailable", "Kota bilgisi yok"],

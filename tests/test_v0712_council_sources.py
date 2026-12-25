@@ -136,6 +136,44 @@ class SourceCouncilTests(CouncilCommandCase):
                 self.assertTrue(all(not member.get("task_id") for member in run["members"]))
                 self.assertEqual(council.read(run["id"])["source_paths"], ["solution.txt"])
 
+    def test_every_reader_must_be_admitted_before_the_first_one_starts(self):
+        from oksoko.council import Council
+
+        council = Council(self.engine, self.repo)
+        for adapter in (self.alpha, self.beta, self.gamma):
+            adapter.supports_source_read_receipt = True
+        admit = Council._eligible
+
+        def without_gamma(council, names, **kwargs):
+            roster, denied = admit(council, names, **kwargs)
+            return [name for name in roster if name != "gamma"], denied | {"gamma": ("quota_wait", "No quota is left.")}
+
+        with patch.object(Council, "_eligible", without_gamma):
+            run = council.run("Source files: solution.txt\nReview the fixture.", members=["alpha", "beta", "gamma"])
+        self.assertEqual((run["status"], run["stop_code"]), ("stopped", "source_review_incomplete"))
+        self.assertIn("gamma", run["reason"])
+        self.assertEqual([entry["provider"] for entry in run["skipped"]], ["gamma"])
+        self.assertEqual((self.alpha.calls, self.beta.calls), ([], []))
+        council.retry(run["id"])  # All of them can start now.
+        self.assertEqual([len(adapter.calls) for adapter in (self.alpha, self.beta, self.gamma)], [1, 1, 1])
+
+    def test_a_chair_from_outside_the_roster_needs_no_receipt(self):
+        from oksoko.council import Council
+
+        for adapter in (self.alpha, self.beta):
+            adapter.supports_source_read_receipt = True
+        self.gamma.source_receipt_min_version = (999, 0, 0)
+        council = Council(self.engine, self.repo)
+        for chair, reader in (("gamma", False), ("alpha", True)):
+            with self.subTest(chair=chair), patch.object(council, "_eligible", wraps=council._eligible) as admit, \
+                    patch.object(council, "_plan_selection", wraps=council._plan_selection) as select:
+                run = council.run("Source files: solution.txt\nReview the fixture.", members=["alpha", "beta"], chair=chair)
+                self.assertEqual(run["stop_code"], "source_review_incomplete", run.get("reason"))
+                self.assertEqual(admit.call_args_list[0].args, ([chair],))
+                self.assertIs(admit.call_args_list[0].kwargs["receipts"], reader)
+                self.assertEqual([call.kwargs["receipts"] for call in select.call_args_list], [True, True, reader])
+                self.assertEqual(run["skipped"], [])
+
     def test_malformed_source_declarations_raise_before_dispatch(self):
         from oksoko.council import Council
 

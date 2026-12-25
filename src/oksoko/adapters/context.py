@@ -10,7 +10,6 @@ import shlex
 import stat
 import sys
 import tomllib
-from collections import deque
 from collections.abc import Collection
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -22,8 +21,9 @@ from oksoko.claude_statusline import statusline_supported, valid_statusline_prof
 from oksoko.config import linux_state_dirs
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.security import redact_secrets
+from oksoko.adapters.install_layout import InstallLayout, describe_install, executable_chain, is_npm_vendor
 from oksoko.adapters.install_fingerprint import (
-    InstallFingerprint, InstallCompatibilityCache, capture_install_fingerprint,
+    InstalledFiles, InstallFingerprint, InstallCompatibilityCache, capture_install_fingerprint,
 )
 
 
@@ -128,7 +128,7 @@ _MCP_ALLOWED_ENV_KEYS = frozenset({"OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_H
 
 _CONFIG_LIMIT = 1024 * 1024
 _WRAPPER_LIMIT = 16 * 1024
-_MAX_SYMLINK_HOPS = 40
+_WRAPPER_DESKTOP_DATA = "# OKSOKO-DESKTOP-DATA="
 _IDENTITY_HOME_PATHS = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME")
 _XDG_PATHS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR")
 
@@ -147,6 +147,23 @@ _CODEX_PACKAGE_HASHES = {
         "bin/codex-exec-server": "6f982d8be9d5d8b5a41901f3ffdd071582d707bc0ceecbf60da73791dce6fb51",
         "codex-path/rg": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
         "codex-resources/bwrap": "91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
+    },
+    "0.180.0": {
+        "bin/codex": "046cfe6da4cb02263537141873d63f8a7b457062aabc4a47d99a08c37ccec51b",
+        "bin/codex-code-mode-host": "9bfdaf2e6b076332cef23bc463e7546688400a5cb2ea9ccce45d31c0be907012",
+        "bin/codex-exec-server": "75b4aa670ea729f73730eb7f81950d937322c9b8a97b234e0b22326410aa23d6",
+        "codex-path/rg": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
+        "codex-resources/bwrap": "91a245ea678a7ae642f383a22576c3c476d0d6d3e2321a553f3ed8d4d487ed74",
+    },
+}
+# The same for aarch64-unknown-linux-musl. The npm packages carry the same executables.
+_CODEX_ARM64_PACKAGE_HASHES = {
+    "0.180.0": {
+        "bin/codex": "d18547f82cd1c96d6610efd397cf313a64da3803bc2ee037fe20002ff65d624e",
+        "bin/codex-code-mode-host": "5b04ca9d454276596cfe9eae0b86122f6ce48cf999162dd72de374df59745773",
+        "bin/codex-exec-server": "9206ac922e543eddea56d119810aa6d31d6a49182c7366eda9a54d647f9046e4",
+        "codex-path/rg": "f2d163ba909715818890c754b4faef6cff0d67025b503577a4700f8177b8dc12",
+        "codex-resources/bwrap": "57eb29cd8959f47ebf021e5fce49f1a154f60e8a8470f6f17a7226d32d044115",
     },
 }
 _CODEX_PACKAGE_SIZE_LIMITS = {
@@ -176,7 +193,7 @@ def has_git_marker(marker: Path, *, ignore_empty: bool) -> bool:
 def _stamp(path: Path, *, identity_only: bool = False) -> tuple[int, ...] | None:
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return _stat_stamp(info, identity_only=identity_only)
 
@@ -248,6 +265,14 @@ def _open_package_directory(stack: ExitStack, name: str, *, dir_fd: int | None =
     return fd
 
 
+def _open_real_directory(stack: ExitStack, path: Path) -> int:
+    """Open an absolute directory from the file system root without following a link on the way."""
+    fd = _open_package_directory(stack, path.anchor)
+    for component in path.parts[1:]:
+        fd = _open_package_directory(stack, component, dir_fd=fd)
+    return fd
+
+
 def _verify_codex_package_member(dir_fd: int, name: str, member: str, expected: str) -> tuple[int, ...]:
     def current_stamp() -> tuple[int, ...]:
         return _stat_stamp(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
@@ -287,7 +312,9 @@ def _verify_codex_package_member(dir_fd: int, name: str, member: str, expected: 
         raise ProviderContextError(f"Codex standalone package cannot verify {member}") from exc
 
 
-def _inspect_codex_package(entry: Path, resolved: Path, files, directories, account_files) -> None:
+def _inspect_codex_package(
+    entry: Path, resolved: Path, files, directories, account_files, *, npm: bool = False,
+) -> None:
     root = entry.parent.parent
     marker = root / "codex-package.json"
     marker_tag = _stamp(marker)
@@ -296,9 +323,7 @@ def _inspect_codex_package(entry: Path, resolved: Path, files, directories, acco
 
     with ExitStack() as stack:
         # Walk from the filesystem root with no-follow opens, including package subdirectories.
-        root_fd = _open_package_directory(stack, root.anchor)
-        for component in root.parts[1:]:
-            root_fd = _open_package_directory(stack, component, dir_fd=root_fd)
+        root_fd = _open_real_directory(stack, root)
         try:
             manifest = _read_settings(Path(marker.name), dir_fd=root_fd)
         except (OSError, ValueError, RecursionError):
@@ -308,29 +333,47 @@ def _inspect_codex_package(entry: Path, resolved: Path, files, directories, acco
         layout = manifest.get("layoutVersion")
         version = manifest.get("version")
         if (type(layout) is not int or layout != 1 or manifest.get("variant") != "codex"
-                or not isinstance(version, str) or version not in _CODEX_PACKAGE_HASHES):
+                or not isinstance(version, str)):
             return
+        pins = {
+            "x86_64-unknown-linux-musl": _CODEX_PACKAGE_HASHES, "aarch64-unknown-linux-musl": _CODEX_ARM64_PACKAGE_HASHES,
+        }.get(str(manifest.get("target")), {}).get(version)
+        if pins is None and version not in _CODEX_PACKAGE_HASHES:
+            return  # The generic layout check applies.
 
-        expected_paths = manifest.get("entrypoint") == "bin/codex" and (
-            manifest.get("execServer") == "bin/codex-exec-server"
-        )
-        if manifest.get("target") == "x86_64-unknown-linux-musl":
+        # The npm packages ship and declare no exec server. A standalone package needs it, declared or not.
+        has_exec_server = "execServer" in manifest or not (npm or is_npm_vendor(root))
+        expected_paths = (manifest.get("entrypoint") == "bin/codex"
+                          and manifest.get("execServer", "bin/codex-exec-server") == "bin/codex-exec-server")
+        if pins is not None:
             if (not expected_paths or manifest.get("resourcesDir") != "codex-resources"
                     or manifest.get("pathDir") != "codex-path"):
                 raise ProviderContextError("Codex standalone package has unexpected manifest paths")
             if entry != resolved:
                 raise ProviderContextError("Codex standalone package requires a regular bin/codex")
             subdirs: dict[str, int] = {}
-            for member, expected in _CODEX_PACKAGE_HASHES[version].items():
+            for member, expected in pins.items():
+                if member == "bin/codex-exec-server" and not has_exec_server and _stamp(root / member) is None:
+                    continue
                 parent, name = member.split("/")
                 if parent not in subdirs:
+                    directory = root / parent
                     try:
-                        fd = _open_package_directory(stack, parent, dir_fd=root_fd)
-                    except OSError as exc:
+                        link = _stamp(directory)
+                        if link is not None and stat.S_ISLNK(link[2]):
+                            # The link and the directory behind it both belong to the package.
+                            if files.setdefault(directory, link) != link:
+                                raise ProviderContextError(
+                                    f"Codex standalone package directory changed before launch: {parent}")
+                            directory = directory.resolve(strict=True)
+                            fd = _open_real_directory(stack, directory)
+                        else:
+                            fd = _open_package_directory(stack, parent, dir_fd=root_fd)
+                    except (OSError, RuntimeError) as exc:
                         raise ProviderContextError(f"Codex standalone package cannot verify {member}") from exc
                     subdirs[parent] = fd
                     tag = _stat_stamp(os.fstat(fd), identity_only=True)
-                    if directories.setdefault(root / parent, tag) != tag:
+                    if directories.setdefault(directory, tag) != tag:
                         raise ProviderContextError(f"Codex standalone package directory changed before launch: {parent}")
                 tag = _verify_codex_package_member(subdirs[parent], name, member, expected)
                 if files.setdefault(root / member, tag) != tag:
@@ -338,15 +381,53 @@ def _inspect_codex_package(entry: Path, resolved: Path, files, directories, acco
                 account_files[str(root / member)] = tag
         elif entry == resolved and expected_paths:
             helper = entry.with_name("codex-code-mode-host")
-            tag = _stamp(helper)
-            if tag is None or not stat.S_ISREG(tag[2]) or not os.access(helper, os.X_OK):
+            try:
+                chain = executable_chain(helper)
+            except (OSError, ValueError) as exc:
                 raise ProviderContextError(
-                    "Codex standalone package requires an executable regular bin/codex-code-mode-host"
-                )
-            files[helper] = account_files[str(helper)] = tag
+                    "Codex standalone package requires an executable regular bin/codex-code-mode-host. "
+                    "Reinstall or update this CLI"
+                ) from exc
+            for path, info in chain.entries.items():
+                directory = stat.S_ISDIR(info.st_mode)
+                watched = directories if directory else files
+                tag = _stat_stamp(info, identity_only=directory)
+                if watched.setdefault(path, tag) != tag:
+                    raise ProviderContextError("Codex standalone package helper changed before launch")
+                if not directory:
+                    account_files[str(path)] = tag
         else:
             return
         files[marker] = account_files[str(marker)] = marker_tag
+
+
+def _pin_install_layout(provider: str, resolved: Path, files, directories) -> InstallLayout:
+    """Require declared helpers and bind the installation files until launch, on every platform.
+
+    The caller already binds the entry executable. These files stay out of the account context, so
+    an existing billing acknowledgement keeps its meaning.
+    """
+    layout = describe_install(provider, resolved)
+    if get_platform().os_family == "linux":
+        for native in layout.natives:
+            _inspect_codex_package(native, native, files, directories, {}, npm=True)
+    for path in layout.directories:
+        tag = _stamp(path, identity_only=True)
+        if tag is None or not stat.S_ISDIR(tag[2]):
+            raise ProviderContextError(f"Provider package directory cannot be verified: {path.name}")
+        if directories.setdefault(path, tag) != tag:
+            raise ProviderContextError(f"Provider package directory changed before launch: {path.name}")
+    for path in (*layout.required, *layout.watched):
+        tag = _stamp(path)
+        if path in layout.required and (
+            tag is None or not stat.S_ISREG(tag[2]) or not os.access(path, os.X_OK)
+        ):
+            raise ProviderContextError(f"Provider package requires an executable regular {path.name}. "
+                                       "Reinstall or update this CLI")
+        if files.setdefault(path, tag) != tag:
+            raise ProviderContextError(f"Provider package file changed before launch: {path.name}")
+    # The stamps are taken after the manifests were read. verify() compares both with the installation again.
+    return layout
 
 
 def _valid_claude_statusline(value: object, watch_wrapper=None) -> bool:
@@ -610,7 +691,13 @@ def _verify_oksoko_wrapper_paths(cmd_path: Path, running_src: Path, running_pyth
     content = raw.decode("utf-8")
     if not content.endswith("\n"):
         raise ValueError("Wrapper format mismatch")
-    lines = content.splitlines()
+    lines = content[:-1].split("\n")
+    if len(lines) == 8 and lines[2].startswith(_WRAPPER_DESKTOP_DATA):
+        # An installation without a service manager notes the data directory of its panel here.
+        data = json.loads(lines[2][len(_WRAPPER_DESKTOP_DATA):])
+        if not isinstance(data, str) or not Path(data).is_absolute():
+            raise ValueError("Wrapper data directory mismatch")
+        del lines[2]
     if len(lines) != 7 or lines[0] != "#!/bin/sh" or lines[1] != "# OKSOKO-MANAGED-WRAPPER":
         raise ValueError("Wrapper header mismatch")
     exec_tokens = shlex.split(lines[6], posix=True)
@@ -1075,11 +1162,12 @@ def _inspect_and_project_claude_json(
 def capture_profile_install_fingerprint(
     provider_family: str, profile_name: str, binary: str | Path, *, declared_version: str | None = None,
     required_helpers: Collection[str | Path] = (), verified_capabilities: Collection[str] = (),
+    hash_helpers: bool = True,
 ) -> InstallFingerprint:
     """Capture profile-scoped installation identity without including environment values."""
     return capture_install_fingerprint(
         provider_family, profile_name, binary, declared_version=declared_version,
-        required_helpers=required_helpers, verified_capabilities=verified_capabilities,
+        required_helpers=required_helpers, verified_capabilities=verified_capabilities, hash_helpers=hash_helpers,
     )
 
 
@@ -1105,6 +1193,8 @@ class NativeContext:
     project_root: Path | None = field(default=None, repr=False)
     expected_state_roots: tuple[Path, Path, Path] | None = field(default=None, repr=False)
     claude_oauth_anchor: bool = field(default=False, repr=False)
+    # Provider, resolved entry executable, and the installation around it.
+    installation: tuple[str, Path, InstallLayout] | None = field(default=None, repr=False)
 
     @property
     def codex_quota_account(self) -> tuple[str, str | None] | None:
@@ -1181,56 +1271,18 @@ class NativeContext:
             def watch_executable_chain(
                 raw_path: Path, *, pin_account: bool = True, require_executable: bool = True
             ) -> tuple[Path, Path]:
-                if not raw_path.is_absolute():
-                    raise ValueError("Relative provider executable")
-                hops = 0
-
-                def resolve_chain(path: Path, *, executable: bool) -> Path:
-                    nonlocal hops
-                    current = Path(path.anchor)
-                    pending = deque(path.parts[1:])
-                    watch_dir(current)
-                    while pending:
-                        component = pending.popleft()
-                        if component == "..":
-                            current = current.parent
-                            continue
-                        candidate = current / component
-                        tag = _stamp(candidate)
-                        if tag is None:
-                            raise ValueError("Unverifiable provider executable path")
-                        if stat.S_ISLNK(tag[2]):
-                            hops += 1
-                            if hops > _MAX_SYMLINK_HOPS:
-                                raise ValueError("Provider executable symlink chain too deep")
-                            target = os.readlink(candidate)
-                            files.setdefault(candidate, tag)
-                            symlinks.setdefault(candidate, target)
-                            if pin_account:
-                                account_files[str(candidate)] = tag
-                            target_path = Path(target)
-                            if target_path.is_absolute():
-                                current = Path(target_path.anchor)
-                                watch_dir(current)
-                                pending.extendleft(reversed(target_path.parts[1:]))
-                            else:
-                                pending.extendleft(reversed(target_path.parts))
-                            continue
-                        if executable and not pending:
-                            if not stat.S_ISREG(tag[2]) or (require_executable and not os.access(candidate, os.X_OK)):
-                                raise ValueError("Unverifiable provider executable")
-                            files[candidate] = tag
-                            if pin_account:
-                                account_files[str(candidate)] = tag
-                            return candidate
-                        watch_dir(candidate)
-                        current = candidate
-                    if executable:
-                        raise ValueError("Provider executable path resolves to a directory")
-                    return current
-
-                invoked = resolve_chain(raw_path.parent, executable=False) / raw_path.name
-                return invoked, resolve_chain(invoked, executable=True)
+                chain = executable_chain(raw_path, require_executable=require_executable)
+                for path, info in chain.entries.items():
+                    if stat.S_ISDIR(info.st_mode):
+                        directories[path] = _stat_stamp(info, identity_only=True)
+                    else:
+                        tag = _stat_stamp(info)
+                        if files.setdefault(path, tag) != tag:
+                            raise ValueError("Provider executable changed before launch")
+                        if pin_account:
+                            account_files[str(path)] = tag
+                symlinks.update(chain.links)
+                return chain.invoked, chain.resolved
 
             invoked_binary, resolved_binary = watch_executable_chain(Path(binary), pin_account=True)
             binary_str = str(invoked_binary)
@@ -1394,6 +1446,7 @@ class NativeContext:
                 semantic_files[auth_path] = ("codex_auth_file", auth_proj)
                 account_files[str(auth_path)] = auth_proj
 
+            layout = _pin_install_layout(provider, resolved_binary, files, directories)
             encoded = json.dumps(
                 ({name: launch_env.get(name) for name in (*_IDENTITY_HOME_PATHS, *_XDG_PATHS)}, account_files),
                 sort_keys=True,
@@ -1410,6 +1463,7 @@ class NativeContext:
                 project_root=resolved_project_root,
                 expected_state_roots=effective_state_roots,
                 claude_oauth_anchor=claude_oauth_anchor,
+                installation=(provider, resolved_binary, layout),
             )
             context.verify()
             return context
@@ -1421,14 +1475,37 @@ class NativeContext:
                 f"Provider configuration or executable identity cannot be verified ({detail})"
             ) from exc
 
+    def installed_files(self) -> InstalledFiles | None:
+        """Return the installation as this context captured it. verify() proves that it is still in place."""
+        if self.installation is None:
+            return None
+        provider, entry, layout = self.installation
+        paths = layout.members(entry)
+        if not layout.complete or not self.files.keys() >= set(paths):
+            return None
+        return InstalledFiles(provider, layout.kind, tuple((path, self.files[path]) for path in paths))
+
+    def verify_files(self) -> None:
+        """Compare the installation and the metadata of its files. verify() also reads the settings, which is slower."""
+        try:
+            # An update can add a file, or a package that takes precedence, and leave every checked file in place.
+            # The metadata comes last, because a file can be replaced during the walk through the package. One can also
+            # be added behind the walk, which changes the time of its directory.
+            walked = {path: _stamp(path)
+                      for path in (self.installation[2].walked_directories if self.installation else ())}
+            unchanged = ((self.installation is None or describe_install(*self.installation[:2]) == self.installation[2])
+                         and all(_stamp(path, identity_only=True) == tag for path, tag in self.directories.items())
+                         and all(_stamp(path) == tag for path, tag in self.files.items())
+                         and all(os.readlink(path) == target for path, target in self.symlinks.items())
+                         and all(_stamp(path) == tag for path, tag in walked.items()))
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ProviderContextError("Provider configuration or executable changed before launch") from exc
+        if not unchanged:
+            raise ProviderContextError("Provider configuration or executable changed before launch")
+
     def verify(self) -> None:
         try:
-            if (
-                any(_stamp(path, identity_only=True) != tag for path, tag in self.directories.items())
-                or any(_stamp(path) != tag for path, tag in self.files.items())
-                or any(os.readlink(path) != target for path, target in self.symlinks.items())
-            ):
-                raise ProviderContextError("Provider configuration or executable changed before launch")
+            self.verify_files()
             if self.semantic_files:
                 home = Path(self.env["HOME"])
                 roots_to_match = set((self.cwd, *self.cwd.parents))
@@ -1452,6 +1529,8 @@ class NativeContext:
                         )
                     if current_proj != expected_proj:
                         raise ProviderContextError("Provider configuration or executable changed before launch")
+            # Reading the settings takes time, in which a file can be replaced.
+            self.verify_files()
         except ProviderContextError as exc:
             if "changed before launch" in str(exc):
                 raise

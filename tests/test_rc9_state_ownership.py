@@ -11,10 +11,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from oksoko.adapters.install_fingerprint import InstallIdentity
 from oksoko.cli import main
 from oksoko.config import resolve_paths
 from oksoko.git_utils import _restore_move
-from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, purge_state, runtime_guard
+from oksoko.install_evidence import MANAGED_RUN, InstallEvidence
+from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, classify_state_root, purge_state, runtime_guard
 
 
 class StateOwnershipTests(unittest.TestCase):
@@ -83,6 +85,15 @@ class StateOwnershipTests(unittest.TestCase):
             self.assertEqual((current.st_ino, current.st_mtime_ns), (info.st_ino, info.st_mtime_ns))
         self.assertEqual(purge_state(self.paths), expected)
         self.assertTrue(all(not r.exists() for r in roots))
+
+    def test_the_installation_evidence_is_owned_content(self):
+        self.paths.ensure_all()
+        InstallEvidence(self.paths.state_dir).record("one", InstallIdentity("single_file", "a" * 64), "1.0.0",
+                                                     (MANAGED_RUN,))
+        self.assertLessEqual({"install-evidence.json", "install-evidence.lock"},
+                             {path.name for path in self.paths.state_dir.iterdir()})
+        root = classify_state_root(self.paths.state_dir, "state")
+        self.assertEqual((root.classification, root.foreign_count), ("owned", 0))
 
     def test_known_leaf_names_and_nested_foreign_files_are_not_proof(self):
         self.paths.ensure_all()
