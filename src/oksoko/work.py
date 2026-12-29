@@ -708,7 +708,7 @@ class WorkService:
             "Ajan, geçerli kota ve izin kurallarına göre seçildi.": "Quota and permission rules",
             "Ajan, kota ve izin koşullarını sağlayan benzer işlerdeki doğrulanmış sonuçlara göre seçildi.":
                 "Verified performance on similar work within quota and permission rules",
-        }.get(job["selection"])
+        }.get(job["selection"], job["selection"])
         if rows and job["mode"] in ("court", "tournament", "council"):
             reason = "Separate eligible profiles for independent roles" + (f". {reason}" if reason else "")
         plan = {

@@ -84,6 +84,16 @@ class SharedFeedbackTests(unittest.TestCase):
             replay = self.call(self.owner(), "work_submit", self.first, **request)
             self.assertEqual(replay["task_attribution"], result["task_attribution"])
 
+    def test_explicit_selection_survives_both_submission_paths(self):
+        cli = self.cli("submit", "--mode", "auto", "--model", "fixture-model",
+                       "--effort", "low", "Summarize", project=self.first)
+        mcp = self.call(self.owner(), "work_submit", self.first, mode="auto", model="fixture-model",
+                        effort="low", text="Summarize", request_id="explicit")
+        for job in (cli, mcp):
+            self.assertEqual(job["requested_model"], "fixture-model")
+            self.assertEqual(job["requested_effort"], "low")
+            self.assertEqual(job["plan"]["state"], "pending")
+
     def test_cli_follow_timeout_failed_result_and_recovery(self):
         job = self.cli("submit", "--mode", "analysis", "Review", project=self.first)
         self.assertEqual(job["plan"]["selection_reason"], "pending")

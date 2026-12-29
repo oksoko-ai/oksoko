@@ -759,6 +759,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_submit.add_argument("--folder", help="Optional folder relative to the configured workflow root")
     p_submit.add_argument("--attach", type=Path, help="Optional text or image attachment")
     p_submit.add_argument("--run-at", help="ISO 8601 time with offset for Autopilot")
+    p_submit.add_argument("--model", help="Require this model for the shared workflow")
+    p_submit.add_argument("--effort", help="Require this reasoning effort for the shared workflow")
     p_submit.add_argument("--max-steps", type=int, help="Autopilot only. Maximum bounded steps (1-10)")
     p_submit.add_argument("--max-duration", type=float, help="Autopilot only. Maximum total duration in seconds")
     p_submit.add_argument("--max-tokens", type=int, help="Autopilot only. Cumulative token cost cap")
@@ -894,6 +896,9 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["attachment"] = _work_attachment(args.attach)
             if args.run_at is not None:
                 data["run_at"] = args.run_at
+            for option in ("model", "effort"):
+                if (value := getattr(args, option)) is not None:
+                    data[option] = value
             autopilot_opts = {
                 key: value for key, value in (
                     ("max_steps", args.max_steps),
