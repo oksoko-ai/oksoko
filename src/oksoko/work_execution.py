@@ -28,7 +28,7 @@ from oksoko.git_utils import (
 )
 from oksoko.outcomes import outcome_category
 from oksoko.models import (
-    ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, TaskRecord, TaskStatus, WorkspaceType,
+    ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
     parse_iso, team_recipe, team_worker_key,
 )
 from oksoko.panel_i18n import get_catalog, translate
@@ -36,6 +36,7 @@ from oksoko.platform import UnsafePathError, get_platform
 from oksoko.runner import OUTPUT_TRUNCATION_MARKER
 from oksoko.security import MAX_PERSISTED_TEXT_CHARS, MAX_REPLY_CHARS, sanitize_persisted_text
 from oksoko.store import StoreError
+from oksoko.smart_routing import CandidateEvidence
 from oksoko.work_folders import FolderError
 
 if TYPE_CHECKING:
@@ -453,6 +454,15 @@ class WorkExecution:
         self.owner = service.folder_project(self.folder, self.owner_project_id, chat_workspace_id=self.chat_workspace_id)
         allowed = self.owner.allowed_providers if self.owner else self.engine.config.allowed_providers
         self.allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
+        self.preferences = {field: job["requested_" + field] for field in ("model", "effort")
+                            if job.get("requested_" + field) is not None}
+        if self.preferences:
+            denied = self.engine._model_selection_denials(
+                self.allowed, self.preferences.get("model"), self.preferences.get("effort"), probe=False,
+            )
+            self.allowed = [name for name in self.allowed if name not in denied]
+            if not self.allowed:
+                raise WorkFailed("No allowed adapter supports the requested model and effort.")
         self.agy_excluded = not self.allowed and any(self.engine.registry.is_native_agy(name) for name in allowed)
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
@@ -583,7 +593,7 @@ class WorkExecution:
             return None
         path = self._workspace("plan", allowed)
         decision = self.engine._route(
-            project=self.owner,
+            project=self.owner, role=role, **self.preferences,
             initial_selection=True,
             allowed_providers=allowed,
             available_adapters=self.engine._installed_adapter_names(allowed, cwd=path, project_root=path),
@@ -688,9 +698,24 @@ class WorkExecution:
                     raise IncompleteStage(translate("tr", "error.human_review"), status="needs_review")
         if task is None or task.status != TaskStatus.SUCCEEDED:
             self.service.save_stage(self.job_id, f"{name}:frame", {"complete": True})
-        director_rank = self.service.performance(self.category, "director") if rank else None
-        worker_rank = self.service.performance(self.category, "worker") if rank and workers else None
-        before = self.engine._routing_snapshots(providers, None)
+        smart = project.routing_policy == RoutingPolicy.SMART_ROUTING and not self.preferences
+        choices = {}
+        if smart:
+            choices["director"] = self.service.smart_choices(self.category, "director", providers)
+            if workers:
+                choices["worker"] = self.service.smart_choices(self.category, "worker", providers)
+
+        def performance(role: str) -> dict[str, tuple[float, float, int]] | None:
+            if self.preferences:
+                return None
+            if smart:
+                return {provider: (item.pass_rate, item.mean_latency_ms / 1000, item.fresh_samples)
+                        for provider, item in choices[role].items()}
+            return self.service.performance(self.category, role) if rank else None
+
+        director_rank = performance("director")
+        worker_rank = performance("worker") if workers else None
+        before = self.engine._routing_snapshots(providers, self.preferences.get("model"))
         self.service.progress(self.job_id, name, "running", provider=pinned)
         context_changed = threading.Event()
 
@@ -714,6 +739,8 @@ class WorkExecution:
                     subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
                     expected_project_id=project.project_id,
                     allow_paid_api_fallback=False, conversation_work=True,
+                    _director_choices=choices.get("director"), _worker_choices=choices.get("worker"),
+                    **self.preferences,
                     director_performance=director_rank, worker_performance=worker_rank, input_image=image,
                     _source_project_id=self.owner.project_id if self.owner is not None else None,
                     _independent_workers=independent_workers, _launch_guard=folder_guard if self.folder else None,
@@ -734,9 +761,14 @@ class WorkExecution:
         if self.service.stopping(self.job_id) or outcome.task.status == TaskStatus.CANCELED:
             self.service.progress(self.job_id, name, "canceled", provider=outcome.director_provider)
             raise WorkCanceled
-        self._metrics(name, outcome, before)
+        self._metrics(name, outcome, before, choices)
         selection = None
-        if rank:
+        if self.preferences:
+            selection = "Model and effort follow the explicit request and provider defaults."
+        elif smart and (rank or name in ("author", "candidate-a")):
+            choice = choices["director"].get(outcome.director_provider)
+            selection = self._selection_reason(choice)
+        elif rank:
             selected = outcome.routing_decision
             selection = "Ajan, geçerli kota ve izin kurallarına göre seçildi."
             if selected and selected.confidence == "measured_performance":
@@ -771,7 +803,20 @@ class WorkExecution:
         self.service.save_stage(self.job_id, name, asdict(result))
         return result, result.output
 
-    def _metrics(self, stage: str, outcome: RunOutcome, before: dict[str, QuotaSnapshot]) -> None:
+    @staticmethod
+    def _selection_reason(choice: CandidateEvidence | None) -> str:
+        if choice is None:
+            return ("Insufficient comparable evidence. Using provider defaults until a supported choice has "
+                    "at least 3 verified work items in the last 60 days.")
+        _, model, effort = choice.candidate
+        return (f"Selected model {model or 'provider default'} and effort {effort or 'provider default'} "
+                f"from {choice.fresh_samples} verified work items ({choice.pass_rate:.0%} passed).")
+
+    def _metrics(
+        self, stage: str, outcome: RunOutcome, before: dict[str, QuotaSnapshot],
+        choices: dict[str, dict[str, CandidateEvidence]] | None = None,
+    ) -> None:
+        choices = choices or {}
         # Account snapshots are observations around the complete stage, which can include concurrent use.
         tasks = [(outcome.task.task_id, "director", outcome.usage_tokens, outcome.duration_seconds)]
         tasks.extend(
@@ -779,7 +824,7 @@ class WorkExecution:
             for item in outcome.worker_results if item.get("task_id")
         )
         attempts = {
-            task_id: self.engine.store.list_attempts(task_id) for task_id, _, _, _ in tasks
+            task_id: self.engine.store.list_attributed_attempts(task_id) for task_id, _, _, _ in tasks
         }
         providers = sorted({item["provider"] for values in attempts.values() for item in values
                             if item["launch_authorized"]})
@@ -790,7 +835,8 @@ class WorkExecution:
                   if name in after and pools.count(after[name].effective_quota_pool) == 1}
         entries = []
         for task_id, role, tokens, duration in tasks:
-            actual = [item for item in attempts[task_id] if item["launch_authorized"] and item["finished_at"]]
+            actual = [item for item in attempts[task_id]
+                      if item.get("launch_acknowledged", item["launch_authorized"]) and item["finished_at"]]
             for index, item in enumerate(actual):
                 started, finished = parse_iso(item["started_at"]), parse_iso(item["finished_at"])
                 if started is None or finished is None:
@@ -799,7 +845,17 @@ class WorkExecution:
                 observed = deltas.pop(provider, None)
                 latest = index == len(actual) - 1
                 elapsed = duration if latest and duration is not None else (finished - started).total_seconds()
+                report = json.loads(item.get("report") or "{}")
+                for key in ("model", "reasoning_effort"):
+                    if (report.get(key) or "").lower() in {"default", "unknown", "auto"}:
+                        report[key] = None
+                choice = choices.get(role, {}).get(provider)
+                reason = self._selection_reason(choice) if role in choices else None
+                if self.preferences:
+                    reason = "Explicit preference"
                 entries.append({
+                    "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
+                    "selection_reason": reason,
                     "work_id": self.job_id, "stage": stage, "task_id": task_id,
                     "attempt_id": item["attempt_id"], "role": role, "provider": provider, "category": self.category,
                     "model": item["model"], "effort": item["effort"],
@@ -933,6 +989,7 @@ class WorkExecution:
         workers = [
             SubtaskSpec(
                 self._prompt(step), provider=peer, permission_scope=PermissionScope.CHAT_ONLY,
+                effort=self.preferences.get("effort"),
                 acceptance_criteria="Return grounded written findings for this subtask. Stay within the given scope.",
                 timeout_seconds=self.timeout,
             )

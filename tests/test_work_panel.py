@@ -657,6 +657,92 @@ class WorkPanelTests(unittest.TestCase):
                     root.unlink()
                     (self.root / "moved").rename(root)
 
+    def test_smart_work_routes_author_and_workers_and_keeps_reports_separate(self):
+        adapter = self.adapters[0]
+        work = self.make_service(providers=[adapter])
+        work.engine.config.routing_policy = "SMART_ROUTING"
+        data = self.data("Summarize this", mode="auto")
+        cold = self.execute(work, work.submit(None, data))
+        self.assertIn("Insufficient comparable", cold["selection"])
+        self.assertEqual((adapter.calls[-1].model, adapter.calls[-1].effort), (None, None))
+        with work.conversations._database() as db:
+            for index in range(27):
+                job_id = f"{index:032x}"
+                db.execute(
+                    """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode,
+                       context, status, created_at, updated_at)
+                       SELECT ?, chat_id, ?, request_digest, text, title, mode, context, status, created_at, updated_at
+                       FROM panel_work WHERE id = ?""", (job_id, job_id, cold["id"]),
+                )
+                for role, category, model, effort in (
+                    ("director", "analysis:summary", "fixture-model", "high"),
+                    ("director", "analysis:summary", "fake-model", "low"),
+                    ("worker", "analysis:comparison", "custom-model-v1", "medium"),
+                    ("director", "analysis:summary", "unsupported", "high"),
+                ):
+                    db.execute(
+                        """INSERT INTO panel_work_metrics (work_id, task_id, attempt_id, category, stage, role,
+                           provider, model, effort, duration_seconds, verification, verifier, created_at)
+                           VALUES (?, ?, ?, ?, 'team', ?, ?, ?, ?, ?, ?, 'owner', CURRENT_TIMESTAMP)""",
+                        (job_id, model, job_id + model, category, role, adapter.name, model, effort,
+                         0.1 if model == "unsupported" else 1, model != "fake-model"),
+                    )
+        parse = adapter.parse_output
+
+        def reported(result):
+            return replace(parse(result), raw_metadata={"model": "reported-model", "reasoning_effort": "low"})
+
+        with patch.object(adapter, "parse_output", side_effect=reported):
+            result = self.execute(work, work.submit(None, self.data("Summarize this", mode="auto")))
+        self.assertIn("27 verified", result["selection"])
+        request = adapter.calls[-1]
+        self.assertEqual((request.working_dir.name, request.model, request.effort), ("author", "fixture-model", "high"))
+        metric, = result["metrics"]
+        self.assertEqual((metric["model"], metric["effort"]), ("fixture-model", "high"))
+        self.assertEqual((metric["reported_model"], metric["reported_effort"]), ("reported-model", "low"))
+        pinned = self.data("Summarize this", mode="auto", model="X", effort="low")
+        job = work.submit(None, pinned)
+        with self.assertRaises(ConversationError):
+            work.submit(None, dict(pinned, effort="high"))
+        self.execute(work, job)
+        self.assertEqual((adapter.calls[-1].model, adapter.calls[-1].effort), ("X", "low"))
+        team = self.execute(work, work.submit(None, self.data()))
+        self.assertEqual([(item["model"], item["effort"]) for item in team["metrics"] if item["role"] == "worker"],
+                         [("custom-model-v1", "medium")] * 2)
+        self.assertEqual(sum(req.model == "custom-model-v1" and req.effort == "medium" for req in adapter.calls), 2)
+
+    def test_smart_work_respects_quota_policy_and_explicit_team_preferences(self):
+        one, two = self.adapters[:2]
+        work = self.make_service(providers=[one, two])
+        work.engine.config.routing_policy = "SMART_ROUTING"
+        for adapter, pct in ((one, 0), (two, 80)):
+            adapter.set_quota_snapshot(QuotaSnapshot(
+                adapter.name, Availability.AVAILABLE, windows=(QuotaWindow("5h", pct),),
+            ))
+        for index in range(3):
+            job = work.submit(None, self.data())
+            work.cancel(job["id"])
+            for adapter, model in ((one, "X"), (two, "fixture-model")):
+                work.record_metrics([{
+                    "work_id": job["id"], "stage": "author", "task_id": adapter.name,
+                    "attempt_id": f"{adapter.name}-{index}", "role": "director", "provider": adapter.name,
+                    "category": "analysis:summary", "duration_seconds": 1, "quota_points": None,
+                    "tokens": 20, "created_at": datetime.now(timezone.utc).isoformat(),
+                    "model": model, "effort": "high",
+                }])
+                work.record_verdict(job["id"], adapter.name, adapter is one)
+        self.execute(work, work.submit(None, self.data("Summarize this", mode="auto")))
+        self.assertFalse(one.calls)
+        self.assertEqual((two.calls[0].model, two.calls[0].effort), ("fixture-model", "high"))
+        work.engine.config.routing_policy = "MAX_QUOTA"
+        self.execute(work, work.submit(None, self.data("Summarize this", mode="auto")))
+        self.assertEqual((two.calls[-1].model, two.calls[-1].effort), (None, None))
+        work.engine.config.routing_policy = "SMART_ROUTING"
+        start = len(two.calls)
+        self.execute(work, work.submit(None, self.data(model="X", effort="low")))
+        self.assertGreaterEqual(len(two.calls) - start, 3)
+        self.assertEqual({(req.model, req.effort) for req in two.calls[start:]}, {("X", "low")})
+
     def test_performance_selects_eligible_agent_only_after_comparable_evidence(self):
         one, two = self.adapters[:2]
         fresh = datetime.now(timezone.utc)

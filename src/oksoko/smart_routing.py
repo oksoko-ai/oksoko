@@ -104,6 +104,55 @@ def _summarize(
     )
 
 
+def comparable_evidence(
+    choices: Iterable[ModelEffort], outcomes: Iterable[Mapping[str, Any]], category: str, role: str,
+    *, min_samples: int = 3, window_days: int = 60, now: datetime | None = None,
+) -> dict[ModelEffort, CandidateEvidence]:
+    """Summarize observed tuples without treating untried catalog entries as failures."""
+    ref = now or datetime.now(timezone.utc)
+    comparable = set(choices)
+    work = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    stale = defaultdict(set)
+    seen_attempts: set[str] = set()
+    for row in outcomes if comparable else ():
+        if row.get("category") != category or row.get("role") != role:
+            continue
+        choice = (row.get("provider"), row.get("model"), row.get("effort"))
+        if any(value is not None and not isinstance(value, str) for value in choice) or choice not in comparable:
+            continue
+        work_id, task_id = row.get("work_id"), row.get("task_id")
+        if not all(isinstance(value, str) and value for value in (work_id, task_id)):
+            continue
+        sample = _read_sample(row)
+        if sample is None or sample.observed > ref:
+            continue
+        attempt_id = row.get("attempt_id")
+        if isinstance(attempt_id, str) and attempt_id:
+            if attempt_id in seen_attempts:
+                continue
+            seen_attempts.add(attempt_id)
+        if (ref - sample.observed).total_seconds() > window_days * 86400:
+            stale[choice].add(work_id)
+        else:
+            work[choice][work_id][task_id].append(sample)
+
+    return {choice: _summarize(choice, work[choice], stale[choice], min_samples) for choice in comparable}
+
+
+def best_evidence(compared: list[CandidateEvidence]) -> tuple[CandidateEvidence, bool]:
+    """Break ties consistently for admitted profiles and their compatible model choices."""
+    best_rate = max(report.pass_rate for report in compared)
+    tied = [report for report in compared if report.pass_rate == best_rate]
+    fastest = min(report.mean_latency_ms for report in tied)
+    tied = [report for report in tied if report.mean_latency_ms == fastest]
+    compare_tokens = len(tied) > 1 and all(report.token_samples for report in tied)
+    if compare_tokens:
+        lowest_tokens = min(report.mean_reported_tokens for report in tied)
+        tied = [report for report in tied if report.mean_reported_tokens == lowest_tokens]
+    winner = max(tied, key=lambda report: report.latest_outcome_at)
+    return winner, compare_tokens
+
+
 def select_model_and_effort(
     router: QuotaRouter,
     *,
@@ -150,33 +199,10 @@ def select_model_and_effort(
     preferred = admitted & (quota_options.get("preferred_providers") or set())
     comparable = {choice for choice in choices if choice[0] in (preferred or admitted)}
 
-    work = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
-    stale = defaultdict(set)
-    seen_attempts: set[str] = set()
-    for row in outcomes if comparable else ():
-        if row.get("category") != category or row.get("role") != role:
-            continue
-        choice = (row.get("provider"), row.get("model"), row.get("effort"))
-        if any(value is not None and not isinstance(value, str) for value in choice) or choice not in comparable:
-            continue
-        work_id, task_id = row.get("work_id"), row.get("task_id")
-        if not all(isinstance(value, str) and value for value in (work_id, task_id)):
-            continue
-        sample = _read_sample(row)
-        if sample is None or sample.observed > ref:
-            continue
-        attempt_id = row.get("attempt_id")
-        if isinstance(attempt_id, str) and attempt_id:
-            if attempt_id in seen_attempts:
-                continue
-            seen_attempts.add(attempt_id)
-        if (ref - sample.observed).total_seconds() > window_days * 86400:
-            stale[choice].add(work_id)
-        else:
-            work[choice][work_id][task_id].append(sample)
-
+    evidence = comparable_evidence(comparable, outcomes, category, role, min_samples=min_samples,
+                                   window_days=window_days, now=ref)
     reports = tuple(
-        _summarize(choice, work[choice], stale[choice], min_samples) if choice in comparable else
+        evidence[choice] if choice in comparable else
         CandidateEvidence(choice, "not_preferred" if choice[0] in admitted else "not_admitted")
         for choice in choices
     )
@@ -191,15 +217,7 @@ def select_model_and_effort(
     if any(report.status != "comparable" for report in compared):
         return decision
 
-    best_rate = max(report.pass_rate for report in compared)
-    tied = [report for report in compared if report.pass_rate == best_rate]
-    fastest = min(report.mean_latency_ms for report in tied)
-    tied = [report for report in tied if report.mean_latency_ms == fastest]
-    compare_tokens = len(tied) > 1 and all(report.token_samples for report in tied)
-    if compare_tokens:
-        lowest_tokens = min(report.mean_reported_tokens for report in tied)
-        tied = [report for report in tied if report.mean_reported_tokens == lowest_tokens]
-    winner = max(tied, key=lambda report: report.latest_outcome_at)
+    winner, compare_tokens = best_evidence(compared)
     return replace(
         decision, selected=winner.candidate, source="evidence", compared_reported_tokens=compare_tokens,
         reason=f"Selected using {winner.fresh_samples} fresh verified work items "

@@ -5760,7 +5760,9 @@ class StateStore:
                 if recovery is not None and clean_checkout_signature(checkout) != recovery["checkout_signature"]:
                     raise TaskAdmissionError("Checkout changed or could not be verified before heartbeat retry.")
                 tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
-                if task["mode"] == Mode.TEAM.value or task["parent_task_id"] is not None:
+                if (task["mode"] == Mode.TEAM.value or task["parent_task_id"] is not None
+                        or (task["mode"] == Mode.CHAT.value and project["internal_workspace_identity"] is not None
+                            and (task["idempotency_key"] or "").startswith("panel-work-"))):
                     tx.execute(
                         "INSERT INTO attempt_attribution (attempt_id, before_quota) VALUES (?, ?)",
                         (attempt_id, self._quota_evidence(snapshots.get(attempt["provider"]), attempt["model"])),

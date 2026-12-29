@@ -131,6 +131,7 @@ from oksoko.models import (
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
 from oksoko.install_evidence import MANAGED_RUN, SOURCE_READ_RECEIPT, InstallEvidence
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
+from oksoko.smart_routing import CandidateEvidence
 from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
@@ -3585,6 +3586,15 @@ class OksokoEngine:
                 return profile.model
         return model
 
+    def _attempt_selection(
+        self, provider: str, model: str | None, effort: str | None,
+        choices: dict[str, CandidateEvidence] | None,
+    ) -> tuple[str | None, str | None]:
+        # Resolve again on failover. Never carry another profile's override across attempts.
+        if model is None and effort is None and choices and provider in choices:
+            _, model, effort = choices[provider].candidate
+        return self._resolve_attempt_model(provider, model), effort
+
     def _model_selection_denials(
         self, providers: Collection[str], model: str | None, effort: str | None, *, probe: bool = True,
     ) -> dict[str, str]:
@@ -4707,6 +4717,7 @@ class OksokoEngine:
         _council_attempt_limit: int | None = None,
         _council_registration: str | None = None,
         _council_sources: Mapping[str, str] | None = None,
+        _worker_choices: dict[str, CandidateEvidence] | None = None,
         _council_guard: Callable[[], str | None] | None = None,
         _launch_guard: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
@@ -4797,6 +4808,12 @@ class OksokoEngine:
         if _council_base_commit is not None:
             worker_execution_spec["base_commit"] = _council_base_commit
         model, effort = None, spec.effort
+        work_model = None
+        if parent_task_id is not None and self.paths.is_conversation_workspace(project_root):
+            work_model = (parent.execution_spec or {}).get("model")
+            model = work_model
+            if model is not None:
+                worker_execution_spec["model"] = model
         if _council_selection is not None:
             model, effort = _council_selection.model, _council_selection.effort
             worker_execution_spec.update(model=model, effort=effort)
@@ -4909,8 +4926,8 @@ class OksokoEngine:
                 raise WorkerUnavailable(_bounded_reason(translate("en", key))) from exc
             except PolicyViolationError as exc:
                 raise WorkerUnavailable(_bounded_reason(str(exc))) from exc
-            if spec.effort is not None and (
-                denial := self._model_selection_denials([chosen_provider], None, spec.effort).get(chosen_provider)
+            if (work_model is not None or spec.effort is not None) and (
+                denial := self._model_selection_denials([chosen_provider], work_model, spec.effort).get(chosen_provider)
             ):
                 raise WorkerUnavailable(_bounded_reason(denial))
             self._enforce_explicit_reserve_admission(
@@ -4936,7 +4953,7 @@ class OksokoEngine:
                 initial_selection=initial_selection and existing_w is None,
                 performance=performance if existing_w is None else None,
                 previous_task=existing_w,
-                effort=spec.effort,
+                model=work_model, effort=spec.effort,
                 allowed_providers=project.allowed_providers,
                 available_adapters=installed,
                 active_loads=loads,
@@ -4954,7 +4971,7 @@ class OksokoEngine:
                     project=project, role=Role.WORKER, prompt=spec.description,
                     initial_selection=initial_selection and existing_w is None,
                     previous_task=existing_w,
-                    effort=spec.effort,
+                    model=work_model, effort=spec.effort,
                     allowed_providers=project.allowed_providers,
                     available_adapters=installed,
                     active_loads=loads,
@@ -5131,15 +5148,20 @@ class OksokoEngine:
                     **fence,
                     assigned_provider=current_provider,
                 )
-                attempt_timeout, attempt_idle = self._attempt_timeouts(task_rec, adapter, spec.permission_scope, effort)
+                attempt_model, attempt_effort = self._attempt_selection(
+                    current_provider, model, effort, _worker_choices,
+                )
+                attempt_timeout, attempt_idle = self._attempt_timeouts(
+                    task_rec, adapter, spec.permission_scope, attempt_effort,
+                )
                 req = RunRequest(
                     prompt=self._worker_prompt(current_provider, spec),
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
                     timeout_seconds=attempt_timeout,
                     idle_timeout_seconds=attempt_idle,
-                    model=self._resolve_attempt_model(current_provider, model),
-                    effort=effort,
+                    model=attempt_model,
+                    effort=attempt_effort,
                     log_name=f"{task_rec.task_id}-att{attempt_num}-{current_provider}",
                     idempotency_key=task_rec.idempotency_key,
                     attempt_number=attempt_num,
@@ -5514,7 +5536,8 @@ class OksokoEngine:
 
                         def route(excluded: set[str]) -> RoutingDecision:
                             options = dict(
-                                project=project, role=Role.WORKER, prompt=spec.description, effort=spec.effort,
+                                project=project, role=Role.WORKER, prompt=spec.description,
+                                model=work_model, effort=spec.effort,
                                 previous_task=task_rec, quota_failover_from=current_provider if quota_denied else None,
                                 allowed_providers=project.allowed_providers, available_adapters=installed,
                                 active_loads=self.store.count_active_tasks_by_provider(), priority=priority,
@@ -5704,6 +5727,7 @@ class OksokoEngine:
         initial_selection: bool,
         performance: dict[str, tuple[float, float, int]] | None = None,
         independent: bool = False,
+        worker_choices: dict[str, CandidateEvidence] | None = None,
         launch_guard: Callable[[], str | None] | None = None,
     ) -> tuple[TaskStatus | None, dict[str, Any] | None]:
         reservations = [{sub.provider} for sub in subtasks] if independent else []
@@ -5750,7 +5774,7 @@ class OksokoEngine:
                     initial_selection=initial_selection,
                     performance=performance,
                     _independent_failover=independent_failover if independent else None,
-                    _launch_guard=launch_guard,
+                    _launch_guard=launch_guard, _worker_choices=worker_choices,
                 )
             except CachedDeliveryError as exc:
                 w_res = {
@@ -6100,6 +6124,8 @@ class OksokoEngine:
         model: str | None = None,
         effort: str | None = None,
         conversation_work: bool = False,
+        _director_choices: dict[str, CandidateEvidence] | None = None,
+        _worker_choices: dict[str, CandidateEvidence] | None = None,
         director_performance: dict[str, tuple[float, float, int]] | None = None,
         worker_performance: dict[str, tuple[float, float, int]] | None = None,
         input_image: Path | None = None,
@@ -6710,7 +6736,7 @@ class OksokoEngine:
                     project, current_session, task_rec, subtasks, worker_results,
                     dependencies=dependencies, initial_selection=created_new,
                     performance=worker_performance, independent=_independent_workers,
-                    launch_guard=_launch_guard,
+                    launch_guard=_launch_guard, worker_choices=_worker_choices,
                 )
 
                 if self.store.is_task_cancel_requested(task_rec.task_id):
@@ -6872,15 +6898,18 @@ class OksokoEngine:
                 )
                 if acceptance_criteria:
                     full_prompt += f"\n\nAcceptance criteria:\n{acceptance_criteria}"
-                attempt_timeout, attempt_idle = self._attempt_timeouts(task_rec, adapter, director_scope, effort)
+                attempt_model, attempt_effort = self._attempt_selection(
+                    current_provider, model, effort, _director_choices,
+                )
+                attempt_timeout, attempt_idle = self._attempt_timeouts(task_rec, adapter, director_scope, attempt_effort)
                 req = RunRequest(
                     prompt=self._augment_provider_prompt(current_provider, full_prompt, director_scope),
                     working_dir=director_cwd,
                     permission_scope=director_scope,
                     timeout_seconds=attempt_timeout,
                     idle_timeout_seconds=attempt_idle,
-                    model=self._resolve_attempt_model(current_provider, model),
-                    effort=effort,
+                    model=attempt_model,
+                    effort=attempt_effort,
                     allow_paid_api_fallback=effective_paid_fallback,
                     log_name=f"{task_rec.task_id}-dir-att{attempt_num}-{current_provider}",
                     idempotency_key=task_rec.idempotency_key,
@@ -6940,7 +6969,7 @@ class OksokoEngine:
                     write_project=target_cwd if director_scope == PermissionScope.WORKSPACE_WRITE else None,
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
-                    report_attribution=mode == Mode.TEAM,
+                    report_attribution=mode == Mode.TEAM or conversation_work,
                     opencode_selection=opencode_selection,
                     launch_guard=_launch_guard,
                     solo_read_worker_only=(

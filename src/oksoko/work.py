@@ -25,8 +25,11 @@ from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
-from oksoko.models import ErrorKind, Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key
+from oksoko.models import (
+    ErrorKind, Mode, ProjectRecord, RoutingPolicy, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
+)
 from oksoko.outcomes import OutcomeEvidence
+from oksoko.smart_routing import CandidateEvidence, best_evidence, comparable_evidence
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
@@ -117,6 +120,8 @@ CREATE TABLE IF NOT EXISTS panel_work (
     owner_project_id TEXT,
     chat_workspace_id TEXT,
     candidate_count INTEGER,
+    requested_model TEXT,
+    requested_effort TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -151,7 +156,10 @@ CREATE TABLE IF NOT EXISTS panel_work_metrics (
     created_at TEXT NOT NULL,
     model TEXT,
     effort TEXT,
-    verifier TEXT
+    verifier TEXT,
+    reported_model TEXT,
+    reported_effort TEXT,
+    selection_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS panel_work_metrics_category
     ON panel_work_metrics(category, role, created_at);
@@ -183,9 +191,12 @@ TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
-    "chat_workspace_id, candidate_count"
+    "chat_workspace_id, candidate_count, requested_model, requested_effort"
 )
-_METRIC_COLUMNS = "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort"
+_METRIC_COLUMNS = (
+    "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
+    "reported_model, reported_effort, selection_reason"
+)
 _ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
 
 
@@ -326,7 +337,7 @@ def effort_evidence(task: TaskRecord | None, attempts: Iterable[dict[str, Any]])
     if (reported or "").lower() in {"default", "unknown", "auto"}:
         reported = None
     return {"requested": requested, "planned": planned, "reported": reported,
-            "source": "requested" if requested or planned else "provider_default"}
+            "source": "requested" if requested else "smart_routing" if planned else "provider_default"}
 
 
 def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int) -> dict[str, Any]:
@@ -395,15 +406,15 @@ class WorkService:
                     """UPDATE panel_work SET chat_workspace_id =
                        (SELECT workspace_id FROM chats WHERE chats.id = panel_work.chat_id)"""
                 )
+            for column in ("requested_model", "requested_effort"):
+                if column not in columns:
+                    connection.execute(f"ALTER TABLE panel_work ADD COLUMN {column} TEXT")
             if "candidate_count" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN candidate_count INTEGER")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
-            if "model" not in metric_columns:
-                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN model TEXT")
-            if "effort" not in metric_columns:
-                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN effort TEXT")
-            if "verifier" not in metric_columns:
-                connection.execute("ALTER TABLE panel_work_metrics ADD COLUMN verifier TEXT")
+            for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason"):
+                if column not in metric_columns:
+                    connection.execute(f"ALTER TABLE panel_work_metrics ADD COLUMN {column} TEXT")
         if start:
             self._thread.start()
 
@@ -461,6 +472,9 @@ class WorkService:
             "result", "error", "selection", "share_state", "created_at", "updated_at",
         )}
         data["workspace_id"] = row["chat_workspace_id"]
+        for column in ("requested_model", "requested_effort"):
+            if row[column] is not None:
+                data[column] = row[column]
         copy = self._private_copy_path(row)
         has_copy = copy is not None and _may_exist(copy)
         change = _cancel_change(row, has_copy=has_copy)
@@ -558,6 +572,9 @@ class WorkService:
                 columns = columns.replace(", owner_project_id", ", NULL AS owner_project_id")
             if "chat_workspace_id" not in available:
                 columns = columns.replace(", chat_workspace_id", ", NULL AS chat_workspace_id")
+            for column in ("requested_model", "requested_effort"):
+                if column not in available:
+                    columns = columns.replace(f", {column}", f", NULL AS {column}")
             if "candidate_count" not in available:
                 columns = columns.replace(", candidate_count", ", NULL AS candidate_count")
             available_metrics = self._columns(connection, "panel_work_metrics")
@@ -800,6 +817,7 @@ class WorkService:
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
             "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count", "workspace_id",
+            "model", "effort",
         } or ("workspace_id" in data and (owner_scope is not None or not isinstance(data["workspace_id"], str))):
             raise ConversationError(400, "İş isteği geçersiz.")
         workspace_id = data.get("workspace_id")
@@ -809,6 +827,9 @@ class WorkService:
         mode = data["mode"]
         if not isinstance(mode, str) or mode not in MODES:
             raise ConversationError(400, "Geçerli bir çalışma biçimi seçin.")
+        preferences = {key: data[key] for key in ("model", "effort") if data.get(key) is not None}
+        if any(_attribution_label(value) is None for value in preferences.values()):
+            raise ConversationError(400, "Invalid model or effort preference.")
         candidate_count = data.get("candidate_count", DEFAULT_TOURNAMENT_CANDIDATES)
         if "candidate_count" in data and (
             mode != "tournament" or type(candidate_count) is not int
@@ -871,6 +892,8 @@ class WorkService:
                     inputs.append(binding)
                 if candidate_count != DEFAULT_TOURNAMENT_CANDIDATES:
                     inputs.append({"candidate_count": candidate_count})
+                if preferences:
+                    inputs.append(preferences)
                 return _digest(inputs)
 
             digest = request_digest(folder)
@@ -921,12 +944,13 @@ class WorkService:
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
                    attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
-                   owner_project_id, chat_workspace_id, candidate_count)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   owner_project_id, chat_workspace_id, candidate_count, requested_model, requested_effort)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
                  json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
-                 owner_scope, owner_project_id, workspace_id, candidate_count if mode == "tournament" else None),
+                 owner_scope, owner_project_id, workspace_id, candidate_count if mode == "tournament" else None,
+                 preferences.get("model"), preferences.get("effort")),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE
@@ -1541,9 +1565,12 @@ class WorkService:
             connection.executemany(
                 """INSERT OR IGNORE INTO panel_work_metrics
                    (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
-                    tokens,created_at,model,effort) VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
-                    :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort)""",
-                ({"model": None, "effort": None, **entry} for entry in entries),
+                    tokens,created_at,model,effort,reported_model,reported_effort,selection_reason)
+                    VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
+                    :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort,
+                    :reported_model,:reported_effort,:selection_reason)""",
+                ({"model": None, "effort": None, "reported_model": None, "reported_effort": None,
+                  "selection_reason": None, **entry} for entry in entries),
             )
 
     def private_workspace_identity(self, job_id: str) -> str | None:
@@ -1607,6 +1634,58 @@ class WorkService:
         # Historical rows can refer to a named account that has since been removed.
         match = PROFILE_NAME_RE.fullmatch(provider)
         return match[1] if match else provider
+
+    def smart_choices(self, category: str, role: str, providers: list[str]) -> dict[str, CandidateEvidence]:
+        """Only verified, supported choices in the admitted model's quota scope can influence routing."""
+        with self.conversations._database() as connection:
+            rows = [dict(row) for row in connection.execute(
+                """SELECT work_id, task_id, attempt_id, provider, category, role, model, effort, verification,
+                          verifier, duration_seconds, tokens, created_at FROM panel_work_metrics
+                   WHERE category = ? AND role = ? AND verification IS NOT NULL
+                   AND julianday(created_at) >= julianday('now', '-60 days')
+                   AND (reported_model IS NULL OR model IS NULL OR reported_model = model)
+                   AND (reported_effort IS NULL OR effort IS NULL OR reported_effort = effort)
+                   ORDER BY provider, model, effort, attempt_id""", (category, role),
+            )]
+        by_provider: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_provider.setdefault(row["provider"], []).append(row)
+        choices = {}
+        for provider in providers:
+            if provider not in by_provider:
+                continue
+            adapter = self.engine.registry.get(provider)
+            profile = self.engine.registry.get_profile(provider)
+            if adapter is None or profile is None:
+                continue
+            fixed = self.engine._resolve_attempt_model(provider)
+            if profile.model not in ("default", adapter.default_model):
+                fixed = fixed or profile.model
+            catalog = {option.id: option for option in adapter.model_catalog()}
+            default = catalog.get(fixed or adapter.default_model)
+            scope = default.quota_scope if default else "default"
+            candidates = []
+            for row in by_provider[provider]:
+                model, effort = row["model"], row["effort"]
+                if fixed and model != fixed:
+                    continue
+                if any(value is not None and _attribution_label(value) is None for value in (model, effort)):
+                    continue
+                option = catalog.get(model or adapter.default_model)
+                if model is not None and (not option or option.quota_scope != scope):
+                    continue
+                if effort is not None and (not option or effort not in option.efforts):
+                    continue
+                candidate = (provider, model, effort)
+                if candidate in candidates or self.engine._model_selection_denials([provider], model, effort, probe=False):
+                    continue
+                if RoutingPolicy.SMART_ROUTING.allows_billing_class(self.engine._provider_billing_class(provider, model)):
+                    candidates.append(candidate)
+            evidence = comparable_evidence(candidates, by_provider[provider], category, role)
+            eligible = [evidence[key] for key in candidates if evidence[key].status == "comparable"]
+            if eligible:
+                choices[provider], _ = best_evidence(eligible)
+        return choices
 
     def performance(self, category: str, role: str) -> dict[str, tuple[float, float, int]]:
         evidence = self.outcomes.lookup(category, role, by=("agent", "model"))
