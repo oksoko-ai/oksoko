@@ -371,6 +371,7 @@ class PanelI18nModesTests(unittest.TestCase):
         self.assertEqual(self.adapter.calls, [])
 
     def test_completed_team_attribution_uses_verified_attempts_through_panel(self):
+        self.adapter.enqueue(FakeScriptStep(stdout=json.dumps({"steps": ["Compare cost", "Compare quality"]})))
         status, payload, _ = self.request("POST", "/api/work", {
             "text": "Compare two approaches", "mode": "analysis", "request_id": "attribution-fixture",
         })
@@ -466,6 +467,7 @@ class PanelI18nModesTests(unittest.TestCase):
         self.assertEqual(self.request("GET", path)[1]["job"], ordinary)
 
     def test_existing_attribution_without_metrics_or_quota_is_read_only_and_scoped(self):
+        self.adapter.enqueue(FakeScriptStep(stdout=json.dumps({"steps": ["Compare cost", "Compare quality"]})))
         work = self.server.work
         folder_root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(folder_root)}))
