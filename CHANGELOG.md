@@ -2,6 +2,11 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.8]
+
+- Save project preferences for local CLI runs with `oksoko preferences`. Existing task keys retain their original execution defaults.
+- Preserve a successful read-only worker's structured answer during TEAM handover when stdout is empty.
+
 ## [0.8.7]
 
 - Switch off acceptance checks for patch comparisons in v0.8.7. An earlier check could create a link that takes a later check outside its checkout. Patch comparisons still run without checks.

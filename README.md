@@ -8,6 +8,8 @@
 
 # Oksoko
 
+In v0.8.8, [save project defaults](docs/USAGE.md#saved-project-preferences) for local CLI runs.
+
 **English** | [Türkçe](docs/tr/README.md)
 
 **Many minds. One will.**

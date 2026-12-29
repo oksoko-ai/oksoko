@@ -5282,6 +5282,10 @@ class OksokoEngine:
                 if spec.permission_scope != PermissionScope.WORKSPACE_WRITE and not council_read:
                     # Council reports a member without an answer as missing_report.
                     res = _reject_missing_output(res)
+                    # Some adapters return a verified answer only in structured metadata.
+                    # Persist it for cached TEAM workers as well as immediate handover.
+                    if res.ok and not res.output_text.strip():
+                        res = replace(res, output_text=_conversation_attempt_output(res) or res.output_text)
                 if spec.permission_scope == PermissionScope.WORKSPACE_WRITE and worktree_handle is not None:
                     if res.ok:
                         final_text = res.raw_metadata.get("final_message")
@@ -6216,6 +6220,7 @@ class OksokoEngine:
         _rerun_checkpoint: CheckpointRecord | None = None,
         _replay_acknowledgements: set[str] | None = None,
         _independent_workers: bool = False,
+        _cli_preferences: dict[str, str] | None = None,
         _resume_task_id: str | None = None,
         _directory_identity: str | None = None,
         _launch_guard: Callable[[], str | None] | None = None,
@@ -6319,6 +6324,7 @@ class OksokoEngine:
             **({"source_project_id": _source_project_id} if _source_project_id is not None else {}),
             **({"allow_no_changes": True} if allow_no_changes else {}),
             "subtasks": plan,
+            **({"cli_preferences": _cli_preferences} if _cli_preferences else {}),
         }
 
         # P2-05: Check idempotency BEFORE acquiring any lease so replays never leak leases or fail on disabled adapters!
@@ -6354,6 +6360,8 @@ class OksokoEngine:
                 if existing_task.execution_spec is None:
                     raise PolicyViolationError("Legacy execution recipe requires manual review")
                 original = existing_task.execution_spec
+                if "cli_preferences" in original:
+                    execution_spec["cli_preferences"] = original["cli_preferences"]
                 if original.get("working_dir") is not None and original.get("working_dir") != existing_task.working_dir:
                     raise PolicyViolationError("Stored working directory requires manual review")
                 requested = sanitize_execution_spec(execution_spec, working_dir=str(target_cwd))
@@ -6537,7 +6545,14 @@ class OksokoEngine:
             snapshots = self._routing_snapshots(
                 [name for name in targets if name not in incompatible], model,
             )
+            defaults = _cli_preferences or {}
+            reserves = dict(project.quota_reserves)
+            if "quota" in defaults:
+                for provider in project.allowed_providers:
+                    reserves[provider] = max(int(defaults["quota"]), self.router.effective_reserve_pct(provider, reserves),
+                                             self.router.effective_reserve_pct(provider))
             routing_decision = self._route(
+                saved_agent=defaults.get("agent"),
                 project=project, prompt=clean_prompt,
                 initial_selection=existing_task is None,
                 performance=director_performance if existing_task is None else None,
@@ -6550,7 +6565,7 @@ class OksokoEngine:
                 exclude_providers=self.registry.native_agy_names() if agy_slash_prompt else None,
                 active_loads=loads,
                 priority=priority,
-                project_reserves=project.quota_reserves,
+                project_reserves=reserves,
                 quota_pools=pools_map,
                 capabilities_map=caps_map,
                 required_capabilities=director_req_caps,

@@ -667,6 +667,7 @@ class QuotaRouter:
         snapshots: dict[str, QuotaSnapshot],
         active_loads: dict[str, int] | None = None,
         preferred_providers: set[str] | None = None,
+        saved_agent: str | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         project_reserves: dict[str, float] | None = None,
         exclude_providers: set[str] | None = None,
@@ -844,6 +845,19 @@ class QuotaRouter:
         if use_preferred:
             known_candidates = [c for c in known_candidates if c["provider"] in preferred]
             unknown_candidates = [c for c in unknown_candidates if c["provider"] in preferred]
+
+        # A saved default cannot opt into explicit-only routing or displace fresh telemetry with unknown quota.
+        if saved_agent and not preferred:
+            for candidate in known_candidates or unknown_candidates:
+                if candidate["provider"] == saved_agent:
+                    for item in report_candidates:
+                        item.pop("_reset_dt", None)
+                    return RoutingDecision(
+                        selected_provider=saved_agent, policy=policy,
+                        reason=f"Selected eligible saved agent {saved_agent} after quota and policy checks.",
+                        estimated_comparison=False, confidence="normalized_known" if known_candidates else "unknown_fallback",
+                        candidates=report_candidates,
+                    )
 
         comparable = (known_candidates + unknown_candidates if policy == RoutingPolicy.MAX_QUALITY
                       else known_candidates or unknown_candidates)

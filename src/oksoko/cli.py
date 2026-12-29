@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from oksoko import __version__
+from oksoko import __version__, preferences
 from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
@@ -157,7 +157,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
-
+    preferences.add_parser(sub)
     demo = sub.add_parser("try", help="Run a simulated offline job in a disposable Git workspace")
     demo.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                       help="Print the simulated result as JSON")
@@ -550,6 +550,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_run.add_argument("--result-envelope", action="store_true", help=argparse.SUPPRESS)
     p_run.add_argument("prompt", help="Task prompt (may start with SOLO: or TEAM:)")
     p_run.add_argument("--agent", help="Explicit starting director provider (e.g. claude, codex, agy)")
+    p_run.add_argument("--reporting", choices=("brief", "full"), help="Human-readable result detail")
     p_run.add_argument("--mode", choices=["chat", "solo", "team"], help="Execution mode")
     p_run.add_argument("--include-personal-memory", action="store_true",
                        help="Consent to include owner-approved personal facts in this run's director prompts")
@@ -557,7 +558,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_run.add_argument(
         "--scope",
         choices=["chat_only", "read_only", "workspace_write"],
-        default="read_only",
+        default=None,
         help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit files. --delegate workers edit an isolated copy and return a delivery, a SOLO agent can edit the project folder directly (default: read_only)",
     )
     p_run.add_argument("--allow-no-changes", action="store_true",
@@ -1132,7 +1133,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         argv.insert(0, "--json")
     parser = build_parser(json_run_errors=bool(json_positions))
     args, extras = parser.parse_known_args(argv)
-    json_run = args.command in ("run", "council", "campaign", "forget") and args.json
+    json_run = args.command in ("run", "council", "campaign", "forget", "preferences") and args.json
     if extras:
         parser.json_failure = json_run
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -1486,6 +1487,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             raise PolicyViolationError("Forgetting a project requires explicit confirmation (--confirm).")
         read_only_observability = (
             args.command == "trace"
+            or (args.command == "preferences" and args.action == "show")
             or (args.command == "quota" and args.action == "history")
             or (args.command == "council" and args.action in ("show", "status"))
             or (args.command == "deliverables" and args.action == "preview")
@@ -1504,6 +1506,9 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             allow_missing_db=(mcp_read_only and bool(args.multi_project)),
         )
         eng.require_control_context()
+        if args.command == "preferences":
+            _print_output(preferences.command(eng, project_path, args), args.json)
+            return 0
         if args.command == "council":
             return _run_council_command(eng, project_path, args)
         if args.command == "rebind":
@@ -1987,6 +1992,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     raise PolicyViolationError("The confirmed provider account binding changed")
             if args.delegate_effort is not None and not args.delegate:
                 raise ValueError("--delegate-effort requires a --delegate subtask")
+            run_defaults = {}
+            if not args.result_envelope:
+                run_defaults = preferences.apply_run_defaults(eng, project_path, args)
+            args.scope = args.scope or "read_only"
             worker_effort = args.effort if args.delegate_effort is None else args.delegate_effort
             if worker_effort == "default":
                 worker_effort = None
@@ -2021,6 +2030,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     idempotent=args.idempotent,
                     allow_no_changes=args.allow_no_changes,
                     include_personal_memory=args.include_personal_memory,
+                    **run_defaults,
                 )
             if args.result_envelope:
                 from oksoko.telegram_bot import MAX_ANSWER, _final_answer
@@ -2076,9 +2086,11 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 lambda d: print(
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
-                    f"Quota: oksoko quota history {outcome.task.task_id}\n"
-                    f"Selection: {redact_secrets(routing_reason)}\n"
-                    + (f"Effort: {'; '.join(map(_effort_text, d['effort']))}\n" if isinstance(d["effort"], list) else "")
+                    + ("" if args.reporting == "brief" else (
+                        f"Quota: oksoko quota history {outcome.task.task_id}\n"
+                        f"Selection: {redact_secrets(routing_reason)}\n"
+                        + (f"Effort: {'; '.join(map(_effort_text, d['effort']))}\n" if isinstance(d["effort"], list) else "")
+                    ))
                     + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
                     + _kept_checkout_lines([d, *d["worker_results"], *d["failovers"],

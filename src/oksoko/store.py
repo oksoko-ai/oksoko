@@ -2261,6 +2261,8 @@ class StateStore:
                                   {"manifest_sha256": item["manifest_sha256"]},
                                   project_id=project_id, task_id=item["task_id"], conn=tx)
             self._cancel_reserved_jobs_tx(tx, project_id, "forget")
+            if tx.execute("SELECT 1 FROM sqlite_master WHERE name='project_preferences' AND type='table'").fetchone():
+                tx.execute("DELETE FROM project_preferences WHERE project_id=?", (project_id,))
             now = utc_now_iso()
             tx.execute("UPDATE projects SET archived_path = canonical_path, canonical_path = ?, "
                        "pending_restore_id = NULL, pending_restore_task_id = NULL, "

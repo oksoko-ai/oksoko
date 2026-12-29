@@ -4,6 +4,11 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.8]
+
+- Yerel komut satırı için proje tercihlerini `oksoko preferences` ile kaydedebilirsiniz. Mevcut görevler ilk çalıştırmadaki tercihleri korur.
+- TEAM devrinde salt okunur çalışanın standart çıktısı boşsa başarılı yapılandırılmış yanıtı korunur.
+
 ## [0.8.7]
 
 - v0.8.7'de yama karşılaştırmalarının kabul kontrolleri kapatıldı. Bir kontrol, önceki kontrolün oluşturduğu bağlantı üzerinden çalışma kopyasının dışına çıkabiliyordu. Yama karşılaştırmaları kontrol olmadan çalışmaya devam eder.

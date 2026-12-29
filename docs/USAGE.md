@@ -247,9 +247,46 @@ The global setting defaults to `off`. With it disabled, automatic failover, proa
   `oksoko adapters unregister NAME --confirm` to remove the registration.
   See the [adapter SDK](ADAPTER_SDK.md) for adapter permissions and compatibility.
 
+### Saved project preferences
+
+From a registered project, save defaults explicitly for future local `oksoko run` commands.
+Use `oksoko --project PATH preferences show --json` to inspect another registration.
+The owner’s local state database holds these settings. Checking out a repository
+or reading its instructions cannot set them.
+
+```bash
+oksoko preferences show
+oksoko preferences set agent codex
+oksoko preferences set effort medium
+oksoko preferences set quota 25
+oksoko preferences set reporting brief
+oksoko preferences set work-mode solo
+oksoko preferences change effort high
+oksoko run "Review the tests"
+oksoko run --agent claude --effort low --reporting full "SOLO: Review again"
+oksoko preferences forget agent
+oksoko preferences forget all
+```
+
+`set` creates a new value and `change` replaces an existing one. Forgetting a
+project clears its preferences. Existing task records keep the execution defaults
+used for replay. A new idempotency key starts a new request with current defaults.
+
+| Setting | Effect when omitted from the request |
+| --- | --- |
+| `agent` | Prefer this already allowed profile for initial automatic director selection if eligible. Fresh quota evidence takes precedence over unknown capacity. Explicit-only profiles still require `--agent`. |
+| `effort` | Use `low`, `medium`, `high`, `xhigh` or `max` where supported. Normal model compatibility checks apply. `--delegate-effort` takes precedence for workers. |
+| `quota` | During initial automatic director selection, reserve at least this integer percentage (0–95), keeping higher configured reserves. Explicit agent selection, critical priority, unknown telemetry, workers and failover retain their normal quota rules. |
+| `reporting` | `brief` omits selection, quota and effort details from human output. `full` includes them. JSON results keep all fields. |
+| `work-mode` | `chat`, `solo` or `team`. An explicit mode, `SOLO:` or `TEAM:` prefix, or delegation takes precedence. An explicit file scope overrides saved chat mode. |
+
+Preferences cannot grant write access, create subtasks, approve side effects,
+change billing, enable paid fallback or mark work idempotent. The panel, bot,
+MCP and direct engine calls do not inherit local CLI defaults.
+
 ## 3. Managed Execution (`oksoko run`)
 Managed sessions supervise processes, record checkpoints, and can fail over
-when an eligible peer is available. Without a mode prefix or `--mode`, runs
+when an eligible peer is available. Without a saved mode, mode prefix or `--mode`, runs
 default to SOLO and switch to TEAM when you pass `--delegate`. Select CHAT
 explicitly with `--mode chat`.
 ```bash
