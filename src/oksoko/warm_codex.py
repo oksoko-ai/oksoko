@@ -154,6 +154,7 @@ class _AppServer:
         self._incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
         self._outgoing: queue.Queue[bytes | None] = queue.Queue()
         self._request_id = 0
+        self.account_bound = False
         self.canceled: Callable[[], bool] | None = None
         self.proc = _spawn(context, scope, deadline)
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -225,7 +226,7 @@ class _AppServer:
         except (ValueError, RecursionError):
             raise WarmCodexError("Invalid Codex app-server JSON frame") from None
         method = message.get("method")
-        if method == "account/updated":
+        if method == "account/updated" and self.account_bound:
             raise WarmCodexError("Codex app-server reported an account change")
         if method is not None and "id" in message:
             # There is no approval, tool callback, or credential refresh handler in this pilot.
@@ -370,6 +371,8 @@ class _Session:
         self.server.request("initialize", {"clientInfo": {"name": "oksoko", "version": __version__}}, deadline)
         self.server.send("initialized", {})
         self.account_digest = self._read_account(deadline)
+        # Initialization also announces the current account before the first response.
+        self.server.account_bound = True
         self.context.verify()
         params: dict[str, Any] = {
             "cwd": str(self.binding.workspace_path), "approvalPolicy": "never", "sandbox": "read-only",

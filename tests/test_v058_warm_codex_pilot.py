@@ -61,6 +61,7 @@ for line in sys.stdin:
     if method == "initialize":
         result(request, userAgent="offline-fixture")
     elif method == "initialized":
+        print(json.dumps({"method": "account/updated", "params": {"authMode": "chatgpt"}}), flush=True)
         continue
     elif method == "account/read":
         assert params == {"refreshToken": False}
