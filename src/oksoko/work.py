@@ -1549,7 +1549,7 @@ class WorkService:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
             steps = _load_steps(row["steps"])
-            entry = {"phase": phase, "label": phase_labels[phase], "status": status, "provider": provider}
+            entry = {"phase": phase, "label": phase_labels.get(phase, phase), "status": status, "provider": provider}
             steps = [step for step in steps if step["phase"] != phase] + [entry]
             if children:
                 steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
