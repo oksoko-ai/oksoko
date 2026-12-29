@@ -6,6 +6,12 @@ Oksoko'daki önemli değişiklikler burada kaydedilir.
 
 ## [0.8.8]
 
+- Ortak işlerde model ve efor seçimi ajana ulaşır. SMART_ROUTING aynı rol ve iş türündeki doğrulanmış sonuçları karşılaştırır.
+- Bağımlı analiz adımları önceki adımların doğrulanmış sonuçlarını alır. Geçersiz planlar gerekçesiyle durur.
+- İşi başlatan istemciden sonucu takip edebilir, kaçırılan sonuçları alabilir ve teslimi onaylayabilirsiniz.
+- Dosya listelerinin eksiksizliği denetlenir. Otomatik görevlerde adım, süre ve düzeltme sınırı belirleyebilirsiniz.
+- Aynı hata için farklı görevler proje içinde sayılır. Doğrulanmış çözümler ilgili sonraki işlere aktarılır.
+
 - Yerel komut satırı için proje tercihlerini `oksoko preferences` ile kaydedebilirsiniz. Mevcut görevler ilk çalıştırmadaki tercihleri korur.
 - TEAM devrinde salt okunur çalışanın standart çıktısı boşsa başarılı yapılandırılmış yanıtı korunur.
 

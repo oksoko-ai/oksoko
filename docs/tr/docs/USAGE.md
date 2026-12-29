@@ -537,6 +537,16 @@ oksoko work cancel JOB_ID
 
 Zamanlanmış iş için `--run-at` ile UTC farkını içeren bir saat verin. Dönen zamanlamayı ve onay özetini operatöre gösterin. Açık onaydan sonra özet değerini `oksoko work approve JOB_ID --digest DIGEST` komutuna veya karşılık gelen MCP aracına verin. Çalıştırıcı etkin olduğunda zamanlamaya uyar.
 
+### Ortak bir işi takip etme
+
+`work submit --mode auto --effort low "Notları özetle"` ile desteklenen bir efor seçebilirsiniz. Model için `--model` kullanın. MCP alanları `model` ve `effort`. Otomatik seçim için bu alanları boş bırakın. Bağımlı adımlar önceki doğrulanmış sonuçları alır. Geçersiz plan işi durdurur.
+
+Aynı proje ve hesapta `work status JOB_ID --follow 20 --attribution` ile en fazla 20 saniye bekleyin. Yeniden bağlanınca `work missed` ile kaçırılan sonuçları alın. Sonucu kullanıcıya gösterdikten sonra `work ack JOB_ID` ile teslimi kaydedin. MCP araçları `oksoko_work_status`, `oksoko_work_missed` ve `oksoko_work_ack`. Hesap kotasındaki değişim eşzamanlı işleri de içerebilir.
+
+Zamanlanmış işe `--max-steps 3 --max-duration 300 --max-repairs 1 --verification both` ekleyerek sınır koyabilirsiniz. Bu seçimde kurallara dayalı doğrulama ve bağımsız inceleme gerekir. `--max-tokens` ve `--max-quota-points` çağrılar arasında gözlenen kullanıma göre işi durdurur. Başlamış çağrının tüketimini sınırlayamaz. Bu ayarlar komut çalıştırma veya yazma izni vermez.
+
+`oksoko preferences show` proje tercihlerini gösterir. Örneğin `oksoko preferences set effort low` ile eforu kaydedebilir, `change` ile değiştirebilir ve `forget effort` ile silebilirsiniz.
+
 ### Proje konsülünü çalıştırma
 
 Kayıtlı bir projede salt okunur inceleme başlatın. Onayınıza sunulacak bir düzeltme de istiyorsanız `--fix` ekleyin.

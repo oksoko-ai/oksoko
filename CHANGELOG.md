@@ -4,6 +4,12 @@ Notable changes to Oksoko are documented here.
 
 ## [0.8.8]
 
+- Carry supported model and effort choices into shared work. Compare verified outcomes for the same role and type of work under SMART_ROUTING.
+- Run dependent analysis steps using verified predecessor reports. Invalid plans stop with a reason.
+- Follow a job from the submitting client, recover missed results and acknowledge delivery. Show requested, planned and reported usage separately.
+- Check exhaustive file inventories and support bounded Autopilot steps, verification and repairs.
+- Count distinct failed tasks per project and carry verified recovery information into relevant follow-up work.
+
 - Save project preferences for local CLI runs with `oksoko preferences`. Existing task keys retain their original execution defaults.
 - Preserve a successful read-only worker's structured answer during TEAM handover when stdout is empty.
 

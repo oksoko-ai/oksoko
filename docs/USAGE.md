@@ -709,6 +709,14 @@ Present the returned schedule and approval digest to the operator. After
 explicit approval, pass that digest to `oksoko work approve JOB_ID --digest DIGEST`
 or the matching MCP tool. The runner observes the schedule when it is active.
 
+### Follow a workflow across sessions
+
+Use `work submit --mode auto --effort low "Summarize the supplied notes"` with a supported effort. You can also pass `--model`. The MCP submission fields are `model` and `effort`. Omit them to allow automatic selection. A simple summary can use one author. For multi-step requests, dependent steps receive verified prior results. An invalid plan stops the job.
+
+Keep the returned job ID. Use `work status JOB_ID --follow 20 --attribution` for a bounded wait. Review the actual result before using `work ack JOB_ID`. On reconnect, `work missed` lists unacknowledged results. Use the original project and owner. MCP clients use `oksoko_work_status` with `follow_seconds`, `oksoko_work_missed` and `oksoko_work_ack`. Missing provider measurements remain unknown. A quota change can include other work on the account.
+
+To bound a scheduled Autopilot run, add `--max-steps 3 --max-duration 300 --max-repairs 1 --verification both` to the submission. The MCP equivalents are fields in `autopilot`, with `max_duration_seconds` for duration. Both checks require an eligible independent reviewer in addition to deterministic validation. Optional `--max-tokens` and `--max-quota-points` are stop thresholds checked between calls using observed usage. They cannot cap an in-flight provider response. No command or write permission is granted. The original schedule behavior remains available by omitting these options.
+
 ### Run a project council
 
 From a registered project, run a read-only review or add `--fix` to prepare a change for approval.
