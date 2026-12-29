@@ -2569,8 +2569,10 @@ class ShortReportTests(unittest.TestCase):
         self.assertIs(result["complete"], True)
 
     def test_team_keeps_the_acceptance_text_of_a_paused_job(self):
+        from oksoko.work_execution import parse_work_plan
+        plan = parse_work_plan('{"steps":["Read","Check"]}')
         execution = work.WorkExecution(self.service, self.start_job())
-        with patch.object(execution, "_plan", return_value=("Read", "Check")), \
+        with patch.object(execution, "_plan", return_value=plan), \
                 patch.object(execution, "_stage", side_effect=KeyboardInterrupt) as stage, \
                 self.assertRaises(KeyboardInterrupt):
             execution._team()
