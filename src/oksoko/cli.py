@@ -879,8 +879,8 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 return 0
         elif args.action == "list":
-            _print_output({"jobs": [english_job(service.present(job, project_id=project_id))
-                                    for job in service.list(project_id=project_id, exact_project=True)]}, args.json)
+            _print_output({"jobs": [english_job(job)
+                                    for job in service.list(project_id=project_id)]}, args.json)
         elif args.action == "missed":
             _print_output({"jobs": [english_job(job) for job in service.missed(project_id=project_id)]}, args.json)
         elif args.action == "ack":
