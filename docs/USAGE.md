@@ -321,6 +321,42 @@ Claude and Codex can serve as Director or Worker. When automatic failover is ena
 
 The opt-in `offline-process` pilot runs a bundled peer through managed dispatch and returns a fixed result without contacting a provider. See the [offline process pilot setup and commands](ADAPTER_SDK.md#7-offline-process-pilot).
 
+### Compare managed options with Arena
+
+Run these commands as the local owner in a registered project, or put `--project PATH` before the command. Arena and Warm Codex require `--confirm` because they use real provider quota. Both default to `chat_only`. Use `--scope read_only` for project inspection. Both reject writes, use normal-priority managed admission for each request, and disable retries and provider failover. The default per-request timeout is 120 seconds. Ordinary `oksoko run` jobs never start these workflows.
+
+```bash
+oksoko arena "Give two ways to prevent duplicate deliveries" \
+  --candidate codex@gpt-5.4:high --baseline claude \
+  --require "idempotency" --require "receipt" --seed 42 --confirm --json
+```
+
+Choose one to four `--candidate` options and one distinct `--baseline`. An option is a profile, `profile@model` or `profile@model:effort`. Each invocation requests one fresh answer per option. All receive the same task and literal, case-sensitive requirements. The evaluator sees only each bounded, redacted answer and passes it if it contains every required string. The report numbers the requirements in command-line order. Factual accuracy still needs review. The optional seed reproduces label assignment and request order for the same roster.
+
+The anonymous report includes elapsed seconds, reported token usage (`null` when unavailable), execution status, acceptance and head-to-head results. The winner and leaders refer to candidates. The baseline is scored separately against each candidate. The report omits prompts, answers and the profile mapping. Local managed task history still identifies each worker. A complete comparison exits 0 even when an answer misses a requirement. A blocked, missing or failed attempt makes the comparison incomplete and exits 1.
+
+### Send two requests to a warm Codex session
+
+```bash
+oksoko warm-codex "List three release risks" "Rank those risks by impact" \
+  --profile codex --idempotency-key release-review-01 --idle-ttl 60 --confirm --json
+```
+
+Use an allowed, enabled native Codex profile with a verified ChatGPT subscription. Both turns share a single live app-server process and thread. Each turn rechecks project and profile registration, account identity, billing, quota and sandbox policy. Separate metadata probes may run. The server must confirm read-only access, no sandbox network access and no interactive approvals. The command refuses projects requiring the additional OS read-only sandbox because this transport cannot supply it.
+
+The idle limit defaults to 60 seconds and accepts positive values up to 3600 seconds. Expiry, a lost process, changed binding, refusal or uncertain outcome stops the pair. The pool closes on exit. A unique key identifies the entire pair across CLI restarts. Once a receipt exists, repeating the key is blocked. Check the returned receipt states and review any `outcome_unknown` before considering another submission. A new key requests fresh work.
+
+### Simulate metered spending offline
+
+```bash
+oksoko spend simulate "café" --task example --idempotency-key example-01 \
+  --unit-price 0.01 --task-cap 0.05 --day-cap 0.50 --project-cap 2 --json
+```
+
+This local simulation reserves one unit per UTF-8 byte and settles one unit per Unicode code point. The example reserves 0.05 and settles 0.04. Amounts use a single simulated currency with up to nine decimal places. All three caps default to zero on every invocation. A positive reservation must fit the cumulative task, project UTC-day and lifetime project limits before the meter runs. A refusal exits 1 without metering.
+
+The private ledger lives under the Oksoko data directory in `simulated-spend/spend.db`. It stores digests of the request and identifiers. Concurrent or later calls with the same project, key, task, text and price share one settlement. Repeats return the original amounts with `replayed` set to true. Changing the request under that key fails. This command never contacts a provider, charges subscription usage, changes billing approvals or enables paid calls.
+
 ### Antigravity
 
 Install the native `agy` CLI (the headless interface is based on 1.5.20), sign in to an Antigravity subscription, and add `agy` to the project's provider allowlist. The project needs a Git checkout with at least one commit. The allowlist opts the project into automatic selection and makes Antigravity eligible for failover, handover, and resume of work it may take under the project's existing policies. You can also pin a run or name a worker.

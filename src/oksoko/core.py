@@ -167,6 +167,7 @@ from oksoko.store import (
 from oksoko.timeline import handoff_measurements, reset_timing
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
 from oksoko.verification import VerificationReport, check_delivery_acceptance
+from oksoko.warm_codex import ManagedWarmTurn
 from oksoko.workspace_workflows import build_workspace_workflow_prompt
 
 
@@ -3674,6 +3675,7 @@ class OksokoEngine:
         report_attribution: bool = False,
         solo_read_worker_only: bool = False,
         stage_evidence: dict[str, Any] | None = None,
+        warm_turn: ManagedWarmTurn | None = None,
         opencode_selection: OpenCodeModelSelection | None = None,
         expected_registration: str | None = None,
         launch_guard: Callable[[], str | None] | None = None,
@@ -3875,6 +3877,11 @@ class OksokoEngine:
             )
             runner = self.runner
             read_only = req.permission_scope != PermissionScope.WORKSPACE_WRITE
+            if warm_turn is not None and (
+                type(adapter) is not CodexAdapter or role != Role.WORKER or not read_only
+                or config.os_readonly_sandbox or expected_registration is None or warm_turn.pool.store is not self.store
+            ):
+                raise WorkerUnavailable("Warm Codex requires a pinned read-only Codex worker and native sandbox")
             if config.os_readonly_sandbox and read_only:
                 if req.source_receipts and adapter.source_receipt_needs_home_writes:
                     return RunResult(provider, False, "", ErrorKind.PROCESS_ERROR, RECEIPT_SANDBOX_REFUSAL,
@@ -3890,7 +3897,9 @@ class OksokoEngine:
                                      ErrorKind.PROCESS_ERROR.value,
                                      returncode=-1, raw_metadata={"admission_denied": True})
                 runner = ProcessRunner(runner.logs_dir, runner.max_output_bytes, create=False, os_readonly_sandbox=True)
-            in_process = role == Role.WORKER and self.registry.is_in_process_openai(provider)
+            # The pool owns the app-server group. Each attempt grants one in-process
+            # RPC submission, never ownership of the shared process.
+            in_process = warm_turn is not None or (role == Role.WORKER and self.registry.is_in_process_openai(provider))
             spool_cfg = None
             if not in_process and isinstance(runner, ProcessRunner):
                 from oksoko.attempt_spool import prepare_attempt_spool
@@ -4032,23 +4041,28 @@ class OksokoEngine:
                 capture_process_evidence() as processes,
             ):
                 try:
-                    result = adapter.execute(
-                        replace(
-                            req,
-                            billing_check=check_current_billing,
-                            on_installation=launched.append,
-                            launch_guard=partial(self._require_guard, guard) if guard is not None else None,
-                            isolated_worktree=worktree.worktree_path if worktree else None,
-                            quota_check=check_current_quota if native_admission else None,
-                            project_root=current_project_root,
-                            expected_state_roots=self._expected_state_roots(),
-                        ),
-                        runner,
-                        on_start=None if in_process else record_pid,
-                        cancel_event=cancel_event,
-                        is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
-                        **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
+                    request = replace(
+                        req,
+                        billing_check=check_current_billing,
+                        on_installation=launched.append,
+                        launch_guard=partial(self._require_guard, guard) if guard is not None else None,
+                        isolated_worktree=worktree.worktree_path if worktree else None,
+                        quota_check=check_current_quota if native_admission else None,
+                        project_root=current_project_root,
+                        expected_state_roots=self._expected_state_roots(),
                     )
+                    if warm_turn is not None:
+                        result = warm_turn.execute(
+                            adapter, project.project_id, request, authorize=authorize,
+                            canceled=lambda: lease_lost.is_set() or canceled(),
+                        )
+                    else:
+                        result = adapter.execute(
+                            request, runner, on_start=None if in_process else record_pid,
+                            cancel_event=cancel_event,
+                            is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
+                            **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
+                        )
                     adapter_interrupted = bool(
                         spool_cfg is not None and processes and not processes[-1].output_incomplete
                         and result.error_kind in (ErrorKind.CANCELED, ErrorKind.TIMEOUT)
@@ -4804,6 +4818,7 @@ class OksokoEngine:
         _council_selection: FleetMember | None = None,
         _council_evidence: dict[str, Any] | None = None,
         _council_attempt_limit: int | None = None,
+        _warm_turn: ManagedWarmTurn | None = None,
         _council_registration: str | None = None,
         _council_sources: Mapping[str, str] | None = None,
         _worker_choices: dict[str, CandidateEvidence] | None = None,
@@ -4834,6 +4849,12 @@ class OksokoEngine:
         self.store.verify_director_lease(project.project_id, parent_session_id, parent_fencing_token)
         if _council_stage and spec.provider is None:
             raise PolicyViolationError("A council stage requires a named worker")
+        if _warm_turn is not None and (
+            not _council_stage or _council_attempt_limit != 1 or _council_registration is None
+            or spec.permission_scope not in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY)
+            or type(self.registry.get(spec.provider)) is not CodexAdapter or self.config.os_readonly_sandbox
+        ):
+            raise PolicyViolationError("Warm Codex requires a pinned read-only Codex worker and native sandbox")
         if _council_selection is not None and (
             not _council_stage or _council_selection.profile != spec.provider or _patch_candidate is not None
         ):
@@ -5309,6 +5330,7 @@ class OksokoEngine:
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
                     report_attribution=task_rec.parent_task_id is not None or _council_stage,
                     stage_evidence=_council_evidence,
+                    warm_turn=_warm_turn,
                     opencode_selection=opencode_selection,
                     expected_registration=_council_registration,
                     launch_guard=_council_guard if _council_guard is not None else _launch_guard,

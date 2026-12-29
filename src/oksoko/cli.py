@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from oksoko import __version__, preferences
+from oksoko import __version__, preferences, workflow_cli
 from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
@@ -158,6 +158,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
 
     sub = parser.add_subparsers(dest="command", required=True)
     preferences.add_parser(sub)
+    workflow_cli.add_parsers(sub, json_errors=json_run_errors)
     demo = sub.add_parser("try", help="Run a simulated offline job in a disposable Git workspace")
     demo.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                       help="Print the simulated result as JSON")
@@ -1159,7 +1160,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         argv.insert(0, "--json")
     parser = build_parser(json_run_errors=bool(json_positions))
     args, extras = parser.parse_known_args(argv)
-    json_run = args.command in ("run", "council", "campaign", "forget", "preferences") and args.json
+    json_run = args.command in ("run", "council", "campaign", "forget", "preferences", *workflow_cli.COMMANDS) and args.json
     if extras:
         parser.json_failure = json_run
         parser.error("unrecognized arguments: " + " ".join(extras))
@@ -1532,6 +1533,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             allow_missing_db=(mcp_read_only and bool(args.multi_project)),
         )
         eng.require_control_context()
+        if args.command in workflow_cli.COMMANDS:
+            data, status = workflow_cli.command(eng, project_path, args)
+            _print_output(data, args.json)
+            return status
         if args.command == "preferences":
             _print_output(preferences.command(eng, project_path, args), args.json)
             return 0

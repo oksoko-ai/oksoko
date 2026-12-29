@@ -180,6 +180,7 @@ def run_arena_benchmark(
     seed: int, tasks: Sequence[BenchmarkTask], candidates: Sequence[str], baseline: str,
     dispatch: AgentDispatcher, *, permission_scope: PermissionScope = PermissionScope.READ_ONLY,
     timeout_seconds: float = 120, clock: Callable[[], float] = time.monotonic,
+    allow_single_candidate: bool = False,
 ) -> ArenaBenchmarkReport:
     """Run one fresh attempt per task and provider, including the single-agent control.
 
@@ -189,7 +190,8 @@ def run_arena_benchmark(
     """
     if type(seed) is not int:
         raise ValueError("seed must be an integer")
-    providers = _providers(candidates, MIN_TOURNAMENT_CANDIDATES, MAX_TOURNAMENT_CANDIDATES)
+    minimum = 1 if allow_single_candidate else MIN_TOURNAMENT_CANDIDATES
+    providers = _providers(candidates, minimum, MAX_TOURNAMENT_CANDIDATES)
     _providers((baseline,), 1, 1)
     scope = _read_scope(permission_scope, None)
     ordered_tasks = list(tasks)

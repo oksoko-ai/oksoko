@@ -16,17 +16,21 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Callable, Iterator
 
 from oksoko import __version__
+from oksoko.adapters.base import RunRequest, RunResult
 from oksoko.adapters.context import NativeContext, quota_identifier, unique_provider_json
 from oksoko.free_tier import strip_free_tier_credentials
-from oksoko.models import PermissionScope
+from oksoko.models import ErrorKind, PermissionScope
 from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.runner import DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, _spawn_windows_gate, _wait_windows_ack
 from oksoko.store import ContinuityReceipt, ContinuityState, StateStore
+
+if TYPE_CHECKING:
+    from oksoko.adapters.codex import CodexAdapter
 
 
 class WarmCodexError(RuntimeError):
@@ -150,6 +154,7 @@ class _AppServer:
         self._incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
         self._outgoing: queue.Queue[bytes | None] = queue.Queue()
         self._request_id = 0
+        self.canceled: Callable[[], bool] | None = None
         self.proc = _spawn(context, scope, deadline)
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._writer = threading.Thread(target=self._write, daemon=True)
@@ -204,10 +209,15 @@ class _AppServer:
         self._outgoing.put_nowait(frame)
 
     def receive(self, deadline: float) -> dict:
-        try:
-            line = self._incoming.get(timeout=_remaining(deadline))
-        except queue.Empty:
-            raise TimeoutError("Warm Codex turn timed out") from None
+        while True:
+            if self.canceled and self.canceled():
+                raise InterruptedError("Warm Codex turn canceled")
+            try:
+                remaining = _remaining(deadline)
+                line = self._incoming.get(timeout=min(remaining, 0.25) if self.canceled else remaining)
+                break
+            except queue.Empty:
+                continue
         if line is None:
             raise WarmCodexError("Codex app-server stream closed or exceeded the frame limit")
         try:
@@ -222,10 +232,16 @@ class _AppServer:
             raise WarmCodexError("Unexpected request from Codex app-server")
         return message
 
-    def request(self, method: str, params: dict, deadline: float, *, turn: "_TurnStream | None" = None) -> dict:
+    def request(
+        self, method: str, params: dict, deadline: float, *, turn: "_TurnStream | None" = None,
+        submit: Callable[[Callable[[], None]], None] | None = None,
+    ) -> dict:
         _remaining(deadline)
         self._request_id += 1
-        self.send(method, params, request_id=self._request_id)
+        if submit is None:
+            self.send(method, params, request_id=self._request_id)
+        else:
+            submit(lambda: self.send(method, params, request_id=self._request_id))
         while True:
             message = self.receive(deadline)
             if type(message.get("id")) is int and message["id"] == self._request_id:
@@ -444,6 +460,7 @@ class WarmCodexPool:
     @contextmanager
     def _checkout(
         self, binding: WarmCodexBinding, context: NativeContext, deadline: float, resume: ContinuityReceipt | None,
+        *, require_live: bool = False,
     ) -> Iterator[_Session]:
         key = binding.workspace_key
         with self._condition:
@@ -464,6 +481,8 @@ class WarmCodexPool:
                 self._dispose(session)
                 session = None
             if session is None:
+                if require_live:
+                    raise WarmCodexError("The original warm Codex process is no longer available")
                 session = _Session(binding, context, deadline)
                 session.open(deadline, resume)
             yield session
@@ -471,6 +490,7 @@ class WarmCodexPool:
         finally:
             with self._condition:
                 if keep and not self._closed:
+                    session.server.canceled = None
                     session.idle_since = time.monotonic()
                     self._idle[key] = session
                     session = None
@@ -486,6 +506,8 @@ class WarmCodexPool:
     def run_turn(
         self, binding: WarmCodexBinding, context: NativeContext, prompt: str, *,
         idempotency_key: str, timeout_seconds: float = 60, resume_from: str | None = None,
+        require_live: bool = False, authorize: Callable[..., None] | None = None,
+        canceled: Callable[[], bool] | None = None,
     ) -> WarmTurnResult:
         """Submit a text turn. Resume only from a completed receipt for this binding."""
         validate_warm_scope(binding.permission_scope)
@@ -506,21 +528,38 @@ class WarmCodexPool:
         receipt = self.store.prepare_continuity_receipt(idempotency_key, binding.digest)
         stream = None
         try:
-            with self._checkout(binding, context, deadline, resume) as session:
+            with self._checkout(binding, context, deadline, resume, require_live=require_live) as session:
+                session.server.canceled = canceled
                 session.verify(context, deadline)
                 _remaining(deadline)
                 stream = _TurnStream(session.thread_id)
-                receipt = self.store.transition_continuity_receipt(
-                    receipt.receipt_id, ContinuityState.SUBMITTING,
-                    thread_id=session.thread_id, account_digest=session.account_digest,
-                )
-                session.context.verify()
-                context.verify()
+
+                def verify() -> None:
+                    session.context.verify()
+                    context.verify()
+                    _remaining(deadline)
+
+                def submit(send: Callable[[], None]) -> None:
+                    def launch() -> None:
+                        self.store.transition_continuity_receipt(
+                            receipt.receipt_id, ContinuityState.SUBMITTING,
+                            thread_id=session.thread_id, account_digest=session.account_digest,
+                        )
+                        verify()
+                        send()
+
+                    # Commit managed admission before submitting the frame. Never
+                    # hold a project or config lock while waiting for a reply.
+                    if authorize is None:
+                        launch()
+                    else:
+                        authorize(launch, pre_commit_check=verify)
+
                 result = session.server.request("turn/start", {
                     "threadId": session.thread_id, "cwd": str(binding.workspace_path), "approvalPolicy": "never",
                     "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
                     "input": [{"type": "text", "text": prompt}],
-                }, deadline, turn=stream)
+                }, deadline, turn=stream, submit=submit)
                 stream.turn_id = _provider_id(_record(result.get("turn")).get("id"))
                 receipt = self.store.transition_continuity_receipt(
                     receipt.receipt_id, ContinuityState.ACCEPTED, turn_id=stream.turn_id,
@@ -542,3 +581,51 @@ class WarmCodexPool:
                     receipt.receipt_id, ContinuityState.OUTCOME_UNKNOWN, sequence=stream.sequence if stream else 0,
                 )
             raise
+
+
+@dataclass
+class ManagedWarmTurn:
+    """A single managed RPC to a pool owned by the two-request CLI session."""
+
+    pool: WarmCodexPool
+    key: str = field(repr=False)
+    previous: str | None = None
+    stop_reason: str | None = field(default=None, init=False)
+
+    def execute(
+        self, adapter: CodexAdapter, project_id: str, request: RunRequest, *,
+        authorize: Callable[..., None], canceled: Callable[[], bool],
+    ) -> RunResult:
+        scope = validate_warm_scope(request.permission_scope)
+        profile = request.profile_id
+        if (not profile or not request.billing_check or request.allow_paid_api_fallback
+                or request.model is not None or request.effort is not None or request.input_image is not None):
+            raise WarmCodexError("Invalid managed warm Codex request")
+        context = adapter.native_context(
+            request.working_dir, project_root=request.project_root, expected_state_roots=request.expected_state_roots,
+        )
+        if context is None:
+            raise WarmCodexError("Codex CLI is unavailable")
+        discovery = adapter.discover_native(context)
+        if (request.billing_check(discovery) or not discovery.healthy or discovery.authenticated is not True
+                or discovery.billing.mode != "subscription"):
+            raise WarmCodexError("Warm Codex requires a verified subscription")
+        # Only the worker role and project are shared across the two attempts.
+        context = replace(context, env={**context.env, "OKSOKO_MANAGED_ROLE": "worker",
+                                        "OKSOKO_MANAGED_PROJECT_ID": project_id})
+        binding = WarmCodexBinding(profile, project_id, request.working_dir, scope, context.account_context)
+        try:
+            result = self.pool.run_turn(
+                binding, context, request.prompt, idempotency_key=self.key, timeout_seconds=request.timeout_seconds,
+                resume_from=self.previous, require_live=self.previous is not None, authorize=authorize, canceled=canceled,
+            )
+        except WarmCodexError as exc:
+            self.stop_reason = str(exc)
+            return RunResult(profile, False, "", ErrorKind.PROCESS_ERROR, returncode=-1)
+        except (TimeoutError, InterruptedError) as exc:
+            kind = ErrorKind.TIMEOUT if isinstance(exc, TimeoutError) else ErrorKind.CANCELED
+            self.stop_reason = "Warm Codex turn timed out" if kind == ErrorKind.TIMEOUT else "Warm Codex turn canceled"
+            return RunResult(profile, False, "", kind, returncode=-1)
+        if result.receipt.state != ContinuityState.COMPLETED or not result.output_text.strip():
+            return RunResult(profile, False, "", ErrorKind.PROCESS_ERROR, returncode=-1)
+        return RunResult(profile, True, result.output_text)

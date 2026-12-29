@@ -53,9 +53,9 @@ def _identifier(value: str) -> str:
 
 @dataclass(frozen=True)
 class SpendCaps:
-    per_task: float = 0.0
-    per_day: float = 0.0
-    per_project: float = 0.0
+    per_task: float | Decimal = 0.0
+    per_day: float | Decimal = 0.0
+    per_project: float | Decimal = 0.0
 
 
 @dataclass(frozen=True)
@@ -63,6 +63,18 @@ class SpendSummary:
     reserved: Decimal
     settled: Decimal
     day_committed: Decimal
+
+
+@dataclass(frozen=True)
+class SimulatedCall:
+    maximum: Decimal
+    actual: Decimal
+    replayed: bool
+
+
+def _offline_meter(text: str, unit_price: int) -> int:
+    """Pure local work only. The simulated meter bills one unit per Unicode code point."""
+    return len(text) * unit_price
 
 
 class SpendLedger:
@@ -106,7 +118,18 @@ class SpendLedger:
                     or not platform.is_owned_by_current_user(info) or stat.S_IMODE(info.st_mode) != 0o600):
                 raise ValueError("Unsafe spend ledger sidecar")
         with closing(self._connect()) as db:
-            if db.execute("PRAGMA journal_mode = WAL").fetchone()[0] != "wal":
+            # Two CLI processes can race the first switch to WAL. SQLite's
+            # busy timeout does not cover a journal-mode lock upgrade.
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    mode = db.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+                    break
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
+            if mode != "wal":
                 raise RuntimeError("Spend ledger requires SQLite WAL")
             db.execute("""
                 CREATE TABLE IF NOT EXISTS spend_entries (
@@ -166,19 +189,62 @@ class SpendLedger:
         db.execute("INSERT INTO spend_entries VALUES (?, ?, ?, ?, ?, ?)",
                    (self._project, reservation, kind, now, task, units))
 
+    def _reserve(self, db, task: str, maximum_units: int, now: int) -> str:
+        reservation = uuid.uuid4().hex
+        task_used, day_used, reserved, settled = self._totals(db, task, now)
+        for scope, used, cap in zip(("task", "day", "project"),
+                                    (task_used, day_used, reserved + settled), self._caps, strict=True):
+            if maximum_units and used + maximum_units > cap:
+                raise SpendCapExceeded(f"Spend {scope} cap exceeded")
+        self._append(db, reservation, "reserve", now, maximum_units, task)
+        return reservation
+
     def reserve(self, task_id: str, maximum: int | float | Decimal) -> str:
         task = _identifier(task_id)
         maximum_units = _units(maximum)
-        reservation = uuid.uuid4().hex
         with self._transaction() as db:
+            return self._reserve(db, task, maximum_units, int(time.time()))
+
+    def simulate(self, task_id: str, idempotency_key: str, text: str, unit_price: Decimal) -> SimulatedCall:
+        """Reserve a UTF-8 byte ceiling, run the offline meter once and settle atomically.
+
+        The meter is bounded, pure and synchronous. No provider or user-supplied
+        callback can run under the writer lock. A crash rolls back the whole simulation.
+        """
+        task, key = _identifier(task_id), _identifier(idempotency_key)
+        if (not task_id.strip() or not idempotency_key.strip() or not isinstance(text, str)
+                or not text or len(text) > 65536):
+            raise ValueError("Supply a task, idempotency key and 1 to 65536 characters to simulate")
+        price = _units(unit_price)
+        encoded = text.encode("utf-8")
+        maximum = len(encoded) * price
+        if maximum > MAX_SQLITE_INTEGER:
+            raise ValueError("Simulated maximum exceeds the ledger range")
+        request = hashlib.sha256(f"{task}:{price}:".encode() + encoded).hexdigest()
+        with self._transaction() as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS simulated_calls (
+                    project TEXT NOT NULL, key_digest TEXT NOT NULL,
+                    request_digest TEXT NOT NULL, reservation TEXT NOT NULL,
+                    PRIMARY KEY (project, key_digest)
+                ) WITHOUT ROWID
+            """)
+            previous = db.execute(
+                "SELECT request_digest, reservation FROM simulated_calls WHERE project = ? AND key_digest = ?",
+                (self._project, key),
+            ).fetchone()
+            if previous:
+                if previous[0] != request:
+                    raise ValueError("Simulation key already belongs to another request")
+                entries = self._entries(db, previous[1])
+                return SimulatedCall(_amount(entries["reserve"]), _amount(entries["settle"]), True)
             now = int(time.time())
-            task_used, day_used, reserved, settled = self._totals(db, task, now)
-            for scope, used, cap in zip(("task", "day", "project"),
-                                        (task_used, day_used, reserved + settled), self._caps, strict=True):
-                if maximum_units and used + maximum_units > cap:
-                    raise SpendCapExceeded(f"Spend {scope} cap exceeded")
-            self._append(db, reservation, "reserve", now, maximum_units, task)
-        return reservation
+            reservation = self._reserve(db, task, maximum, now)
+            db.execute("INSERT INTO simulated_calls VALUES (?, ?, ?, ?)", (self._project, key, request, reservation))
+            self._append(db, reservation, "launch", now)
+            actual = _offline_meter(text, price)
+            self._append(db, reservation, "settle", now, actual)
+            return SimulatedCall(_amount(maximum), _amount(actual), False)
 
     def _entries(self, db, reservation: str) -> dict[str, int]:
         if (not isinstance(reservation, str) or len(reservation) != 32
