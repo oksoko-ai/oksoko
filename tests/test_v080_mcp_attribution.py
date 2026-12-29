@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, resolve_paths
@@ -168,6 +168,10 @@ class MCPAttributionTests(unittest.TestCase):
         self.call(reader, "external_job_receipt", denied=True, job_id=job["job_id"])
 
     def test_workflow_details_require_owner_and_opt_in(self):
+        for name in ("claude", "codex"):
+            self.engine.registry.get(name)._dynamic_handler = lambda req, _: FakeScriptStep(
+                stdout='{"steps":["Compare cost","Compare quality"]}' if req.working_dir.name == "plan"
+                else "Fixture report")
         owner = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
         job = self.call(owner, "work_submit", mode="analysis", text="Compare approaches", request_id="one")
         service = owner._work_service
