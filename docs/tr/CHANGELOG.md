@@ -6,6 +6,8 @@ Oksoko'daki önemli değişiklikler burada kaydedilir.
 
 ## [0.8.8]
 
+- İsteğe bağlı Arena karşılaştırması, aynı oturumda iki salt okunur Codex isteği ve çevrimdışı harcama denemesi eklendi.
+
 - Ortak işlerde model ve efor seçimi ajana ulaşır. SMART_ROUTING aynı rol ve iş türündeki doğrulanmış sonuçları karşılaştırır.
 - Bağımlı analiz adımları önceki adımların doğrulanmış sonuçlarını alır. Geçersiz planlar gerekçesiyle durur.
 - İşi başlatan istemciden sonucu takip edebilir, kaçırılan sonuçları alabilir ve teslimi onaylayabilirsiniz.

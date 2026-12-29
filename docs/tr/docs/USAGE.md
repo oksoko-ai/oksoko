@@ -737,3 +737,9 @@ Oksoko modelleri listelemeden önce CLI’ın tam sürümünü ve çalıştırma
 Her 2.5.1 katalog sorgusu ve işçi, Bubblewrap içinde kendi `--standalone` sunucusunu başlatır. Sunucu geçici bir ev dizini ve sistemin çalışma zamanı dosyalarını görür. Hesap ve proje yapılandırmaları devralınmaz. Yalıtılmış çalışma kopyasını (worktree) yalnızca işçi `/work` altında görür. Çalışma kopyası yoksa burada görev dizini görünür. Alt dizinlere ait görevler ilgili alt dizinde başlar. Salt okunur görevler plan ajanını kullanır ve dizin salt okunur bağlanır. Yazma için yalıtılmış bir çalışma kopyası gerekir. İşçi, geri döngü dahil ana makinenin ağını paylaşır. Yerel hizmetlerde kimlik doğrulamayı zorunlu tutun. Güvenilmeyen görevler için ayrı bir makine veya giden ağ trafiği denetlenen bir sanal makine kullanın. Yalnızca kullanıcının ev dizinine kurulan araçlar ve görev dizini dışındaki Git üst verileri erişilemez.
 
 Yalnızca listelenen `opencode/*-free` modelleri kullanılabilir. Katalog denetiminin başarılı olması kalan kotayı göstermez. Sağlayıcı sınırı görevi yine durdurabilir.
+
+### İsteğe bağlı karşılaştırma ve yerel denemeler
+
+- `oksoko arena "İki öneri ver" --candidate PROFIL_A --baseline PROFIL_B --require "örnek" --confirm --json` her seçeneği bir kez çalıştırır. Aynı metin koşullarını anonim yanıtlara uygular. Doğruluğu ayrıca inceleyin.
+- `oksoko warm-codex "Üç risk yaz" "Riskleri sırala" --profile PROFIL --idempotency-key inceleme-01 --confirm --json` desteklenen yapılandırmada iki salt okunur isteği tek oturumda çalıştırır. Hesap değişirse veya oturumun süresi dolarsa durur. Belirsiz teslimi yeni anahtarla tekrarlamadan önce kaydı inceleyin.
+- `oksoko spend simulate "abc" --task demo --idempotency-key demo-01 --unit-price 0.01 --task-cap 0.03 --day-cap 0.05 --project-cap 1 --json` çevrimdışı maliyet denemesidir. Varsayılan sınırlar sıfırdır. Abonelik kotasını paraya çevirmez.

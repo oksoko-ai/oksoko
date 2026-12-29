@@ -4,6 +4,8 @@ Notable changes to Oksoko are documented here.
 
 ## [0.8.8]
 
+- Add opt-in Arena comparisons, paired read-only Codex requests and an offline spend simulation with zero default caps.
+
 - Carry supported model and effort choices into shared work. Compare verified outcomes for the same role and type of work under SMART_ROUTING.
 - Run dependent analysis steps using verified predecessor reports. Invalid plans stop with a reason.
 - Follow a job from the submitting client, recover missed results and acknowledge delivery. Show requested, planned and reported usage separately.
