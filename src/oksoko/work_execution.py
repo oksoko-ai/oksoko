@@ -1358,6 +1358,7 @@ class WorkExecution:
                 "stop_reason": "time_limit_reached",
             }
             raise WorkFailed(reason, status="failed", verification=[*checks, stop_check])
+        self.timeout = min(self.timeout, max(1, int(config["max_duration_seconds"] - elapsed)))
         usage = self.service.work_usage(self.job_id)
         if config["max_tokens"] is not None and usage["tokens"] >= config["max_tokens"]:
             reason = f"Autopilot stopped: token cost limit reached ({usage['tokens']}/{config['max_tokens']})."
@@ -1454,18 +1455,11 @@ class WorkExecution:
             if not failure_reasons and verification_mode in ("independent_agent", "both"):
                 allowed = self._remaining({last_producer})
                 if not self._choose(allowed):
-                    if verification_mode == "independent_agent":
-                        reason = "Independent verification requires another eligible agent."
-                        round_checks.append({
-                            "label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor",
-                            "passed": False, "detail": reason,
-                        })
-                        failure_reasons.append(reason)
-                    else:
-                        round_checks.append({
-                            "label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor",
-                            "passed": None,
-                        })
+                    reason = "Independent verification requires another eligible agent."
+                    raise WorkFailed(reason, status="failed", verification=[*round_checks, {
+                        "label": reason, "passed": False, "detail": reason,
+                        "stop_reason": "verification_unavailable",
+                    }])
                 else:
                     self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
                     try:
@@ -1495,6 +1489,7 @@ class WorkExecution:
                             ]
                             failure_reasons.extend(failed_details or ["Independent verification failed."])
 
+            self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
             if not failure_reasons:
                 completion_check = {
                     "label": "Autopilot tamamlandı",

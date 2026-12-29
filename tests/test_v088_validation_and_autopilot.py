@@ -417,6 +417,26 @@ class WorkExecutionAndBoundedAutopilotTests(unittest.TestCase):
         self.assertTrue(any(c.get("stop_reason") == "completed" for c in done["verification"]))
         self.assertTrue(any("20/20" in (c.get("detail") or "") for c in done["verification"]))
 
+    def test_required_review_and_final_turn_budget_cannot_be_skipped(self):
+        run_at = datetime.now(timezone.utc) + timedelta(minutes=3)
+        for verification, cap, reason in (("both", 100, "verification_unavailable"),
+                                          ("deterministic", 10, "cost_limit_reached")):
+            with self.subTest(verification=verification):
+                agent = _fake_adapter("one", lambda *_: FakeScriptStep(stdout="Complete answer"), usage_tokens=60)
+                service = self.make_service([agent])
+                job = service.submit(None, {
+                    "text": "Summarize this text", "mode": "autopilot", "request_id": "end-" + verification,
+                    "run_at": run_at.isoformat(), "autopilot": {
+                        "max_steps": 2, "max_tokens": cap, "verification": verification, "max_repairs": 1,
+                    },
+                })
+                service.approve(job["id"], job["approval"]["digest"])
+                with patch("oksoko.work._timestamp", return_value=(run_at + timedelta(seconds=1)).isoformat()):
+                    done = self._run_claimed(service, job["id"])
+                self.assertEqual(done["status"], "failed")
+                self.assertEqual(len(agent.calls), 1)
+                self.assertIn(reason, [check.get("stop_reason") for check in done["verification"]])
+
     def test_bounded_autopilot_explicit_stops_on_step_repair_cost_and_time_limits(self) -> None:
         folder = self.projects / "limits_repo"
         folder.mkdir()
