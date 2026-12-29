@@ -146,6 +146,34 @@ class WarmCodexPilotTests(unittest.TestCase):
     def trace(self, workspace=None):
         return [json.loads(line) for line in ((workspace or self.workspace) / "wire.jsonl").read_text().splitlines()]
 
+    def test_reader_backpressure_blocks_turn_before_hidden_account_change(self):
+        from oksoko.warm_codex import _AppServer
+        import io
+        import queue
+        from unittest.mock import Mock
+        server = _AppServer.__new__(_AppServer)
+        server._incoming = queue.Queue(maxsize=16)
+        server._outgoing = queue.Queue()
+        server._account_changed = threading.Event()
+        server._stopped = threading.Event()
+        server.account_bound = True
+        server.proc = Mock()
+        server.proc.stdout = io.BytesIO(b'{"method":"notice"}\n' * 17 + b'{"method":"account/updated"}\n')
+        reader = threading.Thread(target=server._read)
+        reader.start()
+        try:
+            with server._incoming.not_empty:
+                self.assertTrue(server._incoming.not_empty.wait_for(
+                    lambda: len(server._incoming.queue) == 16, timeout=3))
+            self.assertFalse(server._account_changed.is_set())
+            with self.assertRaisesRegex(WarmCodexError, "Pending Codex notifications"):
+                server.send("turn/start", {})
+            self.assertTrue(server._outgoing.empty())
+        finally:
+            server._stopped.set()
+            reader.join(timeout=3)
+        self.assertFalse(reader.is_alive())
+
     def test_queued_account_change_stops_submission_before_turn_start(self):
         from oksoko.warm_codex import _AppServer
         send = _AppServer.send

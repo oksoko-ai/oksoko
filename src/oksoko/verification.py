@@ -255,7 +255,7 @@ def extract_reported_paths(output: str) -> set[str]:
             for item in parsed:
                 if isinstance(item, str):
                     add(item)
-                elif isinstance(item, dict):
+                elif isinstance(item, dict) and len(item) == 1:
                     for key in ("path", "file", "relative_path"):
                         if isinstance(item.get(key), str):
                             add(item[key])
@@ -266,7 +266,7 @@ def extract_reported_paths(output: str) -> set[str]:
                     for item in items:
                         if isinstance(item, str):
                             add(item)
-                        elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                        elif isinstance(item, dict) and len(item) == 1 and isinstance(item.get("path"), str):
                             add(item["path"])
 
         if isinstance(parsed, (list, dict)):
@@ -287,7 +287,12 @@ def extract_reported_paths(output: str) -> set[str]:
             for field in fields:
                 add(field)
             continue
-        head = re.split(r"\s+(?:[-–—:]\s+|\()", cleaned, maxsplit=1)[0]
+        # Free-form annotations are not evidence of inclusion. Only accept a
+        # size or an explicit file type, leaving quoted filenames intact.
+        head = re.sub(
+            r"\s+(?:\(\d+\s+(?:bytes?|[KMGT]i?B)\)|[-–—:]\s+(?:notes|text|image|source|document|binary))$",
+            "", cleaned, flags=re.IGNORECASE,
+        )
         if "`" not in head or (bullet and re.fullmatch(r"`[^`]+`", head)):
             add(head)
 

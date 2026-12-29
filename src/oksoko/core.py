@@ -166,7 +166,7 @@ from oksoko.store import (
 )
 from oksoko.timeline import handoff_measurements, reset_timing
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
-from oksoko.verification import VerificationReport, check_delivery_acceptance
+from oksoko.verification import VerificationReport, check_delivery_acceptance, is_truncated_answer
 from oksoko.warm_codex import ManagedWarmTurn
 from oksoko.workspace_workflows import build_workspace_workflow_prompt
 
@@ -5966,7 +5966,7 @@ class OksokoEngine:
             answer = result.get("final_message") or result.get("output") or ""
             if not answer.strip() and not result.get("deliverable_path"):
                 return True
-            if len(answer) > MAX_REPLY_CHARS:
+            if len(answer) > MAX_REPLY_CHARS or is_truncated_answer(answer, joined=result.get("output")):
                 return True
             return any(OUTPUT_TRUNCATION_MARKER.strip() in value or "…[truncated by Oksoko:" in value
                        for value in (answer, result.get("output") or ""))

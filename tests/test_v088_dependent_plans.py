@@ -305,14 +305,19 @@ class DependentPlanWorkflowTests(unittest.TestCase):
 
     def test_cut_predecessor_stops_before_the_second_launch(self):
         from oksoko.runner import OUTPUT_TRUNCATION_MARKER
+        for suffix in (OUTPUT_TRUNCATION_MARKER, "\n[truncated]"):
+            with self.subTest(suffix=suffix):
+                self._assert_cut_predecessor(suffix)
+
+    def _assert_cut_predecessor(self, suffix):
         launches = []
         def handler(request, _):
             if request.working_dir.name == "plan":
                 return FakeScriptStep(stdout=json.dumps({"steps": ["first", "second", "third"]}))
             launches.append(request.working_dir.name)
-            return FakeScriptStep(stdout="Partial result" + OUTPUT_TRUNCATION_MARKER)
+            return FakeScriptStep(stdout="Partial result" + suffix)
         work = self.make_service([FakeAdapter("alpha", dynamic_handler=handler)])
-        job = work.submit(None, {"mode": "analysis", "text": "Review three steps", "request_id": "cut-chain"})
+        job = work.submit(None, {"mode": "analysis", "text": "Review three steps", "request_id": uuid4().hex})
         done = self.execute(work, job)
         self.assertEqual(done["status"], "needs_review", done)
         self.assertEqual(len(launches), 1)

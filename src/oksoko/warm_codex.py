@@ -152,7 +152,7 @@ class _AppServer:
     def __init__(self, context: NativeContext, scope: PermissionScope, deadline: float) -> None:
         self._stopped = threading.Event()
         self._incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
-        self._outgoing: queue.Queue[bytes | None] = queue.Queue()
+        self._outgoing: queue.Queue[tuple[str, bytes] | None] = queue.Queue()
         self._request_id = 0
         self.account_bound = False
         self._account_changed = threading.Event()
@@ -202,8 +202,9 @@ class _AppServer:
 
     def _write(self) -> None:
         try:
-            while (frame := self._outgoing.get()) is not None and not self._stopped.is_set():
-                if self._account_changed.is_set():
+            while (pending := self._outgoing.get()) is not None and not self._stopped.is_set():
+                method, frame = pending
+                if self._account_changed.is_set() or (method == "turn/start" and not self._incoming.empty()):
                     self._enqueue(None)
                     return
                 remaining = memoryview(frame)
@@ -221,11 +222,15 @@ class _AppServer:
             raise WarmCodexError("Codex app-server request exceeds the frame limit")
         if method == "turn/start":
             self.check_binding()
-        self._outgoing.put_nowait(frame)
+        self._outgoing.put_nowait((method, frame))
 
     def check_binding(self) -> None:
         if self._account_changed.is_set():
             raise WarmCodexError("Codex app-server reported an account change")
+        # A full queue can stall stdout before an account notification. Even one
+        # unread frame invalidates the last account/read barrier for a new turn.
+        if not self._incoming.empty():
+            raise WarmCodexError("Pending Codex notifications prevent safe submission")
 
     def receive(self, deadline: float) -> dict:
         while True:
@@ -389,8 +394,6 @@ class _Session:
         self.server.request("initialize", {"clientInfo": {"name": "oksoko", "version": __version__}}, deadline)
         self.server.send("initialized", {})
         self.account_digest = self._read_account(deadline)
-        # Initialization also announces the current account before the first response.
-        self.server.account_bound = True
         self.context.verify()
         params: dict[str, Any] = {
             "cwd": str(self.binding.workspace_path), "approvalPolicy": "never", "sandbox": "read-only",
@@ -418,6 +421,9 @@ class _Session:
         context.verify()
         if self._read_account(deadline) != self.account_digest:
             raise WarmCodexError("The active Codex account changed")
+        # The initial account notification can arrive during thread startup.
+        # Bind only after both independent account reads match, before any prompt.
+        self.server.account_bound = True
         context.verify()
 
 

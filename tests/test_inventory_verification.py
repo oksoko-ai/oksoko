@@ -38,6 +38,10 @@ class InventoryVerificationTests(unittest.TestCase):
             "`b.txt` was excluded.",
             "`b.txt` (omitted from this list)",
             "I left out b.txt",
+            "b.txt (omitted from this list)",
+            "- b.txt - excluded from this list.",
+            "- b.txt — skipped",
+            "- b.txt (not read)",
             "Notes about `a.txt` and `b.txt`",
         ):
             with self.subTest(note=note):
