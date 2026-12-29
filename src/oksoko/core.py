@@ -58,7 +58,6 @@ from oksoko.config import (
     resolve_paths, set_adapter_enabled, set_billing_ack, set_fleet, update_global_config,
 )
 from oksoko.connectors import ConnectorRegistry, LocalEchoConnector
-from oksoko.context_bundle import FailureMemoryStore
 from oksoko.council_sources import required_reads, verify_checked_out_sources
 from oksoko.fleets import FleetMember, parse_fleet_members, validate_fleet_name
 from oksoko.git_utils import (
@@ -94,8 +93,8 @@ from oksoko.git_utils import (
 from oksoko.guardian import inspect_project
 from oksoko.memory import DevamMemoryManager, read_project_instructions
 from oksoko.memory_layers import (
-    EDITABLE_MEMORY_LAYERS, MEMORY_LAYERS, WORKSPACE_MEMORY_LAYERS, PrivateMemoryStore, redact_memory_entries,
-    search_workspace_memory,
+    EDITABLE_MEMORY_LAYERS, MEMORY_LAYERS, WORKSPACE_MEMORY_LAYERS, PrivateMemoryStore, ProjectFailureMemory,
+    redact_memory_entries, search_workspace_memory,
 )
 from oksoko.models import (
     AgentProfile,
@@ -714,7 +713,7 @@ class OksokoEngine:
             self.paths.locks_dir, self._lookup_checkpoint, create=not require_existing
         )
         self._private_memory = PrivateMemoryStore(self.paths.data_dir, read_only=read_only)
-        self._failure_memory = FailureMemoryStore(self.paths.data_dir, read_only=read_only)
+        self._failure_memory = ProjectFailureMemory(self.paths.data_dir, read_only=read_only)
         self._artifacts = ArtifactRegistry(self.paths.data_dir, self.store, read_only=read_only)
         self._connectors = (
             connector_registry if connector_registry is not None else ConnectorRegistry([LocalEchoConnector()])
@@ -1558,8 +1557,49 @@ class OksokoEngine:
 
     def list_failure_memory(self, project_path: Path, *, limit: int = 10) -> list[dict]:
         """Read recent failure signatures from a registered project."""
-        project = self.require_project(project_path)
+        project = self._memory_project("workspace", project_path, None)
         return self._failure_memory.list_failures(project.project_id, limit=limit)
+
+    def _remember_failure(self, task: TaskRecord, kind: ErrorKind) -> None:
+        try:
+            self._failure_memory.record_task_failure(task.project_id, task.task_id, kind)
+        except (OSError, SecurityError, sqlite3.Error, ValueError) as exc:
+            _LOG.warning("Could not save failure memory (%s)", type(exc).__name__)
+
+    def _remember_recovery(self, task: TaskRecord, rerun_of: str | None = None) -> None:
+        """Only an immediately preceding failed attempt or a linked failed task is evidence."""
+        try:
+            if task.status != TaskStatus.SUCCEEDED or not self.store.completion_verified(task.task_id):
+                return
+            attempts = self.store.list_attempts(task.task_id)
+            if len(attempts) > 1 and attempts[-2]["status"] in ("failed", "not_started"):
+                previous = attempts[-2]
+                failed_id, provider, kind = task.task_id, previous["provider"], ErrorKind(previous["error_kind"])
+            elif rerun_of and len(attempts) == 1:
+                original = self.store.get_task(rerun_of, project_id=task.project_id)
+                if original is None or original.status != TaskStatus.FAILED:
+                    return
+                failed_id, provider, kind = original.task_id, original.assigned_provider, original.error_kind
+            else:
+                return
+            self._failure_memory.record_verified_recovery(
+                task.project_id, failed_id, kind, handover=provider != task.assigned_provider,
+            )
+        except (OSError, SecurityError, sqlite3.Error, StoreError, ValueError) as exc:
+            _LOG.warning("Could not save verified recovery (%s)", type(exc).__name__)
+
+    def _failure_context(
+        self, project: ProjectRecord, task: TaskRecord, goal: str, rerun_of: str | None = None,
+    ) -> str:
+        if task.permission_scope == PermissionScope.CHAT_ONLY or task.project_id != project.project_id:
+            return ""
+        try:
+            return self._failure_memory.context(
+                project.project_id, Path(project.canonical_path), goal, task.task_id, rerun_of,
+            )
+        except (OSError, SecurityError, sqlite3.Error, ValueError) as exc:
+            _LOG.warning("Could not load failure memory (%s)", type(exc).__name__)
+            return ""
 
     def verify_deliverable(
         self, project_path: Path, task_id: str, *, expected_manifest_sha256: str | None = None,
@@ -3554,6 +3594,8 @@ class OksokoEngine:
                 return
             OpenCodeModelHistory(self.paths.state_dir).record(
                 model, selection.category, selection.role, ok=result.ok, duration_seconds=result.duration_seconds,
+                # An execution failure says nothing about the quality of a model's answer.
+                diagnostic_only=not result.ok and result.error_kind != ErrorKind.NO_CHANGES,
             )
         except Exception as exc:
             _LOG.debug("Could not persist OpenCode model history (%s)", type(exc).__name__)
@@ -4435,6 +4477,7 @@ class OksokoEngine:
         *,
         predecessor_outputs: list[dict[str, Any]] | None = None,
         conversation_workspace: bool = False,
+        failure_context: str = "",
     ) -> str:
         """Render the worker request, including provider-specific instructions."""
         worker_prompt = (
@@ -4448,6 +4491,8 @@ class OksokoEngine:
                 '`oksoko report --kind checkpoint --message "Progress summary"`. '
                 'Use `needs_input` to request a decision or `stuck` to report a blocker.'
             )
+        if failure_context:
+            worker_prompt += f"\n\n{failure_context}"
         worker_prompt += f"\n\nSubtask:\n{spec.description}"
         if predecessor_outputs:
             worker_prompt += (
@@ -4935,6 +4980,9 @@ class OksokoEngine:
         if self.registry.is_native_agy(spec.provider) and agy_slash_prompt:
             raise WorkerUnavailable("Antigravity read-only prompts cannot begin with a slash command")
         pinned = external_job_id is not None or _patch_candidate is not None or _council_stage
+        # Council and comparison stages have a fixed input contract. In particular a memory
+        # excerpt can never replace the pinned bytes and receipt required for a source review.
+        project_memory = not pinned and not self.paths.is_conversation_workspace(project_root)
         quota_targets = [spec.provider] if pinned else project.allowed_providers
         targets = self._probe_targets(quota_targets, spec.permission_scope)
         self.refresh_quotas([name for name in targets if not self.registry.explicit_dispatch_only(name)])
@@ -5205,6 +5253,8 @@ class OksokoEngine:
                         spec,
                         predecessor_outputs=_predecessor_outputs,
                         conversation_workspace=self.paths.is_conversation_workspace(project_root),
+                        failure_context=self._failure_context(project, task_rec, spec.description)
+                        if project_memory else "",
                     ),
                     working_dir=working_dir,
                     permission_scope=spec.permission_scope,
@@ -5329,6 +5379,8 @@ class OksokoEngine:
                 checkout_path = worktree_handle.worktree_path if worktree_handle else None
                 if not retained and (request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id)):
                     raise TaskCanceledError(f"Worker {task_rec.task_id} is canceled")
+                if project_memory and not res.ok:
+                    self._remember_failure(task_rec, res.error_kind)
                 if opencode_selection is not None:
                     self._record_opencode_model_outcome(
                         opencode_selection, res, launched=launched, project_id=project.project_id,
@@ -5396,6 +5448,8 @@ class OksokoEngine:
                                 task_rec.task_id, TaskStatus.NEEDS_REVIEW, **fence,
                                 error_kind=no_change_kind, error_message=no_change_reason,
                             )
+                            if project_memory:
+                                self._remember_failure(task_rec, no_change_kind)
                             self._release_session(worker_session.session_id, status="needs_review")
                             return {
                                 "task_id": task_rec.task_id, "provider": current_provider,
@@ -5477,7 +5531,7 @@ class OksokoEngine:
                         if not self.store.completion_verified(task_rec.task_id):
                             raise StoreError("Task lacks verified completion evidence")
                         completion = TaskStatus.NEEDS_REVIEW
-                    self.store.transition_task(
+                    completed_task = self.store.transition_task(
                         task_rec.task_id,
                         completion,
                         **fence,
@@ -5494,6 +5548,8 @@ class OksokoEngine:
                             claims, res.raw_metadata.get("check_commands"), att_id, acceptance_report, delivery_digest,
                         ) if delivery_digest else None),
                     )
+                    if project_memory and attempt_num > 1:
+                        self._remember_recovery(completed_task)
                     self._release_session(worker_session.session_id, status="completed")
                     kept = existing_checkout(checkout_path)
                     return {
@@ -6635,7 +6691,7 @@ class OksokoEngine:
                         workers=[],
                         summary=f"Task queued ({queue_status.value}): {routing_decision.reason}",
                         completed_items=[],
-                        pending_items=[clean_prompt],
+                        pending_items=["Resume the queued task."],
                         decisions=[routing_decision.reason],
                         test_evidence=[],
                         failed_attempts=[],
@@ -6878,17 +6934,17 @@ class OksokoEngine:
                         task_id=task_rec.task_id,
                         director_provider=current_provider,
                         workers=[w["provider"] for w in worker_results],
-                        summary=f"Parent task paused/stopped ({parent_status.value}): {reason_msg}",
+                        summary=f"Parent task paused/stopped ({parent_status.value}): {parent_err.value}.",
                         completed_items=[
                             f"Worker {w['provider']} ({w['task_id']}): succeeded"
                             for w in worker_results
                             if w.get("status") == TaskStatus.SUCCEEDED.value
                         ],
-                        pending_items=[clean_prompt],
+                        pending_items=["Resolve the blocking worker outcome."],
                         decisions=["Blocked parent completion until mandatory workers succeed."],
                         test_evidence=[],
-                        failed_attempts=[reason_msg],
-                        open_issues=[reason_msg],
+                        failed_attempts=[f"Worker {worker_ref}: {parent_err.value}"],
+                        open_issues=[parent_err.value],
                         next_step=(
                             reason_msg if reason_msg == translate("en", "error.quota_after_result") else
                             "Inspect the retained worker files or ambiguous side effects."
@@ -6976,6 +7032,9 @@ class OksokoEngine:
                         isolated_project, isolated_project / target_cwd.relative_to(project_root),
                     )
                 private_memory_context = self._private_memory_context(project, include_personal_memory)
+                failure_context = "" if internal else self._failure_context(
+                    project, task_rec, clean_prompt, rerun_source_id,
+                )
                 checkpoint = None
                 if not internal:
                     checkpoint = task_checkpoint or starting_checkpoint
@@ -6989,7 +7048,7 @@ class OksokoEngine:
                     checkpoint=checkpoint,
                     selected_checkpoint=replay_checkpoint is not None and checkpoint is replay_checkpoint,
                     workspace_path=director_worktree.effective_working_dir if director_worktree else None,
-                    private_memory_context=private_memory_context,
+                    private_memory_context="\n\n".join(filter(None, (private_memory_context, failure_context))),
                 )
                 if acceptance_criteria:
                     full_prompt += f"\n\nAcceptance criteria:\n{acceptance_criteria}"
@@ -7197,6 +7256,8 @@ class OksokoEngine:
                         kept_checkout=existing_checkout(task_rec.worktree_path),
                     )
 
+                if not internal and not res.ok:
+                    self._remember_failure(task_rec, res.error_kind)
                 if opencode_selection is not None:
                     self._record_opencode_model_outcome(
                         opencode_selection, res, launched=launched, project_id=project.project_id,
@@ -7209,9 +7270,6 @@ class OksokoEngine:
                             )) is not None):
                         opencode_previous_model = alternate_for
                         continue
-                # Provider output can repeat or paraphrase facts and notes. Keep those
-                # responses out of reusable checkpoint memory even after consent or deletion.
-                checkpoint_error = None if private_memory_context else res.error_message
                 if res.ok:
                     workers_used = sorted({w["provider"] for w in worker_results})
                     cp = self._build_checkpoint(
@@ -7261,6 +7319,8 @@ class OksokoEngine:
                         cp, expected_session_id=current_session.session_id,
                         expected_fencing_token=current_session.fencing_token,
                     )
+                    if not internal and (attempt_num > 1 or rerun_source_id):
+                        self._remember_recovery(task_rec, rerun_source_id)
                     self._release_session(current_session.session_id, status="completed")
                     return RunOutcome(
                         kept_checkout=existing_checkout(director_worktree.worktree_path) if director_worktree else None,
@@ -7314,7 +7374,7 @@ class OksokoEngine:
                             workers=[w["provider"] for w in worker_results],
                             summary=f"Paused for manual review after {res.error_kind.value} with potential side effects.",
                             completed_items=[],
-                            pending_items=[clean_prompt],
+                            pending_items=["Review the interrupted task."],
                             decisions=["Refused blind automatic replay to prevent duplicate side effects."],
                             test_evidence=[],
                             failed_attempts=[f"{current_provider}: {res.error_kind.value}"],
@@ -7395,10 +7455,10 @@ class OksokoEngine:
                                     for w in worker_results
                                     if w.get("status") == "succeeded"
                                 ],
-                                pending_items=[clean_prompt],
+                                pending_items=["Continue the interrupted task."],
                                 decisions=[next_dec.reason],
                                 test_evidence=[],
-                                failed_attempts=[f"{current_provider}: {checkpoint_error or res.error_kind.value}"],
+                                failed_attempts=[f"{current_provider}: {res.error_kind.value}"],
                                 open_issues=[],
                                 next_step=f"Continue as DIRECTOR on {next_dec.selected_provider}.",
                                 fencing_token=current_session.fencing_token,
@@ -7470,7 +7530,7 @@ class OksokoEngine:
                             workers=[w["provider"] for w in worker_results],
                             summary="All eligible agents exhausted or failover paused; task queued durably.",
                             completed_items=[],
-                            pending_items=[clean_prompt],
+                            pending_items=["Resume the queued task."],
                             decisions=["Preserved task in persistent paused_quota queue."],
                             test_evidence=[],
                             failed_attempts=[f"{current_provider}: quota_exhausted"],
@@ -7522,8 +7582,6 @@ class OksokoEngine:
                         project, task_rec.task_id, director_worktree, director_scope, res.error_kind,
                     )
                     reason = unfinished or reason
-                if retain_worktree or quota_after_result:
-                    checkpoint_error = reason
                 task_rec = self.store.transition_task(
                     task_rec.task_id,
                     final_status,
@@ -7542,13 +7600,15 @@ class OksokoEngine:
                     workers=[w["provider"] for w in worker_results],
                     summary=f"Task {final_status.value} ({res.error_kind.value}).",
                     completed_items=[],
-                    pending_items=[clean_prompt],
+                    # The original request stays in the task ledger. Adapter errors can echo
+                    # arbitrary private input even when there was no private memory attached.
+                    pending_items=["Resolve the recorded task failure."],
                     decisions=[f"Stopped without false quota failover on {res.error_kind.value}."],
                     test_evidence=[],
-                    failed_attempts=[f"{current_provider}: {res.error_kind.value}" if private_memory_context else
-                                     f"{current_provider}: {res.error_kind.value} - {checkpoint_error}"],
-                    open_issues=[redact_secrets(checkpoint_error or res.error_kind.value)],
-                    next_step=reason if retain_worktree or quota_after_result else "Resolve error and re-run or resume.",
+                    failed_attempts=[f"{current_provider}: {res.error_kind.value}"],
+                    open_issues=[res.error_kind.value],
+                    next_step=("Review the interrupted result before retrying."
+                               if retain_worktree or quota_after_result else "Resolve error and re-run or resume."),
                     fencing_token=current_session.fencing_token,
                 )
                 self._release_session(current_session.session_id, status=final_status.value)

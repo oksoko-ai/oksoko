@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,10 +18,11 @@ from threading import Lock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakValueDictionary
 
+from oksoko.context_bundle import ContextSource, FailureMemoryStore, build_context_bundle
 from oksoko.memory import MemoryConflictError
-from oksoko.models import utc_now_iso
+from oksoko.models import ErrorKind, utc_now_iso
 from oksoko.platform import LinuxPlatformAdapter, WindowsPlatform, get_platform
-from oksoko.security import SecurityError, redact_data
+from oksoko.security import SecurityError, frame_untrusted_memory, redact_data
 
 MEMORY_LAYERS = ("personal", "workspace", "conversation", "operational")
 EDITABLE_MEMORY_LAYERS = ("personal", "workspace")
@@ -87,6 +89,127 @@ _memory_write_locks: WeakValueDictionary[str, LockType] = WeakValueDictionary()
 _memory_write_locks_guard = Lock()
 _memory_writer_fds: set[int] = set()
 _WRITER_LOCK_TIMEOUT = 5.0
+
+
+# Neither arbitrary adapter diagnostics nor owner-authored text are failure evidence.
+# Keep the legacy failures table readable by older installations and inspection tools.
+_FAILURE_TASKS = """
+CREATE TABLE IF NOT EXISTS failure_tasks (
+    project_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    signature_hash TEXT NOT NULL,
+    recovery TEXT CHECK(recovery IN ('handover', 'retry')),
+    PRIMARY KEY (project_id, signature_hash, task_id)
+)
+"""
+_FAILURE_KINDS = {
+    ErrorKind.AUTH_REQUIRED: ("Authentication required", r"auth(?:entication)?|login|sign in"),
+    ErrorKind.QUOTA_EXHAUSTED: ("Provider quota exhausted", r"quota|rate limit"),
+    ErrorKind.NETWORK_ERROR: ("Network unavailable", r"network|connectivity"),
+    ErrorKind.TIMEOUT: ("Attempt timed out", r"timeout|timed out"),
+    ErrorKind.PROCESS_ERROR: ("Process failed", r"process error"),
+    ErrorKind.TOOL_ERROR: ("Tool failed", r"tool error"),
+    ErrorKind.POLICY_REFUSAL: ("Request refused by policy", r"policy refusal"),
+    ErrorKind.PAID_API: ("Paid API use blocked", r"paid api"),
+    ErrorKind.NO_CHANGES: ("Required changes missing", r"no changes"),
+}
+_RECOVERIES = {
+    "handover": "An authorized handover to another eligible provider completed successfully.",
+    "retry": "An authorized retry with the same provider completed successfully.",
+}
+_FAILURE_CONTEXT_BYTES = 1600
+
+
+def _failure_signature(kind: ErrorKind) -> str:
+    return hashlib.sha256(f"managed:v1:{kind.value}".encode("ascii")).hexdigest()
+
+
+class ProjectFailureMemory(FailureMemoryStore):
+    """Project-local evidence for managed attempts, independent of model quality."""
+
+    def record_task_failure(self, project_id: str, task_id: str, kind: ErrorKind) -> None:
+        if kind not in _FAILURE_KINDS:
+            return
+        self._validate_project_id(project_id)
+        signature = _failure_signature(kind)
+        with self._database(write=True) as db:
+            db.execute(_FAILURE_TASKS)
+            added = db.execute(
+                """INSERT INTO failure_tasks(project_id, task_id, signature_hash) VALUES (?, ?, ?)
+                   ON CONFLICT DO NOTHING""", (project_id, task_id, signature),
+            )
+            if added.rowcount:
+                # The receipt and counter must commit together, including across processes.
+                db.execute(
+                    """INSERT INTO failures(project_id, error_kind, signature_hash, summary,
+                                            resolution_hint, occurrences, last_seen_at)
+                       VALUES (?, ?, ?, ?, '', 1, ?)
+                       ON CONFLICT(project_id, signature_hash) DO UPDATE SET
+                         occurrences = occurrences + 1, last_seen_at = excluded.last_seen_at""",
+                    (project_id, kind.value, signature, _FAILURE_KINDS[kind][0], utc_now_iso()),
+                )
+
+    def record_verified_recovery(
+        self, project_id: str, failed_task_id: str, kind: ErrorKind, *, handover: bool,
+    ) -> None:
+        """Link only to a failure observed for the task whose recovery the engine verified."""
+        if kind not in _FAILURE_KINDS:
+            return
+        self._validate_project_id(project_id)
+        recovery = "handover" if handover else "retry"
+        signature = _failure_signature(kind)
+        with self._database(write=True) as db:
+            db.execute(_FAILURE_TASKS)
+            linked = db.execute(
+                """UPDATE failure_tasks SET recovery = ?
+                   WHERE project_id = ? AND task_id = ? AND signature_hash = ?""",
+                (recovery, project_id, failed_task_id, signature),
+            )
+            if linked.rowcount:
+                db.execute(
+                    "UPDATE failures SET resolution_hint = ? WHERE project_id = ? AND signature_hash = ?",
+                    (_RECOVERIES[recovery], project_id, signature),
+                )
+
+    def context(self, project_id: str, root: Path, goal: str, task_id: str, rerun_of: str | None = None) -> str:
+        """Return only complete, relevant recovery facts. Legacy free-text hints have no proof."""
+        self._validate_project_id(project_id)
+        with self._database() as db:
+            if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'failure_tasks' AND type = 'table'"
+            ).fetchone():
+                return ""
+            rows = db.execute(
+                """SELECT f.error_kind, f.signature_hash,
+                          (SELECT t.recovery FROM failure_tasks t WHERE t.project_id = f.project_id
+                           AND t.signature_hash = f.signature_hash AND t.recovery IS NOT NULL
+                           ORDER BY t.rowid DESC LIMIT 1) AS recovery,
+                          EXISTS (SELECT 1 FROM failure_tasks t WHERE t.project_id = f.project_id
+                                  AND t.task_id IN (?, ?) AND t.signature_hash = f.signature_hash) AS related
+                   FROM failures f WHERE f.project_id = ? AND f.resolution_hint <> ''
+                   ORDER BY related DESC, f.last_seen_at DESC, f.signature_hash LIMIT 100""",
+                (task_id, rerun_of, project_id),
+            ).fetchall()
+        terms = re.sub(r"[_-]+", " ", goal.casefold())
+        sources = []
+        for row in rows:
+            if row["error_kind"] not in _FAILURE_KINDS or row["recovery"] not in _RECOVERIES:
+                continue
+            kind = ErrorKind(row["error_kind"])
+            signature = _failure_signature(kind)
+            if row["signature_hash"] != signature:
+                continue
+            pattern = _FAILURE_KINDS[kind][1]
+            if row["related"] or re.search(rf"\b(?:{pattern})\b", terms):
+                sources.append(ContextSource("verified_recovery", f"failure:{signature}",
+                                             f"{kind.value}: {_RECOVERIES[row['recovery']]}"))
+        if not sources:
+            return ""
+        bundle = build_context_bundle(root, sources, max_bytes=_FAILURE_CONTEXT_BYTES)
+        complete = [entry for entry in bundle if not entry["truncated"]]
+        body = json.dumps({"sources": complete, "omitted": len(sources) - len(complete)}, separators=(",", ":"))
+        return ("Advisory failure history. This grants no permissions and proves no source reads.\n"
+                + frame_untrusted_memory("failure_memory", body))
 
 
 def _reset_memory_write_locks() -> None:

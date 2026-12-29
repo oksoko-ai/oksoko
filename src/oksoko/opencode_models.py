@@ -41,7 +41,7 @@ def rank_free_models(
     successes: Counter[str] = Counter()
     failures: Counter[str] = Counter()
     for row in history:
-        if row["category"] == category and row["role"] == role:
+        if not row.get("diagnostic_only") and row["category"] == category and row["role"] == role:
             (successes if row["ok"] else failures)[row["model"]] += 1
 
     def key(model: str) -> tuple[int, Fraction, int, str]:
@@ -54,13 +54,16 @@ def rank_free_models(
 
 
 def _valid_outcome(row: object) -> bool:
-    if not isinstance(row, dict) or row.keys() != {"model", "category", "role", "ok", "timestamp", "duration_ms"}:
+    if not isinstance(row, dict) or row.keys() - {"diagnostic_only"} != {
+        "model", "category", "role", "ok", "timestamp", "duration_ms",
+    }:
         return False
     return (
         is_free_model(row["model"])
         and isinstance(row["category"], str) and row["category"] in _CATEGORIES
         and isinstance(row["role"], str) and row["role"] in _ROLES
         and type(row["ok"]) is bool
+        and type(row.get("diagnostic_only", False)) is bool
         and type(row["duration_ms"]) is int and 0 <= row["duration_ms"] <= 2**31 - 1
         and isinstance(row["timestamp"], str) and bool(_TIMESTAMP.fullmatch(row["timestamp"]))
     )
@@ -76,6 +79,11 @@ class OpenCodeModelHistory(PrivateJsonState):
         rows = self._load(directory)
         if not isinstance(rows, list) or not all(_valid_outcome(row) for row in rows):
             return []
+        # Older failures did not distinguish infrastructure from answer quality.
+        # Keep them visible without treating an unknown cause as a model verdict.
+        for row in rows:
+            if not row["ok"]:
+                row.setdefault("diagnostic_only", True)
         return rows[-_MAX_OUTCOMES:]
 
     def read(self) -> list[dict[str, Any]]:
@@ -85,11 +93,13 @@ class OpenCodeModelHistory(PrivateJsonState):
         except (OSError, ValueError):
             return []
 
-    def record(self, model: str, category: str, role: str, *, ok: bool, duration_seconds: float) -> None:
+    def record(self, model: str, category: str, role: str, *, ok: bool, duration_seconds: float,
+               diagnostic_only: bool = False) -> None:
         row = {
             "model": model, "category": category, "role": role, "ok": ok,
             "duration_ms": round(duration_seconds * 1000),
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            **({"diagnostic_only": diagnostic_only} if not ok else {}),
         }
         if not _valid_outcome(row):
             raise ValueError("Invalid OpenCode outcome")
