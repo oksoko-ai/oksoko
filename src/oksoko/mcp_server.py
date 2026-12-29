@@ -289,6 +289,7 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
         "submit": ("Queue an existing Oksoko workflow for the bound project.",
                    {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
                     "run_at": text, "attachment": {"type": "object"},
+                    "autopilot": {"type": "object"},
                     "candidate_count": {
                         "type": "integer", "minimum": MIN_TOURNAMENT_CANDIDATES,
                         "maximum": MAX_TOURNAMENT_CANDIDATES,

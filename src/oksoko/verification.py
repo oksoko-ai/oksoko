@@ -1,9 +1,12 @@
-"""Explicit, read-only acceptance checks for captured deliverables."""
+"""Explicit, read-only acceptance and result validation checks."""
 
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
+import stat
 from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,8 +14,365 @@ from typing import Any
 
 from oksoko.git_utils import DeliverySnapshot, GitError, verify_deliverable_with_digest
 from oksoko.models import utc_now_iso
+from oksoko.runner import OUTPUT_TRUNCATION_MARKER
+from oksoko.security import MAX_PERSISTED_TEXT_CHARS
 
 _EMPTY_PATCH_SHA256 = hashlib.sha256(b"").hexdigest()
+_STORED_CUT_RE = re.compile(r"…\[truncated by Oksoko: ([1-9][0-9]*) chars\]\Z")
+_EXPLICIT_TRUNCATION_RE = re.compile(
+    r"\[truncated(?:\s*[^\]]*)?\]"
+    r"|\.\.\.\s*\(\s*(?:truncated|omitted|elided|more)[^)]*\)"
+    r"|\b(?:and|plus)\s+\d+\s+more\s+(?:files?|paths?|items?|entries)\b"
+    r"|(?:\.{3}|…)\s*(?:etc\.?|and\s+so\s+on|more\s+files?)\s*$",
+    re.IGNORECASE,
+)
+_EXHAUSTIVE_ELLIPSIS_RE = re.compile(
+    r"(?m)^\s*(?:[-*+]|\d+[.)])?\s*(?:\.{3}|…)\s*$"
+    r"|(?:\.{3}|…)\s*$"
+    r"|(?:\b(?:etc\.?|and\s+so\s+on|ve\s+benzeri|vb\.?|ve\s+daha\s+fazlası))\s*$",
+    re.IGNORECASE,
+)
+_DENIAL_PATTERNS = (
+    re.compile(
+        r"\b(?:i\s+(?:can(?:'|’)?t|cannot|am\s+unable\s+to|(?:'|’)?m\s+unable\s+to|"
+        r"do\s+not\s+have\s+access\s+to|don(?:'|’)?t\s+have\s+access\s+to|"
+        r"have\s+no\s+access\s+to|must\s+(?:decline|refuse)|will\s+not)|unable\s+to)\s+"
+        r"(?:access|read|inspect|list|open|view|browse|enumerate|complete|fulfill|perform|comply|see)\b"
+        r"[^\n.]{0,120}\b(?:files?|folders?|director(?:y|ies)|project|workspace|repo(?:sitory)?|"
+        r"filesystem|file\s+system|request|task|contents?|paths?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i\s+(?:do\s+not|don(?:'|’)?t)\s+have\s+access\s+to|i\s+have\s+no\s+access\s+to|"
+        r"no\s+(?:file\s*system|local\s+file)\s+access)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bas\s+an\s+ai\b[^\n.]{0,120}\b(?:cannot|can(?:'|’)?t|do\s+not\s+have|don(?:'|’)?t\s+have|unable)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:i\s+am\s+sorry|i(?:'|’)?m\s+sorry|sorry)[,!]?\s+(?:but\s+)?i\s+"
+        r"(?:cannot|can(?:'|’)?t|am\s+unable|do\s+not\s+have|don(?:'|’)?t\s+have)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^\s*(?:error:\s*)?(?:access\s+denied|permission\s+denied)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:dosyalara|klasöre|dizine|projeye|çalışma\s+alanına)\s+"
+        r"(?:erişemiyorum|ulaşamıyorum|erişimim\s+yok)\b"
+        r"|\b(?:dosyaları|klasörü|dizini|projeyi)\s+"
+        r"(?:okuyamıyorum|inceleyemiyorum|listeleyemiyorum|göremiyorum|açamıyorum)\b"
+        r"|\b(?:bu\s+isteği\s+(?:yerine\s+getiremiyorum|gerçekleştiremiyorum|tamamlayamıyorum)|"
+        r"erişim\s+reddedildi|izin\s+reddedildi)\b",
+        re.IGNORECASE,
+    ),
+)
+_EN_INVENTORY_VERB_RE = re.compile(
+    r"\b(?:list|enumerate|inventory|output|return|show|print|give|provide|report)\b",
+    re.IGNORECASE,
+)
+_EN_EXHAUSTIVE_QUANT_RE = re.compile(
+    r"\b(?:all|every|exhaustive|complete|full|entire)\b",
+    re.IGNORECASE,
+)
+_EN_FILE_TARGET_RE = re.compile(
+    r"\b(?:files?|file\s*paths?|relative\s+paths?|file\s+inventory|inventory\s+of\s+(?:all\s+)?files?)\b",
+    re.IGNORECASE,
+)
+_EN_FILTER_QUALIFIER_RE = re.compile(
+    r"\b(?:matching|containing|that\s+(?:contain|import|mention|have|use|reference)|"
+    r"with\s+(?:todo|fixme|errors?|bugs?|issues?)|only\s+\*?\.[a-z0-9]+|"
+    r"modified|changed|unused|todos?|bugs?|errors?|issues?|functions?|classes?|imports?)\b",
+    re.IGNORECASE,
+)
+_TR_INVENTORY_VERB_RE = re.compile(
+    r"\b(?:listele\w*|sırala\w*|döküm\w*|envanter\w*|ver\w*|göster\w*|yazdır\w*|çıkar\w*)\b",
+    re.IGNORECASE,
+)
+_TR_EXHAUSTIVE_QUANT_RE = re.compile(
+    r"\b(?:tüm|bütün|her|eksiksiz|tam)\b",
+    re.IGNORECASE,
+)
+_TR_FILE_TARGET_RE = re.compile(
+    r"\b(?:dosya\w*|dosya\s+yol\w*|göreli\s+yol\w*)\b",
+    re.IGNORECASE,
+)
+_TR_FILTER_QUALIFIER_RE = re.compile(
+    r"\b(?:içeren|yalnızca|sadece|değişen|hatalı|kullanılmayan)\b",
+    re.IGNORECASE,
+)
+_BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s*")
+_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+
+
+@dataclass(frozen=True)
+class ResultValidationReport:
+    passed: bool
+    category: str
+    reason: str | None
+    checks: tuple[dict[str, Any], ...]
+    expected_paths: tuple[str, ...] = ()
+    observed_paths: tuple[str, ...] = ()
+    missing_paths: tuple[str, ...] = ()
+
+
+def eligible_relative_paths(project_dir: Path) -> tuple[str, ...]:
+    """Return sorted POSIX relative paths of regular non-hidden files under project_dir."""
+    root = Path(project_dir)
+    if not root.is_dir():
+        return ()
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        next_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name == ".git" or name.startswith("."):
+                continue
+            full = Path(dirpath) / name
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                next_dirs.append(name)
+        dirnames[:] = next_dirs
+        rel_dir = Path(dirpath).relative_to(root)
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            full = Path(dirpath) / name
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                rel = (rel_dir / name).as_posix() if rel_dir.parts else name
+                found.append(rel)
+    found.sort()
+    return tuple(found)
+
+
+def is_exhaustive_file_inventory_request(request_text: str) -> bool:
+    """Return True when the prompt explicitly asks for an exhaustive inventory of all files."""
+    if not isinstance(request_text, str) or not request_text.strip():
+        return False
+    text = request_text.strip()
+    en_match = (
+        bool(_EN_INVENTORY_VERB_RE.search(text))
+        and bool(_EN_EXHAUSTIVE_QUANT_RE.search(text))
+        and bool(_EN_FILE_TARGET_RE.search(text))
+        and not bool(_EN_FILTER_QUALIFIER_RE.search(text))
+    )
+    tr_match = (
+        bool(_TR_INVENTORY_VERB_RE.search(text))
+        and bool(_TR_EXHAUSTIVE_QUANT_RE.search(text))
+        and bool(_TR_FILE_TARGET_RE.search(text))
+        and not bool(_TR_FILTER_QUALIFIER_RE.search(text))
+    )
+    return en_match or tr_match
+
+
+def is_empty_answer(output: str) -> bool:
+    """Return True when an answer is empty, whitespace-only, or an empty container placeholder."""
+    if not isinstance(output, str):
+        return True
+    stripped = output.strip()
+    if not stripped or stripped in {"[]", "{}", "null", '""', "''"}:
+        return True
+    return not any(ch.isalnum() for ch in stripped)
+
+
+def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: bool = False) -> bool:
+    """Return True when an answer carries Oksoko or model truncation indicators."""
+    if not isinstance(output, str):
+        return False
+    suffix = OUTPUT_TRUNCATION_MARKER.strip()
+    if output.rstrip().endswith(suffix):
+        return True
+    if joined and (record := joined.lstrip()).startswith(answer := output.strip()):
+        rest = record.removeprefix(answer)
+        stored = _STORED_CUT_RE.search(rest)
+        if stored is None and rest.strip() == suffix:
+            return True
+        if stored and OUTPUT_TRUNCATION_MARKER.startswith(rest[:stored.start()]) and (
+            stored.start() + int(stored[1]) in (len(OUTPUT_TRUNCATION_MARKER), len(OUTPUT_TRUNCATION_MARKER.rstrip()))
+        ):
+            return True
+    marker = _STORED_CUT_RE.search(output)
+    if marker is not None and marker.start() <= MAX_PERSISTED_TEXT_CHARS:
+        return True
+    if _EXPLICIT_TRUNCATION_RE.search(output):
+        return True
+    if len(re.findall(r"(?m)^```", output)) % 2 == 1:
+        return True
+    if exhaustive and _EXHAUSTIVE_ELLIPSIS_RE.search(output.rstrip()):
+        return True
+    return False
+
+
+def is_denial_answer(output: str) -> bool:
+    """Return True when the answer refuses or claims inability to inspect the requested material.
+
+    Preserves valid no-op findings such as 'No changes needed' or 'No concrete risks found'.
+    """
+    if not isinstance(output, str) or not output.strip():
+        return False
+    text = output.strip()
+    return any(pattern.search(text) for pattern in _DENIAL_PATTERNS)
+
+
+def _normalize_candidate_path(raw: str) -> str | None:
+    token = raw.strip().strip("`\"'<>()[]{}")
+    token = token.rstrip(",;:")
+    if not token:
+        return None
+    token = token.replace("\\", "/")
+    while "//" in token:
+        token = token.replace("//", "/")
+    while token.startswith("./"):
+        token = token[2:]
+    if token.startswith("/project/"):
+        token = token[len("/project/"):]
+    elif token.startswith("project/"):
+        token = token[len("project/"):]
+    if token.startswith("/"):
+        token = token.lstrip("/")
+    if not token or token in {".", ".."} or "/../" in f"/{token}/":
+        return None
+    return token
+
+
+def extract_reported_paths(output: str) -> set[str]:
+    """Extract normalized relative file path candidates from plain text, Markdown, or JSON output."""
+    if not isinstance(output, str) or not output.strip():
+        return set()
+    found: set[str] = set()
+
+    def add(raw: str) -> None:
+        normalized = _normalize_candidate_path(raw)
+        if normalized:
+            found.add(normalized)
+
+    # Support JSON arrays or objects listing file paths.
+    stripped = output.strip()
+    fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, re.DOTALL)
+    json_candidate = fence.group(1).strip() if fence else stripped
+    if json_candidate.startswith(("[", "{")):
+        try:
+            parsed = json.loads(json_candidate)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, str):
+                    add(item)
+                elif isinstance(item, dict):
+                    for key in ("path", "file", "relative_path"):
+                        if isinstance(item.get(key), str):
+                            add(item[key])
+        elif isinstance(parsed, dict):
+            for key in ("files", "paths", "relative_paths", "inventory"):
+                items = parsed.get(key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, str):
+                            add(item)
+                        elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                            add(item["path"])
+
+    for match in _BACKTICK_RE.finditer(output):
+        add(match.group(1))
+
+    for line in output.splitlines():
+        cleaned = _BULLET_PREFIX_RE.sub("", line).strip()
+        if not cleaned or cleaned.startswith("```"):
+            continue
+        add(cleaned)
+        # Also extract the first path-like token before annotations like " - description" or " (12 bytes)".
+        head = re.split(r"\s+(?:[-–—:]|\()", cleaned, maxsplit=1)[0].strip()
+        if head:
+            add(head)
+        for token in re.split(r"[\s,]+", cleaned):
+            if token:
+                add(token)
+
+    return found
+
+
+def validate_work_result(
+    request_text: str,
+    output: str,
+    *,
+    project_dir: Path | None = None,
+    joined: str | None = None,
+    has_folder: bool = False,
+) -> ResultValidationReport:
+    """Validate a workflow result deterministically without running commands or comparing patches."""
+    del has_folder  # Reserved for caller clarity; project_dir drives inventory checks.
+    if is_empty_answer(output):
+        reason = "The agent returned an empty answer."
+        return ResultValidationReport(
+            passed=False,
+            category="empty",
+            reason=reason,
+            checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
+        )
+    exhaustive = is_exhaustive_file_inventory_request(request_text)
+    if is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
+        reason = "The agent returned a truncated answer."
+        return ResultValidationReport(
+            passed=False,
+            category="truncated",
+            reason=reason,
+            checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
+        )
+    if is_denial_answer(output):
+        reason = "The agent refused or claimed it could not inspect the requested material."
+        return ResultValidationReport(
+            passed=False,
+            category="denial",
+            reason=reason,
+            checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
+        )
+    if exhaustive and project_dir is not None and Path(project_dir).is_dir():
+        expected = eligible_relative_paths(Path(project_dir))
+        observed = extract_reported_paths(output)
+        missing = tuple(path for path in expected if path not in observed)
+        matched_count = len(expected) - len(missing)
+        if missing:
+            preview = ", ".join(missing[:5])
+            extra = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            reason = (
+                f"Exhaustive file inventory incomplete: {matched_count}/{len(expected)} "
+                f"eligible relative paths reported (missing: {preview}{extra})."
+            )
+            return ResultValidationReport(
+                passed=False,
+                category="incomplete_inventory",
+                reason=reason,
+                checks=({"label": "Eksiksiz dosya envanteri", "passed": False, "detail": reason},),
+                expected_paths=expected,
+                observed_paths=tuple(sorted(observed)),
+                missing_paths=missing,
+            )
+        detail = f"Verified all {len(expected)}/{len(expected)} eligible relative paths."
+        return ResultValidationReport(
+            passed=True,
+            category="ok",
+            reason=None,
+            checks=({"label": "Eksiksiz dosya envanteri", "passed": True, "detail": detail},),
+            expected_paths=expected,
+            observed_paths=tuple(sorted(observed)),
+            missing_paths=(),
+        )
+    return ResultValidationReport(
+        passed=True,
+        category="ok",
+        reason=None,
+        checks=(),
+    )
 
 
 @dataclass(frozen=True)

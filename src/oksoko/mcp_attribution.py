@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from oksoko.models import Role, TaskRecord, parse_iso
@@ -125,7 +126,8 @@ def workflow_evidence(service: WorkService, job_id: str, owner: str | None, proj
     evidence = []
     for binding in bindings:
         stage, workspace, key = binding
-        if stage not in phase_labels or key != stage_key(job_id, stage):
+        bounded = re.fullmatch(r"autopilot-(?:step-(?:[1-9]|10)|verify-[1-4]|repair-[1-3])", stage)
+        if (stage not in phase_labels and not bounded) or key != stage_key(job_id, stage):
             raise SecurityError("Invalid workflow stage binding")
         root = store.find_task_by_idempotency_key(workspace, key)
         if root is None:

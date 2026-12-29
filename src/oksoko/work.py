@@ -41,7 +41,8 @@ from oksoko.telegram_bot import (
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
-    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, phase_labels, recovered_stage,
+    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, normalize_autopilot_config, phase_label, phase_labels,
+    recovered_stage,
     attachment_file, blocked_stage_message, check_stage_output, cut_legacy_report, quota_stage_message,
     remove_attachment, remove_folder_copy, stage_context_intact, stage_key, work_directory_name, work_providers,
     work_workspace,
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     candidate_count INTEGER,
     requested_model TEXT,
     requested_effort TEXT,
+    autopilot_config TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -197,7 +199,7 @@ TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
-    "chat_workspace_id, candidate_count, requested_model, requested_effort"
+    "chat_workspace_id, candidate_count, requested_model, requested_effort, autopilot_config"
 )
 _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
@@ -250,9 +252,15 @@ def _load_steps(encoded: str) -> list[dict[str, Any]]:
     ):
         return []
     labels = phase_labels.copy()
+    seen_dynamic: set[str] = set()
     # The first step of each phase is the stage itself, followed by its numbered subtasks.
     for step in steps:
-        step["label"] = labels.pop(step["phase"], step["label"])
+        phase = step["phase"]
+        if phase in labels:
+            step["label"] = labels.pop(phase)
+        elif phase not in phase_labels and phase not in seen_dynamic:
+            seen_dynamic.add(phase)
+            step["label"] = phase_label(phase)
     return steps
 
 
@@ -417,6 +425,8 @@ class WorkService:
                     connection.execute(f"ALTER TABLE panel_work ADD COLUMN {column} TEXT")
             if "candidate_count" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN candidate_count INTEGER")
+            if "autopilot_config" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN autopilot_config TEXT")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
             for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason"):
                 if column not in metric_columns:
@@ -455,10 +465,27 @@ class WorkService:
         )
 
     @staticmethod
+    def _autopilot_config(row: sqlite3.Row) -> dict[str, Any] | None:
+        raw = row["autopilot_config"] if "autopilot_config" in row.keys() else None
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            return normalize_autopilot_config(parsed)
+        except (TypeError, ValueError, RecursionError):
+            return None
+
+    @staticmethod
     def _approval(row: sqlite3.Row) -> dict[str, Any]:
+        autopilot = WorkService._autopilot_config(row)
+        if autopilot is None:
+            return {
+                "digest": _digest(["schedule", row["id"], row["request_digest"], "chat_only", False, 1]),
+                "scope": "read_only", "runs": 1,
+            }
         return {
-            "digest": _digest(["schedule", row["id"], row["request_digest"], "chat_only", False, 1]),
-            "scope": "read_only", "runs": 1,
+            "digest": _digest(["schedule", row["id"], row["request_digest"], "chat_only", False, 1, autopilot]),
+            "scope": "read_only", "runs": 1, "autopilot": autopilot,
         }
 
     def _private_copy_path(self, row: sqlite3.Row) -> Path | None:
@@ -490,6 +517,8 @@ class WorkService:
         data["project_id"] = row["owner_project_id"] or row["chat_workspace_id"]
         if row["mode"] == "tournament":
             data["candidate_count"] = row["candidate_count"] or DEFAULT_TOURNAMENT_CANDIDATES
+        if (autopilot := self._autopilot_config(row)) is not None:
+            data["autopilot"] = autopilot
         if data["error"]:
             data["error"] = translate_service_text("tr", data["error"])
         steps = _load_steps(row["steps"])
@@ -583,6 +612,8 @@ class WorkService:
                     columns = columns.replace(f", {column}", f", NULL AS {column}")
             if "candidate_count" not in available:
                 columns = columns.replace(", candidate_count", ", NULL AS candidate_count")
+            if "autopilot_config" not in available:
+                columns = columns.replace(", autopilot_config", ", NULL AS autopilot_config")
             available_metrics = self._columns(connection, "panel_work_metrics")
             metrics = ", ".join(
                 column if column in available_metrics else f"NULL AS {column}"
@@ -950,7 +981,7 @@ class WorkService:
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
             "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count", "workspace_id",
-            "model", "effort",
+            "model", "effort", "autopilot",
         } or ("workspace_id" in data and (owner_scope is not None or not isinstance(data["workspace_id"], str))):
             raise ConversationError(400, "İş isteği geçersiz.")
         workspace_id = data.get("workspace_id")
@@ -974,6 +1005,7 @@ class WorkService:
             )
         raw_time = data.get("run_at")
         stamp = None
+        autopilot_config = None
         if mode == "autopilot":
             if not isinstance(raw_time, str) or len(raw_time) > 40:
                 raise ConversationError(400, "Autopilot için bir zaman seçin.")
@@ -981,8 +1013,15 @@ class WorkService:
             if selected is None or not (raw_time.endswith("Z") or re.search(r"[+-]\d\d:\d\d$", raw_time)):
                 raise ConversationError(400, "Çalıştırma zamanı geçersiz.")
             stamp = selected.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            if data.get("autopilot") is not None:
+                try:
+                    autopilot_config = normalize_autopilot_config(data["autopilot"])
+                except ValueError as exc:
+                    raise ConversationError(400, str(exc)) from None
         elif raw_time is not None:
             raise ConversationError(400, "Zamanlama yalnızca Autopilot için kullanılabilir.")
+        elif data.get("autopilot") is not None:
+            raise ConversationError(400, "Autopilot limits can only be used with Autopilot mode.")
         attachment = _attachment(data.get("attachment"))
         key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
         with self.conversations._database() as connection:
@@ -1027,6 +1066,8 @@ class WorkService:
                     inputs.append({"candidate_count": candidate_count})
                 if preferences:
                     inputs.append(preferences)
+                if autopilot_config is not None:
+                    inputs.append({"autopilot": autopilot_config})
                 return _digest(inputs)
 
             digest = request_digest(folder)
@@ -1077,13 +1118,16 @@ class WorkService:
             connection.execute(
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
                    attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
-                   owner_project_id, chat_workspace_id, candidate_count, requested_model, requested_effort)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   owner_project_id, chat_workspace_id, candidate_count, requested_model, requested_effort,
+                   autopilot_config)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
                  json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
                  owner_scope, owner_project_id, workspace_id, candidate_count if mode == "tournament" else None,
-                 preferences.get("model"), preferences.get("effort")),
+                 preferences.get("model"), preferences.get("effort"),
+                 json.dumps(autopilot_config, ensure_ascii=False, sort_keys=True)
+                 if autopilot_config is not None else None),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE
@@ -1180,7 +1224,9 @@ class WorkService:
                                (int(passed), _timestamp(), job_id))
             attempt = connection.execute(
                 """SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND role = 'director'
-                   AND stage IN ('team','author','watch') ORDER BY created_at DESC, attempt_id DESC LIMIT 1""",
+                   AND (stage IN ('team','author','watch')
+                        OR stage LIKE 'autopilot-step-%' OR stage LIKE 'autopilot-repair-%')
+                   ORDER BY created_at DESC, attempt_id DESC LIMIT 1""",
                 (job_id,),
             ).fetchone()
             if attempt is not None:
@@ -1446,7 +1492,7 @@ class WorkService:
                     continue
                 steps = _load_steps(job["steps"])
                 phase = job["phase"]
-                label = phase_labels.get(phase)
+                label = phase_label(phase) if phase else None
                 for step in steps:
                     if step["phase"] == phase and step["label"] == label:
                         if result is not None:
@@ -1642,7 +1688,7 @@ class WorkService:
         except WorkCanceled:
             result, verification, status, error = None, [], "interrupted", None
         except WorkFailed as exc:
-            result, verification, status, error = None, [], exc.status, str(exc)
+            result, verification, status, error = None, exc.verification, exc.status, str(exc)
         except ConversationError as exc:
             if exc.code == "chat_busy":
                 raise  # Core has kept what the step did. Recovery continues the job from there.
@@ -1682,7 +1728,7 @@ class WorkService:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id)
             steps = _load_steps(row["steps"])
-            entry = {"phase": phase, "label": phase_labels.get(phase, phase), "status": status, "provider": provider}
+            entry = {"phase": phase, "label": phase_label(phase), "status": status, "provider": provider}
             steps = [step for step in steps if step["phase"] != phase] + [entry]
             if children:
                 steps.extend({"phase": phase, "label": f"Alt görev {index}", "status": child["status"],
@@ -1692,6 +1738,14 @@ class WorkService:
                 """UPDATE panel_work SET phase = ?, steps = ?, selection = COALESCE(?,selection),
                    updated_at = ? WHERE id = ?""", (phase, json.dumps(steps), selection, _timestamp(), job_id),
             )
+
+    def work_usage(self, job_id: str) -> dict[str, Any]:
+        with self.conversations._database() as connection:
+            row = connection.execute(
+                """SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(quota_points), 0.0)
+                   FROM panel_work_metrics WHERE work_id = ?""", (job_id,),
+            ).fetchone()
+        return {"tokens": int(row[0] or 0), "quota_points": float(row[1] or 0.0)}
 
     def record_metrics(self, entries: list[dict[str, Any]]) -> None:
         with self.conversations._database() as connection:

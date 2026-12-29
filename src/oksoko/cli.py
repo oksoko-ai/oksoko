@@ -759,6 +759,15 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_submit.add_argument("--folder", help="Optional folder relative to the configured workflow root")
     p_submit.add_argument("--attach", type=Path, help="Optional text or image attachment")
     p_submit.add_argument("--run-at", help="ISO 8601 time with offset for Autopilot")
+    p_submit.add_argument("--max-steps", type=int, help="Autopilot only. Maximum bounded steps (1-10)")
+    p_submit.add_argument("--max-duration", type=float, help="Autopilot only. Maximum total duration in seconds")
+    p_submit.add_argument("--max-tokens", type=int, help="Autopilot only. Cumulative token cost cap")
+    p_submit.add_argument("--max-quota-points", type=float, help="Autopilot only. Cumulative quota points cap")
+    p_submit.add_argument("--max-repairs", type=int, help="Autopilot only. Maximum bounded repair attempts (0-3)")
+    p_submit.add_argument(
+        "--verification", choices=("deterministic", "independent_agent", "both"),
+        help="Autopilot only. Approved read-only verification mode",
+    )
     p_submit.add_argument("text", help="What the workflow should do")
     for action in ("status", "cancel", "resume", "approve"):
         command = work.add_parser(action, help=f"{action.capitalize()} an existing workflow")
@@ -885,6 +894,18 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["attachment"] = _work_attachment(args.attach)
             if args.run_at is not None:
                 data["run_at"] = args.run_at
+            autopilot_opts = {
+                key: value for key, value in (
+                    ("max_steps", args.max_steps),
+                    ("max_duration_seconds", args.max_duration),
+                    ("max_tokens", args.max_tokens),
+                    ("max_quota_points", args.max_quota_points),
+                    ("max_repairs", args.max_repairs),
+                    ("verification", args.verification),
+                ) if value is not None
+            }
+            if autopilot_opts:
+                data["autopilot"] = autopilot_opts
             if args.candidate_count is not None:
                 data["candidate_count"] = args.candidate_count
             _print_output(english_job(service.present(service.submit(None, data))), args.json)

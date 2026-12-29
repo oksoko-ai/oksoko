@@ -11,9 +11,11 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -39,6 +41,7 @@ from oksoko.security import (
 )
 from oksoko.store import StoreError
 from oksoko.smart_routing import CandidateEvidence
+from oksoko.verification import ResultValidationReport, is_empty_answer, validate_work_result
 from oksoko.work_folders import FolderError
 
 if TYPE_CHECKING:
@@ -53,6 +56,69 @@ MIN_TOURNAMENT_CANDIDATES = DEFAULT_TOURNAMENT_CANDIDATES = 2
 MAX_TOURNAMENT_CANDIDATES = len(TOURNAMENT_LABELS)
 phase_labels = {key.removeprefix("phase."): value for key, value in get_catalog("tr").items()
                 if key.startswith("phase.") and key != "phase.child"}
+AUTOPILOT_VERIFICATION_MODES = frozenset({"deterministic", "independent_agent", "both"})
+AUTOPILOT_ALLOWED_KEYS = frozenset({
+    "max_steps", "max_duration_seconds", "max_tokens", "max_quota_points", "max_repairs", "verification",
+})
+MAX_AUTOPILOT_STEPS = 10
+MAX_AUTOPILOT_DURATION_SECONDS = 3600
+MAX_AUTOPILOT_TOKENS = 10_000_000
+MAX_AUTOPILOT_REPAIRS = 3
+AUTOPILOT_BUDGET_STAGE = "autopilot:budget"
+
+
+def phase_label(phase: str) -> str:
+    if phase in phase_labels:
+        return phase_labels[phase]
+    if phase.startswith("autopilot-step-"):
+        return f"Autopilot adım {phase.removeprefix('autopilot-step-')}"
+    if phase.startswith("autopilot-verify-"):
+        return f"Autopilot doğrulama {phase.removeprefix('autopilot-verify-')}"
+    if phase.startswith("autopilot-repair-"):
+        return f"Autopilot düzeltme {phase.removeprefix('autopilot-repair-')}"
+    return phase
+
+
+def normalize_autopilot_config(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize optional bounded multi-step Autopilot settings."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Autopilot settings must be a JSON object.")
+    unknown = set(raw) - AUTOPILOT_ALLOWED_KEYS
+    if unknown:
+        raise ValueError(
+            "Unsupported Autopilot settings (command execution and write scopes are not allowed under chat/read-only): "
+            + ", ".join(sorted(unknown))
+        )
+    max_steps = raw.get("max_steps", 3)
+    if type(max_steps) is not int or not 1 <= max_steps <= MAX_AUTOPILOT_STEPS:
+        raise ValueError(f"max_steps must be an integer between 1 and {MAX_AUTOPILOT_STEPS}.")
+    max_duration = raw.get("max_duration_seconds", 300)
+    if type(max_duration) not in (int, float) or not 1 <= float(max_duration) <= MAX_AUTOPILOT_DURATION_SECONDS:
+        raise ValueError(f"max_duration_seconds must be between 1 and {MAX_AUTOPILOT_DURATION_SECONDS}.")
+    max_tokens = raw.get("max_tokens")
+    if max_tokens is not None and (type(max_tokens) is not int or not 1 <= max_tokens <= MAX_AUTOPILOT_TOKENS):
+        raise ValueError(f"max_tokens must be an integer between 1 and {MAX_AUTOPILOT_TOKENS}.")
+    max_quota_points = raw.get("max_quota_points")
+    if max_quota_points is not None and (
+        type(max_quota_points) not in (int, float) or not 0 < float(max_quota_points) <= 100.0
+    ):
+        raise ValueError("max_quota_points must be a number greater than 0 and at most 100.")
+    max_repairs = raw.get("max_repairs", 1)
+    if type(max_repairs) is not int or not 0 <= max_repairs <= MAX_AUTOPILOT_REPAIRS:
+        raise ValueError(f"max_repairs must be an integer between 0 and {MAX_AUTOPILOT_REPAIRS}.")
+    verification = raw.get("verification", "both")
+    if not isinstance(verification, str) or verification not in AUTOPILOT_VERIFICATION_MODES:
+        raise ValueError("verification must be one of: deterministic, independent_agent, both.")
+    return {
+        "max_steps": max_steps,
+        "max_duration_seconds": float(max_duration) if isinstance(max_duration, float) else int(max_duration),
+        "max_tokens": max_tokens,
+        "max_quota_points": float(max_quota_points) if max_quota_points is not None else None,
+        "max_repairs": max_repairs,
+        "verification": verification,
+    }
 _TIMEOUT = 120
 _FOLDER_TIMEOUT = 300
 _TOURNAMENT_ANSWER_LIMIT = 7000
@@ -163,9 +229,13 @@ def parse_work_plan(text: str) -> tuple[PlannedStep, ...]:
 
 
 class WorkFailed(Exception):
-    def __init__(self, message: str, *, status: str = "failed") -> None:
+    def __init__(
+        self, message: str, *, status: str = "failed",
+        verification: list[dict[str, Any]] | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.verification = list(verification or ())
 
 
 def blocked_stage_message(kind: ErrorKind) -> str:
@@ -539,6 +609,10 @@ class WorkExecution:
         self.job_id = job["id"]
         self.mode = job["mode"]
         self.candidate_count = job.get("candidate_count") or DEFAULT_TOURNAMENT_CANDIDATES
+        raw_autopilot = job.get("autopilot_config")
+        self.autopilot_config = normalize_autopilot_config(
+            json.loads(raw_autopilot) if isinstance(raw_autopilot, str) else raw_autopilot
+        )
         self.attachment = json.loads(job["attachment"] or "null")
         self.folder = json.loads(job.get("folder") or "null")
         if job.get("folder") is not None and not (isinstance(self.folder, dict) and self.folder):
@@ -886,7 +960,7 @@ class WorkExecution:
         if outcome.task.status != TaskStatus.SUCCEEDED:
             raise WorkFailed(translate("tr", "error.step_failed"))
         output = _outcome_text(self.engine, outcome)
-        if not output:
+        if is_empty_answer(output):
             raise WorkFailed("Ajan geçerli bir sonuç döndürmedi.")
         worker_results = [
             {
@@ -1068,20 +1142,49 @@ class WorkExecution:
             self.job_id, task_id, passed, verifier="independent_agent", verifier_provider=checks[0]["provider"],
         )
 
+    def _snapshot_dir(self) -> Path | None:
+        if not self.folder:
+            return None
+        snapshot = work_workspace(self.engine, self.job_id, "snapshot")
+        return snapshot if snapshot.is_dir() else None
+
+    def _validate_result(
+        self, output: str, *, task_id: str | None = None, joined: str | None = None,
+    ) -> ResultValidationReport:
+        report = validate_work_result(
+            self.job["text"], output, project_dir=self._snapshot_dir(),
+            joined=joined, has_folder=bool(self.folder),
+        )
+        if task_id is not None and (not report.passed or report.checks):
+            self.service.record_verdict(self.job_id, task_id, report.passed, verifier="fixed_tests")
+        return report
+
     def _review_task(self, output: str, producers: set[str], task_id: str) -> list[dict[str, Any]]:
+        report = self._validate_result(output, task_id=task_id)
+        if not report.passed:
+            status = "needs_review" if report.category == "truncated" else "failed"
+            exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
+            raise exc_cls(
+                report.reason or "Ajan geçerli bir sonuç döndürmedi.",
+                status=status,
+                verification=list(report.checks),
+            )
+        deterministic = list(report.checks)
         allowed = self._remaining(producers)
         if not self._choose(allowed):
-            return [{"label": "Yanıt alındı", "passed": True},
-                    {"label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor", "passed": None}]
+            return deterministic + [
+                {"label": "Yanıt alındı", "passed": True},
+                {"label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor", "passed": None},
+            ]
         try:
             checks, passed = self._review("verify", output, allowed)
         except IncompleteStage:
             raise
         except WorkFailed:
-            return [{"label": "Bağımsız değerlendirme tamamlanamadı", "passed": None}]
+            return deterministic + [{"label": "Bağımsız değerlendirme tamamlanamadı", "passed": None}]
         if passed is not None:
             self._record_agent_verdict(task_id, passed, checks)
-        return checks
+        return deterministic + checks
 
     def _team(self, *, council: bool = False) -> tuple[str, list[dict[str, Any]]]:
         plan: tuple[PlannedStep, ...] = (
@@ -1152,6 +1255,15 @@ class WorkExecution:
             "author", self._prompt("Prepare a substantive answer that can be independently evaluated."),
             allowed=self._remaining({critic, judge}), pinned=author,
         )
+        report = self._validate_result(text, task_id=submission.task_id)
+        if not report.passed:
+            status = "needs_review" if report.category == "truncated" else "failed"
+            exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
+            raise exc_cls(
+                report.reason or "Ajan geçerli bir sonuç döndürmedi.",
+                status=status,
+                verification=list(report.checks),
+            )
         criticism, critique = self._stage(
             "critic", self._prompt("Challenge material claims and identify missing evidence or overly confident conclusions.",
                                    answer=text), allowed=self._remaining({author, submission.director_provider, judge}),
@@ -1161,7 +1273,7 @@ class WorkExecution:
         checks, verdict = self._review("verify", text, reviewers, pinned=judge, critique=critique)
         if verdict is not None:
             self._record_agent_verdict(submission.task_id, verdict, checks)
-        return _clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"), checks
+        return _clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"), list(report.checks) + checks
 
     def _tournament(self) -> tuple[str, list[dict[str, Any]]]:
         *authors, judge = self._independent()
@@ -1226,6 +1338,202 @@ class WorkExecution:
         ), rank=True)
         return text, self._review_task(text, {outcome.director_provider}, outcome.task_id)
 
+    def _check_autopilot_limits(
+        self,
+        config: dict[str, Any],
+        started_monotonic: float,
+        started_utc: datetime,
+        checks: list[dict[str, Any]],
+    ) -> None:
+        if self.service.stopping(self.job_id):
+            raise WorkCanceled
+        elapsed = max(
+            time.monotonic() - started_monotonic,
+            (datetime.now(timezone.utc) - started_utc).total_seconds(),
+        )
+        if elapsed >= config["max_duration_seconds"]:
+            reason = f"Autopilot stopped: time limit reached ({config['max_duration_seconds']}s)."
+            stop_check = {
+                "label": "Autopilot zaman sınırı", "passed": False, "detail": reason,
+                "stop_reason": "time_limit_reached",
+            }
+            raise WorkFailed(reason, status="failed", verification=[*checks, stop_check])
+        usage = self.service.work_usage(self.job_id)
+        if config["max_tokens"] is not None and usage["tokens"] >= config["max_tokens"]:
+            reason = f"Autopilot stopped: token cost limit reached ({usage['tokens']}/{config['max_tokens']})."
+            stop_check = {
+                "label": "Autopilot maliyet sınırı", "passed": False, "detail": reason,
+                "stop_reason": "cost_limit_reached",
+            }
+            raise WorkFailed(reason, status="failed", verification=[*checks, stop_check])
+        if config["max_quota_points"] is not None and usage["quota_points"] >= config["max_quota_points"]:
+            reason = (
+                f"Autopilot stopped: quota cost limit reached "
+                f"({usage['quota_points']:.3g}/{config['max_quota_points']:.3g})."
+            )
+            stop_check = {
+                "label": "Autopilot maliyet sınırı", "passed": False, "detail": reason,
+                "stop_reason": "cost_limit_reached",
+            }
+            raise WorkFailed(reason, status="failed", verification=[*checks, stop_check])
+
+    def _autopilot(self) -> tuple[str, list[dict[str, Any]]]:
+        config = self.autopilot_config
+        assert config is not None
+        now_utc = datetime.now(timezone.utc)
+        self.service.save_stage(
+            self.job_id, AUTOPILOT_BUDGET_STAGE, {"started_at": now_utc.isoformat(), "complete": True},
+        )
+        budget_record = self.service.completed_stage(self.job_id, AUTOPILOT_BUDGET_STAGE) or {}
+        started_utc = parse_iso(budget_record.get("started_at")) or now_utc
+        started_monotonic = time.monotonic()
+
+        max_steps = config["max_steps"]
+        max_repairs = config["max_repairs"]
+        verification_mode = config["verification"]
+
+        step_history: list[dict[str, Any]] = []
+        last_output = ""
+        last_task_id = ""
+        last_producer = ""
+        is_done = False
+
+        for step in range(1, max_steps + 1):
+            self._check_autopilot_limits(config, started_monotonic, started_utc, [])
+            outcome, text = self._stage(
+                f"autopilot-step-{step}",
+                self._prompt(
+                    f"Execute bounded Autopilot step {step} of {max_steps}. "
+                    'Return JSON {"done": true|false, "output": "your result or step progress"} '
+                    "or return the final complete answer directly when done. "
+                    "Never claim to execute commands or edit files.",
+                    step=step,
+                    max_steps=max_steps,
+                    previous_steps=step_history,
+                ),
+                rank=step == 1,
+            )
+            parsed = _json_object(text)
+            if isinstance(parsed.get("done"), bool) and isinstance(parsed.get("output"), str):
+                is_done = parsed["done"]
+                step_output = parsed["output"].strip()
+            else:
+                is_done = True
+                step_output = text
+            last_output = step_output
+            last_task_id = outcome.task_id
+            last_producer = outcome.director_provider
+            step_history.append({"step": step, "done": is_done, "output": step_output[:2000]})
+            if is_done:
+                break
+
+        if not is_done:
+            reason = f"Autopilot stopped: step limit reached ({max_steps} steps) before completion."
+            stop_check = {
+                "label": "Autopilot adım sınırı", "passed": False, "detail": reason,
+                "stop_reason": "step_limit_reached",
+            }
+            raise WorkFailed(reason, status="failed", verification=[stop_check])
+
+        for repair_index in range(max_repairs + 1):
+            round_checks: list[dict[str, Any]] = []
+            failure_reasons: list[str] = []
+
+            if verification_mode in ("deterministic", "both"):
+                report = self._validate_result(last_output, task_id=last_task_id)
+                round_checks.extend(report.checks)
+                if not report.passed:
+                    if report.category == "truncated" and _cut_report(last_output, None):
+                        raise IncompleteStage(
+                            report.reason or translate("tr", "error.human_review"),
+                            status="needs_review",
+                            verification=round_checks,
+                        )
+                    failure_reasons.append(report.reason or "Deterministic verification failed.")
+
+            if not failure_reasons and verification_mode in ("independent_agent", "both"):
+                allowed = self._remaining({last_producer})
+                if not self._choose(allowed):
+                    if verification_mode == "independent_agent":
+                        reason = "Independent verification requires another eligible agent."
+                        round_checks.append({
+                            "label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor",
+                            "passed": False, "detail": reason,
+                        })
+                        failure_reasons.append(reason)
+                    else:
+                        round_checks.append({
+                            "label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor",
+                            "passed": None,
+                        })
+                else:
+                    self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
+                    try:
+                        agent_checks, passed = self._review(
+                            f"autopilot-verify-{repair_index + 1}", last_output, allowed,
+                        )
+                    except IncompleteStage:
+                        raise
+                    except WorkFailed as exc:
+                        if exc.status in ("needs_review", "paused_quota", "blocked"):
+                            raise
+                        reason = str(exc) or "Independent verification could not be completed."
+                        round_checks.append({
+                            "label": "Bağımsız değerlendirme tamamlanamadı", "passed": False, "detail": reason,
+                        })
+                        failure_reasons.append(reason)
+                    else:
+                        round_checks.extend(agent_checks)
+                        if passed is True:
+                            self._record_agent_verdict(last_task_id, True, agent_checks)
+                        else:
+                            if passed is False:
+                                self._record_agent_verdict(last_task_id, False, agent_checks)
+                            failed_details = [
+                                check.get("detail") or check.get("label") or "Verification criterion failed."
+                                for check in agent_checks if check.get("passed") is not True
+                            ]
+                            failure_reasons.extend(failed_details or ["Independent verification failed."])
+
+            if not failure_reasons:
+                completion_check = {
+                    "label": "Autopilot tamamlandı",
+                    "passed": True,
+                    "detail": f"Completed in {len(step_history)} step(s) with {repair_index} repair(s).",
+                    "stop_reason": "completed",
+                }
+                return _clean(last_output), [*round_checks, completion_check]
+
+            if repair_index >= max_repairs:
+                stop_reason = "repair_limit_reached" if max_repairs > 0 else "verification_failed"
+                reason = f"Autopilot stopped ({stop_reason}): {'; '.join(failure_reasons)}"
+                stop_check = {
+                    "label": "Autopilot durduruldu", "passed": False, "detail": reason,
+                    "stop_reason": stop_reason,
+                }
+                raise WorkFailed(reason, status="failed", verification=[*round_checks, stop_check])
+
+            self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
+            repair_outcome, repair_text = self._stage(
+                f"autopilot-repair-{repair_index + 1}",
+                self._prompt(
+                    f"Repair attempt {repair_index + 1} of {max_repairs}. "
+                    "Fix the reported verification failures and return the complete corrected answer. "
+                    "Never claim to execute commands or edit files.",
+                    previous_output=last_output,
+                    verification_failures=failure_reasons,
+                ),
+            )
+            parsed = _json_object(repair_text)
+            if isinstance(parsed.get("output"), str) and parsed["output"].strip():
+                last_output = parsed["output"].strip()
+            else:
+                last_output = repair_text
+            last_task_id = repair_outcome.task_id
+            last_producer = repair_outcome.director_provider
+
+        raise WorkFailed("Autopilot stopped unexpectedly.", status="failed")
+
     def run(self) -> tuple[str, list[dict[str, Any]]]:
         self.engine.require_control_context()
         if self.agy_excluded:
@@ -1243,6 +1551,8 @@ class WorkExecution:
                         saved_answer=True,
                     )
         self._read_image()
+        if self.mode == "autopilot" and self.autopilot_config is not None:
+            return self._autopilot()
         if self.mode == "court":
             return self._court()
         if self.mode == "tournament":
