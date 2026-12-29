@@ -88,7 +88,12 @@ def command(engine, path, args):
 
 def apply_run_defaults(engine, path, args: argparse.Namespace):
     """Restore only previously implicit choices on retry. Keep explicit flags explicit."""
-    project = engine.require_project(path)
+    engine.require_control_context()
+    store = getattr(engine, "store", None)
+    project = store.get_project_by_path(path) if store is not None else None
+    if project is None:
+        # Registration and its diagnostics belong to managed task admission.
+        return {}
     pid = project.project_id
     task = (engine.store.find_task_by_idempotency_key(pid, args.idempotency_key)
             if args.idempotency_key else None)
