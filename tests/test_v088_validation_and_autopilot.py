@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -204,6 +203,26 @@ class WorkExecutionAndBoundedAutopilotTests(unittest.TestCase):
         self.assertEqual(claimed["id"], job_id)
         service._run(claimed)
         return service.get(job_id)
+
+    def _claim_bounded(self, service: WorkService, **limits) -> dict:
+        run_at = datetime.now(timezone.utc) + timedelta(minutes=3)
+        job = service.submit(None, {
+            "text": "Summarize this text", "mode": "autopilot", "request_id": uuid4().hex,
+            "run_at": run_at.isoformat(),
+            "autopilot": {"max_steps": 3, "verification": "deterministic", **limits},
+        })
+        service.approve(job["id"], job["approval"]["digest"])
+        with patch("oksoko.work._timestamp", return_value=(run_at + timedelta(seconds=1)).isoformat()):
+            claimed = service._claim()
+        self.assertEqual(claimed["id"], job["id"])
+        return claimed
+
+    def _assert_unknown_usage(self, job: dict, dimension: str) -> None:
+        self.assertEqual(job["status"], "failed", job)
+        self.assertIsNone(job["result"])
+        self.assertIn(dimension, job["error"])
+        self.assertEqual(job["verification"][-1]["stop_reason"], "usage_unknown")
+        self.assertIs(job["verification"][-1]["passed"], False)
 
     def test_work_execution_validates_20_of_20_and_rejects_19_of_20_denial_truncated_and_preserves_noop(self) -> None:
         folder = self.projects / "inventory_app"
@@ -413,9 +432,132 @@ class WorkExecutionAndBoundedAutopilotTests(unittest.TestCase):
 
         self.assertEqual(done["status"], "succeeded")
         self.assertEqual(done["result"], "\n".join(expected))
+        self.assertEqual(service.work_usage(job["id"])["tokens"], 100)
         self.assertTrue(all(scope == PermissionScope.CHAT_ONLY for scope in scopes_seen))
         self.assertTrue(any(c.get("stop_reason") == "completed" for c in done["verification"]))
         self.assertTrue(any("20/20" in (c.get("detail") or "") for c in done["verification"]))
+
+    def test_unknown_tokens_stop_before_another_step_or_success(self) -> None:
+        for done in (False, True):
+            with self.subTest(done=done):
+                reply = json.dumps({"done": done, "output": "Grounded answer."})
+                agent = FakeAdapter("one", script=[FakeScriptStep(stdout=reply)])
+                service = self.make_service([agent])
+                job = self._claim_bounded(service, max_tokens=100)
+                service._run(job)
+                self.assertEqual(len(agent.calls), 1)
+                result = service.get(job["id"])
+                self.assertIsNone(result["metrics"][0]["tokens"])
+                self._assert_unknown_usage(result, "tokens")
+
+    def test_measured_first_step_cannot_hide_missing_final_usage(self) -> None:
+        agent = FakeAdapter("one", script=[
+            FakeScriptStep(stdout='{"done":false,"output":"In progress."}'),
+            FakeScriptStep(stdout="Grounded answer."),
+        ])
+        parse = agent.parse_output
+
+        def report_first_only(process):
+            result = parse(process)
+            return replace(result, raw_metadata={"usage_tokens": 25}) if len(agent.calls) == 1 else result
+
+        agent.parse_output = report_first_only
+        service = self.make_service([agent])
+        job = self._claim_bounded(service, max_tokens=100)
+        service._run(job)
+        result = service.get(job["id"])
+        self.assertEqual(len(agent.calls), 2)
+        self.assertEqual({m["stage"]: m["tokens"] for m in result["metrics"]},
+                         {"autopilot-step-1": 25, "autopilot-step-2": None})
+        self._assert_unknown_usage(result, "tokens")
+
+    def test_quota_observations_never_supply_task_usage(self) -> None:
+        for delta in (None, 0.0, 1.5):
+            with self.subTest(account_delta=delta):
+                agent = _fake_adapter("one", lambda *_: FakeScriptStep(stdout="Grounded answer."))
+                service = self.make_service([agent])
+                job = self._claim_bounded(service, max_tokens=100, max_quota_points=10)
+                with patch("oksoko.work_execution._observation_delta", return_value=delta):
+                    service._run(job)
+                self.assertEqual(len(agent.calls), 1)
+                result = service.get(job["id"])
+                self.assertEqual(result["metrics"][0]["quota_points"], delta)
+                self.assertEqual(service.work_usage(job["id"]), {"tokens": 25, "quota_points": None})
+                self._assert_unknown_usage(result, "quota_points")
+
+    def test_zero_tokens_and_disabled_budgets_allow_completion(self) -> None:
+        def answer(_, call):
+            return FakeScriptStep(stdout=json.dumps({"done": call == 2, "output": "Grounded answer."}))
+
+        for measured in (True, False):
+            with self.subTest(measured=measured):
+                agent = (_fake_adapter("one", answer, usage_tokens=0) if measured
+                         else FakeAdapter("one", dynamic_handler=answer))
+                service = self.make_service([agent])
+                job = self._claim_bounded(service, max_tokens=1 if measured else None)
+                self.assertEqual(service.work_usage(job["id"]), {"tokens": 0, "quota_points": 0.0})
+                service._run(job)
+                self.assertEqual(len(agent.calls), 2)
+                self.assertEqual(service.get(job["id"])["status"], "succeeded")
+                self.assertEqual(service.work_usage(job["id"])["tokens"], 0 if measured else None)
+
+    def test_unknown_launched_attempt_blocks_in_stage_failover(self) -> None:
+        def answer(request, _):
+            if request.attempt_number == 1:
+                return FakeScriptStep(returncode=1, stderr="Rate limit exceeded")
+            return FakeScriptStep(stdout="Unexpected retry.")
+
+        agents = [FakeAdapter(name, dynamic_handler=answer) for name in ("one", "two")]
+        service = self.make_service(agents)
+        service.engine.config.max_retries = 1
+        job = self._claim_bounded(service, max_tokens=100)
+        service._run(job)
+        self.assertEqual(sum(len(agent.calls) for agent in agents), 1)
+        self._assert_unknown_usage(service.get(job["id"]), "tokens")
+
+    def test_recovery_detects_missing_metrics_even_after_restoring_a_successful_stage(self) -> None:
+        for cap in (100, None):
+            with self.subTest(max_tokens=cap):
+                agent = _fake_adapter("one", lambda *_: FakeScriptStep(stdout="Grounded answer."))
+                service = self.make_service([agent])
+                job = self._claim_bounded(service, max_tokens=cap)
+                with (patch.object(service, "record_metrics", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    service._run(job)
+                self.assertIsNone(service.completed_stage(job["id"], "autopilot-step-1"))
+                self.assertFalse(service._recover())
+                saved = service.completed_stage(job["id"], "autopilot-step-1")
+                self.assertEqual(service.engine.store.get_task(saved["task_id"]).status, TaskStatus.SUCCEEDED)
+                self.assertEqual(service.get(job["id"])["metrics"], [])
+                result = self._run_claimed(service, job["id"])
+                self.assertEqual(len(agent.calls), 1)
+                if cap is None:
+                    self.assertEqual(result["status"], "succeeded")
+                    self.assertEqual(result["result"], "Grounded answer.")
+                else:
+                    self._assert_unknown_usage(result, "tokens")
+
+    def test_recovery_checks_earlier_dispatches_despite_a_measured_latest_stage(self) -> None:
+        agent = _fake_adapter("one", lambda *_: FakeScriptStep(stdout='{"done":false,"output":"In progress."}'))
+        service = self.make_service([agent])
+        job = self._claim_bounded(service, max_tokens=100)
+        record = service.record_metrics
+
+        def interrupt_after_second_stage(entries):
+            record(entries)
+            if entries[0]["stage"] == "autopilot-step-2":
+                raise KeyboardInterrupt
+
+        with (patch.object(service, "record_metrics", side_effect=interrupt_after_second_stage),
+              self.assertRaises(KeyboardInterrupt)):
+            service._run(job)
+        self.assertFalse(service._recover())
+        with service.conversations._database() as db:
+            db.execute("DELETE FROM panel_work_metrics WHERE work_id = ? AND stage = 'autopilot-step-1'", (job["id"],))
+        result = self._run_claimed(service, job["id"])
+        self.assertEqual([(m["stage"], m["tokens"]) for m in result["metrics"]], [("autopilot-step-2", 25)])
+        self.assertEqual(len(agent.calls), 2)
+        self._assert_unknown_usage(result, "tokens")
 
     def test_required_review_and_final_turn_budget_cannot_be_skipped(self):
         run_at = datetime.now(timezone.utc) + timedelta(minutes=3)

@@ -613,6 +613,9 @@ class WorkExecution:
         self.autopilot_config = normalize_autopilot_config(
             json.loads(raw_autopilot) if isinstance(raw_autopilot, str) else raw_autopilot
         )
+        self.cost_bounded = self.autopilot_config is not None and any(
+            self.autopilot_config[key] is not None for key in ("max_tokens", "max_quota_points")
+        )
         self.attachment = json.loads(job["attachment"] or "null")
         self.folder = json.loads(job.get("folder") or "null")
         if job.get("folder") is not None and not (isinstance(self.folder, dict) and self.folder):
@@ -894,6 +897,20 @@ class WorkExecution:
                 context_changed.set()
             return translate("en", "error.folder_context_changed") if context_changed.is_set() else None
 
+        def launch_guard() -> str | None:
+            if self.folder and (reason := folder_guard()):
+                return reason
+            if self.cost_bounded:
+                # Core can fail over before this stage returns any metrics. The
+                # guard also runs during launch, so exclude the open attempt.
+                current = self.engine.store.find_task_by_idempotency_key(project.project_id, key)
+                if current and any(
+                    attempt["launch_authorized"] and attempt["finished_at"]
+                    for attempt in self.engine.store.list_attempts(current.task_id)
+                ):
+                    return "Autopilot cannot retry a stage with unrecorded usage."
+            return None
+
         done = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(workspace, project.project_id, key, done), name="oksoko-work-cancel",
@@ -912,7 +929,8 @@ class WorkExecution:
                     **self.preferences,
                     director_performance=director_rank, worker_performance=worker_rank, input_image=image,
                     _source_project_id=self.owner.project_id if self.owner is not None else None,
-                    _independent_workers=independent_workers, _launch_guard=folder_guard if self.folder else None,
+                    _independent_workers=independent_workers,
+                    _launch_guard=launch_guard if self.folder or self.cost_bounded else None,
                 )
             finally:
                 if self.folder and (reason := folder_guard()) and (
@@ -952,6 +970,7 @@ class WorkExecution:
                 status=TaskStatus.NEEDS_REVIEW.value,
             )
         if outcome.task.status == TaskStatus.BLOCKED:
+            self._check_autopilot_cost([])
             raise WorkFailed(blocked_stage_message(outcome.task.error_kind), status=TaskStatus.BLOCKED.value)
         if outcome.task.error_kind == ErrorKind.TIMEOUT:
             raise WorkFailed(f"Ajan bu adımı {self.timeout} saniye içinde tamamlayamadı.")
@@ -1359,7 +1378,22 @@ class WorkExecution:
             }
             raise WorkFailed(reason, status="failed", verification=[*checks, stop_check])
         self.timeout = min(self.timeout, max(1, int(config["max_duration_seconds"] - elapsed)))
+        self._check_autopilot_cost(checks)
+
+    def _check_autopilot_cost(self, checks: list[dict[str, Any]]) -> None:
+        if not self.cost_bounded:
+            return
+        config = self.autopilot_config
+        assert config is not None
         usage = self.service.work_usage(self.job_id)
+        missing = [name for name in ("tokens", "quota_points")
+                   if config["max_" + name] is not None and usage[name] is None]
+        if missing:
+            reason = f"Autopilot stopped: unknown per-attempt usage for {', '.join(missing)}."
+            raise WorkFailed(reason, verification=[*checks, {
+                "label": "Autopilot usage unavailable", "passed": False, "detail": reason,
+                "stop_reason": "usage_unknown",
+            }])
         if config["max_tokens"] is not None and usage["tokens"] >= config["max_tokens"]:
             reason = f"Autopilot stopped: token cost limit reached ({usage['tokens']}/{config['max_tokens']})."
             stop_check = {
@@ -1453,6 +1487,7 @@ class WorkExecution:
                     failure_reasons.append(report.reason or "Deterministic verification failed.")
 
             if not failure_reasons and verification_mode in ("independent_agent", "both"):
+                self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
                 allowed = self._remaining({last_producer})
                 if not self._choose(allowed):
                     reason = "Independent verification requires another eligible agent."
@@ -1461,7 +1496,6 @@ class WorkExecution:
                         "stop_reason": "verification_unavailable",
                     }])
                 else:
-                    self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
                     try:
                         agent_checks, passed = self._review(
                             f"autopilot-verify-{repair_index + 1}", last_output, allowed,
@@ -1545,6 +1579,8 @@ class WorkExecution:
                         self.folder, snapshot, project_id=self.owner.project_id if self.owner else None,
                         saved_answer=True,
                     )
+        if self.attachment and "data" in self.attachment:
+            self._check_autopilot_cost([])
         self._read_image()
         if self.mode == "autopilot" and self.autopilot_config is not None:
             return self._autopilot()

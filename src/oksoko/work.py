@@ -712,7 +712,7 @@ class WorkService:
         if rows and job["mode"] in ("court", "tournament", "council"):
             reason = "Separate eligible profiles for independent roles" + (f". {reason}" if reason else "")
         plan = {
-            "analysis": "Plan, two workers, synthesis and available reviews",
+            "analysis": "Plan, one worker per planned step, synthesis and available reviews",
             "auto": "Summary or team analysis based on the request",
             "autopilot": "Scheduled automatic routing after approval",
             "court": "Author, critic and independent judge",
@@ -1739,13 +1739,38 @@ class WorkService:
                    updated_at = ? WHERE id = ?""", (phase, json.dumps(steps), selection, _timestamp(), job_id),
             )
 
-    def work_usage(self, job_id: str) -> dict[str, Any]:
+    def work_usage(self, job_id: str) -> dict[str, int | float | None]:
+        """Return complete per-work totals, or None for an unmeasured budget."""
         with self.conversations._database() as connection:
-            row = connection.execute(
-                """SELECT COALESCE(SUM(tokens), 0), COALESCE(SUM(quota_points), 0.0)
-                   FROM panel_work_metrics WHERE work_id = ?""", (job_id,),
-            ).fetchone()
-        return {"tokens": int(row[0] or 0), "quota_points": float(row[1] or 0.0)}
+            dispatches = connection.execute(
+                "SELECT stage, project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ?", (job_id,),
+            ).fetchall()
+            tokens = {
+                (stage, task_id, attempt_id): count
+                for stage, task_id, attempt_id, count in connection.execute(
+                    "SELECT stage, task_id, attempt_id, tokens FROM panel_work_metrics WHERE work_id = ?", (job_id,),
+                )
+            }
+
+        # Core commits launches before panel metrics. Recovery can restore a result
+        # without ever running _metrics, including for a stage earlier than the current one.
+        store = self.engine.store
+        launches = set()
+        for stage, project_id, key in dispatches:
+            root = store.find_task_by_idempotency_key(project_id, key)
+            if root is None:
+                continue  # Binding precedes Core admission.
+            for task in (root, *store.list_child_tasks(root.task_id, project_id=project_id)):
+                for attempt in store.list_attempts(task.task_id):
+                    if attempt["launch_authorized"]:
+                        launches.add((stage, task.task_id, attempt["attempt_id"]))
+
+        if not launches and not tokens:
+            return {"tokens": 0, "quota_points": 0.0}
+        complete = launches == tokens.keys() and all(type(n) is int and 0 <= n < 2**62 for n in tokens.values())
+        # panel_work_metrics.quota_points is an account observation, even when
+        # the observed change is zero. There is no per-attempt quota report.
+        return {"tokens": sum(tokens.values()) if complete else None, "quota_points": None}
 
     def record_metrics(self, entries: list[dict[str, Any]]) -> None:
         with self.conversations._database() as connection:
