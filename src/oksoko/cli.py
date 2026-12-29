@@ -746,6 +746,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     work = p_work.add_subparsers(dest="action", required=True)
     work.add_parser("serve", help="Run the shared queue and Autopilot scheduler in the foreground")
     work.add_parser("list", help="List local workflows")
+    work.add_parser("missed", help="Read unacknowledged terminal results in the local queue")
+    work.add_parser("ack", help="Acknowledge a delivered local result").add_argument("job_id")
     p_submit = work.add_parser("submit", help="Queue a workflow or prepare an Autopilot approval")
     p_submit.add_argument("--mode", choices=sorted(MODES), required=True)
     p_submit.add_argument(
@@ -763,8 +765,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         if action == "approve":
             command.add_argument("--digest", required=True, help="Schedule approval digest shown by status")
         if action == "status":
-            command.add_argument("--quota-history", action="store_true", help="Include measured workflow quota history")
-            command.add_argument("--attribution", action="store_true", help="Include TEAM attempts and cached account quota")
+            command.add_argument("--follow", type=int, nargs="?", const=20, default=0, metavar="SECONDS",
+                                 help="Wait with backoff for up to 30 seconds (default 20)")
+            command.add_argument("--quota-history", action="store_true", help="Include observed account quota history")
+            command.add_argument("--attribution", action="store_true", help="Include detailed stage evidence, TEAM attempts and cached account quota")
 
     p_int = sub.add_parser(
         "integrate", help="Inspect, audit, or reversibly update Skill and MCP integrations for native CLIs"
@@ -853,6 +857,9 @@ def _work_attachment(path: Path) -> dict[str, str]:
 def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
     service = WorkService(ConversationService(engine), start=args.action == "serve")
     try:
+        project_id = engine.require_project(args.project.resolve()).project_id if args.project is not None and (
+            args.action in ("list", "status", "missed", "ack")
+        ) else None
         if args.action == "serve":
             print("Oksoko workflow queue is running.", file=sys.stderr, flush=True)
             try:
@@ -860,7 +867,12 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 return 0
         elif args.action == "list":
-            _print_output({"jobs": [english_job(job) for job in service.list()]}, args.json)
+            _print_output({"jobs": [english_job(service.present(job, project_id=project_id))
+                                    for job in service.list(project_id=project_id, exact_project=True)]}, args.json)
+        elif args.action == "missed":
+            _print_output({"jobs": [english_job(job) for job in service.missed(project_id=project_id)]}, args.json)
+        elif args.action == "ack":
+            _print_output(service.acknowledge(args.job_id, project_id=project_id), args.json)
         elif args.action == "submit":
             data: dict[str, Any] = {"text": args.text, "mode": args.mode, "request_id": args.request_id or uuid4().hex}
             if args.folder is not None:
@@ -874,11 +886,12 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["run_at"] = args.run_at
             if args.candidate_count is not None:
                 data["candidate_count"] = args.candidate_count
-            _print_output(english_job(service.submit(None, data)), args.json)
+            _print_output(english_job(service.present(service.submit(None, data))), args.json)
         elif args.action == "approve":
             _print_output(english_job(service.approve(args.job_id, args.digest)), args.json)
         elif args.action == "status":
-            job = service.get(args.job_id, include_attribution=args.attribution)
+            job = service.feedback(args.job_id, project_id=project_id, include_attribution=args.attribution,
+                                   follow_seconds=args.follow)
             if args.quota_history:
                 from oksoko.quota_reporting import work_history
 

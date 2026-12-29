@@ -11,6 +11,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
@@ -56,6 +57,7 @@ IMAGE_MEDIA = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
 }
 PENDING = ("awaiting_approval", "scheduled", "queued", "running", "canceling")
+TERMINAL = ("succeeded", "failed", "canceled")
 ACTIVE = ("running", "canceling")
 _APPROVAL_EXPIRED = translate("tr", "error.schedule_expired")
 _RECOVERY_REVIEW = translate("tr", "error.human_review")
@@ -125,6 +127,10 @@ CREATE TABLE IF NOT EXISTS panel_work (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
+);
+CREATE TABLE IF NOT EXISTS panel_work_ack (
+    work_id TEXT PRIMARY KEY REFERENCES panel_work(id) ON DELETE CASCADE,
+    acknowledged_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS panel_work_queue ON panel_work(status, run_at, created_at);
 CREATE INDEX IF NOT EXISTS panel_work_request ON panel_work(request_key);
@@ -628,6 +634,132 @@ class WorkService:
                 job["attribution"] = self._team_attribution(connection, job)
             return job
 
+    def present(
+        self, job: dict[str, Any], *, owner_scope: str | None = None, project_id: str | None = None,
+        detailed: bool = False,
+    ) -> dict[str, Any]:
+        """Attach only stored evidence to an already authorized CLI or MCP receipt."""
+        from oksoko.mcp_attribution import workflow_evidence
+
+        rows = workflow_evidence(self, job["id"], owner_scope, project_id)
+        job["job_id"] = job["id"]
+        if detailed:
+            job["task_evidence"] = rows
+        job["task_attribution"] = []
+        assignments = []
+        for row in rows:
+            stage = row["stage"]
+            role = stage.split("-")[0]
+            if stage == "team":
+                role = row["role"]
+            elif stage == "verify" and job["mode"] == "court":
+                role = "judge"
+            else:
+                role = {"watch": "observer", "plan": "planner", "verify": "reviewer"}.get(role, role)
+            assignments.append({"stage": stage, "role": role, "profile": row["assigned_profile"]})
+            job["task_attribution"].append({
+                **{key: row[key] for key in ("task_id", "stage", "role", "status", "assigned_profile",
+                                             "requested", "latest_handover", "handover_reason")},
+                "workflow_role": role,
+                "attempts": [{key: attempt[key] for key in (
+                    "number", "status", "error_kind", "launch_acknowledged", "completion_verified",
+                    "started_at", "finished_at", "elapsed_seconds", "planned", "reported",
+                    "reported_tokens", "account_quota_observations",
+                )} for attempt in row["attempts"]],
+            })
+        # Historical metrics contain account-wide changes and unsplit usage counts.
+        for metric in job["metrics"]:
+            metric.pop("quota_points", None)
+            metric.pop("tokens", None)
+        pending = job["status"] in PENDING
+        state = "recorded" if rows else "pending" if pending else "unknown"
+        reason = {
+            "Ajan, geçerli kota ve izin kurallarına göre seçildi.": "Quota and permission rules",
+            "Ajan, kota ve izin koşullarını sağlayan benzer işlerdeki doğrulanmış sonuçlara göre seçildi.":
+                "Verified performance on similar work within quota and permission rules",
+        }.get(job["selection"])
+        if rows and job["mode"] in ("court", "tournament", "council"):
+            reason = "Separate eligible profiles for independent roles" + (f". {reason}" if reason else "")
+        plan = {
+            "analysis": "Plan, two workers, synthesis and available reviews",
+            "auto": "Summary or team analysis based on the request",
+            "autopilot": "Scheduled automatic routing after approval",
+            "court": "Author, critic and independent judge",
+            "council": "Two independent perspectives and synthesis",
+            "tournament": f"{job.get('candidate_count')} candidates and independent judging",
+            "shadow": "Read-only risk observer and available review",
+        }
+        job["plan"] = {"state": state, "description": plan.get(job["mode"]), "assignments": assignments,
+                       "selection_reason": reason or ("pending" if state == "pending" else "unknown")}
+        job["selection"] = reason
+        job["handovers"] = [
+            {"stage": row["stage"], "role": row["workflow_role"], **row["latest_handover"],
+             "reason": row["handover_reason"]} for row in job["task_attribution"] if row["latest_handover"]
+        ]
+        job["terminal"] = job["status"] in TERMINAL
+        job["quota_scope"] = "account_observations_only"
+        return job
+
+    def feedback(
+        self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
+        include_attribution: bool = False, follow_seconds: int = 0, canceled: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        if type(follow_seconds) is not int or not 0 <= follow_seconds <= 30:
+            raise ConversationError(400, "Follow duration must be between 0 and 30 seconds.")
+        deadline = time.monotonic() + follow_seconds
+        delay = 0.5
+        stop = canceled or threading.Event()
+        while True:
+            job = self.get(job_id, owner_scope=owner_scope, project_id=project_id,
+                           include_attribution=include_attribution)
+            remaining = deadline - time.monotonic()
+            if job["status"] not in ("queued", "running", "canceling") or remaining <= 0:
+                break
+            if stop.wait(min(delay, remaining)):
+                break
+            delay = min(delay * 2, 4)
+        return self.present(job, owner_scope=owner_scope, project_id=project_id, detailed=include_attribution)
+
+    def _delivery_matches(self, row: sqlite3.Row, project_id: str | None, projects: list[ProjectRecord]) -> bool:
+        bound = row["owner_project_id"] or row["chat_workspace_id"]
+        if row["folder"]:
+            try:
+                bound = bound or json.loads(row["folder"])["project_id"]
+            except (ValueError, KeyError, TypeError, RecursionError):
+                return False
+        return (bound or None) == project_id and (
+            project_id is None or self._folder_matches_project(row, project_id, projects)
+        )
+
+    def missed(self, *, owner_scope: str | None = None, project_id: str | None = None) -> list[dict[str, Any]]:
+        """Read a bounded batch. Only explicit acknowledgement consumes a result."""
+        with self.conversations._database() as connection:
+            projects = self.engine.store.list_projects() if project_id else []
+            rows = connection.execute(
+                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work w
+                    WHERE owner_scope IS ? AND status IN (?,?,?)
+                    AND NOT EXISTS (SELECT 1 FROM panel_work_ack a WHERE a.work_id = w.id)
+                    ORDER BY updated_at, id""", (owner_scope, *TERMINAL),
+            )
+            ids = list(islice((row["id"] for row in rows if self._delivery_matches(row, project_id, projects)), 10))
+        return [self.feedback(job_id, owner_scope=owner_scope, project_id=project_id) for job_id in ids]
+
+    def acknowledge(
+        self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
+    ) -> dict[str, Any]:
+        # A job has one immutable owner/project binding. NULL is the local queue only.
+        with self.conversations._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = self._row(connection, job_id, owner_scope, columns=_SUMMARY_COLUMNS + ", owner_scope")
+            if row["owner_scope"] != owner_scope or not self._delivery_matches(
+                row, project_id, self.engine.store.list_projects() if project_id else [],
+            ):
+                raise ConversationError(404, "İş bulunamadı.")
+            if row["status"] not in TERMINAL:
+                raise ConversationError(409, "Only terminal results can be acknowledged.")
+            inserted = connection.execute("INSERT OR IGNORE INTO panel_work_ack VALUES (?, ?)", (job_id, _timestamp()))
+            return {"job_id": job_id, "acknowledged": True, "already_acknowledged": not inserted.rowcount}
+
     def _who_did_the_work(self, connection: sqlite3.Connection, job: dict[str, Any]) -> list[dict[str, Any]]:
         if not any(step.get("phase") == "team" for step in job["steps"]):
             return []
@@ -744,7 +876,7 @@ class WorkService:
         return values
 
     def list(
-        self, *, owner_scope: str | None = None, project_id: str | None = None,
+        self, *, owner_scope: str | None = None, project_id: str | None = None, exact_project: bool = False,
     ) -> list[dict[str, Any]]:
         with self._job_database(owner_scope) as (connection, columns, metrics):
             if connection is None:
@@ -759,7 +891,8 @@ class WorkService:
             )
             if project_id is not None:
                 projects = self.engine.store.list_projects()
-                rows = islice((row for row in rows if self._folder_matches_project(row, project_id, projects)), 100)
+                matches = self._delivery_matches if exact_project else self._folder_matches_project
+                rows = islice((row for row in rows if matches(row, project_id, projects)), 100)
             return [self._public(connection, row, metric_columns=metrics) for row in rows]
 
     def folder_policy(

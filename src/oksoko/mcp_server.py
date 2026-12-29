@@ -25,7 +25,7 @@ from oksoko.config import OksokoPaths, linux_state_dirs
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
-from oksoko.mcp_attribution import task_evidence, workflow_evidence
+from oksoko.mcp_attribution import task_evidence
 from oksoko.models import (
     AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, RoutingPolicy, TaskPriority,
     WorkspaceType,
@@ -37,7 +37,7 @@ from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, FencingTokenError, LeaseConflictError, StoreError,
     sqlite_error_message,
 )
-from oksoko.work import MAX_WORK_BODY_BYTES, WorkService, _attribution_label
+from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -56,6 +56,8 @@ EXTERNAL_JOB_START = "oksoko_external_job_start"
 _EXTERNAL_RECEIPT_TOOLS = {EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_RECEIPT, EXTERNAL_JOB_CANCEL, EXTERNAL_JOB_START}
 _WORKFLOW_ACTIONS = {
     "oksoko_work_list": "list",
+    "oksoko_work_missed": "missed",
+    "oksoko_work_ack": "ack",
     "oksoko_work_submit": "submit",
     "oksoko_work_status": "get",
     "oksoko_work_cancel": "cancel",
@@ -282,6 +284,8 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
     by_id = {"job_id": text}
     definitions = {
         "list": ("List workflows belonging to the bound owner and project.", {}, []),
+        "missed": ("Get unacknowledged terminal results for this owner and bound project. Reading does not acknowledge.", {}, []),
+        "ack": ("Acknowledge a terminal result after delivering it in chat.", by_id, ["job_id"]),
         "submit": ("Queue an existing Oksoko workflow for the bound project.",
                    {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
                     "run_at": text, "attachment": {"type": "object"},
@@ -291,8 +295,9 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
                         "description": "Tournament only. Number of candidates. Defaults to two.",
                     }},
                    ["text", "request_id", "mode"]),
-        "get": ("Read a workflow's status and result, optionally with task evidence, TEAM attempts and cached quota.",
-                {**by_id, "include_attribution": {"type": "boolean"}}, ["job_id"]),
+        "get": ("Read plan, participants and result. Optionally follow with bounded backoff.",
+                {**by_id, "include_attribution": {"type": "boolean"},
+                 "follow_seconds": {"type": "integer", "minimum": 0, "maximum": 30}}, ["job_id"]),
         "cancel": ("Request cancellation of an owned workflow.", by_id, ["job_id"]),
         "resume": ("Resume an owned workflow paused by quota.", by_id, ["job_id"]),
         "approve": ("Explicitly approve an owned Autopilot schedule with the displayed digest.",
@@ -757,7 +762,7 @@ class OksokoMCPServer:
             return self._external_job_receipt(name, args, pending=pending)
 
         if name in _WORKFLOW_ACTIONS:
-            return self._call_workflow(_WORKFLOW_ACTIONS[name], args)
+            return self._call_workflow(_WORKFLOW_ACTIONS[name], args, pending)
 
         if name == "oksoko_read_memory":
             proj = self._bound_project(args["project_path"])
@@ -859,42 +864,9 @@ class OksokoMCPServer:
         task = self.engine.store.get_task(task_id, project_id=project_id)
         if task is None or task.project_id != project_id or task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
             raise MCPInvalidParamsError("Task not found in the requested project")
-        evidence = task_evidence(self.engine.store, task)
-        self._add_handover_reason(evidence, project_id)
-        return evidence
+        return task_evidence(self.engine.store, task)
 
-    def _add_handover_reason(self, evidence: dict[str, Any], project_id: str) -> None:
-        evidence["handover_reason"] = None
-        if evidence["latest_handover"] is None:
-            return
-        kind = "failover.worker_subtask" if evidence["role"] == Role.WORKER.value else "lease.transferred"
-        events = self.engine.store.list_events(project_id=project_id, task_id=evidence["task_id"],
-                                               event_type=kind, limit=1)
-        if events and isinstance(payload := events[0]["payload"], dict):
-            evidence["handover_reason"] = _attribution_label(payload.get("stop_reason") or payload.get("reason"))
-
-    def _work_attribution(self, service: WorkService, job: dict[str, Any], owner: str, project_id: str,
-                          *, detailed: bool = False) -> None:
-        rows = workflow_evidence(service, job["id"], owner, project_id)
-        for row in rows:
-            # Workflow tasks run in separate stage workspaces.
-            if row["latest_handover"] is not None:
-                task = self.engine.store.get_task(row["task_id"])
-                if task:
-                    self._add_handover_reason(row, task.project_id)
-            row.setdefault("handover_reason", None)
-        if detailed:
-            job["task_evidence"] = rows
-        job["task_attribution"] = [
-            {**{key: row[key] for key in ("task_id", "stage", "role", "assigned_profile", "requested",
-                                          "latest_handover", "handover_reason")},
-             "attempts": [{key: attempt[key] for key in ("number", "planned", "reported",
-                                                          "account_quota_observations")}
-                          for attempt in row["attempts"]]}
-            for row in rows
-        ]
-
-    def _call_workflow(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    def _call_workflow(self, action: str, args: dict[str, Any], pending: _PendingRequest | None = None) -> dict[str, Any]:
         if not self._external_workflows:
             raise SecurityError("External workflows are disabled on this connection")
         args = args.copy()
@@ -905,21 +877,21 @@ class OksokoMCPServer:
         if self._work_service is None:
             self._work_service = WorkService(ConversationService(self.engine), start=False)
         service = self._work_service
+        scope = {"owner_scope": owner_scope, "project_id": project.project_id}
         if action == "list":
-            jobs = service.list(owner_scope=owner_scope, project_id=project.project_id)
-            for job in jobs:
-                self._work_attribution(service, job, owner_scope, project.project_id)
-            return {"jobs": jobs}
+            return {"jobs": [service.present(job, **scope) for job in service.list(**scope)]}
+        if action == "missed":
+            return {"jobs": service.missed(**scope)}
+        if action == "ack":
+            return service.acknowledge(args["job_id"], **scope)
         if action == "submit":
-            return service.submit(
+            job = service.submit(
                 None, {**args, "folder": service.folder_for_project(Path(project.canonical_path))},
                 owner_scope=owner_scope, owner_project_id=project.project_id,
             )
+            return service.present(job, **scope)
         if action == "get":
-            job = service.get(**args, owner_scope=owner_scope, project_id=project.project_id)
-            self._work_attribution(service, job, owner_scope, project.project_id,
-                                   detailed=args.get("include_attribution", False))
-            return job
+            return service.feedback(**args, **scope, canceled=pending.canceled if pending else None)
         return getattr(service, action)(**args, owner_scope=owner_scope)
 
     def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:
