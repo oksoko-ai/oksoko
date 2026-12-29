@@ -543,7 +543,7 @@ Zamanlanmış iş için `--run-at` ile UTC farkını içeren bir saat verin. Dö
 
 Aynı proje ve hesapta `work status JOB_ID --follow 20 --attribution` ile en fazla 20 saniye bekleyin. Yeniden bağlanınca `work missed` ile kaçırılan sonuçları alın. Sonucu kullanıcıya gösterdikten sonra `work ack JOB_ID` ile teslimi kaydedin. MCP araçları `oksoko_work_status`, `oksoko_work_missed` ve `oksoko_work_ack`. Hesap kotasındaki değişim eşzamanlı işleri de içerebilir.
 
-Zamanlanmış işe `--max-steps 3 --max-duration 300 --max-repairs 1 --verification both` ekleyerek sınır koyabilirsiniz. Bu seçimde kurallara dayalı doğrulama ve bağımsız inceleme gerekir. `--max-tokens` ve `--max-quota-points` çağrılar arasında gözlenen kullanıma göre işi durdurur. Başlamış çağrının tüketimini sınırlayamaz. Bu ayarlar komut çalıştırma veya yazma izni vermez.
+Zamanlanmış işe `--max-steps 3 --max-duration 300 --max-repairs 1 --verification both` ekleyerek sınır koyabilirsiniz. Bu seçimde kurallara dayalı doğrulama ve bağımsız inceleme gerekir. `--max-tokens` ve `--max-quota-points` çağrılar arasında gözlenen kullanıma göre işi durdurur. Başlamış çağrının tüketimini sınırlayamaz. Ölçüm eksikse iş durur. Hesap kotasındaki değişim tek göreve bağlanamadığından kota puanı sınırı seçilirse ölçülemeyen ilk denemeden sonra iş durur. Bu ayarlar komut çalıştırma veya yazma izni vermez.
 
 `oksoko preferences show` proje tercihlerini gösterir. Örneğin `oksoko preferences set effort low` ile eforu kaydedebilir, `change` ile değiştirebilir ve `forget effort` ile silebilirsiniz.
 
