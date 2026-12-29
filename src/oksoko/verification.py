@@ -251,28 +251,41 @@ def extract_reported_paths(output: str) -> set[str]:
             parsed = json.loads(json_candidate)
         except (ValueError, RecursionError):
             parsed = None
-        if isinstance(parsed, list):
-            for item in parsed:
+        if isinstance(parsed, (list, dict)):
+            if isinstance(parsed, dict):
+                if len(parsed) != 1:
+                    return set()
+                key, items = next(iter(parsed.items()))
+                if key not in ("files", "paths", "relative_paths", "inventory") or not isinstance(items, list):
+                    return set()
+            else:
+                items = parsed
+            for item in items:
                 if isinstance(item, str):
                     add(item)
-                elif isinstance(item, dict) and len(item) == 1:
-                    for key in ("path", "file", "relative_path"):
-                        if isinstance(item.get(key), str):
-                            add(item[key])
-        elif isinstance(parsed, dict):
-            for key in ("files", "paths", "relative_paths", "inventory"):
-                items = parsed.get(key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, str):
-                            add(item)
-                        elif isinstance(item, dict) and len(item) == 1 and isinstance(item.get("path"), str):
-                            add(item["path"])
-
-        if isinstance(parsed, (list, dict)):
+                elif isinstance(item, dict):
+                    keys = item.keys() & {"path", "file", "relative_path"}
+                    if len(keys) != 1 or item.keys() - keys - {"size", "size_bytes"}:
+                        return set()
+                    if any(type(item[k]) is not int or item[k] < 0 for k in item.keys() - keys):
+                        return set()
+                    path = item[next(iter(keys))]
+                    if not isinstance(path, str):
+                        return set()
+                    add(path)
+                else:
+                    return set()
             return found
+        return set()
 
+    # Only a positive inventory section can supply entries. An ambiguous
+    # heading cannot silently turn an exclusions list into evidence.
     for line in output.splitlines():
+        heading = line.strip().strip("#*: ").casefold()
+        if heading in {"included files", "files", "inventory", "file inventory", "dosyalar", "dosya listesi"}:
+            continue
+        if line.lstrip().startswith(("#", "**")) or line.rstrip().endswith(":"):
+            break
         body, bullet = _BULLET_PREFIX_RE.subn("", line)
         cleaned = body.strip()
         if not cleaned or cleaned.startswith("```"):
@@ -350,9 +363,11 @@ def validate_work_result(
         observed = extract_reported_paths(output)
         missing = tuple(path for path in expected if path not in observed)
         matched_count = len(expected) - len(missing)
-        if missing:
+        if missing or (expected and observed.difference(expected)):
             preview = ", ".join(missing[:5])
             extra = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+            if not missing:
+                preview = "none; unexpected entries or ambiguous prose"
             reason = (
                 f"Exhaustive file inventory incomplete: {matched_count}/{len(expected)} "
                 f"eligible relative paths reported (missing: {preview}{extra})."

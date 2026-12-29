@@ -50,6 +50,15 @@ class InventoryVerificationTests(unittest.TestCase):
                 self.assertEqual(report.missing_paths, ("b.txt",))
                 self.assertNotIn("b.txt", report.observed_paths)
 
+    def test_only_positive_sections_and_structured_metadata_supply_entries(self):
+        for answer in ("## Included files\n- a.txt\n## Excluded files\n- b.txt",
+                       "a.txt\nNot listed:\nb.txt", "a.txt\n**Skipped**\nb.txt",
+                       '{"files":["a.txt", {"path":"b.txt","included":false}]}'):
+            self.assertFalse(validate_work_result(PROMPT, answer, project_dir=self.folder).passed)
+        for answer in ('{"files":[{"path":"a.txt","size":12},{"path":"b.txt","size_bytes":0}]}',
+                       "## Included files\n- a.txt\n- b.txt"):
+            self.assertTrue(validate_work_result(PROMPT, answer, project_dir=self.folder).passed)
+
     def test_formats_and_exact_nested_names(self):
         nested = self.folder / "lib" / "b.txt.gz"
         nested.parent.mkdir()

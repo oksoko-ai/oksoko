@@ -152,10 +152,11 @@ class _AppServer:
     def __init__(self, context: NativeContext, scope: PermissionScope, deadline: float) -> None:
         self._stopped = threading.Event()
         self._incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=16)
-        self._outgoing: queue.Queue[tuple[str, bytes] | None] = queue.Queue()
+        self._outgoing: queue.Queue[tuple[str, bytes, int] | None] = queue.Queue()
         self._request_id = 0
         self.account_bound = False
         self._account_changed = threading.Event()
+        self._inbound_epoch = 0
         self.canceled: Callable[[], bool] | None = None
         self.proc = _spawn(context, scope, deadline)
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -168,6 +169,9 @@ class _AppServer:
             raise
 
     def _enqueue(self, line: bytes | None) -> None:
+        # Only the reader advances this epoch. Consuming frames cannot erase
+        # evidence of new traffic between turn admission and the pipe write.
+        self._inbound_epoch += 1
         # A notification behind ordinary stream frames still invalidates admission.
         if line is not None and self.account_bound:
             try:
@@ -203,8 +207,10 @@ class _AppServer:
     def _write(self) -> None:
         try:
             while (pending := self._outgoing.get()) is not None and not self._stopped.is_set():
-                method, frame = pending
-                if self._account_changed.is_set() or (method == "turn/start" and not self._incoming.empty()):
+                method, frame, epoch = pending
+                if self._account_changed.is_set() or (
+                    method == "turn/start" and (epoch != self._inbound_epoch or not self._incoming.empty())
+                ):
                     self._enqueue(None)
                     return
                 remaining = memoryview(frame)
@@ -214,6 +220,7 @@ class _AppServer:
             self._enqueue(None)
 
     def send(self, method: str, params: dict, *, request_id: int | None = None) -> None:
+        epoch = self._inbound_epoch
         message = {"method": method, "params": params}
         if request_id is not None:
             message["id"] = request_id
@@ -222,7 +229,7 @@ class _AppServer:
             raise WarmCodexError("Codex app-server request exceeds the frame limit")
         if method == "turn/start":
             self.check_binding()
-        self._outgoing.put_nowait((method, frame))
+        self._outgoing.put_nowait((method, frame, epoch))
 
     def check_binding(self) -> None:
         if self._account_changed.is_set():

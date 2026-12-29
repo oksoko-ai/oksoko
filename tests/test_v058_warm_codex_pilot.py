@@ -154,6 +154,7 @@ class WarmCodexPilotTests(unittest.TestCase):
         server = _AppServer.__new__(_AppServer)
         server._incoming = queue.Queue(maxsize=16)
         server._outgoing = queue.Queue()
+        server._inbound_epoch = 0
         server._account_changed = threading.Event()
         server._stopped = threading.Event()
         server.account_bound = True
@@ -173,6 +174,29 @@ class WarmCodexPilotTests(unittest.TestCase):
             server._stopped.set()
             reader.join(timeout=3)
         self.assertFalse(reader.is_alive())
+
+    def test_draining_backlog_does_not_reauthorize_a_queued_prompt(self):
+        import queue
+        from unittest.mock import Mock
+        from oksoko.warm_codex import _AppServer
+        server = _AppServer.__new__(_AppServer)
+        server._incoming = queue.Queue(maxsize=16)
+        server._outgoing = queue.Queue()
+        server._inbound_epoch = 0
+        server.account_bound = True
+        server._account_changed = threading.Event()
+        server._stopped = threading.Event()
+        server.proc = Mock()
+        server.send("turn/start", {"prompt": "fixture"})
+        for _ in range(16):
+            server._enqueue(b'{"method":"notice"}\n')
+        for _ in range(16):
+            server._incoming.get_nowait()
+        server._outgoing.put_nowait(None)
+        with patch("oksoko.warm_codex.os.write", return_value=1024) as write:
+            server._write()
+        write.assert_not_called()
+        self.assertIsNone(server._incoming.get_nowait())
 
     def test_queued_account_change_stops_submission_before_turn_start(self):
         from oksoko.warm_codex import _AppServer
