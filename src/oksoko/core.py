@@ -5961,6 +5961,15 @@ class OksokoEngine:
         outcomes: dict[int, dict[str, Any]] = {}
         blocked_causes: dict[int, dict[str, Any]] = {}
         prerequisites = {dep for deps in dependencies.values() for dep in deps}
+
+        def incomplete_dependency(result: dict[str, Any]) -> bool:
+            answer = result.get("final_message") or result.get("output") or ""
+            if not answer.strip() and not result.get("deliverable_path"):
+                return True
+            if len(answer) > MAX_REPLY_CHARS:
+                return True
+            return any(OUTPUT_TRUNCATION_MARKER.strip() in value or "…[truncated by Oksoko:" in value
+                       for value in (answer, result.get("output") or ""))
         stopped = False
 
         def record_skipped(index: int, status: TaskStatus, reason: str) -> None:
@@ -6022,6 +6031,7 @@ class OksokoEngine:
                             upstream_outcome = outcomes[dep]
                             dep_task_id = upstream_outcome.get("task_id")
                             if (upstream_outcome.get("status") != TaskStatus.SUCCEEDED.value
+                                    or incomplete_dependency(upstream_outcome)
                                     or not dep_task_id
                                     or not self.store.completion_verified(dep_task_id)
                                     or self.store.has_uncertain_launch(dep_task_id)):
@@ -6062,7 +6072,8 @@ class OksokoEngine:
                             outcomes[index] = {"status": (TaskStatus.NEEDS_REVIEW if raised else TaskStatus.CANCELED).value}
                             continue
                         if (index in prerequisites and result["status"] == TaskStatus.SUCCEEDED.value
-                                and (not result.get("task_id") or not self.store.completion_verified(result["task_id"])
+                                and (incomplete_dependency(result) or not result.get("task_id")
+                                     or not self.store.completion_verified(result["task_id"])
                                      or self.store.has_uncertain_launch(result["task_id"]))):
                             result = {**result, "status": TaskStatus.NEEDS_REVIEW.value, "output": "",
                                       "error_kind": ErrorKind.PROCESS_ERROR.value,

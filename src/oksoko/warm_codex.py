@@ -155,6 +155,7 @@ class _AppServer:
         self._outgoing: queue.Queue[bytes | None] = queue.Queue()
         self._request_id = 0
         self.account_bound = False
+        self._account_changed = threading.Event()
         self.canceled: Callable[[], bool] | None = None
         self.proc = _spawn(context, scope, deadline)
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -167,6 +168,14 @@ class _AppServer:
             raise
 
     def _enqueue(self, line: bytes | None) -> None:
+        # A notification behind ordinary stream frames still invalidates admission.
+        if line is not None and self.account_bound:
+            try:
+                event = _record(json.loads(line.decode("utf-8"), object_pairs_hook=unique_provider_json))
+                if event.get("method") == "account/updated":
+                    self._account_changed.set()
+            except (ValueError, RecursionError, WarmCodexError):
+                self._account_changed.set()
         while not self._stopped.is_set():
             try:
                 self._incoming.put(line, timeout=0.05)
@@ -194,6 +203,9 @@ class _AppServer:
     def _write(self) -> None:
         try:
             while (frame := self._outgoing.get()) is not None and not self._stopped.is_set():
+                if self._account_changed.is_set():
+                    self._enqueue(None)
+                    return
                 remaining = memoryview(frame)
                 while remaining:
                     remaining = remaining[os.write(self.proc.stdin.fileno(), remaining):]
@@ -207,7 +219,13 @@ class _AppServer:
         frame = (json.dumps(message) + "\n").encode("ascii")
         if len(frame) > MAX_RECORD_BYTES:
             raise WarmCodexError("Codex app-server request exceeds the frame limit")
+        if method == "turn/start":
+            self.check_binding()
         self._outgoing.put_nowait(frame)
+
+    def check_binding(self) -> None:
+        if self._account_changed.is_set():
+            raise WarmCodexError("Codex app-server reported an account change")
 
     def receive(self, deadline: float) -> dict:
         while True:
@@ -538,12 +556,14 @@ class WarmCodexPool:
                 stream = _TurnStream(session.thread_id)
 
                 def verify() -> None:
+                    session.server.check_binding()
                     session.context.verify()
                     context.verify()
                     _remaining(deadline)
 
                 def submit(send: Callable[[], None]) -> None:
                     def launch() -> None:
+                        verify()
                         self.store.transition_continuity_receipt(
                             receipt.receipt_id, ContinuityState.SUBMITTING,
                             thread_id=session.thread_id, account_digest=session.account_digest,

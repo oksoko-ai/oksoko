@@ -146,6 +146,18 @@ class WarmCodexPilotTests(unittest.TestCase):
     def trace(self, workspace=None):
         return [json.loads(line) for line in ((workspace or self.workspace) / "wire.jsonl").read_text().splitlines()]
 
+    def test_queued_account_change_stops_submission_before_turn_start(self):
+        from oksoko.warm_codex import _AppServer
+        send = _AppServer.send
+        def changed(server, method, params, **kwargs):
+            if method == "turn/start":
+                server._enqueue(b'{"method":"account/updated","params":{}}\n')
+            return send(server, method, params, **kwargs)
+        with WarmCodexPool(self.store) as pool, patch.object(_AppServer, "send", changed):
+            with self.assertRaisesRegex(WarmCodexError, "account change"):
+                self.run_turn(pool, "changed-before-start")
+        self.assertFalse(any(method == "turn/start" for _, method, _ in self.trace()))
+
     def test_session_reuse_and_isolation_for_every_binding_field(self):
         alternate = self.root / "other-workspace"
         alternate.mkdir()

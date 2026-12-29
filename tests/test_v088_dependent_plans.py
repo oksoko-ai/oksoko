@@ -303,6 +303,20 @@ class DependentPlanWorkflowTests(unittest.TestCase):
         self.assertEqual(len(subtasks), 2)
         self.assertTrue(all("subtask_id" not in item and "depends_on" not in item for item in subtasks))
 
+    def test_cut_predecessor_stops_before_the_second_launch(self):
+        from oksoko.runner import OUTPUT_TRUNCATION_MARKER
+        launches = []
+        def handler(request, _):
+            if request.working_dir.name == "plan":
+                return FakeScriptStep(stdout=json.dumps({"steps": ["first", "second", "third"]}))
+            launches.append(request.working_dir.name)
+            return FakeScriptStep(stdout="Partial result" + OUTPUT_TRUNCATION_MARKER)
+        work = self.make_service([FakeAdapter("alpha", dynamic_handler=handler)])
+        job = work.submit(None, {"mode": "analysis", "text": "Review three steps", "request_id": "cut-chain"})
+        done = self.execute(work, job)
+        self.assertEqual(done["status"], "needs_review", done)
+        self.assertEqual(len(launches), 1)
+
     def test_auto_three_sequential_strings_pass_verified_runtime_nonce_end_to_end(self) -> None:
         nonce = f"NONCE-{uuid4().hex[:12]}"
         trace: list[str] = []
