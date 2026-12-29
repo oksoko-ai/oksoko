@@ -18,6 +18,7 @@ from unittest.mock import patch
 import test_v04_panel_i18n_modes as panel_fixture
 from oksoko.adapters.base import BoundedJsonObserver
 from oksoko.adapters.codex import CodexTurnEvidence
+from oksoko.adapters.fake import FakeScriptStep
 from oksoko.cli import main as cli_main
 from oksoko.core import SubtaskSpec
 from oksoko.mcp_server import OksokoMCPServer
@@ -27,7 +28,10 @@ from oksoko.runner import capture_terminal_report
 
 
 class WhoDidTheWorkTests(unittest.TestCase):
-    setUp = panel_fixture.PanelI18nModesTests.setUp
+    def setUp(self):
+        panel_fixture.PanelI18nModesTests.setUp(self)
+        self.adapter.enqueue(FakeScriptStep(stdout=json.dumps({"steps": ["Compare cost", "Compare quality"]})))
+
     request = panel_fixture.PanelI18nModesTests.request
     project = panel_fixture.PanelI18nModesTests.project
 
