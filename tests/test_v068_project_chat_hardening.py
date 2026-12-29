@@ -149,6 +149,8 @@ class ProjectChatHardeningTests(unittest.TestCase):
         job = self.submit(mode="analysis")
 
         def revoke_on_worker(request, _):
+            if request.working_dir.name == "plan":
+                return FakeScriptStep(stdout='{"steps":["Inspect context","Identify risks"]}')
             if ":sub:" in (request.idempotency_key or ""):
                 self.engine.update_project_config(self.source, routing_policy=RoutingPolicy.LOCAL_ONLY)
             return FakeScriptStep(stdout="Fixture response")

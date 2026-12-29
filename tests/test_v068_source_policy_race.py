@@ -31,7 +31,9 @@ class SourcePolicyRaceTests(unittest.TestCase):
         (self.source / "notes.txt").write_text("Fixture project evidence", encoding="utf-8")
         other.mkdir()
         self.enterContext(patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(folders)}))
-        self.adapter = FakeAdapter("scoped", dynamic_handler=lambda *_: FakeScriptStep(stdout="Fixture report"))
+        self.adapter = FakeAdapter("scoped", dynamic_handler=lambda request, _: FakeScriptStep(
+            stdout='{"steps":["Inspect context","Identify risks"]}' if request.working_dir.name == "plan"
+            else "Fixture report"))
         self.engine = OksokoEngine(
             paths=resolve_paths(root / "state"), registry=AdapterRegistry([self.adapter]),
             config=GlobalConfig(allowed_providers=[self.adapter.name], max_retries=0),

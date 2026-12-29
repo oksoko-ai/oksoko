@@ -1009,7 +1009,12 @@ class SnapshotBoundaryTests(unittest.TestCase):
     def test_resumed_folder_stages_allow_client_data_interrupted_copies_and_an_image(self):
         self.file(self.parent / "context.txt")
         self.general.accepts_image_input = True
-        self.engine.registry.register(FakeAdapter("third-fixture"))
+        third = FakeAdapter("third-fixture")
+        self.engine.registry.register(third)
+        for adapter in (self.general, self.restricted, third):
+            adapter._dynamic_handler = lambda request, _: FakeScriptStep(
+                stdout='{"steps":["Inspect context","Identify risks"]}' if request.working_dir.name == "plan"
+                else "Context checked")
         self.engine.config.allowed_providers.extend([self.restricted.name, "third-fixture"])
         self.engine.init_project(self.parent, allowed_providers=self.engine.config.allowed_providers)
         attachment = {"name": "sample.png", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"}
