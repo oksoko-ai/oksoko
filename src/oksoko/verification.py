@@ -105,7 +105,7 @@ _TR_FILTER_QUALIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s*")
-_BACKTICK_RE = re.compile(r"`([^`\n]+)`")
+_INLINE_PATH_RE = re.compile(r"`[^`]+`|[^\s,`]+(?:/[^\s,`]+|\.\w+)")
 
 
 @dataclass(frozen=True)
@@ -122,34 +122,21 @@ class ResultValidationReport:
 def eligible_relative_paths(project_dir: Path) -> tuple[str, ...]:
     """Return sorted POSIX relative paths of regular non-hidden files under project_dir."""
     root = Path(project_dir)
-    if not root.is_dir():
-        return ()
+    if not stat.S_ISDIR(root.lstat().st_mode):
+        raise NotADirectoryError(root)
+    # Propagate scan and stat errors so a partial tree cannot verify an exhaustive answer.
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        next_dirs: list[str] = []
-        for name in sorted(dirnames):
-            if name == ".git" or name.startswith("."):
-                continue
-            full = Path(dirpath) / name
-            try:
-                info = os.lstat(full)
-            except OSError:
-                continue
-            if stat.S_ISDIR(info.st_mode):
-                next_dirs.append(name)
-        dirnames[:] = next_dirs
-        rel_dir = Path(dirpath).relative_to(root)
-        for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            full = Path(dirpath) / name
-            try:
-                info = os.lstat(full)
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                rel = (rel_dir / name).as_posix() if rel_dir.parts else name
-                found.append(rel)
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                mode = entry.stat(follow_symlinks=False).st_mode
+                if stat.S_ISDIR(mode):
+                    pending.append(Path(entry.path))
+                elif stat.S_ISREG(mode):
+                    found.append(Path(entry.path).relative_to(root).as_posix())
     found.sort()
     return tuple(found)
 
@@ -282,21 +269,27 @@ def extract_reported_paths(output: str) -> set[str]:
                         elif isinstance(item, dict) and isinstance(item.get("path"), str):
                             add(item["path"])
 
-    for match in _BACKTICK_RE.finditer(output):
-        add(match.group(1))
+        if isinstance(parsed, (list, dict)):
+            return found
 
     for line in output.splitlines():
-        cleaned = _BULLET_PREFIX_RE.sub("", line).strip()
+        body, bullet = _BULLET_PREFIX_RE.subn("", line)
+        cleaned = body.strip()
         if not cleaned or cleaned.startswith("```"):
             continue
-        add(cleaned)
-        # Also extract the first path-like token before annotations like " - description" or " (12 bytes)".
-        head = re.split(r"\s+(?:[-–—:]|\()", cleaned, maxsplit=1)[0].strip()
-        if head:
+        if re.fullmatch(r"`[^`]+`", cleaned):
+            add(cleaned)
+            continue
+        # Only split a compact list when every field looks like a path. Never
+        # search prose or the description of an entry for individual mentions.
+        fields = re.split(r"[\s,]+", cleaned.rstrip(","))
+        if len(fields) > 1 and all(_INLINE_PATH_RE.fullmatch(field) for field in fields):
+            for field in fields:
+                add(field)
+            continue
+        head = re.split(r"\s+(?:[-–—:]\s+|\()", cleaned, maxsplit=1)[0]
+        if "`" not in head or (bullet and re.fullmatch(r"`[^`]+`", head)):
             add(head)
-        for token in re.split(r"[\s,]+", cleaned):
-            if token:
-                add(token)
 
     return found
 
@@ -336,8 +329,19 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
-    if exhaustive and project_dir is not None and Path(project_dir).is_dir():
-        expected = eligible_relative_paths(Path(project_dir))
+    if exhaustive:
+        try:
+            expected = eligible_relative_paths(Path(project_dir)) if project_dir is not None else None
+        except (OSError, ValueError):
+            expected = None
+        if expected is None:
+            reason = "Cannot verify exhaustive file inventory without a readable, complete project snapshot."
+            return ResultValidationReport(
+                passed=False,
+                category="incomplete_inventory",
+                reason=reason,
+                checks=({"label": "Eksiksiz dosya envanteri", "passed": False, "detail": reason},),
+            )
         observed = extract_reported_paths(output)
         missing = tuple(path for path in expected if path not in observed)
         matched_count = len(expected) - len(missing)
