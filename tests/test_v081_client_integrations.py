@@ -96,6 +96,45 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertTrue(self.apply(profiles=["claude"])["blocked"])
         self.assertFalse(self.key.exists())
 
+    def test_abbreviated_relative_owner_key_alias_blocks_rollback_without_blocking_ordinary_servers(self):
+        from oksoko.cli import build_parser
+
+        parser = build_parser()
+        result = self.apply(profiles=["claude"])
+        base = json.loads(self.claude.read_text())
+        aliased_args = (
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-o", "owner.key"],
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-o=owner.key"],
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-owner", "./owner.key"],
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-owner=~/owner.key"],
+            ["acp-serve", "--o", "owner.key"],
+            ["acp-serve", "--owner=owner.key"],
+        )
+        for args in aliased_args:
+            with self.subTest(args=args):
+                parsed = parser.parse_args(args)
+                self.assertEqual(
+                    getattr(parsed, "external_owner_key_file", getattr(parsed, "owner_key_file", None)),
+                    Path(args[-1].partition("=")[2] if "=" in args[-1] else args[-1]),
+                )
+                doc = json.loads(json.dumps(base))
+                doc["mcpServers"]["alias"] = {"command": "/opt/oksoko", "args": args}
+                self.write(self.claude, json.dumps(doc))
+                with self.assertRaises(ValueError):
+                    clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+                self.assertTrue(self.key.exists())
+        # Ordinary unrelated servers with relative paths or `--` must not block rollback.
+        doc = json.loads(json.dumps(base))
+        doc["mcpServers"]["ordinary"] = {
+            "command": "node",
+            "args": ["server.js", "--", "relative/script.js", "--output=out.log", "-o", "err.log"],
+        }
+        self.write(self.claude, json.dumps(doc))
+        rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertFalse(self.key.exists())
+        self.assertIn("ordinary", json.loads(self.claude.read_text())["mcpServers"])
+
     def test_discovery_only_registered_and_defaults(self):
         self.paths.ensure_all()
         roots = self.root / "profiles"

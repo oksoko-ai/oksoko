@@ -14,6 +14,11 @@ class DenialCitationTests(unittest.TestCase):
         for answer in (
             self.finding,
             self.source,
+            'The handler logs "Permission denied: invalid token" before returning a 403.',
+            'The handler prints "Permission denied: invalid token" to stderr.',
+            'The parser displays "Access denied: missing scope" on 403.',
+            'reader.py:42 prints "Permission denied: expired session" on auth failure.',
+            'The function raises "Permission denied: bad signature" when verification fails.',
             "`src/reader.py:42` returns 'Access denied' for expired tokens.",
             "The handler reports a permission denied error on expiry.",
             "context.txt contains the text Synthetic fixture.",
@@ -28,12 +33,19 @@ class DenialCitationTests(unittest.TestCase):
                 self.assertTrue(validate_work_result("Review", answer, has_folder=True).passed)
 
     def test_actual_denials_survive_citations_and_findings(self):
+        logged = 'The handler logs "Permission denied: invalid token" before returning a 403.'
         for answer in (
             "Permission denied.",
             self.failure,
             "The agent reports an access denied error while reading main.py.",
             "The read tool returns permission denied error.",
+            "The read tool prints permission denied error.",
             'The read tool returns "Permission denied" for reader.py:42.',
+            'The read tool prints "Permission denied" for reader.py:42.',
+            'The read tool displays "Access denied" for reader.py:42.',
+            'The bash tool prints "Permission denied: /etc/secret".',
+            logged + ' The read tool prints "Permission denied" for reader.py:42.',
+            'The read tool prints "Permission denied" for reader.py:42. ' + logged,
             self.source + ". " + self.failure,
             self.failure + " " + self.source,
             self.source + ". Read failed: Permission denied.",

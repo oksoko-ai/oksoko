@@ -174,6 +174,15 @@ def panel_workflow_owner(paths, entry, oksoko_bin=None):
     return key, digest
 
 
+def _is_owner_key_option(option: str, args: list[str]) -> bool:
+    """Match owner-key CLI options and their unambiguous argparse prefixes."""
+    if option.startswith("--external-o") and "--external-owner-key-file".startswith(option):
+        return True
+    if option == "--owner-key-file":
+        return True
+    return "acp-serve" in args and option.startswith("--o") and "--owner-key-file".startswith(option)
+
+
 def require_unreferenced_keys(paths, keys, restored, home=None):
     """Inspect every server, including aliases left in a restored client file."""
     files = {profile.mcp_path for profile in discover_client_profiles(paths, home)} | restored.keys()
@@ -191,11 +200,17 @@ def require_unreferenced_keys(paths, keys, restored, home=None):
                 if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                     raise ValueError("Invalid server arguments")
                 for index, arg in enumerate(args):
-                    value = arg.split("=", 1)[-1] if arg.startswith("-") else arg
-                    owner_option = "--external-owner-key-file"
-                    if (arg.startswith(owner_option + "=") or (index and args[index - 1] == owner_option)):
-                        if not Path(value).is_absolute():
+                    option, sep, option_value = arg.partition("=")
+                    if sep and _is_owner_key_option(option, args):
+                        if not Path(option_value).is_absolute():
                             raise ValueError("Ambiguous owner key path")
+                        value = option_value
+                    elif index and "=" not in args[index - 1] and _is_owner_key_option(args[index - 1], args):
+                        if not Path(arg).is_absolute():
+                            raise ValueError("Ambiguous owner key path")
+                        value = arg
+                    else:
+                        value = option_value if (sep and arg.startswith("-")) else arg
                     if value and Path(value).is_absolute() and Path(value).resolve() in protected:
                         raise ValueError("Owner key still in use")
         except (AttributeError, ValueError, RuntimeError) as exc:

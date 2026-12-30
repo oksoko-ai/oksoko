@@ -57,10 +57,11 @@ _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     re.IGNORECASE,
 )
 # A tool or agent can report the failure of the current read. Only treat
-# ambiguous verbs as descriptions when their subject identifies source code.
+# ambiguous output verbs as descriptions when their subject identifies source code.
 _SOURCE_ERROR_VERB = (
-    r"\b(?:[\w-]+\.\w+:\d+(?::\d+)?`?|handler|parser|function|method|code)"
-    r"[ \t]+(?:logs?|raises?|returns?|reports?)"
+    r"\b(?:[\w-]+\.\w+(?::\d+(?::\d+)?)?`?|"
+    r"handler|parser|function|method|code|endpoint|route|middleware|module|class|service|validator|controller|helper|view|guard)"
+    r"[ \t]+(?:logs?|raises?|returns?|reports?|prints?|displays?|emits?)"
 )
 _ERROR_DESCRIPTION = re.compile(
     rf"(?:\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses)|{_SOURCE_ERROR_VERB})"
@@ -72,10 +73,10 @@ _QUOTED_TEXT = re.compile(
 )
 _DENIAL_DESCRIPTION_BEFORE = re.compile(
     r"\b(?:error string|literal|matches|swallows|catches|handles|explains|recognizes|"
-    r"displays|prints|contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
+    r"contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
     re.IGNORECASE,
 )
-_SOURCE_ERROR_BEFORE = re.compile(_SOURCE_ERROR_VERB + r"[ \t]+$", re.IGNORECASE)
+_SOURCE_ERROR_BEFORE = re.compile(_SOURCE_ERROR_VERB + r"(?:[ \t]+|:[ \t]*)$", re.IGNORECASE)
 _DENIAL_DESCRIPTION_AFTER = re.compile(
     r"^[ \t]+(?:means|indicates|denotes|refers to|is (?:hardcoded|displayed|logged|an? (?:error|message))|"
     r"ifadesi\w*|metni\w*|dizesi\w*|(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar)|anlamına)\b",
@@ -331,11 +332,11 @@ def is_denial_answer(output: str) -> bool:
     def citation(match: re.Match[str]) -> str:
         before = output[max(0, match.start() - 100):match.start()]
         after = output[match.end():match.end() + 100]
-        if _SOURCE_ERROR_BEFORE.search(before) and re.fullmatch(
-            r"(?:permission|access) denied", match[0][1:-1], re.IGNORECASE
+        if (
+            _SOURCE_ERROR_BEFORE.search(before)
+            or _DENIAL_DESCRIPTION_BEFORE.search(before)
+            or _DENIAL_DESCRIPTION_AFTER.match(after)
         ):
-            return " "
-        if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
             return " "
         return match[0]
 

@@ -210,6 +210,14 @@ class PanelIntegrationTests(fixture.LocalStateCase):
         config.write_text(json.dumps(doc))
         self.request("POST", BASE + "rollback-preview", 409, data={"backup_id": result["backup_id"]})
         self.assertTrue((self.engine.paths.config_dir / "external-owner.key").is_file())
+        for args in (
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-o", "external-owner.key"],
+            ["mcp-serve", "--multi-project", "--external-workflows", "--external-owner=external-owner.key"],
+        ):
+            doc["mcpServers"]["another"] = {"command": "/opt/oksoko", "args": args}
+            config.write_text(json.dumps(doc))
+            self.request("POST", BASE + "rollback-preview", 409, data={"backup_id": result["backup_id"]})
+            self.assertTrue((self.engine.paths.config_dir / "external-owner.key").is_file())
 
     def test_authority_and_confirmation(self):
         session, headers = self.request("POST", "/api/auth/session", data={})
