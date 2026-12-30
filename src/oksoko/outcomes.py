@@ -90,6 +90,20 @@ class OutcomeEvidence:
             (int(passed), verifier, attempt_id, _VERIFIER_PRIORITY[verifier]),
         )
 
+    def verified_attempts(self, category: str, role: str) -> list[dict]:
+        """Read planned tuples only when the adapter did not contradict them."""
+        with self._database() as connection:
+            connection.row_factory = sqlite3.Row
+            return [dict(row) for row in connection.execute(
+                """SELECT work_id, task_id, attempt_id, provider, category, role, model, effort, verification,
+                          verifier, duration_seconds, tokens, created_at FROM panel_work_metrics
+                   WHERE category = ? AND role = ? AND verification IS NOT NULL
+                   AND julianday(created_at) >= julianday('now', '-60 days')
+                   AND (reported_model IS NULL OR model IS NULL OR reported_model = model)
+                   AND (reported_effort IS NULL OR effort IS NULL OR reported_effort = effort)
+                   ORDER BY provider, model, effort, attempt_id""", (category, role),
+            )]
+
     def lookup(
         self, category: str, role: str, *, by: tuple[str, ...] = ("agent", "model", "effort"),
         min_samples: int = 3, window_days: int = 60,

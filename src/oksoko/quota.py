@@ -12,6 +12,7 @@ from typing import Any, Iterator
 
 from oksoko.adapters.base import AdapterCapabilities
 from oksoko.config import GlobalConfig
+from oksoko.smart_routing import CandidateEvidence, best_evidence
 from oksoko.models import (
     Availability,
     ProactiveDecision,
@@ -682,6 +683,7 @@ class QuotaRouter:
         model_denials: dict[str, str] | None = None,
         selection_denials: dict[str, tuple[str, str]] | None = None,
         performance: dict[str, tuple[float, float, int]] | None = None,
+        smart_choices: dict[str, CandidateEvidence] | None = None,
         agent_families: dict[str, str] | None = None,
         policy: RoutingPolicy = RoutingPolicy.MAX_QUOTA,
         now: datetime | None = None,
@@ -861,6 +863,20 @@ class QuotaRouter:
 
         comparable = (known_candidates + unknown_candidates if policy == RoutingPolicy.MAX_QUALITY
                       else known_candidates or unknown_candidates)
+        if (policy == RoutingPolicy.SMART_ROUTING and smart_choices
+                and len({c["quota_pool"] for c in comparable}) > 1
+                and all(c["provider"] in smart_choices for c in comparable)):
+            # Only compare eligible profiles in the current quota and account tier.
+            # Use the same latency, token and recency tie-breaks as model selection.
+            best, _ = best_evidence([smart_choices[c["provider"]] for c in comparable])
+            for candidate in report_candidates:
+                candidate.pop("_reset_dt", None)
+            return RoutingDecision(
+                selected_provider=best.candidate[0], policy=policy,
+                reason=f"Selected {best.candidate[0]} using {best.fresh_samples} comparable verified outcomes "
+                       f"({best.pass_rate:.0%} passed), within quota and permission admission.",
+                estimated_comparison=True, confidence="measured_performance", candidates=report_candidates,
+            )
         if performance and len({c["quota_pool"] for c in comparable}) > 1 and all(
             c["provider"] in performance for c in comparable
         ):

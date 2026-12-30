@@ -105,7 +105,7 @@ class OutcomeEvidenceTests(unittest.TestCase):
         self.work.record_verdict(*self.metric("claude"), True)
         measured, provider = self.run_summary()
         self.assertEqual(provider, "claude")
-        self.assertIn("doğrulanmış", measured["selection"])
+        self.assertIn("3 verified work items", measured["selection"])
 
         claude = self.adapters["claude"]
         claude.set_quota_snapshot(replace(claude.probe_quota(), windows=(QuotaWindow("5h", 0),)))

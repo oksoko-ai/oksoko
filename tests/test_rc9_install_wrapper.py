@@ -1,5 +1,6 @@
 """Offline installer wrapper guarantees with special-character paths."""
 
+import json
 import os
 import shlex
 import shutil
@@ -41,6 +42,22 @@ class PythonDiscoveryTests(unittest.TestCase):
     def run_installer(self):
         return subprocess.run([self.bash, str(self.installer)], env=self.env,
                               capture_output=True, text=True, timeout=10)
+
+    def test_clean_install_and_reinstall_preserve_routing_choice(self):
+        (self.first_bin / "python3").symlink_to(self.python)
+        self.env["PATH"] = os.pathsep.join((str(self.first_bin), os.defpath))
+
+        def config(*args):
+            result = subprocess.run([str(self.wrapper), "--json", "config", *args], env=self.env,
+                                    cwd=self.env["HOME"], capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        for policy in ("SMART_ROUTING", "MAX_QUOTA"):
+            installed = self.run_installer()
+            self.assertEqual(installed.returncode, 0, installed.stderr)
+            self.assertEqual(config("--show")["global_routing_policy"], policy)
+            config("--global-routing-policy", "MAX_QUOTA")
 
     def test_new_directories_are_closed_to_the_group_under_a_shared_umask(self):
         (self.first_bin / "python3").symlink_to(self.python)

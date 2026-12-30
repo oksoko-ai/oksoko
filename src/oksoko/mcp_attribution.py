@@ -6,7 +6,8 @@ import json
 import re
 from typing import Any
 
-from oksoko.models import Role, TaskRecord, parse_iso
+from oksoko.models import Role, RoutingPolicy, TaskRecord, parse_iso
+from oksoko.smart_routing import selection_line
 from oksoko.security import SecurityError, sanitize_persisted_text
 from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, StateStore
 from oksoko.work import WorkService, _attribution_label, _reported_count
@@ -61,6 +62,15 @@ def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
     spec = task.execution_spec or {}
     attempts = []
     history = None
+    routes = {}
+    for event in store.list_events(project_id=task.project_id, task_id=task.task_id,
+                                   event_type="attempt.started", limit=500):
+        payload = event["payload"]
+        route = payload.get("routing") if isinstance(payload, dict) else None
+        if (isinstance(route, dict) and isinstance(payload.get("attempt_id"), str)
+                and route.get("policy") in tuple(policy.value for policy in RoutingPolicy)
+                and isinstance(route.get("reason"), str) and re.fullmatch(r"[a-z0-9 ,]{1,200}", route["reason"])):
+            routes[payload["attempt_id"]] = route
     for row in store.list_attributed_attempts(task.task_id):
         acknowledged = bool(row.get("launch_acknowledged", row.get("launch_authorized")))
         if acknowledged and history is None and "before_quota" in row and not row.get("before_quota"):
@@ -75,7 +85,10 @@ def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
             if (reported[key] or "").lower() in {"default", "unknown", "auto"}:
                 reported[key] = None
         start, end = parse_iso(row["started_at"]), parse_iso(row["finished_at"])
+        route = routes.get(row["attempt_id"])
         attempts.append({
+            "selection": selection_line(route["policy"], row["provider"], row.get("model"), row.get("effort"),
+                                        route["reason"], reported["model"], reported["effort"]) if route else None,
             "attempt_id": row["attempt_id"], "number": row["attempt_number"], "status": row["status"],
             "launch_acknowledged": acknowledged,
             "completion_verified": acknowledged and row["status"] == "succeeded" and bool(row.get("completion_verified")),

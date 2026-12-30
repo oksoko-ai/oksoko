@@ -350,7 +350,7 @@ CREATE TABLE IF NOT EXISTS projects (
     allowed_providers_json TEXT NOT NULL,
     auto_failover INTEGER NOT NULL DEFAULT 1,
     auto_resume INTEGER NOT NULL DEFAULT 0,
-    routing_policy TEXT NOT NULL DEFAULT 'MAX_QUOTA',
+    routing_policy TEXT NOT NULL DEFAULT 'SMART_ROUTING',
     quota_reserves_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -2472,7 +2472,7 @@ class StateStore:
         allowed_providers: list[str],
         auto_failover: bool = True,
         auto_resume: bool = False,
-        routing_policy: str = "MAX_QUOTA",
+        routing_policy: str | None = None,
         quota_reserves: dict[str, float | None] | None = None,
         workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT,
         approved_workspace: tuple[str, dict[str, Any] | None] | None = None,
@@ -2480,7 +2480,8 @@ class StateStore:
         _internal_workspace: bool = False,
     ) -> ProjectRecord:
         try:
-            RoutingPolicy(routing_policy)
+            if routing_policy is not None:
+                RoutingPolicy(routing_policy)
         except ValueError as exc:
             raise ValueError(f"Invalid routing_policy: {routing_policy!r}") from exc
         reserves: dict[str, float] = {}
@@ -2501,6 +2502,8 @@ class StateStore:
             if (existing["project_id"] if existing else project_id) != lock_id:
                 raise ProjectIdentityError("Project registration changed while waiting for its startup lock")
             now = utc_now_iso()
+            if routing_policy is None:
+                routing_policy = existing["routing_policy"] if existing else RoutingPolicy.SMART_ROUTING.value
             if approved_workspace is not None:
                 expected_identity, expected_state = approved_workspace
                 actual_state = self.project_approval_state(self._row_to_project(existing)) if existing else None
@@ -5514,6 +5517,7 @@ class StateStore:
         worker_quota_pool: str | None = None,
         max_parallel_workers_per_pool: int = 1,
         auth_profile: str | None = None,
+        routing: dict[str, str] | None = None,
     ) -> str:
         attempt_id = f"att-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
@@ -5560,7 +5564,8 @@ class StateStore:
             )
             self.append_event(
                 "attempt.started", provider,
-                {"attempt_id": attempt_id, "auth_profile": auth_profile, "model": model},
+                {"attempt_id": attempt_id, "auth_profile": auth_profile, "model": model,
+                 **({"routing": routing} if routing else {})},
                 project_id=task["project_id"], session_id=session_id, task_id=task_id, conn=tx,
             )
         return attempt_id
@@ -5762,13 +5767,11 @@ class StateStore:
                 if recovery is not None and clean_checkout_signature(checkout) != recovery["checkout_signature"]:
                     raise TaskAdmissionError("Checkout changed or could not be verified before heartbeat retry.")
                 tx.execute("UPDATE attempts SET launch_authorized = 1 WHERE attempt_id = ?", (attempt_id,))
-                if (task["mode"] == Mode.TEAM.value or task["parent_task_id"] is not None
-                        or (task["mode"] == Mode.CHAT.value and project["internal_workspace_identity"] is not None
-                            and (task["idempotency_key"] or "").startswith("panel-work-"))):
-                    tx.execute(
-                        "INSERT INTO attempt_attribution (attempt_id, before_quota) VALUES (?, ?)",
-                        (attempt_id, self._quota_evidence(snapshots.get(attempt["provider"]), attempt["model"])),
-                    )
+                # SOLO and direct delegation need the same planned vs reported evidence as TEAM.
+                tx.execute(
+                    "INSERT INTO attempt_attribution (attempt_id, before_quota) VALUES (?, ?)",
+                    (attempt_id, self._quota_evidence(snapshots.get(attempt["provider"]), attempt["model"])),
+                )
             # This callback may wait for a child. The grant has committed and
             # unrelated projects remain free to write to SQLite.
             try:

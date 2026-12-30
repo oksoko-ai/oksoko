@@ -248,7 +248,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     # config
     p_cfg = sub.add_parser("config", help="Update project or global settings")
     p_cfg.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
-    p_cfg.add_argument("--show", action="store_true", help="Show global settings")
+    p_cfg.add_argument("--show", action="store_true", help="Show global settings and the current project routing policy")
     p_cfg.add_argument("--hard-quota-threshold", metavar="PCT|off",
                        help="Stop using an account when remaining quota falls to PCT%% (0–100); off disables the check")
     p_cfg.add_argument("--default-agents", metavar="LIST", help="Default provider list for new projects")
@@ -262,6 +262,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_cfg.add_argument("--auto-failover", choices=["on", "off"])
     p_cfg.add_argument("--auto-resume", choices=["on", "off"])
     p_cfg.add_argument("--guardian", choices=["on", "off"], help="Enable or disable local Guardian checks")
+    p_cfg.add_argument("--global-routing-policy", type=RoutingPolicy, choices=list(RoutingPolicy),
+                       metavar="POLICY", help="Set the global routing policy for new projects and unbound work")
     p_cfg.add_argument("--routing-policy", type=RoutingPolicy, choices=list(RoutingPolicy),
                        metavar="POLICY", help="Set the current project's routing policy")
     p_cfg.add_argument("--reserve", action="append", help="Set quota reserve (e.g. --reserve claude=20)")
@@ -572,9 +574,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_run.add_argument("--delegate-agent", help="Explicit starting provider for a single --delegate subtask")
     p_run.add_argument("--account-binding", help="Require a matching account binding for the explicit provider")
     p_run.add_argument("--timeout", type=int, default=None, help="Timeout in seconds for the director and for each --delegate subtask")
-    p_run.add_argument("--model", default=None, help="Optional model override")
+    p_run.add_argument("--model", default=None, help="Optional director model override")
+    p_run.add_argument("--delegate-model", help="Model override for --delegate subtasks only")
     p_run.add_argument("--effort", default=None,
-                       help="Reasoning effort for the director and for each --delegate subtask (default: provider default)")
+                       help="Reasoning effort for the director and each --delegate subtask (default: routing policy)")
     p_run.add_argument("--delegate-effort", default=None,
                        help="Reasoning effort for --delegate subtasks only. Use default for the provider default")
     p_run.add_argument("--subdir", default=None, help="Optional subdirectory within the project")
@@ -947,6 +950,17 @@ def _run_efforts(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, str |
         {"task_id": item.task_id, "role": item.role.value, "provider": item.assigned_provider,
          **effort_evidence(item, engine.store.list_attributed_attempts(item.task_id))}
         for item in (task, *engine.store.list_child_tasks(task.task_id))
+    ]
+
+
+def _run_selections(engine: OksokoEngine, task: TaskRecord) -> list[str]:
+    from oksoko.mcp_attribution import task_evidence
+
+    return [
+        f"{item.role.value} {attempt['selection']}"
+        for item in (task, *engine.store.list_child_tasks(task.task_id, project_id=task.project_id))
+        for attempt in task_evidence(engine.store, item)["attempts"]
+        if attempt["launch_acknowledged"] and attempt["selection"]
     ]
 
 
@@ -1873,13 +1887,22 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
 
         if args.command == "config":
             if args.show:
+                if args.global_routing_policy is not None or args.routing_policy is not None:
+                    raise ValueError("Show and set routing policies separately")
                 values = load_global_config(eng.paths).to_dict()
+                try:
+                    project = eng.store.get_project_by_path(project_path)
+                except ProjectDirectoryChangedError:
+                    project = None
+                    _warn_global_only(values, args.json)
+                values["global_routing_policy"] = values["routing_policy"]
+                values["project_routing_policy"] = project.routing_policy if project else None
                 values["allowed_providers_note"] = "Default for new projects only; existing projects keep their own allowlist."
                 _print_output(values, args.json, lambda d: _print_global_config(d))
                 return 0
             if args.hard_quota_threshold is not None:
                 if any((args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
-                        args.guardian, args.routing_policy, args.agy_model, args.route_named_accounts,
+                        args.guardian, args.routing_policy, args.global_routing_policy, args.agy_model, args.route_named_accounts,
                         args.cross_account_failover, args.max_parallel_workers,
                         args.max_parallel_workers_per_pool, args.default_agents, args.provider_priority,
                         args.timeout, args.retries, args.proactive_warn, args.proactive_soft_stop,
@@ -1904,6 +1927,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 _print_output({"hard_quota_threshold_pct": threshold}, args.json)
                 return 0
             global_values = {
+                "routing_policy": args.global_routing_policy.value if args.global_routing_policy else None,
                 "allowed_providers": args.default_agents,
                 "provider_priority": args.provider_priority,
                 "default_timeout_seconds": args.timeout,
@@ -1914,7 +1938,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             }
             selected_global = {key: value for key, value in global_values.items() if value is not None}
             if selected_global:
-                if any((args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
+                if any(value is not None for value in (
+                        args.allow, args.auto_failover, args.auto_resume, args.reserve, args.project_max_parallel_workers,
                         args.guardian, args.routing_policy, args.agy_model, args.route_named_accounts,
                         args.cross_account_failover, args.max_parallel_workers,
                         args.max_parallel_workers_per_pool, args.hard_quota_threshold)):
@@ -1926,6 +1951,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                                                       if part.strip()]
                 saved = update_global_config(eng.paths, lambda current: current.__class__.from_dict(
                     {**current.to_dict(), **updated_values}))
+                eng.refresh_config()
                 _print_output({key: getattr(saved, key) for key in selected_global}, args.json)
                 return 0
             worker_limits = {
@@ -2021,6 +2047,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     raise ValueError("--account-binding requires exactly one explicit director or worker provider")
                 if args.account_binding != _account_binding(eng, args.agent or args.delegate_agent):
                     raise PolicyViolationError("The confirmed provider account binding changed")
+            if args.delegate_model is not None and not args.delegate:
+                raise ValueError("--delegate-model requires a --delegate subtask")
             if args.delegate_effort is not None and not args.delegate:
                 raise ValueError("--delegate-effort requires a --delegate subtask")
             run_defaults = {}
@@ -2038,7 +2066,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     description=description.strip(), provider=provider.strip() if provider else None,
                     permission_scope=PermissionScope(args.scope), idempotent=args.idempotent,
                     has_external_side_effects=args.has_external_side_effects,
-                    timeout_seconds=args.timeout, effort=worker_effort,
+                    timeout_seconds=args.timeout, model=args.delegate_model, effort=worker_effort,
+                    default_effort=args.delegate_effort == "default",
                 ))
 
             from oksoko.runner import capture_process_evidence
@@ -2097,6 +2126,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             }
             from oksoko.quota_reporting import project_history
 
+            data["selection"] = _quota_result(_run_selections, eng, outcome.task)
             data["effort"] = _quota_result(_run_efforts, eng, outcome.task)
             data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
             diagnostics = [proc.diagnostics for proc in processes if (proc.timed_out or proc.canceled)
@@ -2117,6 +2147,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 lambda d: print(
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
+                    + ("".join(f"Route: {line}\n" for line in d["selection"]) if isinstance(d["selection"], list) else "")
                     + ("" if args.reporting == "brief" else (
                         f"Quota: oksoko quota history {outcome.task.task_id}\n"
                         f"Selection: {redact_secrets(routing_reason)}\n"
@@ -2584,6 +2615,13 @@ def _print_auth_profiles(data: dict[str, Any]) -> None:
 def _print_route_explanation(data: dict[str, Any]) -> None:
     print(f"Routing policy {data['effective_policy']} ({data['mode']}, {data['effective_scope']})")
     print(data["reason"])
+    if data["selected_provider"]:
+        from oksoko.smart_routing import selection_line
+
+        samples = data.get("verified_work_items")
+        reason = f"{samples} verified work items" if samples else "quota and eligibility"
+        print(selection_line(data["effective_policy"], data["selected_provider"],
+                             data.get("planned_model"), data.get("planned_effort"), reason))
     for candidate in data["candidates"]:
         print(f"  {candidate['provider']} ({candidate['billing_class']}, {candidate['quota_pool']}): "
               f"{candidate['admission_status']} — {candidate['note']}")

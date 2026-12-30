@@ -27,10 +27,10 @@ from oksoko.conversation import (
     _private_directory, _timestamp, recent_context,
 )
 from oksoko.models import (
-    ErrorKind, Mode, ProjectRecord, RoutingPolicy, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
+    ErrorKind, Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
 )
 from oksoko.outcomes import OutcomeEvidence
-from oksoko.smart_routing import CandidateEvidence, best_evidence, comparable_evidence
+from oksoko.smart_routing import CandidateEvidence, attribution_label as _attribution_label
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
@@ -205,7 +205,6 @@ _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
     "reported_model, reported_effort, selection_reason"
 )
-_ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
 
 
 def _may_exist(path: Path) -> bool:
@@ -312,12 +311,6 @@ def _attachment(value: Any) -> dict[str, str] | None:
             raise ConversationError(413, "Görsel en fazla 2 MB olabilir.")
         return {"name": name, "media_type": media, "data": base64.b64encode(image).decode("ascii")}
     raise ConversationError(400, "Desteklenen bir metin dosyası veya görsel ekleyin.")
-
-
-def _attribution_label(value: Any) -> str | None:
-    if isinstance(value, str) and _ATTRIBUTION_VALUE.fullmatch(value) and sanitize_persisted_text(value) == value:
-        return value
-    return None
 
 
 def _reported_count(value: Any) -> int | str:
@@ -694,7 +687,7 @@ class WorkService:
                 "workflow_role": role,
                 "attempts": [{key: attempt[key] for key in (
                     "number", "status", "error_kind", "launch_acknowledged", "completion_verified",
-                    "started_at", "finished_at", "elapsed_seconds", "planned", "reported",
+                    "started_at", "finished_at", "elapsed_seconds", "planned", "reported", "selection",
                     "reported_tokens", "account_quota_observations",
                 )} for attempt in row["attempts"]],
             })
@@ -1847,57 +1840,10 @@ class WorkService:
         match = PROFILE_NAME_RE.fullmatch(provider)
         return match[1] if match else provider
 
-    def smart_choices(self, category: str, role: str, providers: list[str]) -> dict[str, CandidateEvidence]:
-        """Only verified, supported choices in the admitted model's quota scope can influence routing."""
-        with self.conversations._database() as connection:
-            rows = [dict(row) for row in connection.execute(
-                """SELECT work_id, task_id, attempt_id, provider, category, role, model, effort, verification,
-                          verifier, duration_seconds, tokens, created_at FROM panel_work_metrics
-                   WHERE category = ? AND role = ? AND verification IS NOT NULL
-                   AND julianday(created_at) >= julianday('now', '-60 days')
-                   AND (reported_model IS NULL OR model IS NULL OR reported_model = model)
-                   AND (reported_effort IS NULL OR effort IS NULL OR reported_effort = effort)
-                   ORDER BY provider, model, effort, attempt_id""", (category, role),
-            )]
-        by_provider: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            by_provider.setdefault(row["provider"], []).append(row)
-        choices = {}
-        for provider in providers:
-            if provider not in by_provider:
-                continue
-            adapter = self.engine.registry.get(provider)
-            profile = self.engine.registry.get_profile(provider)
-            if adapter is None or profile is None:
-                continue
-            fixed = self.engine._resolve_attempt_model(provider)
-            if profile.model not in ("default", adapter.default_model):
-                fixed = fixed or profile.model
-            catalog = {option.id: option for option in adapter.model_catalog()}
-            default = catalog.get(fixed or adapter.default_model)
-            scope = default.quota_scope if default else "default"
-            candidates = []
-            for row in by_provider[provider]:
-                model, effort = row["model"], row["effort"]
-                if fixed and model != fixed:
-                    continue
-                if any(value is not None and _attribution_label(value) is None for value in (model, effort)):
-                    continue
-                option = catalog.get(model or adapter.default_model)
-                if model is not None and (not option or option.quota_scope != scope):
-                    continue
-                if effort is not None and (not option or effort not in option.efforts):
-                    continue
-                candidate = (provider, model, effort)
-                if candidate in candidates or self.engine._model_selection_denials([provider], model, effort, probe=False):
-                    continue
-                if RoutingPolicy.SMART_ROUTING.allows_billing_class(self.engine._provider_billing_class(provider, model)):
-                    candidates.append(candidate)
-            evidence = comparable_evidence(candidates, by_provider[provider], category, role)
-            eligible = [evidence[key] for key in candidates if evidence[key].status == "comparable"]
-            if eligible:
-                choices[provider], _ = best_evidence(eligible)
-        return choices
+    def smart_choices(
+        self, category: str, role: str, providers: list[str], **preferences: str,
+    ) -> dict[str, CandidateEvidence]:
+        return self.engine.smart_choices(category, role, providers, **preferences)
 
     def performance(self, category: str, role: str) -> dict[str, tuple[float, float, int]]:
         evidence = self.outcomes.lookup(category, role, by=("agent", "model"))

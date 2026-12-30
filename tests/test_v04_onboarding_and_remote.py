@@ -158,7 +158,7 @@ class OnboardingTests(PanelHarness):
         self.assertEqual(plan["blockers"], [])
         self.assertEqual(plan["workspace"]["action"], "register")
         self.assertEqual(plan["changes"]["allowed_providers"]["after"], ["fixture"])
-        self.assertEqual(plan["changes"]["routing_policy"], {"before": "MAX_QUOTA", "after": "SUBSCRIPTION_ONLY"})
+        self.assertEqual(plan["changes"]["routing_policy"], {"before": "SMART_ROUTING", "after": "SUBSCRIPTION_ONLY"})
         self.assertEqual(plan["changes"]["native_provider_configs"], "unchanged")
         preview = plan["integration_preview"]
         self.assertTrue(preview["dry_run"])

@@ -130,7 +130,7 @@ from oksoko.models import (
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
 from oksoko.install_evidence import MANAGED_RUN, SOURCE_READ_RECEIPT, InstallEvidence
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
-from oksoko.smart_routing import CandidateEvidence
+from oksoko.smart_routing import CandidateEvidence, attribution_label, best_evidence, comparable_evidence
 from oksoko.outcomes import OutcomeEvidence, outcome_category
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
@@ -358,9 +358,14 @@ class SubtaskSpec:
     idempotent: bool = False
     depends_on: tuple[str, ...] = ()
     subtask_id: str | None = None
-    effort: str | None = None  # None leaves the worker at its provider's default effort.
+    effort: str | None = None
+    default_effort: bool = False
+    model: str | None = None
 
     def __post_init__(self) -> None:
+        if type(self.default_effort) is not bool or (self.default_effort and self.effort is not None):
+            raise ValueError("Invalid worker default effort selection")
+        validate_option_operand(self.model, "model")
         validate_option_operand(self.effort, "effort")
         object.__setattr__(self, "depends_on", normalize_subtask_dependencies(self.depends_on))
 
@@ -377,6 +382,8 @@ class SubtaskSpec:
             "idempotent": self.idempotent,
             **({"depends_on": list(self.depends_on)} if self.depends_on else {}),
             **({"subtask_id": self.subtask_id} if self.subtask_id is not None else {}),
+            **({"model": self.model} if self.model is not None else {}),
+            **({"default_effort": True} if self.default_effort else {}),
             **({"effort": self.effort} if self.effort is not None else {}),
         }
 
@@ -394,7 +401,7 @@ class SubtaskSpec:
             idempotent=bool(data.get("idempotent", False)),
             depends_on=data.get("depends_on", ()),
             subtask_id=data.get("subtask_id"),
-            effort=data.get("effort"),
+            model=data.get("model"), effort=data.get("effort"), default_effort=data.get("default_effort", False),
         )
 
 
@@ -3009,7 +3016,12 @@ class OksokoEngine:
                 excluded_pools.add(self._quota_pools_map().get(source) or (
                     snapshot.effective_quota_pool if snapshot else self.registry.quota_pool_for(source)
                 ))
+        choices = {}
+        if policy == RoutingPolicy.SMART_ROUTING and prompt:
+            choices = self.smart_choices(outcome_category(prompt), Role.DIRECTOR.value, allowed,
+                                         model=model, effort=effort)
         decision = self._route(
+            smart_choices=choices,
             project=project, policy=policy, snapshots=snapshots, initial_selection=not handover, model=model, effort=effort,
             refresh_shared_seats=False, probe_models=probe,
             prompt=prompt, billing_evidence=billing, allowed_providers=allowed, include_excluded_candidates=True,
@@ -3083,6 +3095,10 @@ class OksokoEngine:
             "estimated_comparison": decision.estimated_comparison,
             "candidates": candidates,
         }
+        if decision.selected_provider:
+            selected = decision.selected_provider
+            report["planned_model"], report["planned_effort"] = self._attempt_selection(selected, model, effort, choices)
+            report["verified_work_items"] = choices[selected].fresh_samples if selected in choices else None
         if handover:
             targets = {}
             ranked = sorted(decision.candidates, key=lambda item: item["provider"] != decision.selected_provider)
@@ -3113,6 +3129,62 @@ class OksokoEngine:
                 not self.config.cross_account_failover or source_account is None or account is None
             ):
                 exclusions[name] = ("account_excluded", "Handover requires enabled failover and distinct known accounts")
+
+    def smart_choices(
+        self, category: str, role: str, providers: list[str], *,
+        model: str | None = None, effort: str | None = None,
+    ) -> dict[str, CandidateEvidence]:
+        """Rank supported tuples within each profile's admitted quota scope."""
+        requested_model, requested_effort = model, effort
+        outcomes = OutcomeEvidence.read_only(self.paths.data_dir / "conversations" / "history.db", str)
+        try:
+            rows = outcomes.verified_attempts(category, role)
+        except (OSError, sqlite3.DatabaseError):
+            # A new installation or an older history database has no usable samples.
+            return {}
+        by_provider: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            by_provider.setdefault(row["provider"], []).append(row)
+        choices = {}
+        for provider in providers:
+            if provider not in by_provider:
+                continue
+            adapter = self.registry.get(provider)
+            profile = self.registry.get_profile(provider)
+            if adapter is None or profile is None:
+                continue
+            fixed = self._resolve_attempt_model(provider)
+            if profile.model not in ("default", adapter.default_model):
+                fixed = fixed or profile.model
+            catalog = {option.id: option for option in adapter.model_catalog()}
+            default = catalog.get(requested_model or fixed or adapter.default_model)
+            scope = default.quota_scope if default else "default"
+            candidates = []
+            for row in by_provider[provider]:
+                model, effort = row["model"], row["effort"]
+                if requested_model is not None and requested_model != model:
+                    continue
+                if requested_effort is not None and requested_effort != effort:
+                    continue
+                if fixed and model != fixed:
+                    continue
+                if any(value is not None and attribution_label(value) is None for value in (model, effort)):
+                    continue
+                option = catalog.get(model or adapter.default_model)
+                if model is not None and (not option or option.quota_scope != scope):
+                    continue
+                if effort is not None and (not option or effort not in option.efforts):
+                    continue
+                candidate = (provider, model, effort)
+                if candidate in candidates or self._model_selection_denials([provider], model, effort, probe=False):
+                    continue
+                if RoutingPolicy.SMART_ROUTING.allows_billing_class(self._provider_billing_class(provider, model)):
+                    candidates.append(candidate)
+            evidence = comparable_evidence(candidates, by_provider[provider], category, role)
+            eligible = [evidence[key] for key in candidates if evidence[key].status == "comparable"]
+            if eligible:
+                choices[provider], _ = best_evidence(eligible)
+        return choices
 
     def _quality_performance(
         self, providers: list[str], role: Role, prompt: str, model: str | None, effort: str | None,
@@ -3169,7 +3241,7 @@ class OksokoEngine:
         role: Role = Role.DIRECTOR, prompt: str = "", include_excluded_candidates: bool = False,
         refresh_shared_seats: bool = True, probe_models: bool = True,
         model_denials: dict[str, str] | None = None,
-        exclude_paid: bool = False,
+        exclude_paid: bool = False, smart_choices: dict[str, CandidateEvidence] | None = None,
         **options,
     ) -> RoutingDecision:
         self.refresh_config()
@@ -3256,6 +3328,11 @@ class OksokoEngine:
                     name, acks, evidence=billing_evidence.get(name, BillingEvidence()) if billing_evidence is not None else None,
                 )) is not None
             }
+        if policy == RoutingPolicy.SMART_ROUTING:
+            if smart_choices is None and prompt:
+                smart_choices = self.smart_choices(outcome_category(prompt), role.value, providers,
+                                                   model=model, effort=effort)
+            options["smart_choices"] = smart_choices
         if policy == RoutingPolicy.MAX_QUALITY and options.get("performance") is None and len(providers) > 1:
             options["performance"] = self._quality_performance(providers, role, prompt, model, effort)
         families = self._agent_families_map()
@@ -3629,13 +3706,45 @@ class OksokoEngine:
                 return profile.model
         return model
 
+    @staticmethod
+    def _routing_record(
+        project: ProjectRecord, provider: str, requested_provider: str | None,
+        model: str | None, effort: str | None, choices: dict[str, CandidateEvidence] | None,
+        planned: tuple[str | None, str | None], preferences: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        saved = preferences or {}
+        reasons = []
+        if requested_provider == provider:
+            reasons.append("explicit profile")
+        elif saved.get("agent") == provider:
+            reasons.append("saved profile")
+        else:
+            reasons.append("quota and eligibility")
+        if model is not None:
+            reasons.append("explicit model")
+        if effort is not None:
+            reasons.append("saved effort" if saved.get("effort") == effort else "explicit effort")
+        choice = (choices or {}).get(provider)
+        if choice and choice.candidate[1:] == planned and (model is None or effort is None):
+            reasons.append(f"{choice.fresh_samples} verified work items")
+        elif choices is not None and (model is None or effort is None):
+            reasons.append("no comparable history")
+        if "quota" in saved:
+            reasons.append("saved reserve")
+        if model is None and planned[0] and not choice:
+            reasons.append("configured model")
+        return {"policy": RoutingPolicy(project.routing_policy).value, "reason": ", ".join(reasons)}
+
     def _attempt_selection(
         self, provider: str, model: str | None, effort: str | None,
         choices: dict[str, CandidateEvidence] | None,
     ) -> tuple[str | None, str | None]:
         # Resolve again on failover. Never carry another profile's override across attempts.
-        if model is None and effort is None and choices and provider in choices:
-            _, model, effort = choices[provider].candidate
+        if choices and provider in choices:
+            profile, selected_model, selected_effort = choices[provider].candidate
+            if (profile == provider and model in (None, selected_model) and effort in (None, selected_effort)
+                    and not self._model_selection_denials([provider], selected_model, selected_effort, probe=False)):
+                model, effort = selected_model, selected_effort
         return self._resolve_attempt_model(provider, model), effort
 
     def _model_selection_denials(
@@ -3672,7 +3781,6 @@ class OksokoEngine:
         worktree: WorktreeHandle | None = None,
         cancel_event=None,
         is_canceled_fn=None,
-        report_attribution: bool = False,
         solo_read_worker_only: bool = False,
         stage_evidence: dict[str, Any] | None = None,
         warm_turn: ManagedWarmTurn | None = None,
@@ -3969,7 +4077,7 @@ class OksokoEngine:
             check_opencode_write = worktree is not None and not read_only and isinstance(adapter, OpenCodeAdapter)
             if worktree is not None and (check_readonly or check_opencode_write):
                 before = worktree_contents(worktree)
-            capture_report = report_attribution and isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
+            capture_report = isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
             # Runtime quota history is advisory telemetry. Probe and persistence failures
             # must never gate or fail the actual adapter call.
             def runtime_quota_probe():
@@ -4918,13 +5026,14 @@ class OksokoEngine:
             worker_execution_spec["effort"] = spec.effort
         if _council_base_commit is not None:
             worker_execution_spec["base_commit"] = _council_base_commit
-        model, effort = None, spec.effort
-        work_model = None
-        if parent_task_id is not None and self.paths.is_conversation_workspace(project_root):
+        work_model = spec.model
+        if work_model is None and parent_task_id is not None and self.paths.is_conversation_workspace(project_root):
             work_model = (parent.execution_spec or {}).get("model")
-            model = work_model
-            if model is not None:
-                worker_execution_spec["model"] = model
+        if work_model is not None:
+            worker_execution_spec["model"] = work_model
+        if spec.default_effort:
+            worker_execution_spec["default_effort"] = True
+        model, effort = work_model, spec.effort
         if _council_selection is not None:
             model, effort = _council_selection.model, _council_selection.effort
             worker_execution_spec.update(model=model, effort=effort)
@@ -5001,6 +5110,14 @@ class OksokoEngine:
         if self.registry.is_native_agy(spec.provider) and agy_slash_prompt:
             raise WorkerUnavailable("Antigravity read-only prompts cannot begin with a slash command")
         pinned = external_job_id is not None or _patch_candidate is not None or _council_stage
+        if spec.default_effort:
+            _worker_choices = {}
+        if (project.routing_policy == RoutingPolicy.SMART_ROUTING and _worker_choices is None
+                and not pinned and _council_selection is None):
+            _worker_choices = self.smart_choices(
+                outcome_category(spec.description), Role.WORKER.value, project.allowed_providers,
+                model=model, effort=effort,
+            )
         # Council and comparison stages have a fixed input contract. In particular a memory
         # excerpt can never replace the pinned bytes and receipt required for a source review.
         project_memory = not pinned and not self.paths.is_conversation_workspace(project_root)
@@ -5065,6 +5182,7 @@ class OksokoEngine:
             decision = self._route(
                 project=project, role=Role.WORKER, prompt=spec.description,
                 initial_selection=initial_selection and existing_w is None,
+                smart_choices=_worker_choices,
                 performance=performance if existing_w is None else None,
                 previous_task=existing_w,
                 model=work_model, effort=spec.effort,
@@ -5084,7 +5202,7 @@ class OksokoEngine:
                 decision = self._route(
                     project=project, role=Role.WORKER, prompt=spec.description,
                     initial_selection=initial_selection and existing_w is None,
-                    previous_task=existing_w,
+                    previous_task=existing_w, smart_choices=_worker_choices,
                     model=work_model, effort=spec.effort,
                     allowed_providers=project.allowed_providers,
                     available_adapters=installed,
@@ -5299,6 +5417,11 @@ class OksokoEngine:
                 att_id = self._wait_for_worker_capacity(lambda: self.store.record_attempt_start(
                     task_rec.task_id, worker_session.session_id, current_provider, attempt_num, None,
                     model=req.model, effort=req.effort,
+                    routing=self._routing_record(
+                        project, current_provider, spec.provider, model, effort, _worker_choices,
+                        (req.model, req.effort),
+                        (parent.execution_spec or {}).get("cli_preferences") if parent_task_id else None,
+                    ),
                     worker_quota_pool=self.registry.quota_pool_for(current_provider),
                     max_parallel_workers_per_pool=pool_limit,
                     auth_profile=profile.auth_profile if profile else None,
@@ -5328,7 +5451,6 @@ class OksokoEngine:
                     requested_provider=spec.provider, worktree=worktree_handle, cancel_event=cancel_evt,
                     write_project=project_root if council_write else None,
                     is_canceled_fn=lambda: request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id),
-                    report_attribution=task_rec.parent_task_id is not None or _council_stage,
                     stage_evidence=_council_evidence,
                     warm_turn=_warm_turn,
                     opencode_selection=opencode_selection,
@@ -5669,7 +5791,7 @@ class OksokoEngine:
                         def route(excluded: set[str]) -> RoutingDecision:
                             options = dict(
                                 project=project, role=Role.WORKER, prompt=spec.description,
-                                model=work_model, effort=spec.effort,
+                                model=work_model, effort=spec.effort, smart_choices=_worker_choices,
                                 previous_task=task_rec, quota_failover_from=current_provider if quota_denied else None,
                                 allowed_providers=project.allowed_providers, available_adapters=installed,
                                 active_loads=self.store.count_active_tasks_by_provider(), priority=priority,
@@ -6262,7 +6384,8 @@ class OksokoEngine:
         decision = candidates(Role.DIRECTOR, director_scope, source.description, model=model, effort=effort)
         workers = []
         for sub in subtasks:
-            worker = candidates(Role.WORKER, sub.permission_scope, sub.description, sub.provider, effort=sub.effort)
+            worker = candidates(Role.WORKER, sub.permission_scope, sub.description, sub.provider,
+                                model=sub.model, effort=sub.effort)
             workers.append({
                 "requested_provider": sub.provider, "scope": sub.permission_scope.value,
                 "mandatory": sub.mandatory, "selected_provider": worker.selected_provider,
@@ -6585,7 +6708,7 @@ class OksokoEngine:
                 self._verify_adapter_eligible(
                     sub.provider, Role.WORKER, sub.permission_scope, cwd=target_cwd, project_root=project_root
                 )
-                self._require_routing_policy(project, sub.provider)
+                self._require_routing_policy(project, sub.provider, sub.model)
 
         agy_slash_prompt = (
             bool(self.registry.native_agy_names()) and director_scope != PermissionScope.WORKSPACE_WRITE
@@ -6609,6 +6732,11 @@ class OksokoEngine:
         director_req_caps = self._required_capabilities_for(Role.DIRECTOR, director_scope)
         loads = self.store.count_active_tasks_by_provider()
 
+        if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
+            _director_choices = self.smart_choices(
+                outcome_category(clean_prompt), Role.DIRECTOR.value, project.allowed_providers,
+                model=model, effort=effort,
+            )
         routing_decision: RoutingDecision | None = None
         if director_provider is not None:
             if (self.registry.explicit_dispatch_only(director_provider)
@@ -6644,6 +6772,7 @@ class OksokoEngine:
                 saved_agent=defaults.get("agent"),
                 project=project, prompt=clean_prompt,
                 initial_selection=existing_task is None,
+                smart_choices=_director_choices,
                 performance=director_performance if existing_task is None else None,
                 previous_task=existing_task,
                 snapshots=snapshots,
@@ -6840,7 +6969,7 @@ class OksokoEngine:
                 alt = self._route(
                     project=project, prompt=clean_prompt,
                     previous_task=existing_task,
-                    previous_providers={current_provider},
+                    previous_providers={current_provider}, smart_choices=_director_choices,
                     quota_failover_from=current_provider if proactive.quota_limited else None,
                     model=model,
                     effort=effort,
@@ -7115,6 +7244,10 @@ class OksokoEngine:
                     None,
                     model=req.model,
                     effort=req.effort,
+                    routing=self._routing_record(
+                        project, current_provider, director_provider, model, effort, _director_choices,
+                        (req.model, req.effort), _cli_preferences,
+                    ),
                     auth_profile=profile.auth_profile if profile else None,
                 )
                 cancel_evt = self._cancel_events.setdefault(task_rec.task_id, threading.Event())
@@ -7156,7 +7289,6 @@ class OksokoEngine:
                     write_project=target_cwd if director_scope == PermissionScope.WORKSPACE_WRITE else None,
                     requested_provider=director_provider, worktree=director_worktree, cancel_event=cancel_evt,
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
-                    report_attribution=mode == Mode.TEAM or conversation_work,
                     opencode_selection=opencode_selection,
                     launch_guard=_launch_guard,
                     solo_read_worker_only=(
@@ -7456,7 +7588,7 @@ class OksokoEngine:
                         next_dec = self._route(
                             project=project, prompt=clean_prompt,
                             previous_task=task_rec,
-                            previous_providers={chosen},
+                            previous_providers={chosen}, smart_choices=_director_choices,
                             quota_failover_from=current_provider if quota_denied else None,
                             model=model,
                             effort=effort,
@@ -8101,14 +8233,14 @@ class OksokoEngine:
                                 sub.provider, Role.WORKER, sub.permission_scope,
                                 cwd=expected_cwd, project_root=project_root,
                             )
-                            self._require_routing_policy(project, sub.provider)
+                            self._require_routing_policy(project, sub.provider, sub.model)
                         except PolicyViolationError:
                             workers_admissible = False
                             break
                         confirmed_known = False
                         continue
                     w_dec = self._route(
-                        project=project, role=Role.WORKER, prompt=sub.description, effort=sub.effort,
+                        project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
                         allowed_providers=[sub.provider],
                         available_adapters={sub.provider} if sub.provider in installed else set(),
                         explicit_provider=True,
@@ -8121,7 +8253,7 @@ class OksokoEngine:
                     )
                 else:
                     w_dec = self._route(
-                        project=project, role=Role.WORKER, prompt=sub.description, effort=sub.effort,
+                        project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
                         previous_task=existing_child,
                         allowed_providers=project.allowed_providers,
                         available_adapters=installed,

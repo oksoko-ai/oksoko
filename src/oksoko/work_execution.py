@@ -40,7 +40,7 @@ from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS, MAX_REPLY_CHARS, REDACTION_PREFIX, redact_secrets, sanitize_persisted_text,
 )
 from oksoko.store import StoreError
-from oksoko.smart_routing import CandidateEvidence
+from oksoko.smart_routing import CandidateEvidence, selection_line
 from oksoko.verification import ResultValidationReport, is_empty_answer, validate_work_result
 from oksoko.work_folders import FolderError
 
@@ -766,6 +766,8 @@ class WorkExecution:
         path = self._workspace("plan", allowed)
         decision = self.engine._route(
             project=self.owner, role=role, **self.preferences,
+            smart_choices=(self.service.smart_choices(self.category, role.value, allowed, **self.preferences)
+                           if (self.owner or self.engine.config).routing_policy == RoutingPolicy.SMART_ROUTING else None),
             initial_selection=True,
             allowed_providers=allowed,
             available_adapters=self.engine._installed_adapter_names(allowed, cwd=path, project_root=path),
@@ -870,20 +872,17 @@ class WorkExecution:
                     raise IncompleteStage(translate("tr", "error.human_review"), status="needs_review")
         if task is None or task.status != TaskStatus.SUCCEEDED:
             self.service.save_stage(self.job_id, f"{name}:frame", {"complete": True})
-        smart = project.routing_policy == RoutingPolicy.SMART_ROUTING and not self.preferences
+        smart = project.routing_policy == RoutingPolicy.SMART_ROUTING
         choices = {}
         if smart:
-            choices["director"] = self.service.smart_choices(self.category, "director", providers)
+            choices["director"] = self.service.smart_choices(self.category, "director", providers, **self.preferences)
             if workers:
-                choices["worker"] = self.service.smart_choices(self.category, "worker", providers)
+                choices["worker"] = self.service.smart_choices(self.category, "worker", providers, **self.preferences)
 
         def performance(role: str) -> dict[str, tuple[float, float, int]] | None:
-            if self.preferences:
+            if self.preferences or not rank or project.routing_policy != RoutingPolicy.MAX_QUALITY:
                 return None
-            if smart:
-                return {provider: (item.pass_rate, item.mean_latency_ms / 1000, item.fresh_samples)
-                        for provider, item in choices[role].items()}
-            return self.service.performance(self.category, role) if rank else None
+            return self.service.performance(self.category, role)
 
         director_rank = performance("director")
         worker_rank = performance("worker") if workers else None
@@ -948,18 +947,11 @@ class WorkExecution:
         if self.service.stopping(self.job_id) or outcome.task.status == TaskStatus.CANCELED:
             self.service.progress(self.job_id, name, "canceled", provider=outcome.director_provider)
             raise WorkCanceled
-        self._metrics(name, outcome, before, choices)
+        entries = self._metrics(name, outcome, before, choices, project.routing_policy)
         selection = None
-        if self.preferences:
-            selection = "Model and effort follow the explicit request and provider defaults."
-        elif smart and (rank or name in ("author", "candidate-a")):
-            choice = choices["director"].get(outcome.director_provider)
-            selection = self._selection_reason(choice)
-        elif rank:
-            selected = outcome.routing_decision
-            selection = "Ajan, geçerli kota ve izin kurallarına göre seçildi."
-            if selected and selected.confidence == "measured_performance":
-                selection = "Ajan, kota ve izin koşullarını sağlayan benzer işlerdeki doğrulanmış sonuçlara göre seçildi."
+        if rank or name in ("author", "candidate-a"):
+            selection = next((row["selection_reason"] for row in reversed(entries)
+                              if row["role"] == "director"), None)
         self.service.progress(self.job_id, name, outcome.task.status.value, provider=outcome.director_provider,
                               selection=selection, children=outcome.worker_results)
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
@@ -997,16 +989,13 @@ class WorkExecution:
     @staticmethod
     def _selection_reason(choice: CandidateEvidence | None) -> str:
         if choice is None:
-            return ("Insufficient comparable evidence. Using provider defaults until a supported choice has "
-                    "at least 3 verified work items in the last 60 days.")
-        _, model, effort = choice.candidate
-        return (f"Selected model {model or 'provider default'} and effort {effort or 'provider default'} "
-                f"from {choice.fresh_samples} verified work items ({choice.pass_rate:.0%} passed).")
+            return "Insufficient comparable history, quota fallback"
+        return f"{choice.fresh_samples} verified work items ({choice.pass_rate:.0%} passed)"
 
     def _metrics(
         self, stage: str, outcome: RunOutcome, before: dict[str, QuotaSnapshot],
-        choices: dict[str, dict[str, CandidateEvidence]] | None = None,
-    ) -> None:
+        choices: dict[str, dict[str, CandidateEvidence]] | None = None, policy: str | None = None,
+    ) -> list[dict[str, Any]]:
         choices = choices or {}
         # Account snapshots are observations around the complete stage, which can include concurrent use.
         tasks = [(outcome.task.task_id, "director", outcome.usage_tokens, outcome.duration_seconds)]
@@ -1041,9 +1030,17 @@ class WorkExecution:
                     if (report.get(key) or "").lower() in {"default", "unknown", "auto"}:
                         report[key] = None
                 choice = choices.get(role, {}).get(provider)
-                reason = self._selection_reason(choice) if role in choices else None
+                reason = self._selection_reason(choice) if role in choices else "Quota and eligibility"
+                if (role == "director" and role not in choices and outcome.routing_decision
+                        and outcome.routing_decision.confidence == "measured_performance"):
+                    reason = "Verified performance"
                 if self.preferences:
-                    reason = "Explicit preference"
+                    requested = "Explicit " + " and ".join(self.preferences)
+                    reason = requested if len(self.preferences) == 2 else f"{requested}, {reason}"
+                reason = selection_line(
+                    policy or self.engine.config.routing_policy, provider, item["model"], item["effort"],
+                    reason, report.get("model"), report.get("reasoning_effort"),
+                )
                 entries.append({
                     "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
                     "selection_reason": reason,
@@ -1056,6 +1053,7 @@ class WorkExecution:
                     "created_at": item["finished_at"],
                 })
         self.service.record_metrics(entries)
+        return entries
 
     def _read_image(self) -> None:
         attachment = self.attachment

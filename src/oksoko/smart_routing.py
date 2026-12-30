@@ -3,17 +3,43 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from statistics import mean
 from sys import float_info
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from oksoko.models import QuotaSnapshot, RoutingDecision, parse_iso
 from oksoko.outcomes import _VERIFIER_PRIORITY
-from oksoko.quota import QuotaRouter
+from oksoko.security import sanitize_persisted_text
+
+if TYPE_CHECKING:
+    from oksoko.quota import QuotaRouter
+
+_ATTRIBUTION_VALUE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/+-]{0,239}")
+
+
+def attribution_label(value: Any) -> str | None:
+    if isinstance(value, str) and _ATTRIBUTION_VALUE.fullmatch(value) and sanitize_persisted_text(value) == value:
+        return value
+    return None
+
+
+def selection_line(policy: str, provider: str, model: str | None, effort: str | None, reason: str,
+                   reported_model: str | None = None, reported_effort: str | None = None) -> str:
+    def value(planned, reported):
+        text = attribution_label(planned) or "provider default"
+        actual = attribution_label(reported)
+        if actual and actual.lower() not in {"unknown", "auto", "default"} and actual != planned:
+            text += f" (reported {actual})"
+        return text
+
+    return (f"{policy} · {attribution_label(provider) or 'unknown'} · model {value(model, reported_model)} · "
+            f"effort {value(effort, reported_effort)} · {reason}")
+
 
 ModelEffort = tuple[str, str | None, str | None]
 
@@ -197,7 +223,12 @@ def select_model_and_effort(
     )
     admitted = {entry["provider"] for entry in quota.candidates if entry["eligible"]}
     preferred = admitted & (quota_options.get("preferred_providers") or set())
-    comparable = {choice for choice in choices if choice[0] in (preferred or admitted)}
+    pool = preferred or admitted
+    fresh = {entry["provider"] for entry in quota.candidates if entry["status"] == "known_fresh"}
+    pool = pool & fresh or pool
+    if not preferred and quota.selected_provider == quota_options.get("saved_agent") and quota.selected_provider:
+        pool = {quota.selected_provider}
+    comparable = {choice for choice in choices if choice[0] in pool}
 
     evidence = comparable_evidence(comparable, outcomes, category, role, min_samples=min_samples,
                                    window_days=window_days, now=ref)

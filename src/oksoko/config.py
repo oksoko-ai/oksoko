@@ -347,7 +347,7 @@ def _parse_registered_plugins(raw: Any) -> dict[str, dict[str, Any]]:
 class GlobalConfig:
     allowed_providers: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDERS))
     provider_priority: list[str] = field(default_factory=lambda: list(DEFAULT_PROVIDERS))
-    routing_policy: str = "MAX_QUOTA"
+    routing_policy: str = "SMART_ROUTING"
     auto_failover: bool = True
     auto_resume_default: bool = False
     allow_paid_api_fallback: bool = False

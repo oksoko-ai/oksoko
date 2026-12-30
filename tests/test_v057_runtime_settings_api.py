@@ -102,7 +102,7 @@ class RuntimeSettingsAndToggleApiTests(LocalStateCase):
         self.assertEqual(payload["max_parallel_workers_per_pool"], 1)
         self.assertEqual(payload["max_retries"], 2)
         self.assertEqual(payload["agy_model"], "default")
-        self.assertEqual(payload["routing_policy"], "MAX_QUOTA")
+        self.assertEqual(payload["routing_policy"], "SMART_ROUTING")
 
     def test_post_runtime_settings_persists_valid_updates_and_updates_memory(self) -> None:
         update = {

@@ -267,6 +267,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "fencing_token": {"type": "integer"},
                 "description": {"type": "string"},
                 "provider": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
                 "permission_scope": {"type": "string", "enum": ["chat_only", "read_only", "workspace_write"]},
                 "idempotency_key": {"type": "string"},
                 "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1},
@@ -840,7 +842,7 @@ class OksokoMCPServer:
             self._verify_connection_owns_session(session_id, proj.project_id)
             spec = SubtaskSpec(
                 description=str(args["description"]),
-                provider=args.get("provider"),
+                provider=args.get("provider"), model=args.get("model"), effort=args.get("effort"),
                 permission_scope=self._requested_scope(args),
                 idempotency_key=args.get("idempotency_key"),
                 timeout_seconds=args.get("timeout_seconds"),

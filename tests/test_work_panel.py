@@ -769,7 +769,7 @@ class WorkPanelTests(unittest.TestCase):
         measured = self.execute(work, work.submit(None, self.data()))
         measured_dir = [item for item in measured["metrics"] if item["stage"] == "team" and item["role"] == "director"]
         self.assertEqual(measured_dir[0]["provider"], two.name)
-        self.assertIn("doğrulanmış", measured["selection"])
+        self.assertIn("3 verified", measured["selection"])
         two.set_quota_snapshot(replace(two.probe_quota(), windows=(QuotaWindow("5h", 0),)))
         exhausted = self.execute(work, work.submit(None, self.data()))
         fallback = [item for item in exhausted["metrics"] if item["stage"] == "team" and item["role"] == "director"]
