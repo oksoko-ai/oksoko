@@ -1,10 +1,12 @@
 """Exercise setup with the string coercion used by native DOM mutation methods."""
 
+import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tests.test_v066_panel_ui import BROWSER, STATIC
 
@@ -18,6 +20,7 @@ class FirstTaskDispatch(unittest.TestCase):
         from oksoko.web import PanelJobs, Submission
 
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"OKSOKO_MANAGED": "", "OKSOKO_MANAGED_ROLE": ""}))
         self.path = root / "project"
         self.path.mkdir()
         self.one = FakeAdapter("one", script=[FakeScriptStep(returncode=1, stderr="429 quota exceeded")])
@@ -27,17 +30,18 @@ class FirstTaskDispatch(unittest.TestCase):
         from oksoko.billing import BillingEvidence
         self.synthetic_billing = BillingEvidence(
             mode="subscription", provenance="synthetic verified account",
-            account="synthetic-account-one", account_evidence="synthetic-account-one-evidence",
+            account="a" * 64, account_evidence="b" * 64,
         )
-        from unittest.mock import patch
         self.enterContext(patch.object(self.registry, "billing_evidence", return_value=self.synthetic_billing))
         self.jobs = object.__new__(PanelJobs)
         self.jobs.engine = self.engine = OksokoEngine(paths=self.paths, registry=self.registry)
         project = self.engine.init_project(self.path, allowed_providers=["one", "two"],
                                            auto_failover=False, auto_resume=True)
-        self.account_binding = self.synthetic_billing.binding(self.registry.get_profile("one"))
+        self.registration = self.engine.registration_binding("one")
+        self.account_binding = self.synthetic_billing.verified_account_binding(self.registry.get_profile("one"))
+        self.assertIsNotNone(self.account_binding)
         self.job = Submission("first", project.project_id, "inspect", "one", first_task=True,
-                              first_account_binding=self.account_binding)
+                              first_registration=self.registration, first_account_binding=self.account_binding)
 
     def test_policy_changes_after_panel_check(self):
         from unittest.mock import patch
@@ -125,6 +129,141 @@ class FirstTaskDispatch(unittest.TestCase):
                                          first_registration=registration, idempotency_key="missing-account")
         self.assertFalse(self.one.calls or self.two.calls)
 
+    def test_profile_only_and_absent_account_evidence_are_ineligible_for_first_task(self):
+        from datetime import datetime, timezone
+        from oksoko.billing import BillingEvidence
+        from oksoko.config import update_global_config
+        from oksoko.core import OksokoEngine, WorkerUnavailable
+        from oksoko.models import Mode, PermissionScope, TaskStatus
+        from oksoko.onboarding import OnboardingService, Verification
+        from oksoko.web import Submission
+        import time
+
+        profile = self.registry.get_profile("one")
+        agy_like = BillingEvidence(
+            mode="unknown",
+            summary="Antigravity reports a positive credit balance; profile acknowledgement required",
+            provenance="agy /usage and /credits",
+            account=None,
+            account_evidence="c" * 64,
+            profile_only=True,
+        )
+        grok_like = BillingEvidence(
+            mode="unknown",
+            summary="Profile acknowledgement required",
+            provenance="Grok Build account probe",
+            account="d" * 64,
+            account_evidence="e" * 64,
+            profile_only=True,
+        )
+        absent_account = BillingEvidence(
+            mode="subscription",
+            summary="No account identity",
+            provenance="codex login status",
+        )
+        self.assertIsNotNone(agy_like.binding(profile))
+        self.assertIsNone(agy_like.verified_account_binding(profile))
+        self.assertIsNotNone(grok_like.binding(profile))
+        self.assertIsNone(grok_like.verified_account_binding(profile))
+        self.assertIsNone(absent_account.verified_account_binding(profile))
+
+        # Even with a valid billing acknowledgement, profile_only must not yield a verified account binding
+        # for first tasks, while normal (non-first) tasks remain usable on the acknowledged profile.
+        ack_binding = agy_like.binding(profile)
+        update_global_config(
+            self.paths,
+            lambda cfg: cfg.__class__(
+                **{
+                    **cfg.__dict__,
+                    "billing_acks": {
+                        "one": {
+                            "binding": ack_binding,
+                            "confirmed_at": datetime.now(timezone.utc).isoformat(),
+                        }
+                    },
+                }
+            ),
+        )
+        onboarding = OnboardingService(self.engine, None)
+        digest = onboarding._profile_digest(profile)
+        onboarding._verified = {
+            "one": Verification(
+                checked_at=time.monotonic(),
+                profile_digest=digest,
+                reason=None,
+                evidence=agy_like,
+                authenticated=True,
+                installed=True,
+            )
+        }
+        self.assertIsNone(onboarding.verified_account_binding("one"))
+        onboarding._verified = {
+            "one": Verification(
+                checked_at=time.monotonic(),
+                profile_digest=digest,
+                reason=None,
+                evidence=grok_like,
+                authenticated=True,
+                installed=True,
+            )
+        }
+        self.assertIsNone(onboarding.verified_account_binding("one"))
+        onboarding._verified = {
+            "one": Verification(
+                checked_at=time.monotonic(),
+                profile_digest=digest,
+                reason=None,
+                evidence=self.synthetic_billing,
+                authenticated=True,
+                installed=True,
+            )
+        }
+        self.assertEqual(onboarding.verified_account_binding("one"), self.account_binding)
+        onboarding._save_verified_cache()
+        reloaded = OnboardingService(self.engine, None)
+        self.assertEqual(reloaded.verified_account_binding("one"), self.account_binding)
+
+        # Launch refuses profile_only even if first_account_binding matches its opaque billing binding.
+        self.registry.billing_evidence.return_value = agy_like
+        with self.assertRaises(WorkerUnavailable):
+            self.engine.run_managed_task(
+                project_path=self.path, director_provider="one", prompt="inspect",
+                mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
+                first_registration=self.registration, first_account_binding=ack_binding,
+                idempotency_key="profile-only-first",
+            )
+        self.assertFalse(self.one.calls)
+
+        # Normal non-first usage on the acknowledged profile_only profile remains intact.
+        self.one.enqueue(self.one._queue.popleft())
+        from oksoko.adapters.fake import FakeScriptStep
+        self.one.enqueue(FakeScriptStep(returncode=0, stdout="ok"))
+        self.one._queue.rotate(1)
+        normal = self.engine.run_managed_task(
+            project_path=self.path, director_provider="one", prompt="normal task",
+            mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
+            idempotency_key="normal-profile-only",
+        )
+        self.assertEqual(normal.task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(len(self.one.calls), 1)
+
+        # Resume refuses a paused first task if account evidence downgrades to profile_only or absent.
+        self.registry.billing_evidence.return_value = self.synthetic_billing
+        self.assertIsNone(self.jobs._dispatch(self.job))
+        self.assertEqual(len(self.one.calls), 2)
+        engine = OksokoEngine(paths=self.paths, registry=self.registry)
+        engine.recover_quota("one", confirmed=True)
+        for ineligible in (agy_like, grok_like, absent_account):
+            self.registry.billing_evidence.return_value = ineligible
+            self.assertEqual(engine.resume_project(self.path, triggered_by_auto=True, force=True), [])
+        self.assertEqual(len(self.one.calls), 2)
+
+        # Queued first tasks missing registration are refused rather than recomputed from live state.
+        missing_reg = Submission("missing-reg", self.job.project_id, "inspect", "one", first_task=True,
+                                 first_account_binding=self.account_binding)
+        self.assertEqual(self.jobs._dispatch(missing_reg), "error.project_policy")
+        self.assertEqual(len(self.one.calls), 2)
+
 
 class FirstTaskPolicy(unittest.TestCase):
     def test_rechecks_policy_only_for_setup(self):
@@ -208,7 +347,7 @@ assert.deepEqual(calls, Array(8).fill("GET"));
 
     def test_client_task_requires_selected_access_without_queue(self):
         self.browser(r"""
-const account = {id:"codex", ready:true, routable:true, account_binding:"b".repeat(64)};
+const account = {id:"codex", ready:true, routable:true, registration:"a".repeat(64), account_binding:"b".repeat(64)};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
 local.set("oksoko.setup.choices", JSON.stringify({purposes:["client"], providerId:"codex", step:"summary"}));
 for (const mode of ["skill_only","multi_project_readonly","multi_project_workflows"]) {
@@ -277,6 +416,18 @@ for (const auto_failover of [false, true]) {
     const key = text => text.match(/--idempotency-key (\S+)/)[1];
     assert.notEqual(key(replaced.querySelector("textarea").value), key(draft.value));
     replaced.close();
+    account.registration = "a".repeat(64);
+    account.account_binding = "c".repeat(64);
+    const newAccount = showSetup(context, setup, true);
+    await flush();
+    assert.notEqual(key(newAccount.querySelector("textarea").value), key(draft.value));
+    assert.match(newAccount.querySelector("textarea").value, /--first-account-binding c{64} /);
+    newAccount.close();
+    account.account_binding = "b".repeat(64);
+    const reconnected = showSetup(context, setup, true);
+    await flush();
+    assert.equal(key(reconnected.querySelector("textarea").value), key(draft.value));
+    reconnected.close();
     assert.doesNotMatch(draft.value, /work_submit|work submit|workspace_write/);
   }
   dialog.close();
@@ -285,7 +436,7 @@ for (const auto_failover of [false, true]) {
 
     def test_stale_project_and_client_are_not_substituted(self):
         self.browser(r"""
-const account = {id:"one", ready:true, routable:true};
+const account = {id:"one", ready:true, routable:true, registration:"a".repeat(64), account_binding:"b".repeat(64)};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
 local.set("oksoko.setup.choices", JSON.stringify({purposes:["client","panel"], providerId:"one",
   projectId:"removed", step:"summary"}));
@@ -303,6 +454,40 @@ change(dialog.querySelector("select"), "p");
 await flush();
 assert.match(dialog.textContent, /Run first read-only task/);
 assert.equal(!!dialog.querySelector("textarea"), false);
+""")
+
+    def test_setup_shows_localized_next_action_when_verified_account_binding_missing(self):
+        self.browser(r"""
+const account = {id:"agy", kind:"agy", ready:true, routable:true, registration:"a".repeat(64), account_binding:null};
+const setup = {steps:{system:true, workspace:true}, providers:[account]};
+const posts = [];
+globalThis.fetch = async (path, options) => {
+  if (options?.method === "POST") posts.push(path);
+  if (path === "/api/projects") return json({projects:[{id:"p", name:"P", writable:true, providers:["agy"]}]});
+  if (path === "/api/agents/status?project_id=p") return json({agents:[account]});
+  assert.fail(path);
+};
+for (const [lang, expected] of [
+  ["en", /verified account identity for a pinned first task/],
+  ["tr", /sabitlenmiş ilk görev için doğrulanmış bir hesap kimliği yok/],
+]) {
+  applyPreferences({lang});
+  for (const purposes of [["client"], ["panel"], ["client", "panel"]]) {
+    local.clear();
+    local.set("oksoko.setup.choices", JSON.stringify({purposes, providerId:"agy", projectId:"p", step:"summary"}));
+    local.set("oksoko.connection", JSON.stringify({profile:"claude", mode:"multi_project_workflows"}));
+    const dialog = showSetup(context, setup, true);
+    await flush();
+    clean(dialog);
+    assert.match(dialog.textContent, expected);
+    assert.doesNotMatch(dialog.textContent, /Run first read-only task|İlk salt okunur görevi çalıştır/);
+    assert.equal(!!dialog.querySelector("textarea"), false);
+    assert.ok(dialog.querySelectorAll("a").some(a => a.href.startsWith("#/agents")));
+    assert.ok(dialog.querySelectorAll("a").some(a => a.href === "#/projects"));
+    dialog.close();
+  }
+}
+assert.deepEqual(posts, []);
 """)
 
     def test_explicit_profile_protection_preview_and_rollback(self):

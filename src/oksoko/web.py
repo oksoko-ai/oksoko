@@ -711,11 +711,13 @@ class PanelJobs:
             raise RequestError(409, "error.project_policy")
         if first_task:
             registration = self.engine.registration_binding(provider)
-            if not isinstance(registration, str) or not registration or (first_registration is not None and first_registration != registration):
+            if (not isinstance(first_registration, str) or not re.fullmatch(r"[0-9a-f]{64}", first_registration)
+                    or not isinstance(registration, str) or not re.fullmatch(r"[0-9a-f]{64}", registration)
+                    or first_registration != registration):
                 raise RequestError(409, "error.project_policy")
             if not isinstance(first_account_binding, str) or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding):
                 raise RequestError(409, "error.project_policy")
-            job = replace(job, first_registration=registration, first_account_binding=first_account_binding)
+            job = replace(job, first_registration=first_registration, first_account_binding=first_account_binding)
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
@@ -792,6 +794,13 @@ class PanelJobs:
                     allow_paid_api_fallback=False,
                 )
                 return None
+            if job.first_task and (
+                not isinstance(job.first_registration, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", job.first_registration)
+                or not isinstance(job.first_account_binding, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", job.first_account_binding)
+            ):
+                return "error.project_policy"
             self.engine.run_managed_task(
                 project_path=Path(project.canonical_path), prompt=job.prompt,
                 expected_project_id=job.project_id,
@@ -799,9 +808,8 @@ class PanelJobs:
                 model=job.model, effort=job.effort, priority=job.priority,
                 mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
                 timeout_seconds=ATTEMPT_TIMEOUT, idempotency_key=job.key,
-                **({"first_registration": job.first_registration or self.engine.registration_binding(job.provider)}
-                   if job.first_task else {}),
-                **({"first_account_binding": job.first_account_binding} if job.first_task else {}),
+                **({"first_registration": job.first_registration,
+                    "first_account_binding": job.first_account_binding} if job.first_task else {}),
                 allow_paid_api_fallback=False,
             )
         except LeaseConflictError:
@@ -2234,7 +2242,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                           "telemetry_exception": telemetry_exception} if quota else None,
                 "blockers": blockers, "next_action": action, "routable": routable,
                 **({"registration": binding_value} if project and routable
-                   and isinstance((binding_value := engine.registration_binding(name)), str) else {}),
+                   and isinstance((binding_value := engine.registration_binding(name)), str)
+                   and re.fullmatch(r"[0-9a-f]{64}", binding_value) else {}),
                 "explicit_only": bool(candidate.get("explicit_only")),
                 **({"chat_only_note": translate(lang, "agent.grok_chat_only")} if card["kind"] == "grok" else {}),
                 "can_acknowledge_billing": binding is not None, "billing_binding": binding,
@@ -2395,6 +2404,13 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         options["priority"] = TaskPriority(data.get("priority", TaskPriority.NORMAL.value))
         options["directory_identity"] = directory_identity
         if first_task:
+            if not provider:
+                raise RequestError(409, "error.project_policy")
+            verified_account = self.server.onboarding.verified_account_binding(provider)
+            if (not isinstance(verified_account, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", verified_account)
+                    or account_binding != verified_account):
+                raise RequestError(409, "error.project_policy")
             options["first_task"] = True
             if registration is not None:
                 options["first_registration"] = registration

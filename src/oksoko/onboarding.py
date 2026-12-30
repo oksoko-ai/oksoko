@@ -505,13 +505,15 @@ class OnboardingService:
     def verified_account_binding(self, name: str) -> str | None:
         """Return an opaque account pin from existing verified evidence, without probing again."""
         profile = self.engine.registry.get_profile(name)
-        check = self._verified.get(name)
-        if (profile is None or profile.agent not in SIGN_IN or check is None or check.reason is not None
-                or check.authenticated is not True or check.evidence is None
-                or check.profile_digest != self._profile_digest(profile) or check.evidence.transient
-                or not (check.evidence.account or check.evidence.profile_only)):
+        verified = self._verified if isinstance(self._verified, dict) else {}
+        check = verified.get(name)
+        if (profile is None or not isinstance(check, Verification) or check.reason is not None
+                or check.authenticated is not True or check.evidence is None):
             return None
-        return check.evidence.binding(profile)
+        acks = load_global_config(self.engine.paths).billing_acks
+        if self._verification_reason(name, profile, check, acks) is not None:
+            return None
+        return check.evidence.verified_account_binding(profile)
 
     def routing_evidence(self, names: list[str], acks: dict[str, dict[str, str]]) -> dict[str, BillingEvidence]:
         verified = self._verified

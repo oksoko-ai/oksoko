@@ -2140,9 +2140,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if args.first_account_binding is not None and not args.first_task:
                 raise ValueError("--first-account-binding requires --first-task")
             if args.first_task:
-                if not args.agent or not args.idempotency_key or not args.first_account_binding:
-                    raise ValueError("--first-task requires --agent, --idempotency-key, and --first-account-binding")
-                run_defaults["first_registration"] = args.first_registration or eng.registration_binding(args.agent)
+                if (not args.agent or not args.idempotency_key
+                        or not args.first_registration or not args.first_account_binding):
+                    raise ValueError(
+                        "--first-task requires --agent, --idempotency-key, "
+                        "--first-registration, and --first-account-binding"
+                    )
+                run_defaults["first_registration"] = args.first_registration
                 run_defaults["first_account_binding"] = args.first_account_binding
             args.scope = args.scope or "read_only"
             worker_effort = args.effort if args.delegate_effort is None else args.delegate_effort

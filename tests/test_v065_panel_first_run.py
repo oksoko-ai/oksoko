@@ -300,7 +300,9 @@ const setup = {ready: true, steps: {system: true, workspace: true}, providers: [
 const posts = [];
 globalThis.fetch = async (path, options) => {
   if (path === "/api/projects") return json({projects: [{id: "p", name: "P", providers: ["codex"], writable: true}]});
-  if (path === "/api/agents/status?project_id=p") return json({agents: [{...account, routable: true}]});
+  if (path === "/api/agents/status?project_id=p") return json({agents: [
+    {...account, routable: true, registration: "a".repeat(64), account_binding: "b".repeat(64)},
+  ]});
   assert.equal(path, "/api/jobs");
   posts.push(JSON.parse(options.body));
   return json({id: "r", status: "queued"});
@@ -319,6 +321,8 @@ assert.equal(posts.length, 1);
 assert.equal(posts[0].scope, "read_only");
 assert.equal(posts[0].provider, "codex");
 assert.equal(posts[0].first_task, true);
+assert.equal(posts[0].first_registration, "a".repeat(64));
+assert.equal(posts[0].first_account_binding, "b".repeat(64));
 assert.equal(location.hash, "#/jobs?project=p&type=task&id=r");
 """)
 

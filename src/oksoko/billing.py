@@ -63,6 +63,14 @@ class BillingEvidence:
                   self.mode, self.provenance, self.account, self.account_evidence)
         return _digest(values)
 
+    def verified_account_binding(self, profile: AgentProfile | None) -> str | None:
+        if (self.profile_only or self.transient
+                or not isinstance(self.account, str) or not self.account
+                or not isinstance(self.account_evidence, str) or not self.account_evidence
+                or profile is None):
+            return None
+        return self.binding(profile)
+
 
 def _digest(values: tuple[Any, ...]) -> str:
     return hashlib.sha256(json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()

@@ -185,19 +185,56 @@ class PanelIntegrationTests(fixture.LocalStateCase):
         self.server = self.run_server(PanelServer, remote_origin=fixture.REMOTE)
 
     def test_setup_job_requires_safe_project_and_selected_account(self):
+        import time
+        from oksoko.billing import BillingEvidence
+        from oksoko.onboarding import Verification
+
         project = self.engine.init_project(self.home, allowed_providers=["fixture", "second"])
+        profile = self.engine.registry.get_profile("fixture")
+        digest = self.server.onboarding._profile_digest(profile)
+        profile_only_evidence = BillingEvidence(
+            mode="unknown", provenance="agy /usage and /credits",
+            account_evidence="c" * 64, profile_only=True,
+        )
+        verified_evidence = BillingEvidence(
+            mode="subscription", provenance="verified test account",
+            account="a" * 64, account_evidence="b" * 64,
+        )
+        registration = self.engine.registration_binding("fixture")
+        account_binding = verified_evidence.verified_account_binding(profile)
+        self.assertIsNotNone(account_binding)
         body = {"project_id": project.project_id, "prompt": "First task", "scope": "read_only",
-                "provider": "fixture", "first_task": True}
+                "provider": "fixture", "first_task": True,
+                "first_registration": registration, "first_account_binding": account_binding}
         with patch.object(self.engine, "run_managed_task") as run:
             self.request("POST", "/api/jobs", 409, data=body)
             self.request("POST", "/api/jobs", 400, data={**body, "first_task": "true"})
             self.engine.store.update_project_settings(project.project_id, auto_failover=False)
+            self.server.onboarding._verified = {
+                "fixture": Verification(
+                    checked_at=time.monotonic(), profile_digest=digest, reason=None,
+                    evidence=profile_only_evidence, authenticated=True, installed=True,
+                )
+            }
+            self.request("POST", "/api/jobs", 409, data={
+                **body, "first_account_binding": profile_only_evidence.binding(profile),
+            })
+            self.server.onboarding._verified = {
+                "fixture": Verification(
+                    checked_at=time.monotonic(), profile_digest=digest, reason=None,
+                    evidence=verified_evidence, authenticated=True, installed=True,
+                )
+            }
             self.request("POST", "/api/jobs", 409, data={**body, "scope": "workspace_write"})
             self.request("POST", "/api/jobs", 409, data={k: v for k, v in body.items() if k != "provider"})
+            self.request("POST", "/api/jobs", 409, data={k: v for k, v in body.items() if k != "first_registration"})
+            self.request("POST", "/api/jobs", 409, data={k: v for k, v in body.items() if k != "first_account_binding"})
             run.assert_not_called()
             self.request("POST", "/api/jobs", 202, data=body)
             self.wait_for(lambda: run.called)
             self.assertEqual(run.call_args.kwargs["director_provider"], "fixture")
+            self.assertEqual(run.call_args.kwargs["first_registration"], registration)
+            self.assertEqual(run.call_args.kwargs["first_account_binding"], account_binding)
 
     def test_alias_in_same_client_blocks_rollback(self):
         body = {"profile": "claude", "mode": "multi_project_workflows"}

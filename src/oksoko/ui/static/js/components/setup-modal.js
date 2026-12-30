@@ -38,6 +38,10 @@ const copy = {
   real: ["Use a real account", "Gerçek hesap kullan"],
   offline: ["Stay offline", "Çevrimdışı kal"],
   unavailable: ["This account cannot run tasks in this project. Check project routing or quota.", "Bu hesap bu projede görev çalıştıramıyor. Proje yönlendirmesini veya kotayı kontrol edin."],
+  accountUnverified: [
+    "This profile does not have a verified account identity for a pinned first task. Verify an account in Agents or start a normal task from the project page.",
+    "Bu profilde sabitlenmiş ilk görev için doğrulanmış bir hesap kimliği yok. Ajanlar sayfasında bir hesabı doğrulayın veya proje sayfasından normal bir görev başlatın.",
+  ],
   skillHint: ["Choose a client profile and preview Skill only, monitoring or task access. No project is required. Applying changes needs confirmation.",
     "Bir istemci profili seçip yalnızca beceri, izleme veya görev erişimini önizleyin. Proje gerekmez. Değişiklikler onayla uygulanır."],
   account: ["Task account", "Görev hesabı"],
@@ -344,6 +348,16 @@ export function showSetup(ctx, initial, reopen = false) {
           action.replaceChildren(message("failover"));
           return;
         }
+        const validPin = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+        if (!validPin(agent.registration) || !validPin(agent.account_binding)) {
+          action.replaceChildren(
+            message("accountUnverified"),
+            h("div", {class: "row"},
+              h("a", {class: "button", href: agentLink(providerId), onclick: dismiss}, t("openAgents")),
+              h("a", {class: "button", href: "#/projects", onclick: dismiss}, t("projects"))),
+          );
+          return;
+        }
         if (selected.has("client")) {
           const client = h("div", {class: "stack"});
           action.replaceChildren(message("clientReady"), h("strong", null, agentLabel(agent)), client);
@@ -409,12 +423,16 @@ export function showSetup(ctx, initial, reopen = false) {
         target.append(message("monitor"));
         return;
       }
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(account)) return;
-      if (registration !== undefined && !/^[a-f0-9]{64}$/.test(registration)) return;
-      if (!/^[a-f0-9]{64}$/.test(accountBinding || "")) return;
-      const binding = registration ? " --first-registration " + registration : "";
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(account)
+          || !/^[a-f0-9]{64}$/.test(registration || "")
+          || !/^[a-f0-9]{64}$/.test(accountBinding || "")) {
+        target.append(message("accountUnverified"),
+          h("a", {class: "button", href: agentLink(providerId), onclick: dismiss}, t("openAgents")));
+        return;
+      }
+      const binding = " --first-registration " + registration;
       const accountPin = " --first-account-binding " + accountBinding;
-      const storageKey = "oksoko.firstTask." + JSON.stringify([project.id, account, registration, message("example")]);
+      const storageKey = "oksoko.firstTask." + JSON.stringify([project.id, account, registration, accountBinding, message("example")]);
       let key = localStorage.getItem(storageKey);
       if (!/^first-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key)) {
         key = "first-" + crypto.randomUUID();

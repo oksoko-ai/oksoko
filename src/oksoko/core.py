@@ -2786,6 +2786,22 @@ class OksokoEngine:
         if expected == REGISTRATION_UNKNOWN or self.registration_binding(provider) != expected:
             raise WorkerUnavailable(_REGISTRATION_CHANGED)
 
+    def _verified_account_binding(self, provider: str, discovery: AdapterDiscovery) -> str | None:
+        if (discovery.installed is not True or discovery.authenticated is not True
+                or not discovery.healthy or discovery.project_context_blocked):
+            return None
+        return discovery.billing.verified_account_binding(self.registry.get_profile(provider))
+
+    def _require_first_account_binding(
+        self, provider: str, expected: str | None, *, cwd: Path, project_root: Path,
+    ) -> None:
+        if not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise PolicyViolationError("First tasks require a verified account binding")
+        discovery = self._discover_billing(provider, cwd=cwd, project_root=project_root)
+        current = self._verified_account_binding(provider, discovery)
+        if not isinstance(current, str) or current != expected:
+            raise WorkerUnavailable(_REGISTRATION_CHANGED)
+
     @staticmethod
     def _require_guard(guard: Callable[[], str | None] | None) -> None:
         if guard is not None and (reason := guard()):
@@ -4136,7 +4152,7 @@ class OksokoEngine:
                 discovery = self._discover_billing(
                     provider, cwd=req.working_dir, project_root=Path(project.canonical_path),
                 )
-                current = discovery.billing.binding(self.registry.get_profile(provider))
+                current = self._verified_account_binding(provider, discovery)
                 if not isinstance(current, str) or current != expected_account_binding:
                     return _REGISTRATION_CHANGED
             if launch_guard is not None and (reason := launch_guard()):
@@ -6647,7 +6663,7 @@ class OksokoEngine:
         if source is None:
             raise StoreError("Task not found in the requested project")
         spec = source.execution_spec
-        if spec and ("first_provider" in spec or "first_registration" in spec):
+        if spec and ("first_provider" in spec or "first_registration" in spec or "first_account_binding" in spec):
             raise PolicyViolationError("Start a new setup task to confirm the account again")
         recipe = team_recipe(spec)
         if source.role != Role.DIRECTOR or spec is None or recipe is None:
@@ -6864,15 +6880,15 @@ class OksokoEngine:
         resolved_mode, clean_prompt = parse_mode_prefix(
             prompt, explicit_mode=mode, has_subtasks=bool(subtasks)
         )
-        if first_registration is not None:
+        if first_registration is not None or first_account_binding is not None:
             if (not director_provider or director_provider not in project.allowed_providers
                     or resolved_mode != Mode.SOLO or permission_scope != PermissionScope.READ_ONLY
-                    or subtasks or not idempotency_key):
+                    or subtasks or not idempotency_key or first_registration is None):
                 raise PolicyViolationError("First tasks require one allowed read-only SOLO provider and a key")
             self._require_registration(director_provider, first_registration)
-            if (not isinstance(first_account_binding, str)
-                    or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding)):
-                raise PolicyViolationError("First tasks require a verified account binding")
+            self._require_first_account_binding(
+                director_provider, first_account_binding, cwd=target_cwd, project_root=project_root,
+            )
             # Keep discovery, quota probes and routing within the selected account.
             project = replace(project, allowed_providers=[director_provider], auto_failover=False)
         permission_scope = self._session_scope(resolved_mode, permission_scope)
@@ -7106,7 +7122,7 @@ class OksokoEngine:
                 )
                 # Another submission can claim the key after the initial lookup.
                 if not created and any((task.execution_spec or {}).get(key) != execution_spec.get(key)
-                                       for key in ("first_provider", "first_registration")):
+                                       for key in ("first_provider", "first_registration", "first_account_binding")):
                     raise PolicyViolationError("Idempotency key is bound to a different account restriction")
                 if shared_read and not created and task.status not in _CACHED_TASK_STATES:
                     raise LeaseConflictError("An existing task requires an exclusive director session")
@@ -8578,7 +8594,7 @@ class OksokoEngine:
             first_registration = spec.get("first_registration")
             first_account_binding = spec.get("first_account_binding")
             resume_providers = project.allowed_providers
-            if "first_provider" in spec or "first_registration" in spec:
+            if "first_provider" in spec or "first_registration" in spec or "first_account_binding" in spec:
                 pinned = spec.get("first_provider")
                 if (not pinned or pinned not in project.allowed_providers
                         or pinned != task.assigned_provider or pinned != task.director_provider
@@ -8588,6 +8604,9 @@ class OksokoEngine:
                         or not isinstance(first_account_binding, str)
                         or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding)
                         or self.registration_binding(pinned) != first_registration):
+                    continue
+                discovery = self._discover_billing(pinned, cwd=expected_cwd, project_root=project_root)
+                if self._verified_account_binding(pinned, discovery) != first_account_binding:
                     continue
                 target_preference = pinned
                 resume_providers = [pinned]
