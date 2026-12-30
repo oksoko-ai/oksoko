@@ -56,8 +56,14 @@ _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     r"|(?:\b(?:etc\.?|and\s+so\s+on|ve\s+benzeri|vb\.?|ve\s+daha\s+fazlası))\s*$",
     re.IGNORECASE,
 )
+# A tool or agent can report the failure of the current read. Only treat
+# ambiguous verbs as descriptions when their subject identifies source code.
+_SOURCE_ERROR_VERB = (
+    r"\b(?:[\w-]+\.\w+:\d+(?::\d+)?`?|handler|parser|function|method|code)"
+    r"[ \t]+(?:logs?|raises?|returns?|reports?)"
+)
 _ERROR_DESCRIPTION = re.compile(
-    r"\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses|logs?|raises?|returns?|reports?)"
+    rf"(?:\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses)|{_SOURCE_ERROR_VERB})"
     r"[ \t]+(?:an? |the )?(?:permission|access) denied[ \t]+(?:errors?|messages?|exceptions?|strings?)\b",
     re.IGNORECASE,
 )
@@ -66,9 +72,10 @@ _QUOTED_TEXT = re.compile(
 )
 _DENIAL_DESCRIPTION_BEFORE = re.compile(
     r"\b(?:error string|literal|matches|swallows|catches|handles|explains|recognizes|"
-    r"displays|prints|logs|contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
+    r"displays|prints|contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
     re.IGNORECASE,
 )
+_SOURCE_ERROR_BEFORE = re.compile(_SOURCE_ERROR_VERB + r"[ \t]+$", re.IGNORECASE)
 _DENIAL_DESCRIPTION_AFTER = re.compile(
     r"^[ \t]+(?:means|indicates|denotes|refers to|is (?:hardcoded|displayed|logged|an? (?:error|message))|"
     r"ifadesi\w*|metni\w*|dizesi\w*|(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar)|anlamına)\b",
@@ -324,6 +331,10 @@ def is_denial_answer(output: str) -> bool:
     def citation(match: re.Match[str]) -> str:
         before = output[max(0, match.start() - 100):match.start()]
         after = output[match.end():match.end() + 100]
+        if _SOURCE_ERROR_BEFORE.search(before) and re.fullmatch(
+            r"(?:permission|access) denied", match[0][1:-1], re.IGNORECASE
+        ):
+            return " "
         if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
             return " "
         return match[0]

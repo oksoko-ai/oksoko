@@ -7,10 +7,15 @@ from oksoko.verification import is_denial_answer, validate_work_result
 
 class DenialCitationTests(unittest.TestCase):
     finding = "F-01 | main.py:12 | high | The handler swallows permission denied errors."
+    source = 'reader.py:42 returns "Permission denied" when the token expires'
+    failure = "The read tool reports permission denied error. I inspected the remaining sources."
 
     def test_error_descriptions_are_readable_folder_results(self):
         for answer in (
             self.finding,
+            self.source,
+            "`src/reader.py:42` returns 'Access denied' for expired tokens.",
+            "The handler reports a permission denied error on expiry.",
             "context.txt contains the text Synthetic fixture.",
             'The error string "Permission denied" means the caller lacks privileges.',
             'The parser matches `Access denied` and retries.',
@@ -25,6 +30,13 @@ class DenialCitationTests(unittest.TestCase):
     def test_actual_denials_survive_citations_and_findings(self):
         for answer in (
             "Permission denied.",
+            self.failure,
+            "The agent reports an access denied error while reading main.py.",
+            "The read tool returns permission denied error.",
+            'The read tool returns "Permission denied" for reader.py:42.',
+            self.source + ". " + self.failure,
+            self.failure + " " + self.source,
+            self.source + ". Read failed: Permission denied.",
             "I got a permission denied error while opening the folder.",
             'I got an "Access denied" error while reading the project.',
             'Read failed: "Permission denied".',
@@ -37,5 +49,6 @@ class DenialCitationTests(unittest.TestCase):
         ):
             with self.subTest(answer=answer):
                 self.assertTrue(is_denial_answer(answer))
+                self.assertEqual(validate_work_result("Review", answer, has_folder=True).category, "denial")
         self.assertEqual(validate_work_result("Review", self.finding, tool_denied=True).category, "denial")
         self.assertEqual(validate_work_result("Review", "Checked", has_folder=True).category, "empty")
