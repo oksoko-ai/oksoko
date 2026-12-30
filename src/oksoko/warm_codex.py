@@ -157,6 +157,7 @@ class _AppServer:
         self.account_bound = False
         self._account_changed = threading.Event()
         self._inbound_epoch = 0
+        self._turn_deadline: float | None = None
         self._wire_lock = threading.Lock()
         self._publishing = 0
         self.canceled: Callable[[], bool] | None = None
@@ -164,6 +165,12 @@ class _AppServer:
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._writer = threading.Thread(target=self._write, daemon=True)
         try:
+            # A stalled peer must never keep the account fence locked. Refuse
+            # transports that cannot provide nonblocking anonymous pipes.
+            try:
+                os.set_blocking(self.proc.stdin.fileno(), False)
+            except (AttributeError, OSError, ValueError) as exc:
+                raise WarmCodexError("Warm Codex requires nonblocking pipe support") from exc
             self._reader.start()
             self._writer.start()
         except BaseException:
@@ -221,23 +228,32 @@ class _AppServer:
                 method, frame, epoch = pending
                 fd = self.proc.stdin.fileno()
                 remaining = memoryview(frame)
-                # Account invalidation cannot interleave with a partial pipe
-                # write. The supervisor can kill a stalled server without this lock.
-                with self._wire_lock:
-                    refused = self._stopped.is_set() or self._account_changed.is_set() or (
-                        method == "turn/start" and (
-                            self._publishing or epoch != self._inbound_epoch or not self._incoming.empty()
+                # Each nonblocking write is fenced. A partial frame lacks its
+                # final newline, and is never completed after invalidation.
+                while remaining:
+                    canceled = method == "turn/start" and self.canceled is not None and self.canceled()
+                    with self._wire_lock:
+                        refused = self._stopped.is_set() or self._account_changed.is_set() or (
+                            method == "turn/start" and (
+                                self._publishing or epoch != self._inbound_epoch or not self._incoming.empty()
+                                or canceled
+                                or (self._turn_deadline is not None and time.monotonic() >= self._turn_deadline)
+                            )
                         )
-                    )
-                    if not refused:
-                        while remaining:
-                            written = os.write(fd, remaining)
-                            if written <= 0:
+                        if not refused:
+                            try:
+                                written = os.write(fd, remaining)
+                            except BlockingIOError:
+                                written = None
+                            if written == 0:
                                 raise OSError("Codex app-server pipe closed")
-                            remaining = remaining[written:]
-                if refused:
-                    self._enqueue(None)
-                    return
+                            if written:
+                                remaining = remaining[written:]
+                    if refused:
+                        self._enqueue(None)
+                        return
+                    if not written:
+                        self._stopped.wait(0.005)
         except OSError:
             self._enqueue(None)
 
@@ -292,6 +308,8 @@ class _AppServer:
     ) -> dict:
         _remaining(deadline)
         self._request_id += 1
+        if method == "turn/start":
+            self._turn_deadline = deadline
         if submit is None:
             self.send(method, params, request_id=self._request_id)
         else:
@@ -306,7 +324,8 @@ class _AppServer:
                 turn.before_acceptance(message)
 
     def close(self) -> None:
-        self._stopped.set()
+        with self._wire_lock:
+            self._stopped.set()
         self._outgoing.put_nowait(None)
         platform = get_platform()
         pid = self.proc.pid

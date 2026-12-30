@@ -155,6 +155,7 @@ class WarmCodexPilotTests(unittest.TestCase):
         server._incoming = queue.Queue(maxsize=16)
         server._outgoing = queue.Queue()
         server._inbound_epoch = 0
+        server.canceled = server._turn_deadline = None
         server._publishing = 0
         server._wire_lock = threading.Lock()
         server._account_changed = threading.Event()
@@ -185,6 +186,7 @@ class WarmCodexPilotTests(unittest.TestCase):
         server._incoming = queue.Queue(maxsize=16)
         server._outgoing = queue.Queue()
         server._inbound_epoch = 0
+        server.canceled = server._turn_deadline = None
         server._publishing = 0
         server._wire_lock = threading.Lock()
         server.account_bound = True
@@ -212,6 +214,7 @@ class WarmCodexPilotTests(unittest.TestCase):
             server._outgoing = queue.Queue()
             server._inbound_epoch = server._publishing = 0
             server._wire_lock = threading.Lock()
+            server.canceled = server._turn_deadline = None
             server.account_bound = True
             server._account_changed = threading.Event()
             server._stopped = threading.Event()
@@ -238,6 +241,56 @@ class WarmCodexPilotTests(unittest.TestCase):
                 self.assertEqual(json.loads(sent)["method"], "turn/start")
                 server._enqueue(update)
             self.assertTrue(server._account_changed.is_set())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pipe fixture")
+    def test_stalled_pipe_never_completes_a_turn_after_invalidation(self):
+        import queue
+        from unittest.mock import Mock
+        from oksoko.warm_codex import _AppServer
+        for reason in ("change", "shutdown", "timeout"):
+            server = _AppServer.__new__(_AppServer)
+            server._incoming = queue.Queue(maxsize=16)
+            server._outgoing = queue.Queue()
+            server._inbound_epoch = server._publishing = 0
+            server._wire_lock = threading.Lock()
+            server.canceled = server._turn_deadline = None
+            server.account_bound = True
+            server._account_changed = threading.Event()
+            server._stopped = threading.Event()
+            server.proc = Mock()
+            r, w = os.pipe()
+            with os.fdopen(r, "rb", buffering=0) as reader, os.fdopen(w, "wb", buffering=0) as writer:
+                server.proc.stdin = writer
+                os.set_blocking(w, False)
+                # Fill the pipe first so the test is independent of pipe capacity.
+                with self.assertRaises(BlockingIOError):
+                    while True:
+                        os.write(w, b"x" * 4096)
+                server.send("turn/start", {"prompt": "y" * 100050})
+                server._outgoing.put_nowait(None)
+                blocked = threading.Event()
+                actual_write = os.write
+                def observe(fd, data):
+                    try:
+                        return actual_write(fd, data)
+                    except BlockingIOError:
+                        blocked.set()
+                        raise
+                with patch("oksoko.warm_codex.os.write", side_effect=observe):
+                    thread = threading.Thread(target=server._write, daemon=True)
+                    thread.start()
+                    self.assertTrue(blocked.wait(2))
+                    if reason == "change":
+                        server._enqueue(b'{"method":"account/updated"}\n')
+                    elif reason == "shutdown":
+                        with server._wire_lock:
+                            server._stopped.set()
+                    else:
+                        server._turn_deadline = 0.0
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                writer.close()
+                self.assertNotIn(b"\n", reader.read())
 
     def test_queued_account_change_stops_submission_before_turn_start(self):
         from oksoko.warm_codex import _AppServer
