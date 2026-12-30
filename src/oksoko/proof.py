@@ -7,7 +7,7 @@ import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from oksoko.acceptance import AcceptanceReport
+from oksoko.acceptance import AcceptanceReport, CriterionResult
 
 _CLAIM = re.compile(
     r"\b(?P<kind>(?:(?:unit|integration|end-to-end) )?tests?|builds?|lint(?:ing)?|"
@@ -24,6 +24,8 @@ _CLAIM = re.compile(
 _TEST_RESULT = re.compile(r"^[ \t]*(?:OKSOKO_TEST_RESULT=|Worker-reported tests \(unverified\):)"
                           r"[ \t]*(passed|failed|not_run|unknown)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 _KINDS = frozenset({"test", "build", "lint"})
+_PHP_TOOLS = frozenset({"php", "phpunit", "composer"})
+_PROJECT_SCRIPTS = frozenset({"npm", "pnpm", "yarn", "bun", "make"})
 _VERDICTS = frozenset({"passed", "failed", "not_run", "unknown"})
 MAX_CHECK_COMMANDS = 32
 _NON_CHECK_FLAGS = frozenset({
@@ -144,7 +146,7 @@ def _observed_kind(argv: Sequence[str], code: object, output: object) -> str | N
     if _EMPTY_SUITE.search(text):
         return None
     # A composer script may be a no-op and Laravel/PHPUnit can exit zero on an empty suite.
-    if _tool(argv) in {"php", "phpunit", "composer"}:
+    if _tool(argv) in _PHP_TOOLS:
         if not _PHP_RUN.search(text):
             return None
         failed = re.search(r"\b(?:[1-9]\d* failed|(?:Failures|Errors):\s*[1-9]\d*|FAILURES!)", text, re.I)
@@ -165,13 +167,7 @@ def _fixed_test_run(argv: Sequence[str], code: int, output: str) -> bool:
         return False
     if tool.startswith("python"):
         tool = argv[argv.index("-m") + 1]  # command_kind validated the module invocation.
-    if tool in {"php", "phpunit"}:
-        # _observed_kind already checked for PHP failure markers and empty suites.
-        passed = re.search(
-            r"^\s*(?:OK\s*\([1-9]\d* tests?, \d+ assertions?\)|Tests:\s*[1-9]\d* passed\b)", text, re.M,
-        )
-        failed = re.search(r"^\s*Tests:\s*[1-9]\d*(?: failed\b|,.*(?:Failures|Errors):\s*[1-9]\d*)", text, re.M)
-    elif tool == "unittest":
+    if tool == "unittest":
         run = re.search(r"^Ran ([1-9]\d*) tests? in [\d.]+s\s*^(OK|FAILED)\b([^\n]*)$", text, re.M)
         if not run or len(re.findall(r"^Ran \d+ tests? in ", text, re.M)) != 1:
             return False
@@ -203,6 +199,32 @@ def _fixed_test_run(argv: Sequence[str], code: int, output: str) -> bool:
     else:
         return False
     return bool(failed) if code else bool(passed) and not failed
+
+
+def _fixed_check(result: CriterionResult) -> tuple[str, bool] | None:
+    """Return the check kind and whether the observation can verify a claim."""
+    code = result.exit_code
+    if (not _valid_exit(code) or result.stdout_truncated or result.stderr_truncated
+            or result.status != ("passed" if code == 0 else "failed")):
+        return None
+    output = result.stdout + "\n" + result.stderr
+    kind = _observed_kind(result.argv, code, output)
+    if not kind:
+        return None
+    tool = _tool(result.argv)
+    if tool in _PHP_TOOLS:
+        # Even an installed PHP interpreter runs the checkout's script. Keep
+        # recognizable failures visible without scoring a project-authored verdict.
+        return (kind, False) if code else None
+    if kind == "test" and not _fixed_test_run(result.argv, code, output):
+        return None
+    external = result.external_runner
+    if external is None:
+        # Without runner origin, never infer an installed tool from a path's basename.
+        external = "/" not in result.argv[0] and "\\" not in result.argv[0]
+    if external is not True or tool in _PROJECT_SCRIPTS:
+        return (kind, False) if code else None
+    return kind, True
 
 
 def recorded_command(command: object, exit_code: object, output: object = None) -> dict[str, Any] | None:
@@ -258,21 +280,18 @@ def delivery_evidence(
         digest = acceptance.digest()
         incomplete = set()
         for index, result in enumerate(acceptance.results, 1):
-            output = result.stdout + "\n" + result.stderr
-            kind = _observed_kind(result.argv, result.exit_code, output)
-            if kind == "test" and not _fixed_test_run(result.argv, result.exit_code, output):
-                kind = None
-            if (kind and not result.stdout_truncated and not result.stderr_truncated
-                    and ((result.status == "passed" and result.exit_code == 0)
-                         or (result.status == "failed" and result.exit_code != 0))):
+            if observation := _fixed_check(result):
+                kind, trusted = observation
                 evidence.append({
                     "kind": kind, "exit_code": result.exit_code, "source": "acceptance",
-                    "report_sha256": digest, "check_index": index, **binding,
+                    "report_sha256": digest, "check_index": index, "trusted": trusted, **binding,
                 })
             elif expected := command_kind(result.argv):
                 # A successful subset cannot verify a suite with unfinished checks.
                 incomplete.add(expected)
-        evidence = [record for record in evidence if record["source"] == "attempt" or record["kind"] not in incomplete]
+        for record in evidence:
+            if record["source"] == "acceptance" and record["kind"] in incomplete:
+                record["trusted"] = False
     return {"claims": claims, "evidence": evidence}
 
 
@@ -281,10 +300,11 @@ def matches_acceptance(
 ) -> bool:
     if (not isinstance(receipt, dict) or receipt.get("task_id") != task_id or not attempt_id
             or receipt.get("attempt_id") != attempt_id or receipt.get("bound_to") != digest
-            or receipt.get("evidence_count") != len(records)):
+            or type(receipt.get("evidence_count")) is not int or receipt["evidence_count"] != len(records)):
         return False
     checks = receipt.get("checks")
-    if (not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)
+    if (not isinstance(checks, list) or not 1 <= len(checks) <= MAX_CHECK_COMMANDS
+            or not all(isinstance(c, dict) for c in checks)
             or receipt.get("passed") is not all(c.get("status") == "passed" for c in checks)):
         return False
     pending = {i for i, check in enumerate(checks, 1) if check.get("evidence_kind") is not None}
@@ -299,14 +319,15 @@ def matches_acceptance(
         index = record.get("check_index")
         if (index not in pending
                 or record.get("kind") != checks[index - 1].get("evidence_kind")
+                or record["trusted"] is not checks[index - 1].get("trusted")
                 or record.get("report_sha256") != receipt.get("digest")
+                or not _valid_exit(checks[index - 1].get("exit_code"))
                 or record.get("exit_code") != checks[index - 1].get("exit_code")
                 or checks[index - 1].get("status") != ("passed" if record.get("exit_code") == 0 else "failed")):
             return False
         pending.remove(index)
-    # A mixed fixed suite cannot supply a single learning verdict.
-    fixed = (r for r in records if r.get("source") == "acceptance" and r.get("kind") == "test")
-    return not pending and _outcome(fixed) != "mixed"
+    # Integrity is independent of whether a suite has a single learning verdict.
+    return not pending
 
 
 def _reference(record: Mapping[str, Any], binding: dict[str, str] | None) -> dict[str, Any] | None:
@@ -332,12 +353,12 @@ def _reference(record: Mapping[str, Any], binding: dict[str, str] | None) -> dic
         return {key: record[key] for key in ("kind", "exit_code", "source", "check_index",
                                              "task_id", "attempt_id") if key in record}
     observed = _binding(record.get("task_id"), record.get("attempt_id"), record.get("manifest_sha256"))
-    if not observed or (binding and observed != binding):
+    if not observed or (binding and observed != binding) or type(record.get("trusted")) is not bool:
         return None
     if not (isinstance(record.get("report_sha256"), str) and _DIGEST.fullmatch(record["report_sha256"])):
         return None
     return {key: record[key] for key in ("kind", "exit_code", "source", "check_index", "task_id",
-                                         "attempt_id", "manifest_sha256", "report_sha256") if key in record}
+                                         "attempt_id", "manifest_sha256", "report_sha256", "trusted") if key in record}
 
 
 def _outcome(records: Iterable[Mapping[str, Any]]) -> str:
@@ -359,19 +380,19 @@ def summarize_proof(
     reports = {r["report_sha256"] for r in records if r.get("source") == "acceptance"}
     if len(contexts) > 1 or len(manifests) > 1 or len(reports) > 1:
         records = []
+    delivery = scoped or any(r.get("task_id") for r in records)
+    fixed = [r for r in records if r.get("source") == "acceptance"]
     outcomes = {}
     for kind in sorted(_KINDS):
-        checks = [r for r in records if r["kind"] == kind]
+        checks = [r for r in (fixed if delivery else records) if r["kind"] == kind]
         outcome = _outcome(checks)
-        # Conflicts remain visible, but agreement alone cannot bind a stream to a delivery.
-        if (scoped or any(r.get("task_id") for r in checks)) and not any(
-                r.get("source") == "acceptance" for r in checks):
+        if outcome == "passed" and any(r.get("trusted") is False for r in checks):
             outcome = "unknown"
         outcomes[kind] = outcome
     summary: dict[str, Any] = {
         "claims": [], "counts": {"verified": 0, "contradicted": 0, "unverified": 0},
         "check_outcomes": outcomes,
-        "fixed_test_outcome": _outcome(r for r in records if r["kind"] == "test" and r.get("source") == "acceptance"),
+        "fixed_test_outcome": outcomes["test"] if delivery else "unknown",
     }
     for claim in claims:
         if not isinstance(claim, Mapping):
@@ -382,7 +403,12 @@ def summarize_proof(
         references = [record for record in records if record["kind"] == kind]
         outcome = summary["check_outcomes"][kind]
         status = "unverified"
-        if outcome in ("passed", "failed") and claimed != "unknown":
+        # A later rerun says nothing about whether the worker ran tests. Conflicting
+        # observations leave a claim uncertain without changing the delivered result.
+        if (outcome in ("passed", "failed") and claimed != "unknown"
+                and not (delivery and claimed == "not_run")
+                and not any(r.get("trusted") is False for r in references)
+                and _outcome(references) == outcome):
             status = "verified" if claimed == outcome else "contradicted"
         summary["claims"].append({"kind": kind, "claimed": claimed, "status": status, "evidence": references})
         summary["counts"][status] += 1

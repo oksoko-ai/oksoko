@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -145,8 +146,9 @@ class FixedCheckTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.claims = extract_claims("Testler başarısız oldu.")
-        self.check = CriterionResult("one", "failed", ("php", "artisan", "test"), 1,
-                                     "Tests: 1 failed", "", False, False, 3)
+        self.check = CriterionResult("one", "failed", ("pytest",), 1,
+                                     "1 failed in 0.02s", "", False, False, 3)
+        self.passing = replace(self.check, status="passed", exit_code=0, stdout="2 passed in 0.02s")
 
     def report(self, *checks):
         with patch("oksoko.acceptance._run_one", side_effect=checks):
@@ -196,13 +198,11 @@ class FixedCheckTests(unittest.TestCase):
                 self.assertEqual(summary["check_outcomes"]["test"], "unknown")
 
     def test_fixed_learning_requires_consistent_native_receipts(self):
-        passed = replace(self.check, status="passed", exit_code=0, stdout="Tests: 2 passed")
-        failed = replace(self.check, argv=("vendor/bin/phpunit",),
-                         stdout="FAILURES!\nTests: 2, Assertions: 3, Failures: 1.")
+        passed, failed = self.passing, self.check
         empty = replace(passed, argv=("go", "test"), stdout="[no tests to run]")
         for checks, verdict in (
             ((passed,), True), ((failed,), False), ((passed, failed), None), ((passed, empty), None),
-            ((replace(passed, argv=("pytest",), stdout="2 passed in 0.02s"),), True),
+            ((failed, passed), None), ((failed, empty), None),
             ((replace(passed, argv=("go", "test", "-v"), stdout="--- PASS: TestOne (0.00s)\nPASS"),), True),
         ):
             with self.subTest(checks=checks):
@@ -214,6 +214,99 @@ class FixedCheckTests(unittest.TestCase):
                     check.pop("evidence_kind", None)
                 self.assertIsNone(_fixed_tests(payload, BINDING))
 
+    def assert_untrusted(self, report, kind="test", outcome="unknown"):
+        claims = [{"kind": kind, "claimed": claim} for claim in ("passed", "failed")]
+        proof = _capture_proof("tsk-a", "att-a", "a" * 64, claims, None, report, answer_present=True)
+        payload = {"to": "succeeded", "manifest_sha256": "a" * 64, "proof": proof}
+        self.assertIsNone(_fixed_tests(payload, BINDING))
+        summary = summarize_proof(claims, proof["evidence"], **BINDING)
+        self.assertEqual(summary["check_outcomes"][kind], outcome)
+        self.assertEqual(summary["counts"], {"unverified": 2, "verified": 0, "contradicted": 0})
+        self.assertNotIn(report.results[0].stdout, json.dumps(proof))
+        if outcome == "failed":
+            ref, = summary["claims"][0]["evidence"]
+            self.assertEqual((ref["source"], ref["exit_code"], ref["report_sha256"]),
+                             ("acceptance", 1, report.digest()))
+
+    def test_project_scripts_can_report_convincing_results_without_running_tests(self):
+        for command, output in (
+            ("php artisan test", "Tests: 2 passed"),
+            ("php ./artisan test", "Tests: 2 passed (4 assertions)"),
+            ("vendor/bin/phpunit", "OK (2 tests, 3 assertions)"),
+            ("./vendor/bin/phpunit", "OK (2 tests, 3 assertions)"),
+            ("php vendor/bin/phpunit", "OK (2 tests, 3 assertions)"),
+            ("composer test", "OK (2 tests, 3 assertions)"),
+            ("npm test", "2 passed"), ("make test", "2 passed"),
+            ("./pytest", "2 passed"), ("bin/python3 -m pytest", "2 passed"),
+            ("node_modules/.bin/jest", "Tests: 2 passed"),
+            ("./go test -v", "--- PASS: TestOne (0.00s)\nPASS"),
+            ("npm run build", "Build succeeded"), ("make lint", "Lint clean"), ("./ruff check", "Lint clean"),
+        ):
+            with self.subTest(command=command):
+                check = replace(self.passing, argv=tuple(command.split()), stdout=output)
+                report = self.report(check)
+                self.assertTrue(report.passed)
+                self.assert_untrusted(report, command_kind(check.argv))
+        for command, output in (
+            ("php artisan test", "Tests: 1 failed"),
+            ("vendor/bin/phpunit", "FAILURES!\nTests: 2, Assertions: 3, Failures: 1."),
+        ):
+            with self.subTest(command=command):
+                check = replace(self.check, argv=tuple(command.split()), stdout=output)
+                self.assert_untrusted(self.report(check), outcome="failed")
+
+    @unittest.skipUnless(os.name == "posix", "Uses a local executable fixture")
+    def test_checkout_executable_cannot_impersonate_a_native_runner(self):
+        binary = self.root / "pytest"
+        binary.write_text("#!/bin/sh\necho '2 passed in 0.01s'\n", encoding="utf-8")
+        binary.chmod(0o700)
+        for name, path in ((str(binary), os.defpath), ("./pytest", os.defpath),
+                           ("pytest", str(self.root)), ("pytest", ".")):
+            with self.subTest(name=name, path=path):
+                report = run_acceptance_criteria(
+                    [{"argv": [name]}], self.root, env={"PATH": path},
+                    task_id="tsk-a", attempt_id="att-a", bound_to="a" * 64,
+                )
+                self.assertTrue(report.passed)
+                self.assert_untrusted(report)
+
+    def test_checkout_module_cannot_impersonate_unittest(self):
+        for subdir in ("src", "."):
+            with self.subTest(subdir=subdir):
+                module = self.root / subdir / "unittest.py"
+                module.parent.mkdir(exist_ok=True)
+                module.write_text("print('Ran 2 tests in 0.01s\\nOK')\n", encoding="utf-8")
+                report = run_acceptance_criteria(
+                    [{"argv": [sys.executable, "-B", "-m", "unittest"]}], self.root,
+                    task_id="tsk-a", attempt_id="att-a", bound_to="a" * 64,
+                    env={"PYTHONPATH": "src"} if subdir == "src" else None,
+                )
+                self.assertTrue(report.passed)
+                self.assert_untrusted(report)
+
+    def test_incomplete_and_project_checks_cannot_lend_credit_to_a_subset(self):
+        script = replace(self.passing, argv=("php", "artisan", "test"), stdout="Tests: 2 passed")
+        timeout = replace(self.check, status="timeout", exit_code=None, stdout="")
+        for extra in (script, timeout):
+            for native in (self.check, self.passing):
+                with self.subTest(extra=extra.argv, status=native.status):
+                    report = self.report(native, extra)
+                    outcome = "failed" if native.exit_code else "unknown"
+                    self.assert_untrusted(report, outcome=outcome)
+                    captured = delivery_evidence(self.claims, None, acceptance=report, **BINDING)
+                    ref, = captured["evidence"]
+                    self.assertEqual((ref["check_index"], ref["exit_code"]), (1, native.exit_code))
+                    self.assertIs(ref["trusted"], False)
+
+    def test_later_checks_do_not_establish_whether_the_worker_ran_tests(self):
+        for check in (self.check, self.passing):
+            with self.subTest(status=check.status):
+                captured = delivery_evidence(extract_claims("Tests were not run."), None,
+                                             acceptance=self.report(check), **BINDING)
+                summary = summarize_proof(**captured, **BINDING)
+                self.assertEqual(summary["check_outcomes"]["test"], check.status)
+                self.assertEqual(summary["claims"][0]["status"], "unverified")
+
     def test_accuracy_does_not_turn_a_failed_test_into_a_pass(self):
         report = self.report(self.check)
         captured = delivery_evidence(self.claims, None, acceptance=report, **BINDING)
@@ -221,7 +314,7 @@ class FixedCheckTests(unittest.TestCase):
         self.assertEqual(summary["claims"][0]["status"], "verified")
         self.assertEqual(summary["fixed_test_outcome"], "failed")
         self.assertEqual(summary["claims"][0]["evidence"][0]["report_sha256"], report.digest())
-        self.assertNotIn("artisan", json.dumps(captured))
+        self.assertNotIn("pytest", json.dumps(captured))
 
     def test_mismatch_is_rejected_at_capture_and_replay(self):
         report = self.report(self.check)
@@ -239,7 +332,7 @@ class FixedCheckTests(unittest.TestCase):
         self.assertFalse(delivery_evidence(self.claims, None, acceptance=unbound, **BINDING)["evidence"])
 
     def test_empty_truncated_dry_run_and_mixed_fixed_checks(self):
-        passing = replace(self.check, status="passed", exit_code=0, stdout="Tests: 2 passed")
+        passing = self.passing
         for check in (replace(passing, stdout="No tests executed!"),
                       replace(passing, argv=(*passing.argv, "--list-tests")), replace(passing, stdout_truncated=True)):
             data = delivery_evidence(self.claims, None, acceptance=self.report(check), **BINDING)
@@ -250,7 +343,7 @@ class FixedCheckTests(unittest.TestCase):
         self.assertEqual(proof["counts"]["unverified"], 1)
 
     def test_a_timeout_cannot_be_hidden_by_an_earlier_success(self):
-        passing = replace(self.check, status="passed", exit_code=0, stdout="Tests: 2 passed")
+        passing = self.passing
         timeout = replace(self.check, status="timeout", exit_code=None, stdout="")
         data = delivery_evidence(self.claims, None, acceptance=self.report(passing, timeout), **BINDING)
         proof = summarize_proof(**data, **BINDING)
@@ -258,6 +351,7 @@ class FixedCheckTests(unittest.TestCase):
         self.assertEqual(proof["counts"]["unverified"], 1)
 
     def test_actual_unittest_discovery_with_and_without_a_test(self):
+        (self.root / "unittest.ini").touch()  # A configuration file cannot shadow a module.
         for outcome in ("unknown", "passed"):
             if outcome == "passed":
                 (self.root / "test_example.py").write_text(

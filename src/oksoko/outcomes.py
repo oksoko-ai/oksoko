@@ -172,9 +172,11 @@ def _fixed_tests(payload: dict, row: sqlite3.Row) -> bool | None:
     receipt, records = proof.get("acceptance"), proof["evidence"]
     if not matches_acceptance(receipt, records, row["task_id"], row["attempt_id"], digest):
         return None
+    if any(r["trusted"] is not True for r in records if r["source"] == "acceptance" and r["kind"] == "test"):
+        return None
     outcome = summarize_proof((), records, task_id=row["task_id"], attempt_id=row["attempt_id"],
                               manifest_sha256=digest)["fixed_test_outcome"]
-    if outcome in ("failed", "mixed"):
+    if outcome == "failed":
         return False
     # Earlier receipts only preserve evidence of an answer when a claim was extracted.
     answered = proof.get("answer_present", bool(proof["claims"]))

@@ -23,11 +23,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import Any
 
@@ -83,6 +85,7 @@ class CriterionResult:
     stderr_truncated: bool
     duration_ms: int
     detail: str = ""
+    external_runner: bool | None = None
 
     @property
     def passed(self) -> bool:
@@ -93,6 +96,7 @@ class CriterionResult:
         return {
             "criterion_id": self.criterion_id, "status": self.status, "argv": list(self.argv),
             "exit_code": self.exit_code, "detail": self.detail,
+            **({"external_runner": self.external_runner} if self.external_runner is not None else {}),
             "stdout_sha256": _sha256_text(self.stdout), "stderr_sha256": _sha256_text(self.stderr),
             "stdout_truncated": self.stdout_truncated, "stderr_truncated": self.stderr_truncated,
         }
@@ -275,18 +279,56 @@ def _finish_text(reader: _BoundedReader, limit: int) -> tuple[str, bool]:
     return text, truncated
 
 
+def _external_runner(argv: Sequence[str], cwd: Path, root: Path, env: Mapping[str, str]) -> bool:
+    """Check runner origin before launch, without changing command selection or permissions."""
+    try:
+        executable = Path(argv[0])
+        if not executable.is_absolute():
+            if os.path.dirname(argv[0]) or os.name != "posix":
+                return False
+            # Popen searches relative PATH entries from the child's working directory.
+            search = os.pathsep.join(str(cwd / entry) for entry in os.get_exec_path(env))
+            found = shutil.which(argv[0], path=search)
+            if not found:
+                return False
+            executable = Path(found)
+        if executable.is_relative_to(root) or executable.resolve(strict=True).is_relative_to(root):
+            return False
+        # An external Python can still load the runner itself from the checkout.
+        if executable.name.lower().startswith("python") and "-m" in argv:
+            index = argv.index("-m")
+            if "-I" not in argv[:index] and index + 1 < len(argv):
+                module = argv[index + 1]
+                if not module.isidentifier():
+                    return False
+                roots = [cwd]
+                if "-E" not in argv[:index] and env.get("PYTHONPATH"):
+                    roots.extend(cwd / entry for entry in env["PYTHONPATH"].split(os.pathsep))
+                for directory in roots:
+                    if directory.is_file() or any(
+                        (directory / (module + suffix)).exists()
+                        or (directory / module / ("__init__" + suffix)).exists()
+                        for suffix in all_suffixes()
+                    ):
+                        return False
+        return True
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _run_one(
     crit: AcceptanceCriterion, cwd: Path, timeout_s: float, max_output_bytes: int, env: dict[str, str],
-    *, deadline: float | None = None, canceled: Callable[[], bool] | None = None,
+    *, deadline: float | None = None, canceled: Callable[[], bool] | None = None, workspace: Path | None = None,
 ) -> CriterionResult:
     safe_argv = tuple(redact_secrets(a) for a in crit.argv)
     started = time.monotonic()
+    external_runner = None
 
     def result(status: str, code: int | None = None, out: str = "", err: str = "",
                ot: bool = False, et: bool = False, detail: str = "") -> CriterionResult:
         return CriterionResult(
             crit.criterion_id, status, safe_argv, code, out, err, ot, et,
-            int((time.monotonic() - started) * 1000), detail,
+            int((time.monotonic() - started) * 1000), detail, external_runner,
         )
 
     if canceled is not None and canceled():
@@ -294,6 +336,8 @@ def _run_one(
     if deadline is not None and started >= deadline:
         return result(TIMEOUT, detail="acceptance deadline reached")
 
+    if workspace is not None:
+        external_runner = _external_runner(crit.argv, cwd, workspace, env)
     try:
         proc = subprocess.Popen(  # noqa: S603 - argv list, shell=False by construction
             list(crit.argv), cwd=str(cwd), env=env, shell=False, stdin=subprocess.DEVNULL,
@@ -440,7 +484,7 @@ def run_acceptance_criteria(
     child_env = _child_env(env)
     run = [
         _run_one(crit, cwd, timeout, max_output_bytes, child_env,  # type: ignore[arg-type]
-                 deadline=deadline, canceled=canceled)
+                 deadline=deadline, canceled=canceled, workspace=root if task_id is not None else None)
         for crit, _, cwd, timeout in prepared
     ]
     return report(tuple(run))
