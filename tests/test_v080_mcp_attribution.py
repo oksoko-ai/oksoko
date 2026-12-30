@@ -16,6 +16,7 @@ from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.external_jobs import supervise_external_job
 from oksoko.mcp_server import OksokoMCPServer
+from oksoko.store import FencingTokenError, StateStore
 
 
 class MCPAttributionTests(unittest.TestCase):
@@ -57,6 +58,129 @@ class MCPAttributionTests(unittest.TestCase):
         server = self.client(read_only=False)
         session = self.call(server, "register_session", provider="claude", **self.path)
         return server, dict(self.path, session_id=session["session_id"], fencing_token=session["fencing_token"])
+
+    def test_legacy_grants_survive_upgrade_and_revocation_survives_reopen(self):
+        store = self.engine.store
+        project = self.engine.require_project(self.project)
+        with store.transaction() as tx:
+            tx.execute("ALTER TABLE projects RENAME COLUMN provider_grants_json TO unused_legacy_column")
+        legacy = StateStore(store.db_path, read_only=True).get_project(project.project_id)
+        director = self.engine.director_admission(legacy, "claude")
+        upgraded = StateStore(store.db_path)
+        upgraded.verify_admission(director)
+        upgraded.update_project_settings(project.project_id, allowed_providers=["codex"])
+        upgraded.update_project_settings(project.project_id, allowed_providers=["claude", "codex"])
+        with self.assertRaises(FencingTokenError):
+            StateStore(store.db_path).verify_admission(director)
+
+    def test_remove_and_readd_before_checkpoint_write_prevents_publication(self):
+        server, args = self.director()
+        store = self.engine.store
+        save = store.save_checkpoint
+
+        def replace_grant(*a, **kwargs):
+            self.engine.update_project_config(self.project, allowed_providers=["codex"])
+            self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+            return save(*a, **kwargs)
+
+        with patch.object(store, "save_checkpoint", side_effect=replace_grant) as writer:
+            self.call(server, "checkpoint", denied=True, summary="stale", next_step="stop", **args)
+            writer.assert_called_once()
+        self.assertFalse(store.list_events(event_type="checkpoint.saved"))
+        self.assertIsNone(store.get_latest_checkpoint(server._director.project_id))
+        self.call(server, "close_session", **args)
+
+    def test_remove_and_readd_without_intervening_calls_requires_new_registration(self):
+        for change in (self.engine.update_project_config, self.engine.init_project):
+            with self.subTest(change=change.__name__):
+                server, args = self.director()
+                change(self.project, allowed_providers=["codex"])
+                change(self.project, allowed_providers=["claude", "codex"])
+                with patch.object(self.engine.registry, "safe_probe_quota") as probe:
+                    for tool, params in (
+                        ("checkpoint", dict(args, summary="stale", next_step="stop")),
+                        ("delegate_worker", dict(args, description="stale", provider="codex")),
+                        ("quota", {}), ("status", self.path),
+                    ):
+                        self.assertIn("UNAUTHORIZED", str(self.call(server, tool, denied=True, **params)))
+                    probe.assert_not_called()
+                self.assertFalse(self.worker.calls)
+                self.assertIsNone(self.engine.store.get_latest_checkpoint(server._director.project_id))
+                self.call(server, "close_session", **args)
+                self.call(server, "register_session", provider="claude", **self.path)
+                server.serve_stdio(io.BytesIO(), io.BytesIO())
+
+    def test_worker_removal_during_probe_or_write_withholds_quota(self):
+        for boundary in ("probe", "write"):
+            with self.subTest(boundary=boundary):
+                server, args = self.director()
+                store = self.engine.store
+                before = store.get_quota_snapshot("codex")
+                probe = self.engine.registry.safe_probe_quota
+                save = store.save_quota_snapshot
+
+                def observe(name, **kwargs):
+                    observation = probe(name, **kwargs)
+                    if name == "codex" and boundary == "probe":
+                        self.engine.update_project_config(self.project, allowed_providers=["claude"])
+                    return observation
+
+                def persist(snapshot, **kwargs):
+                    if snapshot.provider == "codex" and boundary == "write":
+                        self.engine.update_project_config(self.project, allowed_providers=["claude"])
+                    return save(snapshot, **kwargs)
+
+                with patch.object(self.engine.registry, "safe_probe_quota", side_effect=observe), \
+                        patch.object(store, "save_quota_snapshot", side_effect=persist) as writes:
+                    response = self.call(server, "quota", denied=True)
+                self.assertIn("UNAUTHORIZED", str(response))
+                self.assertNotIn("codex", str(response))
+                self.assertEqual(len(writes.call_args_list), 1 if boundary == "probe" else 2)
+                self.assertEqual(store.get_quota_snapshot("codex"), before)
+                self.assertEqual(set(self.call(server, "quota")["quotas"]), {"claude"})
+                self.call(server, "close_session", **args)
+                self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+
+    def test_quota_result_rechecked_after_summary_and_before_next_probe(self):
+        server, args = self.director()
+        summarize = self.engine.quota_summary
+
+        def narrow(**kwargs):
+            result = summarize(**kwargs)
+            self.engine.update_project_config(self.project, allowed_providers=["claude"])
+            return result
+
+        with patch.object(self.engine, "quota_summary", side_effect=narrow):
+            self.assertNotIn("codex", str(self.call(server, "quota", denied=True)))
+        self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+        probe = self.engine.registry.safe_probe_quota
+
+        def remove_next(name):
+            self.engine.update_project_config(self.project, allowed_providers=["claude"])
+            return probe(name)
+
+        with patch.object(self.engine.registry, "safe_probe_quota", side_effect=remove_next) as probes:
+            self.call(server, "quota", denied=True)
+            probes.assert_called_once_with("claude")
+        self.call(server, "close_session", **args)
+
+    def test_worker_removed_and_readded_at_launch_is_fenced(self):
+        server, args = self.director()
+        store = self.engine.store
+        authorize = store.authorize_attempt_launch
+
+        def replace_grant(*a, **kwargs):
+            self.engine.update_project_config(self.project, allowed_providers=["claude"])
+            self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+            return authorize(*a, **kwargs)
+
+        with patch.object(store, "authorize_attempt_launch", side_effect=replace_grant) as gate:
+            self.call(server, "delegate_worker", denied=True, description="Review", provider="codex", **args)
+            gate.assert_called_once()
+        task, = store.list_tasks()
+        self.assertEqual(store.count_attempts(task.task_id), 0)
+        self.assertNotEqual(store.get_session(task.session_id).status, "active")
+        self.call(server, "close_session", **args)
 
     def test_revocation_after_registration_releases_the_unreturned_lease(self):
         server = self.client(read_only=False)

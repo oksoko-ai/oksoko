@@ -35,7 +35,7 @@ from oksoko.platform import UnsafePathError, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, DirectorAdmission, FencingTokenError, LeaseConflictError, StoreError,
-    sqlite_error_message,
+    ProjectAdmission, sqlite_error_message,
 )
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
@@ -741,8 +741,8 @@ class OksokoMCPServer:
         if director is None or name in ("oksoko_register_session", "oksoko_close_session"):
             return self._dispatch_tool(name, args, pending)
         path = args.get("project_path", str(self.bound_project_path))
-        director.verify(self._bound_project(path))
-        result = self._dispatch_tool(name, args, pending)
+        director = director.for_request(self._bound_project(path))
+        result = self._dispatch_tool(name, args, pending, director=director)
         # Checkpoint authorization is atomic with publication. For reads and
         # worker results (including cached ones), withhold data on revocation.
         if name != "oksoko_checkpoint":
@@ -751,6 +751,7 @@ class OksokoMCPServer:
 
     def _dispatch_tool(
         self, name: str, args: dict[str, Any], pending: _PendingRequest | None,
+        *, director: DirectorAdmission | None = None,
     ) -> dict[str, Any]:
         if name == "oksoko_projects":
             if not self.multi_project:
@@ -778,7 +779,16 @@ class OksokoMCPServer:
             project_id = self._bound_project_id
             if self.multi_project:
                 project_id = self._bound_project(args["project_path"]).project_id
-            return self.engine.quota_summary(project_id=project_id, persist=not self.read_only, director=self._director)
+            admission = director or (ProjectAdmission(project_id) if project_id else None)
+            result = self.engine.quota_summary(project_id=project_id, persist=not self.read_only, director=admission)
+            if project_id:
+                project = self.engine.store.get_project(project_id)
+                profiles = set(result["quotas"]) | set(result["reserves"])
+                for pool in result["quota_pools"].values():
+                    profiles.update(pool["members"])
+                if project is None or not profiles.issubset(project.allowed_providers):
+                    raise SecurityError("Quota profiles are outside the current project scope")
+            return result
 
         if name == "oksoko_trace":
             project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
@@ -819,7 +829,6 @@ class OksokoMCPServer:
 
         if name == "oksoko_read_memory":
             proj = self._bound_project(args["project_path"])
-            director = self._director
             lease = None
             if proj.project_id in self._owned_sessions.values():
                 lease = self.engine.store.get_lease(proj.project_id)
@@ -853,13 +862,14 @@ class OksokoMCPServer:
                     or self.engine.registry.explicit_dispatch_only(provider)):
                 raise SecurityError("Antigravity is unavailable for MCP director registration")
             mode = Mode(str(args.get("mode", "team")).lower())
+            admission = director.for_request(proj)
             session = self.engine.register_director_session(
-                proj, provider, mode, self._requested_scope(args), director=director,
+                proj, provider, mode, self._requested_scope(args), director=admission,
             )
             self._owned_sessions[session.session_id] = proj.project_id
             self._director = director
             try:
-                director.verify(self._bound_project(args["project_path"]), session.provider)
+                admission.verify(self._bound_project(args["project_path"]), session.provider)
             except BaseException:
                 self.engine._release_session(session.session_id, status="failed")
                 self._owned_sessions.pop(session.session_id, None)
@@ -889,7 +899,6 @@ class OksokoMCPServer:
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
             self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
-            director = self._director
             sess = self.engine.store.get_session(session_id)
             if not director or not sess or sess.provider != director.provider:
                 raise SecurityError("Session does not match the registered director")
@@ -918,7 +927,6 @@ class OksokoMCPServer:
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
-            director = self._director
             if not director:
                 raise SecurityError("Missing director registration")
 

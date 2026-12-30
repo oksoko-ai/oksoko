@@ -159,7 +159,7 @@ from oksoko.state_ownership import preflight, runtime_guard
 from oksoko.proof import delivery_evidence, extract_claims, summarize_proof
 from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, DirectorAdmission, EffortBindingError, FencingTokenError,
-    LeaseConflictError, StateStore, StoreError, TaskAdmissionError,
+    LeaseConflictError, ProjectAdmission, StateStore, StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, has_managed_worker_marker,
     applied_delivery_digests, delivery_manifest_digest, safe_error_detail,
     is_sqlite_contention, sanitize_execution_spec,
@@ -1067,10 +1067,24 @@ class OksokoEngine:
             },
         }
 
+    def _probe_quota(
+        self, name: str, director: ProjectAdmission | None, *, model: str | None = None,
+    ) -> QuotaSnapshot:
+        # Probes can block. Check both sides without holding a writer or the policy lock.
+        if director:
+            self.store.verify_admission(director, name)
+        result = (self.registry.safe_probe_quota(name, model=model) if model is not None
+                  else self.registry.safe_probe_quota(name))
+        if director:
+            self.store.verify_admission(director, name)
+            if result.provider != name:
+                raise FencingTokenError("Quota observation changed profile")
+        return result
+
     def refresh_quotas(
         self, providers: list[str] | None = None, *, persist: bool = True, refresh_shared_seats: bool = False,
         probe_diagnostics: dict[str, dict[str, Any]] | None = None,
-        director: DirectorAdmission | None = None,
+        director: ProjectAdmission | None = None,
     ) -> dict[str, QuotaSnapshot]:
         """Probe enabled adapters fault-isolated without scraping unofficial endpoints.
 
@@ -1080,15 +1094,19 @@ class OksokoEngine:
         """
         self.require_control_context()
         self.refresh_config()
+        if director and director.request_grants is None:
+            director = director.for_request(self.store.verify_admission(director))
         targets = self.registry.names() if providers is None else providers
         result: dict[str, QuotaSnapshot] = {}
         for name in targets:
+            if director:
+                self.store.verify_admission(director, name)
             adapter = self.registry.get(name)
             if adapter is None:
                 continue
             before = self.store.get_quota_snapshot(name)
-            probed = (self.registry.safe_probe_quota(name, model=self.config.agy_model)
-                      if self.registry.is_native_agy(name) else self.registry.safe_probe_quota(name))
+            model = self.config.agy_model if self.registry.is_native_agy(name) else None
+            probed = self._probe_quota(name, director, model=model)
             if probe_diagnostics is not None and isinstance(adapter, ClaudeAdapter):
                 probe_diagnostics[name] = _report_probe_diagnostic(probed)
             if probed.source in ("registry", SOURCE_RECEIPT_REFUSED) and probed.availability == Availability.OFFLINE:
@@ -1107,11 +1125,13 @@ class OksokoEngine:
             result[name] = self.store.save_quota_snapshot(probed, merge=merge, director=director)
         if persist and refresh_shared_seats and result:
             self._route(
-                snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
+                director=director, snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
                 available_adapters=set(result), quota_pools=self._quota_pools_map(),
                 enabled_adapters=self._enabled_adapter_names(),
                 apply_billing=False, explicit_provider=True, policy=RoutingPolicy.MAX_QUOTA,
             )
+        if director:
+            self.store.verify_admission(director)
         return result
 
     def _require_no_quota_hold(
@@ -1248,7 +1268,7 @@ class OksokoEngine:
     def quota_summary(
         self, project_path: Path | None = None, *, project_id: str | None = None, persist: bool = True,
         refresh: bool = True, include_probe_diagnostics: bool = False,
-        director: DirectorAdmission | None = None,
+        director: ProjectAdmission | None = None,
     ) -> dict[str, Any]:
         """Return per-adapter snapshots alongside deduplicated shared quota pools.
 
@@ -1263,6 +1283,10 @@ class OksokoEngine:
                 raise StoreError("Bound quota project is no longer registered")
         else:
             proj = self.store.get_project_by_path(project_path) if project_path else None
+        if director:
+            if proj is None:
+                raise FencingTokenError("Quota access requires the registered project")
+            director = director.for_request(proj)
         providers = proj.allowed_providers if proj else self.registry.names()
         diagnostics: dict[str, dict[str, Any]] | None = {} if include_probe_diagnostics and refresh else None
         snaps = self.refresh_quotas(
@@ -1273,7 +1297,10 @@ class OksokoEngine:
             if proj else self.config.quota_reserves
         )
         pool_map = self._quota_pools_map()
-        stored_observations = self.store.list_quota_snapshots()
+        if director:
+            self.store.verify_admission(director)
+        stored_observations = (self.store.list_quota_snapshots(profiles=providers)
+                               if director else self.store.list_quota_snapshots())
         if not refresh:
             snaps = {name: stored_observations[name] for name in providers if name in stored_observations}
         observations = {**stored_observations, **snaps} if refresh and not persist else stored_observations
@@ -1341,6 +1368,8 @@ class OksokoEngine:
                 quota["account_scope"] = "unknown"
             if diagnostics and name in diagnostics:
                 quota["probe_diagnostic"] = dict(diagnostics[name])
+        if director:
+            self.store.verify_admission(director)
         return {
             "clock_skew_suspected": clock_skew_suspected(
                 [observations[name] for name in pool_observers if name in observations]
@@ -2019,9 +2048,12 @@ class OksokoEngine:
         self.require_control_context()
         self._record_quota_observation(self.registry.bind_quota_observation(snapshot.provider, snapshot))
 
-    def _record_quota_observation(self, snapshot: QuotaSnapshot) -> QuotaSnapshot:
+    def _record_quota_observation(
+        self, snapshot: QuotaSnapshot, *, director: DirectorAdmission | None = None,
+    ) -> QuotaSnapshot:
         snapshot = self.store.save_quota_snapshot(
-            snapshot, merge=lambda current: merge_quota_observation(current, snapshot, datetime.now(timezone.utc)),
+            snapshot, director=director,
+            merge=lambda current: merge_quota_observation(current, snapshot, datetime.now(timezone.utc)),
         )
         self.store.append_event(
             "quota.updated",
@@ -2635,7 +2667,7 @@ class OksokoEngine:
 
     def _installed_adapter_names(
         self, allowed_providers: list[str], *, cwd: Path | None = None, project_root: Path | None = None,
-        policy: RoutingPolicy | str = RoutingPolicy.MAX_QUOTA,
+        policy: RoutingPolicy | str = RoutingPolicy.MAX_QUOTA, director: DirectorAdmission | None = None,
     ) -> set[str]:
         installed: set[str] = set()
         allowed = set(allowed_providers)
@@ -2644,6 +2676,8 @@ class OksokoEngine:
             if (name not in allowed or self.registry.managed_execution_block(name)
                     or (self.registry.explicit_dispatch_only(name) and self._requires_routing_pin(name, policy))):
                 continue
+            if director:
+                self.store.verify_admission(director, name)
             disc = self._discover_billing(name, cwd=cwd, project_root=project_root)
             if disc.installed and disc.healthy:
                 installed.add(name)
@@ -2671,13 +2705,15 @@ class OksokoEngine:
         # Antigravity's active pool is supplied by its model-scoped observation.
         return {n: self.registry.quota_pool_for(n) for n in self.registry.names() if not self.registry.is_native_agy(n)}
 
-    def _routing_snapshots(self, providers: list[str], agy_model: str | None) -> dict[str, QuotaSnapshot]:
+    def _routing_snapshots(
+        self, providers: list[str], agy_model: str | None, *, director: ProjectAdmission | None = None,
+    ) -> dict[str, QuotaSnapshot]:
         snapshots = self.store.list_quota_snapshots()
         model = agy_model or self.config.agy_model
         for name in sorted(self.registry.native_agy_names() & set(providers)):
             current = snapshots.get(name)
             if current is None or current.model_scope != model:
-                probed = self.registry.safe_probe_quota(name, model=model)
+                probed = self._probe_quota(name, director, model=model)
                 snapshots[name] = merge_quota_observation(current, probed, datetime.now(timezone.utc))
         return snapshots
 
@@ -2726,7 +2762,8 @@ class OksokoEngine:
                     and self.registry.get(provider) is adapter and self.registration_binding(provider) == binding)
 
         return DirectorAdmission(
-            project.project_id, provider, binding, policy_lock=lambda: global_config_lock(self.paths),
+            project.project_id, provider, binding, grant=project.provider_grants.get(provider, ""),
+            policy_lock=lambda: global_config_lock(self.paths),
             profile_current=profile_current,
         )
 
@@ -2740,6 +2777,7 @@ class OksokoEngine:
         project, directory = self._project_for_request(root, expected_project_id=project.project_id)
         if director:
             director.verify(project, provider)
+            director = director.for_request(project)
         scope = self._session_scope(mode, requested_scope)
         if self.paths.is_conversation_workspace(root) and mode != Mode.CHAT:
             raise PolicyViolationError("Internal conversation workspaces only allow CHAT mode or scoped panel work")
@@ -2750,7 +2788,7 @@ class OksokoEngine:
         self._require_routing_policy(project, provider)
         targets = self._probe_targets(project.allowed_providers, director_scope)
         self._enforce_explicit_reserve_admission(
-            provider, project, self.refresh_quotas(targets, director=director), TaskPriority.NORMAL,
+            provider, project, self.refresh_quotas(targets, director=director), TaskPriority.NORMAL, director=director,
         )
         return self.store.create_director_session(
             project.project_id, provider, mode, permission_scope=scope, directory_identity=directory, director=director,
@@ -3256,7 +3294,8 @@ class OksokoEngine:
         return bool(restricted and project.allowed_providers and set(project.allowed_providers).issubset(restricted))
 
     def _route(
-        self, *, snapshots=None, apply_billing: bool = True, explicit_provider: bool = False,
+        self, *, snapshots=None, director: ProjectAdmission | None = None,
+        apply_billing: bool = True, explicit_provider: bool = False,
         initial_selection: bool = False, previous_task: TaskRecord | None = None,
         previous_providers: set[str] | None = None, model: str | None = None, effort: str | None = None,
         quota_failover_from: str | None = None, billing_evidence: dict[str, BillingEvidence] | None = None,
@@ -3274,6 +3313,10 @@ class OksokoEngine:
         if project is not None:
             options.setdefault("project_reserves", project.quota_reserves)
         providers = options["allowed_providers"]
+        if director:
+            if project:
+                director = director.for_request(project)
+            self.store.verify_admission(director)
         selection_denials = options.setdefault("selection_denials", {})
         targets = providers
         if "readonly_sandbox" in options.get("required_capabilities", ()):
@@ -3288,11 +3331,11 @@ class OksokoEngine:
         else:
             smart_choices = None
         incompatible = self._model_selection_denials(
-            targets, model, effort, probe=probe_models, choices=smart_choices,
+            targets, model, effort, probe=probe_models, choices=smart_choices, director=director,
         ) if model_denials is None else model_denials
         options["model_denials"] = incompatible
         observations = (
-            self._routing_snapshots([name for name in targets if name not in incompatible], model)
+            self._routing_snapshots([name for name in targets if name not in incompatible], model, director=director)
             if snapshots is None else snapshots
         )
         profiles = self.registry.profiles_map()
@@ -3373,8 +3416,10 @@ class OksokoEngine:
             return decision
         updated = dict(observations)
         for name in peers:
+            if director and not director.allows(name):
+                continue
             previous = observations[name]
-            probed = self.registry.safe_probe_quota(name)
+            probed = self._probe_quota(name, director)
             now = datetime.now(timezone.utc)
             if ((identity := quota_identity(previous)) is None
                     or probed.availability not in (Availability.AVAILABLE, Availability.EXHAUSTED)
@@ -3382,7 +3427,7 @@ class OksokoEngine:
                     or quota_identity(probed) != identity):
                 continue
             updated[name] = self.store.save_quota_snapshot(
-                probed, merge=lambda current: (
+                probed, director=director, merge=lambda current: (
                     merge_quota_observation(current, probed, now) if current == previous else current or previous
                 ),
             )
@@ -3406,15 +3451,17 @@ class OksokoEngine:
     def _admit_launch(
         self, provider: str, project: ProjectRecord, priority: TaskPriority,
         snapshots: dict[str, QuotaSnapshot], *, model: str | None = None, authoritative_view: bool = True,
-        model_validated: bool = False,
+        model_validated: bool = False, director: DirectorAdmission | None = None,
     ) -> None:
         self.refresh_config()
+        if director:
+            self.store.verify_admission(director, provider)
         if provider not in project.allowed_providers or not self.registry.is_enabled(provider):
             raise WorkerUnavailable(translate("en", "error.admission_unauthorized"))
         self._require_managed_execution(provider)
         self._enforce_explicit_reserve_admission(
             provider, project, snapshots, priority, authoritative_view=authoritative_view, model=model,
-            model_validated=model_validated,
+            model_validated=model_validated, director=director,
         )
 
     def _authorize_launch(
@@ -3504,7 +3551,7 @@ class OksokoEngine:
         snapshots: dict[str, QuotaSnapshot],
         priority: TaskPriority,
         *, authoritative_view: bool = False, live_snapshot: QuotaSnapshot | None = None,
-        model: str | None = None, model_validated: bool = False,
+        model: str | None = None, model_validated: bool = False, director: DirectorAdmission | None = None,
     ) -> None:
         """Apply the same shared pool and reserve admission as automatic routing."""
         self._require_routing_policy(project, provider, model)
@@ -3523,7 +3570,7 @@ class OksokoEngine:
             observations = {**observations, provider: live_snapshot}
             pools[provider] = live_snapshot.effective_quota_pool
         decision = self._route(
-            project=project, model=model,
+            project=project, model=model, director=director,
             allowed_providers=[provider], available_adapters={provider}, apply_billing=False, explicit_provider=True,
             refresh_shared_seats=not authoritative_view,
             model_denials={} if model_validated else None,
@@ -3785,7 +3832,7 @@ class OksokoEngine:
 
     def _model_selection_denials(
         self, providers: Collection[str], model: str | None, effort: str | None, *, probe: bool = True,
-        choices: dict[str, CandidateEvidence] | None = None,
+        choices: dict[str, CandidateEvidence] | None = None, director: ProjectAdmission | None = None,
     ) -> dict[str, str]:
         if model is None and effort is None and not choices:
             return {}
@@ -3798,6 +3845,8 @@ class OksokoEngine:
             if adapter is None:
                 denials[name] = f"Adapter {name!r} is not registered"
                 continue
+            if director:
+                self.store.verify_admission(director, name)
             try:
                 if selected_effort is not None:
                     selected_model = self._resolve_attempt_model(name, selected_model)
@@ -3828,6 +3877,7 @@ class OksokoEngine:
         opencode_selection: OpenCodeModelSelection | None = None,
         expected_registration: str | None = None,
         launch_guard: Callable[[], str | None] | None = None,
+        director: DirectorAdmission | None = None,
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core.
 
@@ -3852,6 +3902,8 @@ class OksokoEngine:
             )
 
         def launch_refusal() -> str | None:
+            if director:
+                self.store.verify_admission(director, provider)
             if launch_guard is not None and (reason := launch_guard()):
                 return reason
             if req.source_receipts:
@@ -3864,7 +3916,7 @@ class OksokoEngine:
                             "The reviewer received no request.")
             return None
 
-        guard = launch_refusal if launch_guard is not None or req.source_receipts else None
+        guard = launch_refusal if director or launch_guard is not None or req.source_receipts else None
         done = threading.Event()
         lease_lost = threading.Event()
         loss_reason: HeartbeatLoss | None = None
@@ -3901,6 +3953,8 @@ class OksokoEngine:
         def evaluate_mid_turn_quota() -> None:
             """Read cached quota state only; never launch a provider probe from the monitor."""
             try:
+                if director:
+                    self.store.verify_admission(director, provider)
                 snapshot = self.store.get_quota_snapshot(provider)
                 now = datetime.now(timezone.utc)
                 if snapshot is None or not snapshot.is_fresh(now):
@@ -4090,7 +4144,7 @@ class OksokoEngine:
                     raise WorkerUnavailable(translate("en", "error.project_provider_context"))
                 self._require_billing(provider, evidence=disc.billing)
             self._admit_launch(provider, current_project, priority, self.store.list_quota_snapshots(),
-                               model=req.model, authoritative_view=False, model_validated=opencode_catalog)
+                               model=req.model, authoritative_view=False, model_validated=opencode_catalog, director=director)
 
             def check_current_billing(discovery: AdapterDiscovery) -> str | None:
                 evidence = self.registry.billing_evidence(provider, discovery)
@@ -4106,12 +4160,12 @@ class OksokoEngine:
                     snapshot = self.registry.bind_quota_observation(provider, snapshot)
                     agy_snapshot = snapshot
                     if req.model == self.config.agy_model:
-                        snapshot = self._record_quota_observation(snapshot)
+                        snapshot = self._record_quota_observation(snapshot, director=director)
                     if agy_snapshot.availability == Availability.EXHAUSTED:
                         return  # The adapter returns the matching bucket's quota denial.
                 self._enforce_explicit_reserve_admission(
                     provider, current_project, {}, priority, live_snapshot=snapshot, model=req.model,
-                    model_validated=opencode_catalog,
+                    model_validated=opencode_catalog, director=director,
                 )
 
             check_readonly = worktree is not None and req.permission_scope != PermissionScope.WORKSPACE_WRITE
@@ -4128,9 +4182,9 @@ class OksokoEngine:
 
                 try:
                     if type(adapter) is AgyAdapter:
-                        snap = self.registry.safe_probe_quota(provider, model=req.model or self.config.agy_model)
+                        snap = self._probe_quota(provider, director, model=req.model or self.config.agy_model)
                     elif type(adapter) in (ClaudeAdapter, CodexAdapter, FakeAdapter):
-                        snap = self.registry.safe_probe_quota(provider)
+                        snap = self._probe_quota(provider, director)
                     else:
                         return None
                     if snap.source == SOURCE_RECEIPT_REFUSED:
@@ -4177,7 +4231,7 @@ class OksokoEngine:
                     quota_pool=quota_before.effective_quota_pool if quota_before else (
                         profile.effective_quota_pool if profile else None
                     ),
-                    before=quota_before, started_at=utc_now_iso(),
+                    before=quota_before, started_at=utc_now_iso(), director=director,
                 )
             except Exception as exc:
                 _LOG.debug("Runtime quota start persistence failed (%s)", type(exc).__name__)
@@ -4200,6 +4254,8 @@ class OksokoEngine:
                         project_root=current_project_root,
                         expected_state_roots=self._expected_state_roots(),
                     )
+                    if director:
+                        self.store.verify_admission(director, provider)
                     if warm_turn is not None:
                         result = warm_turn.execute(
                             adapter, project.project_id, request, authorize=authorize,
@@ -4246,6 +4302,7 @@ class OksokoEngine:
                     try:
                         self.store.finish_quota_measurement(
                             attempt_id, after=quota_after, outcome=measurement_outcome, finished_at=utc_now_iso(),
+                            director=director,
                         )
                     except Exception as exc:
                         _LOG.debug("Runtime quota finish persistence failed (%s)", type(exc).__name__)
@@ -4297,15 +4354,21 @@ class OksokoEngine:
                         project_id=project.project_id, session_id=session_id,
                     )
                 elif result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not result.raw_metadata.get("admission_denied"):
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
+                    self._mark_provider_exhausted(
+                        provider, result.retry_after_seconds, result.error_message, director=director,
+                    )
             if result.error_kind == ErrorKind.QUOTA_EXHAUSTED and not explicit_only and not opencode_catalog:
                 if not native_agy:
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message)
+                    self._mark_provider_exhausted(
+                        provider, result.retry_after_seconds, result.error_message, director=director,
+                    )
                 elif (agy_snapshot is not None and req.model == self.config.agy_model
                       and not result.raw_metadata.get("admission_denied")):
                     scope = (agy_snapshot if agy_snapshot.confidence != "unknown" else
                              replace(agy_snapshot, quota_pool=f"agy:{agy_snapshot.auth_profile}"))
-                    self._mark_provider_exhausted(provider, result.retry_after_seconds, result.error_message, scope=scope)
+                    self._mark_provider_exhausted(
+                        provider, result.retry_after_seconds, result.error_message, scope=scope, director=director,
+                    )
             validated_success = result.ok
             if result.ok and install is not None and _has_usable_output(result):
                 if launched:
@@ -4359,13 +4422,15 @@ class OksokoEngine:
 
     def _mark_provider_exhausted(
         self, provider: str, retry_after_seconds: int | None, message: str | None,
-        *, scope: QuotaSnapshot | None = None,
+        *, scope: QuotaSnapshot | None = None, director: DirectorAdmission | None = None,
     ) -> QuotaSnapshot:
         """Mark provider AND all sibling profiles sharing its Quota Pool exhausted."""
         now_dt = datetime.now(timezone.utc)
         backoff = retry_after_seconds if retry_after_seconds and retry_after_seconds > 0 else 900
         reset_iso = (now_dt + timedelta(seconds=backoff)).strftime("%Y-%m-%dT%H:%M:%SZ")
         pool_id = scope.effective_quota_pool if scope else self.registry.quota_pool_for(provider)
+        if director:
+            self.store.verify_admission(director, provider)
         prior = self.store.get_quota_snapshot(provider)
         identity = quota_identity(prior) if prior and prior.is_fresh(now_dt) and prior.confidence == "high" else None
         profile = self.registry.get_profile(provider)
@@ -4393,9 +4458,11 @@ class OksokoEngine:
             error_message=redact_secrets(message or "Quota/rate limit reached"),
             model_pools=scope.model_pools if scope else {},
         )
-        return self._record_quota_observation(snap)
+        return self._record_quota_observation(snap, director=director)
 
-    def _mark_provider_auth_required(self, provider: str, message: str | None) -> QuotaSnapshot:
+    def _mark_provider_auth_required(
+        self, provider: str, message: str | None, *, director: DirectorAdmission | None = None,
+    ) -> QuotaSnapshot:
         snap = QuotaSnapshot(
             provider=provider,
             availability=Availability.AUTH_REQUIRED,
@@ -4405,7 +4472,7 @@ class OksokoEngine:
             confidence="high",
             error_message=redact_secrets(message or "Authentication required"),
         )
-        return self._record_quota_observation(snap)
+        return self._record_quota_observation(snap, director=director)
 
     def _lookup_checkpoint(self, project_path: Path) -> CheckpointRecord | None:
         project = self.store.get_project_by_path(project_path)
@@ -5033,7 +5100,8 @@ class OksokoEngine:
         if parent_session is None:
             raise FencingTokenError(f"Unknown session: {parent_session_id}")
         if _director:
-            _director.verify(self.require_project(project_root), parent_session.provider)
+            _director = _director.for_request(project)
+            _director.verify(self.require_project(project_root), parent_session.provider, target=spec.provider)
         if external_job_id is not None and (
             parent_session.provider != EXTERNAL_DIRECTOR_PROVIDER or not spec.provider
             or spec.idempotency_key != external_job_id or spec.permission_scope != PermissionScope.READ_ONLY
@@ -5122,6 +5190,8 @@ class OksokoEngine:
             ):
                 raise PolicyViolationError("Idempotency key is already bound to a different worker request")
             if existing_w is not None and existing_w.status in _CACHED_TASK_STATES:
+                if _director:
+                    self.store.verify_admission(_director, existing_w.assigned_provider)
                 if existing_w.status == TaskStatus.SUCCEEDED:
                     if not self.store.completion_verified(existing_w.task_id):
                         raise CachedDeliveryError(existing_w.task_id, "completion")
@@ -5186,6 +5256,8 @@ class OksokoEngine:
                 raise WorkerUnavailable(
                     f"Worker provider {chosen_provider!r} is not in project allowlist {project.allowed_providers}"
                 )
+            if _director:
+                self.store.verify_admission(_director, chosen_provider)
             try:
                 self._verify_adapter_eligible(
                     chosen_provider, Role.WORKER, spec.permission_scope, cwd=working_dir, project_root=project_root
@@ -5209,16 +5281,16 @@ class OksokoEngine:
                 raise WorkerUnavailable(_bounded_reason(str(exc))) from exc
             if (work_model is not None or spec.effort is not None) and (
                 denial := self._model_selection_denials(
-                    [chosen_provider], work_model, spec.effort, choices=_worker_choices,
+                    [chosen_provider], work_model, spec.effort, choices=_worker_choices, director=_director,
                 ).get(chosen_provider)
             ):
                 raise WorkerUnavailable(_bounded_reason(denial))
             self._enforce_explicit_reserve_admission(
-                chosen_provider, project, self.store.list_quota_snapshots(), priority, model=model,
+                chosen_provider, project, self.store.list_quota_snapshots(), priority, model=model, director=_director,
             )
         else:
             installed = self._installed_adapter_names(
-                targets, cwd=working_dir, project_root=project_root, policy=project.routing_policy,
+                targets, cwd=working_dir, project_root=project_root, policy=project.routing_policy, director=_director,
             )
             enabled = self._enabled_adapter_names()
             caps_map = self._capabilities_map()
@@ -5232,7 +5304,7 @@ class OksokoEngine:
             if agy_slash_prompt:
                 exclude.update(self.registry.native_agy_names())
             decision = self._route(
-                project=project, role=Role.WORKER, prompt=spec.description,
+                project=project, role=Role.WORKER, prompt=spec.description, director=_director,
                 initial_selection=initial_selection and existing_w is None,
                 smart_choices=_worker_choices,
                 performance=performance if existing_w is None else None,
@@ -5252,7 +5324,7 @@ class OksokoEngine:
             if decision.selected_provider is None:
                 # Fall back to any allowed provider including director if peers unavailable
                 decision = self._route(
-                    project=project, role=Role.WORKER, prompt=spec.description,
+                    project=project, role=Role.WORKER, prompt=spec.description, director=_director,
                     initial_selection=initial_selection and existing_w is None,
                     previous_task=existing_w, smart_choices=_worker_choices,
                     model=work_model, effort=spec.effort,
@@ -5510,6 +5582,7 @@ class OksokoEngine:
                     warm_turn=_warm_turn,
                     opencode_selection=opencode_selection,
                     expected_registration=_council_registration,
+                    director=_director,
                     launch_guard=_council_guard if _council_guard is not None else _launch_guard,
                 )
                 review_on_cancel = current_provider == "opencode" and res.raw_metadata.get("review_on_cancel") is True
@@ -5823,6 +5896,8 @@ class OksokoEngine:
                         worktree_handle = None
                         working_dir = original_working_dir
                     project = self.require_project(project_root)
+                    if _director:
+                        _director.verify(project, target=current_provider)
                     failover_hint = None
                     if (
                         not pinned
@@ -5834,7 +5909,7 @@ class OksokoEngine:
                     ):
                         installed = self._installed_adapter_names(
                             self._probe_targets(project.allowed_providers, spec.permission_scope),
-                            cwd=working_dir, project_root=project_root, policy=project.routing_policy,
+                            cwd=working_dir, project_root=project_root, policy=project.routing_policy, director=_director,
                         )
                         account_peers = self._account_peers(current_provider)
                         if quota_denied:
@@ -5845,7 +5920,7 @@ class OksokoEngine:
 
                         def route(excluded: set[str]) -> RoutingDecision:
                             options = dict(
-                                project=project, role=Role.WORKER, prompt=spec.description,
+                                project=project, role=Role.WORKER, prompt=spec.description, director=_director,
                                 model=work_model, effort=spec.effort, smart_choices=_worker_choices,
                                 previous_task=task_rec, quota_failover_from=current_provider if quota_denied else None,
                                 allowed_providers=project.allowed_providers, available_adapters=installed,
@@ -5957,7 +6032,7 @@ class OksokoEngine:
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
                         and not native_agy and opencode_selection is None
                         and not self.registry.explicit_dispatch_only(current_provider)):
-                    self._mark_provider_auth_required(current_provider, res.error_message)
+                    self._mark_provider_auth_required(current_provider, res.error_message, director=_director)
 
                 final_status = (
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else

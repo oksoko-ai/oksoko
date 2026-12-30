@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Self
 
 from oksoko.attempt_spool import RecoveredSpool
 from oksoko.campaign_schema import ensure_campaign_schema, has_campaign_schema
@@ -132,17 +132,46 @@ class FencingTokenError(StoreError):
 
 
 @dataclass(frozen=True)
-class DirectorAdmission:
-    """A client director's pinned registration and the policy that can revoke it."""
+class ProjectAdmission:
+    """The project grants visible at the start of a bound request."""
 
     project_id: str
+    request_grants: frozenset[tuple[str, str]] | None = field(default=None, kw_only=True)
+
+    @staticmethod
+    def _grants(project: ProjectRecord) -> frozenset[tuple[str, str]]:
+        return frozenset((name, project.provider_grants.get(name, "")) for name in project.allowed_providers)
+
+    def for_request(self, project: ProjectRecord) -> Self:
+        self.verify(project)
+        if self.request_grants is not None:
+            return self
+        return replace(self, request_grants=self._grants(project))
+
+    def allows(self, name: str) -> bool:
+        return self.request_grants is None or any(profile == name for profile, _ in self.request_grants)
+
+    def verify(self, project: ProjectRecord, provider: str | None = None, *, target: str | None = None) -> None:
+        if (project.project_id != self.project_id
+                or (target is not None and target not in project.allowed_providers)
+                or (self.request_grants is not None and self.request_grants != self._grants(project))):
+            raise FencingTokenError("The project provider scope has changed")
+
+
+@dataclass(frozen=True)
+class DirectorAdmission(ProjectAdmission):
+    """A client director's pinned registration and the policy that can revoke it."""
+
     provider: str
     binding: str
     policy_lock: Callable[[], AbstractContextManager[None]]
     profile_current: Callable[[], bool]
+    grant: str = ""
 
-    def verify(self, project: ProjectRecord, provider: str | None = None) -> None:
-        if (project.project_id != self.project_id or self.provider not in project.allowed_providers
+    def verify(self, project: ProjectRecord, provider: str | None = None, *, target: str | None = None) -> None:
+        super().verify(project, provider, target=target)
+        if (self.provider not in project.allowed_providers
+                or project.provider_grants.get(self.provider, "") != self.grant
                 or provider not in (None, self.provider) or not self.profile_current()):
             raise FencingTokenError("The registered director is no longer authorized")
 
@@ -989,8 +1018,9 @@ class StateStore:
                     conn.execute(_QUOTA_HISTORY_INDEX_SQL)
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
-                    needs_marker = not any(row["name"] == "internal_workspace_identity"
-                                           for row in conn.execute("PRAGMA table_info(projects)"))
+                    needs_marker = not {"internal_workspace_identity", "provider_grants_json"}.issubset(
+                        row["name"] for row in conn.execute("PRAGMA table_info(projects)")
+                    )
                     needs_campaign = not has_campaign_schema(conn)
                     needs_restore_tracking = any(
                         columns.keys() - {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -1002,6 +1032,7 @@ class StateStore:
                             if needs_marker:
                                 # A second service can upgrade the same v9 database at startup.
                                 self._ensure_column(tx, "projects", "internal_workspace_identity", "TEXT")
+                                self._ensure_column(tx, "projects", "provider_grants_json", "TEXT")
                             if needs_campaign:
                                 ensure_campaign_schema(tx)
                             if needs_restore_tracking:
@@ -1037,6 +1068,7 @@ class StateStore:
                     self._ensure_column(conn, "attempts", "exit_receipt_sha256", "TEXT")
                     self._ensure_column(conn, "attempts", "recovered_output", "TEXT")
                     self._ensure_column(conn, "projects", "internal_workspace_identity", "TEXT")
+                    self._ensure_column(conn, "projects", "provider_grants_json", "TEXT")
                     ensure_campaign_schema(conn)
                     self._ensure_restore_tracking(conn)
                     self._backfill_pending_restores(conn)
@@ -1047,6 +1079,7 @@ class StateStore:
                         conn.execute(statement)
                 self._ensure_column(conn, "projects", "directory_identity", "TEXT")
                 self._ensure_column(conn, "projects", "internal_workspace_identity", "TEXT")
+                self._ensure_column(conn, "projects", "provider_grants_json", "TEXT")
                 self._ensure_column(conn, "projects", "workspace_type", "TEXT NOT NULL DEFAULT 'development'")
                 self._ensure_column(conn, "projects", "max_parallel_workers", "INTEGER")
                 self._ensure_column(conn, "projects", "guardian_enabled", "INTEGER NOT NULL DEFAULT 0")
@@ -1228,23 +1261,32 @@ class StateStore:
         finally:
             conn.close()
 
+    def verify_admission(self, director: ProjectAdmission, target: str | None = None) -> ProjectRecord:
+        project = self.get_project(director.project_id)
+        if project is None:
+            raise FencingTokenError("The registered project is no longer available")
+        director.verify(project, target=target)
+        return project
+
     @contextmanager
     def _admission_transaction(
-        self, director: DirectorAdmission | None, project_id: str | None = None, provider: str | None = None,
+        self, director: ProjectAdmission | None, project_id: str | None = None, provider: str | None = None,
+        *, target: str | None = None, busy_timeout_ms: int | None = None,
     ) -> Iterator[sqlite3.Connection]:
         # Match launch lock ordering. Hold operator policy through commit and read
         # the current allowlist under the same SQLite writer as the mutation.
-        with (director.policy_lock() if director else nullcontext()), self.transaction() as tx:
+        policy = director.policy_lock() if isinstance(director, DirectorAdmission) else nullcontext()
+        with policy, self.transaction(busy_timeout_ms=busy_timeout_ms) as tx:
             if director:
                 if project_id is None:
                     project_id = director.project_id
                 self._verify_project_identity_tx(tx, project_id, record=False)
                 project = self._row_to_project(self._require_active_project_tx(tx, project_id))
-                director.verify(project, provider)
+                director.verify(project, provider, target=target)
             yield tx
             if director:
                 # In-process registry edits do not take the operator's file lock.
-                director.verify(project, provider)
+                director.verify(project, provider, target=target)
 
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
@@ -2402,6 +2444,8 @@ class StateStore:
             name=row["name"],
             canonical_path=row["canonical_path"],
             allowed_providers=json.loads(row["allowed_providers_json"]),
+            provider_grants=(json.loads(row["provider_grants_json"] or "{}")
+                             if "provider_grants_json" in row.keys() else {}),
             auto_failover=bool(row["auto_failover"]),
             auto_resume=bool(row["auto_resume"]),
             routing_policy=row["routing_policy"],
@@ -2499,6 +2543,18 @@ class StateStore:
         state["workspace_type"] = project.workspace_type.value
         return state
 
+    @staticmethod
+    def _update_provider_grants(tx: sqlite3.Connection, row: sqlite3.Row, allowed: list[str]) -> None:
+        # Existing and legacy grants start at "". A newly added provider always
+        # receives a fresh grant, even if no client observed its absence.
+        previous = set(json.loads(row["allowed_providers_json"]))
+        if previous == set(allowed):
+            return
+        grants = json.loads(row["provider_grants_json"] or "{}")
+        current = {name: grants.get(name, "") if name in previous else uuid.uuid4().hex for name in allowed}
+        tx.execute("UPDATE projects SET provider_grants_json = ? WHERE project_id = ?",
+                   (json.dumps(current), row["project_id"]))
+
     def register_project(
         self,
         canonical_path: Path,
@@ -2538,6 +2594,8 @@ class StateStore:
             now = utc_now_iso()
             if routing_policy is None:
                 routing_policy = existing["routing_policy"] if existing else RoutingPolicy.SMART_ROUTING.value
+            if existing:
+                self._update_provider_grants(tx, existing, allowed_providers)
             if approved_workspace is not None:
                 expected_identity, expected_state = approved_workspace
                 actual_state = self.project_approval_state(self._row_to_project(existing)) if existing else None
@@ -2914,6 +2972,7 @@ class StateStore:
                 raise StoreError(f"Project not found: {project_id}")
             proj = self._row_to_project(row)
             new_allowed = allowed_providers if allowed_providers is not None else proj.allowed_providers
+            self._update_provider_grants(tx, row, new_allowed)
             new_failover = auto_failover if auto_failover is not None else proj.auto_failover
             new_resume = auto_resume if auto_resume is not None else proj.auto_resume
             new_policy = routing_policy if routing_policy is not None else proj.routing_policy
@@ -3313,7 +3372,7 @@ class StateStore:
         """Create a bounded WORKER session strictly authorized by the active DIRECTOR lease."""
         session_id = f"wrk-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
-        with self._admission_transaction(director, project_id) as tx:
+        with self._admission_transaction(director, project_id, target=provider) as tx:
             parent = tx.execute(
                 "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
                 (parent_session_id, project_id),
@@ -4498,7 +4557,7 @@ class StateStore:
         clean_spec = sanitize_execution_spec(execution_spec, working_dir=working_dir)
         spec_json = json.dumps(clean_spec, sort_keys=True) if clean_spec is not None else None
 
-        with self._admission_transaction(director, project_id, director_provider) as tx:
+        with self._admission_transaction(director, project_id, director_provider, target=assigned_provider) as tx:
             if rerun_of is not None and tx.execute(
                 "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, rerun_of),
             ).fetchone() is None:
@@ -6026,14 +6085,16 @@ class StateStore:
     def save_quota_snapshot(
         self, snapshot: QuotaSnapshot, *,
         merge: Callable[[QuotaSnapshot | None], QuotaSnapshot] | None = None,
-        director: DirectorAdmission | None = None,
+        director: ProjectAdmission | None = None,
     ) -> QuotaSnapshot:
-        with self._admission_transaction(director) as tx:
+        with self._admission_transaction(director, target=snapshot.provider) as tx:
             if merge is not None:
                 row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
                                  (snapshot.provider,)).fetchone()
                 current = self._decode_quota_snapshot(snapshot.provider, row[0]) if row else None
                 candidate = merge(current)
+                if director and candidate.provider != snapshot.provider:
+                    raise FencingTokenError("Quota observation changed profile")
                 if candidate is current:
                     return candidate
                 snapshot = candidate
@@ -6043,13 +6104,14 @@ class StateStore:
     def record_quota_measurement(
         self, attempt_id: str, *, task_id: str, parent_task_id: str | None, profile_id: str,
         provider: str, quota_pool: str | None, before: QuotaSnapshot | None, started_at: str,
+        director: DirectorAdmission | None = None,
     ) -> None:
         """Create one durable pre-call measurement without retaining raw provider output."""
         if self._read_only:
             return
         from oksoko.quota_history import quota_evidence
         evidence = quota_evidence(before)
-        with self.transaction() as tx:
+        with self._admission_transaction(director, target=profile_id) as tx:
             binding = tx.execute(
                 """SELECT t.task_id, t.parent_task_id FROM attempts a
                    JOIN tasks t ON t.task_id = a.task_id WHERE a.attempt_id = ?""", (attempt_id,),
@@ -6067,6 +6129,7 @@ class StateStore:
 
     def finish_quota_measurement(
         self, attempt_id: str, *, after: QuotaSnapshot | None, outcome: str, finished_at: str,
+        director: DirectorAdmission | None = None,
     ) -> None:
         """Finish a measurement; a crash leaves an explicit pending row."""
         if self._read_only:
@@ -6075,7 +6138,7 @@ class StateStore:
         allowed = {"succeeded", "failed", "canceled", "exception", "interrupted"}
         outcome = outcome if outcome in allowed else "failed"
         evidence = quota_evidence(after)
-        with self.transaction(busy_timeout_ms=500) as tx:
+        with self._admission_transaction(director, target=after.provider if after else None, busy_timeout_ms=500) as tx:
             tx.execute(
                 """UPDATE quota_history SET finished_at = ?, after_json = ?, outcome = ?
                    WHERE attempt_id = ? AND outcome = 'running'""",
@@ -6237,10 +6300,15 @@ class StateStore:
         finally:
             conn.close()
 
-    def list_quota_snapshots(self, *, conn: sqlite3.Connection | None = None) -> dict[str, QuotaSnapshot]:
+    def list_quota_snapshots(
+        self, *, conn: sqlite3.Connection | None = None, profiles: list[str] | None = None,
+    ) -> dict[str, QuotaSnapshot]:
         connection = conn or self._connect()
         try:
-            rows = connection.execute("SELECT provider, snapshot_json FROM quota_snapshots").fetchall()
+            sql = "SELECT provider, snapshot_json FROM quota_snapshots"
+            if profiles is not None:
+                sql += " WHERE provider IN (" + ",".join("?" for _ in profiles) + ")"
+            rows = connection.execute(sql, profiles or ()).fetchall()
             return {r["provider"]: self._decode_quota_snapshot(r["provider"], r["snapshot_json"]) for r in rows}
         finally:
             if conn is None:

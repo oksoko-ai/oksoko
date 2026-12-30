@@ -24,6 +24,7 @@ from oksoko.models import (
 )
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.runner import ProcessRunner, ProcessResult
+from oksoko.store import FencingTokenError
 
 
 class R2RegressionTests(unittest.TestCase):
@@ -136,6 +137,41 @@ class R2RegressionTests(unittest.TestCase):
         self.assertEqual(decision.selected_provider, fresh.provider)
         self.assertEqual([call.args[0] for call in probe.call_args_list], [peer.provider for peer in peers])
         self.assertEqual(self.engine.store.get_quota_snapshot(peers[0].provider), probes[peers[0].provider])
+
+    def test_director_shared_refresh_skips_unlisted_peers_and_fences_writes(self):
+        fresh, stale = self.seat(3, 80, 0), self.seat(4, 0, 301)
+        for reading in (fresh, stale):
+            self.engine.store.save_quota_snapshot(reading)
+        allowed = ["fixture", fresh.provider]
+        self.engine.update_project_config(self.repo, allowed_providers=allowed)
+
+        def admit():
+            project = self.engine.require_project(self.repo)
+            director = self.engine.director_admission(project, "fixture")
+            self.engine._enforce_explicit_reserve_admission(
+                fresh.provider, project, self.engine.store.list_quota_snapshots(), TaskPriority.NORMAL,
+                director=director,
+            )
+
+        with patch.object(self.engine.registry, "safe_probe_quota") as probe:
+            with self.assertRaises(QuotaAdmissionDenied):
+                admit()
+            probe.assert_not_called()
+        self.engine.update_project_config(self.repo, allowed_providers=[*allowed, stale.provider])
+        save = self.engine.store.save_quota_snapshot
+
+        def remove_before_save(*args, **kwargs):
+            self.engine.update_project_config(self.repo, allowed_providers=allowed)
+            return save(*args, **kwargs)
+
+        updated = replace(stale, observed_at=fresh.observed_at)
+        with patch.object(self.engine.registry, "safe_probe_quota", return_value=updated) as probe, \
+                patch.object(self.engine.store, "save_quota_snapshot", side_effect=remove_before_save) as write:
+            with self.assertRaises(FencingTokenError):
+                admit()
+            probe.assert_called_once_with(stale.provider)
+            write.assert_called_once()
+        self.assertEqual(self.engine.store.get_quota_snapshot(stale.provider), stale)
 
     def test_failed_sibling_refresh_keeps_shared_pool_denial(self):
         fresh, stale = self.seat(3, 80, 0), self.seat(4, 0, 301)
