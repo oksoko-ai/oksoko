@@ -158,8 +158,8 @@ from oksoko.security import (
 from oksoko.state_ownership import preflight, runtime_guard
 from oksoko.proof import delivery_evidence, extract_claims, summarize_proof
 from oksoko.store import (
-    EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, EffortBindingError, FencingTokenError, LeaseConflictError,
-    StateStore, StoreError, TaskAdmissionError,
+    EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, DirectorAdmission, EffortBindingError, FencingTokenError,
+    LeaseConflictError, StateStore, StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, has_managed_worker_marker,
     applied_delivery_digests, delivery_manifest_digest, safe_error_detail,
     is_sqlite_contention, sanitize_execution_spec,
@@ -1070,6 +1070,7 @@ class OksokoEngine:
     def refresh_quotas(
         self, providers: list[str] | None = None, *, persist: bool = True, refresh_shared_seats: bool = False,
         probe_diagnostics: dict[str, dict[str, Any]] | None = None,
+        director: DirectorAdmission | None = None,
     ) -> dict[str, QuotaSnapshot]:
         """Probe enabled adapters fault-isolated without scraping unofficial endpoints.
 
@@ -1103,7 +1104,7 @@ class OksokoEngine:
                     return current  # A concurrent observation won, possibly a runtime denial.
                 return merge_quota_observation(current, probed, datetime.now(timezone.utc))
 
-            result[name] = self.store.save_quota_snapshot(probed, merge=merge)
+            result[name] = self.store.save_quota_snapshot(probed, merge=merge, director=director)
         if persist and refresh_shared_seats and result:
             self._route(
                 snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
@@ -1247,6 +1248,7 @@ class OksokoEngine:
     def quota_summary(
         self, project_path: Path | None = None, *, project_id: str | None = None, persist: bool = True,
         refresh: bool = True, include_probe_diagnostics: bool = False,
+        director: DirectorAdmission | None = None,
     ) -> dict[str, Any]:
         """Return per-adapter snapshots alongside deduplicated shared quota pools.
 
@@ -1263,7 +1265,9 @@ class OksokoEngine:
             proj = self.store.get_project_by_path(project_path) if project_path else None
         providers = proj.allowed_providers if proj else self.registry.names()
         diagnostics: dict[str, dict[str, Any]] | None = {} if include_probe_diagnostics and refresh else None
-        snaps = self.refresh_quotas(providers, persist=persist, probe_diagnostics=diagnostics) if refresh else {}
+        snaps = self.refresh_quotas(
+            providers, persist=persist, probe_diagnostics=diagnostics, director=director,
+        ) if refresh else {}
         reserves = (
             {name: value for name, value in proj.quota_reserves.items() if name in providers}
             if proj else self.config.quota_reserves
@@ -2710,13 +2714,32 @@ class OksokoEngine:
         if any(not scope_allows(scope, sub.permission_scope) for sub in subtasks):
             raise PolicyViolationError("Worker permission scope exceeds its parent task's scope")
 
+    def director_admission(self, project: ProjectRecord, provider: str) -> DirectorAdmission:
+        """Pin both the persisted registration and the local adapter admitted for this connection."""
+        self.refresh_config()
+        adapter = self.registry.get(provider)
+        binding = self.registration_binding(provider)
+
+        def profile_current() -> bool:
+            self.refresh_config()
+            return (binding != REGISTRATION_UNKNOWN and self.registry.is_enabled(provider)
+                    and self.registry.get(provider) is adapter and self.registration_binding(provider) == binding)
+
+        return DirectorAdmission(
+            project.project_id, provider, binding, policy_lock=lambda: global_config_lock(self.paths),
+            profile_current=profile_current,
+        )
+
     def register_director_session(
         self, project: ProjectRecord, provider: str, mode: Mode, requested_scope: PermissionScope,
+        *, director: DirectorAdmission | None = None,
     ) -> SessionRecord:
         """Admit a director session for a client that manages its own director process."""
         self.refresh_config()
         root = Path(project.canonical_path)
         project, directory = self._project_for_request(root, expected_project_id=project.project_id)
+        if director:
+            director.verify(project, provider)
         scope = self._session_scope(mode, requested_scope)
         if self.paths.is_conversation_workspace(root) and mode != Mode.CHAT:
             raise PolicyViolationError("Internal conversation workspaces only allow CHAT mode or scoped panel work")
@@ -2727,10 +2750,10 @@ class OksokoEngine:
         self._require_routing_policy(project, provider)
         targets = self._probe_targets(project.allowed_providers, director_scope)
         self._enforce_explicit_reserve_admission(
-            provider, project, self.refresh_quotas(targets), TaskPriority.NORMAL,
+            provider, project, self.refresh_quotas(targets, director=director), TaskPriority.NORMAL,
         )
         return self.store.create_director_session(
-            project.project_id, provider, mode, permission_scope=scope, directory_identity=directory,
+            project.project_id, provider, mode, permission_scope=scope, directory_identity=directory, director=director,
         )
 
     @staticmethod
@@ -4428,10 +4451,12 @@ class OksokoEngine:
         )
         return cp
 
-    def _save_checkpoint_and_memory(self, *, fencing_token: int, **fields: Any) -> CheckpointRecord:
+    def _save_checkpoint_and_memory(
+        self, *, fencing_token: int, director: DirectorAdmission | None = None, **fields: Any,
+    ) -> CheckpointRecord:
         cp = self._build_checkpoint(**fields)
         return self.store.save_checkpoint(
-            cp, expected_session_id=cp.session_id, expected_fencing_token=fencing_token,
+            cp, expected_session_id=cp.session_id, expected_fencing_token=fencing_token, director=director,
         )
 
     def _private_memory_context(self, project: ProjectRecord, include_personal_memory: bool) -> str:
@@ -4950,6 +4975,7 @@ class OksokoEngine:
         _worker_choices: dict[str, CandidateEvidence] | None = None,
         _council_guard: Callable[[], str | None] | None = None,
         _launch_guard: Callable[[], str | None] | None = None,
+        _director: DirectorAdmission | None = None,
         _predecessor_outputs: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Delegate a bounded WORKER subtask strictly authorized by the active DIRECTOR.
@@ -5006,6 +5032,8 @@ class OksokoEngine:
         parent_session = self.store.get_session(parent_session_id)
         if parent_session is None:
             raise FencingTokenError(f"Unknown session: {parent_session_id}")
+        if _director:
+            _director.verify(self.require_project(project_root), parent_session.provider)
         if external_job_id is not None and (
             parent_session.provider != EXTERNAL_DIRECTOR_PROVIDER or not spec.provider
             or spec.idempotency_key != external_job_id or spec.permission_scope != PermissionScope.READ_ONLY
@@ -5143,7 +5171,9 @@ class OksokoEngine:
         project_memory = not pinned and not self.paths.is_conversation_workspace(project_root)
         quota_targets = [spec.provider] if pinned else project.allowed_providers
         targets = self._probe_targets(quota_targets, spec.permission_scope)
-        self.refresh_quotas([name for name in targets if not self.registry.explicit_dispatch_only(name)])
+        self.refresh_quotas(
+            [name for name in targets if not self.registry.explicit_dispatch_only(name)], director=_director,
+        )
 
         chosen_provider = spec.provider
         if chosen_provider is not None:
@@ -5275,6 +5305,7 @@ class OksokoEngine:
                 permission_scope=spec.permission_scope,
                 parent_task_id=parent_task_id,
                 max_parallel_workers=worker_limit,
+                director=_director,
             )
 
         worker_session = self._wait_for_worker_capacity(reserve_worker)
@@ -5307,6 +5338,7 @@ class OksokoEngine:
                 mandatory=spec.mandatory,
                 execution_spec=worker_execution_spec,
                 external_job_id=external_job_id,
+                director=_director,
             )
             if not created_new:
                 if task_rec.worktree_path:

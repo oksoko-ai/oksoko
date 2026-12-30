@@ -48,10 +48,130 @@ class MCPAttributionTests(unittest.TestCase):
         if denied:
             self.assertTrue("error" in response or response["result"]["isError"], response)
             self.assertNotIn("task_evidence", json.dumps(response))
-            return
+            return response
         result = response["result"]
         self.assertFalse(result["isError"], result)
         return json.loads(result["content"][0]["text"])
+
+    def director(self):
+        server = self.client(read_only=False)
+        session = self.call(server, "register_session", provider="claude", **self.path)
+        return server, dict(self.path, session_id=session["session_id"], fencing_token=session["fencing_token"])
+
+    def test_revocation_after_registration_releases_the_unreturned_lease(self):
+        server = self.client(read_only=False)
+        register = self.engine.register_director_session
+
+        def disable_after_registration(*args, **kwargs):
+            session = register(*args, **kwargs)
+            self.engine.disable_adapter("claude")
+            return session
+
+        with patch.object(self.engine, "register_director_session", side_effect=disable_after_registration):
+            response = self.call(server, "register_session", denied=True, provider="claude", **self.path)
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertNotIn("fencing_token", str(response))
+        project = self.engine.require_project(self.project)
+        self.assertFalse(self.engine.store.get_lease(project.project_id).active)
+        self.assertFalse(server._owned_sessions)
+        self.call(server, "status", denied=True, **self.path)
+        self.call(server, "register_session", provider="codex", **self.path)
+        server.serve_stdio(io.BytesIO(), io.BytesIO())
+
+    def test_replaced_director_cannot_get_cached_worker_output_or_use_other_project_tools(self):
+        server, args = self.director()
+        request = dict(args, description="Review README", provider="codex", idempotency_key="review")
+        completed = self.call(server, "delegate_worker", **request)
+        self.engine.registry.unregister("claude")
+        self.engine.registry.register(FakeAdapter("claude"))
+        with patch.object(self.engine.registry, "safe_probe_quota") as probe:
+            for name, params in (("delegate_worker", request), ("status", self.path), ("quota", {}),
+                                 ("trace", {"task_id": completed["task_id"]}), ("route_explain", {})):
+                with self.subTest(tool=name):
+                    result = self.call(server, name, denied=True, **params)
+                    self.assertIn("UNAUTHORIZED", str(result))
+            probe.assert_not_called()
+        self.assertEqual(len(self.worker.calls), 1)
+        self.call(server, "close_session", **args)
+        self.call(server, "status", denied=True, **self.path)
+        self.call(self.client(), "status", **self.path)
+
+    def test_revocation_while_reading_cached_evidence_withholds_the_result(self):
+        server, args = self.director()
+        request = dict(args, description="Review README", provider="codex", idempotency_key="review")
+        self.worker.enqueue(FakeScriptStep(stdout="Private worker response"))
+        self.call(server, "delegate_worker", **request)
+        evidence = server._project_evidence
+
+        def revoke(*args):
+            result = evidence(*args)
+            self.engine.update_project_config(self.project, allowed_providers=["codex"])
+            return result
+
+        with patch.object(server, "_project_evidence", side_effect=revoke) as collect:
+            response = self.call(server, "delegate_worker", denied=True, **request)
+            collect.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertNotIn("Private worker response", str(response))
+        self.assertEqual(len(self.worker.calls), 1)
+        self.call(server, "close_session", **args)
+
+    def test_revocation_before_worker_session_or_task_creation_stops_admission(self):
+        store = self.engine.store
+        for boundary in ("create_worker_session", "create_task"):
+            with self.subTest(boundary=boundary):
+                server, args = self.director()
+                create = getattr(store, boundary)
+
+                def revoke(*args, **kwargs):
+                    self.engine.update_project_config(self.project, allowed_providers=["codex"])
+                    return create(*args, **kwargs)
+
+                with patch.object(store, boundary, side_effect=revoke) as admission:
+                    response = self.call(server, "delegate_worker", denied=True, description="Review",
+                                         provider="codex", **args)
+                    admission.assert_called_once()
+                self.assertIn("UNAUTHORIZED", str(response))
+                self.assertEqual(self.worker.calls, [])
+                self.assertEqual(store.list_tasks(), [])
+                self.call(server, "close_session", **args)
+                self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+
+    def test_disabled_director_cannot_launch_an_enabled_worker_at_the_gate(self):
+        server, args = self.director()
+        store = self.engine.store
+        authorize = store.authorize_attempt_launch
+
+        def disable_at_gate(*args, **kwargs):
+            self.engine.disable_adapter("claude")
+            return authorize(*args, **kwargs)
+
+        with patch.object(store, "authorize_attempt_launch", side_effect=disable_at_gate) as gate:
+            response = self.call(server, "delegate_worker", denied=True, description="Review",
+                                 provider="codex", **args)
+            gate.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        task, = store.list_tasks()
+        self.assertEqual(store.count_attempts(task.task_id), 0)
+        self.assertNotEqual(store.get_session(task.session_id).status, "active")
+        self.call(server, "close_session", **args)
+
+    def test_revocation_during_quota_probe_prevents_persistence(self):
+        server, args = self.director()
+        before = self.engine.store.quota_snapshot_records()
+        probe = self.engine.registry.safe_probe_quota
+
+        def revoke(*args, **kwargs):
+            result = probe(*args, **kwargs)
+            self.engine.registry.disable("claude")
+            return result
+
+        with patch.object(self.engine.registry, "safe_probe_quota", side_effect=revoke) as probes:
+            response = self.call(server, "quota", denied=True)
+            probes.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertEqual(self.engine.store.quota_snapshot_records(), before)
+        self.call(server, "close_session", **args)
 
     def test_delegation_and_status_distinguish_plans_from_reports(self):
         server = self.client(read_only=False)

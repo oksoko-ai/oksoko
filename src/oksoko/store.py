@@ -131,6 +131,22 @@ class FencingTokenError(StoreError):
     """Raised when a stale or unauthorized session attempts a privileged write."""
 
 
+@dataclass(frozen=True)
+class DirectorAdmission:
+    """A client director's pinned registration and the policy that can revoke it."""
+
+    project_id: str
+    provider: str
+    binding: str
+    policy_lock: Callable[[], AbstractContextManager[None]]
+    profile_current: Callable[[], bool]
+
+    def verify(self, project: ProjectRecord, provider: str | None = None) -> None:
+        if (project.project_id != self.project_id or self.provider not in project.allowed_providers
+                or provider not in (None, self.provider) or not self.profile_current()):
+            raise FencingTokenError("The registered director is no longer authorized")
+
+
 class TaskCanceledError(StoreError):
     """Task admission stopped after a durable cancellation request."""
 
@@ -1211,6 +1227,24 @@ class StateStore:
             raise
         finally:
             conn.close()
+
+    @contextmanager
+    def _admission_transaction(
+        self, director: DirectorAdmission | None, project_id: str | None = None, provider: str | None = None,
+    ) -> Iterator[sqlite3.Connection]:
+        # Match launch lock ordering. Hold operator policy through commit and read
+        # the current allowlist under the same SQLite writer as the mutation.
+        with (director.policy_lock() if director else nullcontext()), self.transaction() as tx:
+            if director:
+                if project_id is None:
+                    project_id = director.project_id
+                self._verify_project_identity_tx(tx, project_id, record=False)
+                project = self._row_to_project(self._require_active_project_tx(tx, project_id))
+                director.verify(project, provider)
+            yield tx
+            if director:
+                # In-process registry edits do not take the operator's file lock.
+                director.verify(project, provider)
 
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
@@ -3079,6 +3113,7 @@ class StateStore:
         pid_alive_fn: Callable[[int | None], bool] = default_pid_alive,
         reclaim_stale: bool = True,
         directory_identity: str | None = None,
+        director: DirectorAdmission | None = None,
     ) -> SessionRecord:
         """Create a DIRECTOR session and acquire the exclusive project write lease.
 
@@ -3095,7 +3130,7 @@ class StateStore:
 
         self._prepare_director_acquisition(project_id, pid_alive_fn, reclaim_stale=reclaim_stale, shared_read=False)
 
-        with self.transaction() as tx:
+        with self._admission_transaction(director, project_id, provider) as tx:
             self._verify_project_identity_tx(tx, project_id, directory_identity=directory_identity)
             lease_row = self._project_lease_row(tx, project_id)
 
@@ -3273,17 +3308,20 @@ class StateStore:
         permission_scope: PermissionScope = PermissionScope.READ_ONLY,
         parent_task_id: str | None = None,
         max_parallel_workers: int | None = None,
+        director: DirectorAdmission | None = None,
     ) -> SessionRecord:
         """Create a bounded WORKER session strictly authorized by the active DIRECTOR lease."""
         session_id = f"wrk-{uuid.uuid4().hex[:12]}"
         now = utc_now_iso()
-        with self.transaction() as tx:
+        with self._admission_transaction(director, project_id) as tx:
             parent = tx.execute(
                 "SELECT * FROM sessions WHERE session_id = ? AND project_id = ?",
                 (parent_session_id, project_id),
             ).fetchone()
             if not parent:
                 raise FencingTokenError(f"Parent session not found in project: {parent_session_id}")
+            if director and parent["provider"] != director.provider:
+                raise FencingTokenError("Worker parent does not match the registered director")
             if parent["role"] != Role.DIRECTOR.value:
                 raise FencingTokenError(
                     f"Session {parent_session_id} has role={parent['role']}; WORKER cannot delegate"
@@ -4444,6 +4482,7 @@ class StateStore:
         external_job_id: str | None = None,
         rerun_of: str | None = None,
         from_checkpoint_id: str | None = None,
+        director: DirectorAdmission | None = None,
     ) -> tuple[TaskRecord, bool]:
         """Create a task idempotently. Returns (task, created_new)."""
         validate_task_timeout(timeout_seconds)
@@ -4459,7 +4498,7 @@ class StateStore:
         clean_spec = sanitize_execution_spec(execution_spec, working_dir=working_dir)
         spec_json = json.dumps(clean_spec, sort_keys=True) if clean_spec is not None else None
 
-        with self.transaction() as tx:
+        with self._admission_transaction(director, project_id, director_provider) as tx:
             if rerun_of is not None and tx.execute(
                 "SELECT 1 FROM tasks WHERE project_id = ? AND task_id = ?", (project_id, rerun_of),
             ).fetchone() is None:
@@ -5987,8 +6026,9 @@ class StateStore:
     def save_quota_snapshot(
         self, snapshot: QuotaSnapshot, *,
         merge: Callable[[QuotaSnapshot | None], QuotaSnapshot] | None = None,
+        director: DirectorAdmission | None = None,
     ) -> QuotaSnapshot:
-        with self.transaction() as tx:
+        with self._admission_transaction(director) as tx:
             if merge is not None:
                 row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
                                  (snapshot.provider,)).fetchone()
@@ -6241,13 +6281,14 @@ class StateStore:
         *,
         expected_session_id: str | None = None,
         expected_fencing_token: int | None = None,
+        director: DirectorAdmission | None = None,
     ) -> CheckpointRecord:
         if expected_session_id != checkpoint.session_id or expected_fencing_token is None:
             raise FencingTokenError("Checkpoint requires its director's fencing credentials")
         credentials = (expected_session_id, expected_fencing_token)
         values = self._checkpoint_values(checkpoint)
         clean_next_step = sanitize_persisted_text(checkpoint.next_step)
-        with self.transaction() as tx:
+        with self._admission_transaction(director, checkpoint.project_id, checkpoint.director_provider) as tx:
             self._verify_fencing_tx(tx, checkpoint.project_id, *credentials)
             existing = tx.execute(
                 """SELECT pending_publication FROM checkpoints WHERE checkpoint_id = ? AND project_id = ?

@@ -73,6 +73,23 @@ class MemorySyncTests(unittest.TestCase):
         session = self.call(server, name="oksoko_register_session", provider=provider)
         return {k: session[k] for k in ("session_id", "fencing_token")}
 
+    def assert_revoked_writes(self, server, session):
+        store = server.engine.store
+        project_id = self.project.project_id
+        before = store.list_memory_checkpoints(project_id)
+        events = store.list_events(project_id=project_id, event_type="checkpoint.saved")
+        with (patch.object(server.engine, "_build_checkpoint") as build,
+              patch.object(server.engine, "delegate_subtask") as delegate):
+            for tool, args in (("oksoko_checkpoint", dict(summary="Revoked", next_step="Do not publish")),
+                               ("oksoko_delegate_worker", dict(description="Do not dispatch"))):
+                result = self.call(server, name=tool, denied=True, **session, **args)
+                self.assertIn("UNAUTHORIZED", str(result))
+            build.assert_not_called()
+            delegate.assert_not_called()
+        self.assertEqual(store.list_memory_checkpoints(project_id), before)
+        self.assertEqual(store.list_events(project_id=project_id, event_type="checkpoint.saved"), events)
+        self.assertTrue(store.get_lease(project_id).active)
+
     def named_session(self):
         # Separate operator and MCP engines to exercise disk-backed refresh.
         root = self.root / "account"
@@ -228,6 +245,7 @@ class MemorySyncTests(unittest.TestCase):
         initial = self.call(server, mode="summary")
         self.assertIn("hidden after revocation", str(initial))
         self.engine.update_project_config(self.path, allowed_providers=["second"])
+        self.assert_revoked_writes(server, session)
         for options in ({"mode": "delta", "cursor": initial["cursor"], "context_retained": True},
                         {"mode": "summary"}, {"mode": "search", "query": "hidden"}):
             self.assertNotIn("hidden after revocation", str(self.call(server, denied=True, **options)))
@@ -239,6 +257,7 @@ class MemorySyncTests(unittest.TestCase):
         initial = self.call(server, mode="summary")
         self.assertIn("restricted workspace", str(initial))
         self.engine.remove_auth_profile("codex-blue", confirm=True)
+        self.assert_revoked_writes(server, session)
         with patch.object(server._memory_sync, "read") as read:
             for options in ({}, {"mode": "full"}, {"mode": "summary"}, {"mode": "search", "query": "restricted"},
                             {"mode": "delta", "cursor": initial["cursor"], "context_retained": True}):
@@ -257,6 +276,7 @@ class MemorySyncTests(unittest.TestCase):
         initial = self.call(server, mode="summary")
         self.engine.remove_auth_profile("codex-blue", confirm=True)
         self.engine.add_auth_profile("codex-blue", provider="codex", config_root=root, confirm=True)
+        self.assert_revoked_writes(server, session)
         self.call(server, mode="summary", denied=True)
         self.call(server, mode="delta", cursor=initial["cursor"], context_retained=True, denied=True)
         self.call(server, name="oksoko_close_session", **session)
@@ -264,6 +284,7 @@ class MemorySyncTests(unittest.TestCase):
         fresh = self.delta(initial, server)
         self.assertTrue(fresh["reset"])
         self.assertIn("restricted workspace", str(fresh))
+        self.call(server, name="oksoko_checkpoint", summary="New session", next_step="Continue", **replacement)
         self.call(server, name="oksoko_close_session", **replacement)
 
     def test_revocation_during_read_discards_the_response(self):
@@ -286,7 +307,69 @@ class MemorySyncTests(unittest.TestCase):
         server = self.client(read_only=False)
         session = self.register(server, "first")
         self.engine.registry.disable("first")
+        self.assert_revoked_writes(server, session)
         self.call(server, mode="summary", denied=True)
+        self.call(server, name="oksoko_close_session", **session)
+
+    def test_profile_recreated_at_checkpoint_save_cannot_replace_latest_memory(self):
+        server, session, root = self.named_session()
+        args = dict(name="oksoko_checkpoint", next_step="Continue", **session)
+        first = self.call(server, summary="Authorized state", **args)
+        store = server.engine.store
+        save = store.save_checkpoint
+
+        def replace_before_writer(*args, **kwargs):
+            self.engine.remove_auth_profile("codex-blue", confirm=True)
+            self.engine.add_auth_profile("codex-blue", provider="codex", config_root=root, confirm=True)
+            return save(*args, **kwargs)
+
+        with patch.object(store, "save_checkpoint", side_effect=replace_before_writer) as writer:
+            response = self.call(server, denied=True, summary="Revoked state", **args)
+            writer.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        latest, = store.list_memory_checkpoints(self.project.project_id)
+        self.assertEqual(latest.checkpoint_id, first["checkpoint_id"])
+        self.assertEqual(len(store.list_events(event_type="checkpoint.saved")), 1)
+        self.assertNotIn("Revoked state", str(self.call()))
+        self.call(server, name="oksoko_close_session", **session)
+
+    def test_allowlist_loss_during_checkpoint_preparation_prevents_publication(self):
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        build = self.engine._build_checkpoint
+
+        def revoke_after_build(**kwargs):
+            checkpoint = build(**kwargs)
+            self.engine.update_project_config(self.path, allowed_providers=["second"])
+            return checkpoint
+
+        with patch.object(self.engine, "_build_checkpoint", side_effect=revoke_after_build) as prepare:
+            response = self.call(server, name="oksoko_checkpoint", denied=True, summary="Revoked",
+                                 next_step="Stop", **session)
+            prepare.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertIsNone(self.engine.store.get_latest_checkpoint(self.project.project_id))
+        self.assertFalse(self.engine.store.list_events(event_type="checkpoint.saved"))
+        server.serve_stdio(io.BytesIO(), io.BytesIO())
+        self.assertFalse(self.engine.store.get_lease(self.project.project_id).active)
+
+    def test_local_disable_before_checkpoint_commit_rolls_back_record_and_event(self):
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        store = self.engine.store
+        insert = store._insert_checkpoint_tx
+
+        def disable_after_insert(*args, **kwargs):
+            insert(*args, **kwargs)
+            self.engine.registry.disable("first")
+
+        with patch.object(store, "_insert_checkpoint_tx", side_effect=disable_after_insert) as write:
+            response = self.call(server, name="oksoko_checkpoint", denied=True, summary="Revoked",
+                                 next_step="Stop", **session)
+            write.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertIsNone(store.get_latest_checkpoint(self.project.project_id))
+        self.assertFalse(store.list_events(event_type="checkpoint.saved"))
         self.call(server, name="oksoko_close_session", **session)
 
     def test_large_single_line_edits_are_small_and_exact_after_redaction(self):

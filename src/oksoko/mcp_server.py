@@ -23,7 +23,7 @@ from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
 from oksoko.config import OksokoPaths, linux_state_dirs
 from oksoko.conversation import ConversationError, ConversationService
-from oksoko.core import REGISTRATION_UNKNOWN, OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
+from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
 from oksoko.mcp_attribution import task_evidence
 from oksoko.memory_sync import MemorySync
@@ -34,7 +34,7 @@ from oksoko.observability import TaskTimelineNotFoundError
 from oksoko.platform import UnsafePathError, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
-    EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, FencingTokenError, LeaseConflictError, StoreError,
+    EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, DirectorAdmission, FencingTokenError, LeaseConflictError, StoreError,
     sqlite_error_message,
 )
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
@@ -549,7 +549,7 @@ class OksokoMCPServer:
         self._owned_sessions: dict[str, str] = {}
         # Write-capable connections are single-project. Closing a lease must
         # not turn a revoked director back into an unbound local reader.
-        self._memory_registration: tuple[str, str] | None = None
+        self._director: DirectorAdmission | None = None
         self._initialized = False
         self._memory_sync = MemorySync()
 
@@ -635,15 +635,6 @@ class OksokoMCPServer:
             raise FencingTokenError(
                 f"Session {session_id} is not owned by this MCP connection for project {project_id}"
             )
-
-    def _verify_memory_registration(self, project: ProjectRecord) -> None:
-        if self._memory_registration is None:
-            return
-        provider, binding = self._memory_registration
-        self.engine.refresh_config()
-        if (provider not in project.allowed_providers or not self.engine.registry.is_enabled(provider)
-                or binding == REGISTRATION_UNKNOWN or self.engine.registration_binding(provider) != binding):
-            raise SecurityError("The registered memory session is no longer authorized")
 
     @staticmethod
     def _rpc_error(req_id: str | int | None, code: int, message: str) -> dict[str, Any]:
@@ -744,6 +735,23 @@ class OksokoMCPServer:
         if name in _WRITE_TOOLS and self.read_only:
             raise SecurityError(f"MCP server is running in read-only mode; tool {name!r} denied")
 
+        # A fresh registration has its own admission. Closing a session only
+        # releases the connection's fenced lease and must survive revocation.
+        director = self._director
+        if director is None or name in ("oksoko_register_session", "oksoko_close_session"):
+            return self._dispatch_tool(name, args, pending)
+        path = args.get("project_path", str(self.bound_project_path))
+        director.verify(self._bound_project(path))
+        result = self._dispatch_tool(name, args, pending)
+        # Checkpoint authorization is atomic with publication. For reads and
+        # worker results (including cached ones), withhold data on revocation.
+        if name != "oksoko_checkpoint":
+            director.verify(self._bound_project(path))
+        return result
+
+    def _dispatch_tool(
+        self, name: str, args: dict[str, Any], pending: _PendingRequest | None,
+    ) -> dict[str, Any]:
         if name == "oksoko_projects":
             if not self.multi_project:
                 raise SecurityError("oksoko_projects requires --multi-project")
@@ -770,7 +778,7 @@ class OksokoMCPServer:
             project_id = self._bound_project_id
             if self.multi_project:
                 project_id = self._bound_project(args["project_path"]).project_id
-            return self.engine.quota_summary(project_id=project_id, persist=not self.read_only)
+            return self.engine.quota_summary(project_id=project_id, persist=not self.read_only, director=self._director)
 
         if name == "oksoko_trace":
             project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
@@ -811,19 +819,19 @@ class OksokoMCPServer:
 
         if name == "oksoko_read_memory":
             proj = self._bound_project(args["project_path"])
-            self._verify_memory_registration(proj)
+            director = self._director
             lease = None
             if proj.project_id in self._owned_sessions.values():
                 lease = self.engine.store.get_lease(proj.project_id)
-                if (not lease or not lease.active or not self._memory_registration
-                        or lease.provider != self._memory_registration[0]):
+                if not lease or not lease.active or not director or lease.provider != director.provider:
                     raise SecurityError("The registered memory session is no longer authorized")
                 self._verify_connection_owns_session(lease.session_id, proj.project_id)
             # Private workspace entries belong to the local control context.
             # External receipts and worker bindings grant no such permission.
             result = self._memory_sync.read(
                 self.engine, proj, args,
-                connection=(self._external_owner_fingerprint, self.external_worker, self._memory_registration,
+                connection=(self._external_owner_fingerprint, self.external_worker,
+                            (director.provider, director.binding) if director else None,
                             self.read_only, self.allow_workspace_write, self._external_workflows),
                 allow_entries=self.external_worker is None and self._external_owner_fingerprint is None,
             )
@@ -831,7 +839,6 @@ class OksokoMCPServer:
                 self.engine.store.verify_director_lease(proj.project_id, lease.session_id, lease.fencing_token)
             if self._bound_project(args["project_path"]) != proj:
                 raise SecurityError("Project binding changed during memory read")
-            self._verify_memory_registration(proj)
             return result
 
         if name == "oksoko_register_session":
@@ -841,15 +848,22 @@ class OksokoMCPServer:
                 raise FencingTokenError("WORKER cannot self-register as DIRECTOR")
             proj = self._bound_project(args["project_path"])
             provider = str(args["provider"])
-            self.engine.refresh_config()
+            director = self.engine.director_admission(proj, provider)
             if (is_agy_provider_name(provider) or self.engine.registry.is_native_agy(provider)
                     or self.engine.registry.explicit_dispatch_only(provider)):
                 raise SecurityError("Antigravity is unavailable for MCP director registration")
             mode = Mode(str(args.get("mode", "team")).lower())
-            binding = self.engine.registration_binding(provider)
-            session = self.engine.register_director_session(proj, provider, mode, self._requested_scope(args))
+            session = self.engine.register_director_session(
+                proj, provider, mode, self._requested_scope(args), director=director,
+            )
             self._owned_sessions[session.session_id] = proj.project_id
-            self._memory_registration = (provider, binding)
+            self._director = director
+            try:
+                director.verify(self._bound_project(args["project_path"]), session.provider)
+            except BaseException:
+                self.engine._release_session(session.session_id, status="failed")
+                self._owned_sessions.pop(session.session_id, None)
+                raise
             return {
                 "session_id": session.session_id,
                 "project_id": proj.project_id,
@@ -875,10 +889,13 @@ class OksokoMCPServer:
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
             self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
+            director = self._director
             sess = self.engine.store.get_session(session_id)
-            assert sess is not None
+            if not director or not sess or sess.provider != director.provider:
+                raise SecurityError("Session does not match the registered director")
             cp = self.engine._save_checkpoint_and_memory(
                 project=proj,
+                director=director,
                 session_id=session_id,
                 task_id=None,
                 director_provider=sess.provider,
@@ -901,6 +918,18 @@ class OksokoMCPServer:
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
             self._verify_connection_owns_session(session_id, proj.project_id)
+            director = self._director
+            if not director:
+                raise SecurityError("Missing director registration")
+
+            def launch_guard() -> str | None:
+                # Also called with the project and global policy locks held.
+                try:
+                    director.verify(self._bound_project(args["project_path"]))
+                except (StoreError, PolicyViolationError, SecurityError):
+                    return "The registered director is no longer authorized"
+                return None
+
             spec = SubtaskSpec(
                 description=str(args["description"]),
                 provider=args.get("provider"), model=args.get("model"), effort=args.get("effort"),
@@ -918,6 +947,8 @@ class OksokoMCPServer:
                 spec=spec,
                 priority=TaskPriority(str(args.get("priority", "normal"))),
                 request_cancel_event=pending.canceled if pending else None,
+                _director=director,
+                _launch_guard=launch_guard,
             )
             result["task_evidence"] = self._project_evidence(result["task_id"], proj.project_id)
             return result
@@ -1256,7 +1287,7 @@ class OksokoMCPServer:
                 except Exception:
                     pass
             self._owned_sessions.clear()
-            self._memory_registration = None
+            self._director = None
             self._memory_sync = MemorySync()
         if framing_error is not None:
             write(*framing_error)
