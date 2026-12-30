@@ -26,6 +26,11 @@ _EXPLICIT_TRUNCATION_RE = re.compile(
     r"|(?:\.{3}|…)\s*(?:etc\.?|and\s+so\s+on|more\s+files?)\s*$",
     re.IGNORECASE,
 )
+# Only a literal followed by more prose on the same line is unambiguous.
+# Keep terminal markers, extended notices and unmatched quotes fail-closed.
+_INLINE_TRUNCATION_LITERAL_RE = re.compile(
+    r"""(?<!\S)([`'"])\[truncated\]\1(?=[,.:;!?]?[ \t]+\w)"""
+)
 _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     r"(?m)^\s*(?:[-*+]|\d+[.)])?\s*(?:\.{3}|…)\s*$"
     r"|(?:\.{3}|…)\s*$"
@@ -190,8 +195,9 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     marker = _STORED_CUT_RE.search(output)
     if marker is not None and marker.start() <= MAX_PERSISTED_TEXT_CHARS:
         return True
-    if _EXPLICIT_TRUNCATION_RE.search(output):
-        return True
+    for indicator in _EXPLICIT_TRUNCATION_RE.finditer(output):
+        if not _INLINE_TRUNCATION_LITERAL_RE.match(output, indicator.start() - 1):
+            return True
     if len(re.findall(r"(?m)^```", output)) % 2 == 1:
         return True
     if exhaustive and _EXHAUSTIVE_ELLIPSIS_RE.search(output.rstrip()):
