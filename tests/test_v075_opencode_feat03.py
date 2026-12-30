@@ -424,6 +424,7 @@ class OpenCodeManagedTests(OpenCodeFixture):
         result = council.run("Compare options", members=["opencode", "fixture"], chair="fixture", timeout=10)
         self.assertIn("opencode", {member["provider"] for member in result["reviewers"]})
         self.assertTrue(any(row["role"] == "council" and row["model"] == B and row["ok"]
+                            and row["category"] == CATEGORY
                             for row in self.history.read()))
 
     def test_default_council_runs_opencode_with_verified_catalog_and_unknown_quota(self):
@@ -435,6 +436,7 @@ class OpenCodeManagedTests(OpenCodeFixture):
         result = Council(self.engine, self.project).run("Compare options", chair="fixture", timeout=10)
         self.assertIn("opencode", {member["provider"] for member in result["reviewers"]})
         self.assertTrue(any(row["role"] == "council" and row["model"] == B and row["ok"]
+                            and row["category"] == CATEGORY
                             for row in self.history.read()))
 
     def test_default_council_excludes_opencode_with_quota_hold_or_no_free_models(self):

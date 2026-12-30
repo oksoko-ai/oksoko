@@ -2052,6 +2052,10 @@ class TwoFamilyCouncilTests(unittest.TestCase):
         with patch.object(Council, "_plan_selection") as select, patch.object(Council, "_eligible") as admit:
             run = self.run_council(path="docs/missing.txt")
         self.assertIn("required source", run["reason"])
+        self.assertIn("docs/missing.txt", run["reason"])
+        self.assertIn("pinned commit", run["reason"])
+        for option in run["source_preflight"]["options"]:
+            self.assertIn(option, run["reason"])
         select.assert_not_called()
         admit.assert_not_called()
 

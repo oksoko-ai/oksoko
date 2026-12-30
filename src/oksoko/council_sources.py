@@ -164,7 +164,8 @@ def pinned_sources(root, commit, paths, excludes, readers=(), *, preflight=None)
     if missing or size_issues:
         issues = []
         if missing:
-            issues.append("Missing or not a regular tracked file at the pinned commit: " + ", ".join(missing))
+            issues.append("A required source is missing or not a regular tracked file at the pinned commit: "
+                          + ", ".join(missing))
         for issue in size_issues:
             issues.append(f"{issue['path']} ({issue['bytes']} bytes) is outside the bounded required source "
                           f"range of 1 to {issue['limit_bytes']} bytes")

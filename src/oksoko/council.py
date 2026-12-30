@@ -1884,10 +1884,13 @@ class Council:
             contract = ""
             if summary.get("required_sources"):
                 contract = source_contract(summary.get("source_prompt_version"))
+            # Saved dispatches bind the exact prompt. Keep "report" out of new
+            # instructions so the brief determines whether this is a report request.
+            document = "review" if summary.get("review_prompt_version") == 2 else "source report"
             return ("Review the project read-only against the brief. Give concrete findings "
                     "with evidence. Start each finding with a single header line: "
                     "F-01 | location | severity | short description | evidence reference. "
-                    "Use unique numbers within your source report. Put supporting "
+                    f"Use unique numbers within your {document}. Put supporting "
                     "evidence after its header. Do not read credentials or login files.\n\n" + contract + brief)
         binding = self._frozen_binding(summary)
         if binding != summary.get("frozen_binding"):
@@ -2383,6 +2386,8 @@ class Council:
             settings.append(summary["source_paths"])
         if "source_prompt_version" in summary:
             settings.append({"source_prompt_version": summary["source_prompt_version"]})
+        if "review_prompt_version" in summary:
+            settings.append({"review_prompt_version": summary["review_prompt_version"]})
         members = [
             [entry[key] for key in ("provider", "agent", "effective_quota_pool", "configured_model", "round", "report_id")]
             + [entry[key][field] for key in ("model", "effort") for field in ("requested", "planned")]
@@ -3803,6 +3808,7 @@ class Council:
             "reviewers": [], "skipped": [], "chair": chair, "writer": None, "auditor": auditor,
             "deliverable_task_ids": [], "base_commit": None, "pinned_checkout": False,
             "rounds": rounds, "report_version": _REPORT_VERSION, "timeout": timeout,
+            "review_prompt_version": 2,
             "explicit_members": members is not None, "members": plan, "round_members": {"1": plan},
             "round_reports": {"1": [], "2": []}, "round_1_snapshot": [], "decisions": [], "roles": roles,
             "quota_pools": [{"effective_quota_pool": pool, "members": names} for pool, names in pools.items()],
