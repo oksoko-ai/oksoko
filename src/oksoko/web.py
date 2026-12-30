@@ -424,6 +424,7 @@ class Submission:
     priority: TaskPriority = TaskPriority.NORMAL
     activity_id: str | None = None
     first_task: bool = False
+    first_registration: str | None = None
 
     def permits_project(self, project: ProjectRecord) -> bool:
         return not self.first_task or (
@@ -701,11 +702,17 @@ class PanelJobs:
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
                scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
                effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL,
-               directory_identity: str | None | object = ANY_DIRECTORY, first_task: bool = False) -> str:
+               directory_identity: str | None | object = ANY_DIRECTORY, first_task: bool = False,
+               first_registration: str | None = None) -> str:
         job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority,
                          first_task=first_task)
         if not job.permits_project(project):
             raise RequestError(409, "error.project_policy")
+        if first_task:
+            registration = self.engine.registration_binding(provider)
+            if first_registration is not None and first_registration != registration:
+                raise RequestError(409, "error.project_policy")
+            job = replace(job, first_registration=registration)
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
@@ -789,6 +796,8 @@ class PanelJobs:
                 model=job.model, effort=job.effort, priority=job.priority,
                 mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
                 timeout_seconds=ATTEMPT_TIMEOUT, idempotency_key=job.key,
+                **({"first_registration": job.first_registration or self.engine.registration_binding(job.provider)}
+                   if job.first_task else {}),
                 allow_paid_api_fallback=False,
             )
         except LeaseConflictError:
@@ -2215,6 +2224,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 "quota": {**quota, "usable_pct": usable, "hard_threshold_pct": threshold,
                           "telemetry_exception": telemetry_exception} if quota else None,
                 "blockers": blockers, "next_action": action, "routable": routable,
+                **({"registration": engine.registration_binding(name)} if project and routable else {}),
                 "explicit_only": bool(candidate.get("explicit_only")),
                 **({"chat_only_note": translate(lang, "agent.grok_chat_only")} if card["kind"] == "grok" else {}),
                 "can_acknowledge_billing": binding is not None, "billing_binding": binding,
@@ -2348,7 +2358,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
     def _read_submission(self) -> tuple[ProjectRecord, str, dict[str, Any]]:
         data = self._read_json()
         first_task = data.pop("first_task", False)
-        if type(first_task) is not bool:
+        registration = data.pop("first_registration", None) if first_task is True else None
+        if type(first_task) is not bool or (registration is not None and not isinstance(registration, str)):
             raise RequestError(400, "error.submission")
         if (not {"project_id", "prompt"} <= data.keys() <= {
                 "project_id", "prompt", "provider", "scope", "model", "effort", "priority",
@@ -2372,6 +2383,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         options["directory_identity"] = directory_identity
         if first_task:
             options["first_task"] = True
+            if registration is not None:
+                options["first_registration"] = registration
         for key in ("model", "effort"):
             validate_option_operand(options.get(key), key)
         return project, prompt.strip(), options

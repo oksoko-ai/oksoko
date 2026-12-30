@@ -10,6 +10,99 @@ from tests.test_v066_panel_ui import BROWSER, STATIC
 
 
 class FirstTaskDispatch(unittest.TestCase):
+    def setUp(self):
+        from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+        from oksoko.adapters.registry import AdapterRegistry
+        from oksoko.config import resolve_paths
+        from oksoko.core import OksokoEngine
+        from oksoko.web import PanelJobs, Submission
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = root / "project"
+        self.path.mkdir()
+        self.one = FakeAdapter("one", script=[FakeScriptStep(returncode=1, stderr="429 quota exceeded")])
+        self.two = FakeAdapter("two")
+        self.paths = resolve_paths(root / "state")
+        self.registry = AdapterRegistry([self.one, self.two], opt_in_approved=True)
+        self.jobs = object.__new__(PanelJobs)
+        self.jobs.engine = self.engine = OksokoEngine(paths=self.paths, registry=self.registry)
+        project = self.engine.init_project(self.path, allowed_providers=["one", "two"],
+                                           auto_failover=False, auto_resume=True)
+        self.job = Submission("first", project.project_id, "inspect", "one", first_task=True)
+
+    def test_policy_changes_after_panel_check(self):
+        from unittest.mock import patch
+        original = self.engine.run_managed_task
+
+        def changed(**kwargs):
+            self.engine.update_project_config(self.path, auto_failover=True)
+            return original(**kwargs)
+
+        with patch.object(self.engine, "run_managed_task", changed):
+            self.assertIsNone(self.jobs._dispatch(self.job))
+        self.assertEqual(len(self.one.calls), 1)
+        self.assertFalse(self.two.calls)
+
+    def test_paused_first_task_cannot_switch_after_restart(self):
+        from oksoko.core import OksokoEngine
+        from oksoko.models import TaskStatus
+        self.assertIsNone(self.jobs._dispatch(self.job))
+        task = self.engine.store.find_task_by_idempotency_key(self.job.project_id, "first")
+        self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
+        engine = OksokoEngine(paths=self.paths, registry=self.registry)
+        engine.update_project_config(self.path, auto_failover=True)
+        engine.resume_project(self.path, preferred_provider="two", force=True)
+        engine.resume_project(self.path, triggered_by_auto=True, force=True)
+        self.assertFalse(self.two.calls)
+
+    def test_direct_first_command_probes_and_resumes_only_selected_profile(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from oksoko.cli import main
+        from oksoko.core import OksokoEngine, PolicyViolationError
+        from oksoko.models import PermissionScope, TaskStatus
+
+        self.engine.update_project_config(self.path, auto_failover=True)
+        args = ["--project", str(self.path), "--json", "run", "--mode", "solo", "--scope", "read_only",
+                "--agent", "one", "--first-task", "--idempotency-key", "direct",
+                "--first-registration", self.engine.registration_binding("one"), "inspect"]
+        with (patch.object(self.two, "discover", wraps=self.two.discover) as discover,
+              patch.object(self.two, "probe_quota", wraps=self.two.probe_quota) as probe,
+              redirect_stdout(StringIO())):
+            main(args, engine=self.engine)
+            task = self.engine.store.find_task_by_idempotency_key(self.job.project_id, "direct")
+            self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
+            engine = OksokoEngine(paths=self.paths, registry=self.registry)
+            engine.recover_quota("one", confirmed=True)
+            with patch.object(engine, "registration_binding", return_value="changed"):
+                self.assertEqual(engine.resume_project(self.path, force=True), [])
+            with self.assertRaises(PolicyViolationError):
+                engine.run_managed_task(project_path=self.path, director_provider="two",
+                                        prompt="inspect", idempotency_key="direct", mode=task.mode)
+            outcome, = engine.resume_project(self.path, triggered_by_auto=True, force=True)
+            self.assertEqual(outcome.task.status, TaskStatus.SUCCEEDED)
+            self.assertEqual(main(args, engine=engine), 0)
+            discover.assert_not_called()
+            probe.assert_not_called()
+        self.assertFalse(self.two.calls)
+        self.assertEqual([call.permission_scope for call in self.one.calls], [PermissionScope.READ_ONLY] * 2)
+
+    def test_first_task_cannot_request_write_access_or_reuse_a_stale_registration(self):
+        from oksoko.core import PolicyViolationError
+        from oksoko.models import Mode, PermissionScope
+
+        registration = self.engine.registration_binding("one")
+        for scope, binding in [(PermissionScope.WORKSPACE_WRITE, registration),
+                               (PermissionScope.READ_ONLY, "stale")]:
+            with self.subTest(scope=scope), self.assertRaises(PolicyViolationError):
+                self.engine.run_managed_task(project_path=self.path, director_provider="one",
+                                             prompt="inspect", mode=Mode.SOLO, permission_scope=scope,
+                                             first_registration=binding, idempotency_key="first")
+        self.assertFalse(self.one.calls or self.two.calls)
+
+
+class FirstTaskPolicy(unittest.TestCase):
     def test_rechecks_policy_only_for_setup(self):
         from unittest.mock import Mock
         from oksoko.web import PanelJobs, Submission
@@ -122,7 +215,7 @@ for (const mode of ["skill_only","multi_project_readonly","multi_project_workflo
 
     def test_client_task_pins_named_account_and_refuses_cross_account_failover(self):
         self.browser(r"""
-const account = {id:"codex-work", ready:true, routable:true};
+const account = {id:"codex-work", ready:true, routable:true, registration:"a".repeat(64)};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
 local.set("oksoko.setup.choices", JSON.stringify({purposes:["client","panel"], providerId:account.id, step:"summary"}));
 const mode = "multi_project_workflows";
@@ -146,6 +239,19 @@ for (const auto_failover of [false, true]) {
   } else {
     assert.match(draft.value, /--project "\$PROJECT" --json run --mode solo --scope read_only --agent codex-work /);
     assert.match(draft.value, /local CLI only/);
+    assert.match(draft.value, /--first-task --idempotency-key first-[0-9a-f-]{36} /);
+    assert.match(draft.value, /--first-registration a{64} /);
+    dialog.close();
+    const resumed = showSetup(context, setup, true);
+    await flush();
+    assert.equal(resumed.querySelector("textarea").value, draft.value);
+    resumed.close();
+    account.registration = "b".repeat(64);
+    const replaced = showSetup(context, setup, true);
+    await flush();
+    const key = text => text.match(/--idempotency-key (\S+)/)[1];
+    assert.notEqual(key(replaced.querySelector("textarea").value), key(draft.value));
+    replaced.close();
     assert.doesNotMatch(draft.value, /work_submit|work submit|workspace_write/);
   }
   dialog.close();

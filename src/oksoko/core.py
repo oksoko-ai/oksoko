@@ -3669,6 +3669,7 @@ class OksokoEngine:
         self, provider: str, project: ProjectRecord, priority: TaskPriority,
         snapshots: dict[str, QuotaSnapshot], *, model: str | None = None, authoritative_view: bool = True,
         model_validated: bool = False, director: DirectorAdmission | None = None,
+        refresh_shared_seats: bool = True,
     ) -> None:
         self.refresh_config()
         if director:
@@ -3678,7 +3679,7 @@ class OksokoEngine:
         self._require_managed_execution(provider)
         self._enforce_explicit_reserve_admission(
             provider, project, snapshots, priority, authoritative_view=authoritative_view, model=model,
-            model_validated=model_validated, director=director,
+            model_validated=model_validated, director=director, refresh_shared_seats=refresh_shared_seats,
         )
 
     def _authorize_launch(
@@ -3723,7 +3724,7 @@ class OksokoEngine:
                             or load_global_config(self.paths).auth_profiles.get(provider) != registration[0]
                         ))):
                     raise WorkerUnavailable(translate("en", "error.project_auth_changed"))
-                # A saved council binding must still name this registration after the refresh.
+                # A saved binding must still name this registration after the refresh.
                 self._require_registration(provider, expected_registration)
                 self._require_guard(launch_guard)
                 if agy_readonly and (unsandboxed_read or not config.os_readonly_sandbox):
@@ -3769,6 +3770,7 @@ class OksokoEngine:
         priority: TaskPriority,
         *, authoritative_view: bool = False, live_snapshot: QuotaSnapshot | None = None,
         model: str | None = None, model_validated: bool = False, director: DirectorAdmission | None = None,
+        refresh_shared_seats: bool = True,
     ) -> None:
         """Apply the same shared pool and reserve admission as automatic routing."""
         self._require_routing_policy(project, provider, model)
@@ -3789,7 +3791,7 @@ class OksokoEngine:
         decision = self._route(
             project=project, model=model, director=director,
             allowed_providers=[provider], available_adapters={provider}, apply_billing=False, explicit_provider=True,
-            refresh_shared_seats=not authoritative_view,
+            refresh_shared_seats=refresh_shared_seats and not authoritative_view,
             model_denials={} if model_validated else None,
             snapshots=observations,
             priority=priority, project_reserves=project.quota_reserves,
@@ -4106,7 +4108,7 @@ class OksokoEngine:
     ) -> RunResult:
         """Execute an adapter with fault isolation so adapter crashes never bring down Core.
 
-        ``expected_registration`` carries a saved council registration binding. It is
+        ``expected_registration`` carries a saved profile registration binding. It is
         verified after each config refresh and again inside the launch lock, and so is
         ``launch_guard``, which returns the reason if the provider must not start.
         """
@@ -4368,7 +4370,9 @@ class OksokoEngine:
                 if disc.project_context_blocked:
                     raise WorkerUnavailable(translate("en", "error.project_provider_context"))
                 self._require_billing(provider, evidence=disc.billing)
+            refresh_peers = not (role == Role.DIRECTOR and expected_registration is not None)
             self._admit_launch(provider, current_project, priority, self.store.list_quota_snapshots(),
+                               refresh_shared_seats=refresh_peers,
                                model=req.model, authoritative_view=False, model_validated=opencode_catalog, director=director)
 
             def check_current_billing(discovery: AdapterDiscovery) -> str | None:
@@ -4390,6 +4394,7 @@ class OksokoEngine:
                         return  # The adapter returns the matching bucket's quota denial.
                 self._enforce_explicit_reserve_admission(
                     provider, current_project, {}, priority, live_snapshot=snapshot, model=req.model,
+                    refresh_shared_seats=refresh_peers,
                     model_validated=opencode_catalog, director=director,
                 )
 
@@ -6632,6 +6637,8 @@ class OksokoEngine:
         if source is None:
             raise StoreError("Task not found in the requested project")
         spec = source.execution_spec
+        if spec and ("first_provider" in spec or "first_registration" in spec):
+            raise PolicyViolationError("Start a new setup task to confirm the account again")
         recipe = team_recipe(spec)
         if source.role != Role.DIRECTOR or spec is None or recipe is None:
             raise PolicyViolationError("Task has no complete director execution recipe for re-run")
@@ -6775,6 +6782,7 @@ class OksokoEngine:
         project_path: Path,
         prompt: str,
         director_provider: str | None = None,
+        first_registration: str | None = None,
         mode: Mode | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         permission_scope: PermissionScope = PermissionScope.READ_ONLY,
@@ -6845,6 +6853,14 @@ class OksokoEngine:
         resolved_mode, clean_prompt = parse_mode_prefix(
             prompt, explicit_mode=mode, has_subtasks=bool(subtasks)
         )
+        if first_registration is not None:
+            if (not director_provider or director_provider not in project.allowed_providers
+                    or resolved_mode != Mode.SOLO or permission_scope != PermissionScope.READ_ONLY
+                    or subtasks or not idempotency_key):
+                raise PolicyViolationError("First tasks require one allowed read-only SOLO provider and a key")
+            self._require_registration(director_provider, first_registration)
+            # Keep discovery, quota probes and routing within the selected account.
+            project = replace(project, allowed_providers=[director_provider], auto_failover=False)
         permission_scope = self._session_scope(resolved_mode, permission_scope)
         allow_no_changes = permission_scope == PermissionScope.WORKSPACE_WRITE and allow_no_changes is True
         if (self.registry.is_registered_process_plugin(director_provider)
@@ -6900,6 +6916,8 @@ class OksokoEngine:
             version = (_rerun_source.execution_spec or {}).get("version", 1)
         execution_spec: dict[str, Any] = {
             "version": version,
+            **({"first_provider": director_provider, "first_registration": first_registration}
+               if first_registration is not None else {}),
             "working_subdir": working_subdir,
             "working_dir": str(target_cwd),
             "model": model,
@@ -6960,7 +6978,9 @@ class OksokoEngine:
                 assert requested is not None
                 if original.get("effort") != requested["effort"]:
                     raise PolicyViolationError("Idempotency key is already bound to a different effort")
-                if (original.get("subtasks", []) != requested["subtasks"]
+                if (original.get("first_provider") != requested.get("first_provider")
+                        or original.get("first_registration") != requested.get("first_registration")
+                        or original.get("subtasks", []) != requested["subtasks"]
                         or original.get("model") != requested["model"]
                         or original.get("working_subdir") != requested["working_subdir"]
                         or original.get("allow_no_changes", False) != allow_no_changes
@@ -7068,6 +7088,10 @@ class OksokoEngine:
                     rerun_of=_rerun_source.task_id if _rerun_source is not None else None,
                     from_checkpoint_id=_rerun_checkpoint.checkpoint_id if _rerun_checkpoint else None,
                 )
+                # Another submission can claim the key after the initial lookup.
+                if not created and any((task.execution_spec or {}).get(key) != execution_spec.get(key)
+                                       for key in ("first_provider", "first_registration")):
+                    raise PolicyViolationError("Idempotency key is bound to a different account restriction")
                 if shared_read and not created and task.status not in _CACHED_TASK_STATES:
                     raise LeaseConflictError("An existing task requires an exclusive director session")
                 return task, created
@@ -7112,7 +7136,7 @@ class OksokoEngine:
             targets, cwd=target_cwd, project_root=project_root, policy=project.routing_policy,
         )
         enabled = self._enabled_adapter_names()
-        caps_map = self._capabilities_map()
+        caps_map = {} if first_registration is not None else self._capabilities_map()
         pools_map = self._quota_pools_map()
         director_req_caps = self._required_capabilities_for(Role.DIRECTOR, director_scope)
         loads = self.store.count_active_tasks_by_provider()
@@ -7136,6 +7160,7 @@ class OksokoEngine:
                 )
             self._enforce_explicit_reserve_admission(
                 director_provider, project, self.store.list_quota_snapshots(), priority, model=model,
+                refresh_shared_seats=first_registration is None,
             )
             chosen = director_provider
         else:
@@ -7344,7 +7369,8 @@ class OksokoEngine:
                     session_id=current_session.session_id,
                     task_id=task_rec.task_id,
                 )
-            elif not heartbeat_retry and proactive.action in ("prepare_handover", "unavailable"):
+            elif (first_registration is None and not heartbeat_retry
+                  and proactive.action in ("prepare_handover", "unavailable")):
                 project = self.require_project(project_root)
                 alt = self._route(
                     project=project, prompt=clean_prompt, evidence_scope=director_scope,
@@ -7671,6 +7697,7 @@ class OksokoEngine:
                     is_canceled_fn=lambda _tid=task_rec.task_id: self.store.is_task_cancel_requested(_tid),
                     opencode_selection=opencode_selection,
                     launch_guard=_launch_guard,
+                    expected_registration=first_registration,
                     solo_read_worker_only=(
                         resolved_mode == Mode.SOLO and permission_scope == PermissionScope.READ_ONLY
                         and not subtasks and not is_rerun and current_provider == director_provider
@@ -7970,17 +7997,19 @@ class OksokoEngine:
                     task_checkpoint = self.store.get_latest_task_checkpoint(
                         project.project_id, task_rec.task_id, session_id=current_session.session_id,
                     ) or task_checkpoint
-                    project = self.require_project(project_root)
-                    installed = self._installed_adapter_names(
-                        self._probe_targets(project.allowed_providers, director_scope),
-                        cwd=target_cwd, project_root=project_root, policy=project.routing_policy,
-                    )
-                    enabled = self._enabled_adapter_names()
-                    caps_map = self._capabilities_map()
-                    pools_map = self._quota_pools_map()
+                    if first_registration is None:
+                        project = self.require_project(project_root)
+                        installed = self._installed_adapter_names(
+                            self._probe_targets(project.allowed_providers, director_scope),
+                            cwd=target_cwd, project_root=project_root, policy=project.routing_policy,
+                        )
+                        enabled = self._enabled_adapter_names()
+                        caps_map = self._capabilities_map()
+                        pools_map = self._quota_pools_map()
                     failover_hint = None
                     if (
-                        (quota_denied or (project.auto_failover and not quota_only))
+                        first_registration is None
+                        and (quota_denied or (project.auto_failover and not quota_only))
                         and run_attempts < task_rec.retry_budget + 1
                         and self.store.count_attempts(task_rec.task_id) < max_lifetime_attempts
                     ):
@@ -8528,7 +8557,21 @@ class OksokoEngine:
             )
 
             self.refresh_config()
-            targets = self._probe_targets(project.allowed_providers, scope)
+            target_preference = preferred_provider
+            first_registration = spec.get("first_registration")
+            resume_providers = project.allowed_providers
+            if "first_provider" in spec or "first_registration" in spec:
+                pinned = spec.get("first_provider")
+                if (not pinned or pinned not in project.allowed_providers
+                        or pinned != task.assigned_provider or pinned != task.director_provider
+                        or (preferred_provider and preferred_provider != pinned)
+                        or task.mode != Mode.SOLO or scope != PermissionScope.READ_ONLY or restored_subtasks
+                        or not first_registration or first_registration == REGISTRATION_UNKNOWN
+                        or self.registration_binding(pinned) != first_registration):
+                    continue
+                target_preference = pinned
+                resume_providers = [pinned]
+            targets = self._probe_targets(resume_providers, scope)
             if pending := [name for name in targets if name not in refreshed
                            and not self.registry.explicit_dispatch_only(name)]:
                 self.refresh_quotas(pending)
@@ -8538,15 +8581,15 @@ class OksokoEngine:
             )
             enabled = self._enabled_adapter_names()
             pools_map = self._quota_pools_map()
-            caps_map = self._capabilities_map()
+            caps_map = {} if first_registration is not None else self._capabilities_map()
             active_loads = self.store.count_active_tasks_by_provider()
 
-            if preferred_provider:
-                if self.registry.is_native_agy(preferred_provider) and agy_slash_prompt:
+            if target_preference:
+                if self.registry.is_native_agy(target_preference) and agy_slash_prompt:
                     continue
                 try:
                     self._verify_adapter_eligible(
-                        preferred_provider,
+                        target_preference,
                         Role.DIRECTOR,
                         director_scope,
                         cwd=expected_cwd,
@@ -8556,8 +8599,9 @@ class OksokoEngine:
                     continue
                 pref_dec = self._route(
                     project=project, prompt=task.description, evidence_scope=director_scope,
-                    allowed_providers=[preferred_provider],
-                    available_adapters={preferred_provider},
+                    allowed_providers=[target_preference],
+                    refresh_shared_seats=first_registration is None,
+                    available_adapters={target_preference},
                     explicit_provider=True,
                     model=spec.get("model"),
                     effort=spec.get("effort"),
@@ -8567,7 +8611,7 @@ class OksokoEngine:
                 )
                 if pref_dec.selected_provider is None:
                     continue
-                target = preferred_provider
+                target = target_preference
                 confirmed_known = self._fresh_capacity(pref_dec)
             else:
                 dec = self._route(
@@ -8732,6 +8776,7 @@ class OksokoEngine:
                     # Reinsert a parser prefix so any literal leading prefix in the stored goal keeps its meaning.
                     prompt=f"SOLO: {task.description}",
                     director_provider=target,
+                    first_registration=first_registration,
                     mode=task.mode,
                     priority=task.priority,
                     permission_scope=task.permission_scope,
