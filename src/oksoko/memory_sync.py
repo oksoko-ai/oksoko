@@ -9,7 +9,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
@@ -179,6 +179,14 @@ def _sources(entries: list[dict], sections: dict, notes: str) -> list[dict]:
     return sources
 
 
+@dataclass
+class MemoryRead:
+    """Only validation and cursor publication survive response construction."""
+
+    verify: Callable[[], None] | None = None
+    commit: Callable[[], None] | None = None
+
+
 class MemorySync:
     """One instance per initialized stdio connection, dispatched serially by MCP."""
 
@@ -200,16 +208,11 @@ class MemorySync:
         suffix = b"".join(self._digest(text[len(text) - i - BLOCK:len(text) - i]) for i in offsets)
         return _Fingerprint(version, len(text), prefix, suffix)
 
-    def read(self, engine: OksokoEngine, project: ProjectRecord, args: dict, *,
-             connection: tuple, allow_entries: bool) -> dict:
-        project_id = project.project_id
-        mode = args.get("mode", "full")
-        root = Path(project.canonical_path)
-        if engine.paths.is_conversation_workspace(root):
-            raise SecurityError("Internal conversation workspaces are private to the conversation service")
+    @staticmethod
+    def _snapshot(engine: OksokoEngine, project_id: str, mode: str, allow_entries: bool,
+                  include_stale: bool) -> tuple[CheckpointRecord | None, list[dict], bool]:
         checkpoint = engine.store.get_latest_checkpoint(project_id)
         entries, incomplete = [], False
-        include_stale = args.get("include_stale", False)
         linked = checkpoint and any(item.startswith(REFERENCE_PREFIX) for item in checkpoint.decisions)
         if allow_entries and mode != "full":
             entries, incomplete = engine._private_memory.sync_entries(project_id, include_stale=include_stale)
@@ -217,6 +220,32 @@ class MemorySync:
             decisions = (engine._private_memory.resolve_decisions(project_id, checkpoint.decisions)
                          if mode == "full" and allow_entries else live_decisions(checkpoint.decisions, entries))
             checkpoint = replace(checkpoint, decisions=decisions)
+        return checkpoint, entries, incomplete
+
+    def read(self, engine: OksokoEngine, project: ProjectRecord, args: dict, *,
+             connection: tuple, allow_entries: bool, pending: MemoryRead) -> dict:
+        project_id = project.project_id
+        mode = args.get("mode", "full")
+        root = Path(project.canonical_path)
+        if engine.paths.is_conversation_workspace(root):
+            raise SecurityError("Internal conversation workspaces are private to the conversation service")
+        include_stale = args.get("include_stale", False)
+
+        def snapshot():
+            return self._snapshot(engine, project_id, mode, allow_entries, include_stale)
+
+        def fingerprint(checkpoint, entries, incomplete):
+            return self._digest(json.dumps([asdict(checkpoint) if checkpoint else None, entries, incomplete],
+                                           sort_keys=True))
+
+        checkpoint, entries, incomplete = snapshot()
+        expected = fingerprint(checkpoint, entries, incomplete)
+
+        def verify() -> None:
+            if fingerprint(*snapshot()) != expected:
+                raise SecurityError("Project memory changed during read")
+
+        pending.verify = verify
         if mode == "full":
             return _full(engine, project, checkpoint)
         sections = {}
@@ -252,13 +281,21 @@ class MemorySync:
             project.allowed_providers, project.updated_at, allow_entries, include_stale,
             [lease.session_id, lease.provider, lease.fencing_token, lease.active] if lease else None,
         ]))
-        return self._respond(project_id, scope, args, _sources(entries, sections, notes),
-                             checkpoint.checkpoint_id if checkpoint else None, incomplete)
+        # Dispatch is serial. Stage the LRU and publish it only after successful delivery.
+        projects = self._projects.copy()
+        result = self._respond(project_id, scope, args, _sources(entries, sections, notes),
+                               checkpoint.checkpoint_id if checkpoint else None, incomplete, projects)
+
+        def commit() -> None:
+            self._projects = projects
+
+        pending.commit = commit
+        return result
 
     def _respond(self, project: str, scope: bytes, args: dict, sources: list[dict],
-                 checkpoint: str | None, incomplete: bool) -> dict:
+                 checkpoint: str | None, incomplete: bool, projects: OrderedDict[str, _Baseline]) -> dict:
         now = time.monotonic()
-        old = self._projects.pop(project, None)
+        old = projects.pop(project, None)
         delta = args["mode"] == "delta"
         cursor = args.get("cursor", "")
         valid = (delta and args.get("context_retained") is True and not args.get("context_compacted")
@@ -294,14 +331,13 @@ class MemorySync:
         if omitted:
             common["omitted"] = omitted
         if valid and old.versions == versions and old.checkpoint == checkpoint:
-            old.seen = now
-            self._projects[project] = old
+            projects[project] = replace(old, seen=now)
             return {"mode": "unchanged", "project_id": project, "cursor": old.cursor, "truncated": truncated}
 
         current = _Baseline(scope, secrets.token_hex(32), now, versions, checkpoint, overflow)
-        self._projects[project] = current
-        if len(self._projects) > MAX_PROJECTS:
-            self._projects.popitem(last=False)
+        projects[project] = current
+        if len(projects) > MAX_PROJECTS:
+            projects.popitem(last=False)
         common["cursor"] = current.cursor
         if not valid:
             return {**common, "mode": "summary", "reset": delta, "items": items}

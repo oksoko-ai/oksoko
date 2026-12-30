@@ -34,7 +34,10 @@ from oksoko.smart_routing import CandidateEvidence, attribution_label as _attrib
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
-from oksoko.store import ProjectIdentityError, StateStore, StoreError, is_sqlite_contention, safe_error_detail
+from oksoko.store import (
+    FencingTokenError, ProjectAdmission, ProjectIdentityError, StateStore, StoreError, is_sqlite_contention,
+    safe_error_detail,
+)
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
@@ -968,7 +971,7 @@ class WorkService:
 
     def submit(
         self, chat_id: str | None, data: dict[str, Any], *, owner_scope: str | None = None,
-        owner_project_id: str | None = None,
+        owner_project_id: str | None = None, admission: ProjectAdmission | None = None,
     ) -> dict[str, Any]:
         if (owner_scope is None) != (owner_project_id is None) or (owner_scope is not None and chat_id is not None):
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
@@ -1017,6 +1020,21 @@ class WorkService:
             raise ConversationError(400, "Autopilot limits can only be used with Autopilot mode.")
         attachment = _attachment(data.get("attachment"))
         key = _digest(request_id if owner_scope is None else ["owner", owner_scope, request_id])
+
+        def verify_binding(binding: dict[str, str] | None, saved: sqlite3.Row | None = None) -> None:
+            if admission is None:
+                return
+            if (not binding or admission.directory is None or admission.project_id != owner_project_id
+                    or binding.get("project_id") != admission.project_id
+                    or binding.get("canonical_path") != str(admission.directory[0])
+                    or binding.get("identity") != admission.directory[1]
+                    or (saved is not None and (saved["owner_project_id"] != admission.project_id
+                                               or json.loads(saved["folder"] or "null") != binding))):
+                raise FencingTokenError("Workflow project binding changed")
+            self.engine.store.verify_admission(admission)
+
+        if admission is not None:
+            self.engine.store.verify_admission(admission)
         with self.conversations._database() as connection:
 
             def earlier() -> sqlite3.Row | None:
@@ -1043,6 +1061,7 @@ class WorkService:
                         folder = self.folders.bind(_checked_text(data["folder"], "folder", 1024))
                     except FolderError as exc:
                         raise ConversationError(400, str(exc)) from None
+                verify_binding(folder)
                 if owner_project_id is not None or workspace_id is not None:
                     self.folder_project(folder, owner_project_id, chat_workspace_id=workspace_id)
             except ConversationError:
@@ -1065,6 +1084,7 @@ class WorkService:
 
             digest = request_digest(folder)
             connection.execute("BEGIN IMMEDIATE")
+            verify_binding(folder)
             prev = earlier()
             if prev is not None:
                 if not hmac.compare_digest(prev["request_digest"], digest):
@@ -1075,7 +1095,10 @@ class WorkService:
                         ):
                             raise ConversationError(409, _UNCONFIRMED, code="work_request_unconfirmed")
                     raise ConversationError(409, "Bu iş isteği daha önce başka bilgilerle gönderildi.")
-                return self._public(connection, prev)
+                verify_binding(folder, prev)
+                replay = self._public(connection, prev)
+                verify_binding(folder, prev)
+                return replay
             context = "" if chat_id is None or mode == "autopilot" else recent_context(connection, chat_id)
             if not (folder or context or (attachment and "text" in attachment)) and _explicit_file_request(text):
                 raise ConversationError(400, "Bu iş dosya incelemesi istiyor. Proje veya klasör seçin ya da dosyayı ekleyin.")
@@ -1095,6 +1118,7 @@ class WorkService:
                 now = datetime.now(timezone.utc)
                 if not now < selected <= now + timedelta(days=30):
                     raise ConversationError(400, "Önümüzdeki 30 gün içinde bir zaman seçin.")
+            verify_binding(folder)
             self._expire_approvals(connection, _timestamp())
             placeholders = ",".join("?" for _ in PENDING)
             if connection.execute(
@@ -1127,6 +1151,9 @@ class WorkService:
                    WHEN title = 'New chat' THEN ? ELSE title END WHERE id = ?""", (now_text, title, chat_id),
             )
             row = self._row(connection, job_id)
+            # Still inside the history transaction and project admission lock.
+            # Roll back both the conversation and job if the directory moved.
+            verify_binding(folder, row)
         self._wake.set()
         with self.conversations._database() as connection:
             return self._public(connection, row)

@@ -179,6 +179,81 @@ class MultiProjectTests(unittest.TestCase):
             with self.assertRaises(SecurityError):
                 load_external_owner_fingerprint(path)
 
+    def test_stdio_work_submit_refuses_rebound_directory_before_service_admission(self):
+        owner = self.client(bound_project_path=self.first, external_workflows=True,
+                            external_owner_fingerprint="a" * 64)
+        self.call(owner, "work_list")
+        service = owner._work_service
+        submit = service.submit
+        rebound = []
+
+        def replace_directory(*args, **kwargs):
+            self.first.rename(self.first.with_name("original"))
+            self.first.mkdir()
+            rebound.append(self.engine.rebind_project(self.first, confirm=True)["rebound"])
+            return submit(*args, **kwargs)
+
+        request = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                   "params": {"name": "oksoko_work_submit",
+                              "arguments": {"mode": "analysis", "text": "Review", "request_id": "one"}}}
+        out = io.BytesIO()
+        with patch.object(service, "submit", side_effect=replace_directory):
+            owner.serve_stdio(io.BytesIO((json.dumps(request) + "\n").encode()), out)
+        self.assertEqual(rebound, [True])
+        self.assertTrue(json.loads(out.getvalue())["result"]["isError"])
+        with service.conversations._database() as db:
+            for table in ("panel_work", "chats"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_work_submit_rolls_back_late_swap_and_checks_replay(self):
+        owner = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        self.call(owner, "work_list", self.first)
+        service = owner._work_service
+        request = {"mode": "analysis", "text": "Review", "request_id": "one"}
+        original = self.first.with_name("original")
+
+        bind = service.folders.bind
+
+        def transient_swap(path):
+            self.first.rename(original)
+            self.first.mkdir()
+            try:
+                return bind(path)
+            finally:
+                self.first.rmdir()
+                original.rename(self.first)
+
+        # Rechecking only the current path would miss this replacement binding.
+        with (patch.object(service.folders, "bind", side_effect=transient_swap),
+              patch.object(service, "folder_project") as lookup):
+            denied = self.call(owner, "work_submit", self.first, denied=True, **request)
+            self.assertIn("UNAUTHORIZED", denied)
+            lookup.assert_not_called()
+
+        def swap_after(operation):
+            def swap(*args, **kwargs):
+                result = operation(*args, **kwargs)
+                self.first.rename(original)
+                self.first.mkdir()
+                return result
+            return swap
+
+        with patch.object(service, "_row", side_effect=swap_after(service._row)):
+            self.call(owner, "work_submit", self.first, denied=True, **request)
+        self.first.rmdir()
+        original.rename(self.first)
+        with service.conversations._database() as db:
+            for table in ("panel_work", "chats"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+        job = self.call(owner, "work_submit", self.first, **request)
+        with patch.object(service, "_public", side_effect=swap_after(service._public)), \
+                patch.object(service, "present") as present:
+            self.call(owner, "work_submit", self.first, denied=True, **request)
+            present.assert_not_called()
+        self.first.rmdir()
+        original.rename(self.first)
+        self.assertEqual(self.call(owner, "work_submit", self.first, **request)["id"], job["id"])
+
     def test_owned_workflow_attribution_and_isolation(self):
         owner = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
         request = {"mode": "analysis", "text": "Review", "request_id": "one"}

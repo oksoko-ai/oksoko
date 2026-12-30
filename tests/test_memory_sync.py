@@ -283,6 +283,75 @@ class MemorySyncTests(unittest.TestCase):
                 if boundary != "release":
                     self.call(server, name="oksoko_close_session", **session)
 
+    def test_removed_or_revised_entries_withhold_reply_and_preserve_delivered_cursor(self):
+        for mode in ("summary", "search", "delta"):
+            with self.subTest(mode=mode):
+                key = "pin:" + mode
+                original = self.save(key, "initial value")
+                baseline = self.call(mode="summary")
+                changed = self.save(key, "private marker", expected_version=original["version"])
+                args = {"mode": mode}
+                if mode == "search":
+                    args.update(query="marker", include_stale=True)
+                if mode == "delta":
+                    args.update(cursor=baseline["cursor"], context_retained=True)
+
+                def remove(data):
+                    encoded = redact_data(data)
+                    if mode == "search":
+                        self.save(key, "replacement", expected_version=changed["version"])
+                    else:
+                        self.delete(key)
+                    return encoded
+
+                with patch("oksoko.mcp_server.redact_data", side_effect=remove) as serialize:
+                    denied = self.call(denied=True, **args)
+                self.assertIn("private marker", str(serialize.call_args))
+                self.assertIn("UNAUTHORIZED", str(denied))
+                self.assertNotIn("private marker", str(denied))
+                retry = self.delta(baseline)
+                self.assertEqual(retry["mode"], "delta")
+                self.assertTrue(retry["changed"] if mode == "search" else retry["deleted"])
+
+    def test_stdio_revocation_after_encoding_withholds_reference_and_preserves_cursor(self):
+        entry = self.save("decision:wire-private", "withdrawn text")
+        self.publish_decisions(self.engine._owner_rationale_decisions(self.project))
+        baseline = self.call(mode="summary")
+        self.save("new", "private delta marker")
+        encode = json.dumps
+        revoked = []
+
+        def serialize(data, **kwargs):
+            encoded = encode(data, **kwargs)
+            if not isinstance(data, dict) or "jsonrpc" not in data or data["result"]["isError"]:
+                return encoded
+            if data["id"] == 1:
+                revoked.append("wire-private" in encoded)
+                self.engine.reject_memory_decision(entry["id"], "withdrawn", project_path=self.path,
+                                                   expected_version=entry["version"])
+            if data["id"] == 2:
+                revoked.append("private delta marker" in encoded)
+                self.delete("new")
+            return encoded
+
+        def request(number, **args):
+            return encode({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+                           "params": {"name": "oksoko_read_memory",
+                                      "arguments": {"project_path": str(self.path), **args}}}) + "\n"
+
+        delta = dict(mode="delta", cursor=baseline["cursor"], context_retained=True)
+        wire = request(1, mode="full") + request(2, **delta) + request(3, **delta)
+        out = io.BytesIO()
+        with patch("oksoko.mcp_server.json.dumps", side_effect=serialize):
+            self.server.serve_stdio(io.BytesIO(wire.encode()), out)
+        self.assertEqual(revoked, [True, True])
+        self.assertNotIn(b"wire-private", out.getvalue())
+        self.assertNotIn(b"private delta marker", out.getvalue())
+        denied, removed, retry = map(json.loads, out.getvalue().splitlines())
+        self.assertTrue(denied["result"]["isError"])
+        self.assertTrue(removed["result"]["isError"])
+        self.assertEqual(json.loads(retry["result"]["content"][0]["text"])["mode"], "delta")
+
     def test_lease_released_during_outer_frame_encoding_withholds_memory(self):
         self.save("pin:private", "private wire marker")
         for framed, req_id in ((False, None), (True, 42)):

@@ -26,7 +26,7 @@ from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
 from oksoko.mcp_attribution import task_evidence
-from oksoko.memory_sync import MemorySync
+from oksoko.memory_sync import MemoryRead, MemorySync
 from oksoko.models import (
     AgentProfile, MAX_SQLITE_INTEGER, Mode, PermissionScope, ProjectRecord, Role, RoutingPolicy, TaskPriority,
 )
@@ -480,10 +480,13 @@ class _PendingRequest:
     claimed_job: str | None = None
     response_checks: list[Callable[[], None]] = field(default_factory=list)
     registration: str | None = None
+    memory: MemoryRead = field(default_factory=MemoryRead)
 
     def verify_response(self) -> None:
         for check in self.response_checks:
             check()
+        if self.memory.verify:
+            self.memory.verify()
 
 
 def _cancellation_target(msg: Any) -> str | int | None:
@@ -721,12 +724,15 @@ class OksokoMCPServer:
                 if not isinstance(name, str) or not isinstance(args, dict):
                     raise MCPInvalidParamsError("tools/call requires string `name` and object `arguments`")
                 _validate_tool_args(name, args, multi_project=self.multi_project)
+                direct = pending is None
                 pending = pending or _PendingRequest(cancellable=False)
                 try:
                     tool_data = self._call_tool(name, args, pending=pending)
                     text = json.dumps(redact_data(tool_data), indent=2, sort_keys=True)
                     result = {"content": [{"type": "text", "text": text}], "isError": False}
                     pending.verify_response()
+                    if direct and pending.memory.commit:
+                        pending.memory.commit()
                 except BaseException:
                     self._discard_registration(pending)
                     raise
@@ -907,13 +913,13 @@ class OksokoMCPServer:
             return self._external_job_receipt(name, args, pending=pending)
 
         if name in _WORKFLOW_ACTIONS:
-            return self._call_workflow(_WORKFLOW_ACTIONS[name], args, project, pending)
+            return self._call_workflow(_WORKFLOW_ACTIONS[name], args, project, pending, admission)
 
         if name == "oksoko_read_memory":
             # Private workspace entries belong to the local control context.
             # External receipts and worker bindings grant no such permission.
             return self._memory_sync.read(
-                self.engine, project, args,
+                self.engine, project, args, pending=pending.memory,
                 connection=(self._external_owner_fingerprint, self.external_worker,
                             (director.provider, director.binding) if director else None,
                             self.read_only, self.allow_workspace_write, self._external_workflows),
@@ -1026,6 +1032,7 @@ class OksokoMCPServer:
 
     def _call_workflow(
         self, action: str, args: dict[str, Any], project: ProjectRecord, pending: _PendingRequest,
+        admission: ProjectAdmission,
     ) -> dict[str, Any]:
         if not self._external_workflows:
             raise SecurityError("External workflows are disabled on this connection")
@@ -1047,7 +1054,7 @@ class OksokoMCPServer:
         if action == "submit":
             job = service.submit(
                 None, {**args, "folder": service.folder_for_project(Path(project.canonical_path))},
-                owner_scope=owner_scope, owner_project_id=project.project_id,
+                owner_scope=owner_scope, owner_project_id=project.project_id, admission=admission,
             )
             return service.present(job, **scope)
         if action == "get":
@@ -1369,16 +1376,20 @@ class OksokoMCPServer:
             return encoded + b"\n"
 
         encoded = frame(payload)
+        commit = None
         if request and payload.get("result", {}).get("isError") is False:
             # Authorization can change during frame encoding or while waiting for the writer.
             try:
                 request.verify_response()
+                commit = request.memory.commit
             except Exception:
                 self._discard_registration(request)
                 denied = self._tool_error(payload["id"], "UNAUTHORIZED: MCP authorization changed")
                 encoded = frame(denied)
         writer.write(encoded)
         writer.flush()
+        if commit:
+            commit()
 
 
 def _toml_string(value: str) -> str:
