@@ -148,11 +148,13 @@ class RerunAndRetentionTests(unittest.TestCase):
         expected_digest = hashlib.sha256((Path(delivery["deliverable_dir"]) / "manifest.json").read_bytes()).hexdigest()
         self.assertEqual(delivery["manifest_sha256"], expected_digest)
         claim, = delivery["proof"]["claims"]
-        self.assertEqual(claim["status"], "verified")
+        self.assertEqual(claim["status"], "unverified")
         ref, = claim["evidence"]
         self.assertEqual(ref["task_id"], rerun.task.task_id)
         self.assertEqual(ref["attempt_id"], self.store.list_attempts(rerun.task.task_id)[-1]["attempt_id"])
-        self.assertEqual(ref["manifest_sha256"], expected_digest)
+        self.assertNotIn("manifest_sha256", ref)
+        self.assertEqual(ref["source"], "attempt")
+        self.assertEqual(delivery["proof"]["check_outcomes"]["test"], "unknown")
         self.assertEqual(delivery["proof"]["fixed_test_outcome"], "unknown")
         transitions = self.store.list_events(task_id=rerun.task.task_id, event_type="task.transitioned")
         self.assertEqual(transitions[0]["payload"]["manifest_sha256"], expected_digest)

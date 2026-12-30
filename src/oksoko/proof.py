@@ -33,7 +33,7 @@ _NON_CHECK_FLAGS = frozenset({
     "--show-config", "--generate-configuration", "--migrate-configuration", "--check-version", "--dump-autoload",
 })
 _EMPTY_SUITE = re.compile(
-    r"\b(?:no (?:matching )?tests? (?:were )?(?:found|collected|executed|ran|run)|no test files?|"
+    r"\b(?:no (?:matching )?tests? (?:were )?(?:found|collected|executed|ran|run|to run)|no test files?|"
     r"(?:ran|collected) 0 (?:tests?|items?)\b|0 tests? (?:collected|executed|ran|run)\b|"
     r"tests?\s*:\s*0\b|empty test suite|test suite is empty|no test specified|"
     r"test bulunamadı|hiçbir test çalıştırılmadı)\b|^\s*(?:no|0) tests?\s*[!.]?\s*$|"
@@ -153,6 +153,58 @@ def _observed_kind(argv: Sequence[str], code: object, output: object) -> str | N
     return kind
 
 
+def _fixed_test_run(argv: Sequence[str], code: int, output: str) -> bool:
+    """Require a native runner's nonempty result consistent with its exit status.
+
+    Script names (including Composer, npm and Make targets) do not identify
+    what ran. Their output may still supply an attempt observation.
+    """
+    tool = _tool(argv)
+    text = re.sub(r"\x1b\[[\d;]*m", "", output)
+    if code == 0 and re.search(r"^\s*(?:FAIL(?:ED|URES)?|ERRORS?)\b|\b[1-9]\d* (?:failed|errors?)\b", text, re.M):
+        return False
+    if tool.startswith("python"):
+        tool = argv[argv.index("-m") + 1]  # command_kind validated the module invocation.
+    if tool in {"php", "phpunit"}:
+        # _observed_kind already checked for PHP failure markers and empty suites.
+        passed = re.search(
+            r"^\s*(?:OK\s*\([1-9]\d* tests?, \d+ assertions?\)|Tests:\s*[1-9]\d* passed\b)", text, re.M,
+        )
+        failed = re.search(r"^\s*Tests:\s*[1-9]\d*(?: failed\b|,.*(?:Failures|Errors):\s*[1-9]\d*)", text, re.M)
+    elif tool == "unittest":
+        run = re.search(r"^Ran ([1-9]\d*) tests? in [\d.]+s\s*^(OK|FAILED)\b([^\n]*)$", text, re.M)
+        if not run or len(re.findall(r"^Ran \d+ tests? in ", text, re.M)) != 1:
+            return False
+        skipped = re.search(r"skipped=(\d+)", run[3])
+        if skipped and (len(skipped[1]), skipped[1]) >= (len(run[1]), run[1]):
+            return False
+        passed = run[2] == "OK"
+        failed = run[2] == "FAILED" and bool(re.search(r"(?:failures|errors)=[1-9]\d*", run[3]))
+    elif tool == "pytest":
+        summary = text.strip().splitlines()[-1].strip("= ") if text.strip() else ""
+        if not re.fullmatch(r"\d+ [a-z]+(?:, \d+ [a-z]+)*(?: in [\d.]+s)?", summary):
+            return False
+        passed = re.search(r"\b[1-9]\d* passed\b", summary)
+        failed = re.search(r"\b[1-9]\d* failed\b", summary)
+    elif tool == "go":
+        if "(cached)" in text:
+            return False
+        passed = re.search(r"^\s*--- PASS: \S+", text, re.M)
+        failed = re.search(r"^\s*--- FAIL: \S+", text, re.M)
+    elif tool == "cargo":
+        passed = re.search(r"^test result: ok\. [1-9]\d* passed; 0 failed;", text, re.M)
+        failed = re.search(r"^test result: FAILED\. \d+ passed; [1-9]\d* failed;", text, re.M)
+    elif tool in {"jest", "vitest"}:
+        passed = re.search(r"^\s*Tests:?\s+.*\b[1-9]\d* passed\b", text, re.M)
+        failed = re.search(r"^\s*Tests:?\s+.*\b[1-9]\d* failed\b", text, re.M)
+    elif tool == "dotnet":
+        passed = re.search(r"^Passed!.*Failed:\s*0,\s*Passed:\s*[1-9]\d*", text, re.M)
+        failed = re.search(r"^Failed!.*Failed:\s*[1-9]\d*", text, re.M)
+    else:
+        return False
+    return bool(failed) if code else bool(passed) and not failed
+
+
 def recorded_command(command: object, exit_code: object, output: object = None) -> dict[str, Any] | None:
     """Summarize one observed, simple CLI command without retaining its text or output."""
     if not isinstance(command, str) or len(command) > 4096 or command.lstrip().startswith("#"):
@@ -196,7 +248,8 @@ def delivery_evidence(
                     and _valid_exit(command["exit_code"]) and (task_id is None or binding)):
                 evidence.append({
                     "kind": command["kind"], "exit_code": command["exit_code"],
-                    "source": "attempt", "attempt_id": attempt_id, "check_index": index, **(binding or {}),
+                    "source": "attempt", "attempt_id": attempt_id, "check_index": index,
+                    **({"task_id": task_id} if task_id else {}),
                 })
     if (binding and acceptance and acceptance.bound_to == manifest_sha256
             and acceptance.task_id == task_id and acceptance.attempt_id == attempt_id
@@ -205,7 +258,10 @@ def delivery_evidence(
         digest = acceptance.digest()
         incomplete = set()
         for index, result in enumerate(acceptance.results, 1):
-            kind = _observed_kind(result.argv, result.exit_code, result.stdout + "\n" + result.stderr)
+            output = result.stdout + "\n" + result.stderr
+            kind = _observed_kind(result.argv, result.exit_code, output)
+            if kind == "test" and not _fixed_test_run(result.argv, result.exit_code, output):
+                kind = None
             if (kind and not result.stdout_truncated and not result.stderr_truncated
                     and ((result.status == "passed" and result.exit_code == 0)
                          or (result.status == "failed" and result.exit_code != 0))):
@@ -213,10 +269,10 @@ def delivery_evidence(
                     "kind": kind, "exit_code": result.exit_code, "source": "acceptance",
                     "report_sha256": digest, "check_index": index, **binding,
                 })
-            elif expected := _command_kind(result.argv):
+            elif expected := command_kind(result.argv):
                 # A successful subset cannot verify a suite with unfinished checks.
                 incomplete.add(expected)
-        evidence = [record for record in evidence if record["kind"] not in incomplete]
+        evidence = [record for record in evidence if record["source"] == "attempt" or record["kind"] not in incomplete]
     return {"claims": claims, "evidence": evidence}
 
 
@@ -231,21 +287,26 @@ def matches_acceptance(
     if (not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)
             or receipt.get("passed") is not all(c.get("status") == "passed" for c in checks)):
         return False
+    pending = {i for i, check in enumerate(checks, 1) if check.get("evidence_kind") is not None}
+    binding = _binding(task_id, attempt_id, digest)
+    if not binding:
+        return False
     for record in records:
-        if (not isinstance(record, dict) or record.get("task_id") != task_id
-                or record.get("attempt_id") != attempt_id or record.get("manifest_sha256") != digest):
+        if not isinstance(record, dict) or not _reference(record, binding):
             return False
         if record.get("source") == "attempt":
             continue
-        if record.get("source") != "acceptance":
-            return False
         index = record.get("check_index")
-        if (type(index) is not int or not 1 <= index <= len(checks)
+        if (index not in pending
+                or record.get("kind") != checks[index - 1].get("evidence_kind")
                 or record.get("report_sha256") != receipt.get("digest")
                 or record.get("exit_code") != checks[index - 1].get("exit_code")
                 or checks[index - 1].get("status") != ("passed" if record.get("exit_code") == 0 else "failed")):
             return False
-    return True
+        pending.remove(index)
+    # A mixed fixed suite cannot supply a single learning verdict.
+    fixed = (r for r in records if r.get("source") == "acceptance" and r.get("kind") == "test")
+    return not pending and _outcome(fixed) != "mixed"
 
 
 def _reference(record: Mapping[str, Any], binding: dict[str, str] | None) -> dict[str, Any] | None:
@@ -260,16 +321,20 @@ def _reference(record: Mapping[str, Any], binding: dict[str, str] | None) -> dic
     index = record.get("check_index")
     if type(index) is not int or not 1 <= index <= MAX_CHECK_COMMANDS:
         return None
-    if binding and any(record.get(key) != value for key, value in binding.items()):
-        return None
+    if source == "attempt":
+        # A stream identifies an attempt, never the bytes present when it ran.
+        # Discard any manifest attached by older capture code.
+        if ("report_sha256" in record or ("task_id" in record and not isinstance(record["task_id"], str))
+                or not isinstance(record.get("attempt_id"), str)
+                or not record["attempt_id"] or (binding and any(
+                    record.get(key) != binding[key] for key in ("task_id", "attempt_id")))):
+            return None
+        return {key: record[key] for key in ("kind", "exit_code", "source", "check_index",
+                                             "task_id", "attempt_id") if key in record}
     observed = _binding(record.get("task_id"), record.get("attempt_id"), record.get("manifest_sha256"))
-    if not observed and (source != "attempt" or "task_id" in record or "manifest_sha256" in record
-                         or not isinstance(record.get("attempt_id"), str) or not record["attempt_id"]):
+    if not observed or (binding and observed != binding):
         return None
-    if source == "attempt" and "report_sha256" in record:
-        return None
-    if source == "acceptance" and not (isinstance(record.get("report_sha256"), str)
-                                      and _DIGEST.fullmatch(record["report_sha256"])):
+    if not (isinstance(record.get("report_sha256"), str) and _DIGEST.fullmatch(record["report_sha256"])):
         return None
     return {key: record[key] for key in ("kind", "exit_code", "source", "check_index", "task_id",
                                          "attempt_id", "manifest_sha256", "report_sha256") if key in record}
@@ -289,13 +354,23 @@ def summarize_proof(
     scoped = any(value is not None for value in (task_id, attempt_id, manifest_sha256))
     records = [ref for record in evidence if isinstance(record, Mapping)
                and (not scoped or binding) and (ref := _reference(record, binding))]
-    contexts = {(r.get("task_id"), r.get("attempt_id"), r.get("manifest_sha256")) for r in records}
+    contexts = {(r.get("task_id"), r.get("attempt_id")) for r in records}
+    manifests = {r["manifest_sha256"] for r in records if "manifest_sha256" in r}
     reports = {r["report_sha256"] for r in records if r.get("source") == "acceptance"}
-    if len(contexts) > 1 or len(reports) > 1:
+    if len(contexts) > 1 or len(manifests) > 1 or len(reports) > 1:
         records = []
+    outcomes = {}
+    for kind in sorted(_KINDS):
+        checks = [r for r in records if r["kind"] == kind]
+        outcome = _outcome(checks)
+        # Conflicts remain visible, but agreement alone cannot bind a stream to a delivery.
+        if (scoped or any(r.get("task_id") for r in checks)) and not any(
+                r.get("source") == "acceptance" for r in checks):
+            outcome = "unknown"
+        outcomes[kind] = outcome
     summary: dict[str, Any] = {
         "claims": [], "counts": {"verified": 0, "contradicted": 0, "unverified": 0},
-        "check_outcomes": {kind: _outcome(r for r in records if r["kind"] == kind) for kind in sorted(_KINDS)},
+        "check_outcomes": outcomes,
         "fixed_test_outcome": _outcome(r for r in records if r["kind"] == "test" and r.get("source") == "acceptance"),
     }
     for claim in claims:

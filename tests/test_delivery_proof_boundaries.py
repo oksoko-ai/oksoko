@@ -12,6 +12,8 @@ from oksoko.acceptance import AcceptanceError, CriterionResult, run_acceptance_c
 from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.codex import CodexTurnEvidence
 from oksoko.adapters.opencode import OpenCodeAdapter
+from oksoko.core import _capture_proof
+from oksoko.outcomes import _fixed_tests
 from oksoko.proof import command_kind, delivery_evidence, extract_claims, recorded_command, summarize_proof
 from test_v072_codex_evidence import _proc
 
@@ -152,6 +154,65 @@ class FixedCheckTests(unittest.TestCase):
                 [{"id": str(index), "argv": list(check.argv)} for index, check in enumerate(checks)],
                 self.root, task_id="tsk-a", attempt_id="att-a", bound_to="a" * 64,
             )
+
+    def test_stream_command_before_edit_cannot_verify_delivery(self):
+        metadata = codex_summary(
+            command("php artisan test", output="Tests: 2 passed"),
+            {"type": "file_change", "status": "completed", "changes": [{"path": "app.php", "kind": "update"}]},
+            {"type": "agent_message", "text": "Tests passed."},
+        )
+        claims = extract_claims("Tests passed.")
+        proof = _capture_proof("tsk-a", "att-a", "a" * 64, claims, metadata["check_commands"])
+        observation, = proof["evidence"]
+        self.assertEqual(observation["source"], "attempt")
+        self.assertNotIn("manifest_sha256", observation)
+        for record in (observation, dict(observation, **BINDING)):
+            summary = summarize_proof(claims, [record], **BINDING)
+            self.assertEqual(summary["counts"]["unverified"], 1)
+            self.assertEqual(summary["check_outcomes"]["test"], "unknown")
+
+    def test_completion_alone_cannot_train_routing(self):
+        for argv, output in (
+            ("go test ./...", "ok  example  0.01s [no tests to run]"),
+            ("go test ./...", "ok  example  (cached)"),
+            ("composer test", "OK (2 tests, 2 assertions)"),
+            ("npm test", "1 passed"),
+            ("pytest", "log message: 1 passed yesterday"), ("pytest", "1 passed\nFAILED"),
+            ("python3 -m unittest", "Ran 1 test in 0.1s\nOK (skipped=1)"),
+            ("pytest", ""), ("pytest", "1 failed, 2 passed in 0.1s"),
+            ("python3 -m unittest", "Ran 1 test in 0.1s\nFAILED (failures=1)"),
+            ("php artisan test", "Tests: 1 failed, 2 passed"),
+            ("vendor/bin/phpunit", "Tests: 2, Assertions: 2, Skipped: 2."),
+        ):
+            with self.subTest(argv=argv, output=output):
+                check = replace(self.check, argv=tuple(argv.split()), status="passed", exit_code=0, stdout=output)
+                report = self.report(check)
+                proof = _capture_proof("tsk-a", "att-a", "a" * 64, extract_claims("Tests passed."),
+                                       None, report, answer_present=True)
+                self.assertTrue(proof["acceptance"]["passed"])
+                payload = {"to": "succeeded", "manifest_sha256": "a" * 64, "proof": proof}
+                self.assertIsNone(_fixed_tests(payload, BINDING))
+                summary = summarize_proof(proof["claims"], proof["evidence"], **BINDING)
+                self.assertEqual(summary["check_outcomes"]["test"], "unknown")
+
+    def test_fixed_learning_requires_consistent_native_receipts(self):
+        passed = replace(self.check, status="passed", exit_code=0, stdout="Tests: 2 passed")
+        failed = replace(self.check, argv=("vendor/bin/phpunit",),
+                         stdout="FAILURES!\nTests: 2, Assertions: 3, Failures: 1.")
+        empty = replace(passed, argv=("go", "test"), stdout="[no tests to run]")
+        for checks, verdict in (
+            ((passed,), True), ((failed,), False), ((passed, failed), None), ((passed, empty), None),
+            ((replace(passed, argv=("pytest",), stdout="2 passed in 0.02s"),), True),
+            ((replace(passed, argv=("go", "test", "-v"), stdout="--- PASS: TestOne (0.00s)\nPASS"),), True),
+        ):
+            with self.subTest(checks=checks):
+                proof = _capture_proof("tsk-a", "att-a", "a" * 64, self.claims, None,
+                                       self.report(*checks), answer_present=True)
+                payload = {"to": "succeeded", "manifest_sha256": "a" * 64, "proof": proof}
+                self.assertIs(_fixed_tests(payload, BINDING), verdict)
+                for check in proof["acceptance"]["checks"]:
+                    check.pop("evidence_kind", None)
+                self.assertIsNone(_fixed_tests(payload, BINDING))
 
     def test_accuracy_does_not_turn_a_failed_test_into_a_pass(self):
         report = self.report(self.check)

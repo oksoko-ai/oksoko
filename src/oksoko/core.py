@@ -289,10 +289,13 @@ def _capture_proof(
         proof["answer_present"] = answer_present
         # Persist a bounded receipt even for checks without a claim or recognized command.
         # Command arguments, output and free-form diagnostics stay out of the journal.
+        # Older receipts only attest to process completion, not test execution.
+        kinds = {r["check_index"]: r["kind"] for r in proof["evidence"] if r["source"] == "acceptance"}
         proof["acceptance"] = {
             "task_id": acceptance.task_id, "attempt_id": acceptance.attempt_id,
             "bound_to": acceptance.bound_to, "digest": acceptance.digest(), "passed": acceptance.passed,
-            "checks": [{"status": r.status, "exit_code": r.exit_code} for r in acceptance.results],
+            "checks": [{"status": r.status, "exit_code": r.exit_code, "evidence_kind": kinds.get(index)}
+                       for index, r in enumerate(acceptance.results, 1)],
             "evidence_count": len(proof["evidence"]),
         }
     return proof
