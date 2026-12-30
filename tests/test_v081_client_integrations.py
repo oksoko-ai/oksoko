@@ -1,7 +1,10 @@
 """Offline integration tests against disposable client homes."""
 
 import json
+import os
 import stat
+import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -10,8 +13,10 @@ from unittest.mock import patch
 
 from oksoko import client_integrations as clients
 from oksoko.config import resolve_paths
+from oksoko.panel_client_checks import check_connection
 from oksoko.platform import UnsafePathError
-from oksoko.store import StateStore
+from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, preflight
+from oksoko.store import StateStore, StoreError
 
 
 class ClientIntegrationTests(unittest.TestCase):
@@ -45,7 +50,19 @@ class ClientIntegrationTests(unittest.TestCase):
         return clients.apply_integration_updates(self.paths, **self.options, **options,
                                                  owner_key_file=self.key, confirm=True)
 
+    def assert_restored(self, before, *, workflows=False):
+        # Rollback restores client files and keys, leaving the verified installation intact.
+        after = self.snapshot()
+        for root in preflight(self.paths):
+            self.assertEqual(root.classification, "owned")
+            after.pop(root.path / OWNER_FILE)
+        if workflows:
+            after.pop(self.paths.db_file)
+            self.assertEqual(StateStore(self.paths.db_file, immutable=True).list_projects(), [])
+        self.assertEqual(before, after)
+
     def test_discovery_only_registered_and_defaults(self):
+        self.paths.ensure_all()
         roots = self.root / "profiles"
         specs = {p + "-work": {"provider": p, "config_root": str(roots / p)}
                  for p in ("agy", "claude", "codex")}
@@ -84,7 +101,7 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertIn("repair", [c["action"] for c in result["changes"]])
         self.assertEqual(self.audit()["claude"]["mcp"]["status"], "current")
         clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
-        self.assertEqual(self.snapshot(), before)
+        self.assert_restored(before)
 
     def test_refused_file_is_reported_without_stopping_the_audit(self):
         self.write(self.claude, "{}")
@@ -178,7 +195,7 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertNotIn(marker, output)
         self.assertFalse(self.key.read_text().strip() in output)
         clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
-        self.assertEqual(before, self.snapshot())
+        self.assert_restored(before, workflows=True)
 
     def test_skill_only_and_rollback_guards(self):
         result = self.apply(profiles=["codex"], mode="skill_only")
@@ -270,3 +287,191 @@ class ClientIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
         self.assertEqual(before, self.snapshot())
+
+
+@unittest.skipUnless(os.name == "posix", "Disposable POSIX home without an installed wrapper")
+class FreshClientIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = root / "home"
+        self.cwd = root / "client"
+        self.cwd.mkdir()
+        (self.home / ".codex").mkdir(parents=True)
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.home), "TMPDIR": str(root), "PATH": str(root / "empty-bin"),
+            "PYTHONPATH": str(Path(clients.__file__).resolve().parents[1]),
+        }, clear=True))
+        self.paths = resolve_paths()
+        self.config = self.home / ".codex/config.toml"
+        self.key = self.paths.config_dir / "external-owner.key"
+
+    def integrate(self, *args):
+        run = subprocess.run([sys.executable, "-B", "-m", "oksoko", "--json", "integrate", *args],
+                             cwd=self.cwd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return json.loads(run.stdout)
+
+    def check_mcp(self, workflows):
+        entry = tomllib.loads(self.config.read_text())["mcp_servers"]["oksoko"]
+        self.assertEqual(entry["command"], str(Path(sys.executable).absolute()))
+        requests = [
+            {"id": 1, "method": "initialize"},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+            {"id": 3, "method": "tools/call", "params": {"name": "oksoko_projects", "arguments": {}}},
+            {"id": 4, "method": "tools/call", "params": {
+                "name": "oksoko_status", "arguments": {"project_path": str(self.cwd)}}},
+        ]
+        frames = "".join(json.dumps({"jsonrpc": "2.0", **r}) + "\n" for r in requests)
+        run = subprocess.run([entry["command"], *entry["args"]], env={**os.environ, **entry["env"]},
+                             cwd=self.cwd, input=frames, capture_output=True, text=True, timeout=20)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
+        self.assertEqual(replies[1]["serverInfo"]["name"], "oksoko")
+        names = {tool["name"] for tool in replies[2]["tools"]}
+        self.assertTrue({"oksoko_status", "oksoko_projects"} <= names)
+        if workflows:
+            self.assertTrue({"oksoko_work_submit", "oksoko_work_status"} <= names)
+        else:
+            self.assertFalse(any(name.startswith("oksoko_work_") for name in names))
+        self.assertFalse(replies[3]["isError"])
+        self.assertEqual(json.loads(replies[3]["content"][0]["text"]), {"projects": []})
+        self.assertTrue(replies[4]["isError"])
+        self.assertIn("oksoko_projects", replies[4]["content"][0]["text"])
+
+    def exercise_install(self, mode):
+        self.assertEqual({r.classification for r in preflight(self.paths)}, {"absent"})
+        result = self.integrate("--apply", "--profiles", "codex", "--mode", mode, "--confirm")
+        self.assertTrue(result["applied"])
+        self.assertEqual({r.classification for r in preflight(self.paths)}, {"owned"})
+        self.assertFalse(self.paths.config_file.exists())
+        skills = [self.home / name / "skills/oksoko/SKILL.md" for name in (".codex", ".agents")]
+        for skill in skills:
+            self.assertEqual(skill.read_bytes(), clients.integrations.SKILL.read_bytes())
+        workflows = mode == clients.WORKFLOWS
+        self.assertEqual(self.paths.db_file.exists(), workflows)
+        self.assertEqual(self.key.exists(), workflows)
+        if mode == clients.SKILL_ONLY:
+            self.assertFalse(self.config.exists())
+        else:
+            self.check_mcp(workflows)
+        check = check_connection(self.paths, "codex", mode)
+        self.assertFalse(check["client_session_verified"])
+        if mode == clients.SKILL_ONLY:
+            self.assertTrue(check["cli"], check)
+            self.assertIsNone(check["mcp"])
+        else:
+            self.assertTrue(check["mcp"] and check["tools"], check)
+        undo = self.integrate("--rollback", result["backup_id"], "--confirm")
+        self.assertTrue(undo["rolled_back"])
+        for path in (*skills, self.config, self.key):
+            self.assertFalse(path.exists(), path)
+        self.assertEqual(self.paths.db_file.exists(), workflows)
+        self.assertEqual({r.classification for r in preflight(self.paths)}, {"owned"})
+
+    def test_fresh_read_only(self):
+        self.exercise_install(clients.READONLY)
+
+    def test_fresh_workflows(self):
+        self.exercise_install(clients.WORKFLOWS)
+
+    def test_fresh_skill_only(self):
+        self.exercise_install(clients.SKILL_ONLY)
+
+    def test_owned_roots_without_database_and_existing_database(self):
+        self.paths.ensure_all()
+        self.assertFalse(self.paths.db_file.exists())
+        clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+        self.check_mcp(workflows=True)
+        db = self.paths.db_file
+        before = db.stat()
+        clients.apply_integration_updates(self.paths, profiles=["claude"], confirm=True)
+        self.assertTrue(os.path.samestat(before, db.stat()))
+        self.assertEqual(db.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_preview_blocked_denied_and_managed_calls_do_not_initialize_state(self):
+        def deny(plan, changes):
+            raise ValueError("denied")
+
+        options = {"profiles": ["codex"]}
+        self.assertFalse(clients.apply_integration_updates(self.paths, **options)["applied"])
+        self.config.write_text("[invalid")
+        self.assertTrue(clients.apply_integration_updates(self.paths, confirm=True, **options)["blocked"])
+        self.config.unlink()
+        with self.assertRaisesRegex(ValueError, "denied"):
+            clients.apply_integration_updates(self.paths, confirm=True, review=deny, **options)
+        with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}), self.assertRaisesRegex(ValueError, "Managed"):
+            clients.apply_integration_updates(self.paths, confirm=True, **options)
+        self.assertEqual(list(self.home.rglob("*")), [self.home / ".codex"])
+
+    def test_managed_worker_cannot_rollback(self):
+        result = clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+        before = sorted(self.home.rglob("*"))
+        with patch.dict(os.environ, {"OKSOKO_MANAGED": "1"}), self.assertRaisesRegex(ValueError, "Managed"):
+            clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        self.assertEqual(sorted(self.home.rglob("*")), before)
+
+    def test_current_integration_does_not_recreate_missing_database(self):
+        options = {"profiles": ["codex"], "confirm": True}
+        clients.apply_integration_updates(self.paths, **options)
+        self.paths.db_file.unlink()
+        before = sorted(self.home.rglob("*"))
+        self.assertFalse(clients.apply_integration_updates(self.paths, **options)["applied"])
+        self.assertEqual(sorted(self.home.rglob("*")), before)
+
+    def test_unowned_data_is_never_adopted(self):
+        data = self.paths.data_dir
+        data.mkdir(parents=True)
+        for name in (None, "integration-backups", "state.db"):
+            with self.subTest(name=name):
+                if name:
+                    (data / name).touch()
+                before = sorted(self.home.rglob("*"))
+                with self.assertRaises(StateOwnershipError):
+                    clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+                self.assertEqual(sorted(self.home.rglob("*")), before)
+                if name:
+                    (data / name).unlink()
+
+    def test_unsafe_backup_directory_blocks_database_creation(self):
+        self.paths.ensure_all()
+        (self.paths.data_dir / "integration-backups").symlink_to(self.cwd, target_is_directory=True)
+        before = sorted(self.home.rglob("*"))
+        with self.assertRaises(StateOwnershipError):
+            clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+        self.assertEqual(sorted(self.home.rglob("*")), before)
+        self.assertEqual(list(self.cwd.iterdir()), [])
+
+    def test_workflow_initialization_does_not_replace_a_concurrent_database(self):
+        self.paths.ensure_all()
+        publish = clients._restore_move
+
+        def race(root, staged, target):
+            target.write_bytes(b"another writer")
+            publish(root, staged, target)
+
+        with patch.object(clients, "_restore_move", side_effect=race), self.assertRaises(FileExistsError):
+            clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+        self.assertEqual(self.paths.db_file.read_bytes(), b"another writer")
+        self.assertFalse(self.key.exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse((self.paths.data_dir / "integration-backups").exists())
+
+    def test_unsafe_or_uninitialized_ledger_is_never_repaired(self):
+        self.paths.ensure_all()
+        db = self.paths.db_file
+        for kind in ("symlink", "orphan", "empty"):
+            with self.subTest(kind=kind):
+                path = db.with_name("state.db-wal") if kind == "orphan" else db
+                if kind == "symlink":
+                    path.symlink_to(self.cwd / "missing")
+                else:
+                    path.touch(mode=0o600)
+                before = sorted(self.home.rglob("*"))
+                with self.assertRaises((StateOwnershipError, StoreError)):
+                    clients.apply_integration_updates(self.paths, profiles=["codex"], confirm=True)
+                self.assertEqual(sorted(self.home.rglob("*")), before)
+                self.assertFalse((self.cwd / "missing").exists())
+                if kind != "symlink":
+                    self.assertEqual(path.stat().st_size, 0)
+                path.unlink()

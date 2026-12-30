@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import stat
 import sys
+import tempfile
 import tomllib
 from collections import Counter
 from dataclasses import dataclass
@@ -26,8 +27,10 @@ from . import __version__, integrations
 from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
 from .config import OksokoPaths, load_global_config
+from .git_utils import _restore_move
 from .platform import get_platform
-from .store import StateStore, StoreError
+from .state_ownership import StateOwnershipError, ensure_roots, preflight, runtime_guard
+from .store import StateStore, StoreError, is_managed_worker_readonly
 
 READONLY = "multi_project_readonly"
 WORKFLOWS = "multi_project_workflows"
@@ -371,6 +374,67 @@ def plan_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None,
                     skip_blocked=skip_blocked)[0]
 
 
+def _require_control(paths):
+    if is_managed_worker_readonly(paths.db_file):
+        raise ValueError("Managed workers cannot change client integrations")
+
+
+def _check_roots(paths):
+    roots = preflight(paths)
+    # Normal startup can adopt legacy or empty directories. Client consent
+    # only covers a fresh installation or roots already verified by Oksoko.
+    if any(root.classification not in ("absent", "owned") for root in roots):
+        raise StateOwnershipError("Cannot install client integrations in unowned Oksoko directories")
+    return roots
+
+
+def _prepare_backup(paths, changes, mode):
+    roots = _check_roots(paths)
+    platform = get_platform()
+    backups = paths.data_dir / "integration-backups"
+    try:
+        parent = platform.lstat(backups)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISDIR(parent.st_mode) or not platform.verify_private_path(backups, parent, 0o700):
+            raise StateOwnershipError("Unsafe integration backup directory")
+
+    db = paths.db_file
+    try:
+        info = platform.lstat(db)
+    except FileNotFoundError:
+        if any(os.path.lexists(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")):
+            raise StateOwnershipError("Refusing to initialize state beside orphaned SQLite files")
+        info = None
+    else:
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not platform.verify_private_path(db, info, 0o600)):
+            raise StateOwnershipError("Unsafe state database path")
+
+    _require_control(paths)
+    if info is not None:
+        # Do not initialize or migrate a pre-existing file.
+        StateStore(db, read_only=True, immutable=not os.path.lexists(str(db) + "-wal"))
+
+    if platform.os_family == "windows":
+        for root in roots:
+            if root.classification == "absent":
+                platform.ensure_private_directory(root.path.parent, parents=True)
+    with runtime_guard(paths):
+        if any(root.classification == "absent" for root in _check_roots(paths)):
+            if any(root.classification != "owned" for root in ensure_roots(paths)):
+                raise StateOwnershipError("Cannot verify Oksoko directories after initialization")
+        # Read-only discovery works without a ledger. Workflows require a
+        # complete schema, published without replacing a concurrent install.
+        if mode == WORKFLOWS and info is None:
+            with tempfile.TemporaryDirectory(dir=paths.data_dir) as staging:
+                staged = Path(staging) / db.name
+                StateStore(staged)
+                _restore_move(paths.data_dir, staged, db)
+        return _backup(paths, changes)
+
+
 def _backup(paths, changes):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     records = []
@@ -404,7 +468,7 @@ def apply_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None
         return plan
     if changes[0].kind == "owner_key":
         changes[0].after = secrets.token_hex(32) + "\n"
-    backup_id = _backup(paths, changes)
+    backup_id = _prepare_backup(paths, changes, mode)
     try:
         for change in changes:
             integrations._save(change.path, change.before, change.after)
@@ -473,6 +537,7 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
     if review is not None:
         review(result, [change for change, _ in changes])
     if confirm is True:
+        _require_control(paths)
         for change, permissions in reversed(changes):
             integrations._save(change.path, change.before, change.after)
             if permissions is not None and os.name != "nt":
