@@ -3022,9 +3022,13 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             self._method("GET")
             self._control_body({})
             profiles = clients.audit_client_integrations(engine.paths)["profiles"]
-            work = self.server.work
+            work = getattr(self.server, "work", None)
+            is_alive = getattr(getattr(work, "_thread", None), "is_alive", None)
+            is_stopping = getattr(getattr(work, "_stop", None), "is_set", None)
+            running = (callable(is_alive) and callable(is_stopping)
+                       and is_alive() is True and is_stopping() is False)
             return {"profiles": profiles, "writable": not engine.store._read_only,
-                    "queue_running": bool(work and work._thread.is_alive() and not work._stop.is_set())}
+                    "queue_running": running}
 
         self._method("POST")
         if operation == "client-check":
@@ -3350,7 +3354,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
-                     "auto_failover": project.auto_failover,
+                     "auto_failover": getattr(project, "auto_failover", False) is True,
                      "work_folder": self._project_work_folder(project),
                      "writable": not self.server.jobs.engine.store._read_only,
                      "routing_configurable": self._project_routing_configurable(project)}

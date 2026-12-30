@@ -96,6 +96,32 @@ class PanelRoutingTests(unittest.TestCase):
         self.assertEqual({project["id"]: project["work_folder"] for project in payload["projects"]},
                          {"inside": "inside", "outside": None, "excluded": None})
         self.assertTrue(all(project["writable"] for project in payload["projects"]))
+        for project in payload["projects"]:
+            self.assertIs(project["auto_failover"], False)
+
+    @patch("oksoko.client_integrations.audit_client_integrations", return_value={"profiles": []})
+    def test_clients_require_a_live_queue_with_no_stop_request(self, _audit):
+        live = SimpleNamespace(is_alive=lambda: True)
+        stop = threading.Event()
+        stopping = threading.Event()
+        stopping.set()
+        for case, work, expected in (
+            ("absent", None, False),
+            ("missing thread", SimpleNamespace(_stop=stop), False),
+            ("missing stop", SimpleNamespace(_thread=live), False),
+            ("unknown stop", SimpleNamespace(_thread=live, _stop=SimpleNamespace(is_set=lambda: None)), False),
+            ("dead", SimpleNamespace(_thread=threading.Thread(), _stop=stop), False),
+            ("running", SimpleNamespace(_thread=live, _stop=stop), True),
+            ("stopping", SimpleNamespace(_thread=live, _stop=stopping), False),
+        ):
+            with self.subTest(case=case):
+                panel = panel_http.PanelHandlerTests()
+                panel.setUp()
+                if work is not None:
+                    panel.server.work = work
+                code, payload, _ = panel.request("GET", "/api/integrations/clients")
+                self.assertEqual(code, 200, payload)
+                self.assertIs(payload["queue_running"], expected)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX executable fixture")
