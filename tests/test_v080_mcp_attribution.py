@@ -9,6 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from oksoko.adapters.codex import CodexAdapter
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.adapters.registry import AdapterRegistry
 from oksoko.cli import main
@@ -16,6 +17,8 @@ from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.external_jobs import supervise_external_job
 from oksoko.mcp_server import OksokoMCPServer
+from oksoko.platform import get_platform
+from oksoko.security import redact_data
 from oksoko.store import FencingTokenError, StateStore
 
 
@@ -162,6 +165,153 @@ class MCPAttributionTests(unittest.TestCase):
         with patch.object(self.engine.registry, "safe_probe_quota", side_effect=remove_next) as probes:
             self.call(server, "quota", denied=True)
             probes.assert_called_once_with("claude")
+        self.call(server, "close_session", **args)
+
+    def test_quota_without_director_retains_original_grants_through_response(self):
+        summarize = self.engine.quota_summary
+
+        def rotate_grant(**kwargs):
+            result = summarize(**kwargs)
+            self.engine.update_project_config(self.project, allowed_providers=["claude"])
+            self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+            return result
+
+        for options in ({}, {"multi_project": True}, {"read_only": False}):
+            with self.subTest(options=options):
+                server = self.client(**options)
+                args = self.path if server.multi_project else {}
+                with patch.object(self.engine, "quota_summary", side_effect=rotate_grant) as summary:
+                    response = self.call(server, "quota", denied=True, **args)
+                    summary.assert_called_once()
+                self.assertIn("UNAUTHORIZED", str(response))
+                self.assertNotIn("codex", str(response))
+                self.assertEqual(set(self.call(server, "quota", **args)["quotas"]), {"claude", "codex"})
+                if server.read_only:
+                    self.assertFalse(self.engine.store.quota_snapshot_records())
+
+    def named_quota_target(self):
+        # A second engine rotates the registration without touching the MCP
+        # registry or project grants. No native provider is invoked.
+        operator = self.engine
+        root = self.project.parent.parent / "account"
+        if os.name == "nt":
+            get_platform().ensure_private_directory(root)
+        else:
+            root.mkdir(mode=0o700)
+        name = "codex-blue"
+
+        def add():
+            operator.add_auth_profile(name, provider="codex", config_root=root, confirm=True)
+
+        add()
+        operator.update_project_config(self.project, allowed_providers=["claude", name])
+        with patch("oksoko.core.default_registry", return_value=AdapterRegistry([FakeAdapter("claude")])):
+            self.engine = OksokoEngine(paths=operator.paths)
+        self.enterContext(patch.object(CodexAdapter, "probe_quota_for", return_value=self.worker.probe_quota()))
+
+        def recreate():
+            operator.remove_auth_profile(name, confirm=True)
+            add()
+
+        return name, recreate
+
+    def test_named_quota_target_recreated_during_probe_or_before_write(self):
+        name, recreate = self.named_quota_target()
+        store = self.engine.store
+        probe = self.engine.registry.safe_probe_quota
+        save = store.save_quota_snapshot
+        for boundary, registered in (("probe", True), ("write", True), ("write", False)):
+            with self.subTest(boundary=boundary, registered=registered):
+                server, args = self.director() if registered else (self.client(read_only=False), {})
+                before = store.quota_snapshot_records().get(name)
+                binding = self.engine.registration_binding(name)
+
+                def observe(profile):
+                    result = probe(profile)
+                    if profile == name and boundary == "probe":
+                        recreate()
+                    return result
+
+                def persist(snapshot, **kwargs):
+                    if snapshot.provider == name and boundary == "write":
+                        recreate()
+                    return save(snapshot, **kwargs)
+
+                with patch.object(self.engine.registry, "safe_probe_quota", side_effect=observe), \
+                        patch.object(store, "save_quota_snapshot", side_effect=persist) as writes:
+                    response = self.call(server, "quota", denied=True)
+                self.assertIn("UNAUTHORIZED", str(response))
+                self.assertNotIn(name, str(response))
+                self.assertEqual(writes.call_count, 1 if boundary == "probe" else 2)
+                self.assertEqual(store.quota_snapshot_records().get(name), before)
+                self.assertNotEqual(self.engine.registration_binding(name), binding)
+                self.assertEqual(self.call(server, "quota")["quotas"][name]["auth_profile"], name)
+                if registered:
+                    self.call(server, "close_session", **args)
+
+    def test_readonly_quota_rechecks_named_target_during_response_serialization(self):
+        name, recreate = self.named_quota_target()
+        server = self.client()
+
+        def redact(result):
+            serialized = redact_data(result)
+            recreate()
+            return serialized
+
+        with patch("oksoko.mcp_server.redact_data", side_effect=redact) as serialize:
+            response = self.call(server, "quota", denied=True)
+            serialize.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertNotIn(name, str(response))
+        self.assertEqual(self.call(server, "quota")["quotas"][name]["auth_profile"], name)
+        self.assertFalse(self.engine.store.quota_snapshot_records())
+
+    def test_readonly_quota_pins_other_targets_before_first_probe(self):
+        server = self.client()
+        probe = self.engine.registry.safe_probe_quota
+
+        def replace_next(profile):
+            self.engine.registry.register(FakeAdapter("codex"))
+            return probe(profile)
+
+        with patch.object(self.engine.registry, "safe_probe_quota", side_effect=replace_next) as probes:
+            response = self.call(server, "quota", denied=True)
+            probes.assert_called_once_with("claude")
+        self.assertIn("UNAUTHORIZED", str(response))
+        self.assertNotIn("codex", str(response))
+        self.engine.registry.disable("codex")
+        self.assertEqual(self.call(server, "quota")["quotas"]["codex"]["availability"], "offline")
+
+    def test_quota_rechecks_local_adapter_before_commit_without_director(self):
+        store = self.engine.store
+        write = store._write_quota_snapshot
+
+        def replace_after_write(tx, snapshot):
+            write(tx, snapshot)
+            self.engine.registry.register(FakeAdapter(snapshot.provider))
+
+        with patch.object(store, "_write_quota_snapshot", side_effect=replace_after_write) as writer:
+            with self.assertRaises(FencingTokenError):
+                self.engine.refresh_quotas(["codex"])
+            writer.assert_called_once()
+        self.assertFalse(store.quota_snapshot_records())
+        self.assertIn("codex", self.engine.refresh_quotas(["codex"]))
+
+    def test_replacement_before_quota_history_write_discards_after_observation(self):
+        server, args = self.director()
+        store = self.engine.store
+        finish = store.finish_quota_measurement
+
+        def replace_before_finish(*a, **kwargs):
+            self.engine.registry.register(FakeAdapter("codex"))
+            return finish(*a, **kwargs)
+
+        with patch.object(store, "finish_quota_measurement", side_effect=replace_before_finish) as writer:
+            result = self.call(server, "delegate_worker", description="Review", provider="codex", **args)
+            writer.assert_called_once()
+        self.assertIsNotNone(writer.call_args.kwargs["after"])
+        measurement, = store.list_quota_measurements(task_id=result["task_id"])
+        self.assertIsNone(measurement["after"])
         self.call(server, "close_session", **args)
 
     def test_worker_removed_and_readded_at_launch_is_fenced(self):

@@ -159,7 +159,7 @@ from oksoko.state_ownership import preflight, runtime_guard
 from oksoko.proof import delivery_evidence, extract_claims, summarize_proof
 from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, DirectorAdmission, EffortBindingError, FencingTokenError,
-    LeaseConflictError, ProjectAdmission, StateStore, StoreError, TaskAdmissionError,
+    LeaseConflictError, ProjectAdmission, QuotaTargets, StateStore, StoreError, TaskAdmissionError,
     TaskCanceledError, WorkerCapacityFull, HEARTBEAT_BUSY_TIMEOUT_MS, has_managed_worker_marker,
     applied_delivery_digests, delivery_manifest_digest, safe_error_detail,
     is_sqlite_contention, sanitize_execution_spec,
@@ -1067,24 +1067,53 @@ class OksokoEngine:
             },
         }
 
+    def quota_targets(self, names: Collection[str]) -> QuotaTargets:
+        """Pin named registrations, local adapter instances and pool bindings before any probe."""
+        self.refresh_config()
+        # Missing and disabled profiles may stay missing or disabled. A normal
+        # quota read skips the former and reports the latter as offline.
+        pinned = {
+            name: (self.registry.get(name), self.registration_binding(name), self.registry.is_enabled(name))
+            for name in names
+        }
+
+        def verify(target: str | None) -> None:
+            self.refresh_config()
+            if target is not None and target not in pinned:
+                raise FencingTokenError("Quota profile is outside the request")
+            for name in (pinned if target is None else (target,)):
+                adapter, binding, enabled = pinned[name]
+                if (self.registry.get(name) is not adapter or self.registration_binding(name) != binding
+                        or self.registry.is_enabled(name) != enabled):
+                    raise FencingTokenError("Quota profile registration has changed")
+
+        return QuotaTargets(lambda: global_config_lock(self.paths), verify)
+
     def _probe_quota(
         self, name: str, director: ProjectAdmission | None, *, model: str | None = None,
+        quota_targets: QuotaTargets | None = None,
     ) -> QuotaSnapshot:
         # Probes can block. Check both sides without holding a writer or the policy lock.
+        quota_targets = quota_targets or self.quota_targets([name])
         if director:
-            self.store.verify_admission(director, name)
+            project = self.store.verify_admission(director, name)
+            if director.request_grants is None:
+                director = director.for_request(project)
+        quota_targets.verify(name)
         result = (self.registry.safe_probe_quota(name, model=model) if model is not None
                   else self.registry.safe_probe_quota(name))
         if director:
             self.store.verify_admission(director, name)
-            if result.provider != name:
-                raise FencingTokenError("Quota observation changed profile")
+        quota_targets.verify(name)
+        if result.provider != name:
+            raise FencingTokenError("Quota observation changed profile")
         return result
 
     def refresh_quotas(
         self, providers: list[str] | None = None, *, persist: bool = True, refresh_shared_seats: bool = False,
         probe_diagnostics: dict[str, dict[str, Any]] | None = None,
         director: ProjectAdmission | None = None,
+        quota_targets: QuotaTargets | None = None,
     ) -> dict[str, QuotaSnapshot]:
         """Probe enabled adapters fault-isolated without scraping unofficial endpoints.
 
@@ -1097,6 +1126,11 @@ class OksokoEngine:
         if director and director.request_grants is None:
             director = director.for_request(self.store.verify_admission(director))
         targets = self.registry.names() if providers is None else providers
+        if quota_targets is None:
+            names = set(targets)
+            if persist and refresh_shared_seats:
+                names.update(name for name in self.registry.names() if not director or director.allows(name))
+            quota_targets = self.quota_targets(names)
         result: dict[str, QuotaSnapshot] = {}
         for name in targets:
             if director:
@@ -1106,7 +1140,7 @@ class OksokoEngine:
                 continue
             before = self.store.get_quota_snapshot(name)
             model = self.config.agy_model if self.registry.is_native_agy(name) else None
-            probed = self._probe_quota(name, director, model=model)
+            probed = self._probe_quota(name, director, model=model, quota_targets=quota_targets)
             if probe_diagnostics is not None and isinstance(adapter, ClaudeAdapter):
                 probe_diagnostics[name] = _report_probe_diagnostic(probed)
             if probed.source in ("registry", SOURCE_RECEIPT_REFUSED) and probed.availability == Availability.OFFLINE:
@@ -1122,16 +1156,20 @@ class OksokoEngine:
                     return current  # A concurrent observation won, possibly a runtime denial.
                 return merge_quota_observation(current, probed, datetime.now(timezone.utc))
 
-            result[name] = self.store.save_quota_snapshot(probed, merge=merge, director=director)
+            result[name] = self.store.save_quota_snapshot(
+                probed, merge=merge, director=director, quota_targets=quota_targets,
+            )
         if persist and refresh_shared_seats and result:
             self._route(
-                director=director, snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
+                director=director, quota_targets=quota_targets,
+                snapshots=self.store.list_quota_snapshots(), allowed_providers=list(result),
                 available_adapters=set(result), quota_pools=self._quota_pools_map(),
                 enabled_adapters=self._enabled_adapter_names(),
                 apply_billing=False, explicit_provider=True, policy=RoutingPolicy.MAX_QUOTA,
             )
         if director:
             self.store.verify_admission(director)
+        quota_targets.verify(None)
         return result
 
     def _require_no_quota_hold(
@@ -1269,6 +1307,7 @@ class OksokoEngine:
         self, project_path: Path | None = None, *, project_id: str | None = None, persist: bool = True,
         refresh: bool = True, include_probe_diagnostics: bool = False,
         director: ProjectAdmission | None = None,
+        quota_targets: QuotaTargets | None = None,
     ) -> dict[str, Any]:
         """Return per-adapter snapshots alongside deduplicated shared quota pools.
 
@@ -1283,22 +1322,22 @@ class OksokoEngine:
                 raise StoreError("Bound quota project is no longer registered")
         else:
             proj = self.store.get_project_by_path(project_path) if project_path else None
-        if director:
-            if proj is None:
-                raise FencingTokenError("Quota access requires the registered project")
-            director = director.for_request(proj)
+        if director and proj is None:
+            raise FencingTokenError("Quota access requires the registered project")
+        admission = (director or ProjectAdmission(proj.project_id)).for_request(proj) if proj else None
         providers = proj.allowed_providers if proj else self.registry.names()
+        quota_targets = quota_targets or self.quota_targets(providers)
         diagnostics: dict[str, dict[str, Any]] | None = {} if include_probe_diagnostics and refresh else None
         snaps = self.refresh_quotas(
-            providers, persist=persist, probe_diagnostics=diagnostics, director=director,
+            providers, persist=persist, probe_diagnostics=diagnostics, director=admission, quota_targets=quota_targets,
         ) if refresh else {}
         reserves = (
             {name: value for name, value in proj.quota_reserves.items() if name in providers}
             if proj else self.config.quota_reserves
         )
         pool_map = self._quota_pools_map()
-        if director:
-            self.store.verify_admission(director)
+        if admission:
+            self.store.verify_admission(admission)
         stored_observations = (self.store.list_quota_snapshots(profiles=providers)
                                if director else self.store.list_quota_snapshots())
         if not refresh:
@@ -1368,8 +1407,9 @@ class OksokoEngine:
                 quota["account_scope"] = "unknown"
             if diagnostics and name in diagnostics:
                 quota["probe_diagnostic"] = dict(diagnostics[name])
-        if director:
-            self.store.verify_admission(director)
+        if admission:
+            self.store.verify_admission(admission)
+        quota_targets.verify(None)
         return {
             "clock_skew_suspected": clock_skew_suspected(
                 [observations[name] for name in pool_observers if name in observations]
@@ -3295,6 +3335,7 @@ class OksokoEngine:
 
     def _route(
         self, *, snapshots=None, director: ProjectAdmission | None = None,
+        quota_targets: QuotaTargets | None = None,
         apply_billing: bool = True, explicit_provider: bool = False,
         initial_selection: bool = False, previous_task: TaskRecord | None = None,
         previous_providers: set[str] | None = None, model: str | None = None, effort: str | None = None,
@@ -3316,7 +3357,11 @@ class OksokoEngine:
         if director:
             if project:
                 director = director.for_request(project)
-            self.store.verify_admission(director)
+            current = self.store.verify_admission(director)
+            if director.request_grants is None:
+                director = director.for_request(current)
+            if refresh_shared_seats and quota_targets is None:
+                quota_targets = self.quota_targets(current.allowed_providers)
         selection_denials = options.setdefault("selection_denials", {})
         targets = providers
         if "readonly_sandbox" in options.get("required_capabilities", ()):
@@ -3414,12 +3459,13 @@ class OksokoEngine:
         peers = stale_codex_seat_peers(exhausted, observations, options.get("quota_pools") or {}, now, families)
         if not peers:
             return decision
+        quota_targets = quota_targets or self.quota_targets(peers)
         updated = dict(observations)
         for name in peers:
             if director and not director.allows(name):
                 continue
             previous = observations[name]
-            probed = self._probe_quota(name, director)
+            probed = self._probe_quota(name, director, quota_targets=quota_targets)
             now = datetime.now(timezone.utc)
             if ((identity := quota_identity(previous)) is None
                     or probed.availability not in (Availability.AVAILABLE, Availability.EXHAUSTED)
@@ -3427,11 +3473,15 @@ class OksokoEngine:
                     or quota_identity(probed) != identity):
                 continue
             updated[name] = self.store.save_quota_snapshot(
-                probed, director=director, merge=lambda current: (
+                probed, director=director, quota_targets=quota_targets, merge=lambda current: (
                     merge_quota_observation(current, probed, now) if current == previous else current or previous
                 ),
             )
-        return select(snapshots=updated) if updated != observations else decision
+        decision = select(snapshots=updated) if updated != observations else decision
+        if director:
+            self.store.verify_admission(director)
+        quota_targets.verify(None)
+        return decision
 
     def _account_peers(self, provider: str) -> set[str]:
         if not self.config.cross_account_failover:
@@ -4175,18 +4225,24 @@ class OksokoEngine:
             capture_report = isinstance(adapter, (CodexAdapter, ClaudeAdapter, AgyAdapter))
             # Runtime quota history is advisory telemetry. Probe and persistence failures
             # must never gate or fail the actual adapter call.
+            runtime_targets = None
+
             def runtime_quota_probe():
+                nonlocal runtime_targets
                 # Only built-in metadata probes can be invoked here. Never launch
                 # a third-party plugin, fallback model or a nested managed task.
                 from oksoko.adapters.fake import FakeAdapter
 
                 try:
-                    if type(adapter) is AgyAdapter:
-                        snap = self._probe_quota(provider, director, model=req.model or self.config.agy_model)
-                    elif type(adapter) in (ClaudeAdapter, CodexAdapter, FakeAdapter):
-                        snap = self._probe_quota(provider, director)
-                    else:
+                    if type(adapter) not in (AgyAdapter, ClaudeAdapter, CodexAdapter, FakeAdapter):
                         return None
+                    # Both measurements belong to the adapter used for this attempt.
+                    if runtime_targets is None:
+                        runtime_targets = self.quota_targets([provider])
+                    if self.registry.get(provider) is not adapter:
+                        return None
+                    model = (req.model or self.config.agy_model) if type(adapter) is AgyAdapter else None
+                    snap = self._probe_quota(provider, director, model=model, quota_targets=runtime_targets)
                     if snap.source == SOURCE_RECEIPT_REFUSED:
                         return None
                     observations = {name: value for name, value in self.store.list_quota_snapshots().items()
@@ -4232,6 +4288,7 @@ class OksokoEngine:
                         profile.effective_quota_pool if profile else None
                     ),
                     before=quota_before, started_at=utc_now_iso(), director=director,
+                    quota_targets=runtime_targets if quota_before else None,
                 )
             except Exception as exc:
                 _LOG.debug("Runtime quota start persistence failed (%s)", type(exc).__name__)
@@ -4302,7 +4359,7 @@ class OksokoEngine:
                     try:
                         self.store.finish_quota_measurement(
                             attempt_id, after=quota_after, outcome=measurement_outcome, finished_at=utc_now_iso(),
-                            director=director,
+                            director=director, quota_targets=runtime_targets if quota_after else None,
                         )
                     except Exception as exc:
                         _LOG.debug("Runtime quota finish persistence failed (%s)", type(exc).__name__)

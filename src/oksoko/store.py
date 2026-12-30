@@ -132,6 +132,14 @@ class FencingTokenError(StoreError):
 
 
 @dataclass(frozen=True)
+class QuotaTargets:
+    """Registration checks for one probe batch, independent of director registration."""
+
+    policy_lock: Callable[[], AbstractContextManager[None]]
+    verify: Callable[[str | None], None]
+
+
+@dataclass(frozen=True)
 class ProjectAdmission:
     """The project grants visible at the start of a bound request."""
 
@@ -1272,10 +1280,12 @@ class StateStore:
     def _admission_transaction(
         self, director: ProjectAdmission | None, project_id: str | None = None, provider: str | None = None,
         *, target: str | None = None, busy_timeout_ms: int | None = None,
+        quota_targets: QuotaTargets | None = None,
     ) -> Iterator[sqlite3.Connection]:
         # Match launch lock ordering. Hold operator policy through commit and read
         # the current allowlist under the same SQLite writer as the mutation.
-        policy = director.policy_lock() if isinstance(director, DirectorAdmission) else nullcontext()
+        guard = director if isinstance(director, DirectorAdmission) else quota_targets
+        policy = guard.policy_lock() if guard else nullcontext()
         with policy, self.transaction(busy_timeout_ms=busy_timeout_ms) as tx:
             if director:
                 if project_id is None:
@@ -1283,10 +1293,14 @@ class StateStore:
                 self._verify_project_identity_tx(tx, project_id, record=False)
                 project = self._row_to_project(self._require_active_project_tx(tx, project_id))
                 director.verify(project, provider, target=target)
+            if quota_targets:
+                quota_targets.verify(target)
             yield tx
             if director:
                 # In-process registry edits do not take the operator's file lock.
                 director.verify(project, provider, target=target)
+            if quota_targets:
+                quota_targets.verify(target)
 
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
@@ -6086,14 +6100,15 @@ class StateStore:
         self, snapshot: QuotaSnapshot, *,
         merge: Callable[[QuotaSnapshot | None], QuotaSnapshot] | None = None,
         director: ProjectAdmission | None = None,
+        quota_targets: QuotaTargets | None = None,
     ) -> QuotaSnapshot:
-        with self._admission_transaction(director, target=snapshot.provider) as tx:
+        with self._admission_transaction(director, target=snapshot.provider, quota_targets=quota_targets) as tx:
             if merge is not None:
                 row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
                                  (snapshot.provider,)).fetchone()
                 current = self._decode_quota_snapshot(snapshot.provider, row[0]) if row else None
                 candidate = merge(current)
-                if director and candidate.provider != snapshot.provider:
+                if (director or quota_targets) and candidate.provider != snapshot.provider:
                     raise FencingTokenError("Quota observation changed profile")
                 if candidate is current:
                     return candidate
@@ -6104,14 +6119,14 @@ class StateStore:
     def record_quota_measurement(
         self, attempt_id: str, *, task_id: str, parent_task_id: str | None, profile_id: str,
         provider: str, quota_pool: str | None, before: QuotaSnapshot | None, started_at: str,
-        director: DirectorAdmission | None = None,
+        director: DirectorAdmission | None = None, quota_targets: QuotaTargets | None = None,
     ) -> None:
         """Create one durable pre-call measurement without retaining raw provider output."""
         if self._read_only:
             return
         from oksoko.quota_history import quota_evidence
         evidence = quota_evidence(before)
-        with self._admission_transaction(director, target=profile_id) as tx:
+        with self._admission_transaction(director, target=profile_id, quota_targets=quota_targets) as tx:
             binding = tx.execute(
                 """SELECT t.task_id, t.parent_task_id FROM attempts a
                    JOIN tasks t ON t.task_id = a.task_id WHERE a.attempt_id = ?""", (attempt_id,),
@@ -6129,7 +6144,7 @@ class StateStore:
 
     def finish_quota_measurement(
         self, attempt_id: str, *, after: QuotaSnapshot | None, outcome: str, finished_at: str,
-        director: DirectorAdmission | None = None,
+        director: DirectorAdmission | None = None, quota_targets: QuotaTargets | None = None,
     ) -> None:
         """Finish a measurement; a crash leaves an explicit pending row."""
         if self._read_only:
@@ -6138,7 +6153,9 @@ class StateStore:
         allowed = {"succeeded", "failed", "canceled", "exception", "interrupted"}
         outcome = outcome if outcome in allowed else "failed"
         evidence = quota_evidence(after)
-        with self._admission_transaction(director, target=after.provider if after else None, busy_timeout_ms=500) as tx:
+        with self._admission_transaction(
+            director, target=after.provider if after else None, busy_timeout_ms=500, quota_targets=quota_targets,
+        ) as tx:
             tx.execute(
                 """UPDATE quota_history SET finished_at = ?, after_json = ?, outcome = ?
                    WHERE attempt_id = ? AND outcome = 'running'""",

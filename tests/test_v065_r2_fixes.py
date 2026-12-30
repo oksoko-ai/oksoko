@@ -187,6 +187,50 @@ class R2RegressionTests(unittest.TestCase):
             probe.assert_called_once_with(stale.provider)
         self.assertEqual(self.engine.store.get_quota_snapshot(stale.provider), stale)
 
+    def test_shared_refresh_rejects_replaced_seat_at_probe_and_write(self):
+        fresh, stale = self.seat(3, 80, 0), self.seat(4, 0, 301)
+        store = self.engine.store
+        for reading in (fresh, stale):
+            store.save_quota_snapshot(reading)
+        allowed = ["fixture", fresh.provider, stale.provider]
+        project = self.engine.update_project_config(self.repo, allowed_providers=allowed)
+        director = self.engine.director_admission(project, "fixture")
+        save = store.save_quota_snapshot
+        profile = self.engine.registry.get_profile(stale.provider)
+        updated = replace(stale, observed_at=fresh.observed_at)
+
+        def replace_seat():
+            self.engine.registry.unregister(stale.provider)
+            self.engine.registry.register(FakeAdapter(stale.provider), profile=profile)
+
+        def admit():
+            self.engine._enforce_explicit_reserve_admission(
+                fresh.provider, project, store.list_quota_snapshots(), TaskPriority.NORMAL, director=director,
+            )
+
+        for boundary in ("probe", "write"):
+            with self.subTest(boundary=boundary):
+                def observe(name):
+                    if boundary == "probe":
+                        replace_seat()
+                    return updated
+
+                def persist(*args, **kwargs):
+                    if boundary == "write":
+                        replace_seat()
+                    return save(*args, **kwargs)
+
+                with patch.object(self.engine.registry, "safe_probe_quota", side_effect=observe) as probe, \
+                        patch.object(store, "save_quota_snapshot", side_effect=persist) as write:
+                    with self.assertRaises(FencingTokenError):
+                        admit()
+                    probe.assert_called_once_with(stale.provider)
+                    self.assertEqual(write.call_count, int(boundary == "write"))
+                self.assertEqual(store.get_quota_snapshot(stale.provider), stale)
+        with patch.object(self.engine.registry, "safe_probe_quota", return_value=updated):
+            admit()
+        self.assertEqual(store.get_quota_snapshot(stale.provider), updated)
+
     def test_normal_failed_refresh_cannot_drop_a_stale_seats_workspace(self):
         stale, exhausted = self.seat(3, 80, 301), self.seat(4, 0, 0)
         for reading in (stale, exhausted):

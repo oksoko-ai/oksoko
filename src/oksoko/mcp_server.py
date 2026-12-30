@@ -478,6 +478,7 @@ class _PendingRequest:
     cancellable: bool
     canceled: threading.Event = field(default_factory=threading.Event)
     claimed_job: str | None = None
+    verify_response: Callable[[], None] | None = None
 
 
 def _cancellation_target(msg: Any) -> str | int | None:
@@ -696,6 +697,8 @@ class OksokoMCPServer:
                 if not isinstance(name, str) or not isinstance(args, dict):
                     raise MCPInvalidParamsError("tools/call requires string `name` and object `arguments`")
                 _validate_tool_args(name, args, multi_project=self.multi_project)
+                if name == "oksoko_quota" and pending is None:
+                    pending = _PendingRequest(cancellable=False)
                 tool_data = self._call_tool(name, args, pending=pending) if pending else self._call_tool(name, args)
                 result = {
                     "content": [
@@ -706,6 +709,8 @@ class OksokoMCPServer:
                     ],
                     "isError": False,
                 }
+                if pending and pending.verify_response:
+                    pending.verify_response()
             else:
                 return self._rpc_error(req_id, -32601, f"Method not found: {method}")
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -776,18 +781,32 @@ class OksokoMCPServer:
             return status
 
         if name == "oksoko_quota":
-            project_id = self._bound_project_id
             if self.multi_project:
-                project_id = self._bound_project(args["project_path"]).project_id
-            admission = director or (ProjectAdmission(project_id) if project_id else None)
-            result = self.engine.quota_summary(project_id=project_id, persist=not self.read_only, director=admission)
-            if project_id:
-                project = self.engine.store.get_project(project_id)
-                profiles = set(result["quotas"]) | set(result["reserves"])
-                for pool in result["quota_pools"].values():
-                    profiles.update(pool["members"])
-                if project is None or not profiles.issubset(project.allowed_providers):
-                    raise SecurityError("Quota profiles are outside the current project scope")
+                project = self._bound_project(args["project_path"])
+            else:
+                project = self.engine.store.get_project(self._bound_project_id)
+                if project is None:
+                    raise SecurityError("Quota access requires the registered project")
+            admission = (director or ProjectAdmission(project.project_id)).for_request(project)
+            targets = self.engine.quota_targets(project.allowed_providers)
+            result = self.engine.quota_summary(
+                project_id=project.project_id, persist=not self.read_only, director=admission, quota_targets=targets,
+            )
+            profiles = set(result["quotas"]) | set(result["reserves"])
+            for pool in result["quota_pools"].values():
+                profiles.update(pool["members"])
+            if not profiles.issubset(project.allowed_providers):
+                raise SecurityError("Quota profiles are outside the current project scope")
+
+            def verify_response() -> None:
+                targets.verify(None)
+                self.engine.store.verify_admission(admission)
+
+            # Keep the original grants and registrations through JSON serialization.
+            if pending is None:
+                verify_response()
+            else:
+                pending.verify_response = verify_response
             return result
 
         if name == "oksoko_trace":
