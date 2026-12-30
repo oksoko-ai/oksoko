@@ -108,6 +108,48 @@ class RegistrationBindingTests(_Fixture):
         self.assertEqual(len(self.alpha.calls), before)
         self.assertEqual(failed["finding_tracking"][PARENT]["disposition"], "unresolved")
 
+    def test_quota_refresh_refuses_a_changed_registration_before_dispatch(self):
+        cid = self.run_council()["id"]
+        before = self.calls()
+        store = self.engine.store
+        snapshot = store.get_quota_snapshot("alpha")
+        events = store.list_events(event_type="quota.updated")
+        real_lock = core_module.global_config_lock
+
+        @contextmanager
+        def lock_then_cutover(paths):
+            with real_lock(paths):
+                self.alpha.config_root = self.directory.parent / "replacement-root"
+                yield
+
+        try:
+            with patch.object(core_module, "global_config_lock", lock_then_cutover), \
+                    patch.object(self.engine, "delegate_subtask") as dispatch:
+                failed = self.service.clarify(cid, PARENT)
+        finally:
+            vars(self.alpha).pop("config_root", None)
+        dispatch.assert_not_called()
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(store.get_quota_snapshot("alpha"), snapshot)
+        self.assertEqual(store.list_events(event_type="quota.updated"), events)
+        record = failed["clarifications"][PARENT]
+        self.assertEqual((record["status"], record["code"]), ("failed", "eligibility_denied"))
+        self.assertIsNone(record["task_id"])
+        self.assertNotIn("file", record)
+        self.assertEqual(self.service.read(cid)["clarifications"][PARENT], record)
+        self.assertEqual(failed["finding_tracking"][PARENT]["disposition"], "unresolved")
+
+    def test_retry_stops_when_quota_refresh_is_fenced(self):
+        self.alpha.enqueue(FakeScriptStep(stdout=""))
+        original = self.service.run("Review", members=["alpha", "beta", "gamma"])
+        before = self.calls()
+        with patch.object(self.engine, "refresh_quotas", side_effect=core_module.FencingTokenError(
+                "Quota profile registration has changed")):
+            failed = self.service.retry(original["id"])
+        self.assertEqual(failed["retry_status"], "failed")
+        self.assertEqual(self.calls(), before)
+        self.assertEqual(failed["round_reports"], original["round_reports"])
+
     def test_launch_lock_refuses_a_registration_changed_after_the_refresh(self):
         cid = self.run_council()["id"]
         real_lock = core_module.global_config_lock
@@ -122,9 +164,15 @@ class RegistrationBindingTests(_Fixture):
                 entered.append(True)
                 yield
 
+        authorize = self.engine._authorize_launch
+
+        def authorize_with_cutover(*args, **kwargs):
+            with patch.object(core_module, "global_config_lock", lock_then_cutover):
+                return authorize(*args, **kwargs)
+
         self.alpha.enqueue(FakeScriptStep(stdout="Answer that must never be delivered."))
         try:
-            with patch.object(core_module, "global_config_lock", lock_then_cutover):
+            with patch.object(self.engine, "_authorize_launch", side_effect=authorize_with_cutover):
                 failed = self.service.clarify(cid, PARENT)
         finally:
             vars(self.alpha).pop("config_root", None)

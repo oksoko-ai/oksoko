@@ -81,6 +81,7 @@ EVENT_CATALOG = {
     "recovery.task_blocked": "A task was blocked during recovery.",
     "recovery.team_review": "A recovered team task requires manual review.",
     "recovery.team_settled": "Recovery reconciled an interrupted team task.",
+    "routing.verdict": "Local owner recorded a pass or fail verdict for a completed attempt used in routing history.",
     "session.closed": "An execution session closed.",
     "session.director_started": "A director session acquired the project lease.",
     "session.worker_created": "A worker session was created under a director.",

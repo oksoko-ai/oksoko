@@ -45,7 +45,7 @@ from oksoko.runner import OUTPUT_TRUNCATION_MARKER, capture_process_evidence, op
 from oksoko.security import (
     SecurityError, _frame_redacted_output, frame_untrusted_output, redact_data, redact_secrets, validate_argv_text,
 )
-from oksoko.store import StoreError, TaskCanceledError
+from oksoko.store import FencingTokenError, StoreError, TaskCanceledError
 
 _READ = PermissionScope.READ_ONLY
 _WRITE = PermissionScope.WORKSPACE_WRITE
@@ -1140,14 +1140,6 @@ class Council:
             member.update(report_id=original["report_id"], clarification=finding_id,
                           registration_sha256=original["registration_sha256"])
             self._plan_selection(member, retry=True)
-            # Only the original member may answer; an unavailable member is never replaced.
-            roster, denied = self._eligible([name], explicit=summary["explicit_members"],
-                                            models={name: member["model"]["planned"]})
-            if name not in roster:
-                raise ValueError(denied[name][1])
-            checkout = inspect_git(self.root, local_only=True)
-            if checkout.head_sha != base or checkout.is_dirty:
-                raise ValueError("The checkout has changed since the council was run.")
             start, end = item["span"]
             text = texts[entry["file"]]
             if end > len(text):
@@ -1165,10 +1157,6 @@ class Council:
                 raise ValueError("The clarification request exceeds the worker byte budget; "
                                  "split the finding into smaller claims first.")
 
-            session = self.engine.store.create_director_session(
-                self.project.project_id, "council", Mode.TEAM, permission_scope=_READ,
-                directory_identity=self.directory_identity,
-            )
             phase = summary["phase"]
             # Persist the one-shot guard before dispatch so a restart can never send a second request.
             record = dict(id=finding_id, status="requested", provider=name, report_id=entry["report_id"],
@@ -1177,9 +1165,22 @@ class Council:
                           sequence=len(clarifications) + 1, lineage_root=lineage_root(item, finding_id),
                           disposition_at_request=item["disposition"], previous_phase=phase,
                           requested_at=utc_now_iso(), member=member)
-            summary.setdefault("clarifications", {})[finding_id] = record
+            session = None
             session_status = "failed"
             try:
+                # Only the original member may answer; an unavailable member is never replaced.
+                roster, denied = self._eligible([name], explicit=summary["explicit_members"],
+                                                models={name: member["model"]["planned"]})
+                if name not in roster:
+                    raise ValueError(denied[name][1])
+                checkout = inspect_git(self.root, local_only=True)
+                if checkout.head_sha != base or checkout.is_dirty:
+                    raise ValueError("The checkout has changed since the council was run.")
+                session = self.engine.store.create_director_session(
+                    self.project.project_id, "council", Mode.TEAM, permission_scope=_READ,
+                    directory_identity=self.directory_identity,
+                )
+                summary.setdefault("clarifications", {})[finding_id] = record
                 save(phase="clarification")
                 # One request, one launched attempt: no free-model fallback or failover may resend it.
                 review = self._report(summary, session, member, prompt, save, cancel_event,
@@ -1191,12 +1192,21 @@ class Council:
                     if member.get("diagnostic"):
                         record["diagnostic"] = member["diagnostic"]
                 session_status = "completed"
+            except FencingTokenError as exc:
+                # Quota persistence can fence the registration before a session or task exists.
+                summary["phase"] = "clarification"
+                self._skip(summary, member, "eligibility_denied", str(exc))
+                record.update(status="failed", task_id=member.get("task_id"), code=member["code"],
+                              diagnostic=member["diagnostic"])
+                summary.setdefault("clarifications", {})[finding_id] = record
             except TaskCanceledError:
                 record.update(status="cancelled", task_id=member.get("task_id"), code="cancelled")
             finally:
                 summary["phase"] = phase
-                self._save_summary(directory, summary)
-                self.engine._release_session(session.session_id, session_status)
+                if finding_id in summary.get("clarifications", {}):
+                    self._save_summary(directory, summary)
+                if session is not None:
+                    self.engine._release_session(session.session_id, session_status)
         return summary
 
     @staticmethod
@@ -3690,6 +3700,8 @@ class Council:
                         summary.update(status="stopped", reason=translate(self.lang, "council.interrupted"))
                 save(phase=phase, retry_status=status, retried_rounds=counts)
                 session_status = "completed"
+            except FencingTokenError as exc:
+                save(phase=phase, retry_status="failed", reason=_diagnostic(str(exc)))
             except (TaskCanceledError, KeyboardInterrupt):
                 save(phase=phase, retry_status="cancelled")
             finally:
