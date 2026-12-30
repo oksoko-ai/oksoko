@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 MAX_PROJECTS = 8
 MAX_ITEMS = 24
 EXCERPT_CHARS = 320
+AUTO_FULL_MAX_CHARS = 1024
 MAX_EDIT_CHARS = 512
 MAX_SECTION_CHARS = 32_768
 BLOCK = 64
@@ -112,6 +113,8 @@ class _Baseline:
     versions: dict[str, _Fingerprint]
     checkpoint: str | None
     overflow: bytes
+    baseline_mode: str = "summary"
+    full_digest: bytes | None = None
 
 
 def _matching_blocks(old: bytes, new: bytes) -> int:
@@ -253,24 +256,26 @@ class MemorySync:
                 engine, project_id, mode, allow_entries, include_stale,
             )
             notes = ""
+            raw_notes = ""
             if project.workspace_type == WorkspaceType.DEVELOPMENT:
                 if mode == "full":
                     notes, _ = engine.memory.read_committed(root, checkpoint)
                 else:
-                    raw = engine.memory.read_notes(root)
-                    incomplete |= raw.endswith("\n...[devam.md truncated by Oksoko]")
-                    notes = without_managed_blocks(raw)
+                    raw_notes = engine.memory.read_notes(root)
+                    incomplete |= raw_notes.endswith("\n...[devam.md truncated by Oksoko]")
+                    notes = without_managed_blocks(raw_notes)
                     if not notes.strip():
                         notes = ""
-            return checkpoint, entries, incomplete, notes, uses_private
+            return checkpoint, entries, incomplete, notes, raw_notes, uses_private
 
-        def fingerprint(checkpoint, entries, incomplete, notes, uses_private):
+        def fingerprint(checkpoint, entries, incomplete, notes, raw_notes, uses_private):
             data = [asdict(checkpoint) if checkpoint else None, entries, incomplete, uses_private]
-            return self._digest(json.dumps(data, sort_keys=True)), self._digest(notes)
+            note_payload = raw_notes if mode == "auto" else notes
+            return self._digest(json.dumps(data, sort_keys=True)), self._digest(note_payload)
 
         # Render from the same bounded view we fingerprint. Only digests survive the read.
-        checkpoint, entries, incomplete, notes, watch_entries = snapshot()
-        expected = fingerprint(checkpoint, entries, incomplete, notes, watch_entries)
+        checkpoint, entries, incomplete, notes, raw_notes, watch_entries = snapshot()
+        expected = fingerprint(checkpoint, entries, incomplete, notes, raw_notes, watch_entries)
 
         state_path = engine.store.db_path
         paths = [state_path]
@@ -323,6 +328,22 @@ class MemorySync:
                         hit["snippet"].startswith("…") or hit["snippet"].endswith("…") for hit in hits[:MAX_ITEMS]
                     )}
 
+        full_payload: dict | None = None
+        if mode == "auto" and not entries and not incomplete:
+            if project.workspace_type == WorkspaceType.DEVELOPMENT:
+                committed_notes, _ = engine.memory.merge_committed(raw_notes, checkpoint)
+                candidate = _full(project, checkpoint, committed_notes)
+                if len(candidate["devam_md"]) <= AUTO_FULL_MAX_CHARS:
+                    full_payload = candidate
+            else:
+                candidate = _full(project, checkpoint, "")
+                cp_size = (
+                    len(json.dumps(candidate["checkpoint"], ensure_ascii=False, separators=(",", ":")))
+                    if candidate["checkpoint"] is not None else 0
+                )
+                if cp_size <= AUTO_FULL_MAX_CHARS:
+                    full_payload = candidate
+
         # Scope is derived from trusted host state, never from a claimed
         # owner, provider, or session in a tool argument or in the cursor.
         lease = engine.store.get_lease(project_id)
@@ -336,7 +357,8 @@ class MemorySync:
         # Dispatch is serial. Stage the LRU and publish it only after successful delivery.
         projects = self._projects.copy()
         result = self._respond(project_id, scope, args, _sources(entries, sections, notes),
-                               checkpoint.checkpoint_id if checkpoint else None, incomplete, projects)
+                               checkpoint.checkpoint_id if checkpoint else None, incomplete, projects,
+                               full_payload=full_payload)
 
         def commit() -> None:
             self._projects = projects
@@ -345,12 +367,18 @@ class MemorySync:
         return result
 
     def _respond(self, project: str, scope: bytes, args: dict, sources: list[dict],
-                 checkpoint: str | None, incomplete: bool, projects: OrderedDict[str, _Baseline]) -> dict:
+                 checkpoint: str | None, incomplete: bool, projects: OrderedDict[str, _Baseline],
+                 *, full_payload: dict | None = None) -> dict:
         now = time.monotonic()
         old = projects.pop(project, None)
-        delta = args["mode"] == "delta"
+        req_mode = args["mode"]
+        delta = req_mode == "delta"
+        auto = req_mode == "auto"
         cursor = args.get("cursor", "")
-        valid = (delta and args.get("context_retained") is True and not args.get("context_compacted")
+        compacted = bool(args.get("context_compacted"))
+        attempt_continue = delta or (auto and bool(cursor))
+        reset_requested = delta or compacted or (auto and ("cursor" in args or "context_retained" in args))
+        valid = (attempt_continue and args.get("context_retained") is True and not compacted
                  and old is not None and old.scope == scope and now - old.seen <= TTL_SECONDS
                  and secrets.compare_digest(cursor.encode(errors="replace"), old.cursor.encode()))
         items, versions, edits = [], {}, {}
@@ -360,7 +388,7 @@ class MemorySync:
             identity = source.pop("identity", None)
             key = self._digest(json.dumps([project, identity, source["source"]])).hex()
             version = self._digest(json.dumps([revision, source.get("stale"), text], ensure_ascii=False)).hex()
-            before = old.versions.get(key) if valid else None
+            before = old.versions.get(key) if valid and old.baseline_mode == "summary" else None
             if before and before.version == version:
                 versions[key] = before
             else:
@@ -375,24 +403,47 @@ class MemorySync:
         # infer deletions when the input scan or the visible set changed.
         common = {"project_id": project, "checkpoint_id": checkpoint, "truncated": truncated}
         if incomplete:
-            return {**common, "mode": "summary", "reset": delta, "items": items,
+            return {**common, "mode": "summary", "reset": reset_requested, "items": items,
                     "omitted": omitted, "source_limit": incomplete}
         overflow = self._digest(json.dumps(sources[MAX_ITEMS:], ensure_ascii=False, sort_keys=True))
         if valid and old.overflow != overflow:
             valid = False
+        full_digest = (
+            self._digest(json.dumps(full_payload, ensure_ascii=False, sort_keys=True))
+            if full_payload is not None else None
+        )
+        unchanged = (
+            valid and old.versions == versions and old.checkpoint == checkpoint
+            and (old.baseline_mode != "full" or (full_digest is not None and old.full_digest == full_digest))
+        )
+        if unchanged:
+            projects[project] = replace(old, seen=now)
+            return {"mode": "unchanged", "project_id": project, "cursor": old.cursor,
+                    "truncated": False if old.baseline_mode == "full" else truncated}
+
+        if auto and full_payload is not None:
+            current = _Baseline(scope, secrets.token_hex(32), now, versions, checkpoint, overflow,
+                                baseline_mode="full", full_digest=full_digest)
+            projects[project] = current
+            if len(projects) > MAX_PROJECTS:
+                projects.popitem(last=False)
+            response = {**full_payload, "mode": "full", "cursor": current.cursor, "truncated": False}
+            if (not valid and reset_requested) or (valid and old.baseline_mode != "full"):
+                response["reset"] = True
+            return response
+
         if omitted:
             common["omitted"] = omitted
-        if valid and old.versions == versions and old.checkpoint == checkpoint:
-            projects[project] = replace(old, seen=now)
-            return {"mode": "unchanged", "project_id": project, "cursor": old.cursor, "truncated": truncated}
-
-        current = _Baseline(scope, secrets.token_hex(32), now, versions, checkpoint, overflow)
+        current = _Baseline(scope, secrets.token_hex(32), now, versions, checkpoint, overflow,
+                            baseline_mode="summary", full_digest=None)
         projects[project] = current
         if len(projects) > MAX_PROJECTS:
             projects.popitem(last=False)
         common["cursor"] = current.cursor
-        if not valid:
-            return {**common, "mode": "summary", "reset": delta, "items": items}
+        if not valid or old.baseline_mode != "summary":
+            return {**common, "mode": "summary",
+                    "reset": reset_requested or (valid and old.baseline_mode != "summary"),
+                    "items": items}
         added, changed = [], []
         for item in items:
             key = item["key"]

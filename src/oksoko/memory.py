@@ -174,14 +174,19 @@ class DevamMemoryManager:
         notes = self.read_notes(project_root)
         return without_managed_blocks(notes).strip()
 
-    def read_committed(self, project_root: Path, checkpoint: CheckpointRecord | None) -> tuple[str, str]:
-        """Merge only the selected committed checkpoint, never a stale embedded copy."""
-        notes = self.read_notes(project_root)
+    @classmethod
+    def merge_committed(cls, raw_notes: str, checkpoint: CheckpointRecord | None) -> tuple[str, str]:
+        """Merge only the selected committed checkpoint into already-read notes."""
+        notes = raw_notes
         if checkpoint is None or notes.count(STATE_START) != 1 or notes.count(STATE_END) != 1:
             notes = without_managed_blocks(notes)
         if checkpoint is not None:
-            notes = self._merge_preserving_user_content(notes, render_checkpoint_markdown(checkpoint))
+            notes = cls._merge_preserving_user_content(notes, render_checkpoint_markdown(checkpoint))
         return notes, hashlib.sha256(notes.encode("utf-8")).hexdigest()
+
+    def read_committed(self, project_root: Path, checkpoint: CheckpointRecord | None) -> tuple[str, str]:
+        """Merge only the selected committed checkpoint, never a stale embedded copy."""
+        return self.merge_committed(self.read_notes(project_root), checkpoint)
 
     def read(self, project_root: Path, *, checkpoint: CheckpointRecord | None = None) -> tuple[str, str]:
         if checkpoint is not None or self.checkpoint_lookup is not None:

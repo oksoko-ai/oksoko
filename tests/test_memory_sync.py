@@ -20,8 +20,10 @@ from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import OksokoMCPServer
 from oksoko.memory import MemoryConflictError, STATE_END, STATE_START
-from oksoko.memory_projection import MAX_ENTRY_BYTES, MAX_SYNC_ENTRIES, REFERENCE_PREFIX, record_revision
-from oksoko.memory_sync import EXCERPT_CHARS, MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS, _excerpt
+from oksoko.memory_projection import (
+    MAX_ENTRY_BYTES, MAX_SYNC_ENTRIES, REFERENCE_PREFIX, live_decisions, priority_kind, record_revision,
+)
+from oksoko.memory_sync import AUTO_FULL_MAX_CHARS, EXCERPT_CHARS, MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS, _excerpt
 from oksoko.models import WorkspaceType
 from oksoko.platform import get_platform
 from oksoko.security import redact_data
@@ -1076,3 +1078,298 @@ class MemorySyncTests(unittest.TestCase):
         self.assertTrue(limited["truncated"])
         self.assertNotIn("cursor", limited)
         self.assertNotIn("zzzz", str(limited))
+
+    def auto_read(self, previous=None, server=None, **args):
+        if previous is not None:
+            args.setdefault("cursor", previous["cursor"])
+            args.setdefault("context_retained", True)
+        return self.call(server, mode="auto", **args)
+
+    def test_auto_mode_tiny_note_returns_full_with_cursor_and_reduces_transfer(self):
+        text = ("Short project note for adaptive memory test. " * 3)[:120]
+        self.assertEqual(len(text), 120)
+        self.notes.write_text(text, encoding="utf-8")
+
+        summary_wire = json.dumps(self.call(self.client(), mode="summary"), indent=2, sort_keys=True)
+        first = self.auto_read()
+        auto_wire = json.dumps(first, indent=2, sort_keys=True)
+
+        self.assertEqual(first["mode"], "full")
+        self.assertEqual(first["devam_md"], text)
+        self.assertEqual(first["sha256"], hashlib.sha256(text.encode("utf-8")).hexdigest())
+        self.assertFalse(first["truncated"])
+        self.assertNotIn("reset", first)
+        self.assertRegex(first["cursor"], r"^[0-9a-f]{64}$")
+        self.assertLess(len(auto_wire), len(summary_wire))
+
+        unchanged = self.auto_read(first)
+        self.assertEqual(unchanged["mode"], "unchanged")
+        self.assertEqual(unchanged["cursor"], first["cursor"])
+        self.assertFalse(unchanged["truncated"])
+        self.assertLess(len(json.dumps(unchanged)), 240)
+
+        edited_text = text + "\nAdded a short line."
+        self.notes.write_text(edited_text, encoding="utf-8")
+        edited = self.auto_read(unchanged)
+        self.assertEqual(edited["mode"], "full")
+        self.assertEqual(edited["devam_md"], edited_text)
+        self.assertEqual(edited["sha256"], hashlib.sha256(edited_text.encode("utf-8")).hexdigest())
+        self.assertFalse(edited["truncated"])
+        self.assertNotIn("reset", edited)
+        self.assertNotEqual(edited["cursor"], unchanged["cursor"])
+
+        self.notes.unlink()
+        deleted = self.auto_read(edited)
+        self.assertEqual(deleted["mode"], "full")
+        self.assertEqual(deleted["devam_md"], "")
+        self.assertEqual(deleted["sha256"], hashlib.sha256(b"").hexdigest())
+        self.assertFalse(deleted["truncated"])
+        self.assertEqual(self.auto_read(deleted)["mode"], "unchanged")
+
+        self.notes.write_text(
+            f"API_KEY=privateautofixture999\n{STATE_START}\nlegacy-hidden-block\n{STATE_END}\n",
+            encoding="utf-8",
+        )
+        redacted = self.auto_read(deleted)
+        self.assertEqual(redacted["mode"], "full")
+        self.assertNotIn("privateautofixture999", redacted["devam_md"])
+        self.assertNotIn("legacy-hidden-block", redacted["devam_md"])
+        self.assertNotIn("privateautofixture999", repr(self.server._memory_sync._projects))
+
+    def test_auto_mode_large_note_uses_summary_and_delta_and_transitions_safely(self):
+        original = "Başlangıç.\n" + "a" * 5480 + " middle " + "b" * 5501
+        self.assertEqual(len(original), 11000)
+        self.notes.write_text(original, encoding="utf-8")
+
+        first = self.auto_read()
+        self.assertEqual(first["mode"], "summary")
+        self.assertTrue(first["truncated"])
+        self.assertFalse(first["reset"])
+        self.assertRegex(first["cursor"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("devam_md", first)
+
+        unchanged = self.auto_read(first)
+        self.assertEqual(unchanged["mode"], "unchanged")
+        self.assertTrue(unchanged["truncated"])
+        self.assertLess(len(json.dumps(unchanged)), 240)
+
+        updated = original[:5500] + "PATCHED" + original[5501:]
+        self.notes.write_text(updated, encoding="utf-8")
+        delta = self.auto_read(unchanged)
+        self.assertEqual(delta["mode"], "delta")
+        self.assertTrue(delta["truncated"])
+        item, = delta["changed"]
+        edit = item["edit"]
+        start = edit["start"]
+        self.assertEqual(original[:start] + edit["insert"] + original[start + edit["delete"]:], updated)
+        self.assertLess(len(json.dumps(delta, ensure_ascii=False)), 1400)
+
+        # Shrinking from a retained summary to a tiny note switches cleanly to full with reset=True.
+        tiny = "Now a tiny note."
+        self.notes.write_text(tiny, encoding="utf-8")
+        shrank = self.auto_read(delta)
+        self.assertEqual(shrank["mode"], "full")
+        self.assertTrue(shrank["reset"])
+        self.assertFalse(shrank["truncated"])
+        self.assertEqual(shrank["devam_md"], tiny)
+
+        # Explicit delta against a full-auto baseline safely resets to summary instead of emitting key deltas.
+        explicit_delta = self.delta(shrank)
+        self.assertEqual(explicit_delta["mode"], "summary")
+        self.assertTrue(explicit_delta["reset"])
+
+        # Growing from a tiny full baseline to a large note resets to summary, then continues with delta.
+        tiny_base = self.auto_read()
+        self.assertEqual(tiny_base["mode"], "full")
+        self.notes.write_text(original, encoding="utf-8")
+        grew = self.auto_read(tiny_base)
+        self.assertEqual(grew["mode"], "summary")
+        self.assertTrue(grew["reset"])
+        self.assertTrue(grew["truncated"])
+        self.notes.write_text(updated, encoding="utf-8")
+        after_grow = self.auto_read(grew)
+        self.assertEqual(after_grow["mode"], "delta")
+        self.assertEqual(len(after_grow["changed"]), 1)
+
+    def test_auto_mode_workspace_entries_non_dev_and_source_limits(self):
+        self.notes.write_text("Tiny note", encoding="utf-8")
+        entry = self.save("open:task", "Must remain visible")
+        with_entries = self.auto_read()
+        self.assertEqual(with_entries["mode"], "summary")
+        self.assertIn("Must remain visible", str(with_entries))
+        self.assertEqual(self.auto_read(with_entries)["mode"], "unchanged")
+        self.save("open:task", "Updated visible entry", expected_version=entry["version"])
+        changed = self.auto_read(with_entries)
+        self.assertEqual(changed["mode"], "delta")
+        self.assertEqual([item["text"] for item in changed["changed"]], ["Updated visible entry"])
+
+        # Non-development project: tiny/absent checkpoint -> full; oversized checkpoint -> summary.
+        research = self.root / "research"
+        research.mkdir()
+        self.engine.init_project(research, workspace_type=WorkspaceType.RESEARCH)
+        mp = self.client(multi_project=True)
+        empty_res = self.auto_read(server=mp, project_path=str(research))
+        self.assertEqual(empty_res["mode"], "full")
+        self.assertIsNone(empty_res["checkpoint"])
+        self.assertFalse(empty_res["truncated"])
+        self.assertEqual(self.auto_read(empty_res, server=mp, project_path=str(research))["mode"], "unchanged")
+
+        res_writer = self.client(bound_project_path=research, read_only=False)
+        sess = self.call(res_writer, name="oksoko_register_session", provider="first", project_path=str(research))
+        self.call(
+            res_writer, name="oksoko_checkpoint", project_path=str(research),
+            session_id=sess["session_id"], fencing_token=sess["fencing_token"],
+            summary="x" * (AUTO_FULL_MAX_CHARS + 200), next_step="Continue",
+        )
+        self.call(res_writer, name="oksoko_close_session", project_path=str(research),
+                  session_id=sess["session_id"], fencing_token=sess["fencing_token"])
+        large_res = self.auto_read(server=self.client(multi_project=True), project_path=str(research))
+        self.assertEqual(large_res["mode"], "summary")
+        self.assertTrue(large_res["truncated"])
+
+        # Incomplete source limit suppresses cursor in auto mode too.
+        self.save("over", "z" * (MAX_ENTRY_BYTES + 1))
+        limited = self.auto_read(changed)
+        self.assertEqual(limited["mode"], "summary")
+        self.assertTrue(limited["source_limit"])
+        self.assertTrue(limited["reset"])
+        self.assertNotIn("cursor", limited)
+
+    def test_auto_mode_safe_resets_across_compaction_scope_handover_and_revocation(self):
+        for label, content, expected_mode in (
+            ("tiny", "Small retained note.", "full"),
+            ("large", "L" * 11000, "summary"),
+        ):
+            with self.subTest(case=label):
+                self.notes.write_text(content, encoding="utf-8")
+                for flags in (
+                    {"context_retained": False},
+                    {"context_retained": True, "context_compacted": True},
+                    {"context_retained": True, "cursor": "invalid"},
+                    {"context_retained": True, "cursor": ""},
+                    {"context_retained": True, "include_stale": True},
+                    {"cursor": "not-retained-only"},
+                ):
+                    base = self.auto_read()
+                    self.assertEqual(base["mode"], expected_mode)
+                    call_args = dict(flags)
+                    if "cursor" not in call_args:
+                        call_args["cursor"] = base["cursor"]
+                    reply = self.call(mode="auto", **call_args)
+                    self.assertEqual(reply["mode"], expected_mode)
+                    self.assertTrue(reply["reset"])
+
+                # TTL expiration, reinitialization, reconnect.
+                base = self.auto_read()
+                self.server._memory_sync._projects[self.project.project_id].seen -= TTL_SECONDS + 1
+                self.assertTrue(self.auto_read(base)["reset"])
+
+                base = self.auto_read()
+                self.server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+                self.assertTrue(self.auto_read(base)["reset"])
+
+                base = self.auto_read()
+                self.server.serve_stdio(io.BytesIO(), io.BytesIO())
+                self.assertTrue(self.auto_read(base)["reset"])
+
+                # Mid-serialization change withholds reply and preserves delivered cursor.
+                base = self.auto_read()
+                self.notes.write_text(content + " transient-auto-marker", encoding="utf-8")
+
+                def withdraw(data):
+                    encoded = redact_data(data)
+                    self.notes.write_text(content, encoding="utf-8")
+                    return encoded
+
+                with patch("oksoko.mcp_server.redact_data", side_effect=withdraw):
+                    denied = self.call(denied=True, mode="auto", cursor=base["cursor"], context_retained=True)
+                self.assertIn("UNAUTHORIZED", str(denied))
+                self.assertNotIn("transient-auto-marker", str(denied))
+                self.assertEqual(self.auto_read(base)["mode"], "unchanged")
+
+        # Director handover on same connection resets cursor.
+        self.notes.write_text("Handover note", encoding="utf-8")
+        writer = self.client(read_only=False)
+        first = self.register(writer, "first")
+        before = self.auto_read(server=writer)
+        self.assertEqual(before["mode"], "full")
+        self.call(writer, name="oksoko_close_session", **first)
+        second = self.register(writer, "second")
+        after = self.auto_read(before, server=writer)
+        self.assertEqual(after["mode"], "full")
+        self.assertTrue(after["reset"])
+        self.assertEqual(after["devam_md"], "Handover note")
+
+        # Revocation blocks auto reads completely.
+        self.engine.update_project_config(self.path, allowed_providers=["first"])
+        denied = self.call(writer, denied=True, mode="auto", cursor=after["cursor"], context_retained=True)
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("Handover note", str(denied))
+        self.call(writer, name="oksoko_close_session", **second)
+        self.engine.update_project_config(self.path, allowed_providers=["first", "second"])
+
+        # Owner change, project switch, worker restriction, and strict schema validation.
+        ext = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        ext_base = self.auto_read(server=ext)
+        ext._external_owner_fingerprint = "b" * 64
+        self.assertTrue(self.auto_read(ext_base, server=ext)["reset"])
+
+        other = self.root / "other-auto"
+        other.mkdir()
+        self.engine.init_project(other)
+        (other / "devam.md").write_text("Other project note", encoding="utf-8")
+        mp = self.client(multi_project=True)
+        mp_base = self.auto_read(server=mp)
+        switched = self.auto_read(mp_base, server=mp, project_path=str(other))
+        self.assertEqual(switched["mode"], "full")
+        self.assertTrue(switched["reset"])
+        self.assertEqual(switched["devam_md"], "Other project note")
+        self.assertNotIn("Handover note", str(switched))
+
+        with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}):
+            self.call(mp, mode="auto", denied=True)
+
+        for bad in (
+            {"mode": "auto", "query": "text"},
+            {"mode": "auto", "cursor": "x" * 129},
+            {"mode": "auto", "context_retained": 1},
+            {"mode": "auto", "context_compacted": "yes"},
+            {"mode": "auto", "owner": "self"},
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.call(denied=True, **bad)["error"]["code"], -32602)
+
+    def test_decision_reference_delimiter_and_turkish_priority_kind(self):
+        tricky = self.save("decision:auth (v1), workspace:embedded", "keep oauth")
+        normal = self.save("decision:storage", "use sqlite")
+        more_id = self.save("decision:ops (v2), +2 more", "keep alerts")
+
+        refs = [
+            f"workspace:{tricky['id']} (version {tricky['version'][:12]})",
+            f"workspace:{normal['id']} (version {normal['version'][:12]})",
+            f"workspace:{more_id['id']} (version {more_id['version'][:12]})",
+        ]
+        line = REFERENCE_PREFIX + ", ".join(refs) + ", +1 more"
+        entries = [tricky, normal, more_id]
+        self.assertEqual(live_decisions([line], entries), [REFERENCE_PREFIX + ", ".join(refs)])
+
+        # Revoking the tricky ID leaves the remaining live decisions intact.
+        self.assertEqual(
+            live_decisions([line], [normal, more_id]),
+            [REFERENCE_PREFIX + ", ".join(refs[1:])],
+        )
+
+        # A forged/revoked entry embedding a live decision's literal string cannot impersonate it.
+        forged_body = (
+            f"workspace:decision:fake, workspace:{normal['id']} (version {normal['version'][:12]}) "
+            f"(version 000000000000)"
+        )
+        self.assertEqual(
+            live_decisions([REFERENCE_PREFIX + forged_body], [normal]),
+            ["No rationale recorded"],
+        )
+
+        # Turkish dotted uppercase tags resolve cleanly.
+        self.assertEqual(priority_kind("SABİT:rule"), "pinned")
+        self.assertEqual(priority_kind("SABİTLENMİŞ:rule"), "pinned")
+        self.assertEqual(priority_kind("KRİTİK:alert"), "risk")

@@ -69,7 +69,8 @@ def clear_revisions(db: sqlite3.Connection, project: str, entry: str) -> None:
 
 def priority_kind(entry_id: str) -> str:
     """Owner labels follow the existing decision:<topic> convention."""
-    tag = re.split(r"[:_.\- ]", entry_id.casefold(), maxsplit=1)[0]
+    folded = entry_id.replace("\u0130", "i").casefold().replace("i\u0307", "i")
+    tag = re.split(r"[:_.\- ]", folded, maxsplit=1)[0]
     if tag in {"pin", "pinned", "sabit", "sabitlenmiş"}:
         return "pinned"
     if tag in {"decision", "approved", "karar", "onaylı"}:
@@ -153,25 +154,53 @@ def current_entries(db: sqlite3.Connection, project: str, *, bounded: bool = Fal
     return entries, omitted
 
 
+_MORE_SUFFIX = re.compile(r", \+\d+ more$")
+
+
 def live_decisions(decisions: list[str], entries: Iterable[dict]) -> list[str]:
     """Resolve generated references only against currently visible versions."""
-    references = {
-        item: re.split(r"(?<=\)), (?=workspace:|\+\d+ more$)", item[len(REFERENCE_PREFIX):])
+    bodies = {
+        item: item[len(REFERENCE_PREFIX):]
         for item in decisions if item.startswith(REFERENCE_PREFIX)
     }
-    if not references:
+    if not bodies:
         return decisions
     # Keep only matches for this checkpoint, even on an unbounded metadata scan.
-    requested = {ref for refs in references.values() for ref in refs}
-    allowed = requested.intersection(
-        f"workspace:{sanitize_persisted_text(entry['id'], 64)} (version {entry['version'][:12]})"
-        for entry in entries if "version" in entry and priority_kind(entry["id"]) == "decision"
-    )
+    body_values = tuple(bodies.values())
+    allowed: set[str] = set()
+    for entry in entries:
+        if "version" not in entry or priority_kind(entry["id"]) != "decision":
+            continue
+        ref = f"workspace:{sanitize_persisted_text(entry['id'], 64)} (version {entry['version'][:12]})"
+        if any(ref in body for body in body_values):
+            allowed.add(ref)
+    ordered_allowed = sorted(allowed, key=len, reverse=True)
     result = []
     for item in decisions:
-        if item not in references:
+        body = bodies.get(item)
+        if body is None:
             result.append(item)
             continue
-        current = [ref for ref in references[item] if ref in allowed]
+        matched_spans: list[tuple[int, int, str]] = []
+        occupied: list[tuple[int, int]] = []
+        for ref in ordered_allowed:
+            start = 0
+            while (idx := body.find(ref, start)) != -1:
+                end = idx + len(ref)
+                start = end
+                left_ok = idx == 0 or body[idx - 2:idx] == ", "
+                right_ok = (
+                    end == len(body)
+                    or body.startswith(", workspace:", end)
+                    or bool(_MORE_SUFFIX.fullmatch(body[end:]))
+                )
+                if not (left_ok and right_ok):
+                    continue
+                if any(not (end <= os_ or idx >= oe_) for os_, oe_ in occupied):
+                    continue
+                occupied.append((idx, end))
+                matched_spans.append((idx, end, ref))
+        matched_spans.sort(key=lambda span: span[0])
+        current = [ref for _, _, ref in matched_spans]
         result.append(REFERENCE_PREFIX + ", ".join(current) if current else "No rationale recorded")
     return result
