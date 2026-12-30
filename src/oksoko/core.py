@@ -3114,8 +3114,12 @@ class OksokoEngine:
             directories=handle.directories,
         )
         handle.require_directories()
+        # Standalone inspections have no attempt and cannot supply task evidence.
+        # Managed comparisons must still fail validation if their attempt is missing.
+        standalone = evidence is None and attempt_id is None
         report = run_acceptance_criteria(
-            criteria, handle.effective_working_dir, bound_to=digest, task_id=task.task_id, attempt_id=attempt_id,
+            criteria, handle.effective_working_dir, bound_to=digest,
+            task_id=None if standalone else task.task_id, attempt_id=attempt_id,
             deadline=time.monotonic() + task.timeout_seconds,
             canceled=lambda: self.store.is_task_cancel_requested(task.task_id),
         )

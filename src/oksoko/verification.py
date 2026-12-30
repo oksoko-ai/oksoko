@@ -166,6 +166,13 @@ _COUNT_LINE = re.compile(
     re.IGNORECASE,
 )
 _NO_FILES = re.compile(r"(?:no files(?: found)?|(?:hiç )?dosya (?:yok|bulunamadı))", re.IGNORECASE)
+_FOLDER_ACKNOWLEDGMENT = re.compile(
+    r"[\W_]*(?:ok(?:ay)?|(?:all\s+)?done|(?:task\s+|review\s+)?(?:complete(?:d)?|finished)|"
+    r"acknowledged|understood|got\s+it|reviewed|checked|"
+    r"tamam(?:dır|ladım|landı)?|(?:işlem|görev|inceleme)\s+tamamlandı|bitti|yapıldı|yaptım|"
+    r"anladım|anlaşıldı|inceledim|incelendi)[\W_]*",
+    re.IGNORECASE,
+)
 _COVERAGE = re.compile(
     r"(?:(?:i (?:have )?)?(?:listed|reviewed|read|inspected|checked|included) (?:all|every) (?:\d+ )?files?|"
     r"all (?:\d+ )?files (?:were |have been )?(?:listed|reviewed|read|included|checked)|"
@@ -453,15 +460,18 @@ def validate_work_result(
     output_truncated: bool = False,
 ) -> ResultValidationReport:
     """Validate a workflow result deterministically without running commands or comparing patches."""
-    if is_empty_answer(output):
-        reason = "The agent returned an empty answer."
+    def empty_result(reason: str) -> ResultValidationReport:
         return ResultValidationReport(
             passed=False,
             category="empty",
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
+
+    if is_empty_answer(output):
+        return empty_result("The agent returned an empty answer.")
     request_text = request_text if isinstance(request_text, str) else ""
+    folder_context = has_folder or project_dir is not None
     filtered = _EN_FILTER_QUALIFIER_RE.search(request_text) or _TR_FILTER_QUALIFIER_RE.search(request_text)
     count_requested = not filtered and bool(_COUNT_REQUEST.search(request_text))
     exhaustive = is_exhaustive_file_inventory_request(request_text)
@@ -472,7 +482,7 @@ def validate_work_result(
         exhaustive = False
     if not filtered:
         exhaustive |= any(_COVERAGE.match(line.strip("#*: .")) for line in output.splitlines())
-        if not exhaustive and (has_folder or project_dir is not None) and re.search(r"\b(?:files?|dosya)\b", output, re.I):
+        if not exhaustive and folder_context and re.search(r"\b(?:files?|dosya)\b", output, re.I):
             count_requested |= bool(_COUNT_LINE.fullmatch(output.strip("#*: .\n\t")))
     if output_truncated or is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
         reason = "The agent returned a truncated answer."
@@ -553,6 +563,9 @@ def validate_work_result(
             missing_paths=(),
             requested_inventory_checked=requested,
         )
+    # Check only ordinary folder answers here. An inventory can contain a file named "Done".
+    if folder_context and _FOLDER_ACKNOWLEDGMENT.fullmatch(output):
+        return empty_result("The agent acknowledged the request without providing a folder result.")
     return ResultValidationReport(
         passed=True,
         category="ok",
