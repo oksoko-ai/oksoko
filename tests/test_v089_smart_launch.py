@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,13 +25,18 @@ from oksoko.work import WorkService
 from oksoko.work_execution import WorkExecution
 
 
-def seed(engine, *choices, count=3, age=1, category="analysis:review"):
+def seed(engine, *choices, count=3, age=1, category="analysis:review", workflow=None):
     service = WorkService(ConversationService(engine), start=False)
     try:
         for index in range(count):
             request = f"{category}-{age}-{index}"
-            job = service.submit(None, {"request_id": request, "text": "Review", "mode": "auto"})
-            service.cancel(job["id"])
+            if workflow is None:
+                job = service.submit(None, {"request_id": request, "text": "Review", "mode": "auto"})
+                service.cancel(job["id"])
+            else:
+                mode = "council" if category.startswith("folder:council:") else "auto"
+                job = workflow("work_submit", mode=mode, request_id=request, text="Summarize README")
+                workflow("work_cancel", job_id=job["id"])
             for provider, role, model, effort, passed in choices:
                 task_id = f"{provider}-{role}-{model}"
                 service.record_metrics([{
@@ -364,14 +370,18 @@ class SmartMCPTests(unittest.TestCase):
                   session_id=session["session_id"], fencing_token=session["fencing_token"], **self.path)
         self.assertEqual(launched(self.worker), (None, "low"))
 
+    def seed_workflow(self, *choices, category):
+        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        seed(self.engine, *choices, category=category, workflow=partial(self.call, server))
+        return server
+
     def test_council_selects_and_launches_peers_with_worker_history(self):
         claude = self.engine.registry.get("claude")
         for adapter in (claude, self.worker):
             self.enterContext(patch.object(adapter, "model_catalog", return_value=ClaudeAdapter.model_catalog(adapter)))
-        seed(self.engine, ("claude", "worker", "opus", "max", True),
+        server = self.seed_workflow(("claude", "worker", "opus", "max", True),
              ("codex", "worker", "opus", "max", True), ("codex", "director", "opus", "max", True),
              category="folder:council:summary")
-        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
         job = self.call(server, "work_submit", text="Summarize README", mode="council", effort="max", request_id="max")
         service = server._work_service
         service._run(service._claim())
@@ -386,8 +396,7 @@ class SmartMCPTests(unittest.TestCase):
     def test_auto_effort_only_uses_verified_claude_model(self):
         claude = self.engine.registry.get("claude")
         self.enterContext(patch.object(claude, "model_catalog", return_value=ClaudeAdapter.model_catalog(claude)))
-        seed(self.engine, ("claude", "director", "opus", "max", True), category="folder:analysis:summary")
-        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        server = self.seed_workflow(("claude", "director", "opus", "max", True), category="folder:analysis:summary")
         self.call(server, "work_submit", text="Summarize README", mode="auto", effort="max", request_id="max")
         service = server._work_service
         service._run(service._claim())
@@ -395,9 +404,8 @@ class SmartMCPTests(unittest.TestCase):
         self.assertFalse(self.worker.calls)
 
     def test_auto_work_uses_project_history_and_preserves_requested_effort(self):
-        seed(self.engine, ("codex", "director", "fixture-model", "high", True),
+        server = self.seed_workflow(("codex", "director", "fixture-model", "high", True),
              ("claude", "director", "X", "high", False), category="folder:analysis:summary")
-        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
         job = self.call(server, "work_submit", text="Summarize README", mode="auto", effort="high", request_id="one")
         service = server._work_service
         service._run(service._claim())
