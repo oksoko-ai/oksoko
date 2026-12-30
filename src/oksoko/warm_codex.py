@@ -157,6 +157,8 @@ class _AppServer:
         self.account_bound = False
         self._account_changed = threading.Event()
         self._inbound_epoch = 0
+        self._wire_lock = threading.Lock()
+        self._publishing = 0
         self.canceled: Callable[[], bool] | None = None
         self.proc = _spawn(context, scope, deadline)
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -169,23 +171,32 @@ class _AppServer:
             raise
 
     def _enqueue(self, line: bytes | None) -> None:
-        # Only the reader advances this epoch. Consuming frames cannot erase
-        # evidence of new traffic between turn admission and the pipe write.
-        self._inbound_epoch += 1
-        # A notification behind ordinary stream frames still invalidates admission.
-        if line is not None and self.account_bound:
-            try:
-                event = _record(json.loads(line.decode("utf-8"), object_pairs_hook=unique_provider_json))
-                if event.get("method") == "account/updated":
+        # Publication and the complete outbound frame have a single ordering.
+        # Never wait on the bounded incoming queue while holding the wire lock.
+        with self._wire_lock:
+            self._inbound_epoch += 1
+            self._publishing += 1
+            if line is not None and self.account_bound:
+                try:
+                    event = _record(json.loads(line.decode("utf-8"), object_pairs_hook=unique_provider_json))
+                    if event.get("method") == "account/updated":
+                        self._account_changed.set()
+                except (ValueError, RecursionError, WarmCodexError):
                     self._account_changed.set()
-            except (ValueError, RecursionError, WarmCodexError):
-                self._account_changed.set()
-        while not self._stopped.is_set():
-            try:
-                self._incoming.put(line, timeout=0.05)
-                return
-            except queue.Full:
-                continue
+        try:
+            while not self._stopped.is_set():
+                with self._wire_lock:
+                    try:
+                        self._incoming.put_nowait(line)
+                    except queue.Full:
+                        pass
+                    else:
+                        self._publishing -= 1
+                        return
+                self._stopped.wait(0.01)
+        except BaseException:
+            self._account_changed.set()
+            raise
 
     def _read(self) -> None:
         try:
@@ -208,19 +219,31 @@ class _AppServer:
         try:
             while (pending := self._outgoing.get()) is not None and not self._stopped.is_set():
                 method, frame, epoch = pending
-                if self._account_changed.is_set() or (
-                    method == "turn/start" and (epoch != self._inbound_epoch or not self._incoming.empty())
-                ):
+                fd = self.proc.stdin.fileno()
+                remaining = memoryview(frame)
+                # Account invalidation cannot interleave with a partial pipe
+                # write. The supervisor can kill a stalled server without this lock.
+                with self._wire_lock:
+                    refused = self._stopped.is_set() or self._account_changed.is_set() or (
+                        method == "turn/start" and (
+                            self._publishing or epoch != self._inbound_epoch or not self._incoming.empty()
+                        )
+                    )
+                    if not refused:
+                        while remaining:
+                            written = os.write(fd, remaining)
+                            if written <= 0:
+                                raise OSError("Codex app-server pipe closed")
+                            remaining = remaining[written:]
+                if refused:
                     self._enqueue(None)
                     return
-                remaining = memoryview(frame)
-                while remaining:
-                    remaining = remaining[os.write(self.proc.stdin.fileno(), remaining):]
         except OSError:
             self._enqueue(None)
 
     def send(self, method: str, params: dict, *, request_id: int | None = None) -> None:
-        epoch = self._inbound_epoch
+        with self._wire_lock:
+            epoch = self._inbound_epoch
         message = {"method": method, "params": params}
         if request_id is not None:
             message["id"] = request_id

@@ -155,6 +155,8 @@ class WarmCodexPilotTests(unittest.TestCase):
         server._incoming = queue.Queue(maxsize=16)
         server._outgoing = queue.Queue()
         server._inbound_epoch = 0
+        server._publishing = 0
+        server._wire_lock = threading.Lock()
         server._account_changed = threading.Event()
         server._stopped = threading.Event()
         server.account_bound = True
@@ -183,6 +185,8 @@ class WarmCodexPilotTests(unittest.TestCase):
         server._incoming = queue.Queue(maxsize=16)
         server._outgoing = queue.Queue()
         server._inbound_epoch = 0
+        server._publishing = 0
+        server._wire_lock = threading.Lock()
         server.account_bound = True
         server._account_changed = threading.Event()
         server._stopped = threading.Event()
@@ -197,6 +201,43 @@ class WarmCodexPilotTests(unittest.TestCase):
             server._write()
         write.assert_not_called()
         self.assertIsNone(server._incoming.get_nowait())
+
+    def test_wire_serializes_account_publication_and_all_partial_writes(self):
+        import queue
+        from unittest.mock import Mock
+        from oksoko.warm_codex import _AppServer
+        for incoming_first in (True, False):
+            server = _AppServer.__new__(_AppServer)
+            server._incoming = queue.Queue(maxsize=16)
+            server._outgoing = queue.Queue()
+            server._inbound_epoch = server._publishing = 0
+            server._wire_lock = threading.Lock()
+            server.account_bound = True
+            server._account_changed = threading.Event()
+            server._stopped = threading.Event()
+            server.proc = Mock()
+            update = b'{"method":"account/updated"}\n'
+            sent = bytearray()
+            def descriptor():
+                if incoming_first:
+                    server._enqueue(update)
+                return 42
+            server.proc.stdin.fileno.side_effect = descriptor
+            def write(fd, chunk):
+                self.assertTrue(server._wire_lock.locked())
+                self.assertFalse(server._account_changed.is_set())
+                sent.extend(chunk[:3])
+                return min(3, len(chunk))
+            server.send("turn/start", {"prompt": "fixture"})
+            server._outgoing.put_nowait(None)
+            with patch("oksoko.warm_codex.os.write", side_effect=write):
+                server._write()
+            if incoming_first:
+                self.assertEqual(sent, b"")
+            else:
+                self.assertEqual(json.loads(sent)["method"], "turn/start")
+                server._enqueue(update)
+            self.assertTrue(server._account_changed.is_set())
 
     def test_queued_account_change_stops_submission_before_turn_start(self):
         from oksoko.warm_codex import _AppServer
