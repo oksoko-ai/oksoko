@@ -12,7 +12,7 @@ import subprocess
 import stat
 import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from queue import Full, Queue
@@ -478,7 +478,12 @@ class _PendingRequest:
     cancellable: bool
     canceled: threading.Event = field(default_factory=threading.Event)
     claimed_job: str | None = None
-    verify_response: Callable[[], None] | None = None
+    response_checks: list[Callable[[], None]] = field(default_factory=list)
+    registration: str | None = None
+
+    def verify_response(self) -> None:
+        for check in self.response_checks:
+            check()
 
 
 def _cancellation_target(msg: Any) -> str | int | None:
@@ -532,11 +537,14 @@ class OksokoMCPServer:
         self._managed_worker = managed_worker
         if managed_worker and multi_project and external_workflows:
             raise SecurityError("Managed workers cannot start external workflows")
-        project = None if managed_worker or multi_project else engine.require_project(bound_project_path)
+        project = identity = None
+        if not managed_worker and not multi_project:
+            project, identity = engine._project_for_request(bound_project_path)
         self.bound_project_path = None if multi_project else (
             Path(project.canonical_path) if project else bound_project_path.resolve()
         )
         self._bound_project_id = project.project_id if project else None
+        self._bound_directory = (self.bound_project_path, identity) if project else None
         self.read_only = read_only or managed_worker
         self.allow_workspace_write = bool(allow_workspace_write and not self.read_only)
         self.external_worker = external_worker
@@ -583,20 +591,26 @@ class OksokoMCPServer:
             )
         return candidate
 
-    def _bound_project(self, raw_path: str) -> ProjectRecord:
+    def _bound_project(self, raw_path: str) -> tuple[ProjectRecord, tuple[Path, str]]:
         if self.multi_project:
             try:
                 path = Path(raw_path)
                 if not path.is_absolute() or path.resolve(strict=True) != path:
                     raise SecurityError(_PROJECT_GUIDANCE)
-                project = self.engine.require_project(path)
+                project, identity = self.engine._project_for_request(path)
                 if Path(project.canonical_path) != path:
                     raise SecurityError(_PROJECT_GUIDANCE)
-                return project
+                return project, (path, identity)
             except (StoreError, OSError, RuntimeError, ValueError) as exc:
                 raise SecurityError(_PROJECT_GUIDANCE) from exc
-        return self.engine.require_project(self._resolve_allowed_project_path(raw_path),
-                                           expected_project_id=self._bound_project_id)
+        try:
+            path = self._resolve_allowed_project_path(raw_path)
+            project, identity = self.engine._project_for_request(path, expected_project_id=self._bound_project_id)
+        except (StoreError, OSError, RuntimeError) as exc:
+            raise SecurityError("Cannot verify the bound project directory") from exc
+        if self._bound_directory != (path, identity):
+            raise SecurityError("Project directory binding changed")
+        return project, self._bound_directory
 
     def _projects(self) -> dict[str, Any]:
         rows = []
@@ -631,11 +645,21 @@ class OksokoMCPServer:
         return scope
 
     def _verify_connection_owns_session(self, session_id: str, project_id: str) -> None:
-        owned_proj = self._owned_sessions.get(session_id)
-        if owned_proj is None or owned_proj != project_id:
-            raise FencingTokenError(
-                f"Session {session_id} is not owned by this MCP connection for project {project_id}"
-            )
+        if self._owned_sessions.get(session_id) != project_id:
+            raise FencingTokenError("Session is not owned by this MCP connection for the requested project")
+
+    def _connection_scope(self) -> tuple:
+        # initialize, registration and close each replace the memory context.
+        return (self._memory_sync, self._director, self._external_owner_fingerprint, self.external_worker,
+                self.read_only, self.allow_workspace_write, self._external_workflows, self._external_dispatch)
+
+    def _discard_registration(self, request: _PendingRequest) -> None:
+        """Release a lease whose credentials could not be delivered."""
+        session_id = request.registration
+        if session_id is not None:
+            request.registration = None
+            self.engine._release_after_failure(session_id)
+            self._owned_sessions.pop(session_id, None)
 
     @staticmethod
     def _rpc_error(req_id: str | int | None, code: int, message: str) -> dict[str, Any]:
@@ -697,20 +721,15 @@ class OksokoMCPServer:
                 if not isinstance(name, str) or not isinstance(args, dict):
                     raise MCPInvalidParamsError("tools/call requires string `name` and object `arguments`")
                 _validate_tool_args(name, args, multi_project=self.multi_project)
-                if name == "oksoko_quota" and pending is None:
-                    pending = _PendingRequest(cancellable=False)
-                tool_data = self._call_tool(name, args, pending=pending) if pending else self._call_tool(name, args)
-                result = {
-                    "content": [
-                        {
-                            "type": "text",
-                            "text": json.dumps(redact_data(tool_data), indent=2, sort_keys=True),
-                        }
-                    ],
-                    "isError": False,
-                }
-                if pending and pending.verify_response:
+                pending = pending or _PendingRequest(cancellable=False)
+                try:
+                    tool_data = self._call_tool(name, args, pending=pending)
+                    text = json.dumps(redact_data(tool_data), indent=2, sort_keys=True)
+                    result = {"content": [{"type": "text", "text": text}], "isError": False}
                     pending.verify_response()
+                except BaseException:
+                    self._discard_registration(pending)
+                    raise
             else:
                 return self._rpc_error(req_id, -32601, f"Method not found: {method}")
             return {"jsonrpc": "2.0", "id": req_id, "result": result}
@@ -740,31 +759,94 @@ class OksokoMCPServer:
         if name in _WRITE_TOOLS and self.read_only:
             raise SecurityError(f"MCP server is running in read-only mode; tool {name!r} denied")
 
-        # A fresh registration has its own admission. Closing a session only
-        # releases the connection's fenced lease and must survive revocation.
-        director = self._director
-        if director is None or name in ("oksoko_register_session", "oksoko_close_session"):
-            return self._dispatch_tool(name, args, pending)
-        path = args.get("project_path", str(self.bound_project_path))
-        director = director.for_request(self._bound_project(path))
-        result = self._dispatch_tool(name, args, pending, director=director)
-        # Checkpoint authorization is atomic with publication. For reads and
-        # worker results (including cached ones), withhold data on revocation.
-        if name != "oksoko_checkpoint":
-            director.verify(self._bound_project(path))
-        return result
-
-    def _dispatch_tool(
-        self, name: str, args: dict[str, Any], pending: _PendingRequest | None,
-        *, director: DirectorAdmission | None = None,
-    ) -> dict[str, Any]:
+        pending = pending or _PendingRequest(cancellable=False)
+        pending.response_checks.append(self.engine.require_control_context)
         if name == "oksoko_projects":
             if not self.multi_project:
                 raise SecurityError("oksoko_projects requires --multi-project")
             return self._projects()
+        if name == UPDATE_CHECK and self.multi_project and self._external_workflows:
+            return client_update_status(self.engine.paths, refresh=True)
+
+        scope = self._connection_scope()
+        # Pin a multi-project selection for the request, or the original
+        # directory for the lifetime of a single-project connection.
+        if name == "oksoko_quota" and not self.multi_project:
+            directory = self._bound_directory
+            project = self.engine.store.verify_admission(
+                ProjectAdmission(self._bound_project_id, directory=directory),
+            )
+        else:
+            project, directory = self._bound_project(args.get("project_path", str(self.bound_project_path)))
+
+        # Closing only releases an owned lease and must survive provider revocation.
+        # A new registration gets independent grants, even after a failed response.
+        registered = self._director
+        if name == "oksoko_register_session":
+            # A claimed role cannot bypass the process and ancestry checks.
+            if str(args.get("caller_role", "director")).lower() == Role.WORKER.value:
+                raise FencingTokenError("WORKER cannot self-register as DIRECTOR")
+            provider = args["provider"]
+            registered = self.engine.director_admission(project, provider)
+            if (is_agy_provider_name(provider) or self.engine.registry.is_native_agy(provider)
+                    or self.engine.registry.explicit_dispatch_only(provider)):
+                raise SecurityError("Antigravity is unavailable for MCP director registration")
+        elif name == "oksoko_close_session":
+            registered = None
+        elif registered is not None:
+            if registered.lease is None:
+                raise SecurityError("Missing registered director lease")
+            self._verify_connection_owns_session(registered.lease[0], project.project_id)
+        admission = replace(registered or ProjectAdmission(project.project_id), directory=directory).for_request(project)
+        self.engine.store.verify_admission(admission)
+
+        if self.external_worker and (name in (EXTERNAL_WORKER_PREFLIGHT, EXTERNAL_JOB_RESERVE, EXTERNAL_JOB_START)
+                                     or (name == UPDATE_CHECK and not self._external_workflows)):
+            worker = self.engine.quota_targets([self.external_worker])
+            pending.response_checks.append(partial(worker.verify, None))
+
+        def verify_scope() -> None:
+            if self._connection_scope() != scope:
+                raise SecurityError("MCP connection authorization changed")
+
+        def verify_response() -> None:
+            current = self.engine.store.verify_admission(admission)
+            verify_scope()
+            if isinstance(admission, DirectorAdmission) and admission.lease:
+                self._verify_connection_owns_session(admission.lease[0], project.project_id)
+            if name == "oksoko_read_memory" and current != project:
+                raise SecurityError("Project binding changed during memory read")
+
+        try:
+            verify_scope()
+            result = self._dispatch_tool(name, args, pending, project, admission)
+            if name == "oksoko_register_session":
+                admission = replace(admission, lease=(result["session_id"], result["fencing_token"]))
+                scope = self._connection_scope()
+            elif name == "oksoko_close_session":
+                scope = self._connection_scope()
+            elif name == "oksoko_delegate_worker":
+                # A new result may already have completed its parent at engine
+                # return. A lease live here must survive evidence collection too.
+                if not result.get("reused_cached"):
+                    parent = self.engine.store.get_session(args["session_id"])
+                    if parent and parent.status == "completed":
+                        admission = replace(admission, lease=None)
+                result["task_evidence"] = self._project_evidence(result["task_id"], project.project_id)
+            pending.response_checks.append(verify_response)
+            pending.verify_response()
+        except BaseException:
+            self._discard_registration(pending)
+            raise
+        return result
+
+    def _dispatch_tool(
+        self, name: str, args: dict[str, Any], pending: _PendingRequest, project: ProjectRecord,
+        admission: ProjectAdmission,
+    ) -> dict[str, Any]:
+        director = admission if isinstance(admission, DirectorAdmission) else None
 
         if name == "oksoko_status":
-            project = self._bound_project(args["project_path"])
             status = self.engine.get_status(Path(project.canonical_path))
             if status["project"]["project_id"] != project.project_id:
                 raise SecurityError("Project binding changed")
@@ -781,13 +863,6 @@ class OksokoMCPServer:
             return status
 
         if name == "oksoko_quota":
-            if self.multi_project:
-                project = self._bound_project(args["project_path"])
-            else:
-                project = self.engine.store.get_project(self._bound_project_id)
-                if project is None:
-                    raise SecurityError("Quota access requires the registered project")
-            admission = (director or ProjectAdmission(project.project_id)).for_request(project)
             targets = self.engine.quota_targets(project.allowed_providers)
             result = self.engine.quota_summary(
                 project_id=project.project_id, persist=not self.read_only, director=admission, quota_targets=targets,
@@ -798,19 +873,10 @@ class OksokoMCPServer:
             if not profiles.issubset(project.allowed_providers):
                 raise SecurityError("Quota profiles are outside the current project scope")
 
-            def verify_response() -> None:
-                targets.verify(None)
-                self.engine.store.verify_admission(admission)
-
-            # Keep the original grants and registrations through JSON serialization.
-            if pending is None:
-                verify_response()
-            else:
-                pending.verify_response = verify_response
+            pending.response_checks.append(partial(targets.verify, None))
             return result
 
         if name == "oksoko_trace":
-            project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
             try:
                 timeline = self.engine.get_task_timeline(project.project_id, args["task_id"])
             except TaskTimelineNotFoundError as exc:
@@ -822,7 +888,6 @@ class OksokoMCPServer:
             return timeline
 
         if name == "oksoko_route_explain":
-            project = self._bound_project(args.get("project_path", str(self.bound_project_path)))
             return self.engine._explain_project_route(
                 project, mode=Mode(args.get("mode", Mode.SOLO.value)),
                 scope=PermissionScope(args.get("scope", PermissionScope.READ_ONLY.value)),
@@ -836,66 +901,40 @@ class OksokoMCPServer:
         if name == UPDATE_CHECK:
             if not self._external_workflows:
                 self._require_external_worker()
-            elif not self.multi_project:
-                self._bound_project(str(self.bound_project_path))
             return client_update_status(self.engine.paths, refresh=True)
 
         if name in _EXTERNAL_RECEIPT_TOOLS:
             return self._external_job_receipt(name, args, pending=pending)
 
         if name in _WORKFLOW_ACTIONS:
-            return self._call_workflow(_WORKFLOW_ACTIONS[name], args, pending)
+            return self._call_workflow(_WORKFLOW_ACTIONS[name], args, project, pending)
 
         if name == "oksoko_read_memory":
-            proj = self._bound_project(args["project_path"])
-            lease = None
-            if proj.project_id in self._owned_sessions.values():
-                lease = self.engine.store.get_lease(proj.project_id)
-                if not lease or not lease.active or not director or lease.provider != director.provider:
-                    raise SecurityError("The registered memory session is no longer authorized")
-                self._verify_connection_owns_session(lease.session_id, proj.project_id)
             # Private workspace entries belong to the local control context.
             # External receipts and worker bindings grant no such permission.
-            result = self._memory_sync.read(
-                self.engine, proj, args,
+            return self._memory_sync.read(
+                self.engine, project, args,
                 connection=(self._external_owner_fingerprint, self.external_worker,
                             (director.provider, director.binding) if director else None,
                             self.read_only, self.allow_workspace_write, self._external_workflows),
                 allow_entries=self.external_worker is None and self._external_owner_fingerprint is None,
             )
-            if lease:
-                self.engine.store.verify_director_lease(proj.project_id, lease.session_id, lease.fencing_token)
-            if self._bound_project(args["project_path"]) != proj:
-                raise SecurityError("Project binding changed during memory read")
-            return result
 
         if name == "oksoko_register_session":
-            # Note: caller_role is never a security boundary; managed worker isolation is enforced
-            # via active project lease, OS process-tree ancestry, and OKSOKO_MANAGED_ROLE.
-            if str(args.get("caller_role", "director")).lower() == Role.WORKER.value:
-                raise FencingTokenError("WORKER cannot self-register as DIRECTOR")
-            proj = self._bound_project(args["project_path"])
-            provider = str(args["provider"])
-            director = self.engine.director_admission(proj, provider)
-            if (is_agy_provider_name(provider) or self.engine.registry.is_native_agy(provider)
-                    or self.engine.registry.explicit_dispatch_only(provider)):
-                raise SecurityError("Antigravity is unavailable for MCP director registration")
+            if director is None:
+                raise SecurityError("Missing director admission")
             mode = Mode(str(args.get("mode", "team")).lower())
-            admission = director.for_request(proj)
             session = self.engine.register_director_session(
-                proj, provider, mode, self._requested_scope(args), director=admission,
+                project, director.provider, mode, self._requested_scope(args), director=director,
             )
-            self._owned_sessions[session.session_id] = proj.project_id
-            self._director = director
-            try:
-                admission.verify(self._bound_project(args["project_path"]), session.provider)
-            except BaseException:
-                self.engine._release_session(session.session_id, status="failed")
-                self._owned_sessions.pop(session.session_id, None)
-                raise
+            pending.registration = session.session_id
+            self._owned_sessions[session.session_id] = project.project_id
+            self._director = replace(director, request_grants=None, lease=(session.session_id, session.fencing_token))
+            self._memory_sync = MemorySync()
+            director.verify(project, session.provider)
             return {
                 "session_id": session.session_id,
-                "project_id": proj.project_id,
+                "project_id": project.project_id,
                 "provider": session.provider,
                 "role": session.role.value,
                 "mode": session.mode.value,
@@ -903,26 +942,25 @@ class OksokoMCPServer:
             }
 
         if name == "oksoko_close_session":
-            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
-            self._verify_connection_owns_session(session_id, proj.project_id)
-            self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
+            self._verify_connection_owns_session(session_id, project.project_id)
+            self.engine.store.verify_director_lease(project.project_id, session_id, fencing_token)
             self.engine._release_session(session_id, status="completed")
             self._owned_sessions.pop(session_id, None)
+            self._memory_sync = MemorySync()
             return {"session_id": session_id, "closed": True}
 
         if name == "oksoko_checkpoint":
-            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
-            self._verify_connection_owns_session(session_id, proj.project_id)
-            self.engine.store.verify_director_lease(proj.project_id, session_id, fencing_token)
+            self._verify_connection_owns_session(session_id, project.project_id)
+            self.engine.store.verify_director_lease(project.project_id, session_id, fencing_token)
             sess = self.engine.store.get_session(session_id)
             if not director or not sess or sess.provider != director.provider:
                 raise SecurityError("Session does not match the registered director")
             cp = self.engine._save_checkpoint_and_memory(
-                project=proj,
+                project=project,
                 director=director,
                 session_id=session_id,
                 task_id=None,
@@ -942,17 +980,17 @@ class OksokoMCPServer:
             return {"checkpoint_id": cp.checkpoint_id, "updated": "state_store"}
 
         if name == "oksoko_delegate_worker":
-            proj = self._bound_project(args["project_path"])
             session_id = str(args["session_id"])
             fencing_token = int(args["fencing_token"])
-            self._verify_connection_owns_session(session_id, proj.project_id)
+            self._verify_connection_owns_session(session_id, project.project_id)
             if not director:
                 raise SecurityError("Missing director registration")
 
             def launch_guard() -> str | None:
                 # Also called with the project and global policy locks held.
                 try:
-                    director.verify(self._bound_project(args["project_path"]))
+                    self.engine.require_control_context()
+                    self.engine.store.verify_admission(director)
                 except (StoreError, PolicyViolationError, SecurityError):
                     return "The registered director is no longer authorized"
                 return None
@@ -966,19 +1004,17 @@ class OksokoMCPServer:
                 idempotent=args.get("idempotent", False),
                 has_external_side_effects=args.get("has_external_side_effects", False),
             )
-            result = self.engine.delegate_subtask(
-                project_path=Path(proj.canonical_path),
+            return self.engine.delegate_subtask(
+                project_path=Path(project.canonical_path),
                 parent_session_id=session_id,
                 parent_fencing_token=fencing_token,
                 parent_task_id=None,
                 spec=spec,
                 priority=TaskPriority(str(args.get("priority", "normal"))),
-                request_cancel_event=pending.canceled if pending else None,
+                request_cancel_event=pending.canceled,
                 _director=director,
                 _launch_guard=launch_guard,
             )
-            result["task_evidence"] = self._project_evidence(result["task_id"], proj.project_id)
-            return result
 
         raise MCPInvalidParamsError(f"Unknown tool: {name}")
 
@@ -988,11 +1024,13 @@ class OksokoMCPServer:
             raise MCPInvalidParamsError("Task not found in the requested project")
         return task_evidence(self.engine.store, task)
 
-    def _call_workflow(self, action: str, args: dict[str, Any], pending: _PendingRequest | None = None) -> dict[str, Any]:
+    def _call_workflow(
+        self, action: str, args: dict[str, Any], project: ProjectRecord, pending: _PendingRequest,
+    ) -> dict[str, Any]:
         if not self._external_workflows:
             raise SecurityError("External workflows are disabled on this connection")
         args = args.copy()
-        project = self._bound_project(args.pop("project_path", str(self.bound_project_path)))
+        args.pop("project_path", None)
         owner_scope = hashlib.sha256(
             f"workflow-v1:{project.project_id}:{self._external_owner_fingerprint}".encode(),
         ).hexdigest()
@@ -1013,14 +1051,14 @@ class OksokoMCPServer:
             )
             return service.present(job, **scope)
         if action == "get":
-            return service.feedback(**args, **scope, canceled=pending.canceled if pending else None)
+            return service.feedback(**args, **scope, canceled=pending.canceled)
         return getattr(service, action)(**args, owner_scope=owner_scope)
 
     def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:
         worker = self.external_worker
         if worker is None:
             raise SecurityError("External worker preflight is disabled on this connection")
-        project = self.engine.require_project(self.bound_project_path)
+        project, _ = self._bound_project(str(self.bound_project_path))
         if project.project_id != self._bound_project_id or worker not in project.allowed_providers:
             raise SecurityError("External worker is not allowed for the bound project")
         self.engine.refresh_config()
@@ -1070,7 +1108,7 @@ class OksokoMCPServer:
             raise SecurityError("External job receipts are disabled on this connection")
         if name == EXTERNAL_JOB_START and not self._external_dispatch:
             raise SecurityError("External worker dispatch is disabled on this connection")
-        project = self.engine.require_project(self.bound_project_path)
+        project, _ = self._bound_project(str(self.bound_project_path))
         worker = self.external_worker
         if project.project_id != self._bound_project_id or worker is None:
             raise SecurityError("External connection no longer matches its bound project")
@@ -1159,15 +1197,17 @@ class OksokoMCPServer:
         pending: dict[str | int, _PendingRequest] = {}
         requests: Queue[tuple[Any, bool, _PendingRequest | None] | None] = Queue(maxsize=64)
 
-        def write(response: dict[str, Any], content_length: bool) -> None:
+        def write(response: dict[str, Any], content_length: bool, request: _PendingRequest | None = None) -> None:
             with send_lock:
-                self._write_frame(writer, response, content_length)
+                self._write_frame(writer, response, content_length, request)
 
         def dispatch() -> None:
             while (item := requests.get()) is not None:
                 message, content_length, request = item
                 if request is None:
-                    response = self.handle_message(message)
+                    # Null JSON-RPC IDs are valid but cannot be cancellation targets.
+                    request = _PendingRequest(cancellable=False)
+                    response = self.handle_message(message, pending=request)
                 else:
                     response = None
                     if not request.canceled.is_set():
@@ -1176,15 +1216,16 @@ class OksokoMCPServer:
                         pending.pop(message["id"])
                         canceled = request.canceled.is_set()
                     if canceled:
+                        self._discard_registration(request)
                         if request.claimed_job is not None:
                             self._cancel_bound_job(request.claimed_job)
                         continue
                 if response is not None:
                     try:
-                        write(response, content_length)
+                        write(response, content_length, request)
                     except OSError:
                         # Keep draining pending requests so connection cleanup can finish.
-                        pass
+                        self._discard_registration(request)
 
         worker = threading.Thread(target=dispatch, name="oksoko-mcp-dispatch")
         worker.start()
@@ -1314,19 +1355,29 @@ class OksokoMCPServer:
                 except Exception:
                     pass
             self._owned_sessions.clear()
-            self._director = None
             self._memory_sync = MemorySync()
         if framing_error is not None:
             write(*framing_error)
 
-    @staticmethod
-    def _write_frame(writer: BinaryIO, payload: dict[str, Any], content_length: bool) -> None:
-        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        if content_length:
-            header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
-            writer.write(header + encoded)
-        else:
-            writer.write(encoded + b"\n")
+    def _write_frame(
+        self, writer: BinaryIO, payload: dict[str, Any], content_length: bool, request: _PendingRequest | None = None,
+    ) -> None:
+        def frame(response: dict[str, Any]) -> bytes:
+            encoded = json.dumps(response, separators=(",", ":")).encode("utf-8")
+            if content_length:
+                return f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii") + encoded
+            return encoded + b"\n"
+
+        encoded = frame(payload)
+        if request and payload.get("result", {}).get("isError") is False:
+            # Authorization can change during frame encoding or while waiting for the writer.
+            try:
+                request.verify_response()
+            except Exception:
+                self._discard_registration(request)
+                denied = self._tool_error(payload["id"], "UNAUTHORIZED: MCP authorization changed")
+                encoded = frame(denied)
+        writer.write(encoded)
         writer.flush()
 
 

@@ -2812,6 +2812,10 @@ class OksokoEngine:
         root = Path(project.canonical_path)
         project, directory = self._project_for_request(root, expected_project_id=project.project_id)
         if director:
+            # A rebind can retain both the project ID and the provider grant.
+            # Reject it before discovery runs in the replacement directory.
+            if director.directory is not None and director.directory != (root, directory):
+                raise FencingTokenError("The director's project directory has changed")
             director.verify(project, provider)
             director = director.for_request(project)
         scope = self._session_scope(mode, requested_scope)

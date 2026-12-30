@@ -23,6 +23,7 @@ from oksoko.memory_projection import MAX_ENTRY_BYTES, MAX_SYNC_ENTRIES, REFERENC
 from oksoko.memory_sync import EXCERPT_CHARS, MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS, _excerpt
 from oksoko.models import WorkspaceType
 from oksoko.platform import get_platform
+from oksoko.security import redact_data
 
 
 class MemorySyncTests(unittest.TestCase):
@@ -176,6 +177,146 @@ class MemorySyncTests(unittest.TestCase):
         self.assertEqual(self.engine.search_memory("Production risk", project_path=self.path), [])
         self.assertEqual(len(self.engine.store.list_memory_checkpoints(self.project.project_id)), 2)
         self.call(client, name="oksoko_close_session", **second)
+
+    def test_closed_director_cannot_become_a_local_reader_or_borrow_another_lease(self):
+        self.save("pin:private", "private lease marker")
+        server = self.client(read_only=False)
+        first = self.register(server, "first")
+        baseline = self.call(server, mode="summary")
+        self.call(server, name="oksoko_close_session", **first)
+
+        def assert_closed():
+            with patch.object(server._memory_sync, "read") as read:
+                for args in ({}, {"mode": "full"}, {"mode": "summary"}, {"mode": "search", "query": "marker"},
+                             {"mode": "delta", "cursor": baseline["cursor"], "context_retained": True}):
+                    denied = self.call(server, denied=True, **args)
+                    self.assertIn("UNAUTHORIZED", str(denied))
+                    self.assertNotIn("private lease marker", str(denied))
+                read.assert_not_called()
+
+        assert_closed()
+        server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "initialize"})
+        other = self.client(read_only=False)
+        borrowed = self.register(other, "first")
+        assert_closed()
+        self.assertIn("private lease marker", str(self.call(mode="summary")))
+        self.call(other, name="oksoko_close_session", **borrowed)
+        replacement = self.register(server, "first")
+        fresh = self.delta(baseline, server)
+        self.assertTrue(fresh["reset"])
+        self.assertIn("private lease marker", str(fresh))
+        self.assertGreater(replacement["fencing_token"], first["fencing_token"])
+        server.serve_stdio(io.BytesIO(), io.BytesIO())
+        server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "initialize"})
+        assert_closed()
+
+    def test_reinitialization_during_project_lookup_stops_memory_before_read(self):
+        server = self.client()
+        lookup = server._bound_project
+
+        def initialize(path):
+            project = lookup(path)
+            server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "initialize"})
+            return project
+
+        with (patch.object(server, "_bound_project", side_effect=initialize),
+              patch("oksoko.mcp_server.MemorySync.read") as read):
+            denied = self.call(server, mode="summary", denied=True)
+            read.assert_not_called()
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.call(server, mode="summary")
+
+    def test_new_registration_cannot_authorize_an_inflight_memory_read(self):
+        self.save("pin:private", "private old response")
+        server = self.client(read_only=False)
+        first = self.register(server, "first")
+        read = server._memory_sync.read
+        replacement = {}
+
+        def register_again(*args, **kwargs):
+            result = read(*args, **kwargs)
+            self.call(server, name="oksoko_close_session", **first)
+            replacement.update(self.register(server, "first"))
+            return result
+
+        with patch.object(server._memory_sync, "read", side_effect=register_again):
+            denied = self.call(server, mode="summary", denied=True)
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("private old response", str(denied))
+        self.assertIn("private old response", str(self.call(server, mode="summary")))
+        self.call(server, name="oksoko_close_session", **replacement)
+
+    def test_memory_serialization_rechecks_original_lease_grants_profile_and_connection(self):
+        note = self.save("pin:private", "private serialization marker")
+        self.notes.write_text("private serialization marker", encoding="utf-8")
+        server = self.client(read_only=False)
+        for boundary, mode in (("release", "full"), ("grant", "summary"), ("profile", "search"),
+                               ("initialize", "delta")):
+            with self.subTest(boundary=boundary):
+                session = self.register(server, "first")
+                baseline = self.call(server, mode="summary")
+                args = {"mode": mode}
+                if mode == "search":
+                    args["query"] = "marker"
+                if mode == "delta":
+                    args.update(cursor=baseline["cursor"], context_retained=True)
+                    self.save("pin:private", "changed private serialization marker", expected_version=note["version"])
+
+                def revoke(data):
+                    encoded = redact_data(data)
+                    if boundary == "release":
+                        self.engine.store.release_session(session["session_id"])
+                    elif boundary == "grant":
+                        self.engine.update_project_config(self.path, allowed_providers=["second"])
+                        self.engine.update_project_config(self.path, allowed_providers=["first", "second"])
+                    elif boundary == "profile":
+                        self.engine.registry.register(FakeAdapter("first"))
+                    else:
+                        server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "initialize"})
+                    return encoded
+
+                with patch("oksoko.mcp_server.redact_data", side_effect=revoke) as serialize:
+                    denied = self.call(server, denied=True, **args)
+                serialize.assert_called_once()
+                self.assertIn("UNAUTHORIZED", str(denied))
+                self.assertNotIn("private serialization marker", str(denied))
+                if boundary != "release":
+                    self.call(server, name="oksoko_close_session", **session)
+
+    def test_lease_released_during_outer_frame_encoding_withholds_memory(self):
+        self.save("pin:private", "private wire marker")
+        for framed, req_id in ((False, None), (True, 42)):
+            with self.subTest(framed=framed):
+                server = self.client(read_only=False)
+                session = self.register(server, "first")
+                request = json.dumps({
+                    "jsonrpc": "2.0", "method": "tools/call", "id": req_id,
+                    "params": {"name": "oksoko_read_memory",
+                               "arguments": {"project_path": str(self.path), "mode": "summary"}},
+                }).encode()
+                wire = (f"Content-Length: {len(request)}\r\n\r\n".encode() + request if framed else request + b"\n")
+                encode = json.dumps
+                released = []
+
+                def serialize(data, **kwargs):
+                    encoded = encode(data, **kwargs)
+                    if isinstance(data, dict) and "jsonrpc" in data and "private wire marker" in encoded:
+                        self.engine.store.release_session(session["session_id"])
+                        released.append(True)
+                    return encoded
+
+                out = io.BytesIO()
+                with patch("oksoko.mcp_server.json.dumps", side_effect=serialize):
+                    server.serve_stdio(io.BytesIO(wire), out)
+                self.assertEqual(released, [True])
+                body = out.getvalue()
+                self.assertNotIn(b"private wire marker", body)
+                if framed:
+                    header, body = body.split(b"\r\n\r\n")
+                    self.assertEqual(header, f"Content-Length: {len(body)}".encode())
+                reply = json.loads(body)
+                self.assertEqual(reply["id"], req_id)
+                self.assertTrue(reply["result"]["isError"])
 
     def test_missing_version_context_compaction_expiration_and_reinitialization(self):
         self.save("pin:target", "Keep this")

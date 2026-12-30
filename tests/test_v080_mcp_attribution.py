@@ -189,6 +189,181 @@ class MCPAttributionTests(unittest.TestCase):
                 if server.read_only:
                     self.assertFalse(self.engine.store.quota_snapshot_records())
 
+    def test_replaced_or_rebound_directory_denies_old_connections_before_any_probe(self):
+        reader = self.client()
+        writer = self.client(read_only=False)
+        self.project.rename(self.project.with_name("original"))
+        with patch.object(self.engine.registry, "safe_probe_quota") as probe:
+            for state in ("missing", "replaced", "rebound"):
+                with self.subTest(state=state):
+                    if state == "replaced":
+                        self.project.mkdir()
+                    if state == "rebound":
+                        self.assertTrue(self.engine.store.rebind_project_directory(self.project)["rebound"])
+                    for server in (reader, writer):
+                        server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "initialize"})
+                        self.call(server, "quota", denied=True)
+                        self.call(server, "read_memory", mode="summary", denied=True, **self.path)
+                    self.call(writer, "register_session", provider="claude", denied=True, **self.path)
+            probe.assert_not_called()
+        self.assertEqual(set(self.call(self.client(), "quota")["quotas"]), {"claude", "codex"})
+        self.assertFalse(self.engine.store.quota_snapshot_records())
+
+    def test_rebind_before_registration_discovery_cannot_probe_the_new_directory(self):
+        server = self.client(read_only=False)
+        register = self.engine.register_director_session
+
+        def rebind(*args, **kwargs):
+            self.project.rename(self.project.with_name("original"))
+            self.project.mkdir()
+            self.assertTrue(self.engine.store.rebind_project_directory(self.project)["rebound"])
+            return register(*args, **kwargs)
+
+        with (patch.object(self.engine, "register_director_session", side_effect=rebind) as registration,
+              patch.object(self.engine.registry, "safe_discover") as discovery,
+              patch.object(self.engine.registry, "safe_probe_quota") as probe):
+            denied = self.call(server, "register_session", denied=True, provider="claude", **self.path)
+        registration.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(denied))
+        discovery.assert_not_called()
+        probe.assert_not_called()
+
+    def test_directory_change_stops_probe_batch_and_rolls_back_inflight_snapshot(self):
+        store = self.engine.store
+        probe = self.engine.registry.safe_probe_quota
+        write = store._write_quota_snapshot
+        original = self.project.with_name("original")
+        for boundary in ("single", "multi", "writable", "commit"):
+            with self.subTest(boundary=boundary):
+                server = self.client(multi_project=boundary == "multi", read_only=boundary in ("single", "multi"))
+
+                def replace_directory(*args, **kwargs):
+                    result = (write if boundary == "commit" else probe)(*args, **kwargs)
+                    self.project.rename(original)
+                    self.project.mkdir()
+                    return result
+
+                with (patch.object(store, "_write_quota_snapshot", side_effect=(
+                        replace_directory if boundary == "commit" else write)) as writes,
+                      patch.object(self.engine.registry, "safe_probe_quota", side_effect=(
+                          probe if boundary == "commit" else replace_directory)) as probes):
+                    response = self.call(server, "quota", denied=True, **(self.path if server.multi_project else {}))
+                probes.assert_called_once_with("claude")
+                self.assertEqual(writes.call_count, int(boundary == "commit"))
+                self.assertIn("UNAUTHORIZED", str(response))
+                self.assertNotIn("quotas", str(response))
+                self.assertFalse(store.quota_snapshot_records())
+                self.project.rmdir()
+                original.rename(self.project)
+
+    def test_director_lease_lost_during_quota_stops_probes_and_denies_later_reads(self):
+        server, session = self.director()
+        store = self.engine.store
+        before = store.quota_snapshot_records()
+        probe = self.engine.registry.safe_probe_quota
+
+        def release(name):
+            observed = probe(name)
+            store.release_session(session["session_id"])
+            return observed
+
+        with patch.object(self.engine.registry, "safe_probe_quota", side_effect=release) as probes:
+            self.call(server, "quota", denied=True)
+            for name, args in (("quota", {}), ("status", self.path), ("route_explain", {}),
+                               ("read_memory", self.path)):
+                self.call(server, name, denied=True, **args)
+            probes.assert_called_once_with("claude")
+        self.assertEqual(store.quota_snapshot_records(), before)
+
+    def test_external_preflight_and_receipt_recheck_the_original_authority(self):
+        server = self.client(external_worker="codex", external_owner_fingerprint="a" * 64)
+        receipt = self.call(server, "external_job_reserve", request_id="one", description="Read")
+
+        def revoke(data):
+            serialized = redact_data(data)
+            if "cached_quota_observation" in data:
+                self.engine.registry.register(FakeAdapter("codex"))
+            else:
+                server._external_owner_fingerprint = "b" * 64
+            return serialized
+
+        with patch("oksoko.mcp_server.redact_data", side_effect=revoke) as serialize:
+            self.call(server, "external_worker_preflight", denied=True)
+            denied = self.call(server, "external_job_receipt", job_id=receipt["job_id"], denied=True)
+        self.assertEqual(serialize.call_count, 2)
+        self.assertNotIn(receipt["job_id"], str(denied))
+
+    def test_all_project_read_responses_recheck_directory_after_serialization(self):
+        writer, session = self.director()
+        task = self.call(writer, "delegate_worker", description="Review", provider="codex", **session)
+        self.call(writer, "close_session", **session)
+        original = self.project.with_name("original")
+
+        def replace_directory(data):
+            serialized = redact_data(data)
+            self.project.rename(original)
+            self.project.mkdir()
+            return serialized
+
+        for multi in (False, True):
+            client = self.client(multi_project=multi, external_workflows=True, external_owner_fingerprint="a" * 64)
+            for tool in ("quota", "status", "trace", "route_explain", "read_memory", "work_list"):
+                args = dict(self.path) if multi or tool in ("status", "read_memory") else {}
+                if tool == "trace":
+                    args.update(task_id=task["task_id"])
+                with self.subTest(multi=multi, tool=tool), patch(
+                    "oksoko.mcp_server.redact_data", side_effect=replace_directory,
+                ) as serialize:
+                    denied = self.call(client, tool, denied=True, **args)
+                    serialize.assert_called_once()
+                    self.assertIn("UNAUTHORIZED", str(denied))
+                    self.assertNotIn(task["task_id"], str(denied))
+                    self.project.rmdir()
+                    original.rename(self.project)
+
+    def test_registration_revoked_while_serializing_releases_only_the_unreturned_lease(self):
+        server = self.client(read_only=False)
+
+        def revoke(data):
+            serialized = redact_data(data)
+            self.engine.registry.register(FakeAdapter("claude"))
+            return serialized
+
+        with patch("oksoko.mcp_server.redact_data", side_effect=revoke) as serialize:
+            denied = self.call(server, "register_session", denied=True, provider="claude", **self.path)
+        serialize.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("fencing_token", str(denied))
+        self.assertFalse(server._owned_sessions)
+        self.assertFalse(self.engine.store.get_lease(server._director.project_id).active)
+        self.call(server, "read_memory", mode="summary", denied=True, **self.path)
+        self.call(server, "register_session", provider="claude", **self.path)
+        self.call(server, "read_memory", mode="summary", **self.path)
+        server.serve_stdio(io.BytesIO(), io.BytesIO())
+
+    def test_original_grants_required_for_serialized_status_checkpoint_and_cached_output(self):
+        server, session = self.director()
+        request = dict(session, description="Review", provider="codex", idempotency_key="cached")
+        task = self.call(server, "delegate_worker", **request)
+
+        def rotate(data):
+            serialized = redact_data(data)
+            self.engine.update_project_config(self.project, allowed_providers=["claude"])
+            self.engine.update_project_config(self.project, allowed_providers=["claude", "codex"])
+            return serialized
+
+        for name, args in (("status", self.path), ("trace", {"task_id": task["task_id"]}), ("route_explain", {}),
+                           ("checkpoint", dict(session, summary="Committed", next_step="Verify")),
+                           ("delegate_worker", request)):
+            with self.subTest(tool=name), patch("oksoko.mcp_server.redact_data", side_effect=rotate) as serialize:
+                denied = self.call(server, name, denied=True, **args)
+                serialize.assert_called_once()
+                self.assertIn("UNAUTHORIZED", str(denied))
+                self.assertNotIn(task["task_id"], str(denied))
+                self.assertNotIn("checkpoint_id", str(denied))
+        self.assertEqual(len(self.worker.calls), 1)
+        self.call(server, "close_session", **session)
+
     def named_quota_target(self):
         # A second engine rotates the registration without touching the MCP
         # registry or project grants. No native provider is invoked.
@@ -492,6 +667,23 @@ class MCPAttributionTests(unittest.TestCase):
         self.assertEqual(row["reported_tokens"]["input"], 0)
         self.assertEqual(row["account_quota_observations"][0]["windows"][0]["remaining_pct"], 62)
         self.assertNotIn("omit-me", json.dumps(row))
+
+    def test_lease_released_during_fresh_evidence_collection_withholds_output(self):
+        server, session = self.director()
+        evidence = server._project_evidence
+        self.worker.enqueue(FakeScriptStep(stdout="Private fresh response"))
+
+        def release(*args):
+            result = evidence(*args)
+            self.engine.store.release_session(session["session_id"])
+            return result
+
+        with patch.object(server, "_project_evidence", side_effect=release) as collect:
+            denied = self.call(server, "delegate_worker", denied=True, description="Review", provider="codex",
+                               **session)
+        collect.assert_called_once()
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("Private fresh response", str(denied))
 
     def test_completed_delegation_survives_lease_release_but_retry_is_denied(self):
         server = self.client(read_only=False)

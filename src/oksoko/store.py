@@ -145,6 +145,7 @@ class ProjectAdmission:
 
     project_id: str
     request_grants: frozenset[tuple[str, str]] | None = field(default=None, kw_only=True)
+    directory: tuple[Path, str] | None = field(default=None, kw_only=True)
 
     @staticmethod
     def _grants(project: ProjectRecord) -> frozenset[tuple[str, str]]:
@@ -175,6 +176,7 @@ class DirectorAdmission(ProjectAdmission):
     policy_lock: Callable[[], AbstractContextManager[None]]
     profile_current: Callable[[], bool]
     grant: str = ""
+    lease: tuple[str, int] | None = field(default=None, kw_only=True)
 
     def verify(self, project: ProjectRecord, provider: str | None = None, *, target: str | None = None) -> None:
         super().verify(project, provider, target=target)
@@ -1270,11 +1272,35 @@ class StateStore:
             conn.close()
 
     def verify_admission(self, director: ProjectAdmission, target: str | None = None) -> ProjectRecord:
-        project = self.get_project(director.project_id)
+        if director.directory is not None:
+            # A rebind keeps the project ID and grants. Check the original physical
+            # directory and lease in the same read snapshot, even between probes.
+            with self.read_transaction() as tx:
+                self._verify_admission_binding_tx(tx, director, for_dispatch=False)
+                project = self._row_to_project(self._require_active_project_tx(tx, director.project_id))
+        else:
+            project = self.get_project(director.project_id)
         if project is None:
             raise FencingTokenError("The registered project is no longer available")
         director.verify(project, target=target)
         return project
+
+    def _verify_admission_binding_tx(
+        self, tx: sqlite3.Connection, admission: ProjectAdmission, *, for_dispatch: bool = True,
+    ) -> None:
+        try:
+            directory = self._verify_project_identity_tx(
+                tx, admission.project_id, record=False, for_dispatch=for_dispatch,
+            )
+            if admission.directory is not None and directory != admission.directory:
+                raise ProjectDirectoryChangedError("Project binding changed")
+            if isinstance(admission, DirectorAdmission) and admission.lease is not None:
+                self._verify_fencing_tx(tx, admission.project_id, *admission.lease, require_exclusive=True)
+                if self._project_lease_row(tx, admission.project_id)["provider"] != admission.provider:
+                    raise FencingTokenError("Director provider changed")
+        except StoreError as exc:
+            # A read request need not have supplied (or received) session credentials.
+            raise FencingTokenError("The project or director lease is no longer authorized") from exc
 
     @contextmanager
     def _admission_transaction(
@@ -1290,7 +1316,10 @@ class StateStore:
             if director:
                 if project_id is None:
                     project_id = director.project_id
-                self._verify_project_identity_tx(tx, project_id, record=False)
+                if director.directory is not None:
+                    self._verify_admission_binding_tx(tx, director)
+                else:
+                    self._verify_project_identity_tx(tx, project_id, record=False)
                 project = self._row_to_project(self._require_active_project_tx(tx, project_id))
                 director.verify(project, provider, target=target)
             if quota_targets:
@@ -1301,6 +1330,8 @@ class StateStore:
                 director.verify(project, provider, target=target)
             if quota_targets:
                 quota_targets.verify(target)
+            if director and director.directory is not None:
+                self._verify_admission_binding_tx(tx, director)
 
     @contextmanager
     def _startup_lock(self, project_id: str) -> Iterator[None]:
@@ -2528,10 +2559,11 @@ class StateStore:
 
     def _verify_project_identity_tx(
         self, tx: sqlite3.Connection, project_id: str, *, record: bool = True, directory_identity: str | None = None,
+        for_dispatch: bool = True,
     ) -> tuple[Path, str]:
         row = self._require_active_project_tx(tx, project_id)
         path, identity = self._identify_project(Path(row["canonical_path"]))
-        alias = self._single_project_alias(self._project_aliases(tx, path, identity, for_dispatch=True))
+        alias = self._single_project_alias(self._project_aliases(tx, path, identity, for_dispatch=for_dispatch))
         if alias is None or alias["project_id"] != project_id or (
             row["directory_identity"] not in (None, identity)
         ):
