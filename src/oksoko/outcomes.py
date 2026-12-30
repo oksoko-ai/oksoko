@@ -8,6 +8,8 @@ import sqlite3
 import stat
 from collections.abc import Callable
 from contextlib import AbstractContextManager, closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
@@ -51,6 +53,7 @@ def outcome_category(text: str, mode: str = "analysis") -> str:
     review = has(r"review|inspect|audit|examine|check|denetle\w*|incele(?:me|yin)?|gozden gecir|kontrol et")
     analysis = has(r"analy[sz]e|analysis|investigate|diagnose|explain|analiz|arastir|acikla|neden")
     migration = has(r"migrate|backfill|tasi|schema change|sema degisikligi|veri tasima|data migration")
+    comparison = has(r"compare|comparison|contrast|versus|vs|karsilastir\w*|kiyasla\w*")
     if schema and (change or (migration and not (review or analysis))):
         kind = "schema"
     elif (docs and (fix or change or has(r"edit|revise|rewrite|duzenle"))) or has(r"document|belgele"):
@@ -62,11 +65,11 @@ def outcome_category(text: str, mode: str = "analysis") -> str:
         or re.match(r"^\s*(?:please )?test\b", action)
     ):
         kind = "test"
-    elif has(r"report|rapor|raporla(?:yin)?|bildir"):
+    elif not comparison and has(r"report|rapor|raporla(?:yin)?|bildir"):
         kind = "report"
     elif has(r"implement|develop|feature development|ozellik gelistir\w*|ozellik ekle"):
         kind = "feature"
-    elif has(r"compare|comparison|contrast|versus|vs|karsilastir\w*|kiyasla\w*"):
+    elif comparison:
         kind = "comparison"
     elif has(r"ozet\w*|summary|summari[sz]e"):
         kind = "summary"
@@ -237,14 +240,36 @@ def project_attempts(
     return list(samples.values())
 
 
+@dataclass(frozen=True)
+class WorkflowHistory:
+    """Bind the claimed job to a synchronous routing lookup without changing the shared engine."""
+
+    owner_scope: str | None
+    project_id: str | None
+    folder: dict | None
+
+    @contextmanager
+    def bind(self):
+        token = _workflow_history.set(self)
+        try:
+            yield
+        finally:
+            _workflow_history.reset(token)
+
+
+_workflow_history: ContextVar[WorkflowHistory | None] = ContextVar("workflow_history", default=None)
+
+
 class OutcomeEvidence:
     def __init__(
         self,
         database: Callable[[], AbstractContextManager[sqlite3.Connection]],
         family_for: Callable[[str], str],
+        *, include_legacy_local: bool = False,
     ) -> None:
         self._database = database
         self.family_for = family_for
+        self._include_legacy_local = include_legacy_local
 
     @classmethod
     def read_only(cls, path: Path, family_for: Callable[[str], str]) -> OutcomeEvidence:
@@ -267,7 +292,7 @@ class OutcomeEvidence:
                 connection.execute("PRAGMA query_only = ON")
                 yield connection
 
-        return cls(database, family_for)
+        return cls(database, family_for, include_legacy_local=True)
 
     def record_verdict(
         self,
@@ -305,8 +330,24 @@ class OutcomeEvidence:
 
     def verified_attempts(
         self, category: str, role: str, *, project_id: str | None = None, folder: dict | None = None,
+        owner_scope: str | None = None,
     ) -> list[dict]:
-        """Keep shared chat evidence separate from project and folder scoped work."""
+        """Match the workflow owner, project and complete folder identity before ranking."""
+        workflow = _workflow_history.get()
+        if workflow is not None:
+            if (project_id != workflow.project_id or folder != workflow.folder
+                    or (owner_scope is not None and owner_scope != workflow.owner_scope)):
+                return []
+            owner_scope = workflow.owner_scope
+        if owner_scope is not None and (not owner_scope or not project_id or not folder):
+            return []
+        if folder is not None and (not folder or (folder.get("project_id") or None) != project_id):
+            return []
+        # Direct local launches can still use old verdicts that predate dispatch
+        # tracking and have no workspace. Workflow lookups always match exactly.
+        legacy = self._include_legacy_local and workflow is None and owner_scope is None and folder is None
+        owner_project = project_id if owner_scope is not None else None
+        workspace = project_id if owner_scope is None else None
         with self._database() as connection:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(
@@ -319,18 +360,14 @@ class OutcomeEvidence:
                    AND (d.work_id IS NULL OR (w.status IN ('succeeded', 'failed')
                         AND m.verifier IN ('owner', 'fixed_tests', 'independent_agent')))
                    AND julianday(m.created_at) >= julianday('now', '-60 days')
-                   AND (w.owner_project_id IS NULL OR w.owner_project_id = ?)
-                   AND (w.chat_workspace_id IS NULL OR w.chat_workspace_id = ?)
-                   ORDER BY m.provider, m.model, m.effort, m.attempt_id""", (category, role, project_id, project_id),
+                   AND w.owner_scope IS ? AND w.owner_project_id IS ?
+                   AND (w.folder IS NULL) = ?
+                   AND (w.chat_workspace_id IS ? OR (w.chat_workspace_id IS NULL AND
+                        (w.folder IS NOT NULL OR (? AND d.work_id IS NULL AND m.verifier IS NULL))))
+                   ORDER BY m.provider, m.model, m.effort, m.attempt_id""",
+                (category, role, owner_scope, owner_project, folder is None, workspace, legacy),
             )
-            samples = []
-            for row in rows:
-                if row["folder"] is not None:
-                    binding = _object(row["folder"])
-                    if not folder or binding != folder or (binding.get("project_id") or None) != project_id:
-                        continue
-                samples.append(dict(row))
-            return samples
+            return [dict(row) for row in rows if folder is None or _object(row["folder"]) == folder]
 
     def lookup(
         self, category: str, role: str, *, by: tuple[str, ...] = ("agent", "model", "effort"),
@@ -363,6 +400,8 @@ class OutcomeEvidence:
                 f"""WITH evidence AS (
                         SELECT {selection}, work_id, task_id, verification, duration_seconds, {priority} AS priority
                         FROM panel_work_metrics WHERE category = ? AND role = ? AND verification IS NOT NULL
+                        AND work_id IN (SELECT id FROM panel_work WHERE owner_scope IS NULL
+                            AND owner_project_id IS NULL AND chat_workspace_id IS NULL AND folder IS NULL)
                         AND julianday(created_at) BETWEEN julianday(?) AND julianday('now') {compatible}
                     ), ranked AS (
                         SELECT *, MAX(priority) OVER (PARTITION BY {groups}, work_id, task_id) AS strongest

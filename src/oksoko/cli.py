@@ -882,7 +882,7 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
         project_id = engine.require_project(args.project.resolve()).project_id if args.project is not None and (
             args.action in ("list", "status", "missed", "ack", "resume", "approve", "cancel")
         ) else None
-        if args.action in ("status", "resume", "approve", "cancel"):
+        if args.action in ("resume", "approve", "cancel"):
             service.require_bound_job(args.job_id, project_id)
         if args.action == "serve":
             print("Oksoko workflow queue is running.", file=sys.stderr, flush=True)
@@ -937,7 +937,7 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             _print_output(english_job(service.present(service.submit(None, data))), args.json)
         elif args.action == "status":
             job = service.feedback(args.job_id, project_id=project_id, include_attribution=args.attribution,
-                                   follow_seconds=args.follow)
+                                   follow_seconds=args.follow, require_binding=True)
             if args.quota_history:
                 from oksoko.quota_reporting import work_history
 

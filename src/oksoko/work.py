@@ -667,19 +667,24 @@ class WorkService:
 
     def get(
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
-        include_attribution: bool = False,
+        include_attribution: bool = False, require_binding: bool = False,
     ) -> dict[str, Any]:
         with self._job_database(owner_scope) as (connection, columns, metrics):
             if connection is None:
                 raise ConversationError(404, "İş bulunamadı.")
-            row = self._row(connection, job_id, owner_scope, columns=columns)
-            if project_id is not None and not self._folder_matches_project(
-                row, project_id, self.engine.store.list_projects(),
-            ):
-                raise ConversationError(404, "İş bulunamadı.")
+            if require_binding:
+                row = self._bound_row(connection, job_id, project_id, owner_scope, columns=columns)
+            else:
+                row = self._row(connection, job_id, owner_scope, columns=columns)
+                if project_id is not None and not self._folder_matches_project(
+                    row, project_id, self.engine.store.list_projects(),
+                ):
+                    raise ConversationError(404, "İş bulunamadı.")
             job = self._public(connection, row, metric_columns=metrics)
             if job["private_copy"]:
                 job["private_copy_bytes"] = private_copy_bytes(self.engine, job_id, Path(job["private_copy"]))
+            elif job["terminal"] and (row["folder"] or row["attachment_name"]):
+                job["private_copy_bytes"] = 0
             if job["older_copies"]:
                 job["older_copy_bytes"] = older_copy_sizes(self.engine, job["older_copies"])
             job["who_did_the_work"] = self._who_did_the_work(connection, job)
@@ -754,6 +759,7 @@ class WorkService:
     def feedback(
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
         include_attribution: bool = False, follow_seconds: int = 0, canceled: threading.Event | None = None,
+        require_binding: bool = False,
     ) -> dict[str, Any]:
         if type(follow_seconds) is not int or not 0 <= follow_seconds <= 30:
             raise ConversationError(400, "Follow duration must be between 0 and 30 seconds.")
@@ -762,7 +768,7 @@ class WorkService:
         stop = canceled or threading.Event()
         while True:
             job = self.get(job_id, owner_scope=owner_scope, project_id=project_id,
-                           include_attribution=include_attribution)
+                           include_attribution=include_attribution, require_binding=require_binding)
             remaining = deadline - time.monotonic()
             if job["status"] not in ("queued", "running", "canceling") or remaining <= 0:
                 break
@@ -949,14 +955,22 @@ class WorkService:
                 previous_provider = provider
         return values
 
+    def _bound_row(
+        self, connection: sqlite3.Connection, job_id: str, project_id: str | None, owner_scope: str | None,
+        *, columns: str = _SUMMARY_COLUMNS,
+    ) -> sqlite3.Row:
+        """Authorize the same row used for the receipt, including on each follow poll."""
+        row = self._row(connection, job_id, owner_scope, columns=columns + ", owner_scope")
+        if row["owner_scope"] != owner_scope or (project_id is not None and not self._delivery_matches(
+            row, project_id, self.engine.store.list_projects(),
+        )):
+            raise ConversationError(404, "İş bulunamadı.")
+        return row
+
     def require_bound_job(self, job_id: str, project_id: str | None, *, owner_scope: str | None = None) -> None:
-        """Check the immutable job binding before reads or actions."""
+        """Check the immutable job binding before actions."""
         with self.conversations._database() as connection:
-            row = self._row(connection, job_id, columns=_SUMMARY_COLUMNS + ", owner_scope")
-            if row["owner_scope"] != owner_scope or (project_id is not None and not self._delivery_matches(
-                row, project_id, self.engine.store.list_projects(),
-            )):
-                raise ConversationError(404, "İş bulunamadı.")
+            self._bound_row(connection, job_id, project_id, owner_scope)
 
     def list(
         self, *, owner_scope: str | None = None, project_id: str | None = None, exact_project: bool = False,

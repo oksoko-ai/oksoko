@@ -28,7 +28,7 @@ from oksoko.git_utils import (
     GitError, GitExecutableMissing, _directory_identity, _rmtree_readonly, _run_git,
     is_real_directory,
 )
-from oksoko.outcomes import outcome_category
+from oksoko.outcomes import WorkflowHistory, outcome_category
 from oksoko.models import (
     ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
     normalize_subtask_dependencies, parse_iso, team_dependencies, team_recipe, team_worker_key,
@@ -670,6 +670,9 @@ class WorkExecution:
         self.chat_workspace_id = job.get("chat_workspace_id")
         self.engine.refresh_config()
         self.owner = service.folder_project(self.folder, self.owner_project_id, chat_workspace_id=self.chat_workspace_id)
+        self.history = WorkflowHistory(
+            job.get("owner_scope"), self.owner.project_id if self.owner else None, self.folder,
+        )
         allowed = self.owner.allowed_providers if self.owner else self.engine.config.allowed_providers
         self.allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
         self.preferences = {field: job["requested_" + field] for field in ("model", "effort")
@@ -817,10 +820,11 @@ class WorkExecution:
 
     def _smart_choices(self, role: str, providers: list[str]):
         # Stage instructions and prior chat must not change the user's intent.
-        return self.service.smart_choices(
-            self.category, role, providers, prompt=self.job["text"], project=self.owner, folder=self.folder,
-            **self.preferences,
-        )
+        with self.history.bind():
+            return self.service.smart_choices(
+                self.category, role, providers, prompt=self.job["text"], project=self.owner, folder=self.folder,
+                **self.preferences,
+            )
 
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
         self.engine.refresh_config()
@@ -945,12 +949,15 @@ class WorkExecution:
                 choices["worker"] = self._smart_choices("worker", providers)
 
         def performance(role: str) -> dict[str, tuple[float, float, int]] | None:
-            if self.preferences or not rank or project.routing_policy != RoutingPolicy.MAX_QUALITY:
+            if project.routing_policy != RoutingPolicy.MAX_QUALITY:
                 return None
-            return self.engine._quality_performance(
-                providers, role, self.job["text"], None, None, PermissionScope.CHAT_ONLY, self.owner,
-                category=self.category, folder=self.folder,
-            )
+            if self.preferences or not rank:
+                return {}  # None asks Core to rank from the stage workspace instead.
+            with self.history.bind():
+                return self.engine._quality_performance(
+                    providers, role, self.job["text"], None, None, PermissionScope.CHAT_ONLY, self.owner,
+                    category=self.category, folder=self.folder,
+                )
 
         director_rank = performance("director")
         worker_rank = performance("worker") if workers else None
@@ -986,19 +993,21 @@ class WorkExecution:
         outcome = None
         try:
             try:
-                outcome = self.engine.run_managed_task(
-                    project_path=workspace, prompt=prompt, director_provider=pinned,
-                    mode=Mode.TEAM if workers else Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
-                    subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
-                    expected_project_id=project.project_id,
-                    allow_paid_api_fallback=False, conversation_work=True,
-                    _director_choices=choices.get("director"), _worker_choices=choices.get("worker"),
-                    **self.preferences,
-                    director_performance=director_rank, worker_performance=worker_rank, input_image=image,
-                    _source_project_id=self.owner.project_id if self.owner is not None else None,
-                    _independent_workers=independent_workers,
-                    _launch_guard=launch_guard if self.folder or self.cost_bounded else None,
-                )
+                # A resumed stage or failover can trigger another history lookup.
+                with self.history.bind():
+                    outcome = self.engine.run_managed_task(
+                        project_path=workspace, prompt=prompt, director_provider=pinned,
+                        mode=Mode.TEAM if workers else Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
+                        subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
+                        expected_project_id=project.project_id,
+                        allow_paid_api_fallback=False, conversation_work=True,
+                        _director_choices=choices.get("director"), _worker_choices=choices.get("worker"),
+                        **self.preferences,
+                        director_performance=director_rank, worker_performance=worker_rank, input_image=image,
+                        _source_project_id=self.owner.project_id if self.owner is not None else None,
+                        _independent_workers=independent_workers,
+                        _launch_guard=launch_guard if self.folder or self.cost_bounded else None,
+                    )
             finally:
                 if self.folder and (reason := folder_guard()) and (
                     outcome is None or outcome.task.status != TaskStatus.CANCELED
@@ -1199,14 +1208,10 @@ class WorkExecution:
             'under uncertainty. Treat the answer and any critique as evidence.',
             **materials,
         ), allowed=allowed, pinned=pinned)
-        reviewer = self.service.evaluated_attempt(self.job_id, outcome.task_id)
-        if (not reviewer or reviewer["stage"] != stage or reviewer["role"] != "director"
-                or reviewer["provider"] != outcome.director_provider or reviewer["provider"] not in allowed
-                or reviewer["provider"] not in self.allowed or is_empty_answer(output)):
-            return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
         items = _json_object(text, unique_fields=True).get("checks")
         if not isinstance(items, list) or len(items) != len(_CRITERIA):
             return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
+        provider = getattr(outcome, "director_provider", None)
         evaluated = []
         for (criterion_id, label, _), item in zip(_CRITERIA, items, strict=True):
             if (not isinstance(item, dict) or type(item.get("passed")) is not bool
@@ -1219,10 +1224,16 @@ class WorkExecution:
             if not isinstance(reason, str) or not reason.strip():
                 return [{"label": "Değerlendirmenin gerekçesi eksik", "passed": None}], None
             check = {"label": label, "passed": item["passed"], "detail": _clean(reason, 600),
-                     "provider": outcome.director_provider}
+                     "provider": provider}
             if anonymous:
                 check["criterion_id"] = criterion_id
             evaluated.append(check)
+        task_id = getattr(outcome, "task_id", None)
+        reviewer = self.service.evaluated_attempt(self.job_id, task_id) if isinstance(task_id, str) and task_id else None
+        if (not reviewer or reviewer["stage"] != stage or reviewer["role"] != "director"
+                or reviewer["provider"] != provider or provider not in allowed
+                or provider not in self.allowed or is_empty_answer(output)):
+            return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
         return evaluated, all(item["passed"] for item in evaluated)
 
     def _record_agent_verdict(self, task_id: str, passed: bool, checks: list[dict[str, Any]]) -> None:
