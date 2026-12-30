@@ -1,0 +1,274 @@
+"""Connection-local, advisory memory reads. No persisted cursors or text cache."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import time
+from collections import OrderedDict
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from oksoko.memory import without_managed_blocks
+from oksoko.memory_layers import redact_memory_entries, search_workspace_memory
+from oksoko.memory_projection import REFERENCE_PREFIX, live_decisions
+from oksoko.models import CheckpointRecord, ProjectRecord, WorkspaceType
+from oksoko.security import SecurityError, redact_data, redact_secrets
+
+if TYPE_CHECKING:
+    from oksoko.core import OksokoEngine
+
+MAX_PROJECTS = 8
+MAX_ITEMS = 24
+EXCERPT_CHARS = 320
+MAX_EDIT_CHARS = 512
+MAX_SECTION_CHARS = 32_768
+BLOCK = 64
+TTL_SECONDS = 1800
+_FIELDS = ("next_step", "open_issues", "pending_items", "decisions", "summary",
+           "failed_attempts", "test_evidence", "completed_items")
+_IMPORTANT = re.compile(
+    r"^[ \t#*>-]*(?:\[ \]|\[?(?:pinned|pin|decision|approved|todo|open|critical|risk|sabit|karar|"
+    r"onaylı|bekleyen|açık|kritik)\b)", re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _excerpt(text: str) -> str:
+    if len(text) <= EXCERPT_CHARS:
+        return text
+    # Important lines can be near the end of an otherwise routine notes file.
+    lines = {}
+    for match in _IMPORTANT.finditer(text):
+        label = match.group().strip(" \t#*>-[").casefold()
+        end = text.find("\n", match.start(), match.start() + 96)
+        lines[label] = text[match.start():end if end >= 0 else match.start() + 96]
+    if not lines:
+        return text[:EXCERPT_CHARS]
+    width = max(1, (EXCERPT_CHARS - len(lines)) // len(lines))
+    return "\n".join(line[:width] for line in lines.values())[:EXCERPT_CHARS]
+
+
+@dataclass(frozen=True)
+class _Fingerprint:
+    version: str
+    length: int
+    prefix: bytes
+    suffix: bytes
+
+
+@dataclass
+class _Baseline:
+    scope: bytes
+    cursor: str
+    seen: float
+    versions: dict[str, _Fingerprint]
+    checkpoint: str | None
+    overflow: bytes
+
+
+def _matching_blocks(old: bytes, new: bytes) -> int:
+    for offset in range(0, min(len(old), len(new)), 16):
+        if old[offset:offset + 16] != new[offset:offset + 16]:
+            return offset // 16
+    return min(len(old), len(new)) // 16
+
+
+def _edit(previous: _Fingerprint, current: _Fingerprint, text: str) -> dict | None:
+    """A reversible single splice, computed only from hashes and current text."""
+    if not previous.prefix or not current.prefix:
+        return None
+    start = BLOCK * _matching_blocks(previous.prefix, current.prefix)
+    tail = min(BLOCK * _matching_blocks(previous.suffix, current.suffix),
+               min(previous.length, current.length) - start)
+    end = current.length - tail
+    if end - start > MAX_EDIT_CHARS:
+        return None
+    return {"base_version": previous.version, "start": start,
+            "delete": previous.length - start - tail, "insert": text[start:end]}
+
+
+def _full(engine: OksokoEngine, project: ProjectRecord, checkpoint: CheckpointRecord | None) -> dict:
+    """Keep legacy full-read keys and hash semantics, including non-development projects."""
+    if project.workspace_type != WorkspaceType.DEVELOPMENT:
+        return {"project_id": project.project_id, "sha256": hashlib.sha256(b"").hexdigest(),
+                "devam_md": "", "checkpoint": redact_data(asdict(checkpoint)) if checkpoint else None}
+    text, sha = engine.memory.read_committed(Path(project.canonical_path), checkpoint)
+    return {"project_id": project.project_id, "sha256": sha, "devam_md": redact_secrets(text)}
+
+
+def _checkpoint_sections(checkpoint: CheckpointRecord) -> tuple[dict, bool]:
+    """Limit even a long collection of individually valid checkpoint items."""
+    fields, incomplete = {}, False
+    for field in _FIELDS:
+        value = getattr(checkpoint, field)
+        if isinstance(value, str):
+            fields[field] = redact_secrets(value)[:MAX_SECTION_CHARS]
+            incomplete |= len(value) > MAX_SECTION_CHARS
+            continue
+        items, remaining = [], MAX_SECTION_CHARS
+        for item in value:
+            if len(item) + 1 > remaining:
+                incomplete = True
+                break
+            items.append(item)
+            remaining -= len(item) + 1
+        fields[field] = items
+    return fields, incomplete
+
+
+def _sources(entries: list[dict], sections: dict, notes: str) -> list[dict]:
+    sources = []
+    for field, value in sections.items():
+        if value:
+            text = value if isinstance(value, str) else "\n".join(value)
+            sources.append({"source": f"checkpoint:{field}", "text": redact_secrets(text)})
+    if notes:
+        sources.append({"source": "devam.md", "text": redact_secrets(notes)})
+    for raw in entries:
+        entry, = redact_memory_entries([raw])
+        kind = entry["kind"]
+        item = {"source": f"workspace:{entry['id']}", "identity": raw["id"], "text": entry["value"],
+                "kind": kind, "stale": entry["stale"], "revision": entry["version"]}
+        sources.append(item)
+    return sources
+
+
+class MemorySync:
+    """One instance per initialized stdio connection, dispatched serially by MCP."""
+
+    def __init__(self) -> None:
+        self._key = secrets.token_bytes(32)
+        self._projects: OrderedDict[str, _Baseline] = OrderedDict()
+
+    def _digest(self, text: str) -> bytes:
+        return hashlib.blake2b(text.encode(), key=self._key, digest_size=16).digest()
+
+    def _fingerprint(self, text: str, version: str) -> _Fingerprint:
+        if len(text) <= EXCERPT_CHARS:
+            return _Fingerprint(version, len(text), b"", b"")
+        # Align independently from both ends so a single insertion near the
+        # start does not invalidate every subsequent block. Never cache bytes
+        # from the actual source, its name, or a removed slice.
+        offsets = range(0, len(text) - BLOCK + 1, BLOCK)
+        prefix = b"".join(self._digest(text[i:i + BLOCK]) for i in offsets)
+        suffix = b"".join(self._digest(text[len(text) - i - BLOCK:len(text) - i]) for i in offsets)
+        return _Fingerprint(version, len(text), prefix, suffix)
+
+    def read(self, engine: OksokoEngine, project: ProjectRecord, args: dict, *,
+             connection: tuple, allow_entries: bool) -> dict:
+        project_id = project.project_id
+        mode = args.get("mode", "full")
+        root = Path(project.canonical_path)
+        if engine.paths.is_conversation_workspace(root):
+            raise SecurityError("Internal conversation workspaces are private to the conversation service")
+        checkpoint = engine.store.get_latest_checkpoint(project_id)
+        entries, incomplete = [], False
+        include_stale = args.get("include_stale", False)
+        linked = checkpoint and any(item.startswith(REFERENCE_PREFIX) for item in checkpoint.decisions)
+        if allow_entries and (mode != "full" or linked):
+            entries, incomplete = engine._private_memory.sync_entries(project_id, include_stale=include_stale)
+        if linked:
+            checkpoint = replace(checkpoint, decisions=live_decisions(checkpoint.decisions, entries))
+        if mode == "full":
+            return _full(engine, project, checkpoint)
+        sections = {}
+        if checkpoint:
+            sections, clipped = _checkpoint_sections(checkpoint)
+            incomplete |= clipped
+        notes = ""
+        if project.workspace_type == WorkspaceType.DEVELOPMENT:
+            raw = engine.memory.read_notes(root)
+            incomplete |= raw.endswith("\n...[devam.md truncated by Oksoko]")
+            notes = without_managed_blocks(raw)
+        if not notes.strip():
+            notes = ""
+        if mode == "search":
+            workspace = entries.copy()
+            if notes:
+                workspace.append({"id": "devam.md", "value": notes})
+            if checkpoint:
+                workspace.append({"id": f"checkpoint:{checkpoint.checkpoint_id}", "checkpoint": sections})
+            hits = search_workspace_memory(project_id, {"workspace": workspace}, args["query"])
+            return {"mode": "search", "project_id": project_id, "results": hits[:MAX_ITEMS],
+                    "truncated": incomplete or len(hits) > MAX_ITEMS or any(
+                        hit["snippet"].startswith("…") or hit["snippet"].endswith("…") for hit in hits[:MAX_ITEMS]
+                    )}
+
+        # Scope is derived from trusted host state, never from a claimed
+        # owner, provider, or session in a tool argument or in the cursor.
+        lease = engine.store.get_lease(project_id)
+        scope = self._digest(json.dumps([
+            os.getpid(), os.geteuid() if hasattr(os, "geteuid") else None,
+            str(engine.paths.data_dir), connection, project_id, str(root),
+            engine.store.project_directory_identity(root), project.workspace_type.value,
+            project.allowed_providers, project.updated_at, allow_entries, include_stale,
+            [lease.session_id, lease.provider, lease.fencing_token, lease.active] if lease else None,
+        ]))
+        return self._respond(project_id, scope, args, _sources(entries, sections, notes),
+                             checkpoint.checkpoint_id if checkpoint else None, incomplete)
+
+    def _respond(self, project: str, scope: bytes, args: dict, sources: list[dict],
+                 checkpoint: str | None, incomplete: bool) -> dict:
+        now = time.monotonic()
+        old = self._projects.pop(project, None)
+        delta = args["mode"] == "delta"
+        cursor = args.get("cursor", "")
+        valid = (delta and args.get("context_retained") is True and not args.get("context_compacted")
+                 and old is not None and old.scope == scope and now - old.seen <= TTL_SECONDS
+                 and secrets.compare_digest(cursor.encode(errors="replace"), old.cursor.encode()))
+        items, versions, edits = [], {}, {}
+        for source in sources[:MAX_ITEMS]:
+            text = source.pop("text")
+            revision = source.pop("revision", "")
+            identity = source.pop("identity", None)
+            key = self._digest(json.dumps([project, identity, source["source"]])).hex()
+            version = self._digest(json.dumps([revision, source.get("stale"), text], ensure_ascii=False)).hex()
+            before = old.versions.get(key) if valid else None
+            if before and before.version == version:
+                versions[key] = before
+            else:
+                versions[key] = self._fingerprint(text, version)
+                if before and (edit := _edit(before, versions[key], text)):
+                    edits[key] = edit
+            items.append({**source, "key": key, "version": version,
+                          "text": _excerpt(text), "truncated": len(text) > EXCERPT_CHARS})
+        omitted = len(sources) - len(items)
+        truncated = incomplete or bool(omitted) or any(item["truncated"] for item in items)
+        # A missing source may simply be outside the budget. Refuse to
+        # infer deletions when the input scan or the visible set changed.
+        common = {"project_id": project, "checkpoint_id": checkpoint, "truncated": truncated}
+        if incomplete:
+            return {**common, "mode": "summary", "reset": delta, "items": items,
+                    "omitted": omitted, "source_limit": incomplete}
+        overflow = self._digest(json.dumps(sources[MAX_ITEMS:], ensure_ascii=False, sort_keys=True))
+        if valid and old.overflow != overflow:
+            valid = False
+        if omitted:
+            common["omitted"] = omitted
+        if valid and old.versions == versions and old.checkpoint == checkpoint:
+            old.seen = now
+            self._projects[project] = old
+            return {"mode": "unchanged", "project_id": project, "cursor": old.cursor, "truncated": truncated}
+
+        current = _Baseline(scope, secrets.token_hex(32), now, versions, checkpoint, overflow)
+        self._projects[project] = current
+        if len(self._projects) > MAX_PROJECTS:
+            self._projects.popitem(last=False)
+        common["cursor"] = current.cursor
+        if not valid:
+            return {**common, "mode": "summary", "reset": delta, "items": items}
+        added, changed = [], []
+        for item in items:
+            key = item["key"]
+            if key not in old.versions:
+                added.append(item)
+            elif old.versions[key] != versions[key]:
+                if key in edits:
+                    item["edit"] = edits[key]
+                changed.append(item)
+        return {**common, "mode": "delta", "added": added, "changed": changed,
+                "deleted": sorted(old.versions.keys() - versions.keys())}

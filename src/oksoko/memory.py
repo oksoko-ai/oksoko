@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import stat
 import tempfile
 from contextlib import ExitStack
@@ -119,6 +118,24 @@ def render_checkpoint_markdown(cp: CheckpointRecord) -> str:
     return "\n".join(lines)
 
 
+def without_managed_blocks(notes: str) -> str:
+    """Drop legacy checkpoint copies, including an incomplete trailing block."""
+    if STATE_START not in notes:
+        return notes
+    kept = []
+    managed = False
+    for line in notes.splitlines(keepends=True):
+        marker = line.strip(" \t\r\n")
+        if marker == STATE_START:
+            managed = True
+        elif managed and marker == STATE_END:
+            managed = False
+            kept.append("\n")
+        elif not managed:
+            kept.append(line)
+    return "".join(kept)
+
+
 class DevamMemoryManager:
     """Combine literal project notes and a checkpoint without editing user files."""
 
@@ -155,35 +172,34 @@ class DevamMemoryManager:
     def read_human_notes(self, project_root: Path) -> str:
         """Read notes for a prompt without replaying legacy managed checkpoint blocks."""
         notes = self.read_notes(project_root)
-        cleaned = re.sub(
-            rf"^{re.escape(STATE_START)}[ \t]*\r?\n[\s\S]*?^{re.escape(STATE_END)}[ \t]*(?:\r?\n|\Z)",
-            "\n", notes, flags=re.MULTILINE,
-        )
-        # Also strip any truncated managed block whose closing marker fell past MAX_NOTES_BYTES.
-        cleaned = re.sub(
-            rf"^{re.escape(STATE_START)}[ \t]*\r?\n[\s\S]*\Z",
-            "\n", cleaned, flags=re.MULTILINE,
-        )
-        return cleaned.strip()
+        return without_managed_blocks(notes).strip()
+
+    def read_committed(self, project_root: Path, checkpoint: CheckpointRecord | None) -> tuple[str, str]:
+        """Merge only the selected committed checkpoint, never a stale embedded copy."""
+        notes = self.read_notes(project_root)
+        if checkpoint is None or notes.count(STATE_START) != 1 or notes.count(STATE_END) != 1:
+            notes = without_managed_blocks(notes)
+        if checkpoint is not None:
+            notes = self._merge_preserving_user_content(notes, render_checkpoint_markdown(checkpoint))
+        return notes, hashlib.sha256(notes.encode("utf-8")).hexdigest()
 
     def read(self, project_root: Path, *, checkpoint: CheckpointRecord | None = None) -> tuple[str, str]:
-        notes = self.read_notes(project_root)
         if checkpoint is not None or self.checkpoint_lookup is not None:
             if checkpoint is None:
                 checkpoint = self.checkpoint_lookup(project_root)
-            rendered = render_checkpoint_markdown(checkpoint) if checkpoint else ""
-        else:
-            state = self._state_path(project_root)
-            if isinstance(platform := get_platform(), WindowsPlatform):
-                try:
-                    fd = platform.open_nofollow(state, os.O_RDONLY)
-                except FileNotFoundError:
-                    rendered = ""
-                else:
-                    with os.fdopen(fd, encoding="utf-8") as source:
-                        rendered = source.read().strip()
+            return self.read_committed(project_root, checkpoint)
+        notes = self.read_notes(project_root)
+        state = self._state_path(project_root)
+        if isinstance(platform := get_platform(), WindowsPlatform):
+            try:
+                fd = platform.open_nofollow(state, os.O_RDONLY)
+            except FileNotFoundError:
+                rendered = ""
             else:
-                rendered = state.read_text(encoding="utf-8").strip() if state.exists() else ""
+                with os.fdopen(fd, encoding="utf-8") as source:
+                    rendered = source.read().strip()
+        else:
+            rendered = state.read_text(encoding="utf-8").strip() if state.exists() else ""
         content = self._merge_preserving_user_content(notes, rendered) if rendered else notes
         return content, hashlib.sha256(content.encode("utf-8")).hexdigest()
 

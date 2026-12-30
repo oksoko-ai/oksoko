@@ -19,7 +19,11 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakValueDictionary
 
 from oksoko.context_bundle import ContextSource, FailureMemoryStore, build_context_bundle
-from oksoko.memory import MemoryConflictError
+from oksoko.memory import MemoryConflictError, without_managed_blocks
+from oksoko.memory_concepts import concepts, is_identifier
+from oksoko.memory_projection import (
+    clear_revisions, current_entries, has_table, live_decisions, record_revision,
+)
 from oksoko.models import ErrorKind, utc_now_iso
 from oksoko.platform import LinuxPlatformAdapter, WindowsPlatform, get_platform
 from oksoko.security import SecurityError, frame_untrusted_memory, redact_data
@@ -419,9 +423,14 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
         raise ValueError("Memory search requires 1–512 characters without NUL bytes")
     stripped_query = query.strip()
     literal = _normalize(stripped_query)
-    term_groups = tuple(dict.fromkeys(_token_groups(stripped_query)))
+    query_groups = _token_groups(stripped_query)
+    term_groups = tuple(dict.fromkeys(query_groups))
     query_variants = {variant for group in term_groups for variant in group}
     documents = []
+    workspace = layers.get("workspace", [])
+    # The store lists published versions newest first. Keep historical
+    # snapshots available for explicit inspection, out of the live index.
+    checkpoint_seen = False
     for layer in WORKSPACE_MEMORY_LAYERS:
         for entry in redact_memory_entries(layers.get(layer, [])):
             entry_id = entry["id"]
@@ -430,7 +439,13 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
             elif layer == "workspace" and entry_id == "devam.md":
                 provenance = "project_notes"
                 source_ref = entry_id
+                entry["value"] = without_managed_blocks(entry["value"])
             elif layer == "workspace":
+                if checkpoint := entry.get("checkpoint"):
+                    if checkpoint_seen:
+                        continue
+                    checkpoint_seen = True
+                    checkpoint["decisions"] = live_decisions(checkpoint.get("decisions", []), workspace)
                 provenance, source_ref = "published_checkpoint", entry_id
             elif layer == "conversation":
                 provenance, source_ref = "workspace_chat", f"conversation:{entry_id}"
@@ -440,7 +455,7 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
                 {key: value for key, value in entry.items() if key != "id"}, ensure_ascii=False, sort_keys=True,
             )
             documents.append((layer, entry_id, provenance, source_ref, body,
-                              entry.get("decision_status", "active")))
+                              entry.get("stale") or entry.get("decision_status") == "inactive"))
 
     doc_groups = [_token_groups(f"{entry_id} {body}") for _, entry_id, _, _, body, _ in documents]
     rows = [
@@ -460,18 +475,34 @@ def search_workspace_memory(project_id: str, layers: dict[str, list[dict]], quer
         else:
             matches = _literal_matches(db, term_groups, literal, rows)
 
+    # Keep literal matches ahead of concept matches. Preserve AND semantics
+    # for unknown terms, and never expand filenames, IDs or FTS operators.
+    matched = set(matches)
+    related = concepts(query_groups) if plain_query else {}
+    identifier = is_identifier(stripped_query)
+    expand = any(isinstance(term, int) for term in related)
     ranked = []
-    for index in matches:
-        layer, entry_id, provenance, source_ref, body, decision_status = documents[index]
+    for index, (layer, entry_id, provenance, source_ref, body, stale) in enumerate(documents):
+        exact_id = _normalize(entry_id) == literal
+        if identifier and literal not in rows[index][2]:
+            continue
+        variants = query_variants
+        if index not in matched:
+            if not expand:
+                continue
+            present = concepts(doc_groups[index])
+            if not related.keys() <= present.keys():
+                continue
+            variants = {word for term in related for word in present[term]}
         if term_groups:
-            rank = sum(1 for group in doc_groups[index] if any(variant in query_variants for variant in group))
+            rank = sum(1 for group in doc_groups[index] if any(variant in variants for variant in group))
         else:
             rank = rows[index][2].count(literal)
         row = dict(project_id=project_id, layer=layer, entry_id=entry_id, source_ref=source_ref,
-                   provenance=provenance, snippet=_snippet(body, query_variants, literal), advisory_rank=rank)
-        ranked.append((decision_status == "inactive", -rank, layer, entry_id, row))
-    ranked.sort(key=lambda item: item[:4])
-    return [item[4] for item in ranked]
+                   provenance=provenance, snippet=_snippet(body, () if identifier else variants, literal), advisory_rank=rank)
+        ranked.append((not exact_id, bool(stale), index not in matched, -rank, layer, entry_id, row))
+    ranked.sort(key=lambda item: item[:-1])
+    return [item[-1] for item in ranked]
 
 
 def _describe_claim(entry: dict) -> tuple[str, str, set[str]]:
@@ -595,40 +626,25 @@ class PrivateMemoryStore:
                 suppressed.add(row["left_id"])
         return suppressed
 
-    @staticmethod
-    def _decision_state(db: sqlite3.Connection, project_id: str) -> tuple[set[str], set[str]]:
-        if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
-            return set(), set()
-        superseded = {row[0] for row in db.execute(
-            "SELECT entry_id FROM decision_relations WHERE project_id = ? AND relation_type = 'superseded'",
-            (project_id,),
-        )}
-        rejected = {row[0] for row in db.execute(
-            "SELECT entry_id FROM decision_relations WHERE project_id = ? AND relation_type = 'rejected'",
-            (project_id,),
-        )}
-        return superseded, rejected
-
-    def list_for_search(self, layer: str, workspace_id: str) -> list[dict]:
-        """Return searchable entries tagged with lifecycle state without changing their legacy shape."""
-        entries = self.list(layer, workspace_id)
-        if layer != "workspace" or not entries:
-            return entries
+    def sync_entries(self, project_id: str, *, include_stale: bool = False) -> tuple[list[dict], bool]:
+        """Authorized workspace entries only. Never consult personal or chat memory."""
         with self._database() as db:
             if db is None:
-                return entries
-            superseded, rejected = self._decision_state(db, workspace_id)
-            return [{**entry, "decision_status": "inactive" if entry["id"] in superseded | rejected else "active"}
-                    for entry in entries]
+                return [], False
+            return current_entries(db, project_id, bounded=True, include_stale=include_stale)
 
-    def active_workspace_entries(self, project_id: str) -> list[dict]:
-        """List only decisions still active for agent prompt and handover context."""
+    def list_for_search(self, layer: str, workspace_id: str) -> list[dict]:
+        if layer != "workspace":
+            return self.list(layer, workspace_id)
         with self._database() as db:
             if db is None:
                 return []
-            superseded, rejected = self._decision_state(db, project_id)
-            return [entry for entry in self._workspace_entries(db, project_id)
-                    if entry["id"] not in superseded | rejected]
+            return current_entries(db, workspace_id)[0]
+
+    def active_workspace_entries(self, project_id: str) -> list[dict]:
+        """Order current decisions and urgent work ahead of routine prompt context."""
+        return [{key: entry[key] for key in ("id", "value", "version")}
+                for entry in self.list_for_search("workspace", project_id)]
 
     def history(self, project_id: str, entry_id: str | None = None) -> list[dict]:
         """Return workspace text and lifecycle records for owner-authorized history views."""
@@ -641,7 +657,21 @@ class PrivateMemoryStore:
                 query += " AND id = ?"
                 parameters += (entry_id,)
             entries = [dict(row) for row in db.execute(query + " ORDER BY id", parameters)]
-            if not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
+            revisions = has_table(db, "workspace_revisions")
+            for entry in entries:
+                entry["value"] = redact_memory_value(entry["id"], entry["value"])
+                if revisions:
+                    prior = db.execute(
+                        """SELECT version, written_at, previous_value FROM workspace_revisions
+                           WHERE project_id = ? AND entry_id = ? AND previous_value IS NOT NULL
+                           ORDER BY sequence""", (project_id, entry["id"]),
+                    )
+                    entry["revisions"] = [
+                        {"version": row["version"], "written_at": row["written_at"],
+                         "value": redact_memory_value(entry["id"], row["previous_value"])}
+                        for row in prior
+                    ]
+            if not has_table(db, "decision_relations"):
                 return [{**entry, "relations": []} for entry in entries]
             for entry in entries:
                 entry["relations"] = [dict(row) for row in db.execute(
@@ -649,6 +679,8 @@ class PrivateMemoryStore:
                     "FROM decision_relations WHERE project_id = ? AND entry_id = ? ORDER BY created_at",
                     (project_id, entry["id"]),
                 )]
+                for relation in entry["relations"]:
+                    relation["entry_value"] = redact_memory_value(entry["id"], relation["entry_value"])
                 if entry["relations"]:
                     entry["value"] = entry["relations"][0]["entry_value"]
                 entry["decision_status"] = "inactive" if entry["relations"] else "active"
@@ -731,6 +763,11 @@ class PrivateMemoryStore:
         version = uuid4().hex
         with self._database(write=True) as db:
             scope = (layer, workspace_id, entry_id)
+            previous = None
+            if layer == "workspace" and expected_version is not None:
+                previous = db.execute(
+                    "SELECT version, value FROM entries WHERE layer = ? AND workspace_id = ? AND id = ?", scope,
+                ).fetchone()
             if expected_version is None:
                 result = db.execute(
                     "INSERT INTO entries VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
@@ -744,6 +781,8 @@ class PrivateMemoryStore:
                 )
             if result.rowcount != 1:
                 raise MemoryConflictError("Memory version mismatch. Read the entry in this scope before updating it.")
+            if layer == "workspace":
+                record_revision(db, workspace_id, entry_id, version, previous)
             if expected_version is None and layer == "workspace" and db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'"
             ).fetchone():
@@ -768,6 +807,7 @@ class PrivateMemoryStore:
                 (layer, workspace_id, entry_id),
             )
             if layer == "workspace" and result.rowcount == 1:
+                clear_revisions(db, workspace_id, entry_id)
                 if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'decision_relations' AND type = 'table'").fetchone():
                     db.execute(
                         "DELETE FROM decision_relations WHERE project_id = ? AND entry_id = ?",

@@ -6400,13 +6400,26 @@ class StateStore:
             except CheckpointEvidenceError:
                 continue
 
+    # Use the same current checkpoint for search and handover. Match the
+    # persisted shape of manual notices, including rows from older releases.
+    _MEMORY_ORDER = """
+        ORDER BY CASE WHEN task_id IS NULL
+            AND summary GLOB 'Manual leadership handover from *'
+            AND next_step = 'Continue project work with ' || director_provider || ' as DIRECTOR.'
+            AND decisions_json LIKE '["Handover reason: %'
+            AND completed_json = '[]' AND pending_json = '[]' AND test_evidence_json = '[]'
+            AND failed_attempts_json = '[]' AND open_issues_json = '[]'
+        THEN 1 ELSE 0 END, rowid DESC
+    """
+
     def list_memory_checkpoints(self, project_id: str, checkpoint_id: str | None = None) -> list[CheckpointRecord]:
         with closing(self._connect()) as conn:
-            query = "SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0"
+            query = ("SELECT * FROM checkpoints WHERE project_id = ? "
+                     "AND pending_publication = 0 AND publication_issue IS NULL")
             if checkpoint_id is not None:
                 rows = conn.execute(query + " AND checkpoint_id = ?", (project_id, checkpoint_id))
             else:
-                rows = conn.execute(query + " ORDER BY rowid DESC", (project_id,))
+                rows = conn.execute(query + self._MEMORY_ORDER, (project_id,))
             return [self._row_to_checkpoint(row) for row in rows]
 
     def operational_memory(self, project_id: str) -> dict[str, Any]:
@@ -6431,17 +6444,10 @@ class StateStore:
     def get_latest_checkpoint(self, project_id: str) -> CheckpointRecord | None:
         """Return project state, falling back to a manual handover notice if it is the only state."""
         with closing(self._connect()) as conn:
-            # Match the persisted shape of manual notices, including rows from older releases.
             row = conn.execute(
                 """SELECT * FROM checkpoints WHERE project_id = ? AND pending_publication = 0
                    AND publication_issue IS NULL
-                   ORDER BY CASE WHEN task_id IS NULL
-                       AND summary GLOB 'Manual leadership handover from *'
-                       AND next_step = 'Continue project work with ' || director_provider || ' as DIRECTOR.'
-                       AND decisions_json LIKE '["Handover reason: %'
-                       AND completed_json = '[]' AND pending_json = '[]' AND test_evidence_json = '[]'
-                       AND failed_attempts_json = '[]' AND open_issues_json = '[]'
-                   THEN 1 ELSE 0 END, rowid DESC LIMIT 1""",
+                   """ + self._MEMORY_ORDER + " LIMIT 1",
                 (project_id,),
             ).fetchone()
             return self._row_to_checkpoint(row) if row else None

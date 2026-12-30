@@ -1,0 +1,383 @@
+"""Offline MCP memory sync, lifecycle and retrieval contracts."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+from oksoko.adapters.fake import FakeAdapter
+from oksoko.adapters.registry import AdapterRegistry
+from oksoko.config import GlobalConfig, resolve_paths
+from oksoko.core import OksokoEngine
+from oksoko.mcp_server import OksokoMCPServer
+from oksoko.memory import MemoryConflictError, STATE_END, STATE_START
+from oksoko.memory_projection import MAX_ENTRY_BYTES, REFERENCE_PREFIX
+from oksoko.memory_sync import MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS
+from oksoko.models import WorkspaceType
+
+
+class MemorySyncTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.root / "project"
+        self.path.mkdir()
+        self.notes = self.path / "devam.md"
+        self.engine = OksokoEngine(
+            paths=resolve_paths(self.root / "home"),
+            registry=AdapterRegistry([FakeAdapter("first"), FakeAdapter("second")]),
+            config=GlobalConfig(allowed_providers=["first", "second"]),
+        )
+        self.project = self.engine.init_project(self.path)
+        self.server = self.client()
+
+    def client(self, **options):
+        if not options.get("multi_project"):
+            options.setdefault("bound_project_path", self.path)
+        server = OksokoMCPServer(self.engine, **options)
+        server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        return server
+
+    def call(self, server=None, *, name="oksoko_read_memory", denied=False, **args):
+        args.setdefault("project_path", str(self.path))
+        result = (server or self.server).handle_message({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": name, "arguments": args},
+        })
+        if denied:
+            self.assertTrue("error" in result or result["result"]["isError"], result)
+            return result
+        self.assertNotIn("error", result)
+        self.assertFalse(result["result"]["isError"], result)
+        return json.loads(result["result"]["content"][0]["text"])
+
+    def delta(self, previous, server=None, **args):
+        args.setdefault("context_retained", True)
+        return self.call(server, mode="delta", cursor=previous["cursor"], **args)
+
+    def save(self, key, value, **args):
+        return self.engine.set_memory("workspace", key, value, project_path=self.path, **args)
+
+    def delete(self, key):
+        self.engine.delete_memory("workspace", key, project_path=self.path, confirm=True)
+
+    def register(self, server, provider):
+        session = self.call(server, name="oksoko_register_session", provider=provider)
+        return {k: session[k] for k in ("session_id", "fencing_token")}
+
+    def test_legacy_read_shape_and_strict_opt_in_schema(self):
+        text = "Başlangıç.\n" + "z" * 11000 + " tail\n"
+        self.notes.write_text(text, encoding="utf-8")
+        expected = {"project_id": self.project.project_id, "devam_md": text,
+                    "sha256": hashlib.sha256(text.encode()).hexdigest()}
+        self.assertEqual(self.call(), expected)
+        self.assertEqual(self.call(mode="full"), expected)
+        for bad in ({"mode": "history"}, {"context_retained": True}, {"mode": "search"},
+                    {"mode": "search", "query": " "}, {"mode": "search", "query": "x" * 513},
+                    {"mode": "delta", "cursor": "y" * 129}, {"mode": "summary", "query": "text"},
+                    {"mode": "delta", "context_retained": 1}, {"mode": "summary", "include_personal": True},
+                    {"mode": "summary", "owner": "self"}, {"mode": "delta", "agent": "first"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.call(denied=True, **bad)["error"]["code"], -32602)
+
+    def test_returning_session_unchanged_and_incremental_replacement(self):
+        self.notes.write_text("Context for this project only", encoding="utf-8")
+        before = self.save("open:one", "Review release")
+        self.save("obsolete-private-label", "Discard private marker")
+        first = self.call(mode="summary")
+        self.assertRegex(first["cursor"], r"^[0-9a-f]{64}$")
+        self.assertNotIn("private", repr(self.server._memory_sync._projects))
+        old = next(item for item in first["items"] if item["source"].endswith("private-label"))
+        unchanged = self.delta(first)
+        self.assertEqual(unchanged["mode"], "unchanged")
+        self.assertLess(len(json.dumps(unchanged)), 240)
+        self.assertNotIn("Review release", str(unchanged))
+        self.save("open:one", "Review migration", expected_version=before["version"])
+        self.save("risk:two", "Do not rerun a charge")
+        self.delete("obsolete-private-label")
+        delta = self.delta(unchanged)
+        self.assertEqual(delta["mode"], "delta")
+        self.assertEqual([item["text"] for item in delta["added"]], ["Do not rerun a charge"])
+        self.assertEqual([item["text"] for item in delta["changed"]], ["Review migration"])
+        self.assertEqual(delta["deleted"], [old["key"]])
+        for obsolete in ("private-label", "private marker", "Review release", "Context for this project"):
+            self.assertNotIn(obsolete, str(delta))
+        self.assertEqual(self.delta(delta)["mode"], "unchanged")
+        self.assertTrue(self.delta(first)["reset"])
+
+    def test_new_director_same_connection_gets_current_summary(self):
+        client = self.client(read_only=False)
+        first = self.register(client, "first")
+        self.call(client, name="oksoko_checkpoint", summary="Current state", pending_items=["Run checks"],
+                  open_issues=["Production risk"], next_step="Verify first", **first)
+        initial = self.call(client, mode="summary")
+        self.assertEqual(self.delta(initial, client)["mode"], "unchanged")
+        self.call(client, name="oksoko_close_session", **first)
+        second = self.register(client, "second")
+        fresh = self.delta(initial, client)
+        self.assertEqual(fresh["mode"], "summary")
+        self.assertTrue(fresh["reset"])
+        for required in ("Current state", "Run checks", "Production risk", "Verify first"):
+            self.assertIn(required, str(fresh))
+        self.call(client, name="oksoko_checkpoint", summary="Updated", next_step="Done", **second)
+        change = self.delta(fresh, client)
+        old = {item["key"] for item in fresh["items"] if item["text"] in ("Run checks", "Production risk")}
+        self.assertEqual(set(change["deleted"]), old)
+        self.assertNotIn("Production risk", str(change))
+        self.assertEqual(self.engine.search_memory("Production risk", project_path=self.path), [])
+        self.assertEqual(len(self.engine.store.list_memory_checkpoints(self.project.project_id)), 2)
+        self.call(client, name="oksoko_close_session", **second)
+
+    def test_missing_version_context_compaction_expiration_and_reinitialization(self):
+        self.save("pin:target", "Keep this")
+        for flags in ({}, {"context_retained": False}, {"context_retained": True, "context_compacted": True},
+                      {"context_retained": True, "cursor": "invalid"}, {"context_retained": True, "cursor": ""},
+                      {"context_retained": True, "include_stale": True}):
+            summary = self.call(mode="summary")
+            self.assertEqual(self.call(mode="delta", **flags, **(
+                {} if "cursor" in flags else {"cursor": summary["cursor"]}
+            ))["mode"], "summary")
+        self.assertTrue(self.call(mode="delta", context_retained=True)["reset"])
+        summary = self.call(mode="summary")
+        self.assertTrue(self.delta(summary, self.client())["reset"])
+        self.server.serve_stdio(io.BytesIO(), io.BytesIO())
+        self.assertTrue(self.delta(summary)["reset"])
+        summary = self.call(mode="summary")
+        self.server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        self.assertTrue(self.delta(summary)["reset"])
+        summary = self.call(mode="summary")
+        self.server._memory_sync._projects[self.project.project_id].seen -= TTL_SECONDS + 1
+        refreshed = self.delta(summary)
+        self.assertTrue(refreshed["reset"])
+        self.assertIn("Keep this", str(refreshed))
+
+    def test_scope_isolation_worker_controls_and_revoked_project(self):
+        client = self.client(multi_project=True)
+        self.save("private", "alpha only")
+        self.engine.set_memory("personal", "global", "personal only")
+        self.notes.write_text("Alpha human notes", encoding="utf-8")
+        summary = self.call(client, mode="summary")
+        self.assertNotIn("personal only", str(summary))
+        self.assertFalse(self.call(mode="search", query="personal")["results"])
+        self.assertNotIn("alpha only", str(self.call(self.client(external_worker="first"), mode="summary")))
+        other = self.root / "other"
+        other.mkdir()
+        self.engine.init_project(other, workspace_type=WorkspaceType.RESEARCH)
+        (other / "devam.md").write_text("wrong type", encoding="utf-8")
+        self.engine.set_memory("workspace", "private", "beta only", project_path=other)
+        self.call(mode="summary", project_path=str(other), denied=True)
+        switched = self.delta(summary, client, project_path=str(other))
+        self.assertEqual(switched["mode"], "summary")
+        self.assertIn("beta only", str(switched))
+        for phrase in ("alpha only", "wrong type", "Alpha human notes", "personal only"):
+            self.assertNotIn(phrase, str(switched))
+        with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": "worker"}):
+            self.call(client, mode="summary", denied=True)
+            self.call(client, mode="delta", cursor=summary["cursor"], context_retained=True, denied=True)
+        self.engine.forget_project(self.path, confirm=True)
+        response = self.call(client, mode="delta", cursor=summary["cursor"], context_retained=True, denied=True)
+        self.assertNotIn("alpha only", str(response))
+
+    def test_owner_and_permission_change_invalidate_the_cursor(self):
+        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        self.save("private", "local owner only")
+        previous = self.call(server, mode="summary")
+        self.assertNotIn("local owner only", str(previous))
+        server._external_owner_fingerprint = "b" * 64
+        new = self.delta(previous, server)
+        self.assertTrue(new["reset"])
+        self.engine.update_project_config(self.path, allowed_providers=["second"])
+        self.assertTrue(self.delta(new, server)["reset"])
+
+    def test_revoked_live_director_cannot_continue_with_a_cached_cursor(self):
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        self.save("decision:access", "hidden after revocation")
+        initial = self.call(server, mode="summary")
+        self.assertIn("hidden after revocation", str(initial))
+        self.engine.update_project_config(self.path, allowed_providers=["second"])
+        for options in ({"mode": "delta", "cursor": initial["cursor"], "context_retained": True},
+                        {"mode": "summary"}, {"mode": "search", "query": "hidden"}):
+            self.assertNotIn("hidden after revocation", str(self.call(server, denied=True, **options)))
+        self.call(server, name="oksoko_close_session", **session)
+
+    def test_large_single_line_edits_are_small_and_exact_after_redaction(self):
+        original = "ş🚦" * 2750 + "a" * 5500
+        self.assertEqual(len(original), 11000)
+        self.notes.write_text(original, encoding="utf-8")
+        previous = self.call(mode="summary")
+        self.assertTrue(previous["truncated"])
+        for offset, count, inserted in ((5500, 1, "marker"), (3, 0, "Y"), (10996, 4, ""), (0, 1, "")):
+            updated = original[:offset] + inserted + original[offset + count:]
+            self.notes.write_text(updated, encoding="utf-8")
+            delta = self.delta(previous)
+            item, = delta["changed"]
+            edit = item["edit"]
+            self.assertLessEqual(len(edit["insert"]), 128 + len(inserted))
+            start = edit["start"]
+            self.assertEqual(original[:start] + edit["insert"] + original[start + edit["delete"]:], updated)
+            self.assertLess(len(json.dumps(delta, ensure_ascii=False)), 1400)
+            original, previous = updated, delta
+        note = self.save("owner-line", "b" * 11000)
+        snapshot = self.call(mode="summary")
+        self.save("owner-line", "b" * 5450 + " highlight " + "b" * 5550, expected_version=note["version"])
+        self.assertIn("highlight", self.delta(snapshot)["changed"][0]["edit"]["insert"])
+
+    def test_history_and_inactive_versions_never_replay_in_sync_or_search(self):
+        entry = self.save("decision:periwinkle", "old-lilac")
+        current = self.save(entry["id"], "blueberry", expected_version=entry["version"])
+        with self.assertRaises(MemoryConflictError):
+            self.save(entry["id"], "lost update", expected_version=entry["version"])
+        history, = self.engine.decision_history(project_path=self.path)
+        self.assertEqual([row["value"] for row in history["revisions"]], ["old-lilac"])
+        first = self.call(mode="summary")
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        ref = REFERENCE_PREFIX + f"workspace:{entry['id']} (version {current['version'][:12]})"
+        self.call(server, name="oksoko_checkpoint", summary="Current", next_step="Continue", decisions=[ref], **session)
+        self.call(server, name="oksoko_close_session", **session)
+        self.assertIn("periwinkle", str(self.call()))
+        self.notes.write_text(f"human\n{STATE_START}\nlegacyblue\n{STATE_END}\n", encoding="utf-8")
+        before = self.call(mode="summary")
+        self.engine.reject_memory_decision(entry["id"], "withdrawn", project_path=self.path,
+                                           expected_version=current["version"])
+        change = self.delta(before)
+        self.assertIn(first["items"][0]["key"], change["deleted"])
+        for term in ("periwinkle", "legacyblue", "blueberry", "old-lilac"):
+            self.assertEqual(self.engine.search_memory(term, project_path=self.path), [])
+            self.assertEqual(self.call(mode="search", query=term, include_stale=True)["results"], [])
+            for data in (change, self.call(), self.call(mode="summary", include_stale=True)):
+                self.assertNotIn(term, str(data))
+        self.assertIn("old-lilac", str(self.engine.decision_history(project_path=self.path)))
+        self.delete(entry["id"])
+        self.assertEqual(self.engine.decision_history(project_path=self.path), [])
+        with closing(sqlite3.connect(self.engine._private_memory.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM workspace_revisions").fetchone()[0], 0)
+        self.save(entry["id"], "recreated")
+        self.assertNotIn("old-lilac", str(self.engine.decision_history(project_path=self.path)))
+        self.assertNotIn("periwinkle", str(self.call()))  # an old version link cannot bind to a new ID
+
+    def test_conflict_review_and_supersession_remove_only_the_revoked_source(self):
+        old = self.save("decision-policy", "purple choice")
+        new = self.save("decision_policy", "orange choice")
+        initial = self.call(mode="summary")
+        self.assertIn("purple choice", str(initial))
+        self.assertIn("orange choice", str(initial))
+        conflict, = self.engine.list_memory_conflicts(project_path=self.path)
+        self.engine.resolve_memory_conflict(conflict["conflict_id"], "keep_right", project_path=self.path)
+        change = self.delta(initial)
+        self.assertEqual(len(change["deleted"]), 1)
+        self.assertNotIn("purple", str(change))
+        self.assertEqual(self.engine.search_memory("purple", project_path=self.path), [])
+        latest = self.save("decision:recent", "green choice")
+        self.engine.supersede_memory_decision(new["id"], latest["id"], "replacement", project_path=self.path,
+                                              expected_old_version=new["version"],
+                                              expected_new_version=latest["version"])
+        after = self.delta(change)
+        self.assertEqual(len(after["deleted"]), 1)
+        self.assertIn("green choice", str(after))
+        self.assertNotIn("orange", str(after))
+        self.assertNotIn(old["id"], str(after))
+        self.assertEqual(len(self.engine.decision_history(project_path=self.path)), 3)
+
+    def test_stale_opt_in_and_priority_under_pressure(self):
+        with patch("oksoko.memory_projection.utc_now_iso", return_value="2001-01-01T00:00:00Z"):
+            self.save("old", "antique")
+            self.save("pin:safety", "pinned warning")
+        self.assertNotIn("antique", str(self.call(mode="summary")))
+        self.assertIn("antique", str(self.call(mode="summary", include_stale=True)))
+        self.assertTrue(self.call(mode="search", query="antique", include_stale=True)["results"])
+        self.save("decision:latest", "approved target")
+        self.save("risk:charge", "double charge")
+        self.save("open:tests", "run checks")
+        for i in range(MAX_ITEMS + 3):
+            self.save(f"routine-{i}", f"routine item {i}")
+        self.notes.write_text("x" * 10000 + "\n[PIN] human priority\nRisk: human risk\n", encoding="utf-8")
+        summary = self.call(mode="summary")
+        self.assertTrue(summary["truncated"])
+        self.assertGreater(summary["omitted"], 0)
+        for text in ("approved target", "run checks", "double charge", "pinned warning", "human priority", "human risk"):
+            self.assertIn(text, str(summary))
+        self.assertEqual(self.delta(summary)["mode"], "unchanged")
+        self.assertEqual(self.engine.get_memory("workspace", "old", project_path=self.path)["value"], "antique")
+
+    def test_bilingual_search_exact_ids_filenames_redaction_and_fts_parity(self):
+        self.save("ops", "Kimlik doğrulama hatası. Veritabanı yedekleme. See setup.py")
+        self.save("misc", "Authentication failure. Set up setup py")
+        self.save("release-2026", "Production deployment requires approval")
+        self.save("password", "privatepasswordmarker")
+        self.save("key", "API_KEY=privatecredentialmarker")
+        queries = {"login error": {"ops", "misc"}, "giriş sorunu": {"ops", "misc"},
+                   "database backup": {"ops"}, "yayına alma": {"release-2026"},
+                   "release-2026": {"release-2026"}, "setup.py": {"ops"},
+                   "privatepasswordmarker": set(), "privatecredentialmarker": set()}
+        with patch("socket.socket.connect", side_effect=AssertionError("network access")):
+            for query, ids in queries.items():
+                with self.subTest(query=query):
+                    results = self.call(mode="search", query=query)["results"]
+                    self.assertEqual({item["entry_id"] for item in results}, ids)
+                    self.assertEqual(results, self.engine.search_memory(query, project_path=self.path))
+                    with patch("oksoko.memory_layers._fts_matches",
+                               side_effect=sqlite3.OperationalError("no such module: fts5")):
+                        self.assertEqual(results, self.call(mode="search", query=query)["results"])
+        self.assertNotIn("privatepasswordmarker", str(self.call(mode="summary")))
+        self.assertNotIn("privatecredentialmarker", str(self.call(mode="summary")))
+
+    def test_legacy_delete_purges_revisions_even_if_an_older_writer_reuses_the_id(self):
+        note = self.save("item", "never restore this prior value")
+        self.save("item", "second value", expected_version=note["version"])
+        with self.engine._private_memory._database(write=True) as db:
+            db.execute("DELETE FROM entries WHERE workspace_id = ?", (self.project.project_id,))
+            db.execute("INSERT INTO entries VALUES ('workspace', ?, 'item', 'new', 'new-version')",
+                       (self.project.project_id,))
+        entry, = self.engine.decision_history(project_path=self.path)
+        self.assertEqual(entry["revisions"], [])
+        self.assertEqual(entry["value"], "new")
+
+    def test_each_priority_group_survives_an_overflowing_scan(self):
+        self.save("pin:safety", "required pin")
+        self.save("risk:charge", "required risk")
+        self.save("open:tests", "required work")
+        with self.engine._private_memory._database(write=True) as db:
+            db.executemany("INSERT INTO entries VALUES ('workspace', ?, ?, ?, ?)",
+                           [(self.project.project_id, f"decision:{i}", f"policy {i}", str(i))
+                            for i in range(140)])
+        summary = self.call(mode="summary")
+        self.assertTrue(summary["source_limit"])
+        for text in ("required pin", "required risk", "required work", "policy 139"):
+            self.assertIn(text, str(summary))
+
+    def test_checkpoint_limits_do_not_shorten_the_legacy_read(self):
+        client = self.client(read_only=False)
+        session = self.register(client, "first")
+        self.call(client, name="oksoko_checkpoint", summary="Progress", next_step="Continue",
+                  completed_items=["x" * 4096] * 10 + ["final marker"], **session)
+        limited = self.call(client, mode="summary")
+        self.assertTrue(limited["source_limit"])
+        self.assertNotIn("cursor", limited)
+        self.assertIn("final marker", self.call(client)["devam_md"])
+        self.call(client, name="oksoko_close_session", **session)
+
+    def test_source_limits_and_lru_eviction_require_fresh_context(self):
+        server = self.client(multi_project=True)
+        base = self.call(server, mode="summary")
+        for i in range(MAX_PROJECTS):
+            other = self.root / f"other-{i}"
+            other.mkdir()
+            self.engine.init_project(other)
+            self.call(server, mode="summary", project_path=str(other))
+        self.assertEqual(len(server._memory_sync._projects), MAX_PROJECTS)
+        self.assertTrue(self.delta(base, server)["reset"])
+        self.save("over", "z" * (MAX_ENTRY_BYTES + 1))
+        limited = self.call(mode="summary")
+        self.assertTrue(limited["source_limit"])
+        self.assertTrue(limited["truncated"])
+        self.assertNotIn("cursor", limited)
+        self.assertNotIn("zzzz", str(limited))
