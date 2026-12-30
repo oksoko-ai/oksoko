@@ -12,7 +12,13 @@
 
 [English](../../README.md) | **Türkçe**
 
-Claude Code ile çalışırken Codex’ten ikinci bir görüş almak mı istiyorsunuz? Oksoko, aynı projeyi izin verdiğiniz başka bir ajana inceletmenizi sağlar. Ajan değiştirdiğinizde yeni ajan kaydedilen kontrol noktasından kararları, kanıtları ve kalan işi görebilir. Devam etmeden önce kaydı gözden geçirin. Devir, eldeki bağlama, izinlere ve kotaya bağlıdır.
+**Çok zihin. Tek irade.**
+
+Oksoko, onayladığınız yapay zekâ ajanları arasında iş bölümü yapar ve her işin kaydını tutar.
+
+“README’deki kurulum adımlarını kontrol et. Eksik bir önkoşul varsa ilgili satırı göster. Dosyaları değiştirme.” Kota biterse izinli ve uygun başka bir ajan güvenli bir adımdan devam edebilir. Sonuçtaki satırı dosyayla karşılaştırın. Örneğin rapor, çevrimdışı demo için Git gerektiğini ve bu bilginin nerede eksik olduğunu gösterebilir.
+
+**Başlamak için** aşağıdaki bağlantıyı asistanınıza verin veya [normal kurucuyu açın](#paneli-terminal-açmadan-kullanın).
 
 ## Asistanla kurulum
 
@@ -25,17 +31,15 @@ https://github.com/oksoko-ai/oksoko
 Bunu benim için kur.
 ```
 
-İstediğiniz amaçların birleşimini seçin:
+## İlk göreviniz
 
-- **Claude Code, Codex veya Antigravity içinde.** [Oksoko Skill’ini](../../skills/oksoko/SKILL.md) hedef istemciye ekleyin. Durum sorgusu, inceleme, yalıtılmış değişiklik ve kurtarma adımlarında asistana yol gösterir.
-- **Web Paneli.** Kurulu sistemi açın veya platform başlatıcısını kullanın. Kurulumda amaçları seçin, yerel keşfi inceleyin ve gerçek iş için hazır bir ajanı bağlayın.
-- **İsteğe bağlı Telegram.** Panel açıldıktan sonra özel eşleştirme için **Ayarlar → Telegram** bölümünü kullanın.
-
-Rehberli seçenek için “[AI_INSTALL.md](../../AI_INSTALL.md) dosyasını oku, sistemimi değişiklik yapmadan incele, kurulum yerini, kalıcı dosyaları ve otomatik başlayacak hizmetleri göster.” deyin. Yerel planı bir kez onaylayın. Kişisel girişi kendiniz yapın. Ek yazılım, hesap işlemleri, abonelik beyanı, ücret, MCP ayarı, proje aktarımı ve ilk gerçek görev için ayrı karar verin.
+- **Hesapsız deneyin.** Panelde çevrimdışı demoyu seçin. Git gerekir. Gerçek projenize dokunulmaz.
+- **Gerçek iş verin.** Claude Code, Codex, Antigravity veya paneli seçin. İş yapacak hesabı ayrıca onaylayın. Tek uygun hesap yeterlidir. [Skill](../../skills/oksoko/SKILL.md) ile yerel komutları kullanabilir, projeleri yalnızca izleyebilir veya görev gönderip sonuç almak için ayrıca izin verebilirsiniz. İzinli projenizi seçip yukarıdaki salt okunur isteği onaylayın.
+- **Daha sonra devam edin.** Aynı hesap sahibi ve projeyle dönün. “Önceki işimin sonucunu getir” deyin veya panelde aynı işi açın. İsteği yeniden göndermeyin. [İlk görev ve sonuç takibi](docs/USAGE.md#ilk-görev-ve-sonuç-takibi)
 
 ## Önkoşullar, Resmî Sürümler ve Platformlar
 
-- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. v0.8.9 ile yeni kurulum ve projeler varsayılan olarak `SMART_ROUTING` kullanır (mevcut açık politikalar korunur), doğrudan CLI ve TEAM çalıştırmaları doğrulanmış geçmiş kuralını paylaşır ve yerel MCP `oksoko_read_memory` özet, fark ve arama kiplerini destekler ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
+- **Resmî sürümler:** İncelenmiş sürüm arşivini [GitHub Releases](https://github.com/oksoko-ai/oksoko/releases) sayfasından indirin. [v0.8.10 notları](CHANGELOG.md#0810) ([Değişiklik günlüğü](CHANGELOG.md) · [Yol haritası](ROADMAP.md#kalan-geliştirme-işleri) · [Bilinen sınırlamalar](KNOWN_LIMITATIONS.md)).
 - **Python 3.11 veya üzeri:** Kurulum ve çalıştırma için gereklidir. Çekirdeğin dış çalışma zamanı bağımlılığı yoktur.
 - **Git:** Temel kurulum ve Git kullanmayan sohbet/araştırma alanları için isteğe bağlıdır; çevrimdışı demo (`oksoko try`), doğrulanmış kaynak güncellemeleri ve Git çalışma kopyası yalıtımı ile teslimat geri yükleme kullanan `development` alanları için gereklidir.
 - **Sağlayıcı CLI’ları ve hesapları:** Çevrimdışı simüle edilmiş demo için gerekmez. Yalnızca gerçek sağlayıcı görevleri için gereklidir (Claude Code, OpenAI Codex, Antigravity `agy` veya isteğe bağlı bağdaştırıcılar; bkz. [Yerleşik bağdaştırıcılar ve yetenekleri](docs/ADAPTERS.md)).
@@ -92,8 +96,11 @@ cd /path/to/your/project
 oksoko init --allow codex
 oksoko agents inspect codex --json
 oksoko route explain --mode solo --scope read_only --json
-oksoko run --mode solo --scope read_only --agent codex "Review the retry logic in src/"
+oksoko run --mode solo --scope read_only --agent codex --idempotency-key readme-review-01 "Review README.md for missing prerequisites and quote the relevant line."
+oksoko task-status readme-review-01
 ```
+
+Her yeni görev için yeni bir anahtar kullanın. Kesintiden sonra aynı projede ilk anahtarı sorgulayın ve kayıtlı yanıtı README.md ile karşılaştırın.
 
 Mevcut bir projede değişiklik yapmadan önce izin listesini gözden geçirip koruyun. Yönetici değiştirmek için önce `oksoko handover --plan` ile seçeneklere bakın. Onayla uygun ve projede izinli bir profile `oksoko handover --to PROFILE` ile devredin. Onaylı proje çapında `oksoko resume` öncesinde `oksoko status` çıktısını ve kayıtlı kontrol noktasını inceleyin. [Kuyruk yönetimi](docs/USAGE.md#4-izleme-devir-ve-kuyruk-yönetimi)
 

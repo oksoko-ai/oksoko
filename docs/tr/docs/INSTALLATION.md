@@ -15,7 +15,7 @@
 | **macOS** (Intel) | `x86_64` | Platform davranışı test düzeneklerinde benzetimle sınandı. Gerçek cihazda doğrulama bekleniyor. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (veya açıkça belirtilen `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Windows üzerinde çalışan CI testleri kullanıcıya özel kurma/kaldırmayı (`-InstallDir` ve Görev Zamanlayıcı hizmetleri dahil), sarmalayıcıyı, yapılandırmayı, durum sahipliğini ve ACL’leri, yönetilen süreç gözetimini, çökme sonrası kurtarmayı, WAL yardımcı dosyalarını, panel/iş/bellek/Telegram işlevlerini ve Git teslimatını kapsar. Fiziksel Windows cihazındaki uçtan uca deneme ertelendi. | Yapılandırma için `%APPDATA%\oksoko\config`, veri ve durum için `%LOCALAPPDATA%\oksoko` veya `OKSOKO_HOME` / Görev Zamanlayıcı |
 
-Oksoko v0.8.9, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v089), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
+Oksoko v0.8.10, SQLite şema 9 kullanır. Güncel doğrulama durumu için [bilinen sınırlamalara](../KNOWN_LIMITATIONS.md#platform-ve-doğrulama-durumu-v0810), önceki test sonuçları için [External Director pilotuna](design/EXTERNAL_DIRECTOR.md#linux-pilotunun-sonuçları) bakın.
 
 Aynı adımları izleyen iki dilli kurulum süreci için [yapay zekâ destekli kurulum kılavuzuna](../../../AI_INSTALL.md#türkçe) bakın.
 
@@ -43,12 +43,24 @@ Kurulum sırasında diğer sağlayıcıları inceleyebilir, Oksoko’nun CLI’�
 
 ## İstemci entegrasyonları ve adlandırılmış profiller
 
-**Ayarlar → Entegrasyonlar**, panel kullanıcısının varsayılan istemci konumlarında yapılacak değişiklikleri önizler.
+Üç kararı ayrı alın. Kullanıcı nerede çalışacak? Bulunan hesaplardan hangileri iş yapacak? Bu istemci hangi yetkileri kullanacak? Mevcut seçenekleri kendiliğinden sunun, yalnızca onaylananları açın. Giriş, Ayarlar ve yeniden başlatma sonrasında seçimleri koruyun. Tek uygun hesap yeterlidir. Başka uygulamaların kayıtlarını, engelli profilleri ve daha geniş yetkili eski bağlantıları açık onay olmadan değiştirmeyin.
+
+- **Yalnız Skill** (`skill_only`) mevcut MCP ayarlarına dokunmaz. Yeni oturumda Skill’in yüklendiğini doğrulayın ve yerel CLI üzerinden `oksoko --json setup check` çalıştırın.
+- **Projeleri izle** (`multi_project_readonly`) yalnızca bilgi verir. **Görev gönder ve sonuç al** (`multi_project_workflows`) ayrıca onay gerektirir. İkisi de dosya yazma izni vermez. Yönetilen işçilere denetim araçlarını açmayın.
+- Çok projeli bağlantı proje kaydından önce kurulabilir. Mevcut tek proje bağlantısı uygunsa koruyun. Projeye özel işlemlerde izinli ve kayıtlı projeyi açıkça seçin. Yeni oturumda Skill’i, canlı MCP bağlantısını ve araç listesini doğrulayın. Çok projeli MCP’de önce `oksoko_projects`, ardından seçilen kanonik `project_path` ile `oksoko_status` çağırın. Yalnızca iş akışlarında `oksoko_work_submit` ve `oksoko_work_status` bekleyin. Yapılandırma denetimi, uzaktan kontrol veya panel sınaması tek başına istemcide keşfi doğrulamaz (`client_session_verified: false`).
+
+Tek bir sonraki adımı gösterin. Çevrimdışı kalana demoyu önerin. Hazır hesap yoksa giriş veya seçilen profili doğrulama adımına dönün. Hesap hazır ama proje yoksa hedef klasörü kaydetmeyi önerin. İş akışlarında izinli panelin veya `oksoko work serve` çalıştırıcısının etkin olduğunu denetleyin. CLI veya iş akışı izni varsa “README.md dosyasındaki ilk başlığı aktar” şeklinde salt okunur bir görev önerin. Onayla bir kez gönderin, başlığı kontrol edip yanıtı aynı sohbete getirin. Kesintiden sonra aynı sahip ve projeyle aynı işi bulun. Sonucu gösterdikten sonra alındı onayı verin.
+
+Kurulumda **İlk salt okunur görevi çalıştır** panelden gönderir. **İstemci için ilk görevi kopyala** yalnızca taslağı kopyalar. Seçili istemcide inceleyip bir kez gönderin. Yalnızca izleme yetkisiyle iş gönderilmez.
+
+Ayarlarda veya CLI’da seçilen profili ve erişimi önizleyin. Maskelenmiş değişiklikleri onaylayın, yedek kimliğini saklayın ve geri almadan önce önizlemeyi kontrol edin.
+
+**Ayarlar → Entegrasyonlar**, varsayılan ve açıkça kayıtlı istemci profillerinde yapılacak değişiklikleri önizler.
 
 | İstemci | Skill dizini | MCP yapılandırması |
 |---|---|---|
 | Claude Code | `~/.claude/skills/oksoko/` | `~/.claude.json` |
-| Codex | `~/.codex/skills/oksoko/` (panel ve CLI), `~/.agents/skills/oksoko/` (CLI bu yolu da yönetir) | `~/.codex/config.toml` |
+| Codex | `~/.codex/skills/oksoko/` (panel ve CLI), `~/.agents/skills/oksoko/` | `~/.codex/config.toml` |
 | Antigravity | `~/.gemini/config/skills/oksoko/` | `~/.gemini/config/mcp_config.json` |
 
 Codex 0.179.0, Skill’i panelin kullandığı konumda buldu. Adlandırılmış bir istemci profili için profilin kullandığı gerçek yapılandırma ve Skill dizinlerini belirleyin.
@@ -176,11 +188,11 @@ Kurulum veya yükseltme sırasında varsayılan ve kayıtlı profillerin Skill v
 
 ```bash
 oksoko integrate --audit
-oksoko integrate --apply
-oksoko integrate --apply --confirm
+oksoko integrate --apply --profiles codex --mode multi_project_readonly
+oksoko integrate --apply --profiles codex --mode multi_project_readonly --confirm
 ```
 
-İstemci seçmek için `--profiles`, `skill_only`, `multi_project_readonly` veya `multi_project_workflows` kipini seçmek için `--mode` kullanın. Varsayılan ayarlar bulunan tüm profilleri seçer ve sahibine bağlı iş akışı kipini açar. Seçilen bir dosya engellenirse varsayılan uygulama işleminin tamamı durur (fail-closed). Uygun profillerle devam etmek için `oksoko integrate --apply --skip-blocked` ile önizleyip `oksoko integrate --apply --skip-blocked --confirm` ile onaylayın. Skill veya MCP dosyası engellenen bir profilin tüm güncellemeleri atlanır. Engellenen bir `owner_key` hiçbir zaman atlanmaz. Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyebilir ve `oksoko integrate --rollback <id> --confirm` ile onaylayabilirsiniz. Değişiklikleri uyguladıktan sonra istemciyi yeniden bağlayın ve araçları bulduğunu doğrulayın.
+İstemci seçmek için `--profiles`, `skill_only`, `multi_project_readonly` veya `multi_project_workflows` kipini seçmek için `--mode` kullanın. Varsayılan ayarlar bulunan tüm profilleri seçer ve sahibine bağlı iş akışı kipini açar. Seçilen bir dosya engellenirse varsayılan uygulama işleminin tamamı durur (fail-closed). Uygun profillerle devam etmek için `oksoko integrate --apply --profiles claude codex --mode multi_project_readonly --skip-blocked` ile önizleyip `oksoko integrate --apply --profiles claude codex --mode multi_project_readonly --skip-blocked --confirm` ile onaylayın. Skill veya MCP dosyası engellenen bir profilin tüm güncellemeleri atlanır. Engellenen bir `owner_key` hiçbir zaman atlanmaz. Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyebilir ve `oksoko integrate --rollback <id> --confirm` ile onaylayabilirsiniz. Değişiklikleri uyguladıktan sonra istemciyi yeniden bağlayın ve araçları bulduğunu doğrulayın.
 
 <a name="v075-sürümünden-yükseltme"></a>
 <a name="v03x-sürümünden-yükseltme-ve-geri-alma"></a>
@@ -190,17 +202,17 @@ oksoko integrate --apply --confirm
 
 ## Yükseltme ve geri alma (şema geçişleri)
 
-| Başlangıç sürümü | Ana SQLite şeması | v0.8.9’da ilk yazılabilir açılış |
+| Başlangıç sürümü | Ana SQLite şeması | v0.8.10’da ilk yazılabilir açılış |
 |---|---|---|
 | v0.1.0 | şema 1 | Şema 9’a geçer |
 | v0.2.0 ve v0.3.0 | şema 2 | Şema 9’a geçer |
 | v0.3.1 | şema 5 | Şema 9’a geçer |
 | v0.7.5 | şema 7 | Şema 9’a geçer |
 | v0.7.6 | şema 8 | Şema 9’a geçer |
-| v0.7.7–v0.8.9 | şema 9 | Şema 9’u korur |
+| v0.7.7–v0.8.10 | şema 9 | Şema 9’u korur |
 
 1. **Yedekleyin.** Etkin işlerin bitmesini bekleyin. Paneli, botu, kuyruk çalıştırıcılarını ve MCP ile ACP oturumlarını durdurun. Eski sürümde `oksoko paths` ile yapılandırma, veri ve durum köklerini bulun. Önceki kaynağın veya paketin tam sürümünü saklayın. Panel geçmişi, özel bellek ve saklanan teslimatlar dahil bu dizinleri yedekleyin. Tutarlı SQLite yedekleri alın. SQLite yedekleme API’sini kullanabilir veya Oksoko dururken her veritabanını yardımcı dosyalarıyla birlikte kopyalayabilirsiniz.
-2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.9` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
+2. **Kurun ve doğrulayın.** İncelenmiş ayrı bir çalışma dizininden veya paketten kurun. `oksoko --version` çıktısının `0.8.10` olduğunu doğrulayın. İlk yazılabilir açılıştan sonra veritabanı bütünlüğünü, proje ve görev sayılarını, yakın geçmişi ve saklanan teslimatları kontrol edin. Hizmetleri yeniden başlattıktan sonra çalışmaya dönmeden önce düzgün çalıştıklarını doğrulayın.
 3. **Geri alın.** Yeni sürümün süreçlerini durdurun ve sonradan inceleyebilmek için durumunu ayrı saklayın. Özgün kök dizinleri ve sahiplik işaretlerini yerinde tutarak yükseltme öncesi eşleşen yedeği özgün konumlara geri yükleyin. Önceki sürümün aynısını yeniden kurup sürümü, proje durumunu ve görev geçmişini doğrulayın. Eski sürümler daha yeni bir şemayı reddedebilir. Bu yüzden yalnızca sarmalayıcıyı geri yüklemek şema geçişini geri almaz.
 
 ## Kaldırma

@@ -40,7 +40,7 @@ Providers use different usage models (`QuotaModelType`: `subscription`, `short_w
 
 Clean factory default for new installations and new projects is `SMART_ROUTING` (existing installations and projects keep their explicit policy). Use `oksoko config --global-routing-policy POLICY` to set the default for new projects, `oksoko config --routing-policy POLICY` for the current project, and `oksoko config --show` to inspect both `global_routing_policy` and `project_routing_policy`.
 
-Under `SMART_ROUTING`, direct CLI and TEAM runs use the same verified-history rule as `AUTO` for compatible models and efforts per role, while explicit flags and saved project preferences take precedence. When fewer than 3 comparable verified outcomes exist in the last 60 days, routing falls back to quota-based selection (`MAX_QUOTA`) and defaults. Planned and reported selections remain distinct.
+Under `SMART_ROUTING`, direct CLI and TEAM runs use the same verified-history rule as `AUTO` for compatible models and efforts per role, while explicit flags and saved project preferences take precedence. When fewer than 3 comparable verified outcomes exist in the last 60 days, routing falls back to quota ranking and supported difficulty-based effort. Planned and reported selections remain distinct.
 
 Under `MAX_QUOTA` (or as the quota fallback):
 1. Filter agents to those that are:

@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.10]
+
+- Separate client setup, account selection and access. Check the selected client in a fresh session. Follow a shared job by ID and retrieve missed results before acknowledging delivery.
+- Classify English and Turkish requests locally. Use scope and data risk for effort recommendations. Eligible independent reviews and bound checks can inform later routing. Keep recommendations, adapter inputs and provider reports distinct.
+- Distinguish incomplete answers and test claims from verified delivery. Recognize Laravel, PHPUnit and Composer test records only with execution evidence. Patch comparison checks remain disabled.
+- Add opt-in `auto` memory reads for small notes and retained summaries. Legacy reads still default to `full`.
+
 ## [0.8.9]
 
 - Make `SMART_ROUTING` the clean factory default for new installations and new projects while preserving existing explicit routing policies. Add `oksoko config --global-routing-policy POLICY` for new-project defaults, keep `--routing-policy POLICY` for the current project, and show both `global_routing_policy` and `project_routing_policy` in `oksoko config --show`.

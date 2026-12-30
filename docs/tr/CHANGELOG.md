@@ -4,6 +4,13 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.10]
+
+- İstemci kurulumunu, hesap seçimini ve yetkiyi ayırın. Seçilen istemciyi yeni oturumda sınayın. Paylaşılan işi kimliğiyle izleyin ve alındı onayından önce bekleyen sonuçları getirin.
+- Türkçe ve İngilizce istekler yerel olarak sınıflandırılır. Kapsam ve veri riski efor önerisini etkiler. Uygun bağımsız incelemeler ve teslimata bağlı kontroller sonraki seçime katkı sağlayabilir. Öneri, adaptöre iletilen değer ve sağlayıcı bildirimi ayrı tutulur.
+- Eksik yanıtlar ve test beyanları doğrulanmış teslimattan ayrılır. Laravel, PHPUnit ve Composer test kayıtları için yürütme kanıtı gerekir. Yama karşılaştırmasında kabul denetimleri kapalı kalır.
+- Küçük notlar ve korunan özetler için isteğe bağlı `auto` bellek okuması eklendi. Eski istemcilerde varsayılan kip `full` olarak kaldı.
+
 ## [0.8.9]
 
 - Yeni kurulumlar ve yeni projeler için `SMART_ROUTING` temiz fabrika varsayılanı yapıldı; mevcut açık yönlendirme politikaları korunur. Yeni projelerin varsayılanı için `oksoko config --global-routing-policy POLICY` eklendi, `--routing-policy POLICY` geçerli projeyi güncellemeyi sürdürür ve `oksoko config --show` çıktısı `global_routing_policy` ile `project_routing_policy` alanlarını gösterir.

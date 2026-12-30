@@ -39,7 +39,7 @@ Sağlayıcıların kullanım modelleri farklıdır (`QuotaModelType`: `subscript
 
 Yeni kurulumlar ve yeni projeler için temiz fabrika varsayılanı `SMART_ROUTING`’tir (mevcut kurulumlar ve projeler açık politikalarını korur). Yeni projelerin varsayılanı için `oksoko config --global-routing-policy POLICY`, geçerli proje için `oksoko config --routing-policy POLICY` ve her ikisini (`global_routing_policy` ile `project_routing_policy`) görmek için `oksoko config --show` kullanın.
 
-`SMART_ROUTING` altında doğrudan CLI ve TEAM çalıştırmaları, rol başına uyumlu model ve eforlar için `AUTO` ile aynı doğrulanmış geçmiş kuralını kullanır; açık seçenekler ve kayıtlı proje tercihleri önceliklidir. Son 60 günde 3'ten az karşılaştırılabilir doğrulanmış sonuç varsa yönlendirme kotaya dayalı seçime (`MAX_QUOTA`) ve varsayılanlara döner. Planlanan ve bildirilen seçimler ayrı tutulur.
+`SMART_ROUTING` altında doğrudan CLI ve TEAM çalıştırmaları, rol başına uyumlu model ve eforlar için `AUTO` ile aynı doğrulanmış geçmiş kuralını kullanır; açık seçenekler ve kayıtlı proje tercihleri önceliklidir. Son 60 günde 3'ten az karşılaştırılabilir doğrulanmış sonuç varsa yönlendirme kotaya ve desteklenen zorluk temelli efora döner. Planlanan ve bildirilen seçimler ayrı tutulur.
 
 `MAX_QUOTA` altında (veya kota yedeği olarak):
 1. Yalnızca şu koşulları sağlayan ajanlar değerlendirilir:

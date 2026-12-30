@@ -13,7 +13,7 @@
 | **macOS** (Intel) | `x86_64` | Platform behavior is covered by mock fixtures. Native verification is pending. | `~/Library/Application Support/oksoko`, `~/Library/Logs/oksoko` (or explicit `XDG_*`), `/usr/local/bin` / `launchd` |
 | **Windows** | `x86_64` | Native Windows CI covers the user-local installer/uninstaller (including `-InstallDir` and Task Scheduler services), wrapper, setup, state ownership/ACLs, managed process supervision, crash recovery, WAL sidecars, Panel/Work/Memory/Telegram runtime, and Git delivery. The physical Windows walkthrough is deferred. | `%APPDATA%\oksoko\config` and `%LOCALAPPDATA%\oksoko` for data and state, or `OKSOKO_HOME` / Task Scheduler |
 
-Oksoko v0.8.9 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v089) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
+Oksoko v0.8.10 uses SQLite schema 9. See [Known Limitations](../KNOWN_LIMITATIONS.md#platform-and-verification-status-v0810) for current verification status and the [External Director pilot](design/EXTERNAL_DIRECTOR.md#linux-pilot-results) for historical evidence.
 
 For a deterministic bilingual workflow, see the [AI-Assisted Installation guide](../AI_INSTALL.md).
 
@@ -67,13 +67,24 @@ providers and start with the provider you have already verified.
 
 ## Client integrations and named profiles
 
-**Settings → Integrations** previews changes in the Panel user's default
-client locations.
+Make three choices separately. Where will the user work? Which detected accounts may run tasks? What access may this client use? Offer existing options automatically, enable only approved ones and keep prior choices through sign-in, Settings and restart. One eligible account suffices. Preserve unrelated entries, blocked profiles and stronger existing connections unless the owner explicitly approves a change.
+
+- **Skill only** (`skill_only`) leaves MCP unchanged. In a fresh session verify the Skill loads and run `oksoko --json setup check` through the local CLI.
+- **Monitor projects** (`multi_project_readonly`) allows inspection. **Send tasks and receive results** (`multi_project_workflows`) requires separate approval. Neither grants file writes. Never expose control tools to managed workers.
+- Multi-project setup works before registration. Keep a single-project connection if it fits. For each project operation select an authorized registered project explicitly. In a fresh session verify the Skill, live MCP connection and tool list. On multi-project MCP call `oksoko_projects`, then `oksoko_status` with the selected canonical `project_path`. Expect `oksoko_work_submit` and `oksoko_work_status` only for workflows. A configuration audit, remote check or panel probe alone leaves client discovery unverified (`client_session_verified: false`).
+
+Give one next action. Offline users can try the demo. Without a ready account, sign in or verify the selected profile. With an account but no project, offer to register the intended folder. For workflows check that the authorized panel or `oksoko work serve` runner is active. With approved CLI or workflow access, offer one read-only task, “Quote the first heading in README.md.” On approval submit once, check the heading and return the answer here. After interruption recover the same job under the original owner and project. Acknowledge only after showing the result.
+
+In setup, **Run first read-only task** submits in the panel. **Copy first task for the client** only copies a draft. Review and send it once in the selected client. Monitoring alone cannot submit.
+
+In Settings or the CLI, preview the selected profile and access, approve the masked changes, keep the backup ID and preview rollback before confirming it.
+
+**Settings → Integrations** previews changes for default and explicitly registered client profiles.
 
 | Client | Skill directory | MCP configuration |
 |---|---|---|
 | Claude Code | `~/.claude/skills/oksoko/` | `~/.claude.json` |
-| Codex | `~/.codex/skills/oksoko/` (Panel and CLI), `~/.agents/skills/oksoko/` (also managed by the CLI) | `~/.codex/config.toml` |
+| Codex | `~/.codex/skills/oksoko/` (Panel and CLI), `~/.agents/skills/oksoko/` | `~/.codex/config.toml` |
 | Antigravity | `~/.gemini/config/skills/oksoko/` | `~/.gemini/config/mcp_config.json` |
 
 Codex 0.179.0 discovered the Skill in the Panel location. For a named client
@@ -278,16 +289,16 @@ registered profiles. Preview the changes with `--apply` before confirming.
 
 ```bash
 oksoko integrate --audit
-oksoko integrate --apply
-oksoko integrate --apply --confirm
+oksoko integrate --apply --profiles codex --mode multi_project_readonly
+oksoko integrate --apply --profiles codex --mode multi_project_readonly --confirm
 ```
 
 Use `--profiles` to select clients and `--mode` to choose `skill_only`,
 `multi_project_readonly`, or `multi_project_workflows`. Defaults select all
 discovered profiles and enable the owner-bound workflow mode. The default
 apply behavior is fail-closed if a selected file is blocked. To proceed
-with eligible profiles, preview `oksoko integrate --apply --skip-blocked`
-and confirm with `oksoko integrate --apply --skip-blocked --confirm`. This
+with eligible profiles, preview `oksoko integrate --apply --profiles claude codex --mode multi_project_readonly --skip-blocked`
+and confirm with `oksoko integrate --apply --profiles claude codex --mode multi_project_readonly --skip-blocked --confirm`. This
 skips all updates for a profile with a blocked Skill or MCP file. A blocked
 `owner_key` is never skipped. Keep the backup ID to preview
 `oksoko integrate --rollback <id>` and confirm with
@@ -302,14 +313,14 @@ verify discovery after applying changes.
 
 ## Upgrade and rollback (schema migrations)
 
-| Starting release | Main SQLite schema | First writable open in v0.8.9 |
+| Starting release | Main SQLite schema | First writable open in v0.8.10 |
 |---|---|---|
 | v0.1.0 | schema 1 | Migrates to schema 9 |
 | v0.2.0 and v0.3.0 | schema 2 | Migrates to schema 9 |
 | v0.3.1 | schema 5 | Migrates to schema 9 |
 | v0.7.5 | schema 7 | Migrates to schema 9 |
 | v0.7.6 | schema 8 | Migrates to schema 9 |
-| v0.7.7–v0.8.9 | schema 9 | Keeps schema 9 |
+| v0.7.7–v0.8.10 | schema 9 | Keeps schema 9 |
 
 1. **Back up.** Let active jobs settle and stop the Panel, bot, queue runners,
    and MCP and ACP sessions. Use the old `oksoko paths` to locate the
@@ -318,7 +329,7 @@ verify discovery after applying changes.
    and retained deliveries. Use consistent SQLite backups, such as the
    SQLite backup API or a copy of each stopped database with its sidecars.
 2. **Install and verify.** Install from a separate reviewed checkout or
-   package and confirm that `oksoko --version` reports `0.8.9`. After the
+   package and confirm that `oksoko --version` reports `0.8.10`. After the
    first writable open, check database integrity, project and task counts,
    recent history, and retained deliveries. Verify service health after
    restarting and before resuming work.

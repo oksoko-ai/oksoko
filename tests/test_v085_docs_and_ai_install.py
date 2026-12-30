@@ -157,6 +157,23 @@ class V085DocsAndAiInstallTests(unittest.TestCase):
             with self.subTest(doc=rel):
                 self.assertIn(__version__, (ROOT / rel).read_text(encoding="utf-8"))
 
+    def test_first_use_and_recovery_in_both_languages(self) -> None:
+        playbook = (ROOT / "AI_INSTALL.md").read_text(encoding="utf-8")
+        skill = (ROOT / "skills/oksoko/SKILL.md").read_text(encoding="utf-8")
+        for section in playbook.split("\n## Türkçe\n"):
+            for token in ("skill_only", "multi_project_readonly", "multi_project_workflows",
+                          "client_session_verified: false", "oksoko work serve", "oksoko_work_submit"):
+                self.assertIn(token, section)
+        sections = skill.split("\n### Türkçe\n")
+        for path in ("docs/tr/skills/oksoko/SKILL.tr.md", "docs/USAGE.md", "docs/tr/docs/USAGE.md"):
+            sections.append((ROOT / path).read_text(encoding="utf-8"))
+        for index, section in enumerate(sections):
+            for token in ('{"mode":"auto"}', "context_retained: true", "reset: true", "K01",
+                          "oksoko_work_missed", "oksoko_work_ack", "php artisan test",
+                          "vendor/bin/phpunit", "composer test"):
+                with self.subTest(section=index, token=token):
+                    self.assertIn(token, section)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,7 @@
 
 ### Choose the purpose first
 
-Choose **AI client**, **Web Panel**, **optional Telegram**, or an offline demo (any combination). Keep Telegram optional. Use the latest stable release tag, such as `v0.8.9`, unless the user specifically requests `main` or a commit.
+Choose **AI client**, **Web Panel**, **optional Telegram**, or an offline demo (any combination). Keep Telegram optional. Use the latest verified stable release tag, unless the user specifically requests `main` or a commit.
 
 ### Step 0: Read-only local inspection & single local plan
 
@@ -45,7 +45,7 @@ Use the approved persistent source directory and release tag (`GIT_TERMINAL_PROM
 | Desktop Web Panel (login service + launcher shortcut) | `bash "$SOURCE/scripts/install.sh" --linux-panel` | `bash "$SOURCE/scripts/install.sh" --macos-panel` | `.\scripts\install.ps1 -OpenPanel` (`-InstallServices` installs Panel + Telegram tasks) |
 | Headless server | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) | Wrapper install, then supervised `oksoko web --pair` (or `oksoko web pair` if service already runs) |
 
-If `oksoko` is not on the non-interactive shell `PATH`, invoke the absolute wrapper path (`"$HOME/.local/bin/oksoko"` on Linux/macOS, or `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'` on Windows). Verify `oksoko --version` reports `oksoko 0.8.9`, then `oksoko --help`, `oksoko paths`, `oksoko --json setup check`, and `oksoko try --json`. `try` is offline but requires Git. Keep Python 3.11+ and setup-check client discovery instructions in view; do not launch discovered provider CLIs. Antigravity IDE presence is not the same as the `agy` CLI.
+If `oksoko` is not on the non-interactive shell `PATH`, invoke the absolute wrapper path (`"$HOME/.local/bin/oksoko"` on Linux/macOS, or `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'` on Windows). Verify `oksoko --version` matches the chosen source (`oksoko 0.8.10` for this tree), then `oksoko --help`, `oksoko paths`, `oksoko --json setup check`, and `oksoko try --json`. `try` is offline but requires Git. Keep Python 3.11+ and setup-check client discovery instructions in view; do not launch discovered provider CLIs. Antigravity IDE presence is not the same as the `agy` CLI.
 
 For an isolated offline read-only MCP tool check, verify that single-project `oksoko mcp-serve --read-only` lists **5 tools** including `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain`, and `oksoko_read_memory`. Multi-project `oksoko mcp-serve --multi-project --read-only` lists **6 tools** and starts even on a fresh installation with verified state ownership. The sixth tool, `oksoko_projects`, returns `{"projects": []}` until you register a project with `oksoko init`. Discovery does not call providers.
 
@@ -61,13 +61,21 @@ Modes: `skill_only` installs the Skill without MCP; `multi_project_readonly` add
 
 Keep the backup ID. Preview rollback with `oksoko integrate --rollback <id>` and, after approval, run `oksoko integrate --rollback <id> --confirm`. If the client wrote its own settings afterward, rollback automatically restores only Oksoko's entry (shown as `restore_entry` in the preview) while preserving later client settings, and stops if Oksoko's entry, a Skill, or the owner key changed.
 
-For multi-project MCP, use `oksoko mcp-serve --multi-project`, ask the user to choose through `oksoko_projects` when needed, and pass the canonical `project_path` on each call. After applying, restart or open a fresh session in Claude Code, Codex, or Antigravity, then confirm the new Skill and MCP tools are discovered.
+For multi-project MCP, use `oksoko mcp-serve --multi-project`, ask the user to choose through `oksoko_projects` when needed, and pass the canonical `project_path` on each call. After applying, restart or open a fresh session in Claude Code, Codex, or Antigravity, then confirm the new Skill and selected tools are discovered.
 
 **Alternative / named-profile paths.** Manual Skill destinations: `~/.claude/skills/oksoko/SKILL.md`, `~/.codex/skills/oksoko/SKILL.md` or `~/.agents/skills/oksoko/SKILL.md`, and `~/.gemini/config/skills/oksoko/SKILL.md`. The Panel also offers **Settings → Integrations**. For one project only, use `oksoko --project "$PROJECT" --json integrate --dry-run` and review the generated entry before applying it.
 
 ### Step 3: Optional account verification, project registration & first task
 
 Keep these outcomes distinct: **Installed** (local files and wrapper exist), **Sign-in required / account status unchecked**, **Ready** (the selected profile passed checks), and **Completed** (the approved task has a verified result). Account checks may contact providers and need approval. Use `oksoko agents inspect <profile> --json`. Register a project only with approval using `oksoko init --allow`. For directory identity recovery (ENV1), preview and confirm `oksoko rebind`. Ask separately before the first real task.
+
+Make three choices separately. Where will the user work? Which detected accounts may run tasks? What access may this client use? Offer existing options automatically, enable only approved ones and keep prior choices through sign-in, Settings and restart. One eligible account suffices. Preserve unrelated entries, blocked profiles and stronger existing connections unless the owner explicitly approves a change.
+
+- **Skill only** (`skill_only`) leaves MCP unchanged. In a fresh session verify the Skill loads and run `oksoko --json setup check` through the local CLI.
+- **Monitor projects** (`multi_project_readonly`) allows inspection. **Send tasks and receive results** (`multi_project_workflows`) requires separate approval. Neither grants file writes. Never expose control tools to managed workers.
+- Multi-project setup works before registration. Keep a single-project connection if it fits. For each project operation select an authorized registered project explicitly. In a fresh session verify the Skill, live MCP connection and tool list. On multi-project MCP call `oksoko_projects`, then `oksoko_status` with the selected canonical `project_path`. Expect `oksoko_work_submit` and `oksoko_work_status` only for workflows. A configuration audit, remote check or panel probe alone leaves client discovery unverified (`client_session_verified: false`).
+
+Give one next action. Offline users can try the demo. Without a ready account, sign in or verify the selected profile. With an account but no project, offer to register the intended folder. For workflows check that the authorized panel or `oksoko work serve` runner is active. With approved CLI or workflow access, offer one read-only task, “Quote the first heading in README.md.” On approval submit once, check the heading and return the answer here. After interruption recover the same job under the original owner and project. Acknowledge only after showing the result.
 
 ### Windows PowerShell
 
@@ -81,7 +89,7 @@ Check for updates before forwarding work using [the Skill update procedure](skil
 
 ### Önce kullanım amacını seçin
 
-**Yapay zekâ istemcisi**, **Web Paneli**, **isteğe bağlı Telegram** veya çevrimdışı demo amaçlarından birini ya da birkaçını seçin. Telegram isteğe bağlıdır. Kullanıcı özellikle `main` veya bir commit istemedikçe `v0.8.9` gibi en son kararlı sürüm etiketini kullanın.
+**Yapay zekâ istemcisi**, **Web Paneli**, **isteğe bağlı Telegram** veya çevrimdışı demo amaçlarından birini ya da birkaçını seçin. Telegram isteğe bağlıdır. Kullanıcı özellikle `main` veya bir commit istemedikçe doğrulanmış en son kararlı sürüm etiketini kullanın.
 
 ### Adım 0: Salt okunur yerel inceleme ve tek yerel plan
 
@@ -122,7 +130,7 @@ Onaylı kalıcı kaynak klasörünü ve sürüm etiketini kullanın (`GIT_TERMIN
 | Masaüstü Web Paneli (oturum hizmeti + başlatıcı kısayolu) | `bash "$SOURCE/scripts/install.sh" --linux-panel` | `bash "$SOURCE/scripts/install.sh" --macos-panel` | `.\scripts\install.ps1 -OpenPanel` (`-InstallServices` Panel + Telegram görevlerini kurar) |
 | Ekransız sunucu | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) | Sarmalayıcıyı kurun, ardından gözetimli `oksoko web --pair` (`oksoko web pair` hizmet zaten çalışıyorsa) |
 
-Etkileşimsiz kabukta `oksoko` `PATH` üzerinde değilse mutlak sarmalayıcı yolunu kullanın (Linux/macOS'ta `"$HOME/.local/bin/oksoko"`, Windows'ta `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'`). `oksoko --version` çıktısının `oksoko 0.8.9` olduğunu, ardından `oksoko --help`, `oksoko paths`, `oksoko --json setup check` ve `oksoko try --json` komutlarını doğrulayın. `try` çevrimdışıdır ancak Git ister. Python 3.11+ ve kurulum denetiminin istemci keşfi yönergelerini izleyin; bulunan sağlayıcı CLI'larını başlatmayın. Antigravity IDE, `agy` CLI ile aynı şey değildir.
+Etkileşimsiz kabukta `oksoko` `PATH` üzerinde değilse mutlak sarmalayıcı yolunu kullanın (Linux/macOS'ta `"$HOME/.local/bin/oksoko"`, Windows'ta `Join-Path $env:LOCALAPPDATA 'oksoko\bin\oksoko.cmd'`). `oksoko --version` çıktısının seçilen kaynakla eşleştiğini (bu ağaç için `oksoko 0.8.10`), ardından `oksoko --help`, `oksoko paths`, `oksoko --json setup check` ve `oksoko try --json` komutlarını doğrulayın. `try` çevrimdışıdır ancak Git ister. Python 3.11+ ve kurulum denetiminin istemci keşfi yönergelerini izleyin; bulunan sağlayıcı CLI'larını başlatmayın. Antigravity IDE, `agy` CLI ile aynı şey değildir.
 
 Yalıtılmış çevrimdışı salt okunur MCP araç denetiminde tek projeli `oksoko mcp-serve --read-only` komutunun `oksoko_status`, `oksoko_quota`, `oksoko_trace`, `oksoko_route_explain` ve `oksoko_read_memory` olmak üzere **5 araç** listelediğini doğrulayın. Çok projeli `oksoko mcp-serve --multi-project --read-only` komutu **6 araç** listeler ve durum dizinlerinin sahipliği doğrulanmış yeni kurulumlarda da başlar. Altıncı araç `oksoko_projects`, `oksoko init` ile bir proje kaydedene kadar `{"projects": []}` döndürür. Keşif sağlayıcı çağrısı yapmaz.
 
@@ -138,13 +146,21 @@ Kipler: `skill_only` MCP olmadan Skill kurar; `multi_project_readonly` salt okun
 
 Yedek kimliğini saklayın. `oksoko integrate --rollback <id>` ile geri almayı önizleyin, onaydan sonra `oksoko integrate --rollback <id> --confirm` çalıştırın. İstemci sonradan kendi ayarlarını yazdıysa geri alma otomatik olarak yalnızca Oksoko girdisini geri yükler (önizlemede `restore_entry` olarak görünür), istemcinin sonraki ayarlarını korur; Oksoko girdisi, bir Skill veya sahip anahtarı değiştiyse durur.
 
-Çok projeli MCP için `oksoko mcp-serve --multi-project` kullanın; gerekirse `oksoko_projects` ile kullanıcıdan seçim alın ve her çağrıda kanonik `project_path` değerini gönderin. Uygulamadan sonra Claude Code, Codex veya Antigravity'yi yeniden başlatın ya da yeni bir oturum açın; yeni Skill ve MCP araçlarının keşfedildiğini doğrulayın.
+Çok projeli MCP için `oksoko mcp-serve --multi-project` kullanın; gerekirse `oksoko_projects` ile kullanıcıdan seçim alın ve her çağrıda kanonik `project_path` değerini gönderin. Uygulamadan sonra Claude Code, Codex veya Antigravity'yi yeniden başlatın ya da yeni bir oturum açın; yeni Skill ve seçili araçların keşfedildiğini doğrulayın.
 
 **Alternatif / adlandırılmış profil yolları.** Elle Skill hedefleri: `~/.claude/skills/oksoko/SKILL.md`, `~/.codex/skills/oksoko/SKILL.md` veya `~/.agents/skills/oksoko/SKILL.md` ve `~/.gemini/config/skills/oksoko/SKILL.md`. Panelde ayrıca **Ayarlar → Entegrasyonlar** vardır. Yalnızca tek proje için `oksoko --project "$PROJECT" --json integrate --dry-run` kullanıp girdiyi uygulamadan önce inceleyin.
 
 ### Adım 3: İsteğe bağlı hesap doğrulama, proje kaydı ve ilk görev
 
 Şu durumları ayrı tutun: **Kuruldu** (yerel dosyalar ve sarmalayıcı var), **Oturum açma gerekli / hesap durumu denetlenmedi**, **Hazır** (seçili profil kontrolleri geçti) ve **Tamamlandı** (onaylı görev sonucu doğrulandı). Hesap kontrolleri sağlayıcıya bağlanabilir ve onay ister. `oksoko agents inspect <profile> --json` kullanın. Yalnızca onayla `oksoko init --allow` ile proje kaydedin. Dizin kimliği kurtarmasında (ENV1) `oksoko rebind` ile önizleyip onaylayın. İlk gerçek görev için ayrıca izin alın.
+
+Üç kararı ayrı alın. Kullanıcı nerede çalışacak? Bulunan hesaplardan hangileri iş yapacak? Bu istemci hangi yetkileri kullanacak? Mevcut seçenekleri kendiliğinden sunun, yalnızca onaylananları açın. Giriş, Ayarlar ve yeniden başlatma sonrasında seçimleri koruyun. Tek uygun hesap yeterlidir. Başka uygulamaların kayıtlarını, engelli profilleri ve daha geniş yetkili eski bağlantıları açık onay olmadan değiştirmeyin.
+
+- **Yalnız Skill** (`skill_only`) mevcut MCP ayarlarına dokunmaz. Yeni oturumda Skill’in yüklendiğini doğrulayın ve yerel CLI üzerinden `oksoko --json setup check` çalıştırın.
+- **Projeleri izle** (`multi_project_readonly`) yalnızca bilgi verir. **Görev gönder ve sonuç al** (`multi_project_workflows`) ayrıca onay gerektirir. İkisi de dosya yazma izni vermez. Yönetilen işçilere denetim araçlarını açmayın.
+- Çok projeli bağlantı proje kaydından önce kurulabilir. Mevcut tek proje bağlantısı uygunsa koruyun. Projeye özel işlemlerde izinli ve kayıtlı projeyi açıkça seçin. Yeni oturumda Skill’i, canlı MCP bağlantısını ve araç listesini doğrulayın. Çok projeli MCP’de önce `oksoko_projects`, ardından seçilen kanonik `project_path` ile `oksoko_status` çağırın. Yalnızca iş akışlarında `oksoko_work_submit` ve `oksoko_work_status` bekleyin. Yapılandırma denetimi, uzaktan kontrol veya panel sınaması tek başına istemcide keşfi doğrulamaz (`client_session_verified: false`).
+
+Tek bir sonraki adımı gösterin. Çevrimdışı kalana demoyu önerin. Hazır hesap yoksa giriş veya seçilen profili doğrulama adımına dönün. Hesap hazır ama proje yoksa hedef klasörü kaydetmeyi önerin. İş akışlarında izinli panelin veya `oksoko work serve` çalıştırıcısının etkin olduğunu denetleyin. CLI veya iş akışı izni varsa “README.md dosyasındaki ilk başlığı aktar” şeklinde salt okunur bir görev önerin. Onayla bir kez gönderin, başlığı kontrol edip yanıtı aynı sohbete getirin. Kesintiden sonra aynı sahip ve projeyle aynı işi bulun. Sonucu gösterdikten sonra alındı onayı verin.
 
 ### Windows PowerShell
 
