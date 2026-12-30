@@ -614,7 +614,7 @@ function openPanel() {
     renderRailChats();
     stage.replaceChildren();
     state.view = views[name]({
-      stage, preferences, lock, syncChats, themeToggle, reopenSetup, agents: () => state.agents,
+      stage, preferences, lock, syncChats, themeToggle, reopenSetup, agents: () => state.agents, autoFailover: () => state.autoFailover,
       refresh, jobs: () => workLoaded && !state.workError ? state.jobs : null,
       setProjectJobSummary: summary => { projectJobSummary = summary; renderJobSummary(); },
       signal: state.viewScope.signal, sessionSignal: session.signal,

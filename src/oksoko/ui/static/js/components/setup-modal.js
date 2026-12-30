@@ -1,12 +1,15 @@
 import {get, post, tryDemo} from "../api.js";
-import {button, errorBox, field, h, pill, primary, run, showDialog} from "../dom.js";
+import {button, errorBox, field, h, pill, primary, run, showDialog, showError} from "../dom.js";
 import {locale, t} from "../i18n.js";
 import {agentLabel, agentReason, installAction} from "../views/agents.js";
 import {agentLink, route} from "../router.js";
+import {activeProjectSubmissions, markProjectSubmission, projectSubmissionUnconfirmed,
+  projectSubmissionWasRefused} from "../store.js";
 import {chooseFolder} from "../views/projects.js";
 
 const steps = {system: "setupSystem", providers: "setupProviders", workspace: "setupWorkspace"};
 const dismissedKey = "oksoko.setup.dismissed";
+const preferenceKey = "oksoko.setup.choices";
 const purposes = ["client", "panel", "telegram"];
 const copy = {
   purpose: ["Where do you want to use Oksoko?", "Oksoko’yu nerede kullanmak istiyorsunuz?"],
@@ -27,8 +30,14 @@ const copy = {
   nextActions: ["Your next steps", "Sonraki adımlarınız"],
   panelReady: ["The panel has a workspace and at least one ready agent.",
     "Panelde bir çalışma alanı ve en az bir hazır ajan var."],
-  panelPending: ["The panel is open. To run real work, set up a ready agent and a workspace.",
-    "Panel açık. Gerçek görevler için hazır bir ajan ve çalışma alanı ayarlayın."],
+  missingAgent: ["The selected account is not ready. Check sign-in and routing.", "Seçili hesap hazır değil. Oturumu ve yönlendirmeyi kontrol edin."],
+  missingProject: ["Your account is ready. Choose a project for your first task.", "Hesabınız hazır. İlk görev için bir proje seçin."],
+  first: ["Run first read-only task", "İlk salt okunur görevi çalıştır"],
+  example: ["Read the README and summarize this project in three sentences. Do not edit files or run project scripts.",
+    "README dosyasını okuyup projeyi üç cümlede özetle. Dosyaları değiştirme veya proje betiklerini çalıştırma."],
+  real: ["Use a real account", "Gerçek hesap kullan"],
+  offline: ["Stay offline", "Çevrimdışı kal"],
+  unavailable: ["This account cannot run tasks in this project. Check project routing or quota.", "Bu hesap bu projede görev çalıştıramıyor. Proje yönlendirmesini veya kotayı kontrol edin."],
   skillHint: ["Review or verify the Oksoko Skill for your chosen client in Settings → Integrations.",
     "Ayarlar → Entegrasyonlar altında seçtiğiniz istemcinin Oksoko becerisini inceleyin veya doğrulayın."],
   telegramHint: ["Set up or verify Telegram privately in Settings → Telegram.",
@@ -77,7 +86,7 @@ export function showDemo(onComplete) {
 }
 
 export function showSetup(ctx, initial, reopen = false) {
-  if (!initial || route() === "agents") return;
+  if (!initial || (!reopen && route() === "agents")) return;
   if (!reopen && initial.ready) return;
   try {
     if (!reopen && localStorage.getItem(dismissedKey) === setupStateKey(initial)) return;
@@ -88,7 +97,20 @@ export function showSetup(ctx, initial, reopen = false) {
   let setup = initial;
   let step = "purpose";
   const selected = new Set();
-  let providerId;
+  let providerId, projectId;
+  try {
+    const saved = JSON.parse(localStorage.getItem(preferenceKey));
+    for (const choice of purposes) if (saved?.purposes?.includes(choice)) selected.add(choice);
+    providerId = saved?.providerId;
+    projectId = saved?.projectId;
+    if (selected.size && reopen) step = saved.step === "summary" || !selected.has("client") && !selected.has("panel")
+      ? "summary" : "providers";
+  } catch {}
+  function remember() {
+    try {
+      localStorage.setItem(preferenceKey, JSON.stringify({purposes: [...selected], providerId, projectId, step}));
+    } catch {}
+  }
   let verification = "";
   let folder = "";
   let workspaceType;
@@ -108,6 +130,7 @@ export function showSetup(ctx, initial, reopen = false) {
 
   function go(next) {
     step = next;
+    remember();
     render();
     content.querySelector("h3")?.focus();
   }
@@ -116,24 +139,26 @@ export function showSetup(ctx, initial, reopen = false) {
     showDemo(() => {
       demoComplete = true;
       demoStatus.hidden = false;
-      demoStatus.textContent = message("demoComplete");
+      demoStatus.replaceChildren(message("demoComplete"), " ", button(message("offline"), dismiss));
     });
   }
 
   function choosePurposes(panel) {
     const next = primary(t("continue"), () => go(hasDiscovery() ? "providers" : "summary"),
       {disabled: selected.size === 0});
-    panel.append(h("div", {class: "stack"}, purposes.map(purpose =>
+    panel.append(h("p", null, message("oneAgent")), h("strong", null, message("real")),
+      h("div", {class: "stack"}, purposes.map(purpose =>
       h("label", {class: "row"}, h("input", {type: "checkbox", checked: selected.has(purpose),
         onchange: event => {
           if (event.currentTarget.checked) selected.add(purpose);
           else selected.delete(purpose);
+          remember();
           next.disabled = selected.size === 0;
         }}), message(purpose)))), next);
   }
 
   const hasDiscovery = () => selected.has("panel") || selected.has("client");
-  const anyReady = () => (setup.providers ?? []).some(agent => agent.ready);
+  const anyReady = () => (setup.providers ?? []).some(agent => agent.ready && (!providerId || agent.id === providerId));
   const needsWorkspace = () => !!(setup.steps.system && anyReady()
     && !setup.steps.workspace && setup.workspace_available);
 
@@ -168,8 +193,11 @@ export function showSetup(ctx, initial, reopen = false) {
       h("p", {class: "muted"}, message("cached")));
     const recheck = button(t("recheckDetection"), () => void run(recheck, error, refreshDetection));
     if (agent) {
+      providerId = agent.id;
+      remember();
       const agents = h("select", {value: agent.id, onchange: () => {
         providerId = agents.value;
+        remember();
         verification = "";
         render();
         content.querySelector("select")?.focus();
@@ -235,11 +263,72 @@ export function showSetup(ctx, initial, reopen = false) {
     const save = primary(t("save"), () => void run(save, error, async () => {
       const {workspace} = await post("/api/setup/workspace", {folder, workspace_type: kind.value});
       if (!workspace?.id) throw new Error(t("error"));
+      projectId = workspace.id;
       setup = {...setup, steps: {...setup.steps, workspace: true}};
       if (dialog.open && step === "workspace") go("summary");
       void ctx.refresh();
     }), {disabled: !folder});
     panel.append(h("p", null, message("workspaceHint")), choose, field(t("workspaceType"), kind), save);
+  }
+
+  async function offerExample(target) {
+    const {projects} = await get("/api/projects");
+    if (!dialog.open || step !== "summary") return;
+    const options = projects.filter(p => p.writable && p.providers.includes(providerId));
+    if (!options.length) {
+      target.replaceChildren(message("unavailable"), h("a", {class: "button", href: "#/projects", onclick: dismiss}, t("projects")));
+      return;
+    }
+    const select = h("select", {onchange: () => { projectId = select.value; remember(); void check(); }},
+      options.map(p => h("option", {value: p.id}, p.name)));
+    if (options.some(p => p.id === projectId)) select.value = projectId;
+    const action = h("div", {class: "stack", role: "status"});
+    target.replaceChildren(field(t("projects"), select), action);
+    async function check() {
+      const id = select.value;
+      const error = errorBox();
+      action.replaceChildren(t("loading"), error);
+      try {
+        const {agents} = await get("/api/agents/status?project_id=" + encodeURIComponent(id));
+        if (select.value !== id || !dialog.open) return;
+        const agent = agents.find(a => a.id === providerId);
+        if (!agent?.routable) {
+          action.replaceChildren(message("unavailable"), h("a", {class: "button", href: agentLink(providerId), onclick: dismiss}, t("openAgents")));
+          return;
+        }
+        const start = primary(message("first"), () => void run(start, error, async () => {
+          if (activeProjectSubmissions.has(id) || projectSubmissionUnconfirmed(id)) {
+            action.replaceChildren(t("projectSubmissionUncertain"),
+              h("a", {class: "button", href: "#/jobs?" + new URLSearchParams({project: id}), onclick: dismiss}, t("jobs")));
+            return;
+          }
+          activeProjectSubmissions.add(id);
+          markProjectSubmission(id, true);
+          select.disabled = true;
+          try {
+            const receipt = await post("/api/jobs", {project_id: id, scope: "read_only", provider: agent.id, prompt: message("example")});
+            if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
+            markProjectSubmission(id, false);
+            if (dialog.open && step === "summary") {
+              dismiss();
+              location.hash = "#/jobs?" + new URLSearchParams({project: id, type: "task", id: receipt.id});
+            }
+          } catch (problem) {
+            if (projectSubmissionWasRefused(problem)) markProjectSubmission(id, false);
+            throw problem;
+          } finally {
+            select.disabled = false;
+            activeProjectSubmissions.delete(id);
+          }
+        }));
+        action.replaceChildren(message("panelReady"), h("strong", null, agentLabel(agent)),
+          h("p", null, message("example")), start, error);
+      } catch (problem) {
+        action.replaceChildren(error);
+        showError(error, problem);
+      }
+    }
+    await check();
   }
 
   function summarize(panel) {
@@ -248,8 +337,17 @@ export function showSetup(ctx, initial, reopen = false) {
         h("a", {class: "button", href: "#/settings?tab=integrations", onclick: dismiss}, t("integrations")));
     }
     if (selected.has("panel")) {
-      panel.append(h("p", null, message(setup.steps.system && anyReady() && setup.steps.workspace
-        ? "panelReady" : "panelPending")));
+      if (!setup.steps.system) panel.append(h("p", null, t("setupSystemBlocked")));
+      else if (!anyReady()) panel.append(h("p", null, message("missingAgent")),
+        button(t("setupProviders"), () => go("providers")));
+      else if (!setup.steps.workspace) panel.append(h("p", null, message("missingProject")),
+        setup.workspace_available ? button(t("chooseFolder"), () => go("workspace"))
+          : h("a", {class: "button", href: "#/projects", onclick: dismiss}, t("projects")));
+      else {
+        const target = h("div", {class: "stack"}, t("loading"));
+        panel.append(target);
+        void offerExample(target).catch(problem => showError(target, problem));
+      }
     }
     if (selected.has("telegram")) {
       panel.append(h("p", null, message("telegramHint")),

@@ -238,6 +238,19 @@ def _toml_merge(text, entry, block):
     return old, result
 
 
+def can_replace_connection(entry, *, workflows=False, single_project=False):
+    """Refuse silent loss of privileges or unrelated client registrations."""
+    args = entry.get("args")
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args) or "mcp-serve" not in args:
+        return False
+    protected = {"--allow-write", "--allow-workspace-write", "--external-worker", "--external-dispatch"}
+    if not workflows:
+        protected.add("--external-workflows")
+    if single_project:
+        protected.add("--multi-project")
+    return not any(arg.split("=", 1)[0] in protected for arg in args)
+
+
 def _plan(client, kind, action, project_path):
     if client not in ROOTS or kind not in ("skill", "mcp") or action not in ("install", "remove"):
         raise ValueError("Invalid integration")
@@ -265,6 +278,8 @@ def _plan(client, kind, action, project_path):
             old, replacement = _toml_merge(source or "", new, proposal.get("codex_cli (~/.codex/config.toml)", ""))
         else:
             old, replacement = _json_merge("{}\n" if source is None else source, new)
+        if old is not None and not remove and not can_replace_connection(old, single_project=True):
+            raise ValueError("Existing connection requires explicit review")
         diff = redact_data({"before": old, "after": new})
     if old == new:
         change = "unchanged"

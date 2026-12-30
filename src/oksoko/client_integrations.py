@@ -395,9 +395,11 @@ def _backup(paths, changes):
 
 def apply_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None,
                               skill_source=None, oksoko_bin=None, owner_key_file=None, confirm=False,
-                              skip_blocked: bool = False):
+                              skip_blocked: bool = False, review=None):
     plan, changes = _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_file,
                              skip_blocked=skip_blocked)
+    if review is not None:
+        review(plan, changes)
     if confirm is not True or not changes or plan["blocked"]:
         return plan
     if changes[0].kind == "owner_key":
@@ -437,7 +439,7 @@ def _restore_entry(current, original, after_sha256, toml):
         return None
 
 
-def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False):
+def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False, review=None):
     if not isinstance(backup_id, str) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", backup_id):
         raise ValueError("Invalid integration backup ID")
     directory = paths.data_dir / "integration-backups" / backup_id
@@ -468,6 +470,8 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
             original, action = restored, "restore_entry"
         changes.append((_Change(path, record["kind"], current, original, action), record.get("mode")))
     result = {"backup_id": backup_id, "changes": [c.preview() for c, _ in changes], "rolled_back": False}
+    if review is not None:
+        review(result, [change for change, _ in changes])
     if confirm is True:
         for change, permissions in reversed(changes):
             integrations._save(change.path, change.before, change.after)

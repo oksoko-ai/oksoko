@@ -21,7 +21,7 @@ function general(ctx) {
     event.preventDefault();
     void run(save, error, () => ctx.preferences({lang: lang.value, mode: mode.value}));
   }}, field(t("language"), lang), field(t("mode"), mode),
-  h("div", {class: "row"}, save, lock, ctx.themeToggle?.(), setup, button(t("tryDemo"), showDemo)), error);
+  h("div", {class: "row"}, save, lock, ctx.themeToggle?.(), setup, button(t("tryDemo"), () => showDemo())), error);
 }
 
 function telegram(ctx) {
@@ -332,6 +332,109 @@ function routing(ctx) {
   return h("div", {class: "stack"}, runtimeCards, content);
 }
 
+function clientConnections(ctx, refreshLegacy) {
+  const tr = (en, turkish) => locale.lang === "tr" ? turkish : en;
+  const base = "/api/integrations/";
+  const modes = {
+    skill_only: tr("Skill only · use the local CLI", "Yalnızca beceri · yerel CLI kullan"),
+    multi_project_readonly: tr("Monitor multiple projects · no task submission", "Birden çok projeyi izle · görev veremez"),
+    multi_project_workflows: tr("Assign tasks and receive results across projects", "Birden çok projede görev ver ve sonuç al"),
+  };
+  const root = h("section", {class: "card stack"}, t("loading"));
+  const error = errorBox();
+  const receipt = h("p", {role: "status", class: "wrap"});
+  const key = "oksoko.connection";
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(key)) || {}; } catch {}
+  const backup = h("input", {value: saved.backup || "", autocomplete: "off", maxlength: 49});
+  let profile, mode;
+  function remember() {
+    saved = {profile: profile.value, mode: mode.value, backup: backup.value};
+    try { localStorage.setItem(key, JSON.stringify(saved)); } catch {}
+  }
+  async function review(undo, writable) {
+    const body = undo ? {backup_id: backup.value.trim()} : {profile: profile.value, mode: mode.value};
+    const plan = await post(base + (undo ? "rollback-preview" : "client-preview"), body);
+    if (ctx.signal.aborted) return;
+    const failure = errorBox();
+    const confirm = primary(undo ? tr("Restore backup", "Yedeği geri yükle") :
+      tr("Back up and apply", "Yedekle ve uygula"), () => void run(confirm, failure, async () => {
+      const result = await post(base + (undo ? "rollback" : "client-apply"),
+        {...body, confirmed: true, revision: plan.revision});
+      if (ctx.signal.aborted) return;
+      dialog.close();
+      backup.value = result.backup_id;
+      remember();
+      receipt.textContent = (undo ? tr("Restored · ", "Geri yüklendi · ") : tr("Backup ID · ", "Yedek kimliği · ")) + result.backup_id;
+      await Promise.all([load(), refreshLegacy()]);
+    }), {disabled: !writable || plan.blocked || !plan.changes.length});
+    const actions = {create: tr("Create", "Oluştur"), update: tr("Update", "Güncelle"), repair: tr("Repair", "Onar"),
+      blocked: t("blocked"), remove: t("int_remove"), restore: tr("Restore", "Geri yükle"),
+      restore_entry: tr("Restore Oksoko entry", "Oksoko kaydını geri yükle")};
+    const dialog = showDialog(t("preview"), h("div", {class: "stack"},
+      h("strong", {class: "wrap"}, undo ? body.backup_id : body.profile + " · " + modes[body.mode]),
+      plan.changes.length ? h("ul", null, plan.changes.map(item =>
+        h("li", {class: "wrap"}, actions[item.action], " · ", item.path))) : t("int_unchanged"),
+      plan.blocked && h("p", {class: "error"}, tr("Unsafe file. No changes will be made.", "Güvenli olmayan dosya. Değişiklik yapılmayacak.")),
+      failure, confirm));
+    ctx.signal.addEventListener("abort", () => dialog.close(), {once: true});
+  }
+  async function load() {
+    const data = await get(base + "clients");
+    if (ctx.signal.aborted) return;
+    const checks = h("div", {class: "stack tight", "aria-live": "polite"});
+    const probe = h("div", {role: "status", class: "stack tight"});
+    const test = button(tr("Test local connection", "Yerel bağlantıyı sına"), () => void run(test, error, async () => {
+      const selected = {profile: profile.value, mode: mode.value};
+      const result = await post(base + "client-check", selected);
+      if (ctx.signal.aborted || selected.profile !== profile.value || selected.mode !== mode.value) return;
+      const line = (label, ok) => h("p", null, label, " · ", t(ok === null ? "unverified" : ok ? "passed" : "failed"));
+      probe.replaceChildren(...(selected.mode === "skill_only" ? [line("CLI", result.cli)] :
+        [line("MCP", result.mcp), line(tr("Selected tools", "Seçili yetkinin araçları"), result.tools)]),
+        line(tr("New client session", "Yeni istemci oturumu"), result.client_session_verified || null));
+    }));
+    const current = () => data.profiles.find(p => p.profile_id === profile.value);
+    function display() {
+      probe.replaceChildren();
+      const client = current();
+      const skill = client.skills.every(s => s.status === "current");
+      const cli = mode.value === "skill_only";
+      const tasks = mode.value === "multi_project_workflows";
+      const configured = client.mcp.status === "current" && client.mcp.mode === mode.value;
+      checks.replaceChildren(...[
+        h("p", null, "Skill · ", t(skill ? "int_current" : "int_update")),
+        !cli && h("p", null, tr("MCP configuration", "MCP yapılandırması"), " · ", t(configured ? "int_current" : "int_update")),
+        cli && client.mcp.status !== "missing" && h("p", {class: "error"}, tr("Existing MCP access stays active. Skill installation does not revoke it.",
+          "Mevcut MCP erişimi etkin kalır. Beceri kurulumu bunu iptal etmez.")),
+        tasks && h("p", null, tr("Local work queue", "Yerel iş kuyruğu"), " · ", t(data.queue_running ? "ready" : "blocked")),
+        h("p", {class: "muted"}, cli ? tr("In a new client session, ask the Skill to run a local CLI status check. Session access is unverified.",
+          "Yeni istemci oturumunda beceriden yerel CLI durum kontrolü isteyin. Oturum erişimi doğrulanmadı.") :
+          tr("Restart the client and check Skill discovery, MCP connection and tools there. The panel cannot verify the session. File writes need separate approval.",
+            "İstemciyi yeniden başlatıp beceri keşfini, MCP bağlantısını ve araçları orada kontrol edin. Panel oturumu doğrulayamaz. Dosya yazma ayrıca onay gerektirir.")),
+      ].filter(Boolean));
+      remember();
+    }
+    profile = h("select", {onchange: () => {
+      mode.value = current().mcp.mode in modes ? current().mcp.mode : "skill_only";
+      display();
+    }}, data.profiles.map(p => h("option", {value: p.profile_id}, p.profile_id)));
+    if (data.profiles.some(p => p.profile_id === saved.profile)) profile.value = saved.profile;
+    mode = h("select", {onchange: display}, Object.entries(modes).map(([value, label]) => h("option", {value}, label)));
+    mode.value = saved.mode in modes ? saved.mode : current().mcp.mode in modes ? current().mcp.mode : "skill_only";
+    const preview = primary(t("preview"), () => void run(preview, error, () => review(false, data.writable)));
+    const undo = button(tr("Preview rollback", "Geri almayı önizle"), () => void run(undo, error, () => review(true, data.writable)));
+    const recheck = button(t("recheckDetection"), () => void run(recheck, error, load));
+    const resume = button(t("setup"), () => void run(resume, error, ctx.reopenSetup));
+    root.replaceChildren(field(tr("Client profile", "İstemci profili"), profile), field(tr("Access", "Erişim"), mode),
+      checks, probe, h("div", {class: "row"}, preview, test, recheck, ctx.reopenSetup && resume), receipt,
+      h("details", null, h("summary", null, tr("Undo a change", "Değişikliği geri al")),
+        field(tr("Backup ID", "Yedek kimliği"), backup), undo));
+    display();
+  }
+  void load().catch(problem => { root.replaceChildren(); showError(error, problem); });
+  return h("div", {class: "stack"}, root, error);
+}
+
 function integrations(ctx) {
   const error = errorBox();
   const cards = h("div", {class: "settings-grid"});
@@ -391,7 +494,9 @@ function integrations(ctx) {
     project.append(...data.projects.map(item => h("option", {value: item.id}, item.name)));
     return refresh();
   }).catch(problem => showError(error, problem));
-  return h("div", {class: "stack"}, field(t("integrationProject"), project), cards, error);
+  return h("div", {class: "stack"}, clientConnections(ctx, refresh),
+    h("details", null, h("summary", null, locale.lang === "tr" ? "Tek proje ve kaldırma" : "Single project and removal"),
+      field(t("integrationProject"), project), cards, error));
 }
 
 function devices(ctx) {
@@ -822,7 +927,7 @@ export function mountSettings(ctx) {
   ctx.signal.addEventListener("abort", () => tabScope?.abort(), {once: true});
   const buttons = new Map(tabNames.map(name => [name,
     button(t(name), () => { location.hash = "#/settings?tab=" + name; }, {"aria-pressed": "false"})]));
-  const common = ["general", "telegram", "routing", "devices"];
+  const common = ["general", "telegram", "routing", "integrations", "devices"];
   const advancedNames = tabNames.filter(name => !common.includes(name));
   const advanced = h("details", null, h("summary", null, t("advanced")),
     h("div", {class: "row tab-actions"}, advancedNames.map(name => buttons.get(name))));

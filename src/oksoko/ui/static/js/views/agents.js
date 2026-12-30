@@ -762,6 +762,7 @@ export function mountAgents(ctx) {
     h("header", {class: "view-header"},
       h("div", null, h("h1", null, t("agents")), h("p", {class: "view-subtitle"}, t("agentsSubtitle"))),
       h("div", {class: "row"}, h("a", {class: "button", href: "#/settings?tab=routing"}, t("routing")),
+        ctx.reopenSetup && button(t("setup"), () => void ctx.reopenSetup().catch(problem => ctx.toast(problem.message))),
         button(t("diagnostics"), () => diagnostics(ctx)),
         primary(t("addAccount"), () => addAccountDialog(ctx)))),
     connection.element, clock, quotaConflict, startHeading, cards, optional, quickChat));

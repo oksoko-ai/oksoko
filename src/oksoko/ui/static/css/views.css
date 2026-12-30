@@ -753,3 +753,21 @@ fieldset.card { margin: 0; box-shadow: none; }
 .agent-quota-meta, .agent-active-jobs { overflow-wrap: anywhere; }
 .agent-details > summary { cursor: pointer; min-height: 44px; align-content: center; }
 .agent-quota-unknown { color: var(--muted); }
+@media (max-width: 767px) {
+  .work-actions {
+    position: sticky;
+    bottom: 0;
+    background: var(--surface);
+    padding-block: .375rem max(.375rem, env(safe-area-inset-bottom));
+    z-index: 1;
+  }
+  .work-methods button, .delivery-actions .button, .chat-thread .card .button {
+    flex: 1 1 8rem;
+    min-height: 44px;
+    white-space: normal;
+  }
+  .work-feedback a, .work-write-approval { display: flex; align-items: center; min-height: 44px; }
+  .work-write-approval[hidden] { display: none; }
+  .work-authority { font-size: .875rem; }
+  .work-composer textarea { scroll-margin-bottom: 5rem; }
+}

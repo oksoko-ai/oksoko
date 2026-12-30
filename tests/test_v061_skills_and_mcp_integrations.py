@@ -127,6 +127,16 @@ class FileIntegrationTests(unittest.TestCase):
                 self.assertIn('# keep me' if client == "codex" else '1.234567890123456789', path.read_text())
                 self.assertEqual(api.remove(client, "mcp", confirmed=True)["action"], "unchanged")
 
+    def test_single_project_update_preserves_stronger_and_foreign_connections(self):
+        config = self.home / ".claude.json"
+        for args in (["mcp-serve", "--multi-project", "--read-only"],
+                     ["mcp-serve", "--allow-write"], ["mcp-serve", "--external-worker=fixture"], ["other"]):
+            content = json.dumps({"mcpServers": {"oksoko": {"command": "fixture", "args": args}}})
+            config.write_text(content)
+            with self.assertRaises(ValueError):
+                api.apply("claude", "mcp", self.project, confirmed=True)
+            self.assertEqual(config.read_text(), content)
+
     def test_changed_preview_and_failed_replace_preserve_original(self):
         path = self.home / ".claude.json"
         plan = api.preview("claude", "mcp", project_path=self.project)
@@ -231,3 +241,69 @@ class PanelIntegrationTests(fixture.LocalStateCase):
             self.assertRegex(translations, rf'(?m)^  {key}: \["[^"]+", "[^"]+"\]')
         self.assertNotRegex(translations, r'\b(?:oksoko --|mcp-serve|curl -|npm install)')
 
+    def test_profile_preview_apply_and_restore_without_projects(self):
+        data = {"profile": "claude", "mode": "multi_project_workflows"}
+        config = self.home / ".claude.json"
+        config.write_text('{"other":"private-fixture"}')
+        self.request("GET", BASE + "clients", 403, headers={"Origin": fixture.REMOTE})
+        with patch.object(self.engine, "require_control_context", side_effect=PolicyViolationError("Worker")):
+            self.request("POST", BASE + "client-preview", 403, data=data)
+        status, _ = self.request("GET", BASE + "clients")
+        self.assertTrue(status["queue_running"])
+        plan, _ = self.request("POST", BASE + "client-preview", data=data)
+        self.assertNotIn("private-fixture", json.dumps(plan))
+        self.assertFalse(plan["applied"])
+        body = {**data, "revision": plan["revision"], "confirmed": True}
+        self.request("POST", BASE + "client-apply", 400, data={**body, "confirmed": False})
+        config.write_text('{"other":"changed"}')
+        self.request("POST", BASE + "client-apply", 409, data=body)
+        plan, _ = self.request("POST", BASE + "client-preview", data=data)
+        result, _ = self.request("POST", BASE + "client-apply", data={**body, "revision": plan["revision"]})
+        self.assertTrue(result["applied"])
+        self.assertEqual(json.loads(config.read_text())["other"], "changed")
+        self.request("POST", BASE + "client-preview", 409, data={**data, "mode": "multi_project_readonly"})
+        backup = {"backup_id": result["backup_id"]}
+        undo, _ = self.request("POST", BASE + "rollback-preview", data=backup)
+        self.assertFalse(undo["rolled_back"])
+        self.request("POST", BASE + "rollback", 409, data={**backup, "revision": "stale", "confirmed": True})
+        self.request("POST", BASE + "rollback", data={**backup, "revision": undo["revision"], "confirmed": True})
+        self.assertEqual(config.read_text(), '{"other":"changed"}')
+
+    def test_client_profile_rejects_foreign_files_and_arbitrary_targets(self):
+        body = {"profile": "claude", "mode": "skill_only"}
+        self.request("POST", BASE + "client-preview", 400, data={**body, "home": "/tmp"})
+        target = self.home / ".claude/skills/oksoko/SKILL.md"
+        target.parent.mkdir(parents=True)
+        target.write_text("---\nname: unrelated\n---")
+        self.request("POST", BASE + "client-preview", 409, data=body)
+        self.assertIn("unrelated", target.read_text())
+
+    def test_offline_local_checks_distinguish_access_and_client_session(self):
+        body = {"profile": "claude", "mode": "skill_only"}
+        cli, _ = self.request("POST", BASE + "client-check", data=body)
+        self.assertTrue(cli["cli"])
+        self.assertIsNone(cli["mcp"])
+        self.assertFalse(cli["client_session_verified"])
+        for mode in ("multi_project_readonly", "multi_project_workflows"):
+            body["mode"] = mode
+            plan, _ = self.request("POST", BASE + "client-preview", data=body)
+            self.request("POST", BASE + "client-apply", data={**body, "revision": plan["revision"], "confirmed": True})
+            check, _ = self.request("POST", BASE + "client-check", data=body)
+            self.assertTrue(check["mcp"], check)
+            self.assertTrue(check["tools"], check)
+            self.assertFalse(check["client_session_verified"])
+        (self.home / ".claude.json").write_text('{"mcpServers":{"oksoko":{"command":"untrusted"}}}')
+        with patch("oksoko.panel_client_checks.subprocess.run") as run:
+            check, _ = self.request("POST", BASE + "client-check", data=body)
+            self.assertFalse(check["mcp"])
+            run.assert_not_called()
+
+    def test_rollback_preserves_later_profile_owner_key(self):
+        for name in ("claude", "codex"):
+            body = {"profile": name, "mode": "multi_project_workflows"}
+            plan, _ = self.request("POST", BASE + "client-preview", data=body)
+            result, _ = self.request("POST", BASE + "client-apply", data={**body, "revision": plan["revision"], "confirmed": True})
+            if name == "claude":
+                backup = result["backup_id"]
+        self.request("POST", BASE + "rollback-preview", 409, data={"backup_id": backup})
+        self.assertTrue((self.engine.paths.config_dir / "external-owner.key").is_file())

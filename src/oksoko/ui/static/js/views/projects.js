@@ -640,7 +640,13 @@ export function deliverable(ctx, project, item) {
       h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
     item.verified && h("details", null, h("summary", null, t("files", {count: item.file_count})),
       h("ul", null, item.files.map(file => h("li", null, t("fileChange_" + file.status), " · ", file.path)))),
-    item.verified && h("div", {class: "row"}, button(t("preview"), () => deliveryPreview(ctx, project, item))));
+    item.verified && h("div", {class: "row delivery-actions"}, button(t("preview"), () => deliveryPreview(ctx, project, item)),
+      project.writable && button(t("askRevision"), () => {
+        const key = "new-chat:" + project.id;
+        if (!store.drafts.get(key)?.trim()) store.drafts.set(key, t("revisionDraft", {id: item.task_id}) + " — ");
+        store.revisionProject = project.id;
+        location.hash = "#/chat?" + new URLSearchParams({workspace: project.id});
+      })));
 }
 
 export function mountProjects(ctx) {

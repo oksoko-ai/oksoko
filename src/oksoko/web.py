@@ -3012,12 +3012,90 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             updated = engine.refresh_config()
         return 200, _runtime_settings_payload(updated)
 
+    def _client_connections(self, operation: str, path: str) -> dict:
+        from oksoko import client_integrations as clients, integrations
+
+        engine = self.server.jobs.engine
+        if self.path != path:
+            raise RequestError(400, "error.rejected")
+        if operation == "clients":
+            self._method("GET")
+            self._control_body({})
+            profiles = clients.audit_client_integrations(engine.paths)["profiles"]
+            work = self.server.work
+            return {"profiles": profiles, "writable": not engine.store._read_only,
+                    "queue_running": bool(work and work._thread.is_alive() and not work._stop.is_set())}
+
+        self._method("POST")
+        if operation == "client-check":
+            from oksoko.panel_client_checks import check_connection
+
+            data = self._control_body({"profile": str, "mode": str})
+            return check_connection(engine.paths, data["profile"], data["mode"])
+        rollback = operation.startswith("rollback")
+        commit = operation in {"client-apply", "rollback"}
+        fields = {"backup_id": str} if rollback else {"profile": str, "mode": str}
+        if commit:
+            self._require_writable_control()
+            fields.update(confirmed=bool, revision=str)
+        data = self._control_body(fields)
+        if commit and data["confirmed"] is not True:
+            raise RequestError(400, "error.rejected")
+
+        def review(plan, changes):
+            # Bind confirmation to private input and output, including unrelated
+            # client edits. Only the digest and public plan leave the server.
+            snapshot = [[str(c.path), c.before, c.after, c.action] for c in changes]
+            digest = hashlib.sha256(json.dumps([plan, snapshot], sort_keys=True).encode()).hexdigest()
+            if commit and (plan.get("blocked") or data["revision"] != digest):
+                raise RequestError(409, "error.local_state")
+            plan["revision"] = digest
+            if rollback:
+                # A later profile may share a key created by this backup.
+                removed = {str(c.path) for c in changes if c.kind == "owner_key" and c.after is None}
+                if removed:
+                    restored = {c.path: c.after for c in changes if c.kind == "mcp"}
+                    for profile in clients.discover_client_profiles(engine.paths):
+                        content = (restored[profile.mcp_path] if profile.mcp_path in restored
+                                   else integrations._load(profile.mcp_path))
+                        status, entry = clients._parse(content, profile.provider == "codex")
+                        args = (entry or {}).get("args", [])
+                        if (status not in {"missing", "present"} or not isinstance(args, list)
+                                or any(isinstance(arg, str) and arg.split("=", 1)[-1] in removed for arg in args)):
+                            raise RequestError(409, "error.local_state")
+                return
+            for change in changes:
+                if not change.before:
+                    continue
+                if change.kind == "skill":
+                    lines = change.before.splitlines()
+                    if (lines[0] != "---" or "---" not in lines[1:]
+                            or "name: oksoko" not in lines[1:lines.index("---", 1)]):
+                        raise RequestError(409, "error.local_state")
+                if change.kind == "mcp":
+                    _, entry = clients._parse(change.before, change.path.suffix == ".toml")
+                    if entry is not None and not integrations.can_replace_connection(
+                            entry, workflows=data["mode"] == clients.WORKFLOWS):
+                        raise RequestError(409, "error.local_state")
+
+        try:
+            with integrations._LOCK:
+                if rollback:
+                    return clients.rollback_integration_updates(engine.paths, data["backup_id"],
+                                                                confirm=commit, review=review)
+                return clients.apply_integration_updates(engine.paths, profiles=[data["profile"]],
+                                                         mode=data["mode"], confirm=commit, review=review)
+        except (ValueError, OSError):
+            raise RequestError(409, "error.local_state") from None
+
     def _integrations_api(self, path: str) -> dict:
         from oksoko import integrations
 
         engine = self.server.jobs.engine
         engine.require_control_context()
         operation = path.removeprefix("/api/integrations/")
+        if operation in {"clients", "client-check", "client-preview", "client-apply", "rollback-preview", "rollback"}:
+            return self._client_connections(operation, path)
         if operation == "status":
             self._method("GET")
             self._control_body({})
@@ -3272,6 +3350,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
+                     "auto_failover": project.auto_failover,
                      "work_folder": self._project_work_folder(project),
                      "writable": not self.server.jobs.engine.store._read_only,
                      "routing_configurable": self._project_routing_configurable(project)}

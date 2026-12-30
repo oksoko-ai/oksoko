@@ -289,3 +289,63 @@ assert.equal(advanced.open, false);
 assert.equal(pair.querySelector(".error").hidden, false);
 assert.equal(key.querySelector(".error").hidden, true);
 """)
+
+    def test_first_example_requires_project_account_and_explicit_submission(self):
+        self.browser(r"""
+const {showSetup} = await import("./js/components/setup-modal.js");
+const {applyPreferences} = await import("./js/i18n.js");
+applyPreferences({lang: "en"});
+const account = {id: "codex", kind: "codex", detected: true, ready: true};
+const setup = {ready: true, steps: {system: true, workspace: true}, providers: [account]};
+const posts = [];
+globalThis.fetch = async (path, options) => {
+  if (path === "/api/projects") return json({projects: [{id: "p", name: "P", providers: ["codex"], writable: true}]});
+  if (path === "/api/agents/status?project_id=p") return json({agents: [{...account, routable: true}]});
+  assert.equal(path, "/api/jobs");
+  posts.push(JSON.parse(options.body));
+  return json({id: "r", status: "queued"});
+};
+const dialog = showSetup(context, setup, true);
+const panel = dialog.querySelectorAll("input")[1];
+panel.checked = true;
+panel.fire("change");
+click(dialog, t("continue"));
+click(dialog, t("continue"));
+await flush();
+assert.equal(posts.length, 0);
+click(dialog, "Run first read-only task");
+await flush();
+assert.equal(posts.length, 1);
+assert.equal(posts[0].scope, "read_only");
+assert.equal(posts[0].provider, "codex");
+assert.equal(location.hash, "#/jobs?project=p&type=task&id=r");
+""")
+
+    def test_connection_panel_reviews_before_applying_and_remembers_backup(self):
+        self.browser(r"""
+const {mountSettings} = await import("./js/views/settings.js");
+const {applyPreferences} = await import("./js/i18n.js");
+applyPreferences({lang: "en"});
+location.hash = "#/settings?tab=integrations";
+const calls = [];
+globalThis.fetch = async (path, options) => {
+  if (path === "/api/projects") return json({projects: []});
+  if (path === "/api/integrations/status") return json({clients: {}});
+  if (path === "/api/integrations/clients") return json({writable: true, profiles: [
+    {profile_id: "codex", skills: [{status: "missing"}], mcp: {status: "missing", mode: null}}]});
+  calls.push([path, JSON.parse(options.body)]);
+  return json(path.endsWith("preview") ? {changes: [{action: "create", path: "fixture"}], revision: "r"}
+    : {backup_id: "backup", applied: true});
+};
+mountSettings(context);
+await flush();
+click(stage, t("preview"));
+await flush();
+assert.equal(calls.length, 1);
+assert.deepEqual(calls[0][1], {profile: "codex", mode: "skill_only"});
+click(dialogs, "Back up and apply");
+await flush();
+assert.equal(calls[1][1].confirmed, true);
+assert.equal(calls[1][1].revision, "r");
+assert.ok(stage.textContent.includes("Backup ID · backup"));
+""")

@@ -29,6 +29,11 @@ const composerLabels = {
   chatScope: ["Chat only · No project files", "Yalnızca sohbet · Proje dosyaları okunmaz"],
   workScope: ["Read-only · Only an explicitly selected folder is inspected.", "Salt okunur · Yalnızca açıkça seçilen klasör incelenir."],
   jointScope: ["Joint reply · No project files", "Ortak yanıt · Proje dosyaları okunmaz"],
+  inspectResult: ["SOLO · One read-only report", "SOLO · Tek salt okunur rapor"],
+  teamResult: ["TEAM · Worker and coordinator calls · Review the delivery before applying", "TEAM · İşçi ve koordinatör çağrıları · Uygulamadan önce teslimatı inceleyin"],
+  handoffOff: ["No automatic handoff", "Otomatik devir yok"],
+  handoff: ["Handoff needs another eligible account with quota", "Devir için kotası olan başka bir uygun hesap gerekir"],
+  jointResult: ["Several calls for one combined answer", "Tek ortak yanıt için birden çok çağrı"],
   isolated: ["Write in a separate copy", "Ayrı kopyada yazma"],
   confirmWrite: ["Allow writing in a separate copy", "Ayrı kopyada yazmaya izin ver"],
   projectReadOnly: ["Project submissions are unavailable in this session.", "Bu oturumda proje işi gönderilemez."],
@@ -115,13 +120,14 @@ function workSchedule(job) {
     missedSchedule(job) && h("span", {class: "schedule-note muted"}, t("workMissedSchedule")));
 }
 
-function workCard(job, open) {
+function workCard(job, open, revise) {
   return h("article", {class: "card"}, h("div", {class: "row between"}, h("h3", null, job.title),
     pill(t(job.status), isActive(job) ? "info" : job.status === "succeeded" ? "ok" : job.status === "failed" ? "danger" : "warn")),
     h("p", {class: "muted"}, modeLabel(job.mode)), workSchedule(job),
     job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", null, step.label))),
     job.result && h("p", {class: "wrap"}, job.result), (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
     h("div", {class: "row"}, button(t("workDetails"), () => open(false)),
+      job.result && job.chat_id && button(t("askRevision"), () => revise(job)),
       job.status === "failed" && button(t("workWhyFailed"), () => open(true))));
 }
 
@@ -354,7 +360,9 @@ export function mountChat(ctx) {
   let chat = null;
   let sending = null;
   let projects = null;
-  let composerMode = "chat";
+  const revision = store.revisionProject && store.revisionProject === store.chatWorkspace && !store.chatId;
+  delete store.revisionProject;
+  let composerMode = revision ? "write" : "chat";
   let selection = 0;
   let historyWorkspace = store.chatWorkspace;
   let threadSignature;
@@ -446,8 +454,9 @@ export function mountChat(ctx) {
   modeSwitch, projectOptions, authority, projectNotice, writeHint, writeApprovalField, error, feedback,
   h("div", {class: "composer-bar work-actions"}, send));
 
+  const resume = button(t("setup"), () => void run(resume, error, ctx.reopenSetup));
   const mainCol = h("div", {class: "chat-main"},
-    historyError, threadError, thread, availabilityNotice, form);
+    ctx.reopenSetup && resume, historyError, threadError, thread, availabilityNotice, form);
   ctx.stage.append(h("section", {class: "view work-view"}, mainCol));
 
   function setMode(next) {
@@ -512,7 +521,11 @@ export function mountChat(ctx) {
     send.replaceChildren(composerMode === "chat" && !busy && !newAttempt ? sendIcon : "", label);
     const scope = composerMode === "chat" ? copy("chatScope") : composerMode === "joint" ? copy("jointScope")
       : composerMode === "work" ? copy("workScope") : writing ? copy("isolated") : t("readOnly");
-    authority.textContent = [scope, (projectAction() && projectProvider.value) || copy("automaticAgent"),
+    const calls = writing ? copy("teamResult") : composerMode === "inspect" ? copy("inspectResult")
+      : composerMode === "joint" ? copy("jointResult") : "";
+    const handoffOff = projectAction() ? project?.auto_failover === false || project?.providers?.length < 2
+      : ctx.autoFailover?.() === false;
+    authority.textContent = [scope, calls, copy(handoffOff ? "handoffOff" : "handoff"), (projectAction() && projectProvider.value) || copy("automaticAgent"),
       projectAction() && projectModel.value.trim(), projectAction() && projectEffort.value.trim(),
       copy("noPaidFallback")].filter(Boolean).join(" · ");
     const notice = availabilityError === "chat_no_service" ? availability || t("chatNoAgentAvailable")
@@ -549,13 +562,23 @@ export function mountChat(ctx) {
     const message = (text, user) => h("article", {class: "message " + (user ? "user" : "assistant")},
       h("strong", null, user ? t("you") : "Oksoko"), h("p", {class: "wrap"}, text));
     const hasContent = messages.length > 0 || inlineJobs.length > 0 || optimistic;
+    resume.hidden = Boolean(hasContent || store.chatId || store.chatWorkspace);
     const isLoading = Boolean(store.chatId && !chat && threadError.hidden);
     mainCol.classList.toggle("is-empty", !hasContent && !isLoading);
     thread.hidden = !hasContent && !isLoading;
     if (hasContent) {
       thread.replaceChildren(
         ...messages.map(item => message(item.text, item.role === "user")),
-        ...inlineJobs.map(job => workCard(job, why => { updateDetails = openWorkDetails(ctx, job, why); })),
+        ...inlineJobs.map(job => workCard(job, why => { updateDetails = openWorkDetails(ctx, job, why); }, item => {
+          if (isBusy()) return;
+          setMode("chat");
+          if (!editor.value.trim()) {
+            editor.value = t("askRevision") + " · " + item.title + " — ";
+            store.drafts.set(draftKey(), editor.value);
+            updateComposer();
+          }
+          editor.focus();
+        })),
         ...(optimistic ? [message(optimistic, true), h("p", {class: "muted", role: "status"}, t("chatWorking"))] : []));
     } else if (isLoading) {
       thread.replaceChildren(empty(t("loading")));
