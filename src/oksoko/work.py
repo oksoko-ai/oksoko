@@ -1151,9 +1151,12 @@ class WorkService:
                    WHEN title = 'New chat' THEN ? ELSE title END WHERE id = ?""", (now_text, title, chat_id),
             )
             row = self._row(connection, job_id)
-            # Still inside the history transaction and project admission lock.
-            # Roll back both the conversation and job if the directory moved.
-            verify_binding(folder, row)
+            if admission is not None:
+                # History already excludes forget and rebind. Grant edits use the
+                # project startup lock, so keep it through the actual history commit.
+                with self.engine.store.project_settings_lock(admission.project_id):
+                    verify_binding(folder, row)
+                    connection.commit()
         self._wake.set()
         with self.conversations._database() as connection:
             return self._public(connection, row)

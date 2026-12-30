@@ -2192,6 +2192,10 @@ class StateStore:
             raise StoreError("Project is no longer registered.")
         return row
 
+    def project_settings_lock(self, project_id: str) -> AbstractContextManager[None]:
+        """Serialize a bound history commit with registration and provider grant changes."""
+        return self._startup_lock(project_id)
+
     def project_admission(self) -> AbstractContextManager[None]:
         """Acquire before history or bot writers, or the state writer used by forget.
 

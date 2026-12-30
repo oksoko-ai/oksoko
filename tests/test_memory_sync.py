@@ -283,6 +283,77 @@ class MemorySyncTests(unittest.TestCase):
                 if boundary != "release":
                     self.call(server, name="oksoko_close_session", **session)
 
+    def test_notes_changed_during_serialization_withhold_all_modes_and_keep_cursor(self):
+        for mode in ("full", "summary", "delta", "search"):
+            with self.subTest(mode=mode):
+                self.notes.write_text("original", encoding="utf-8")
+                baseline = self.call(mode="summary")
+                self.notes.write_text("withdrawn marker", encoding="utf-8")
+                args = {"mode": mode}
+                if mode == "search":
+                    args["query"] = "marker"
+                if mode == "delta":
+                    args.update(cursor=baseline["cursor"], context_retained=True)
+
+                def withdraw(data):
+                    encoded = redact_data(data)
+                    self.assertIn("withdrawn marker", str(encoded))
+                    if mode in ("full", "delta"):
+                        self.notes.unlink()
+                    else:
+                        self.notes.write_text("replacement", encoding="utf-8")
+                    return encoded
+
+                with patch("oksoko.mcp_server.redact_data", side_effect=withdraw):
+                    denied = self.call(denied=True, **args)
+                self.assertIn("UNAUTHORIZED", str(denied))
+                self.assertNotIn("withdrawn marker", str(denied))
+                self.assertNotIn("withdrawn marker", repr(self.server._memory_sync._projects))
+                retry = self.delta(baseline)
+                self.assertEqual(retry["mode"], "delta")
+                self.assertTrue(retry["changed"] if self.notes.exists() else retry["deleted"])
+
+    def test_full_binds_the_actual_read_even_if_notes_are_immediately_restored(self):
+        self.notes.write_text("stable", encoding="utf-8")
+        read_notes = self.engine.memory.read_notes
+
+        def transient(root):
+            if read.call_count == 1:
+                return "transient marker"
+            return read_notes(root)
+
+        with patch.object(self.engine.memory, "read_notes", side_effect=transient) as read:
+            denied = self.call(mode="full", denied=True)
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("transient marker", str(denied))
+
+    def test_stdio_notes_removed_after_frame_encoding_preserve_cursor(self):
+        self.notes.write_text("original", encoding="utf-8")
+        baseline = self.call(mode="summary")
+        self.notes.write_text("wire marker", encoding="utf-8")
+        args = dict(mode="delta", cursor=baseline["cursor"], context_retained=True, project_path=str(self.path))
+        encode = json.dumps
+        wire = "".join(encode({"jsonrpc": "2.0", "id": number, "method": "tools/call",
+                               "params": {"name": "oksoko_read_memory", "arguments": args}}) + "\n"
+                       for number in (1, 2))
+
+        def serialize(data, **kwargs):
+            encoded = encode(data, **kwargs)
+            if isinstance(data, dict) and data.get("id") == 1 and "jsonrpc" in data and "wire marker" in encoded:
+                self.notes.unlink()
+            return encoded
+
+        out = io.BytesIO()
+        with patch("oksoko.mcp_server.json.dumps", side_effect=serialize):
+            self.server.serve_stdio(io.BytesIO(wire.encode()), out)
+        self.assertFalse(self.notes.exists())
+        self.assertNotIn(b"wire marker", out.getvalue())
+        denied, retry = map(json.loads, out.getvalue().splitlines())
+        self.assertTrue(denied["result"]["isError"])
+        delta = json.loads(retry["result"]["content"][0]["text"])
+        self.assertEqual(delta["mode"], "delta")
+        self.assertTrue(delta["deleted"])
+
     def test_removed_or_revised_entries_withhold_reply_and_preserve_delivered_cursor(self):
         for mode in ("summary", "search", "delta"):
             with self.subTest(mode=mode):

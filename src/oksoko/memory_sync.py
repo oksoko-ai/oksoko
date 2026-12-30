@@ -133,12 +133,12 @@ def _edit(previous: _Fingerprint, current: _Fingerprint, text: str) -> dict | No
             "delete": previous.length - start - tail, "insert": text[start:end]}
 
 
-def _full(engine: OksokoEngine, project: ProjectRecord, checkpoint: CheckpointRecord | None) -> dict:
+def _full(project: ProjectRecord, checkpoint: CheckpointRecord | None, text: str) -> dict:
     """Keep legacy full-read keys and hash semantics, including non-development projects."""
     if project.workspace_type != WorkspaceType.DEVELOPMENT:
         return {"project_id": project.project_id, "sha256": hashlib.sha256(b"").hexdigest(),
                 "devam_md": "", "checkpoint": redact_data(asdict(checkpoint)) if checkpoint else None}
-    text, sha = engine.memory.read_committed(Path(project.canonical_path), checkpoint)
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return {"project_id": project.project_id, "sha256": sha, "devam_md": redact_secrets(text)}
 
 
@@ -232,14 +232,26 @@ class MemorySync:
         include_stale = args.get("include_stale", False)
 
         def snapshot():
-            return self._snapshot(engine, project_id, mode, allow_entries, include_stale)
+            checkpoint, entries, incomplete = self._snapshot(engine, project_id, mode, allow_entries, include_stale)
+            notes = ""
+            if project.workspace_type == WorkspaceType.DEVELOPMENT:
+                if mode == "full":
+                    notes, _ = engine.memory.read_committed(root, checkpoint)
+                else:
+                    raw = engine.memory.read_notes(root)
+                    incomplete |= raw.endswith("\n...[devam.md truncated by Oksoko]")
+                    notes = without_managed_blocks(raw)
+                    if not notes.strip():
+                        notes = ""
+            return checkpoint, entries, incomplete, notes
 
-        def fingerprint(checkpoint, entries, incomplete):
+        def fingerprint(checkpoint, entries, incomplete, notes):
             return self._digest(json.dumps([asdict(checkpoint) if checkpoint else None, entries, incomplete],
-                                           sort_keys=True))
+                                           sort_keys=True)), self._digest(notes)
 
-        checkpoint, entries, incomplete = snapshot()
-        expected = fingerprint(checkpoint, entries, incomplete)
+        # Render from the same bounded view we fingerprint. Only digests survive the read.
+        checkpoint, entries, incomplete, notes = snapshot()
+        expected = fingerprint(checkpoint, entries, incomplete, notes)
 
         def verify() -> None:
             if fingerprint(*snapshot()) != expected:
@@ -247,18 +259,11 @@ class MemorySync:
 
         pending.verify = verify
         if mode == "full":
-            return _full(engine, project, checkpoint)
+            return _full(project, checkpoint, notes)
         sections = {}
         if checkpoint:
             sections, clipped = _checkpoint_sections(checkpoint)
             incomplete |= clipped
-        notes = ""
-        if project.workspace_type == WorkspaceType.DEVELOPMENT:
-            raw = engine.memory.read_notes(root)
-            incomplete |= raw.endswith("\n...[devam.md truncated by Oksoko]")
-            notes = without_managed_blocks(raw)
-        if not notes.strip():
-            notes = ""
         if mode == "search":
             workspace = entries.copy()
             if notes:

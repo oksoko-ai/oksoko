@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -204,6 +204,40 @@ class MultiProjectTests(unittest.TestCase):
         with service.conversations._database() as db:
             for table in ("panel_work", "chats"):
                 self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+
+    def test_work_submit_rechecks_grants_under_settings_lock_through_commit(self):
+        owner = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        self.call(owner, "work_list", self.first)
+        service = owner._work_service
+        store = self.engine.store
+        request = {"mode": "analysis", "text": "Review", "request_id": "one"}
+        lock = store.project_settings_lock
+        row = service._row
+        transactions = []
+
+        def capture(connection, *args, **kwargs):
+            transactions.append(connection)
+            return row(connection, *args, **kwargs)
+
+        @contextmanager
+        def settings(project_id):
+            if len(transactions) == 1:
+                store.update_project_settings(project_id, allowed_providers=["codex"])
+            with lock(project_id):
+                self.assertTrue(transactions[-1].in_transaction)
+                yield
+                self.assertFalse(transactions[-1].in_transaction)
+
+        with (patch.object(store, "project_settings_lock", side_effect=settings),
+              patch.object(service, "_row", side_effect=capture)):
+            denied = self.call(owner, "work_submit", self.first, denied=True, **request)
+            self.assertIn("UNAUTHORIZED", denied)
+            self.assertFalse(service._wake.is_set())
+            with service.conversations._database() as db:
+                for table in ("panel_work", "chats"):
+                    self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0)
+            job = self.call(owner, "work_submit", self.first, **request)
+            self.assertEqual(job["status"], "queued")
 
     def test_work_submit_rolls_back_late_swap_and_checks_replay(self):
         owner = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
