@@ -293,6 +293,37 @@ class WorkExecutionAndBoundedAutopilotTests(unittest.TestCase):
         self.assertEqual(done_noop["status"], "succeeded")
         self.assertEqual(done_noop["result"], "No concrete risks found in the reviewed files.")
 
+    def test_independent_review_cannot_override_an_incorrect_folder_count(self):
+        folder = self.projects / "count"
+        folder.mkdir()
+        _create_twenty_nested_files(folder)
+        stages = []
+
+        def answer(request, _):
+            stages.append(request.working_dir.name)
+            return FakeScriptStep(stdout="19 files")
+
+        service = self.make_service([_fake_adapter(name, answer) for name in ("one", "two", "three")])
+        run_at = datetime.now(timezone.utc) + timedelta(minutes=3)
+        for mode in ("tournament", "autopilot"):
+            with self.subTest(mode=mode):
+                stages.clear()
+                options = {} if mode == "tournament" else {
+                    "run_at": run_at.isoformat(),
+                    "autopilot": {"max_steps": 1, "max_repairs": 0, "verification": "independent_agent"},
+                }
+                job = service.submit(None, {
+                    "text": "How many files are in this folder?", "folder": "count",
+                    "mode": mode, "request_id": uuid4().hex, **options,
+                })
+                if mode == "autopilot":
+                    service.approve(job["id"], job["approval"]["digest"])
+                with patch("oksoko.work._timestamp", return_value=(run_at + timedelta(seconds=1)).isoformat()):
+                    done = self._run_claimed(service, job["id"])
+                self.assertEqual(done["status"], "failed")
+                self.assertIn("20 eligible files", done["error"])
+                self.assertEqual(stages, ["candidate-a" if mode == "tournament" else "autopilot-step-1"])
+
     def test_legacy_autopilot_schedule_and_approval_preserved(self) -> None:
         adapter = _fake_adapter("one", lambda req, _: FakeScriptStep(stdout="Concise grounded summary."))
         service = self.make_service([adapter])

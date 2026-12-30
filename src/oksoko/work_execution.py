@@ -41,8 +41,8 @@ from oksoko.security import (
 )
 from oksoko.store import StoreError
 from oksoko.smart_routing import selection_line
-from oksoko.verification import ResultValidationReport, is_empty_answer, validate_work_result
-from oksoko.work_folders import FolderError
+from oksoko.verification import ResultValidationReport, is_empty_answer, is_truncated_answer, validate_work_result
+from oksoko.work_folders import FolderError, snapshot_inventory_matches
 
 if TYPE_CHECKING:
     from oksoko.work import WorkService
@@ -264,6 +264,10 @@ _STORED_CUT = re.compile(r"…\[truncated by Oksoko: ([1-9][0-9]*) chars\]\Z")
 
 
 def _cut_report(text: str, joined: str | None = None) -> bool:
+    return is_truncated_answer(text, joined=joined)
+
+
+def _legacy_marker(text: str, joined: str | None = None) -> bool:
     suffix = OUTPUT_TRUNCATION_MARKER.strip()
     if text.rstrip().endswith(suffix):
         return True
@@ -285,7 +289,7 @@ def _cut_report(text: str, joined: str | None = None) -> bool:
 
 def cut_legacy_report(text: str, joined: str | None = None, *, worker: bool = True) -> bool:
     """Tell whether an older version can have saved a cut answer without its marker."""
-    if _cut_report(text, joined):
+    if _legacy_marker(text, joined):
         return True
     suffix = OUTPUT_TRUNCATION_MARKER.strip()
     joined = joined or ""
@@ -1183,24 +1187,19 @@ class WorkExecution:
     def _validate_result(
         self, output: str, *, task_id: str | None = None, joined: str | None = None,
     ) -> ResultValidationReport:
+        snapshot = self._snapshot_dir()
         report = validate_work_result(
-            self.job["text"], output, project_dir=self._snapshot_dir(),
+            self.job["text"], output, project_dir=snapshot,
             joined=joined, has_folder=bool(self.folder),
         )
+        if report.verified and snapshot is not None and not snapshot_inventory_matches(snapshot, report.expected_paths):
+            report = validate_work_result(self.job["text"], output, joined=joined, has_folder=True)
         if task_id is not None and (not report.passed or report.checks):
             self.service.record_verdict(self.job_id, task_id, report.passed, verifier="fixed_tests")
         return report
 
     def _review_task(self, output: str, producers: set[str], task_id: str) -> list[dict[str, Any]]:
-        report = self._validate_result(output, task_id=task_id)
-        if not report.passed:
-            status = "needs_review" if report.category == "truncated" else "failed"
-            exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
-            raise exc_cls(
-                report.reason or "Ajan geçerli bir sonuç döndürmedi.",
-                status=status,
-                verification=list(report.checks),
-            )
+        report = self._require_valid_result(output, task_id)
         deterministic = list(report.checks)
         allowed = self._remaining(producers)
         if not self._choose(allowed):
@@ -1217,6 +1216,18 @@ class WorkExecution:
         if passed is not None:
             self._record_agent_verdict(task_id, passed, checks)
         return deterministic + checks
+
+    def _require_valid_result(self, output: str, task_id: str) -> ResultValidationReport:
+        report = self._validate_result(output, task_id=task_id)
+        if not report.passed:
+            status = "needs_review" if report.category == "truncated" else "failed"
+            exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
+            raise exc_cls(
+                report.reason or "Ajan geçerli bir sonuç döndürmedi.",
+                status=status,
+                verification=list(report.checks),
+            )
+        return report
 
     def _team(self, *, council: bool = False) -> tuple[str, list[dict[str, Any]]]:
         plan: tuple[PlannedStep, ...] = (
@@ -1287,15 +1298,7 @@ class WorkExecution:
             "author", self._prompt("Prepare a substantive answer that can be independently evaluated."),
             allowed=self._remaining({critic, judge}), pinned=author,
         )
-        report = self._validate_result(text, task_id=submission.task_id)
-        if not report.passed:
-            status = "needs_review" if report.category == "truncated" else "failed"
-            exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
-            raise exc_cls(
-                report.reason or "Ajan geçerli bir sonuç döndürmedi.",
-                status=status,
-                verification=list(report.checks),
-            )
+        report = self._require_valid_result(text, submission.task_id)
         criticism, critique = self._stage(
             "critic", self._prompt("Challenge material claims and identify missing evidence or overly confident conclusions.",
                                    answer=text), allowed=self._remaining({author, submission.director_provider, judge}),
@@ -1326,6 +1329,8 @@ class WorkExecution:
             used_authors.add(outcome.director_provider)
             # Use the same sanitized answer prefix for judging and reporting.
             answer = text[:answer_limit]
+            report = self._require_valid_result(answer, outcome.task_id)
+            verdicts.extend({**check, "label": f"{label} · {check['label']}"} for check in report.checks)
             phase = f"judge-{label.lower()}"
             reviewers = self._remaining(set(authors) | used_authors)
             checks, passed = self._review(phase, answer, reviewers, pinned=judge, candidate_label=f"Candidate {label}")
@@ -1487,7 +1492,7 @@ class WorkExecution:
             round_checks: list[dict[str, Any]] = []
             failure_reasons: list[str] = []
 
-            if verification_mode in ("deterministic", "both"):
+            if self.folder or verification_mode in ("deterministic", "both"):
                 report = self._validate_result(last_output, task_id=last_task_id)
                 round_checks.extend(report.checks)
                 if not report.passed:

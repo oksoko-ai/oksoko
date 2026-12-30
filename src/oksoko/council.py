@@ -628,7 +628,7 @@ def _failure_code(result, raw, process, evidence, attempt, output):
         return "spawn_error"
     if (process and process.returncode != 0) or (raw and raw.returncode not in (-1, 0)):
         return "nonzero_exit"
-    if (is_truncated_answer(output) or process and (
+    if (is_truncated_answer(output) or (raw and raw.raw_metadata.get("output_truncated") is True) or process and (
         process.output_incomplete or process.stdout_truncated and not process.stdout_validation
     )):
         return "truncated_output"

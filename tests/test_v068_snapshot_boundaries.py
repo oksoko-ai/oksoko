@@ -642,6 +642,33 @@ class SnapshotBoundaryTests(unittest.TestCase):
 
         return patch.object(cls, operation, refuse)
 
+    def test_new_inventory_cannot_silently_skip_an_unreadable_child(self):
+        self.file(self.parent / "notes.txt")
+        unreadable = self.file(self.parent / "private" / "inside.txt").parent
+        job = self.submit(self.parent)
+        with self.refuse_directory(unreadable):
+            result = self.run_job(job)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(self.general.calls)
+
+    def test_recovered_inventory_needs_the_complete_original_path_set(self):
+        self.file(self.parent / "notes.txt")
+        self.file(self.parent / "nested" / "inside.txt")
+        folder = self.parent.relative_to(self.folders).as_posix()
+        job = self.work.submit(None, {
+            "text": "List all files", "mode": "shadow", "request_id": "inventory", "folder": folder,
+        })
+        snapshot = self.retained_snapshot(job["id"])
+        self.work.folders.snapshot(self.work.folders.bind(folder), snapshot, project_id=self.project.project_id)
+        (snapshot / "nested" / "inside.txt").unlink()
+        self.work.save_stage(job["id"], "watch", {
+            "director_provider": self.general.name, "task_id": "prior", "output": "notes.txt",
+            "worker_results": [], "complete": True,
+        })
+        result = self.run_job(job)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(self.general.calls)
+
     def test_legacy_pause_keeps_ignoring_an_unreadable_child(self):
         unreadable = self.file(self.parent / "unreadable" / "inside.txt").parent
         job, _ = self.legacy_snapshot(self.parent)

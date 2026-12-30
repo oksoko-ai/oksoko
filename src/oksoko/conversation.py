@@ -25,7 +25,7 @@ from oksoko.models import (
 )
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
-from oksoko.runner import OUTPUT_TRUNCATION_MARKER
+from oksoko.verification import is_truncated_answer
 from oksoko.security import MAX_REPLY_CHARS, sanitize_persisted_text
 from oksoko.store import LeaseConflictError, StoreError, is_sqlite_contention
 from oksoko.work_folders import FolderError, WorkFolders
@@ -118,7 +118,7 @@ def _timestamp() -> str:
 
 def _truncated(saved: str) -> bool:
     # The store cuts a saved text and the runner cuts raw output, each with its own marker.
-    return "[truncated by Oksoko:" in saved or OUTPUT_TRUNCATION_MARKER.strip() in saved
+    return is_truncated_answer(saved)
 
 
 def _private_directory(directory: Path) -> None:
@@ -331,7 +331,10 @@ def _reply(outcome: RunOutcome, *, requires_final_message: bool) -> str:
         raise ConversationError(503, _NO_SERVICE, retryable=True)
     if outcome.task.status == TaskStatus.FAILED and outcome.task.error_message == translate("en", "error.no_output"):
         raise ConversationError(502, "The chat provider returned an empty reply. Try again.", retryable=True)
-    if outcome.task.status != TaskStatus.SUCCEEDED:
+    # Show the marked partial reply without recording successful task completion.
+    partial = (outcome.task.status == TaskStatus.NEEDS_REVIEW
+               and is_truncated_answer(outcome.final_message or ""))
+    if outcome.task.status != TaskStatus.SUCCEEDED and not partial:
         raise ConversationError(502, "The chat provider could not complete the request. Try again.")
     # Codex can return its JSON event stream when no assistant message was produced.
     output = outcome.final_message

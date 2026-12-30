@@ -23,6 +23,7 @@ from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.security import PROVIDER_PATH_ENV, contains_private_key_content, redact_secrets
 from oksoko.store import StateStore, StoreError
+from oksoko.verification import eligible_relative_paths
 
 _ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
 _EXCLUDES = [
@@ -68,6 +69,22 @@ class _SnapshotFilters:
     legacy_paths: set[Path]
     legacy_identities: set[str]
     legacy_archives: dict[str, Path]
+
+
+def _inventory_digest(paths: tuple[str, ...]) -> bytes:
+    return hashlib.sha256(json.dumps(paths, ensure_ascii=True).encode("ascii")).hexdigest().encode("ascii")
+
+
+def snapshot_inventory_matches(snapshot: Path, paths: tuple[str, ...]) -> bool:
+    """A legacy filter stamp alone cannot attest to the paths actually copied."""
+    try:
+        fd = get_platform().open_nofollow(snapshot.with_name(".snapshot-inventory"), os.O_RDONLY, nonblocking=True)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and stream.read(65) == _inventory_digest(paths))
+    except (OSError, UnsafePathError):
+        return False
 
 
 class WorkFolders:
@@ -380,7 +397,9 @@ class WorkFolders:
                                     resources.callback(os.close, child)
                                     info = os.fstat(child)
                             except (OSError, UnsafePathError):
-                                if legacy_stamp_ns is None or not (
+                                if legacy_stamp_ns is None:
+                                    raise FolderError("Cannot read a project subdirectory.") from None
+                                if not (
                                     filters.legacy_paths or filters.legacy_identities or filters.moved_identities
                                 ):
                                     continue
@@ -448,9 +467,11 @@ class WorkFolders:
                     content = stream.read(_MAX_FILE + 1)
                     final = os.fstat(stream.fileno())
             except (OSError, UnsafePathError):
-                return
-            if (len(content) > _MAX_FILE or len(content) != initial.st_size or final.st_nlink != 1
-                    or initial.st_mtime_ns != final.st_mtime_ns or b"\0" in content):
+                raise FolderError("Cannot read a project file.") from None
+            if (len(content) != initial.st_size or final.st_nlink != 1
+                    or initial.st_mtime_ns != final.st_mtime_ns):
+                raise FolderError("A project file changed while being copied.")
+            if b"\0" in content:
                 return
             try:
                 text = content.decode("utf-8")
@@ -540,6 +561,10 @@ class WorkFolders:
                 pending_stamp = Path(directory) / "filters"
                 with open(pending_stamp, "x", encoding="ascii", opener=_private_file) as output:
                     output.write("v2:" + filters.fingerprint)
+                inventory = Path(directory) / "inventory"
+                with open(inventory, "xb", opener=_private_file) as output:
+                    output.write(_inventory_digest(eligible_relative_paths(copy)))
+                os.replace(inventory, destination.with_name(".snapshot-inventory"))
                 os.replace(pending_stamp, stamp)
             os.rename(copy, destination)
 

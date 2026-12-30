@@ -166,7 +166,9 @@ from oksoko.store import (
 )
 from oksoko.timeline import handoff_measurements, reset_timing
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
-from oksoko.verification import VerificationReport, check_delivery_acceptance, is_truncated_answer
+from oksoko.verification import (
+    VerificationReport, check_delivery_acceptance, is_denial_answer, is_empty_answer, is_truncated_answer,
+)
 from oksoko.warm_codex import ManagedWarmTurn
 from oksoko.workspace_workflows import build_workspace_workflow_prompt
 
@@ -246,7 +248,7 @@ def _conversation_attempt_output(result: RunResult) -> str | None:
 
 
 def _council_worker_output(result: RunResult) -> str:
-    if OUTPUT_TRUNCATION_MARKER.strip() in result.output_text:
+    if is_truncated_answer(result.output_text):
         return OUTPUT_TRUNCATION_MARKER
     if result.raw_metadata.get("missing_final_message"):
         return ""
@@ -258,14 +260,68 @@ def _has_usable_output(result: RunResult) -> bool:
         return False  # Codex output_text can still hold the raw event stream.
     final = result.raw_metadata.get("final_message")
     text = final if isinstance(final, str) and final.strip() else result.output_text
-    return bool(text.replace(OUTPUT_TRUNCATION_MARKER.strip(), "").strip())
+    return not is_empty_answer(text.replace(OUTPUT_TRUNCATION_MARKER.strip(), ""))
 
 
-def _reject_missing_output(result: RunResult) -> RunResult:
-    """Turn a clean exit without an answer into a visible failure."""
-    if not result.ok or _has_usable_output(result):
-        return result
-    return replace(result, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=_NO_OUTPUT)
+def _answer_problem(result: RunResult, *, writing: bool = False, workflow: bool = False) -> str | None:
+    """A clean process exit can still leave an unusable result."""
+    if not result.ok:
+        return None
+    answer = _conversation_attempt_output(result) or result.output_text
+    if result.raw_metadata.get("tool_denied") is True or is_denial_answer(answer):
+        return "The agent could not access the requested material or a tool was denied."
+    # A workflow validates its original answer before saving a stage. Keep that
+    # answer available for recovery, including any visible truncation marker.
+    if result.raw_metadata.get("output_truncated") is True or (not workflow and is_truncated_answer(answer)):
+        return _TRUNCATED_ANSWER
+    if not writing and not _has_usable_output(result):
+        return _NO_OUTPUT
+    return None
+
+
+def _capture_proof(
+    task_id: str, attempt_id: str, digest: str, claims: list[dict[str, str]], commands: object,
+    acceptance: AcceptanceReport | None = None,
+) -> dict[str, Any]:
+    proof = delivery_evidence(claims, commands, attempt_id, acceptance, digest, task_id=task_id)
+    if acceptance is not None:
+        # Persist a bounded receipt even for checks without a claim or recognized command.
+        # Command arguments, output and free-form diagnostics stay out of the journal.
+        proof["acceptance"] = {
+            "task_id": acceptance.task_id, "attempt_id": acceptance.attempt_id,
+            "bound_to": acceptance.bound_to, "digest": acceptance.digest(), "passed": acceptance.passed,
+            "checks": [{"status": r.status, "exit_code": r.exit_code} for r in acceptance.results],
+            "evidence_count": len(proof["evidence"]),
+        }
+    return proof
+
+
+def _matches_acceptance(
+    receipt: Any, records: list[Any], task_id: str, attempt_id: str | None, digest: str,
+) -> bool:
+    if (not isinstance(receipt, dict) or receipt.get("task_id") != task_id or not attempt_id
+            or receipt.get("attempt_id") != attempt_id or receipt.get("bound_to") != digest
+            or receipt.get("evidence_count") != len(records)):
+        return False
+    checks = receipt.get("checks")
+    if (not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)
+            or receipt.get("passed") is not all(c.get("status") == "passed" for c in checks)):
+        return False
+    for record in records:
+        if (not isinstance(record, dict) or record.get("task_id") != task_id
+                or record.get("attempt_id") != attempt_id or record.get("manifest_sha256") != digest):
+            return False
+        if record.get("source") == "attempt":
+            continue
+        if record.get("source") != "acceptance":
+            return False
+        index = record.get("check_index")
+        if (type(index) is not int or not 1 <= index <= len(checks)
+                or record.get("report_sha256") != receipt.get("digest")
+                or record.get("exit_code") != checks[index - 1].get("exit_code")
+                or checks[index - 1].get("status") != ("passed" if record.get("exit_code") == 0 else "failed")):
+            return False
+    return True
 
 
 def _quota_after_result(result: RunResult) -> bool:
@@ -331,6 +387,7 @@ class BillingAdmissionDenied(WorkerUnavailable):
 _CACHED_TASK_STATES = {TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW, TaskStatus.FAILED, TaskStatus.CANCELED}
 _NO_CHANGES = translate("en", "error.no_changes")
 _AGY_READONLY = translate("en", "error.agy_readonly")
+_TRUNCATED_ANSWER = "The agent returned a truncated answer."
 _NO_OUTPUT = translate("en", "error.no_output")
 _UNFINISHED_DELIVERY = translate("en", "error.unfinished_delivery")
 _UNCAPTURED_CHANGES = translate("en", "error.changes_not_captured")
@@ -1840,7 +1897,18 @@ class OksokoEngine:
             recorded = payload.get("proof")
             if (isinstance(recorded, dict) and isinstance(recorded.get("claims"), list)
                     and isinstance(recorded.get("evidence"), list)):
-                return summarize_proof(recorded["claims"], recorded["evidence"])
+                attempts = self.store.list_attempts(task_id)
+                latest = attempts[-1] if attempts else None
+                attempt_id = (latest["attempt_id"] if latest and latest["status"] == "succeeded"
+                              and latest["completion_verified"] and latest["session_id"] == event["session_id"]
+                              else None)
+                receipt = recorded.get("acceptance")
+                records = recorded["evidence"]
+                if receipt is not None or any(isinstance(r, dict) and r.get("source") == "acceptance" for r in records):
+                    if not _matches_acceptance(receipt, records, task_id, attempt_id, digest):
+                        records = []
+                return summarize_proof(recorded["claims"], records, task_id=task_id,
+                                       attempt_id=attempt_id, manifest_sha256=digest)
             task = self.store.get_task(task_id, project_id=project_id)
             if task:
                 return summarize_proof(extract_claims(task.result_summary or ""), ())
@@ -3015,6 +3083,7 @@ class OksokoEngine:
     def _check_comparison_acceptance(
         self, project: ProjectRecord, task: TaskRecord, bundle: DeliverableBundle, digest: str,
         criteria: Sequence[AcceptanceCriterion | Mapping[str, Any]], *, evidence: dict[str, Any] | None = None,
+        attempt_id: str | None = None,
     ) -> AcceptanceReport:
         # Reconstruct only delivered files so excluded content and worker side effects cannot
         # contribute to the check. The copy stays, like every checkout with delivered files.
@@ -3033,7 +3102,7 @@ class OksokoEngine:
         )
         handle.require_directories()
         report = run_acceptance_criteria(
-            criteria, handle.effective_working_dir, bound_to=digest,
+            criteria, handle.effective_working_dir, bound_to=digest, task_id=task.task_id, attempt_id=attempt_id,
             deadline=time.monotonic() + task.timeout_seconds,
             canceled=lambda: self.store.is_task_cancel_requested(task.task_id),
         )
@@ -5728,9 +5797,12 @@ class OksokoEngine:
                 quota_after_result = _quota_after_result(res)
                 claims = []
                 has_output = _has_usable_output(res)
-                if spec.permission_scope != PermissionScope.WORKSPACE_WRITE and not council_read:
-                    # Council reports a member without an answer as missing_report.
-                    res = _reject_missing_output(res)
+                # Council classifies missing reports separately using the original attempt.
+                writing = spec.permission_scope == PermissionScope.WORKSPACE_WRITE
+                problem = None if council_read and _council_evidence is not None else _answer_problem(res, writing=writing)
+                if problem:
+                    res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=problem)
+                if not writing and not council_read:
                     # Some adapters return a verified answer only in structured metadata.
                     # Persist it for cached TEAM workers as well as immediate handover.
                     if res.ok and not res.output_text.strip():
@@ -5915,7 +5987,7 @@ class OksokoEngine:
                             try:
                                 acceptance_report = self._check_comparison_acceptance(
                                     project, task_rec, deliverable_bundle, delivery_digest, _patch_candidate.criteria,
-                                    evidence=comparison_evidence,
+                                    evidence=comparison_evidence, attempt_id=att_id,
                                 )
                                 comparison_evidence["acceptance"] = {
                                     **acceptance_report.content(), "digest": acceptance_report.digest(),
@@ -5943,8 +6015,9 @@ class OksokoEngine:
                             else None
                         ),
                         deliverable_manifest_sha256=delivery_digest,
-                        delivery_proof=(delivery_evidence(
-                            claims, res.raw_metadata.get("check_commands"), att_id, acceptance_report, delivery_digest,
+                        delivery_proof=(_capture_proof(
+                            task_rec.task_id, att_id, delivery_digest, claims,
+                            res.raw_metadata.get("check_commands"), acceptance_report,
                         ) if delivery_digest else None),
                     )
                     if project_memory and attempt_num > 1:
@@ -6165,8 +6238,8 @@ class OksokoEngine:
                 final_status = (
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
                     TaskStatus.NEEDS_REVIEW if (
-                        quota_after_result or self.store.has_uncertain_launch(task_rec.task_id)
-                        or self._is_ambiguous_replay_risk(task_rec)
+                        problem == _TRUNCATED_ANSWER or (writing and problem) or quota_after_result
+                        or self.store.has_uncertain_launch(task_rec.task_id) or self._is_ambiguous_replay_risk(task_rec)
                     ) else
                     TaskStatus.FAILED
                 )
@@ -6348,8 +6421,7 @@ class OksokoEngine:
                 return True
             if len(answer) > MAX_REPLY_CHARS or is_truncated_answer(answer, joined=result.get("output")):
                 return True
-            return any(OUTPUT_TRUNCATION_MARKER.strip() in value or "…[truncated by Oksoko:" in value
-                       for value in (answer, result.get("output") or ""))
+            return is_truncated_answer(result.get("output") or "")
         stopped = False
 
         def record_skipped(index: int, status: TaskStatus, reason: str) -> None:
@@ -7572,8 +7644,18 @@ class OksokoEngine:
                 retain_worktree = bool(res.raw_metadata.get("retain_worktree"))
                 review_kind = ErrorKind.PROCESS_ERROR
                 has_output = _has_usable_output(res)
-                if permission_scope != PermissionScope.WORKSPACE_WRITE:
-                    res = _reject_missing_output(res)
+                writing = permission_scope == PermissionScope.WORKSPACE_WRITE
+                problem = _answer_problem(res, writing=writing, workflow=conversation_work)
+                partial_chat = None
+                if problem == _TRUNCATED_ANSWER and internal and resolved_mode == Mode.CHAT:
+                    message = _conversation_attempt_output(res)
+                    if message and is_truncated_answer(message):
+                        partial_chat = redact_secrets(message)
+                if problem:
+                    if writing or problem == _TRUNCATED_ANSWER:
+                        delivery_review = problem
+                    res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=problem)
+                director_proof = None
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
                         and not self.store.is_task_cancel_requested(task_rec.task_id)):
                     try:
@@ -7584,6 +7666,12 @@ class OksokoEngine:
                         )
                         if director_delivery.skipped_sensitive_files or director_delivery.ignored_files:
                             delivery_review = "Deliverable has excluded files. The checkout was retained for review."
+                        else:
+                            director_proof = _capture_proof(
+                                task_rec.task_id, att_id, director_delivery.manifest_sha256,
+                                extract_claims(_conversation_attempt_output(res) or res.output_text),
+                                res.raw_metadata.get("check_commands"),
+                            )
                     except NoWorktreeChanges:
                         if allow_no_changes:
                             delivery_review = _NO_OUTPUT
@@ -7746,6 +7834,7 @@ class OksokoEngine:
                         error_kind=ErrorKind.NONE,
                         deliverable_path=str(director_delivery.deliverable_dir) if director_delivery else None,
                         deliverable_manifest_sha256=director_delivery.manifest_sha256 if director_delivery else None,
+                        delivery_proof=director_proof,
                         completion_checkpoint=cp,
                         expected_session_id=current_session.session_id,
                         expected_fencing_token=current_session.fencing_token,
@@ -8052,6 +8141,7 @@ class OksokoEngine:
                     session=current_session,
                     director_provider=current_provider,
                     final_output="" if quota_after_result else redact_secrets(res.output_text),
+                    final_message=partial_chat,
                     worker_results=worker_results,
                     failovers=failovers,
                     checkpoint_id=cp.checkpoint_id,

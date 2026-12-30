@@ -21,7 +21,8 @@ from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.fleets import FleetMember, parse_fleet_members
 from oksoko.models import Mode, PermissionScope, TaskStatus, validate_task_timeout
 from oksoko.modes_advanced import AgentRequest, AgentResponse, WorkflowError
-from oksoko.runner import MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER
+from oksoko.runner import MAX_RECORD_BYTES
+from oksoko.verification import is_denial_answer, is_empty_answer, is_truncated_answer
 from oksoko.spend_ledger import SpendCaps, SpendLedger
 from oksoko.store import ContinuityState
 from oksoko.warm_codex import ManagedWarmTurn, WarmCodexError, WarmCodexPool
@@ -160,7 +161,8 @@ def _arena(engine, project, directory, args):
                 raise TimeoutError
             output = result.get("final_message") or result.get("output") or ""
             if (result["status"] != TaskStatus.SUCCEEDED.value or result["provider"] != member.profile
-                    or result.get("failovers") or OUTPUT_TRUNCATION_MARKER.strip() in output):
+                    or result.get("failovers") or is_empty_answer(output) or is_denial_answer(output)
+                    or is_truncated_answer(output, joined=result.get("output"))):
                 raise WorkflowError("No complete answer from the requested option")
             return AgentResponse(output, completed=True)
 

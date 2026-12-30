@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -133,13 +134,26 @@ class RerunAndRetentionTests(unittest.TestCase):
         self.original.enqueue(FakeScriptStep(write_file=("first.txt", "original edit")))
         original = self.run_original(permission_scope=PermissionScope.WORKSPACE_WRITE).task
         for adapter in (self.original, self.alternative):
-            adapter.enqueue(FakeScriptStep(write_file=("artifact.txt", "replayed artifact")))
-        rerun = self.engine.rerun_task(original.task_id, project_path=self.project, confirm=True)
+            adapter.enqueue(FakeScriptStep(stdout="Tests passed.", write_file=("artifact.txt", "replayed artifact")))
+        parse = self.original.parse_output
+        def with_check(process):
+            return replace(parse(process), raw_metadata={"check_commands": [{"kind": "test", "exit_code": 0}]})
+
+        with patch.object(self.original, "parse_output", side_effect=with_check), \
+                patch.object(self.alternative, "parse_output", side_effect=with_check):
+            rerun = self.engine.rerun_task(original.task_id, project_path=self.project, confirm=True)
         self.assertEqual(rerun.task.status, TaskStatus.SUCCEEDED)
         self.assertFalse((self.project / "artifact.txt").exists())
         delivery = self.engine.inspect_deliverable(self.project, rerun.task.task_id)
         expected_digest = hashlib.sha256((Path(delivery["deliverable_dir"]) / "manifest.json").read_bytes()).hexdigest()
         self.assertEqual(delivery["manifest_sha256"], expected_digest)
+        claim, = delivery["proof"]["claims"]
+        self.assertEqual(claim["status"], "verified")
+        ref, = claim["evidence"]
+        self.assertEqual(ref["task_id"], rerun.task.task_id)
+        self.assertEqual(ref["attempt_id"], self.store.list_attempts(rerun.task.task_id)[-1]["attempt_id"])
+        self.assertEqual(ref["manifest_sha256"], expected_digest)
+        self.assertEqual(delivery["proof"]["fixed_test_outcome"], "unknown")
         transitions = self.store.list_events(task_id=rerun.task.task_id, event_type="task.transitioned")
         self.assertEqual(transitions[0]["payload"]["manifest_sha256"], expected_digest)
         with self.assertRaises(PolicyViolationError):
