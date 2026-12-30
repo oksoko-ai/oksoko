@@ -3257,8 +3257,16 @@ class OksokoEngine:
             targets = self._probe_targets(providers, PermissionScope.READ_ONLY)
             for name in set(providers) - set(targets):
                 selection_denials.setdefault(name, ("unsupported_capability", _AGY_READONLY))
-        incompatible = (self._model_selection_denials(targets, model, effort, probe=probe_models)
-                        if model_denials is None else model_denials)
+        if policy == RoutingPolicy.SMART_ROUTING:
+            if smart_choices is None and prompt:
+                smart_choices = self.smart_choices(outcome_category(prompt), role.value, providers,
+                                                   model=model, effort=effort)
+            options["smart_choices"] = smart_choices
+        else:
+            smart_choices = None
+        incompatible = self._model_selection_denials(
+            targets, model, effort, probe=probe_models, choices=smart_choices,
+        ) if model_denials is None else model_denials
         options["model_denials"] = incompatible
         observations = (
             self._routing_snapshots([name for name in targets if name not in incompatible], model)
@@ -3328,11 +3336,6 @@ class OksokoEngine:
                     name, acks, evidence=billing_evidence.get(name, BillingEvidence()) if billing_evidence is not None else None,
                 )) is not None
             }
-        if policy == RoutingPolicy.SMART_ROUTING:
-            if smart_choices is None and prompt:
-                smart_choices = self.smart_choices(outcome_category(prompt), role.value, providers,
-                                                   model=model, effort=effort)
-            options["smart_choices"] = smart_choices
         if policy == RoutingPolicy.MAX_QUALITY and options.get("performance") is None and len(providers) > 1:
             options["performance"] = self._quality_performance(providers, role, prompt, model, effort)
         families = self._agent_families_map()
@@ -3735,33 +3738,48 @@ class OksokoEngine:
             reasons.append("configured model")
         return {"policy": RoutingPolicy(project.routing_policy).value, "reason": ", ".join(reasons)}
 
+    @staticmethod
+    def _requested_or_smart(
+        provider: str, model: str | None, effort: str | None, choices: dict[str, CandidateEvidence] | None,
+    ) -> tuple[str | None, str | None]:
+        # Resolve again on failover. Never carry another profile's override across attempts.
+        choice = (choices or {}).get(provider)
+        if choice and choice.status == "comparable":
+            profile, selected_model, selected_effort = choice.candidate
+            if profile == provider and model in (None, selected_model) and effort in (None, selected_effort):
+                return selected_model, selected_effort
+        return model, effort
+
     def _attempt_selection(
         self, provider: str, model: str | None, effort: str | None,
         choices: dict[str, CandidateEvidence] | None,
     ) -> tuple[str | None, str | None]:
-        # Resolve again on failover. Never carry another profile's override across attempts.
-        if choices and provider in choices:
-            profile, selected_model, selected_effort = choices[provider].candidate
-            if (profile == provider and model in (None, selected_model) and effort in (None, selected_effort)
-                    and not self._model_selection_denials([provider], selected_model, selected_effort, probe=False)):
-                model, effort = selected_model, selected_effort
-        return self._resolve_attempt_model(provider, model), effort
+        selected = self._requested_or_smart(provider, model, effort, choices)
+        if selected != (model, effort):
+            if denial := self._model_selection_denials([provider], *selected, probe=False).get(provider):
+                raise WorkerUnavailable(denial)
+        return self._resolve_attempt_model(provider, selected[0]), selected[1]
 
     def _model_selection_denials(
         self, providers: Collection[str], model: str | None, effort: str | None, *, probe: bool = True,
+        choices: dict[str, CandidateEvidence] | None = None,
     ) -> dict[str, str]:
-        if model is None and effort is None:
+        if model is None and effort is None and not choices:
             return {}
         denials = {}
         for name in providers:
+            selected_model, selected_effort = self._requested_or_smart(name, model, effort, choices)
+            if selected_model is None and selected_effort is None:
+                continue
             adapter = self.registry.get(name)
             if adapter is None:
                 denials[name] = f"Adapter {name!r} is not registered"
                 continue
             try:
-                selected_model = self._resolve_attempt_model(name, model) if effort is not None else model
+                if selected_effort is not None:
+                    selected_model = self._resolve_attempt_model(name, selected_model)
                 validate = adapter.validate_model_selection if probe else adapter.validate_passive_model_selection
-                validate(selected_model, effort)
+                validate(selected_model, selected_effort)
             except ValueError as exc:
                 denials[name] = str(exc)
         return denials
@@ -5031,7 +5049,9 @@ class OksokoEngine:
             work_model = (parent.execution_spec or {}).get("model")
         if work_model is not None:
             worker_execution_spec["model"] = work_model
-        if spec.default_effort:
+        if spec.default_effort and (
+            parent_task_id is None or (parent.execution_spec or {}).get("version", 1) == 2
+        ):
             worker_execution_spec["default_effort"] = True
         model, effort = work_model, spec.effort
         if _council_selection is not None:
@@ -5158,7 +5178,9 @@ class OksokoEngine:
             except PolicyViolationError as exc:
                 raise WorkerUnavailable(_bounded_reason(str(exc))) from exc
             if (work_model is not None or spec.effort is not None) and (
-                denial := self._model_selection_denials([chosen_provider], work_model, spec.effort).get(chosen_provider)
+                denial := self._model_selection_denials(
+                    [chosen_provider], work_model, spec.effort, choices=_worker_choices,
+                ).get(chosen_provider)
             ):
                 raise WorkerUnavailable(_bounded_reason(denial))
             self._enforce_explicit_reserve_admission(
@@ -6525,7 +6547,8 @@ class OksokoEngine:
         if len(keys) != len(set(keys)) or (idempotency_key is not None and idempotency_key in keys):
             raise PolicyViolationError("TEAM parent and subtasks must have distinct idempotency keys")
         execution_spec: dict[str, Any] = {
-            "version": 1,
+            # Older TEAM readers silently discard unknown subtask keys but refuse v2.
+            "version": 2 if any(sub.model is not None or sub.default_effort for sub in subtasks) else 1,
             "working_subdir": working_subdir,
             "working_dir": str(target_cwd),
             "model": model,
@@ -6572,6 +6595,14 @@ class OksokoEngine:
                 if existing_task.execution_spec is None:
                     raise PolicyViolationError("Legacy execution recipe requires manual review")
                 original = existing_task.execution_spec
+                if original.get("version", 1) == 1 and execution_spec["version"] == 2 and all(
+                    sub.model is None for sub in subtasks
+                ):
+                    # 0.8.8 encoded --delegate-effort default by omitting effort.
+                    # Keep the old binding while honoring the explicit default at launch.
+                    execution_spec["version"] = 1
+                    for item in plan:
+                        item.pop("default_effort", None)
                 if "cli_preferences" in original:
                     execution_spec["cli_preferences"] = original["cli_preferences"]
                 if original.get("working_dir") is not None and original.get("working_dir") != existing_task.working_dir:
@@ -6604,7 +6635,12 @@ class OksokoEngine:
 
         director_scope = self._director_scope(resolved_mode, permission_scope)
         targets = self._probe_targets(project.allowed_providers, director_scope)
-        incompatible = self._model_selection_denials(targets, model, effort)
+        if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
+            _director_choices = self.smart_choices(
+                outcome_category(clean_prompt), Role.DIRECTOR.value, project.allowed_providers,
+                model=model, effort=effort,
+            )
+        incompatible = self._model_selection_denials(targets, model, effort, choices=_director_choices)
         if director_provider in incompatible:
             raise PolicyViolationError(incompatible[director_provider])
         if director_provider is None and len(incompatible) == len(project.allowed_providers):
@@ -6732,11 +6768,6 @@ class OksokoEngine:
         director_req_caps = self._required_capabilities_for(Role.DIRECTOR, director_scope)
         loads = self.store.count_active_tasks_by_provider()
 
-        if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
-            _director_choices = self.smart_choices(
-                outcome_category(clean_prompt), Role.DIRECTOR.value, project.allowed_providers,
-                model=model, effort=effort,
-            )
         routing_decision: RoutingDecision | None = None
         if director_provider is not None:
             if (self.registry.explicit_dispatch_only(director_provider)
@@ -7673,7 +7704,7 @@ class OksokoEngine:
                     if quota_denied:
                         # All eligible agents exhausted or auto_failover disabled -> durable queue!
                         targets = self._probe_targets(project.allowed_providers, director_scope)
-                        incompatible = self._model_selection_denials(targets, model, effort)
+                        incompatible = self._model_selection_denials(targets, model, effort, choices=_director_choices)
                         compatible = [name for name in targets if name not in incompatible]
                         next_retry = self.router.next_retry_at_iso(
                             self._routing_snapshots(compatible, model), compatible,
@@ -8241,6 +8272,7 @@ class OksokoEngine:
                         continue
                     w_dec = self._route(
                         project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
+                        smart_choices={} if sub.default_effort else None,
                         allowed_providers=[sub.provider],
                         available_adapters={sub.provider} if sub.provider in installed else set(),
                         explicit_provider=True,
@@ -8254,6 +8286,7 @@ class OksokoEngine:
                 else:
                     w_dec = self._route(
                         project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
+                        smart_choices={} if sub.default_effort else None,
                         previous_task=existing_child,
                         allowed_providers=project.allowed_providers,
                         available_adapters=installed,

@@ -12,11 +12,13 @@ from unittest.mock import patch
 import test_v068_no_change_write as write_fixture
 import test_v080_mcp_attribution as mcp_fixture
 from oksoko.adapters.base import ModelOption
+from oksoko.adapters.claude import ClaudeAdapter
 from oksoko.adapters.fake import FakeScriptStep
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, load_global_config, save_global_config
 from oksoko.conversation import ConversationService
-from oksoko.models import Availability, QuotaSnapshot, QuotaWindow
+from oksoko.core import SubtaskSpec
+from oksoko.models import Availability, Mode, QuotaSnapshot, QuotaWindow, TaskStatus, team_recipe
 from oksoko.work import WorkService
 
 
@@ -99,6 +101,71 @@ class SmartLaunchTests(unittest.TestCase):
         self.cli("run", "--agent", "director", "Review")
         self.assertEqual(launched(self.director), (None, None))
 
+    def test_effort_only_requires_compatible_verified_model_for_each_role(self):
+        for adapter in (self.director, self.worker):
+            self.enterContext(patch.object(adapter, "model_catalog", return_value=ClaudeAdapter.model_catalog(adapter)))
+        args = ("run", "--agent", "director", "--effort", "max")
+        self.cli(*args, "Review", expected=1)
+        self.assertFalse(self.director.calls)
+        seed(self.engine, ("director", "director", "opus", "max", True),
+             ("worker", "worker", "opus", "max", True))
+        self.cli(*args, "--model", "sonnet", "Review", expected=1)
+        self.assertFalse(self.director.calls)
+        preview = self.engine.explain_route(self.repo, prompt="Review", effort="max")
+        self.assertEqual((preview["selected_provider"], preview["planned_model"]), ("director", "opus"))
+        for extra in ((), ("--delegate", "worker:Review"), ("--delegate", "Review")):
+            self.cli(*args, *extra, "Review")
+            self.assertEqual(launched(self.director), ("opus", "max"))
+        self.assertEqual([(req.model, req.effort) for req in self.worker.calls], [("opus", "max")] * 2)
+        self.cli("config", "--routing-policy", "MAX_QUOTA")
+        self.cli(*args, "Review", expected=1)
+        self.assertEqual(len(self.director.calls), 3)
+
+    def test_worker_recipe_versions_and_resume(self):
+        seed(self.engine, self.worker_choice)
+        def quota(adapter, left):
+            return QuotaSnapshot(
+                adapter.name, Availability.AVAILABLE if left else Availability.EXHAUSTED,
+                source="fake", confidence="high", account_scope=f"fixture-{adapter.name}",
+                windows=(QuotaWindow("5h", left),),
+            )
+
+        for adapter in (self.director, self.worker):
+            adapter.set_quota_snapshot(quota(adapter, 0))
+        for index, (options, version) in enumerate((
+            ({"effort": "low"}, 1), ({"model": "X"}, 2), ({"default_effort": True}, 2),
+        )):
+            outcome = self.engine.run_managed_task(
+                project_path=self.repo, prompt="Review", mode=Mode.TEAM, idempotency_key=f"plan-{index}",
+                subtasks=[SubtaskSpec("Review", "worker", **options)],
+            )
+            self.assertEqual(outcome.task.status, TaskStatus.PAUSED_QUOTA)
+            recipe = outcome.task.execution_spec
+            self.assertEqual(recipe["version"], version)
+            self.assertEqual(team_recipe(recipe), recipe["subtasks"])
+            self.assertIsNone(team_recipe(dict(recipe, version=3)))
+            if version == 2:
+                self.assertIsNone(team_recipe(dict(recipe, version=1)))
+            else:
+                self.assertEqual(team_recipe({k: v for k, v in recipe.items() if k != "version"}), recipe["subtasks"])
+        for adapter, left in ((self.director, 90), (self.worker, 60)):
+            snapshot = quota(adapter, left)
+            adapter.set_quota_snapshot(snapshot)
+            self.engine.set_quota_snapshot(snapshot)
+        for index, expected in enumerate(((None, "low"), ("X", None), (None, None))):
+            project = self.engine.require_project(self.repo)
+            task = self.engine.store.find_task_by_idempotency_key(project.project_id, f"plan-{index}")
+            resumed = self.engine.resume_project(self.repo, task_id=task.task_id, force=True)
+            self.assertEqual([result.task.status for result in resumed], [TaskStatus.SUCCEEDED])
+            self.assertEqual(launched(self.worker), expected)
+
+    def test_legacy_default_effort_idempotency_binding(self):
+        args = ("run", "--agent", "director", "--delegate", "worker:Review", "--idempotency-key", "legacy")
+        self.cli(*args, "Review")
+        self.cli(*args, "--delegate-effort", "default", "Review")
+        self.cli(*args, "--delegate-model", "X", "Review", expected=1)
+        self.assertEqual(len(self.worker.calls), 1)
+
     def test_saved_preference_and_solo_runtime_report(self):
         seed(self.engine, self.director_choice)
         self.cli("preferences", "set", "agent", "director")
@@ -170,6 +237,17 @@ class SmartMCPTests(unittest.TestCase):
         self.call(server, "delegate_worker", description="Review README", provider="codex", effort="low",
                   session_id=session["session_id"], fencing_token=session["fencing_token"], **self.path)
         self.assertEqual(launched(self.worker), (None, "low"))
+
+    def test_auto_effort_only_uses_verified_claude_model(self):
+        claude = self.engine.registry.get("claude")
+        self.enterContext(patch.object(claude, "model_catalog", return_value=ClaudeAdapter.model_catalog(claude)))
+        seed(self.engine, ("claude", "director", "opus", "max", True), category="folder:analysis:summary")
+        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        self.call(server, "work_submit", text="Summarize README", mode="auto", effort="max", request_id="max")
+        service = server._work_service
+        service._run(service._claim())
+        self.assertEqual(launched(claude), ("opus", "max"))
+        self.assertFalse(self.worker.calls)
 
     def test_auto_work_uses_project_history_and_preserves_requested_effort(self):
         seed(self.engine, ("codex", "director", "fixture-model", "high", True),

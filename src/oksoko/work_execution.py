@@ -628,19 +628,30 @@ class WorkExecution:
         self.allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
         self.preferences = {field: job["requested_" + field] for field in ("model", "effort")
                             if job.get("requested_" + field) is not None}
+        self.category = outcome_category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
+        if self.folder:
+            self.category = "folder:" + self.category
         if self.preferences:
             denied = self.engine._model_selection_denials(
                 self.allowed, self.preferences.get("model"), self.preferences.get("effort"), probe=False,
             )
+            # A partial request can be admissible for one role only. Each stage
+            # validates its own tuple again before routing and launch.
+            if denied and (self.owner or self.engine.config).routing_policy == RoutingPolicy.SMART_ROUTING:
+                for role in (Role.DIRECTOR, Role.WORKER):
+                    choices = self.service.smart_choices(self.category, role.value, list(denied), **self.preferences)
+                    denied = self.engine._model_selection_denials(
+                        list(denied), self.preferences.get("model"), self.preferences.get("effort"),
+                        probe=False, choices=choices,
+                    )
+                    if not denied:
+                        break
             self.allowed = [name for name in self.allowed if name not in denied]
             if not self.allowed:
                 raise WorkFailed("No allowed adapter supports the requested model and effort.")
         self.agy_excluded = not self.allowed and any(self.engine.registry.is_native_agy(name) for name in allowed)
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
-        self.category = outcome_category(job["text"], "analysis" if self.mode in ("auto", "autopilot") else self.mode)
-        if self.folder:
-            self.category = "folder:" + self.category
         self.source = json.dumps({
             "request": job["text"], "previous_chat_context": job["context"],
             "text_attachment": self.attachment if self.attachment and "text" in self.attachment else None,
