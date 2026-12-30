@@ -150,16 +150,19 @@ class RoutingPolicyTests(unittest.TestCase):
                     "quota_points": None, "tokens": None, "created_at": utc_now_iso(),
                 }])
                 work.record_verdict(job_id, task_id, passed, verifier="fixed_tests")
-        report, candidates = self.explain(prompt="Summarize this")
+        for scope in ("read_only", "workspace_write"):
+            report, _ = self.explain(prompt="Summarize this", scope=scope)
+            self.assertEqual(report["confidence"], "normalized_known")
+        report, candidates = self.explain(mode=Mode.CHAT, prompt="Summarize this")
         self.assertEqual(report["selected_provider"], "local-test")
         self.assertEqual(report["confidence"], "measured_performance")
         self.assertFalse(candidates["paid"]["eligible"])
         for kwargs in ({"prompt": "Review this"}, {"prompt": "Summarize this", "effort": "high"}):
-            report, _ = self.explain(**kwargs)
+            report, _ = self.explain(mode=Mode.CHAT, **kwargs)
             self.assertEqual(report["selected_provider"], "subscription")
             self.assertEqual(report["confidence"], "normalized_known")
         self.engine.update_project_config(self.project, quota_reserves={"local-test": 70})
-        report, candidates = self.explain(prompt="Summarize this")
+        report, candidates = self.explain(mode=Mode.CHAT, prompt="Summarize this")
         self.assertEqual(report["selected_provider"], "subscription")
         self.assertEqual(candidates["local-test"]["admission_status"], "reserved_for_critical")
 

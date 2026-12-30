@@ -27,7 +27,7 @@ from oksoko.conversation import (
     _private_directory, _timestamp, recent_context,
 )
 from oksoko.models import (
-    ErrorKind, Mode, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
+    ErrorKind, Mode, PermissionScope, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
 )
 from oksoko.outcomes import OutcomeEvidence
 from oksoko.smart_routing import CandidateEvidence, attribution_label as _attribution_label
@@ -1843,7 +1843,7 @@ class WorkService:
     def smart_choices(
         self, category: str, role: str, providers: list[str], **preferences: str,
     ) -> dict[str, CandidateEvidence]:
-        return self.engine.smart_choices(category, role, providers, **preferences)
+        return self.engine.smart_choices(category, role, providers, scope=PermissionScope.CHAT_ONLY, **preferences)
 
     def performance(self, category: str, role: str) -> dict[str, tuple[float, float, int]]:
         evidence = self.outcomes.lookup(category, role, by=("agent", "model"))

@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -87,7 +88,7 @@ class SmartLaunchTests(unittest.TestCase):
         for count, age in ((0, 1), (3, 61), (2, 2), (3, 1)):
             with self.subTest(count=count, age=age):
                 seed(self.engine, self.director_choice, count=count, age=age)
-                data = self.cli("run", "--agent", "director", "Review")
+                data = self.cli("run", "--scope", "chat_only", "--agent", "director", "Review")
                 expected = ("fixture-model", "high") if count == 3 and age == 1 else (None, None)
                 self.assertEqual(launched(self.director), expected)
                 self.assertIn("verified" if expected[0] else "provider default", data["selection"][0])
@@ -96,23 +97,23 @@ class SmartLaunchTests(unittest.TestCase):
             ("--effort", "high", ("fixture-model", "high")),
             ("--model", "X", ("X", None)), ("--effort", "low", (None, "low")),
         ):
-            self.cli("run", "--agent", "director", option, value, "Review")
+            self.cli("run", "--scope", "chat_only", "--agent", "director", option, value, "Review")
             self.assertEqual(launched(self.director), expected)
         self.cli("config", "--routing-policy", "MAX_QUOTA")
-        self.cli("run", "--agent", "director", "Review")
+        self.cli("run", "--scope", "chat_only", "--agent", "director", "Review")
         self.assertEqual(launched(self.director), (None, None))
 
     def test_effort_only_requires_compatible_verified_model_for_each_role(self):
         for adapter in (self.director, self.worker):
             self.enterContext(patch.object(adapter, "model_catalog", return_value=ClaudeAdapter.model_catalog(adapter)))
-        args = ("run", "--agent", "director", "--effort", "max")
+        args = ("run", "--scope", "chat_only", "--agent", "director", "--effort", "max")
         self.cli(*args, "Review", expected=1)
         self.assertFalse(self.director.calls)
         seed(self.engine, ("director", "director", "opus", "max", True),
              ("worker", "worker", "opus", "max", True))
         self.cli(*args, "--model", "sonnet", "Review", expected=1)
         self.assertFalse(self.director.calls)
-        preview = self.engine.explain_route(self.repo, prompt="Review", effort="max")
+        preview = self.engine.explain_route(self.repo, scope="chat_only", prompt="Review", effort="max")
         self.assertEqual((preview["selected_provider"], preview["planned_model"]), ("director", "opus"))
         for extra in ((), ("--delegate", "worker:Review"), ("--delegate", "Review")):
             self.cli(*args, *extra, "Review")
@@ -133,7 +134,10 @@ class SmartLaunchTests(unittest.TestCase):
             self.engine.set_quota_snapshot(snapshot)
 
     def test_worker_recipe_versions_and_resume(self):
-        seed(self.engine, self.worker_choice)
+        for _ in range(3):
+            result = self.cli("run", "--agent", "director", "--delegate", "worker:Review",
+                              "--delegate-model", "custom-model-v1", "--delegate-effort", "medium", "Review")
+            self.cli("verdict", result["worker_results"][0]["task_id"], "pass", "--confirm")
         self.set_team_quota(0, 0)
         for index, options in enumerate((
             {"effort": "low"}, {"model": "X"}, {"default_effort": True}, {},
@@ -160,7 +164,6 @@ class SmartLaunchTests(unittest.TestCase):
             self.assertEqual(launched(self.worker), expected)
 
     def test_paused_team_binds_automatic_and_explicit_default_separately(self):
-        seed(self.engine, self.worker_choice)
         self.set_team_quota(0, 0)
         args = dict(project_path=self.repo, prompt="Review", mode=Mode.TEAM)
         automatic = [SubtaskSpec("Review", "worker")]
@@ -174,7 +177,6 @@ class SmartLaunchTests(unittest.TestCase):
         self.assertFalse(self.worker.calls)
 
     def test_legacy_default_effort_idempotency_binding(self):
-        seed(self.engine, self.worker_choice)
         self.set_team_quota(0, 0)
         args = dict(project_path=self.repo, prompt="Review", mode=Mode.TEAM,
                     idempotency_key="legacy")
@@ -227,31 +229,93 @@ class SmartLaunchTests(unittest.TestCase):
         with patch.object(self.director, "parse_output", side_effect=lambda result: replace(
             parse(result), raw_metadata={"model": "runtime", "reasoning_effort": "medium"},
         )):
-            data = self.cli("run", "Review")
+            data = self.cli("run", "--scope", "chat_only", "Review")
         self.assertEqual(launched(self.director), ("fixture-model", "high"))
         for reason in ("saved profile", "saved effort", "reported runtime", "reported medium"):
             self.assertIn(reason, data["selection"][0])
-        explicit = self.cli("run", "--effort", "low", "Review")
+        explicit = self.cli("run", "--scope", "chat_only", "--effort", "low", "Review")
         self.assertIn("explicit effort", explicit["selection"][0])
         self.assertEqual(launched(self.director), (None, "low"))
 
     def test_team_write_and_runtime_report(self):
         seed(self.engine, self.director_choice, self.worker_choice)
+        args = ("run", "--scope", "workspace_write", "--agent", "director", "--delegate", "worker:Review and edit")
+        self.worker.enqueue(FakeScriptStep(write_file=("result.txt", "initial")))
+        cold = self.cli(*args, "Review")
+        for adapter in (self.director, self.worker):
+            self.assertEqual(launched(adapter), (None, None))
+        self.assertNotIn("verified work items", str(cold["selection"]))
+        for index in range(3):
+            self.worker.enqueue(FakeScriptStep(write_file=("result.txt", str(index))))
+            result = self.cli(*args, "--model", "fixture-model", "--effort", "high",
+                              "--delegate-model", "custom-model-v1", "--delegate-effort", "medium", "Review")
+            for task in (result, result["worker_results"][0]):
+                self.cli("verdict", task["task_id"], "pass", "--confirm")
+        preview = self.cli("route", "explain", "--mode", "team", "--scope", "workspace_write", "--prompt", "Review")
+        self.assertEqual((preview["effective_scope"], preview["verified_work_items"]), ("read_only", 3))
+        solo = self.cli("route", "explain", "--scope", "workspace_write", "--prompt", "Review")
+        self.assertIsNone(solo["verified_work_items"])
+        self.assertIsNone(self.cli("route", "explain", "--prompt", "Summarize")["verified_work_items"])
+        self.worker.enqueue(FakeScriptStep(write_file=("result.txt", "partial")))
+        partial = self.cli(*args, "--model", "fixture-model", "--delegate-effort", "medium", "Review")
+        self.assertTrue(all("3 verified" in line for line in partial["selection"]))
+        self.assertEqual(launched(self.director), ("fixture-model", "high"))
+        self.assertEqual(launched(self.worker), ("custom-model-v1", "medium"))
         self.worker.enqueue(FakeScriptStep(write_file=("result.txt", "done\n")))
         parse = self.worker.parse_output
         with patch.object(self.worker, "parse_output", side_effect=lambda result: replace(
             parse(result), raw_metadata={"model": "runtime", "reasoning_effort": "low"},
         )):
-            data = self.cli("run", "--scope", "workspace_write", "--agent", "director",
-                            "--delegate", "worker:Review and edit", "Review")
+            data = self.cli(*args, "--delegate-model", "custom-model-v1", "Review")
         self.assertEqual(launched(self.director), ("fixture-model", "high"))
         self.assertEqual(launched(self.worker), ("custom-model-v1", "medium"))
         self.assertIn("reported runtime", data["selection"][1])
         self.assertIn("reported low", data["selection"][1])
+        self.cli("verdict", data["worker_results"][0]["task_id"], "pass", "--confirm")
+        self.worker.enqueue(FakeScriptStep(write_file=("result.txt", "reverse")))
+        reverse = self.cli(*args, "--effort", "high", "--delegate-effort", "medium", "Review")
+        self.assertIn("3 verified", reverse["selection"][0])
+        self.assertIn("3 verified", reverse["selection"][1])
+        self.assertEqual(launched(self.director), ("fixture-model", "high"))
+        self.assertEqual(launched(self.worker), ("custom-model-v1", "medium"))
         self.cli("run", "--agent", "director", "--delegate", "worker:Review", "--delegate-effort", "default", "Review")
         self.assertIsNone(self.worker.calls[-1].effort)
         self.cli("run", "--agent", "director", "--delegate", "worker:Review", "--delegate-model", "X", "Review")
         self.assertEqual(launched(self.worker), ("X", None))
+
+    def test_solo_write_requires_owner_review_of_distinct_real_launches(self):
+        seed(self.engine, self.director_choice, ("worker", "director", "fixture-model", "high", True))
+        args = ("run", "--scope", "workspace_write", "--agent", "director")
+        tasks = []
+        for index in range(3):
+            self.director.enqueue(FakeScriptStep(write_file=("tracked.txt", str(index))))
+            tasks.append(self.cli(*args, "--model", "X", "--effort", "low", "Review")["task_id"])
+        preview = ("route", "explain", "--scope", "workspace_write", "--prompt", "Review")
+        self.assertIsNone(self.cli(*preview)["verified_work_items"])
+        self.cli("verdict", "unknown", "pass", "--confirm", expected=1)
+        for role in ("worker", "director"):
+            with patch.dict(os.environ, {"OKSOKO_MANAGED_ROLE": role}):
+                self.cli("verdict", tasks[0], "pass", "--confirm", expected=1)
+        for task in (tasks[0], tasks[0], tasks[1]):
+            self.cli("verdict", task, "pass", "--confirm")
+        self.assertIsNone(self.cli(*preview)["verified_work_items"])
+        self.cli("verdict", tasks[2], "fail", "--confirm")
+        self.assertEqual(self.cli(*preview)["verified_work_items"], 3)
+        self.cli("verdict", tasks[2], "pass", "--confirm")
+        self.assertEqual(self.cli(*preview, "--effort", "low")["planned_model"], "X")
+        self.assertIsNone(self.cli(*preview, "--effort", "high")["verified_work_items"])
+        self.assertIsNone(self.cli("route", "explain", "--prompt", "Review")["verified_work_items"])
+        self.director.enqueue(FakeScriptStep(write_file=("tracked.txt", "final")))
+        result = self.cli(*args, "--model", "X", "Review")
+        self.assertEqual(launched(self.director), ("X", "low"))
+        self.assertIn("3 verified", result["selection"][0])
+
+        self.director.enqueue(FakeScriptStep(returncode=1, stdout="", stderr="429 quota exceeded"))
+        self.worker.enqueue(FakeScriptStep(write_file=("tracked.txt", "replacement")))
+        result = self.cli(*args, "--idempotent", "Review")
+        self.assertEqual(launched(self.director), ("X", "low"))
+        self.assertEqual(launched(self.worker), (None, None))
+        self.assertNotIn("verified work items", result["selection"][-1])
 
     def test_verified_provider_beats_quota_then_fails_over_without_inheriting_overrides(self):
         seed(self.engine, self.director_choice, ("worker", "director", "X", "low", False))
@@ -259,16 +323,16 @@ class SmartLaunchTests(unittest.TestCase):
             adapter.set_quota_snapshot(QuotaSnapshot(adapter.name, Availability.AVAILABLE,
                                                      windows=(QuotaWindow("5h", left),)))
         self.engine.refresh_quotas(["director", "worker"])
-        preview = self.engine.explain_route(self.repo, prompt="Review")
+        preview = self.engine.explain_route(self.repo, scope="chat_only", prompt="Review")
         self.assertEqual((preview["selected_provider"], preview["planned_model"], preview["planned_effort"]),
                          ("director", "fixture-model", "high"))
-        self.assertEqual(self.engine.explain_route(self.repo, prompt="Review", routing_policy="MAX_QUOTA")[
+        self.assertEqual(self.engine.explain_route(self.repo, scope="chat_only", prompt="Review", routing_policy="MAX_QUOTA")[
             "selected_provider"], "worker")
         self.director.enqueue(FakeScriptStep(returncode=1, stdout="", stderr="429 quota exceeded"))
         with patch.object(self.worker, "model_catalog", return_value=(
             ModelOption(self.worker.default_model, ("low",)), ModelOption("X", ("low",)),
         )):
-            data = self.cli("run", "Review")
+            data = self.cli("run", "--scope", "chat_only", "Review")
         self.assertEqual(launched(self.director), ("fixture-model", "high"))
         self.assertEqual(launched(self.worker), ("X", "low"))
         self.assertEqual(len(data["selection"]), 2)
@@ -283,6 +347,15 @@ class SmartMCPTests(unittest.TestCase):
         seed(self.engine, ("codex", "worker", "fixture-model", "high", True))
         server = self.client(read_only=False)
         session = self.call(server, "register_session", provider="claude", **self.path)
+        receipt = self.call(server, "delegate_worker", description="Review README", provider="codex",
+                            session_id=session["session_id"], fencing_token=session["fencing_token"], **self.path)
+        self.assertEqual(launched(self.worker), (None, None))
+        self.assertNotIn("3 verified", receipt["task_evidence"]["attempts"][0]["selection"])
+        for _ in range(3):
+            reviewed = self.call(server, "delegate_worker", description="Review README", provider="codex",
+                                 model="fixture-model", effort="high", session_id=session["session_id"],
+                                 fencing_token=session["fencing_token"], **self.path)
+            self.engine.record_routing_verdict(self.project, reviewed["task_id"], True)
         receipt = self.call(server, "delegate_worker", description="Review README", provider="codex",
                             session_id=session["session_id"], fencing_token=session["fencing_token"], **self.path)
         self.assertEqual(launched(self.worker), ("fixture-model", "high"))

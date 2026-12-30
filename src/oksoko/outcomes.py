@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import stat
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 
+from oksoko.models import Mode, PermissionScope, Role
 from oksoko.platform import WindowsPlatform, get_platform
 
 _VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 2}
@@ -25,6 +27,72 @@ def outcome_category(text: str, mode: str = "analysis") -> str:
     if any(word in folded for word in ("risk", "denetle", "audit", "review", "incele")):
         return f"{mode}:review"
     return f"{mode}:analysis"
+
+
+def director_scope(mode: Mode, scope: PermissionScope) -> PermissionScope:
+    if mode == Mode.TEAM and scope == PermissionScope.WORKSPACE_WRITE:
+        return PermissionScope.READ_ONLY
+    return scope
+
+
+_ATTEMPT = """
+    FROM tasks t JOIN attempts a ON a.task_id = t.task_id
+        AND a.session_id = t.session_id AND a.provider = t.assigned_provider
+    JOIN attempt_attribution r ON r.attempt_id = a.attempt_id
+"""
+_COMPLETED = """
+    WHERE t.status = 'succeeded' AND a.status = 'succeeded'
+      AND a.launch_authorized = 1 AND a.launch_acknowledged = 1 AND a.completion_verified = 1
+      AND a.finished_at IS NOT NULL
+"""
+
+
+def completed_attempt(connection: sqlite3.Connection, project_id: str, task_id: str) -> str:
+    row = connection.execute(
+        "SELECT a.attempt_id " + _ATTEMPT + _COMPLETED +
+        " AND t.project_id = ? AND t.task_id = ? ORDER BY a.rowid DESC LIMIT 1", (project_id, task_id),
+    ).fetchone()
+    if not row:
+        raise ValueError("A completed, acknowledged attempt in this project is required")
+    return row[0]
+
+
+def owner_attempts(connection: sqlite3.Connection, category: str, role: str, scope: PermissionScope) -> list[dict]:
+    """Rebuild samples from the launch ledger. Only the latest owner verdict counts."""
+    rows = connection.execute(
+        """SELECT t.task_id, COALESCE(t.parent_task_id, t.task_id) AS work_id, t.mode, t.permission_scope,
+                  t.description, t.role, a.attempt_id, a.provider, a.model, a.effort, r.report,
+                  a.finished_at AS created_at, e.payload_json,
+                  (julianday(a.finished_at) - julianday(a.started_at)) * 86400 AS duration_seconds
+           """ + _ATTEMPT + """
+           JOIN events e ON e.project_id = t.project_id AND e.task_id = t.task_id
+           """ + _COMPLETED + """
+           AND e.event_type = 'routing.verdict' AND e.actor = 'oksoko.user' AND t.role = ?
+           AND julianday(a.finished_at) >= julianday('now', '-60 days')
+           ORDER BY e.event_id DESC""", (role,),
+    )
+    samples = {}
+    for row in rows:
+        try:
+            verdict = json.loads(row["payload_json"])
+            report = json.loads(row["report"] or "{}")
+            actual = PermissionScope(row["permission_scope"])
+            if role == Role.DIRECTOR.value:
+                actual = director_scope(Mode(row["mode"]), actual)
+        except (ValueError, TypeError, RecursionError):
+            continue
+        if (actual != scope or not isinstance(row["description"], str) or not row["description"].strip()
+                or outcome_category(row["description"]) != category
+                or not isinstance(verdict, dict) or verdict.get("attempt_id") != row["attempt_id"]
+                or type(verdict.get("passed")) is not bool or not isinstance(report, dict)):
+            continue
+        if any(row[field] and report.get(key) not in (None, row[field])
+               for field, key in (("model", "model"), ("effort", "reasoning_effort"))):
+            continue
+        samples.setdefault(
+            row["attempt_id"], dict(row, category=category, verifier="owner", verification=verdict["passed"]),
+        )
+    return list(samples.values())
 
 
 class OutcomeEvidence:

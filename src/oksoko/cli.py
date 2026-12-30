@@ -545,7 +545,12 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
                                      help="Child claim character span in the source report; repeat for each claim")
                 command.add_argument("--rationale", help="Reason for the split")
 
-    # run
+    verdict = sub.add_parser("verdict", help="Record the local owner's review of a completed task for routing")
+    verdict.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    verdict.add_argument("task_id")
+    verdict.add_argument("result", choices=("pass", "fail"))
+    verdict.add_argument("--confirm", required=True, action="store_true", help="Confirm independent owner review")
+
     p_run = sub.add_parser("run", help="Run a managed agent task with guaranteed failover & checkpoints")
     p_run.json_failure = json_run_errors
     p_run.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
@@ -1551,6 +1556,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             data, status = workflow_cli.command(eng, project_path, args)
             _print_output(data, args.json)
             return status
+        if args.command == "verdict":
+            data = eng.record_routing_verdict(project_path, args.task_id, args.result == "pass")
+            _print_output(data, args.json)
+            return 0
         if args.command == "preferences":
             _print_output(preferences.command(eng, project_path, args), args.json)
             return 0
