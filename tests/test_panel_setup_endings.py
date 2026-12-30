@@ -24,11 +24,20 @@ class FirstTaskDispatch(unittest.TestCase):
         self.two = FakeAdapter("two")
         self.paths = resolve_paths(root / "state")
         self.registry = AdapterRegistry([self.one, self.two], opt_in_approved=True)
+        from oksoko.billing import BillingEvidence
+        self.synthetic_billing = BillingEvidence(
+            mode="subscription", provenance="synthetic verified account",
+            account="synthetic-account-one", account_evidence="synthetic-account-one-evidence",
+        )
+        from unittest.mock import patch
+        self.enterContext(patch.object(self.registry, "billing_evidence", return_value=self.synthetic_billing))
         self.jobs = object.__new__(PanelJobs)
         self.jobs.engine = self.engine = OksokoEngine(paths=self.paths, registry=self.registry)
         project = self.engine.init_project(self.path, allowed_providers=["one", "two"],
                                            auto_failover=False, auto_resume=True)
-        self.job = Submission("first", project.project_id, "inspect", "one", first_task=True)
+        self.account_binding = self.synthetic_billing.binding(self.registry.get_profile("one"))
+        self.job = Submission("first", project.project_id, "inspect", "one", first_task=True,
+                              first_account_binding=self.account_binding)
 
     def test_policy_changes_after_panel_check(self):
         from unittest.mock import patch
@@ -51,6 +60,15 @@ class FirstTaskDispatch(unittest.TestCase):
         self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
         engine = OksokoEngine(paths=self.paths, registry=self.registry)
         engine.update_project_config(self.path, auto_failover=True)
+        from oksoko.billing import BillingEvidence
+        other_account = BillingEvidence(
+            mode="subscription", provenance="synthetic verified account",
+            account="synthetic-account-two", account_evidence="synthetic-account-two-evidence",
+        )
+        self.registry.billing_evidence.return_value = other_account
+        engine.recover_quota("one", confirmed=True)
+        engine.resume_project(self.path, triggered_by_auto=True, force=True)
+        self.assertEqual(len(self.one.calls), 1, "a different verified account must not resume the queued first task")
         engine.resume_project(self.path, preferred_provider="two", force=True)
         engine.resume_project(self.path, triggered_by_auto=True, force=True)
         self.assertFalse(self.two.calls)
@@ -66,7 +84,8 @@ class FirstTaskDispatch(unittest.TestCase):
         self.engine.update_project_config(self.path, auto_failover=True)
         args = ["--project", str(self.path), "--json", "run", "--mode", "solo", "--scope", "read_only",
                 "--agent", "one", "--first-task", "--idempotency-key", "direct",
-                "--first-registration", self.engine.registration_binding("one"), "inspect"]
+                "--first-registration", self.engine.registration_binding("one"),
+                "--first-account-binding", self.account_binding, "inspect"]
         with (patch.object(self.two, "discover", wraps=self.two.discover) as discover,
               patch.object(self.two, "probe_quota", wraps=self.two.probe_quota) as probe,
               redirect_stdout(StringIO())):
@@ -98,7 +117,12 @@ class FirstTaskDispatch(unittest.TestCase):
             with self.subTest(scope=scope), self.assertRaises(PolicyViolationError):
                 self.engine.run_managed_task(project_path=self.path, director_provider="one",
                                              prompt="inspect", mode=Mode.SOLO, permission_scope=scope,
-                                             first_registration=binding, idempotency_key="first")
+                                             first_registration=binding, first_account_binding=self.account_binding,
+                                             idempotency_key="first")
+        with self.assertRaisesRegex(PolicyViolationError, "verified account binding"):
+            self.engine.run_managed_task(project_path=self.path, director_provider="one", prompt="inspect",
+                                         mode=Mode.SOLO, permission_scope=PermissionScope.READ_ONLY,
+                                         first_registration=registration, idempotency_key="missing-account")
         self.assertFalse(self.one.calls or self.two.calls)
 
 
@@ -184,7 +208,7 @@ assert.deepEqual(calls, Array(8).fill("GET"));
 
     def test_client_task_requires_selected_access_without_queue(self):
         self.browser(r"""
-const account = {id:"codex", ready:true, routable:true};
+const account = {id:"codex", ready:true, routable:true, account_binding:"b".repeat(64)};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
 local.set("oksoko.setup.choices", JSON.stringify({purposes:["client"], providerId:"codex", step:"summary"}));
 for (const mode of ["skill_only","multi_project_readonly","multi_project_workflows"]) {
@@ -215,7 +239,7 @@ for (const mode of ["skill_only","multi_project_readonly","multi_project_workflo
 
     def test_client_task_pins_named_account_and_refuses_cross_account_failover(self):
         self.browser(r"""
-const account = {id:"codex-work", ready:true, routable:true, registration:"a".repeat(64)};
+const account = {id:"codex-work", ready:true, routable:true, registration:"a".repeat(64), account_binding:"b".repeat(64)};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
 local.set("oksoko.setup.choices", JSON.stringify({purposes:["client","panel"], providerId:account.id, step:"summary"}));
 const mode = "multi_project_workflows";
@@ -241,6 +265,7 @@ for (const auto_failover of [false, true]) {
     assert.match(draft.value, /local CLI only/);
     assert.match(draft.value, /--first-task --idempotency-key first-[0-9a-f-]{36} /);
     assert.match(draft.value, /--first-registration a{64} /);
+    assert.match(draft.value, /--first-account-binding b{64} /);
     dialog.close();
     const resumed = showSetup(context, setup, true);
     await flush();

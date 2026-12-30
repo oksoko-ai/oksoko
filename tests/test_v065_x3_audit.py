@@ -44,6 +44,7 @@ class PanelRoutingTests(unittest.TestCase):
         panel = panel_http.PanelHandlerTests()
         panel.setUp()
         quotas = panel.server.jobs.quota_state.return_value
+        panel.server.jobs.engine.registration_binding.return_value = object()
         quotas["expert"]["hard_quota_threshold_pct"] = None
         quota = quotas["quotas"][0]
         candidate = quotas["expert"]["quota_candidates"]["codex"]
@@ -60,6 +61,7 @@ class PanelRoutingTests(unittest.TestCase):
                     card = payload["agents"][0]
                     self.assertEqual(card["quota"]["status"], telemetry)
                     self.assertTrue(card["routable"])
+                    self.assertNotIn("registration", card)
                     self.assertEqual(card["blockers"], [])
                     self.assertEqual(card["next_action"], "none")
 

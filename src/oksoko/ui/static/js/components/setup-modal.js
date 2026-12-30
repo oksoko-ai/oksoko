@@ -347,7 +347,7 @@ export function showSetup(ctx, initial, reopen = false) {
         if (selected.has("client")) {
           const client = h("div", {class: "stack"});
           action.replaceChildren(message("clientReady"), h("strong", null, agentLabel(agent)), client);
-          void clientTask(client, project, agent.id, agent.registration);
+          void clientTask(client, project, agent.id, agent.registration, agent.account_binding);
           if (!selected.has("panel")) return;
         } else action.replaceChildren();
         const start = primary(message("first"), () => void run(start, error, async () => {
@@ -361,7 +361,8 @@ export function showSetup(ctx, initial, reopen = false) {
           select.disabled = true;
           try {
             const receipt = await post("/api/jobs", {project_id: id, first_task: true,
-              first_registration: agent.registration, scope: "read_only", provider: agent.id, prompt: message("example")});
+              first_registration: agent.registration, first_account_binding: agent.account_binding,
+              scope: "read_only", provider: agent.id, prompt: message("example")});
             if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
             markProjectSubmission(id, false);
             if (dialog.open && step === "summary") {
@@ -390,7 +391,7 @@ export function showSetup(ctx, initial, reopen = false) {
     return h("a", {class: "button", href: "#/settings?tab=integrations", onclick: dismiss}, t("integrations"));
   }
 
-  async function clientTask(target, project, account, registration) {
+  async function clientTask(target, project, account, registration, accountBinding) {
     let choice;
     try { choice = JSON.parse(localStorage.getItem("oksoko.connection")); } catch {}
     if (!choice?.profile || !["skill_only", "multi_project_readonly", "multi_project_workflows"].includes(choice.mode)) return;
@@ -410,7 +411,9 @@ export function showSetup(ctx, initial, reopen = false) {
       }
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(account)) return;
       if (registration !== undefined && !/^[a-f0-9]{64}$/.test(registration)) return;
+      if (!/^[a-f0-9]{64}$/.test(accountBinding || "")) return;
       const binding = registration ? " --first-registration " + registration : "";
+      const accountPin = " --first-account-binding " + accountBinding;
       const storageKey = "oksoko.firstTask." + JSON.stringify([project.id, account, registration, message("example")]);
       let key = localStorage.getItem(storageKey);
       if (!/^first-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key)) {
@@ -418,7 +421,7 @@ export function showSetup(ctx, initial, reopen = false) {
         localStorage.setItem(storageKey, key);
       }
       const prompt = [message("direct"), t("projects") + " · " + project.id, message("account") + " · " + account,
-        `oksoko --project "$PROJECT" --json run --mode solo --scope read_only --agent ${account} --first-task --idempotency-key ${key}${binding} "${message("example")}"`,
+        `oksoko --project "$PROJECT" --json run --mode solo --scope read_only --agent ${account} --first-task --idempotency-key ${key}${binding}${accountPin} "${message("example")}"`,
         message("reply")].join("\n");
       const draft = h("textarea", {readonly: true, rows: 5, value: prompt, "aria-label": message("copy")});
       const copyTask = primary(message("copy"), async () => {

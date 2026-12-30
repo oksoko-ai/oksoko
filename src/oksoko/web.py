@@ -425,6 +425,7 @@ class Submission:
     activity_id: str | None = None
     first_task: bool = False
     first_registration: str | None = None
+    first_account_binding: str | None = None
 
     def permits_project(self, project: ProjectRecord) -> bool:
         return not self.first_task or (
@@ -703,16 +704,18 @@ class PanelJobs:
                scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
                effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL,
                directory_identity: str | None | object = ANY_DIRECTORY, first_task: bool = False,
-               first_registration: str | None = None) -> str:
+               first_registration: str | None = None, first_account_binding: str | None = None) -> str:
         job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority,
                          first_task=first_task)
         if not job.permits_project(project):
             raise RequestError(409, "error.project_policy")
         if first_task:
             registration = self.engine.registration_binding(provider)
-            if first_registration is not None and first_registration != registration:
+            if not isinstance(registration, str) or not registration or (first_registration is not None and first_registration != registration):
                 raise RequestError(409, "error.project_policy")
-            job = replace(job, first_registration=registration)
+            if not isinstance(first_account_binding, str) or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding):
+                raise RequestError(409, "error.project_policy")
+            job = replace(job, first_registration=registration, first_account_binding=first_account_binding)
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
@@ -798,6 +801,7 @@ class PanelJobs:
                 timeout_seconds=ATTEMPT_TIMEOUT, idempotency_key=job.key,
                 **({"first_registration": job.first_registration or self.engine.registration_binding(job.provider)}
                    if job.first_task else {}),
+                **({"first_account_binding": job.first_account_binding} if job.first_task else {}),
                 allow_paid_api_fallback=False,
             )
         except LeaseConflictError:
@@ -2174,6 +2178,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             name = card["id"]
             check = checks.get(name, {})
             binding = self.server.onboarding.verified_billing_binding(name)
+            account_binding = self.server.onboarding.verified_account_binding(name)
+            if not isinstance(binding, str) or not re.fullmatch(r"[0-9a-f]{64}", binding):
+                binding = None
+            if not isinstance(account_binding, str) or not re.fullmatch(r"[0-9a-f]{64}", account_binding):
+                account_binding = None
             allowed = check.get("allowed", False)
             if project is not None:
                 allowed = name in project.allowed_providers
@@ -2224,10 +2233,12 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 "quota": {**quota, "usable_pct": usable, "hard_threshold_pct": threshold,
                           "telemetry_exception": telemetry_exception} if quota else None,
                 "blockers": blockers, "next_action": action, "routable": routable,
-                **({"registration": engine.registration_binding(name)} if project and routable else {}),
+                **({"registration": binding_value} if project and routable
+                   and isinstance((binding_value := engine.registration_binding(name)), str) else {}),
                 "explicit_only": bool(candidate.get("explicit_only")),
                 **({"chat_only_note": translate(lang, "agent.grok_chat_only")} if card["kind"] == "grok" else {}),
                 "can_acknowledge_billing": binding is not None, "billing_binding": binding,
+                "account_binding": account_binding,
                 "billing_acknowledged": name in config.billing_acks,
                 "removable": name in config.auth_profiles,
                 "label": _text(config.auth_profiles.get(name, {}).get("label")),
@@ -2359,7 +2370,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         data = self._read_json()
         first_task = data.pop("first_task", False)
         registration = data.pop("first_registration", None) if first_task is True else None
-        if type(first_task) is not bool or (registration is not None and not isinstance(registration, str)):
+        account_binding = data.pop("first_account_binding", None) if first_task is True else None
+        if (type(first_task) is not bool or (registration is not None and not isinstance(registration, str))
+                or (account_binding is not None and not isinstance(account_binding, str))):
             raise RequestError(400, "error.submission")
         if (not {"project_id", "prompt"} <= data.keys() <= {
                 "project_id", "prompt", "provider", "scope", "model", "effort", "priority",
@@ -2385,6 +2398,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             options["first_task"] = True
             if registration is not None:
                 options["first_registration"] = registration
+            if account_binding is not None:
+                options["first_account_binding"] = account_binding
         for key in ("model", "effort"):
             validate_option_operand(options.get(key), key)
         return project, prompt.strip(), options

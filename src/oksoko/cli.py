@@ -581,6 +581,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_run.add_argument("--first-task", action="store_true",
                        help="Pin a read-only SOLO setup task to --agent across retries and resume")
     p_run.add_argument("--first-registration", help="Require the profile registration selected during setup")
+    p_run.add_argument("--first-account-binding", help="Require the verified account binding selected during setup")
     p_run.add_argument("--account-binding", help="Require a matching account binding for the explicit provider")
     p_run.add_argument("--timeout", type=int, default=None, help="Timeout in seconds for the director and for each --delegate subtask")
     p_run.add_argument("--model", default=None, help="Optional director model override")
@@ -2136,10 +2137,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 run_defaults = preferences.apply_run_defaults(eng, project_path, args)
             if args.first_registration is not None and not args.first_task:
                 raise ValueError("--first-registration requires --first-task")
+            if args.first_account_binding is not None and not args.first_task:
+                raise ValueError("--first-account-binding requires --first-task")
             if args.first_task:
-                if not args.agent or not args.idempotency_key:
-                    raise ValueError("--first-task requires --agent and --idempotency-key")
+                if not args.agent or not args.idempotency_key or not args.first_account_binding:
+                    raise ValueError("--first-task requires --agent, --idempotency-key, and --first-account-binding")
                 run_defaults["first_registration"] = args.first_registration or eng.registration_binding(args.agent)
+                run_defaults["first_account_binding"] = args.first_account_binding
             args.scope = args.scope or "read_only"
             worker_effort = args.effort if args.delegate_effort is None else args.delegate_effort
             if worker_effort == "default":

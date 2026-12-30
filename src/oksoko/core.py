@@ -4103,6 +4103,7 @@ class OksokoEngine:
         warm_turn: ManagedWarmTurn | None = None,
         opencode_selection: OpenCodeModelSelection | None = None,
         expected_registration: str | None = None,
+        expected_account_binding: str | None = None,
         launch_guard: Callable[[], str | None] | None = None,
         director: DirectorAdmission | None = None,
     ) -> RunResult:
@@ -4131,6 +4132,13 @@ class OksokoEngine:
         def launch_refusal() -> str | None:
             if director:
                 self.store.verify_admission(director, provider)
+            if expected_account_binding is not None:
+                discovery = self._discover_billing(
+                    provider, cwd=req.working_dir, project_root=Path(project.canonical_path),
+                )
+                current = discovery.billing.binding(self.registry.get_profile(provider))
+                if not isinstance(current, str) or current != expected_account_binding:
+                    return _REGISTRATION_CHANGED
             if launch_guard is not None and (reason := launch_guard()):
                 return reason
             if req.source_receipts:
@@ -4143,7 +4151,8 @@ class OksokoEngine:
                             "The reviewer received no request.")
             return None
 
-        guard = launch_refusal if director or launch_guard is not None or req.source_receipts else None
+        guard = (launch_refusal if director or launch_guard is not None or req.source_receipts
+                 or expected_account_binding is not None else None)
         done = threading.Event()
         lease_lost = threading.Event()
         loss_reason: HeartbeatLoss | None = None
@@ -4349,7 +4358,8 @@ class OksokoEngine:
                 write_project=write_project, in_process=in_process,
                 unsandboxed_read=read_only and not config.os_readonly_sandbox,
                 agy_readonly=read_only and self.registry.is_native_agy(provider),
-                adapter=adapter, expected_registration=expected_registration, launch_guard=guard,
+                adapter=adapter, expected_registration=expected_registration,
+                launch_guard=guard,
             )
 
             def record_pid(pid: int):
@@ -6783,6 +6793,7 @@ class OksokoEngine:
         prompt: str,
         director_provider: str | None = None,
         first_registration: str | None = None,
+        first_account_binding: str | None = None,
         mode: Mode | None = None,
         priority: TaskPriority = TaskPriority.NORMAL,
         permission_scope: PermissionScope = PermissionScope.READ_ONLY,
@@ -6859,6 +6870,9 @@ class OksokoEngine:
                     or subtasks or not idempotency_key):
                 raise PolicyViolationError("First tasks require one allowed read-only SOLO provider and a key")
             self._require_registration(director_provider, first_registration)
+            if (not isinstance(first_account_binding, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding)):
+                raise PolicyViolationError("First tasks require a verified account binding")
             # Keep discovery, quota probes and routing within the selected account.
             project = replace(project, allowed_providers=[director_provider], auto_failover=False)
         permission_scope = self._session_scope(resolved_mode, permission_scope)
@@ -6916,7 +6930,8 @@ class OksokoEngine:
             version = (_rerun_source.execution_spec or {}).get("version", 1)
         execution_spec: dict[str, Any] = {
             "version": version,
-            **({"first_provider": director_provider, "first_registration": first_registration}
+            **({"first_provider": director_provider, "first_registration": first_registration,
+                "first_account_binding": first_account_binding}
                if first_registration is not None else {}),
             "working_subdir": working_subdir,
             "working_dir": str(target_cwd),
@@ -6980,6 +6995,7 @@ class OksokoEngine:
                     raise PolicyViolationError("Idempotency key is already bound to a different effort")
                 if (original.get("first_provider") != requested.get("first_provider")
                         or original.get("first_registration") != requested.get("first_registration")
+                        or original.get("first_account_binding") != requested.get("first_account_binding")
                         or original.get("subtasks", []) != requested["subtasks"]
                         or original.get("model") != requested["model"]
                         or original.get("working_subdir") != requested["working_subdir"]
@@ -7698,6 +7714,7 @@ class OksokoEngine:
                     opencode_selection=opencode_selection,
                     launch_guard=_launch_guard,
                     expected_registration=first_registration,
+                    expected_account_binding=first_account_binding,
                     solo_read_worker_only=(
                         resolved_mode == Mode.SOLO and permission_scope == PermissionScope.READ_ONLY
                         and not subtasks and not is_rerun and current_provider == director_provider
@@ -8559,6 +8576,7 @@ class OksokoEngine:
             self.refresh_config()
             target_preference = preferred_provider
             first_registration = spec.get("first_registration")
+            first_account_binding = spec.get("first_account_binding")
             resume_providers = project.allowed_providers
             if "first_provider" in spec or "first_registration" in spec:
                 pinned = spec.get("first_provider")
@@ -8567,6 +8585,8 @@ class OksokoEngine:
                         or (preferred_provider and preferred_provider != pinned)
                         or task.mode != Mode.SOLO or scope != PermissionScope.READ_ONLY or restored_subtasks
                         or not first_registration or first_registration == REGISTRATION_UNKNOWN
+                        or not isinstance(first_account_binding, str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", first_account_binding)
                         or self.registration_binding(pinned) != first_registration):
                     continue
                 target_preference = pinned
@@ -8777,6 +8797,7 @@ class OksokoEngine:
                     prompt=f"SOLO: {task.description}",
                     director_provider=target,
                     first_registration=first_registration,
+                    first_account_binding=first_account_binding,
                     mode=task.mode,
                     priority=task.priority,
                     permission_scope=task.permission_scope,
