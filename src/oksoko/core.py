@@ -5049,9 +5049,7 @@ class OksokoEngine:
             work_model = (parent.execution_spec or {}).get("model")
         if work_model is not None:
             worker_execution_spec["model"] = work_model
-        if spec.default_effort and (
-            parent_task_id is None or (parent.execution_spec or {}).get("version", 1) == 2
-        ):
+        if spec.default_effort:
             worker_execution_spec["default_effort"] = True
         model, effort = work_model, spec.effort
         if _council_selection is not None:
@@ -5130,7 +5128,9 @@ class OksokoEngine:
         if self.registry.is_native_agy(spec.provider) and agy_slash_prompt:
             raise WorkerUnavailable("Antigravity read-only prompts cannot begin with a slash command")
         pinned = external_job_id is not None or _patch_candidate is not None or _council_stage
-        if spec.default_effort:
+        legacy_team = (parent_task_id is not None and parent.mode == Mode.TEAM
+                       and (parent.execution_spec or {}).get("version", 1) == 1)
+        if spec.default_effort or legacy_team:
             _worker_choices = {}
         if (project.routing_policy == RoutingPolicy.SMART_ROUTING and _worker_choices is None
                 and not pinned and _council_selection is None):
@@ -5440,7 +5440,8 @@ class OksokoEngine:
                     task_rec.task_id, worker_session.session_id, current_provider, attempt_num, None,
                     model=req.model, effort=req.effort,
                     routing=self._routing_record(
-                        project, current_provider, spec.provider, model, effort, _worker_choices,
+                        project, current_provider, spec.provider, model, effort,
+                        None if spec.default_effort or legacy_team else _worker_choices,
                         (req.model, req.effort),
                         (parent.execution_spec or {}).get("cli_preferences") if parent_task_id else None,
                     ),
@@ -6380,7 +6381,7 @@ class OksokoEngine:
 
         def candidates(
             role: Role, scope: PermissionScope, prompt: str, provider: str | None = None, *,
-            model: str | None = None, effort: str | None = None,
+            model: str | None = None, effort: str | None = None, default_effort: bool = False,
         ) -> RoutingDecision:
             allowed = project.allowed_providers if provider is None else [
                 name for name in project.allowed_providers if name == provider
@@ -6395,6 +6396,7 @@ class OksokoEngine:
             return self._route(
                 project=project, role=role, prompt=prompt,
                 refresh_shared_seats=False,
+                smart_choices={} if default_effort else None,
                 snapshots=snapshots, initial_selection=True, explicit_provider=provider is not None,
                 model=model, effort=effort,
                 allowed_providers=allowed, available_adapters=installed, enabled_adapters=enabled,
@@ -6407,7 +6409,8 @@ class OksokoEngine:
         workers = []
         for sub in subtasks:
             worker = candidates(Role.WORKER, sub.permission_scope, sub.description, sub.provider,
-                                model=sub.model, effort=sub.effort)
+                                model=sub.model, effort=sub.effort,
+                                default_effort=spec.get("version", 1) == 1 or sub.default_effort)
             workers.append({
                 "requested_provider": sub.provider, "scope": sub.permission_scope.value,
                 "mandatory": sub.mandatory, "selected_provider": worker.selected_provider,
@@ -6546,9 +6549,12 @@ class OksokoEngine:
         keys = [sub.idempotency_key for sub in subtasks if sub.idempotency_key]
         if len(keys) != len(set(keys)) or (idempotency_key is not None and idempotency_key in keys):
             raise PolicyViolationError("TEAM parent and subtasks must have distinct idempotency keys")
+        # Only v2 permits automatic worker overrides. Preserve v1 on a legacy re-run.
+        version = 2 if resolved_mode == Mode.TEAM else 1
+        if _rerun_source is not None:
+            version = (_rerun_source.execution_spec or {}).get("version", 1)
         execution_spec: dict[str, Any] = {
-            # Older TEAM readers silently discard unknown subtask keys but refuse v2.
-            "version": 2 if any(sub.model is not None or sub.default_effort for sub in subtasks) else 1,
+            "version": version,
             "working_subdir": working_subdir,
             "working_dir": str(target_cwd),
             "model": model,
@@ -6595,14 +6601,12 @@ class OksokoEngine:
                 if existing_task.execution_spec is None:
                     raise PolicyViolationError("Legacy execution recipe requires manual review")
                 original = existing_task.execution_spec
-                if original.get("version", 1) == 1 and execution_spec["version"] == 2 and all(
-                    sub.model is None for sub in subtasks
-                ):
-                    # 0.8.8 encoded --delegate-effort default by omitting effort.
-                    # Keep the old binding while honoring the explicit default at launch.
+                if resolved_mode == Mode.TEAM and original.get("version", 1) == 1:
+                    # Legacy plans encoded both omitted and explicit default as no effort.
+                    # Normalize the launch objects as well as the persisted comparison.
                     execution_spec["version"] = 1
-                    for item in plan:
-                        item.pop("default_effort", None)
+                    subtasks = [replace(sub, default_effort=False) for sub in subtasks]
+                    execution_spec["subtasks"] = [sub.to_dict() for sub in subtasks]
                 if "cli_preferences" in original:
                     execution_spec["cli_preferences"] = original["cli_preferences"]
                 if original.get("working_dir") is not None and original.get("working_dir") != existing_task.working_dir:
@@ -8272,7 +8276,7 @@ class OksokoEngine:
                         continue
                     w_dec = self._route(
                         project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
-                        smart_choices={} if sub.default_effort else None,
+                        smart_choices={} if spec.get("version", 1) == 1 or sub.default_effort else None,
                         allowed_providers=[sub.provider],
                         available_adapters={sub.provider} if sub.provider in installed else set(),
                         explicit_provider=True,
@@ -8286,7 +8290,7 @@ class OksokoEngine:
                 else:
                     w_dec = self._route(
                         project=project, role=Role.WORKER, prompt=sub.description, model=sub.model, effort=sub.effort,
-                        smart_choices={} if sub.default_effort else None,
+                        smart_choices={} if spec.get("version", 1) == 1 or sub.default_effort else None,
                         previous_task=existing_child,
                         allowed_providers=project.allowed_providers,
                         available_adapters=installed,

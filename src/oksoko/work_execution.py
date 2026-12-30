@@ -40,7 +40,7 @@ from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS, MAX_REPLY_CHARS, REDACTION_PREFIX, redact_secrets, sanitize_persisted_text,
 )
 from oksoko.store import StoreError
-from oksoko.smart_routing import CandidateEvidence, selection_line
+from oksoko.smart_routing import selection_line
 from oksoko.verification import ResultValidationReport, is_empty_answer, validate_work_result
 from oksoko.work_folders import FolderError
 
@@ -794,9 +794,10 @@ class WorkExecution:
         if chosen := self.service.completed_stage(self.job_id, "roles"):
             return chosen["providers"]
         count = self.candidate_count + 1 if self.mode == "tournament" else INDEPENDENT_AGENT_COUNTS[self.mode]
+        role = Role.WORKER if self.mode == "council" else Role.DIRECTOR
         selected = []
         for _ in range(count):
-            provider = self._choose(self._remaining(set(selected)))
+            provider = self._choose(self._remaining(set(selected)), role)
             if provider is None:
                 raise WorkFailed(f"Bu çalışma biçimi için kotası uygun {count} ayrı ajan gerekiyor.")
             selected.append(provider)
@@ -958,7 +959,7 @@ class WorkExecution:
         if self.service.stopping(self.job_id) or outcome.task.status == TaskStatus.CANCELED:
             self.service.progress(self.job_id, name, "canceled", provider=outcome.director_provider)
             raise WorkCanceled
-        entries = self._metrics(name, outcome, before, choices, project.routing_policy)
+        entries = self._metrics(name, outcome, before)
         selection = None
         if rank or name in ("author", "candidate-a"):
             selection = next((row["selection_reason"] for row in reversed(entries)
@@ -997,17 +998,9 @@ class WorkExecution:
         self.service.save_stage(self.job_id, name, asdict(result))
         return result, result.output
 
-    @staticmethod
-    def _selection_reason(choice: CandidateEvidence | None) -> str:
-        if choice is None:
-            return "Insufficient comparable history, quota fallback"
-        return f"{choice.fresh_samples} verified work items ({choice.pass_rate:.0%} passed)"
-
     def _metrics(
         self, stage: str, outcome: RunOutcome, before: dict[str, QuotaSnapshot],
-        choices: dict[str, dict[str, CandidateEvidence]] | None = None, policy: str | None = None,
     ) -> list[dict[str, Any]]:
-        choices = choices or {}
         # Account snapshots are observations around the complete stage, which can include concurrent use.
         tasks = [(outcome.task.task_id, "director", outcome.usage_tokens, outcome.duration_seconds)]
         tasks.extend(
@@ -1028,6 +1021,17 @@ class WorkExecution:
         for task_id, role, tokens, duration in tasks:
             actual = [item for item in attempts[task_id]
                       if item.get("launch_acknowledged", item["launch_authorized"]) and item["finished_at"]]
+            # A reopened stage may reuse attempts made under different history or policy.
+            routes = {}
+            for event in self.engine.store.list_events(
+                project_id=outcome.task.project_id, task_id=task_id, event_type="attempt.started", limit=500,
+            ):
+                payload = event["payload"]
+                route = payload.get("routing") if isinstance(payload, dict) else None
+                if (isinstance(route, dict) and isinstance(payload.get("attempt_id"), str)
+                        and route.get("policy") in tuple(policy.value for policy in RoutingPolicy)
+                        and isinstance(route.get("reason"), str) and re.fullmatch(r"[a-z0-9 ,]{1,200}", route["reason"])):
+                    routes[payload["attempt_id"]] = route
             for index, item in enumerate(actual):
                 started, finished = parse_iso(item["started_at"]), parse_iso(item["finished_at"])
                 if started is None or finished is None:
@@ -1040,18 +1044,12 @@ class WorkExecution:
                 for key in ("model", "reasoning_effort"):
                     if (report.get(key) or "").lower() in {"default", "unknown", "auto"}:
                         report[key] = None
-                choice = choices.get(role, {}).get(provider)
-                reason = self._selection_reason(choice) if role in choices else "Quota and eligibility"
-                if (role == "director" and role not in choices and outcome.routing_decision
-                        and outcome.routing_decision.confidence == "measured_performance"):
-                    reason = "Verified performance"
-                if self.preferences:
-                    requested = "Explicit " + " and ".join(self.preferences)
-                    reason = requested if len(self.preferences) == 2 else f"{requested}, {reason}"
+                route = routes.get(item["attempt_id"])
                 reason = selection_line(
-                    policy or self.engine.config.routing_policy, provider, item["model"], item["effort"],
-                    reason, report.get("model"), report.get("reasoning_effort"),
-                )
+                    route["policy"], provider, item["model"], item["effort"],
+                    route["reason"].replace("no comparable history", "Insufficient comparable history"),
+                    report.get("model"), report.get("reasoning_effort"),
+                ) if route else None
                 entries.append({
                     "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
                     "selection_reason": reason,

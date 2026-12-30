@@ -210,7 +210,7 @@ def team_dependencies(plan: list[dict[str, Any]]) -> dict[int, tuple[int, ...]]:
 
 
 def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
-    """Read legacy and v1 plans, reserving worker model/default overrides for v2."""
+    """Read v1 provider defaults and v2 plans with optional smart worker overrides."""
     if not isinstance(spec, dict):
         return None
     version = spec.get("version", 1)
@@ -221,7 +221,6 @@ def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
             or any(type(spec.get(flag)) is not bool for flag in
                    ("idempotent", "has_external_side_effects", "allow_paid_api_fallback"))):
         return None
-    extended = False
     for item in plan:
         if (not isinstance(item, dict) or not isinstance(item.get("description"), str)
                 or item.get("permission_scope") not in tuple(scope.value for scope in PermissionScope)
@@ -234,10 +233,8 @@ def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
                 or (item.get("timeout_seconds") is not None
                     and (type(item["timeout_seconds"]) is not int or not 0 < item["timeout_seconds"] <= MAX_SQLITE_INTEGER))):
             return None
-        if "model" in item or "default_effort" in item:
-            extended = True
-    if extended != (version == 2):
-        return None
+        if version == 1 and ("model" in item or "default_effort" in item):
+            return None
     try:
         team_dependencies(plan)
     except ValueError:

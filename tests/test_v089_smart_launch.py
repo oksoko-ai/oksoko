@@ -17,9 +17,10 @@ from oksoko.adapters.fake import FakeScriptStep
 from oksoko.cli import main
 from oksoko.config import GlobalConfig, load_global_config, save_global_config
 from oksoko.conversation import ConversationService
-from oksoko.core import SubtaskSpec
+from oksoko.core import PolicyViolationError, SubtaskSpec
 from oksoko.models import Availability, Mode, QuotaSnapshot, QuotaWindow, TaskStatus, team_recipe
 from oksoko.work import WorkService
+from oksoko.work_execution import WorkExecution
 
 
 def seed(engine, *choices, count=3, age=1, category="analysis:review"):
@@ -121,19 +122,21 @@ class SmartLaunchTests(unittest.TestCase):
         self.cli(*args, "Review", expected=1)
         self.assertEqual(len(self.director.calls), 3)
 
-    def test_worker_recipe_versions_and_resume(self):
-        seed(self.engine, self.worker_choice)
-        def quota(adapter, left):
-            return QuotaSnapshot(
+    def set_team_quota(self, director, worker):
+        for adapter, left in ((self.director, director), (self.worker, worker)):
+            snapshot = QuotaSnapshot(
                 adapter.name, Availability.AVAILABLE if left else Availability.EXHAUSTED,
                 source="fake", confidence="high", account_scope=f"fixture-{adapter.name}",
                 windows=(QuotaWindow("5h", left),),
             )
+            adapter.set_quota_snapshot(snapshot)
+            self.engine.set_quota_snapshot(snapshot)
 
-        for adapter in (self.director, self.worker):
-            adapter.set_quota_snapshot(quota(adapter, 0))
-        for index, (options, version) in enumerate((
-            ({"effort": "low"}, 1), ({"model": "X"}, 2), ({"default_effort": True}, 2),
+    def test_worker_recipe_versions_and_resume(self):
+        seed(self.engine, self.worker_choice)
+        self.set_team_quota(0, 0)
+        for index, options in enumerate((
+            {"effort": "low"}, {"model": "X"}, {"default_effort": True}, {},
         )):
             outcome = self.engine.run_managed_task(
                 project_path=self.repo, prompt="Review", mode=Mode.TEAM, idempotency_key=f"plan-{index}",
@@ -141,30 +144,80 @@ class SmartLaunchTests(unittest.TestCase):
             )
             self.assertEqual(outcome.task.status, TaskStatus.PAUSED_QUOTA)
             recipe = outcome.task.execution_spec
-            self.assertEqual(recipe["version"], version)
+            self.assertEqual(recipe["version"], 2)
             self.assertEqual(team_recipe(recipe), recipe["subtasks"])
             self.assertIsNone(team_recipe(dict(recipe, version=3)))
-            if version == 2:
+            if "model" in options or "default_effort" in options:
                 self.assertIsNone(team_recipe(dict(recipe, version=1)))
             else:
                 self.assertEqual(team_recipe({k: v for k, v in recipe.items() if k != "version"}), recipe["subtasks"])
-        for adapter, left in ((self.director, 90), (self.worker, 60)):
-            snapshot = quota(adapter, left)
-            adapter.set_quota_snapshot(snapshot)
-            self.engine.set_quota_snapshot(snapshot)
-        for index, expected in enumerate(((None, "low"), ("X", None), (None, None))):
+        self.set_team_quota(90, 60)
+        for index, expected in enumerate(((None, "low"), ("X", None), (None, None), ("custom-model-v1", "medium"))):
             project = self.engine.require_project(self.repo)
             task = self.engine.store.find_task_by_idempotency_key(project.project_id, f"plan-{index}")
             resumed = self.engine.resume_project(self.repo, task_id=task.task_id, force=True)
             self.assertEqual([result.task.status for result in resumed], [TaskStatus.SUCCEEDED])
             self.assertEqual(launched(self.worker), expected)
 
+    def test_paused_team_binds_automatic_and_explicit_default_separately(self):
+        seed(self.engine, self.worker_choice)
+        self.set_team_quota(0, 0)
+        args = dict(project_path=self.repo, prompt="Review", mode=Mode.TEAM)
+        automatic = [SubtaskSpec("Review", "worker")]
+        default = [SubtaskSpec("Review", "worker", default_effort=True)]
+        for key, original, changed in (("auto", automatic, default), ("default", default, automatic)):
+            task = self.engine.run_managed_task(**args, idempotency_key=key, subtasks=original).task
+            self.assertEqual(task.status, TaskStatus.PAUSED_QUOTA)
+            with self.assertRaisesRegex(PolicyViolationError, "different execution plan"):
+                self.engine.run_managed_task(**args, idempotency_key=key, subtasks=changed)
+            self.assertEqual(self.engine.store.get_task(task.task_id).execution_spec, task.execution_spec)
+        self.assertFalse(self.worker.calls)
+
     def test_legacy_default_effort_idempotency_binding(self):
-        args = ("run", "--agent", "director", "--delegate", "worker:Review", "--idempotency-key", "legacy")
-        self.cli(*args, "Review")
-        self.cli(*args, "--delegate-effort", "default", "Review")
-        self.cli(*args, "--delegate-model", "X", "Review", expected=1)
+        seed(self.engine, self.worker_choice)
+        self.set_team_quota(0, 0)
+        args = dict(project_path=self.repo, prompt="Review", mode=Mode.TEAM,
+                    idempotency_key="legacy")
+        automatic = [SubtaskSpec("Review", "worker")]
+        default = [SubtaskSpec("Review", "worker", default_effort=True)]
+        task = self.engine.run_managed_task(**args, subtasks=automatic).task
+        legacy = dict(task.execution_spec, version=1)
+        with self.engine.store.transaction() as db:
+            db.execute("UPDATE tasks SET execution_spec_json=? WHERE task_id=?", (json.dumps(legacy), task.task_id))
+        replay = self.engine.run_managed_task(**args, subtasks=default).task
+        self.assertEqual(replay.status, TaskStatus.PAUSED_QUOTA)
+        self.assertEqual(replay.execution_spec, legacy)
+        self.set_team_quota(90, 60)
+        resumed, = self.engine.resume_project(self.repo, task_id=task.task_id, force=True)
+        self.assertEqual(resumed.task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(launched(self.worker), (None, None))
+        self.engine.run_managed_task(**args, subtasks=default)
+        with self.assertRaisesRegex(PolicyViolationError, "different execution plan"):
+            self.engine.run_managed_task(**args, subtasks=[SubtaskSpec("Review", "worker", model="X")])
         self.assertEqual(len(self.worker.calls), 1)
+        rerun = self.engine.rerun_task(task.task_id, project_path=self.repo, confirm=True,
+                                       ack_replay_risk=self.engine._rerun_risks(resumed.task))
+        self.assertEqual(rerun.task.status, TaskStatus.SUCCEEDED)
+        self.assertEqual(rerun.task.execution_spec["version"], 1)
+        self.assertEqual(launched(self.worker), (None, None))
+
+    def test_reopened_stage_keeps_original_attempt_reason(self):
+        save_global_config(self.engine.paths, GlobalConfig(allowed_providers=["director", "worker"]))
+        service = WorkService(ConversationService(self.engine), start=False)
+        self.addCleanup(service.close)
+        service.submit(None, {"request_id": "reopen", "text": "Review", "mode": "auto"})
+        execution = WorkExecution(service, service._claim())
+        with patch.object(execution, "_saved_stage", return_value=None), patch.object(
+            service, "record_metrics", wraps=service.record_metrics,
+        ) as record:
+            execution._stage("author", "Review", pinned="director")
+            first, = record.call_args.args[0]
+            seed(self.engine, self.director_choice)
+            execution._stage("author", "Review", pinned="director")
+            cached, = record.call_args.args[0]
+        self.assertEqual(len(self.director.calls), 1)
+        self.assertIn("Insufficient comparable", first["selection_reason"])
+        self.assertEqual(cached["selection_reason"], first["selection_reason"])
 
     def test_saved_preference_and_solo_runtime_report(self):
         seed(self.engine, self.director_choice)
@@ -237,6 +290,25 @@ class SmartMCPTests(unittest.TestCase):
         self.call(server, "delegate_worker", description="Review README", provider="codex", effort="low",
                   session_id=session["session_id"], fencing_token=session["fencing_token"], **self.path)
         self.assertEqual(launched(self.worker), (None, "low"))
+
+    def test_council_selects_and_launches_peers_with_worker_history(self):
+        claude = self.engine.registry.get("claude")
+        for adapter in (claude, self.worker):
+            self.enterContext(patch.object(adapter, "model_catalog", return_value=ClaudeAdapter.model_catalog(adapter)))
+        seed(self.engine, ("claude", "worker", "opus", "max", True),
+             ("codex", "worker", "opus", "max", True), ("codex", "director", "opus", "max", True),
+             category="folder:council:summary")
+        server = self.client(external_workflows=True, external_owner_fingerprint="a" * 64)
+        job = self.call(server, "work_submit", text="Summarize README", mode="council", effort="max", request_id="max")
+        service = server._work_service
+        service._run(service._claim())
+        receipt = service.get(job["id"])
+        self.assertEqual(receipt["status"], "succeeded", receipt)
+        self.assertEqual(launched(claude), ("opus", "max"))
+        self.assertIn("Oksoko Role: WORKER", claude.calls[0].prompt)
+        self.assertIn("Oksoko Role: DIRECTOR", self.worker.calls[-1].prompt)
+        self.assertCountEqual([(row["provider"], row["role"]) for row in receipt["metrics"]],
+                              [("claude", "worker"), ("codex", "worker"), ("codex", "director")])
 
     def test_auto_effort_only_uses_verified_claude_model(self):
         claude = self.engine.registry.get("claude")
