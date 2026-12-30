@@ -220,6 +220,34 @@ def delivery_evidence(
     return {"claims": claims, "evidence": evidence}
 
 
+def matches_acceptance(
+    receipt: Any, records: list[Any], task_id: str, attempt_id: str | None, digest: str,
+) -> bool:
+    if (not isinstance(receipt, dict) or receipt.get("task_id") != task_id or not attempt_id
+            or receipt.get("attempt_id") != attempt_id or receipt.get("bound_to") != digest
+            or receipt.get("evidence_count") != len(records)):
+        return False
+    checks = receipt.get("checks")
+    if (not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)
+            or receipt.get("passed") is not all(c.get("status") == "passed" for c in checks)):
+        return False
+    for record in records:
+        if (not isinstance(record, dict) or record.get("task_id") != task_id
+                or record.get("attempt_id") != attempt_id or record.get("manifest_sha256") != digest):
+            return False
+        if record.get("source") == "attempt":
+            continue
+        if record.get("source") != "acceptance":
+            return False
+        index = record.get("check_index")
+        if (type(index) is not int or not 1 <= index <= len(checks)
+                or record.get("report_sha256") != receipt.get("digest")
+                or record.get("exit_code") != checks[index - 1].get("exit_code")
+                or checks[index - 1].get("status") != ("passed" if record.get("exit_code") == 0 else "failed")):
+            return False
+    return True
+
+
 def _reference(record: Mapping[str, Any], binding: dict[str, str] | None) -> dict[str, Any] | None:
     kind, code = record.get("kind"), record.get("exit_code")
     if not isinstance(kind, str) or kind not in _KINDS or not _valid_exit(code):

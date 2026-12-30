@@ -131,7 +131,7 @@ from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, j
 from oksoko.install_evidence import MANAGED_RUN, SOURCE_READ_RECEIPT, InstallEvidence
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
 from oksoko.smart_routing import CandidateEvidence, attribution_label, best_evidence, comparable_evidence, estimate_difficulty
-from oksoko.outcomes import OutcomeEvidence, completed_attempt, director_scope, outcome_category, owner_attempts
+from oksoko.outcomes import OutcomeEvidence, completed_attempt, director_scope, outcome_category, project_attempts
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.quota import (
@@ -156,7 +156,7 @@ from oksoko.security import (
     validate_path_within,
 )
 from oksoko.state_ownership import preflight, runtime_guard
-from oksoko.proof import delivery_evidence, extract_claims, summarize_proof
+from oksoko.proof import delivery_evidence, extract_claims, matches_acceptance, summarize_proof
 from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, CheckpointEvidenceError, DirectorAdmission, EffortBindingError, FencingTokenError,
     LeaseConflictError, ProjectAdmission, QuotaTargets, StateStore, StoreError, TaskAdmissionError,
@@ -281,10 +281,12 @@ def _answer_problem(result: RunResult, *, writing: bool = False, workflow: bool 
 
 def _capture_proof(
     task_id: str, attempt_id: str, digest: str, claims: list[dict[str, str]], commands: object,
-    acceptance: AcceptanceReport | None = None,
+    acceptance: AcceptanceReport | None = None, *, answer_present: bool = False,
 ) -> dict[str, Any]:
     proof = delivery_evidence(claims, commands, attempt_id, acceptance, digest, task_id=task_id)
     if acceptance is not None:
+        # The stored write-task summary contains process diagnostics even for a blank answer.
+        proof["answer_present"] = answer_present
         # Persist a bounded receipt even for checks without a claim or recognized command.
         # Command arguments, output and free-form diagnostics stay out of the journal.
         proof["acceptance"] = {
@@ -294,34 +296,6 @@ def _capture_proof(
             "evidence_count": len(proof["evidence"]),
         }
     return proof
-
-
-def _matches_acceptance(
-    receipt: Any, records: list[Any], task_id: str, attempt_id: str | None, digest: str,
-) -> bool:
-    if (not isinstance(receipt, dict) or receipt.get("task_id") != task_id or not attempt_id
-            or receipt.get("attempt_id") != attempt_id or receipt.get("bound_to") != digest
-            or receipt.get("evidence_count") != len(records)):
-        return False
-    checks = receipt.get("checks")
-    if (not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks)
-            or receipt.get("passed") is not all(c.get("status") == "passed" for c in checks)):
-        return False
-    for record in records:
-        if (not isinstance(record, dict) or record.get("task_id") != task_id
-                or record.get("attempt_id") != attempt_id or record.get("manifest_sha256") != digest):
-            return False
-        if record.get("source") == "attempt":
-            continue
-        if record.get("source") != "acceptance":
-            return False
-        index = record.get("check_index")
-        if (type(index) is not int or not 1 <= index <= len(checks)
-                or record.get("report_sha256") != receipt.get("digest")
-                or record.get("exit_code") != checks[index - 1].get("exit_code")
-                or checks[index - 1].get("status") != ("passed" if record.get("exit_code") == 0 else "failed")):
-            return False
-    return True
 
 
 def _quota_after_result(result: RunResult) -> bool:
@@ -1905,7 +1879,7 @@ class OksokoEngine:
                 receipt = recorded.get("acceptance")
                 records = recorded["evidence"]
                 if receipt is not None or any(isinstance(r, dict) and r.get("source") == "acceptance" for r in records):
-                    if not _matches_acceptance(receipt, records, task_id, attempt_id, digest):
+                    if not matches_acceptance(receipt, records, task_id, attempt_id, digest):
                         records = []
                 return summarize_proof(recorded["claims"], records, task_id=task_id,
                                        attempt_id=attempt_id, manifest_sha256=digest)
@@ -3189,7 +3163,7 @@ class OksokoEngine:
         choices = {}
         if policy == RoutingPolicy.SMART_ROUTING and prompt:
             choices = self.smart_choices(outcome_category(prompt), Role.DIRECTOR.value, allowed,
-                                         scope=director_scope, model=model, effort=effort, prompt=prompt)
+                                         scope=director_scope, model=model, effort=effort, prompt=prompt, project=project)
         decision = self._route(
             smart_choices=choices, evidence_scope=director_scope,
             project=project, policy=policy, snapshots=snapshots, initial_selection=not handover, model=model, effort=effort,
@@ -3326,28 +3300,59 @@ class OksokoEngine:
                                     task_id=task_id, conn=tx)
         return {"task_id": task_id, **payload}
 
-    def _owner_history(self, category: str, role: str, scope: PermissionScope) -> list[dict]:
-        try:
-            with self.store.read_transaction() as tx:
-                return owner_attempts(tx, category, role, scope)
-        except (OSError, sqlite3.DatabaseError, StoreError):
-            return []
+    def _routing_history(
+        self, category: str, role: str, scope: PermissionScope, prompt: str,
+        project: ProjectRecord | None, folder: dict | None = None,
+    ) -> list[dict]:
+        rows = []
+        if project is not None and folder is None:
+            try:
+                with self.store.read_transaction() as tx:
+                    rows = project_attempts(tx, project.project_id, category, role, scope)
+            except (OSError, sqlite3.DatabaseError, StoreError):
+                pass
+        if scope == PermissionScope.CHAT_ONLY:
+            outcomes = OutcomeEvidence.read_only(self.paths.data_dir / "conversations" / "history.db", str)
+            try:
+                rows.extend(outcomes.verified_attempts(
+                    category, role, project_id=project.project_id if project else None, folder=folder,
+                ))
+            except (OSError, sqlite3.DatabaseError):
+                pass  # No shared chat history on a new or older installation.
+        level = estimate_difficulty(prompt, category).level if prompt else None
+        history = []
+        for row in rows:
+            provider = row["provider"]
+            if project is not None and provider not in project.allowed_providers:
+                continue
+            binding = row.get("registration")
+            if binding is not None and binding != self.registration_binding(provider):
+                continue
+            if binding is None and self.auth_profile_registration_id(provider):
+                continue  # An old alias alone cannot identify its current registration.
+            if level and (not isinstance(row["description"], str)
+                          or estimate_difficulty(row["description"], category).level != level):
+                continue
+            for field in ("model", "effort"):
+                actual = row.get("reported_" + field)
+                if actual is None or (isinstance(actual, str) and actual.lower() in {"auto", "default", "unknown"}):
+                    continue
+                if attribution_label(actual) is None or row[field] not in (None, actual):
+                    break
+                row[field] = actual
+            else:
+                history.append(row)
+        return history
 
     def smart_choices(
         self, category: str, role: str, providers: list[str], *,
         scope: PermissionScope, model: str | None = None, effort: str | None = None,
-        prompt: str = "",
+        prompt: str = "", project: ProjectRecord | None = None, folder: dict | None = None,
     ) -> dict[str, CandidateEvidence]:
         """Rank supported tuples within each profile's admitted quota scope."""
         difficulty = estimate_difficulty(prompt, category) if prompt else None
         requested_model, requested_effort = model, effort
-        rows = self._owner_history(category, role, scope)
-        if scope == PermissionScope.CHAT_ONLY:
-            outcomes = OutcomeEvidence.read_only(self.paths.data_dir / "conversations" / "history.db", str)
-            try:
-                rows.extend(outcomes.verified_attempts(category, role))
-            except (OSError, sqlite3.DatabaseError):
-                pass  # No shared chat history on a new or older installation.
+        rows = self._routing_history(category, role, scope, prompt, project, folder)
         by_provider: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
             by_provider.setdefault(row["provider"], []).append(row)
@@ -3406,27 +3411,18 @@ class OksokoEngine:
         return choices
 
     def _quality_performance(
-        self, providers: list[str], role: Role, prompt: str, model: str | None, effort: str | None,
+        self, providers: list[str], role: str, prompt: str, model: str | None, effort: str | None,
+        scope: PermissionScope, project: ProjectRecord | None, *, category: str | None = None,
+        folder: dict | None = None,
     ) -> dict[str, tuple[float, float, int]]:
-        profiles = self.registry.profiles_map()
-
-        def agent_family(provider: str) -> str:
-            if provider in profiles:
-                return profiles[provider].agent
-            match = PROFILE_NAME_RE.fullmatch(provider)
-            return match[1] if match else provider
-
-        outcomes = OutcomeEvidence.read_only(self.paths.data_dir / "conversations" / "history.db", agent_family)
-        try:
-            evidence = outcomes.lookup(outcome_category(prompt), role.value)
-        except (OSError, sqlite3.DatabaseError):
-            return {}
-        performance = {}
-        for name in providers:
-            key = (agent_family(name), self._resolve_attempt_model(name, model), effort)
-            if key in evidence:
-                performance[name] = evidence[key]
-        return performance
+        category = category or outcome_category(prompt)
+        rows = self._routing_history(category, role, scope, prompt, project, folder)
+        keys = [(name, self._resolve_attempt_model(name, model), effort) for name in providers]
+        return {
+            key[0]: (item.pass_rate, item.mean_latency_ms / 1000, item.fresh_samples)
+            for key, item in comparable_evidence(keys, rows, category, role).items()
+            if item.status == "comparable"
+        }
 
     def _agent_families_map(self) -> dict[str, str]:
         return {name: profile.agent for name, profile in self.registry.profiles_map().items()}
@@ -3490,7 +3486,8 @@ class OksokoEngine:
         if policy == RoutingPolicy.SMART_ROUTING:
             if smart_choices is None and prompt and evidence_scope is not None:
                 smart_choices = self.smart_choices(outcome_category(prompt), role.value, providers,
-                                                   scope=evidence_scope, model=model, effort=effort, prompt=prompt)
+                                                   scope=evidence_scope, model=model, effort=effort, prompt=prompt,
+                                                   project=project)
             options["smart_choices"] = smart_choices
         else:
             smart_choices = None
@@ -3566,18 +3563,11 @@ class OksokoEngine:
                     name, acks, evidence=billing_evidence.get(name, BillingEvidence()) if billing_evidence is not None else None,
                 )) is not None
             }
-        if policy == RoutingPolicy.MAX_QUALITY and options.get("performance") is None and len(providers) > 1:
-            if evidence_scope == PermissionScope.CHAT_ONLY:
-                options["performance"] = self._quality_performance(providers, role, prompt, model, effort)
-            elif evidence_scope is not None:
-                category = outcome_category(prompt)
-                rows = self._owner_history(category, role.value, evidence_scope)
-                keys = [(name, self._resolve_attempt_model(name, model), effort) for name in providers]
-                options["performance"] = {
-                    key[0]: (item.pass_rate, item.mean_latency_ms / 1000, item.fresh_samples)
-                    for key, item in comparable_evidence(keys, rows, category, role.value).items()
-                    if item.status == "comparable"
-                }
+        if (policy == RoutingPolicy.MAX_QUALITY and options.get("performance") is None
+                and len(providers) > 1 and evidence_scope is not None):
+            options["performance"] = self._quality_performance(
+                providers, role.value, prompt, model, effort, evidence_scope, project,
+            )
         families = self._agent_families_map()
         select = partial(self.router.select_provider, policy=policy, agent_families=families, **options)
         decision = select(snapshots=observations)
@@ -3958,9 +3948,8 @@ class OksokoEngine:
                 return profile.model
         return model
 
-    @staticmethod
     def _routing_record(
-        project: ProjectRecord, provider: str, requested_provider: str | None,
+        self, project: ProjectRecord, provider: str, requested_provider: str | None,
         model: str | None, effort: str | None, choices: dict[str, CandidateEvidence] | None,
         planned: tuple[str | None, str | None], preferences: dict[str, str] | None = None,
     ) -> dict[str, str]:
@@ -3985,7 +3974,8 @@ class OksokoEngine:
             reasons.append("saved reserve")
         if model is None and planned[0] and not choice:
             reasons.append("configured model")
-        record = {"policy": RoutingPolicy(project.routing_policy).value}
+        record = {"policy": RoutingPolicy(project.routing_policy).value,
+                  "registration": self.registration_binding(provider)}
         if choice and choice.difficulty:
             difficulty = choice.difficulty
             reasons.append(difficulty.reason)
@@ -5428,7 +5418,7 @@ class OksokoEngine:
                 and not pinned and _council_selection is None):
             _worker_choices = self.smart_choices(
                 outcome_category(spec.description), Role.WORKER.value, project.allowed_providers,
-                scope=spec.permission_scope, model=model, effort=effort, prompt=spec.description,
+                scope=spec.permission_scope, model=model, effort=effort, prompt=spec.description, project=project,
             )
         # Council and comparison stages have a fixed input contract. In particular a memory
         # excerpt can never replace the pinned bytes and receipt required for a source review.
@@ -6017,7 +6007,7 @@ class OksokoEngine:
                         deliverable_manifest_sha256=delivery_digest,
                         delivery_proof=(_capture_proof(
                             task_rec.task_id, att_id, delivery_digest, claims,
-                            res.raw_metadata.get("check_commands"), acceptance_report,
+                            res.raw_metadata.get("check_commands"), acceptance_report, answer_present=has_output,
                         ) if delivery_digest else None),
                     )
                     if project_memory and attempt_num > 1:
@@ -6949,7 +6939,7 @@ class OksokoEngine:
         if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
             _director_choices = self.smart_choices(
                 outcome_category(clean_prompt), Role.DIRECTOR.value, project.allowed_providers,
-                scope=director_scope, model=model, effort=effort, prompt=clean_prompt,
+                scope=director_scope, model=model, effort=effort, prompt=clean_prompt, project=project,
             )
         incompatible = self._model_selection_denials(targets, model, effort, choices=_director_choices)
         if director_provider in incompatible:
@@ -8311,6 +8301,31 @@ class OksokoEngine:
             if task.status == TaskStatus.BLOCKED and task.error_message == _PROMPT_REVIEW
         ]
 
+    def _fresh_capacity(self, decision: RoutingDecision) -> bool:
+        """Performance confidence describes the ranking. Only fresh capacity can waive backoff."""
+        if decision.confidence == "normalized_known":
+            return True
+        if decision.confidence != "measured_performance" or not decision.selected_provider or not any(
+            item["provider"] == decision.selected_provider and item["eligible"]
+            and item["status"] == "known_fresh" and (item.get("usable_pct") or 0) > 0
+            for item in decision.candidates
+        ):
+            return False
+        # A peer's shared pool reading or a window from a previous period is insufficient.
+        snapshot = self.store.get_quota_snapshot(decision.selected_provider)
+        now = datetime.now(timezone.utc)
+        if not snapshot or not snapshot.is_fresh(now) or snapshot.availability not in (
+            Availability.AVAILABLE, Availability.LIMITED,
+        ):
+            return False
+        return any(
+            type(window.remaining_pct) in (int, float) and 0 < window.remaining_pct <= 100
+            and not window.rejected
+            and (window.reset_at is None or ((reset := parse_iso(window.reset_at)) and reset > now))
+            and (window.fresh_until is None or ((until := parse_iso(window.fresh_until)) and until >= now))
+            for window in snapshot.windows
+        )
+
     def resume_project(
         self,
         project_path: Path,
@@ -8497,7 +8512,7 @@ class OksokoEngine:
                 if pref_dec.selected_provider is None:
                     continue
                 target = preferred_provider
-                confirmed_known = pref_dec.confidence == "normalized_known"
+                confirmed_known = self._fresh_capacity(pref_dec)
             else:
                 dec = self._route(
                     project=project, prompt=task.description, evidence_scope=director_scope,
@@ -8525,7 +8540,7 @@ class OksokoEngine:
                             or self._no_candidate_status(dec) == TaskStatus.PAUSED_QUOTA):
                         continue
                 target = dec.selected_provider
-                confirmed_known = dec.confidence == "normalized_known"
+                confirmed_known = self._fresh_capacity(dec)
 
             # Verify subtask worker quota admission before waking a paused TEAM task early or crashing mid-resume!
             workers_admissible = True
@@ -8636,7 +8651,7 @@ class OksokoEngine:
                         continue
                     workers_admissible = False
                     break
-                if w_dec.confidence != "normalized_known":
+                if not self._fresh_capacity(w_dec):
                     confirmed_known = False
             if not workers_admissible:
                 continue

@@ -187,6 +187,7 @@ class ResultValidationReport:
     expected_paths: tuple[str, ...] = ()
     observed_paths: tuple[str, ...] = ()
     missing_paths: tuple[str, ...] = ()
+    requested_inventory_checked: bool = False
 
     @property
     def answered(self) -> bool:
@@ -464,6 +465,8 @@ def validate_work_result(
     filtered = _EN_FILTER_QUALIFIER_RE.search(request_text) or _TR_FILTER_QUALIFIER_RE.search(request_text)
     count_requested = not filtered and bool(_COUNT_REQUEST.search(request_text))
     exhaustive = is_exhaustive_file_inventory_request(request_text)
+    # An unsolicited count can be checked without establishing that the requested work was done.
+    requested = count_requested or exhaustive
     if count_requested and not re.search(r"\b(?:list|enumerate|inventory|paths?|listele\w*|envanter\w*|yolları)\b",
                                          request_text, re.I):
         exhaustive = False
@@ -513,6 +516,7 @@ def validate_work_result(
                 passed, "ok" if passed else "incorrect_count", None if passed else detail,
                 ({"label": "File count", "passed": passed, "detail": detail},),
                 expected_paths=expected, observed_paths=tuple(sorted(observed)),
+                requested_inventory_checked=requested,
             )
         missing = tuple(path for path in expected if path not in observed)
         matched_count = len(expected) - len(missing)
@@ -536,6 +540,7 @@ def validate_work_result(
                 expected_paths=expected,
                 observed_paths=tuple(sorted(observed)),
                 missing_paths=missing,
+                requested_inventory_checked=requested,
             )
         detail = f"Verified all {len(expected)}/{len(expected)} eligible relative paths."
         return ResultValidationReport(
@@ -546,6 +551,7 @@ def validate_work_result(
             expected_paths=expected,
             observed_paths=tuple(sorted(observed)),
             missing_paths=(),
+            requested_inventory_checked=requested,
         )
     return ResultValidationReport(
         passed=True,

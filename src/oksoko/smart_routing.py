@@ -182,12 +182,15 @@ def comparable_evidence(
     comparable = set(choices)
     work = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     stale = defaultdict(set)
-    seen_attempts: set[str] = set()
-    for row in outcomes if comparable else ():
+    attempts = {}
+    for index, row in enumerate(outcomes if comparable else ()):
         if row.get("category") != category or row.get("role") != role:
             continue
         choice = (row.get("provider"), row.get("model"), row.get("effort"))
         if any(value is not None and not isinstance(value, str) for value in choice) or choice not in comparable:
+            continue
+        if any(row.get("reported_" + key) not in (None, row.get(key))
+               for key in ("model", "effort") if row.get(key) is not None):
             continue
         work_id, task_id = row.get("work_id"), row.get("task_id")
         if not all(isinstance(value, str) and value for value in (work_id, task_id)):
@@ -196,10 +199,13 @@ def comparable_evidence(
         if sample is None or sample.observed > ref:
             continue
         attempt_id = row.get("attempt_id")
-        if isinstance(attempt_id, str) and attempt_id:
-            if attempt_id in seen_attempts:
-                continue
-            seen_attempts.add(attempt_id)
+        key = attempt_id if isinstance(attempt_id, str) and attempt_id else index
+        prior = attempts.get(key)
+        # A replay may put a weak positive ahead of the authoritative failure.
+        if prior and (prior[-1].verifier_priority, -prior[-1].passed) >= (sample.verifier_priority, -sample.passed):
+            continue
+        attempts[key] = choice, work_id, task_id, sample
+    for choice, work_id, task_id, sample in attempts.values():
         if (ref - sample.observed).total_seconds() > window_days * 86400:
             stale[choice].add(work_id)
         else:

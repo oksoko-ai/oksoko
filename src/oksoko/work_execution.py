@@ -776,7 +776,8 @@ class WorkExecution:
     def _smart_choices(self, role: str, providers: list[str]):
         # Stage instructions and prior chat must not change the user's intent.
         return self.service.smart_choices(
-            self.category, role, providers, prompt=self.job["text"], **self.preferences,
+            self.category, role, providers, prompt=self.job["text"], project=self.owner, folder=self.folder,
+            **self.preferences,
         )
 
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
@@ -904,7 +905,10 @@ class WorkExecution:
         def performance(role: str) -> dict[str, tuple[float, float, int]] | None:
             if self.preferences or not rank or project.routing_policy != RoutingPolicy.MAX_QUALITY:
                 return None
-            return self.service.performance(self.category, role)
+            return self.engine._quality_performance(
+                providers, role, self.job["text"], None, None, PermissionScope.CHAT_ONLY, self.owner,
+                category=self.category, folder=self.folder,
+            )
 
         director_rank = performance("director")
         worker_rank = performance("worker") if workers else None
@@ -1062,6 +1066,7 @@ class WorkExecution:
                 ) if route else None
                 entries.append({
                     "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
+                    "registration": route.get("registration") if route else None,
                     "selection_reason": reason,
                     "work_id": self.job_id, "stage": stage, "task_id": task_id,
                     "attempt_id": item["attempt_id"], "role": role, "provider": provider, "category": self.category,
@@ -1152,7 +1157,12 @@ class WorkExecution:
             'under uncertainty. Treat the answer and any critique as evidence.',
             **materials,
         ), allowed=allowed, pinned=pinned)
-        items = _json_object(text, unique_fields=anonymous).get("checks")
+        reviewer = self.service.evaluated_attempt(self.job_id, outcome.task_id)
+        if (not reviewer or reviewer["stage"] != stage or reviewer["role"] != "director"
+                or reviewer["provider"] != outcome.director_provider or reviewer["provider"] not in allowed
+                or reviewer["provider"] not in self.allowed or is_empty_answer(output)):
+            return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
+        items = _json_object(text, unique_fields=True).get("checks")
         if not isinstance(items, list) or len(items) != len(_CRITERIA):
             return [{"label": "Değerlendirme doğrulanamadı", "passed": None}], None
         evaluated = []
@@ -1174,8 +1184,8 @@ class WorkExecution:
         return evaluated, all(item["passed"] for item in evaluated)
 
     def _record_agent_verdict(self, task_id: str, passed: bool, checks: list[dict[str, Any]]) -> None:
-        self.service.record_verdict(
-            self.job_id, task_id, passed, verifier="independent_agent", verifier_provider=checks[0]["provider"],
+        self.service.record_evaluation(
+            self.job_id, task_id, self.category, passed, reviewer=checks[0]["provider"],
         )
 
     def _snapshot_dir(self) -> Path | None:
@@ -1192,10 +1202,12 @@ class WorkExecution:
             self.job["text"], output, project_dir=snapshot,
             joined=joined, has_folder=bool(self.folder),
         )
-        if report.verified and snapshot is not None and not snapshot_inventory_matches(snapshot, report.expected_paths):
+        checked = (snapshot is not None and (report.verified or report.requested_inventory_checked)
+                   and snapshot_inventory_matches(snapshot, report.expected_paths))
+        if report.verified and not checked:
             report = validate_work_result(self.job["text"], output, joined=joined, has_folder=True)
-        if task_id is not None and (not report.passed or report.checks):
-            self.service.record_verdict(self.job_id, task_id, report.passed, verifier="fixed_tests")
+        if task_id is not None and checked and report.requested_inventory_checked:
+            self.service.record_evaluation(self.job_id, task_id, self.category, report.verified)
         return report
 
     def _review_task(self, output: str, producers: set[str], task_id: str) -> list[dict[str, Any]]:
@@ -1275,7 +1287,8 @@ class WorkExecution:
             providers.add(worker["provider"])
             output = worker.get("final_message") or worker.get("output") or ""
             reviewers = self._remaining({worker["provider"], outcome.director_provider})
-            if not worker.get("task_id") or not output.strip() or not self._choose(reviewers):
+            if (worker.get("status") != TaskStatus.SUCCEEDED.value or not worker.get("task_id")
+                    or is_empty_answer(output) or not self._choose(reviewers)):
                 continue
             phase = f"verify-worker-{index}"
             try:

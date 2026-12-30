@@ -14,9 +14,11 @@ from pathlib import Path
 
 from oksoko.models import Mode, PermissionScope, Role
 from oksoko.platform import WindowsPlatform, get_platform
+from oksoko.proof import matches_acceptance, summarize_proof
+from oksoko.verification import is_empty_answer
 
-_VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 2}
-_PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 2 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
+_VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 3}
+_PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 3 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
 
 
 def normalized_request(text: str) -> str:
@@ -91,7 +93,14 @@ _ATTEMPT = """
 _COMPLETED = """
     WHERE t.status = 'succeeded' AND a.status = 'succeeded'
       AND a.launch_authorized = 1 AND a.launch_acknowledged = 1 AND a.completion_verified = 1
-      AND a.finished_at IS NOT NULL
+      AND a.finished_at IS NOT NULL AND a.error_kind = 'none'
+      AND a.rowid = (SELECT MAX(last.rowid) FROM attempts last WHERE last.task_id = t.task_id)
+"""
+
+_LAUNCH = """
+    (SELECT payload_json FROM events
+     WHERE project_id = t.project_id AND task_id = t.task_id AND session_id = a.session_id
+       AND event_type = 'attempt.started' ORDER BY event_id DESC LIMIT 1) AS launch
 """
 
 
@@ -105,41 +114,126 @@ def completed_attempt(connection: sqlite3.Connection, project_id: str, task_id: 
     return row[0]
 
 
-def owner_attempts(connection: sqlite3.Connection, category: str, role: str, scope: PermissionScope) -> list[dict]:
-    """Rebuild samples from the launch ledger. Only the latest owner verdict counts."""
+def _object(raw: str | None) -> dict:
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _attribution(row: sqlite3.Row) -> dict | None:
+    launch = _object(row["launch"])
+    route = launch.get("routing", {})
+    if launch.get("attempt_id") != row["attempt_id"] or not isinstance(route, dict):
+        return None
+    try:
+        report = json.loads(row["report"] or "{}")
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(report, dict):
+        return None
+    for field in ("model", "reasoning_effort"):
+        value = report.get(field)
+        if value is not None and not isinstance(value, str):
+            return None
+        if value and value.lower() in {"unknown", "default", "auto"}:
+            report[field] = None
+    return dict(reported_model=report.get("model"), reported_effort=report.get("reasoning_effort"),
+                registration=route.get("registration"))
+
+
+def workflow_attempt(connection: sqlite3.Connection, task_id: str) -> dict | None:
+    """Identify the exact completed launch and the dispatch that owns it, including after recovery."""
+    row = connection.execute(
+        """SELECT t.task_id, t.project_id, t.role, root.idempotency_key, a.attempt_id, a.provider,
+                  COALESCE(a.output_summary, t.result_summary) AS answer,
+                  a.model, a.effort, a.finished_at AS created_at, r.report,
+                  (julianday(a.finished_at) - julianday(a.started_at)) * 86400 AS duration_seconds,
+        """ + _LAUNCH + _ATTEMPT + """
+        JOIN tasks root ON root.task_id = COALESCE(t.parent_task_id, t.task_id)
+            AND root.project_id = t.project_id AND root.role = 'director' AND root.status = 'succeeded'
+        """ + _COMPLETED + " AND t.task_id = ? AND t.permission_scope = 'chat_only'", (task_id,),
+    ).fetchone()
+    if row is None or is_empty_answer(row["answer"]) or (attribution := _attribution(row)) is None:
+        return None
+    return dict(row, **attribution)
+
+
+def _fixed_tests(payload: dict, row: sqlite3.Row) -> bool | None:
+    proof = payload.get("proof")
+    digest = payload.get("manifest_sha256")
+    if (payload.get("to") != "succeeded" or not isinstance(proof, dict)
+            or not isinstance(proof.get("claims"), list) or not isinstance(proof.get("evidence"), list)):
+        return None
+    receipt, records = proof.get("acceptance"), proof["evidence"]
+    if not matches_acceptance(receipt, records, row["task_id"], row["attempt_id"], digest):
+        return None
+    outcome = summarize_proof((), records, task_id=row["task_id"], attempt_id=row["attempt_id"],
+                              manifest_sha256=digest)["fixed_test_outcome"]
+    if outcome in ("failed", "mixed"):
+        return False
+    # Earlier receipts only preserve evidence of an answer when a claim was extracted.
+    answered = proof.get("answer_present", bool(proof["claims"]))
+    return True if outcome == "passed" and receipt["passed"] and answered is True else None
+
+
+def project_attempts(
+    connection: sqlite3.Connection, project_id: str, category: str, role: str, scope: PermissionScope,
+) -> list[dict]:
+    """Read the latest owner decision or the completed delivery's bound fixed-test receipt."""
+    reruns = {}
+    for task_id, raw in connection.execute(
+        """SELECT task_id, payload_json FROM events WHERE project_id = ?
+           AND event_type = 'task.rerun_of' AND actor = 'oksoko.core'""", (project_id,),
+    ):
+        reruns[task_id] = _object(raw).get("original_task_id")
     rows = connection.execute(
         """SELECT t.task_id, COALESCE(t.parent_task_id, t.task_id) AS work_id, t.mode, t.permission_scope,
                   t.description, t.role, a.attempt_id, a.provider, a.model, a.effort, r.report,
-                  a.finished_at AS created_at, e.payload_json,
-                  (julianday(a.finished_at) - julianday(a.started_at)) * 86400 AS duration_seconds
-           """ + _ATTEMPT + """
+                  a.finished_at AS created_at, e.payload_json, e.event_type,
+                  (julianday(a.finished_at) - julianday(a.started_at)) * 86400 AS duration_seconds,
+           """ + _LAUNCH + _ATTEMPT + """
            JOIN events e ON e.project_id = t.project_id AND e.task_id = t.task_id
            """ + _COMPLETED + """
-           AND e.event_type = 'routing.verdict' AND e.actor = 'oksoko.user' AND t.role = ?
+           AND t.project_id = ? AND t.role = ?
+           AND ((e.event_type = 'routing.verdict' AND e.actor = 'oksoko.user')
+             OR (e.event_type = 'task.transitioned' AND e.session_id = a.session_id AND e.actor = a.provider
+                 AND t.deliverable_path IS NOT NULL AND instr(e.payload_json, '"acceptance"') > 0))
            AND julianday(a.finished_at) >= julianday('now', '-60 days')
-           ORDER BY e.event_id DESC""", (role,),
+           ORDER BY (e.event_type = 'routing.verdict') DESC, e.event_id DESC""", (project_id, role),
     )
     samples = {}
     for row in rows:
+        if row["attempt_id"] in samples:
+            continue
         try:
-            verdict = json.loads(row["payload_json"])
-            report = json.loads(row["report"] or "{}")
             actual = PermissionScope(row["permission_scope"])
             if role == Role.DIRECTOR.value:
                 actual = director_scope(Mode(row["mode"]), actual)
         except (ValueError, TypeError, RecursionError):
             continue
         if (actual != scope or not isinstance(row["description"], str) or not row["description"].strip()
-                or outcome_category(row["description"]) != category
-                or not isinstance(verdict, dict) or verdict.get("attempt_id") != row["attempt_id"]
-                or type(verdict.get("passed")) is not bool or not isinstance(report, dict)):
+                or outcome_category(row["description"]) != category or (attribution := _attribution(row)) is None):
             continue
-        if any(row[field] and report.get(key) not in (None, row[field])
-               for field, key in (("model", "model"), ("effort", "reasoning_effort"))):
+        verdict = _object(row["payload_json"])
+        if row["event_type"] == "routing.verdict":
+            if verdict.get("attempt_id") != row["attempt_id"] or type(verdict.get("passed")) is not bool:
+                continue
+            verifier, passed = "owner", verdict["passed"]
+        else:
+            verifier, passed = "fixed_tests", _fixed_tests(verdict, row)
+            if passed is None:
+                continue
+        work_id = row["work_id"]
+        seen = set()
+        while isinstance(work_id, str) and work_id in reruns and work_id not in seen:
+            seen.add(work_id)
+            work_id = reruns[work_id]
+        if not isinstance(work_id, str) or work_id in seen:
             continue
-        samples.setdefault(
-            row["attempt_id"], dict(row, category=category, verifier="owner", verification=verdict["passed"]),
-        )
+        samples[row["attempt_id"]] = dict(row, category=category, work_id=work_id, verifier=verifier,
+                                          verification=passed, **attribution)
     return list(samples.values())
 
 
@@ -185,6 +279,8 @@ class OutcomeEvidence:
         verifier_provider: str | None = None,
     ) -> None:
         """Record a verdict inside the caller's write transaction."""
+        if type(passed) is not bool:
+            raise ValueError("A verdict must be a boolean")
         if verifier not in _VERIFIER_PRIORITY:
             raise ValueError(f"Unknown outcome verifier: {verifier!r}")
         if verifier == "independent_agent":
@@ -202,23 +298,39 @@ class OutcomeEvidence:
             raise ValueError("An agent family cannot verify its own output")
         connection.execute(
             f"""UPDATE panel_work_metrics SET verification = ?, verifier = ?
-                WHERE attempt_id = ? AND (verification IS NULL OR ({_PRIORITY_SQL}) <= ?)""",
-            (int(passed), verifier, attempt_id, _VERIFIER_PRIORITY[verifier]),
+                WHERE attempt_id = ? AND (verification IS NULL OR ({_PRIORITY_SQL}) < ?
+                    OR (verifier IS ? AND (verifier = 'owner' OR verification = 1)))""",
+            (int(passed), verifier, attempt_id, _VERIFIER_PRIORITY[verifier], verifier),
         )
 
-    def verified_attempts(self, category: str, role: str) -> list[dict]:
-        """Read planned tuples only when the adapter did not contradict them."""
+    def verified_attempts(
+        self, category: str, role: str, *, project_id: str | None = None, folder: dict | None = None,
+    ) -> list[dict]:
+        """Keep shared chat evidence separate from project and folder scoped work."""
         with self._database() as connection:
             connection.row_factory = sqlite3.Row
-            return [dict(row) for row in connection.execute(
-                """SELECT work_id, task_id, attempt_id, provider, category, role, model, effort, verification,
-                          verifier, duration_seconds, tokens, created_at FROM panel_work_metrics
-                   WHERE category = ? AND role = ? AND verification IS NOT NULL
-                   AND julianday(created_at) >= julianday('now', '-60 days')
-                   AND (reported_model IS NULL OR model IS NULL OR reported_model = model)
-                   AND (reported_effort IS NULL OR effort IS NULL OR reported_effort = effort)
-                   ORDER BY provider, model, effort, attempt_id""", (category, role),
-            )]
+            rows = connection.execute(
+                """SELECT m.*, w.text AS description, w.folder
+                   FROM panel_work_metrics m JOIN panel_work w ON w.id = m.work_id
+                   LEFT JOIN panel_work_dispatches d ON d.work_id = m.work_id AND d.stage = m.stage
+                   WHERE m.category = ? AND m.role = ? AND m.verification IS NOT NULL
+                   AND (m.reported_model IS NULL OR m.model IS NULL OR m.reported_model = m.model)
+                   AND (m.reported_effort IS NULL OR m.effort IS NULL OR m.reported_effort = m.effort)
+                   AND (d.work_id IS NULL OR (w.status IN ('succeeded', 'failed')
+                        AND m.verifier IN ('owner', 'fixed_tests', 'independent_agent')))
+                   AND julianday(m.created_at) >= julianday('now', '-60 days')
+                   AND (w.owner_project_id IS NULL OR w.owner_project_id = ?)
+                   AND (w.chat_workspace_id IS NULL OR w.chat_workspace_id = ?)
+                   ORDER BY m.provider, m.model, m.effort, m.attempt_id""", (category, role, project_id, project_id),
+            )
+            samples = []
+            for row in rows:
+                if row["folder"] is not None:
+                    binding = _object(row["folder"])
+                    if not folder or binding != folder or (binding.get("project_id") or None) != project_id:
+                        continue
+                samples.append(dict(row))
+            return samples
 
     def lookup(
         self, category: str, role: str, *, by: tuple[str, ...] = ("agent", "model", "effort"),
@@ -243,11 +355,15 @@ class OutcomeEvidence:
             selection = ", ".join(f"{fields[field]} AS {field}" for field in by)
             groups = ", ".join(by)
             priority = _PRIORITY_SQL if "verifier" in columns else "0"
+            compatible = "".join(
+                f" AND (reported_{key} IS NULL OR {key} IS NULL OR reported_{key} = {key})"
+                for key in ("model", "effort") if {key, "reported_" + key} <= columns
+            )
             rows = connection.execute(
                 f"""WITH evidence AS (
                         SELECT {selection}, work_id, task_id, verification, duration_seconds, {priority} AS priority
                         FROM panel_work_metrics WHERE category = ? AND role = ? AND verification IS NOT NULL
-                        AND julianday(created_at) >= julianday(?)
+                        AND julianday(created_at) BETWEEN julianday(?) AND julianday('now') {compatible}
                     ), ranked AS (
                         SELECT *, MAX(priority) OVER (PARTITION BY {groups}, work_id, task_id) AS strongest
                         FROM evidence

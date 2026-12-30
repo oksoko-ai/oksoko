@@ -29,7 +29,7 @@ from oksoko.conversation import (
 from oksoko.models import (
     ErrorKind, Mode, PermissionScope, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
 )
-from oksoko.outcomes import OutcomeEvidence
+from oksoko.outcomes import OutcomeEvidence, workflow_attempt
 from oksoko.smart_routing import CandidateEvidence, attribution_label as _attribution_label
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
@@ -170,7 +170,8 @@ CREATE TABLE IF NOT EXISTS panel_work_metrics (
     verifier TEXT,
     reported_model TEXT,
     reported_effort TEXT,
-    selection_reason TEXT
+    selection_reason TEXT,
+    registration TEXT
 );
 CREATE INDEX IF NOT EXISTS panel_work_metrics_category
     ON panel_work_metrics(category, role, created_at);
@@ -437,7 +438,8 @@ class WorkService:
             if "autopilot_config" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN autopilot_config TEXT")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
-            for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason"):
+            for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason",
+                           "registration"):
                 if column not in metric_columns:
                     connection.execute(f"ALTER TABLE panel_work_metrics ADD COLUMN {column} TEXT")
         if start:
@@ -1262,7 +1264,7 @@ class WorkService:
                 """SELECT attempt_id FROM panel_work_metrics WHERE work_id = ? AND role = 'director'
                    AND (stage IN ('team','author','watch')
                         OR stage LIKE 'autopilot-step-%' OR stage LIKE 'autopilot-repair-%')
-                   ORDER BY created_at DESC, attempt_id DESC LIMIT 1""",
+                   ORDER BY rowid DESC LIMIT 1""",
                 (job_id,),
             ).fetchone()
             if attempt is not None:
@@ -1810,16 +1812,20 @@ class WorkService:
 
     def record_metrics(self, entries: list[dict[str, Any]]) -> None:
         with self.conversations._database() as connection:
-            connection.executemany(
-                """INSERT OR IGNORE INTO panel_work_metrics
-                   (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
-                    tokens,created_at,model,effort,reported_model,reported_effort,selection_reason)
-                    VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
-                    :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort,
-                    :reported_model,:reported_effort,:selection_reason)""",
-                ({"model": None, "effort": None, "reported_model": None, "reported_effort": None,
-                  "selection_reason": None, **entry} for entry in entries),
-            )
+            self._insert_metrics(connection, entries)
+
+    @staticmethod
+    def _insert_metrics(connection: sqlite3.Connection, entries: list[dict[str, Any]]) -> None:
+        connection.executemany(
+            """INSERT OR IGNORE INTO panel_work_metrics
+               (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
+                tokens,created_at,model,effort,reported_model,reported_effort,selection_reason,registration)
+                VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
+                :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort,
+                :reported_model,:reported_effort,:selection_reason,:registration)""",
+            ({"model": None, "effort": None, "reported_model": None, "reported_effort": None,
+              "selection_reason": None, "registration": None, **entry} for entry in entries),
+        )
 
     def private_workspace_identity(self, job_id: str) -> str | None:
         with self.conversations._database() as connection:
@@ -1860,6 +1866,62 @@ class WorkService:
             connection.execute("INSERT OR IGNORE INTO panel_work_stages VALUES (?, ?, ?)",
                                (job_id, phase, json.dumps(result, ensure_ascii=False)))
 
+    def evaluated_attempt(self, job_id: str, task_id: str) -> dict | None:
+        """Require a verified launch belonging to this job, even for a restored stage."""
+        with self.engine.store.read_transaction() as tx:
+            attempt = workflow_attempt(tx, task_id)
+        if not attempt:
+            return None
+        with self.conversations._read_database() as connection:
+            if connection is None:
+                return None
+            dispatch = connection.execute(
+                """SELECT d.stage, CAST(s.result AS BLOB) FROM panel_work_dispatches d
+                   JOIN panel_work_stages s USING (work_id, stage)
+                   WHERE d.work_id = ? AND d.project_id = ? AND d.idempotency_key = ?""",
+                (job_id, attempt["project_id"], attempt["idempotency_key"]),
+            ).fetchone()
+        if not dispatch or stage_key(job_id, dispatch[0]) != attempt["idempotency_key"]:
+            return None
+        if attempt["registration"] not in (None, self.engine.registration_binding(attempt["provider"])):
+            return None
+        saved = _stage_record(dispatch[1]) or {}
+        if attempt["role"] == "worker":
+            workers = saved.get("worker_results")
+            if not isinstance(workers, list):
+                return None
+            saved = next((item for item in workers if isinstance(item, dict) and item.get("task_id") == task_id), {})
+            provider, output = saved.get("provider"), saved.get("final_message") or saved.get("output")
+        else:
+            provider, output = saved.get("director_provider"), saved.get("output")
+        if (saved.get("task_id") != task_id or provider != attempt["provider"] or not isinstance(output, str)
+                or sanitize_persisted_text(output.strip()) != attempt["answer"].strip()):
+            return None
+        return dict(attempt, work_id=job_id, stage=dispatch[0])
+
+    def record_evaluation(
+        self, job_id: str, task_id: str, category: str, passed: bool, *, reviewer: str | None = None,
+    ) -> None:
+        attempt = self.evaluated_attempt(job_id, task_id)
+        if not attempt or (reviewer and self._agent_family(reviewer) == self._agent_family(attempt["provider"])):
+            return
+        # A crash can leave a completed task without panel metrics. Reuse its original
+        # attempt and time, without probing the account or attributing a quota delta.
+        with self.conversations._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            entry = dict(attempt, category=category, tokens=None, quota_points=None)
+            self._insert_metrics(connection, [entry])
+            if not connection.execute(
+                """SELECT 1 FROM panel_work_metrics WHERE attempt_id = :attempt_id AND work_id = :work_id
+                   AND task_id = :task_id AND provider = :provider AND role = :role AND stage = :stage
+                   AND category = :category AND model IS :model AND effort IS :effort""", entry,
+            ).fetchone():
+                return
+            self.outcomes.record_verdict(
+                connection, attempt["attempt_id"], passed,
+                verifier="independent_agent" if reviewer else "fixed_tests", verifier_provider=reviewer,
+            )
+
     def record_verdict(
         self, job_id: str, task_id: str, passed: bool, *, verifier: str | None = None,
         verifier_provider: str | None = None,
@@ -1884,7 +1946,7 @@ class WorkService:
         return match[1] if match else provider
 
     def smart_choices(
-        self, category: str, role: str, providers: list[str], **preferences: str,
+        self, category: str, role: str, providers: list[str], **preferences: Any,
     ) -> dict[str, CandidateEvidence]:
         return self.engine.smart_choices(category, role, providers, scope=PermissionScope.CHAT_ONLY, **preferences)
 
