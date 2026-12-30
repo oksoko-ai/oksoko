@@ -1039,7 +1039,8 @@ class SnapshotBoundaryTests(unittest.TestCase):
                     raise KeyboardInterrupt
 
                 with (
-                    patch.object(self.general, "_dynamic_handler", return_value=FakeScriptStep(stdout="Checked")),
+                    patch.object(self.general, "_dynamic_handler", return_value=FakeScriptStep(
+                        stdout="context.txt contains the text Synthetic fixture.")),
                     patch.object(self.engine, "run_managed_task", side_effect=stop_after_the_result),
                     self.assertRaises(KeyboardInterrupt),
                 ):

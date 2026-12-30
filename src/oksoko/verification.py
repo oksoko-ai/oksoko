@@ -56,6 +56,24 @@ _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     r"|(?:\b(?:etc\.?|and\s+so\s+on|ve\s+benzeri|vb\.?|ve\s+daha\s+fazlası))\s*$",
     re.IGNORECASE,
 )
+_ERROR_DESCRIPTION = re.compile(
+    r"\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses|logs?|raises?|returns?|reports?)"
+    r"[ \t]+(?:an? |the )?(?:permission|access) denied[ \t]+(?:errors?|messages?|exceptions?|strings?)\b",
+    re.IGNORECASE,
+)
+_QUOTED_TEXT = re.compile(
+    r"""(?<!\w)(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|“[^”\n]+”|‘[^’\n]+’)(?!\w)"""
+)
+_DENIAL_DESCRIPTION_BEFORE = re.compile(
+    r"\b(?:error string|literal|matches|swallows|catches|handles|explains|recognizes|"
+    r"displays|prints|logs|contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
+    re.IGNORECASE,
+)
+_DENIAL_DESCRIPTION_AFTER = re.compile(
+    r"^[ \t]+(?:means|indicates|denotes|refers to|is (?:hardcoded|displayed|logged|an? (?:error|message))|"
+    r"ifadesi\w*|metni\w*|dizesi\w*|(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar)|anlamına)\b",
+    re.IGNORECASE,
+)
 _DENIAL_PATTERNS = (
     re.compile(
         r"\b(?:i\s+(?:can(?:'|’)?t|cannot|am\s+unable\s+to|(?:'|’)?m\s+unable\s+to|"
@@ -302,7 +320,15 @@ def is_denial_answer(output: str) -> bool:
     """
     if not isinstance(output, str) or not output.strip():
         return False
-    text = output.strip()
+    # Keep bare diagnostics and scan the rest of the answer even after a citation.
+    def citation(match: re.Match[str]) -> str:
+        before = output[max(0, match.start() - 100):match.start()]
+        after = output[match.end():match.end() + 100]
+        if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
+            return " "
+        return match[0]
+
+    text = _ERROR_DESCRIPTION.sub(" ", _QUOTED_TEXT.sub(citation, output))
     return any(pattern.search(text) for pattern in _DENIAL_PATTERNS)
 
 
