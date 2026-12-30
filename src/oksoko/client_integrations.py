@@ -174,17 +174,32 @@ def panel_workflow_owner(paths, entry, oksoko_bin=None):
     return key, digest
 
 
-def require_unreferenced_keys(paths, keys, restored):
-    """Do not create or remove an owner still referenced by a different connection."""
-    for profile in discover_client_profiles(paths):
-        content = (restored[profile.mcp_path] if profile.mcp_path in restored
-                   else integrations._load(profile.mcp_path))
-        status, entry = _parse(content, profile.provider == "codex")
-        args = (entry or {}).get("args", [])
-        if (status not in {"missing", "present"} or not isinstance(args, list)
-                or any(not isinstance(arg, str) or arg in keys or arg.split("=", 1)[-1] in keys
-                       for arg in args)):
-            raise ValueError("Cannot verify exclusive owner key use")
+def require_unreferenced_keys(paths, keys, restored, home=None):
+    """Inspect every server, including aliases left in a restored client file."""
+    files = {profile.mcp_path for profile in discover_client_profiles(paths, home)} | restored.keys()
+    protected = {Path(key).resolve() for key in keys}
+    for path in files:
+        content = restored[path] if path in restored else integrations._load(path)
+        if not content or not content.strip():
+            continue
+        try:
+            toml = path.suffix == ".toml"
+            doc = tomllib.loads(content) if toml else integrations._JSON.decode(content)
+            servers = doc.get("mcp_servers" if toml else "mcpServers", {})
+            for entry in servers.values():
+                args = entry.get("args", [])
+                if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                    raise ValueError("Invalid server arguments")
+                for index, arg in enumerate(args):
+                    value = arg.split("=", 1)[-1] if arg.startswith("-") else arg
+                    owner_option = "--external-owner-key-file"
+                    if (arg.startswith(owner_option + "=") or (index and args[index - 1] == owner_option)):
+                        if not Path(value).is_absolute():
+                            raise ValueError("Ambiguous owner key path")
+                    if value and Path(value).is_absolute() and Path(value).resolve() in protected:
+                        raise ValueError("Owner key still in use")
+        except (AttributeError, ValueError, RuntimeError) as exc:
+            raise ValueError("Cannot verify exclusive owner key use") from exc
 
 
 def panel_connection_state(paths, profile_id, mode):
@@ -205,7 +220,7 @@ def panel_connection_state(paths, profile_id, mode):
     elif mode == WORKFLOWS:
         digest = _owner_digest(key)
         if digest is None:
-            require_unreferenced_keys(paths, {str(key)}, {profile.mcp_path: None})
+            require_unreferenced_keys(paths, {key}, {})
     return key, [str(profile.mcp_path), content, str(key), digest]
 
 
@@ -357,7 +372,8 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         raise ValueError("Unknown client profile")
     skill = (skill_source or integrations.SKILL).read_bytes().decode("utf-8")
     key = Path(owner_key_file or paths.config_dir / "external-owner.key").expanduser().absolute()
-    entry = _entry(paths, mode, oksoko_bin, key)
+    needs_key = set(selected)
+    existing_owners = set()
     grouped = {}
     targets = set()
     for name in selected:
@@ -385,8 +401,20 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         action = "create" if old is None else "repair" if not old.strip() else "update"
         source = old if old and old.strip() else ("" if toml else "{}")
         try:
-            new = _merge(source, toml, entry)
-        except (ValueError, RecursionError):
+            _, previous = _parse(source, toml)
+            owner = key
+            if previous is not None and ("args" in previous or set(previous) != {"command"}):
+                if not integrations.can_replace_connection(previous, workflows=mode == WORKFLOWS):
+                    raise ValueError("Existing connection requires explicit review")
+                if any(arg.startswith("--external-") for arg in previous["args"]):
+                    owner, _ = panel_workflow_owner(paths, previous, oksoko_bin)
+                    if owner_key_file is not None and owner != key:
+                        raise ValueError("Cannot replace an existing workflow owner")
+                    existing_owners.add(owner)
+                    if owner != key:
+                        needs_key.discard(name)
+            new = _merge(source, toml, _entry(paths, mode, oksoko_bin, owner))
+        except (OSError, ValueError, RecursionError):
             # Never replace unrelated settings when we cannot isolate the owned entry.
             new, action = None, "blocked"
         if old != new:
@@ -406,12 +434,16 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         changes.extend(batch)
 
     effective_profiles = eligible_profiles if skip_blocked else selected
-    if effective_profiles and mode == WORKFLOWS:
+    if existing_owners.intersection(targets):
+        raise ValueError("Owner key overlaps a client file")
+    if needs_key.intersection(effective_profiles) and mode == WORKFLOWS:
         if key in targets:
             raise ValueError("Owner key overlaps a client file")
         try:
             existing = integrations._load(key)
-            if existing is not None:
+            if existing is None:
+                require_unreferenced_keys(paths, {key}, {}, home)
+            else:
                 info = key.lstat()
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("Expected a regular external owner key file")
@@ -455,7 +487,7 @@ def _check_roots(paths):
     return roots
 
 
-def _prepare_backup(paths, changes, mode):
+def _prepare_backup(paths, changes, mode, home):
     roots = _check_roots(paths)
     platform = get_platform()
     backups = paths.data_dir / "integration-backups"
@@ -499,10 +531,10 @@ def _prepare_backup(paths, changes, mode):
                 staged = Path(staging) / db.name
                 StateStore(staged)
                 _restore_move(paths.data_dir, staged, db)
-        return _backup(paths, changes)
+        return _backup(paths, changes, home)
 
 
-def _backup(paths, changes):
+def _backup(paths, changes, home):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     records = []
     for change in changes:
@@ -512,7 +544,8 @@ def _backup(paths, changes):
             record["mode"] = stat.S_IMODE(change.path.stat().st_mode) & 0o777
             record["before_sha256"] = _digest(change.before)
         records.append(record)
-    manifest = json.dumps({"nonce": secrets.token_hex(16), "files": records}, indent=2)
+    manifest = json.dumps({"nonce": secrets.token_hex(16), "files": records,
+                           "home": str((home or Path.home()).absolute())}, indent=2)
     backup_id = stamp + "-" + _digest(manifest)[:32]
     directory = paths.data_dir / "integration-backups" / backup_id
     with integrations._directory(directory.parent, create=True) as parent:
@@ -535,7 +568,7 @@ def apply_integration_updates(paths, *, profiles=None, mode=WORKFLOWS, home=None
         return plan
     if changes[0].kind == "owner_key":
         changes[0].after = secrets.token_hex(32) + "\n"
-    backup_id = _prepare_backup(paths, changes, mode)
+    backup_id = _prepare_backup(paths, changes, mode, home)
     try:
         for change in changes:
             integrations._save(change.path, change.before, change.after)
@@ -600,6 +633,28 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
                 continue
             original, action = restored, "restore_entry"
         changes.append((_Change(path, record["kind"], current, original, action), record.get("mode")))
+    # Older backups may have replaced one workflow owner with another.
+    for change, _ in changes:
+        if change.kind != "mcp":
+            continue
+        toml = change.path.suffix == ".toml"
+        previous = _parse(change.after, toml)[1]
+        if previous is None:
+            continue
+        args = previous.get("args", [])
+        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+            raise ValueError("Invalid saved connection")
+        if any(arg.startswith("--external-") for arg in args):
+            current = _parse(change.before, toml)[1]
+            launcher = previous.get("command") if args[:1] == ["mcp-serve"] else None
+            if launcher is not None and not isinstance(launcher, str):
+                raise ValueError("Invalid saved launcher")
+            if panel_workflow_owner(paths, previous, launcher) != panel_workflow_owner(paths, current, launcher):
+                raise ValueError("Rollback would replace a workflow owner")
+    removed = {c.path for c, _ in changes if c.kind == "owner_key" and c.after is None}
+    if removed:
+        restored = {c.path: c.after for c, _ in changes if c.kind == "mcp"}
+        require_unreferenced_keys(paths, removed, restored, Path(manifest.get("home", Path.home())))
     result = {"backup_id": backup_id, "changes": [c.preview() for c, _ in changes], "rolled_back": False}
     if review is not None:
         review(result, [change for change, _ in changes])

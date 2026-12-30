@@ -117,6 +117,22 @@ class SkipBlockedTests(unittest.TestCase):
             status = cli.main(["integrate", *args, "--skip-blocked", "--json"])
         return status, output.getvalue(), errors.getvalue()
 
+    def test_cli_preserves_existing_owner_and_refuses_missing_key(self):
+        custom = self.home / "custom.key"
+        args = ("--apply", "--confirm", "--profiles", "claude")
+        self.assertEqual(self.run_cli(*args, "--external-owner-key-file", str(custom))[0], 0)
+        config = self.home / ".claude.json"
+        original = config.read_bytes()
+        self.assertEqual(self.run_cli(*args)[0], 0)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertFalse(self.key.exists())
+        custom.unlink()
+        status, output, _ = self.run_cli(*args)
+        self.assertNotEqual(status, 0)
+        self.assertFalse(json.loads(output)["applied"])
+        self.assertFalse(custom.exists())
+        self.assertFalse(self.key.exists())
+
     def test_cli_preview_and_confirm(self):
         self.block_codex()
         for confirm in (False, True):

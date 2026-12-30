@@ -184,6 +184,33 @@ class PanelIntegrationTests(fixture.LocalStateCase):
         super().setUp()
         self.server = self.run_server(PanelServer, remote_origin=fixture.REMOTE)
 
+    def test_setup_job_requires_safe_project_and_selected_account(self):
+        project = self.engine.init_project(self.home, allowed_providers=["fixture", "second"])
+        body = {"project_id": project.project_id, "prompt": "First task", "scope": "read_only",
+                "provider": "fixture", "first_task": True}
+        with patch.object(self.engine, "run_managed_task") as run:
+            self.request("POST", "/api/jobs", 409, data=body)
+            self.request("POST", "/api/jobs", 400, data={**body, "first_task": "true"})
+            self.engine.store.update_project_settings(project.project_id, auto_failover=False)
+            self.request("POST", "/api/jobs", 409, data={**body, "scope": "workspace_write"})
+            self.request("POST", "/api/jobs", 409, data={k: v for k, v in body.items() if k != "provider"})
+            run.assert_not_called()
+            self.request("POST", "/api/jobs", 202, data=body)
+            self.wait_for(lambda: run.called)
+            self.assertEqual(run.call_args.kwargs["director_provider"], "fixture")
+
+    def test_alias_in_same_client_blocks_rollback(self):
+        body = {"profile": "claude", "mode": "multi_project_workflows"}
+        plan, _ = self.request("POST", BASE + "client-preview", data=body)
+        result, _ = self.request("POST", BASE + "client-apply",
+                                 data={**body, "revision": plan["revision"], "confirmed": True})
+        config = self.home / ".claude.json"
+        doc = json.loads(config.read_text())
+        doc["mcpServers"]["another"] = doc["mcpServers"]["oksoko"]
+        config.write_text(json.dumps(doc))
+        self.request("POST", BASE + "rollback-preview", 409, data={"backup_id": result["backup_id"]})
+        self.assertTrue((self.engine.paths.config_dir / "external-owner.key").is_file())
+
     def test_authority_and_confirmation(self):
         session, headers = self.request("POST", "/api/auth/session", data={})
         cookie = {"Cookie": self.assert_session_cookie(headers, secure=False)}

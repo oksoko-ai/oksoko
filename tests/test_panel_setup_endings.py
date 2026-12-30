@@ -9,6 +9,23 @@ from pathlib import Path
 from tests.test_v066_panel_ui import BROWSER, STATIC
 
 
+class FirstTaskDispatch(unittest.TestCase):
+    def test_rechecks_policy_only_for_setup(self):
+        from unittest.mock import Mock
+        from oksoko.web import PanelJobs, Submission
+        jobs = object.__new__(PanelJobs)
+        jobs.engine = Mock()
+        project = jobs.engine.store.get_project.return_value
+        project.canonical_path = "/project"
+        project.allowed_providers = ["one", "two"]
+        project.auto_failover = True
+        job = Submission("id", "project", "prompt", "one", first_task=True)
+        self.assertEqual(jobs._dispatch(job), "error.project_policy")
+        jobs.engine.run_managed_task.assert_not_called()
+        self.assertIsNone(jobs._dispatch(Submission("normal", "project", "prompt", "one")))
+        jobs.engine.run_managed_task.assert_called_once()
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel tests")
 class SetupEndings(unittest.TestCase):
     def browser(self, scenario):
@@ -72,7 +89,7 @@ for (const lang of ["en", "tr"]) for (const index of [0, 1]) {
 assert.deepEqual(calls, Array(8).fill("GET"));
 """)
 
-    def test_client_task_requires_selected_access_and_live_queue(self):
+    def test_client_task_requires_selected_access_without_queue(self):
         self.browser(r"""
 const account = {id:"codex", ready:true, routable:true};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
@@ -92,7 +109,7 @@ for (const mode of ["skill_only","multi_project_readonly","multi_project_workflo
     clean(dialog);
     assert.match(dialog.textContent, /Restart.*unverified/);
     assert.equal(!!dialog.querySelector("textarea"), mode === "skill_only" ||
-      mode === "multi_project_workflows" && queue_running);
+      mode === "multi_project_workflows");
     const draft = dialog.querySelector("textarea");
     if (draft) {
       assert.match(draft.value, /run --mode solo --scope read_only --agent codex/);
@@ -107,7 +124,7 @@ for (const mode of ["skill_only","multi_project_readonly","multi_project_workflo
         self.browser(r"""
 const account = {id:"codex-work", ready:true, routable:true};
 const setup = {steps:{system:true, workspace:true}, providers:[account]};
-local.set("oksoko.setup.choices", JSON.stringify({purposes:["client"], providerId:account.id, step:"summary"}));
+local.set("oksoko.setup.choices", JSON.stringify({purposes:["client","panel"], providerId:account.id, step:"summary"}));
 const mode = "multi_project_workflows";
 local.set("oksoko.connection", JSON.stringify({profile:"claude", mode}));
 for (const auto_failover of [false, true]) {
@@ -124,6 +141,7 @@ for (const auto_failover of [false, true]) {
   const draft = dialog.querySelector("textarea");
   if (auto_failover) {
     assert.equal(!!draft, false);
+    assert.doesNotMatch(dialog.textContent, /Run first read-only task/);
     assert.match(dialog.textContent, /Automatic failover/);
   } else {
     assert.match(draft.value, /--project "\$PROJECT" --json run --mode solo --scope read_only --agent codex-work /);
@@ -132,6 +150,28 @@ for (const auto_failover of [false, true]) {
   }
   dialog.close();
 }
+""")
+
+    def test_stale_project_and_client_are_not_substituted(self):
+        self.browser(r"""
+const account = {id:"one", ready:true, routable:true};
+const setup = {steps:{system:true, workspace:true}, providers:[account]};
+local.set("oksoko.setup.choices", JSON.stringify({purposes:["client","panel"], providerId:"one",
+  projectId:"removed", step:"summary"}));
+local.set("oksoko.connection", JSON.stringify({profile:"removed", mode:"skill_only"}));
+globalThis.fetch = async path => {
+  if (path === "/api/projects") return json({projects:[{id:"p", name:"P", writable:true, providers:["one"]}]});
+  if (path === "/api/agents/status?project_id=p") return json({agents:[account]});
+  assert.equal(path, "/api/integrations/clients");
+  return json({profiles:[{profile_id:"new", skills:[{status:"current"}], mcp:{status:"missing"}}]});
+};
+const dialog = showSetup(context, setup, true);
+await flush();
+assert.doesNotMatch(dialog.textContent, /Run first read-only task/);
+change(dialog.querySelector("select"), "p");
+await flush();
+assert.match(dialog.textContent, /Run first read-only task/);
+assert.equal(!!dialog.querySelector("textarea"), false);
 """)
 
     def test_explicit_profile_protection_preview_and_rollback(self):

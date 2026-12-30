@@ -318,6 +318,7 @@ await flush();
 assert.equal(posts.length, 1);
 assert.equal(posts[0].scope, "read_only");
 assert.equal(posts[0].provider, "codex");
+assert.equal(posts[0].first_task, true);
 assert.equal(location.hash, "#/jobs?project=p&type=task&id=r");
 """)
 

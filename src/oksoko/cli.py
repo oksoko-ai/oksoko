@@ -1515,6 +1515,8 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 else:
                     data = client_integrations.audit_client_integrations(integ_paths)
                 _print_output(data, args.json)
+                if args.apply and args.confirm and (data["blocked"] or not data["profiles"]):
+                    return 1
                 return 0
             flags = _external_mcp_arguments(args)
             _print_output(render_integration_dry_run(

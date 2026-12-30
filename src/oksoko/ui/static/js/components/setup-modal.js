@@ -51,7 +51,6 @@ const copy = {
     "MCP tek bir hesap seçemez. Yalnızca yerel CLI’ı kullan. PROJECT değişkenini bu proje kimliği için kayıtlı ve doğrulanmış mutlak yola ayarla. Başka hesaba otomatik geçiş mümkünse dur."],
   failover: ["Automatic failover could switch accounts. Choose a project restricted to this account or with automatic failover off.",
     "Otomatik geçiş hesabı değiştirebilir. Yalnızca bu hesaba izin veren veya otomatik geçişi kapalı bir proje seçin."],
-  queue: ["The local task queue is stopped.", "Yerel görev kuyruğu durdu."],
   copy: ["Copy first task for the client", "İstemci için ilk görevi kopyala"],
   copied: ["Copied", "Kopyalandı"],
   reply: ["Use only this project and account. Stop if either is unavailable. Return the result here.",
@@ -208,8 +207,8 @@ export function showSetup(ctx, initial, reopen = false) {
 
   function discover(panel, error) {
     const available = setup.providers ?? [];
-    const agent = available.find(item => item.id === providerId)
-      ?? available.find(item => item.ready) ?? available.find(item => item.detected) ?? available[0];
+    const agent = providerId ? available.find(item => item.id === providerId)
+      : available.find(item => item.ready) ?? available.find(item => item.detected) ?? available[0];
     const system = setup.system;
     const options = setup.optional_providers ?? [];
     panel.append(...[
@@ -255,6 +254,16 @@ export function showSetup(ctx, initial, reopen = false) {
           ? t("setupSignInFirst") : t("agentDescVerify");
       panel.append(field(t(steps.providers), agents), h("p", {class: "muted"}, hint),
         h("div", {class: "row"}, install, agentPage, recheck, agent.detected && agent.checkable && !agent.ready && verify));
+    } else if (available.length) {
+      const agents = h("select", {onchange: () => {
+        providerId = agents.value;
+        verification = "";
+        remember();
+        render();
+      }}, h("option", {value: "", disabled: true}, message("missingAgent")),
+      available.map(item => h("option", {value: item.id}, agentLabel(item))));
+      agents.value = "";
+      panel.append(field(t(steps.providers), agents), recheck);
     } else {
       panel.append(recheck);
     }
@@ -309,13 +318,17 @@ export function showSetup(ctx, initial, reopen = false) {
     }
     const select = h("select", {onchange: () => { projectId = select.value; remember(); void check(); }},
       options.map(p => h("option", {value: p.id}, p.name)));
-    if (options.some(p => p.id === projectId)) select.value = projectId;
-    projectId = select.value;
+    if (projectId && !options.some(p => p.id === projectId)) {
+      select.append(h("option", {value: "", disabled: true}, message("missingProject")));
+      select.value = "";
+    } else if (projectId) select.value = projectId;
+    if (select.value) projectId = select.value;
     remember();
     const action = h("div", {class: "stack", role: "status"});
     target.replaceChildren(field(t("projects"), select), action);
     async function check() {
       const id = select.value;
+      if (!id) return action.replaceChildren(message("missingProject"));
       const error = errorBox();
       action.replaceChildren(t("loading"), error);
       try {
@@ -326,10 +339,15 @@ export function showSetup(ctx, initial, reopen = false) {
           action.replaceChildren(message("unavailable"), h("a", {class: "button", href: agentLink(providerId), onclick: dismiss}, t("openAgents")));
           return;
         }
+        const project = options.find(p => p.id === id);
+        if (project.auto_failover && project.providers.length > 1) {
+          action.replaceChildren(message("failover"));
+          return;
+        }
         if (selected.has("client")) {
           const client = h("div", {class: "stack"});
           action.replaceChildren(message("clientReady"), h("strong", null, agentLabel(agent)), client);
-          void clientTask(client, options.find(p => p.id === id), agent.id);
+          void clientTask(client, project, agent.id);
           if (!selected.has("panel")) return;
         } else action.replaceChildren();
         const start = primary(message("first"), () => void run(start, error, async () => {
@@ -342,7 +360,7 @@ export function showSetup(ctx, initial, reopen = false) {
           markProjectSubmission(id, true);
           select.disabled = true;
           try {
-            const receipt = await post("/api/jobs", {project_id: id, scope: "read_only", provider: agent.id, prompt: message("example")});
+            const receipt = await post("/api/jobs", {project_id: id, first_task: true, scope: "read_only", provider: agent.id, prompt: message("example")});
             if (!receipt.id || receipt.status !== "queued") throw new Error(t("error"));
             markProjectSubmission(id, false);
             if (dialog.open && step === "summary") {
@@ -374,9 +392,11 @@ export function showSetup(ctx, initial, reopen = false) {
   async function clientTask(target, project, account) {
     let choice;
     try { choice = JSON.parse(localStorage.getItem("oksoko.connection")); } catch {}
-    if (!choice?.profile) return;
+    if (!choice?.profile || !["skill_only", "multi_project_readonly", "multi_project_workflows"].includes(choice.mode)) return;
     try {
       const data = await get("/api/integrations/clients");
+      const current = JSON.parse(localStorage.getItem("oksoko.connection"));
+      if (choice.profile !== current?.profile || choice.mode !== current?.mode) return;
       const profile = data.profiles.find(item => item.profile_id === choice.profile);
       const cli = choice.mode === "skill_only";
       if (!profile?.skills.length || !profile.skills.every(item => item.status === "current") ||
@@ -385,15 +405,6 @@ export function showSetup(ctx, initial, reopen = false) {
       target.append(h("strong", null, choice.profile), h("p", null, message("restart")));
       if (choice.mode === "multi_project_readonly") {
         target.append(message("monitor"));
-        return;
-      }
-      if (!cli && choice.mode !== "multi_project_workflows") return;
-      if (!cli && !data.queue_running) {
-        target.append(message("queue"));
-        return;
-      }
-      if (project.auto_failover && project.providers.length > 1) {
-        target.append(message("failover"));
         return;
       }
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(account)) return;

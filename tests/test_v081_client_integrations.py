@@ -61,6 +61,41 @@ class ClientIntegrationTests(unittest.TestCase):
             self.assertEqual(StateStore(self.paths.db_file, immutable=True).list_projects(), [])
         self.assertEqual(before, after)
 
+    def test_batch_preserves_custom_owner_and_rejects_replacement(self):
+        self.apply(profiles=["claude"])
+        original = self.claude.read_bytes()
+        clients.apply_integration_updates(self.paths, **self.options, profiles=["claude", "codex"], confirm=True)
+        self.assertEqual(self.claude.read_bytes(), original)
+        for options in (dict(owner_key_file=self.root / "other"), dict(mode=clients.READONLY)):
+            plan = clients.apply_integration_updates(self.paths, **self.options, profiles=["claude"],
+                                                     confirm=True, **options)
+            self.assertTrue(plan["blocked"])
+            self.assertEqual(self.claude.read_bytes(), original)
+
+    def test_strong_connections_block_updates_even_with_skip_blocked(self):
+        for flag in ("--allow-write", "--allow-workspace-write", "--external-worker=other",
+                     "--external-dispatch", "--allow-wr"):
+            entry = {"command": "/opt/oksoko", "args": ["mcp-serve", flag]}
+            self.write(self.claude, json.dumps({"mcpServers": {"oksoko": entry}}))
+            before = self.snapshot()
+            plan = self.apply(profiles=["claude"], skip_blocked=True)
+            self.assertEqual(plan["skipped_profiles"], ["claude"])
+            self.assertEqual(self.snapshot(), before)
+
+    def test_alias_prevents_key_removal_and_recreation(self):
+        result = self.apply(profiles=["claude"])
+        doc = json.loads(self.claude.read_text())
+        doc["mcpServers"]["alias"] = {"args": ["--external-owner-key-file=" + str(self.key)]}
+        self.write(self.claude, json.dumps(doc))
+        with self.assertRaises(ValueError):
+            clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        self.assertTrue(self.key.exists())
+        self.key.unlink()
+        del doc["mcpServers"]["oksoko"]
+        self.write(self.claude, json.dumps(doc))
+        self.assertTrue(self.apply(profiles=["claude"])["blocked"])
+        self.assertFalse(self.key.exists())
+
     def test_discovery_only_registered_and_defaults(self):
         self.paths.ensure_all()
         roots = self.root / "profiles"

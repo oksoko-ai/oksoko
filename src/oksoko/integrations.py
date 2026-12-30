@@ -248,7 +248,12 @@ def can_replace_connection(entry, *, workflows=False, single_project=False):
         protected.update({"--external-workflows", "--external-owner-key-file"})
     if single_project:
         protected.add("--multi-project")
-    return not any(arg.split("=", 1)[0] in protected for arg in args)
+    # argparse also accepts unambiguous long-option prefixes.
+    for arg in args:
+        option = arg.split("=", 1)[0]
+        if option.startswith("--") and any(flag.startswith(option) for flag in protected):
+            return False
+    return True
 
 
 def _plan(client, kind, action, project_path):

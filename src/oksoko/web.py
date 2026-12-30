@@ -423,6 +423,14 @@ class Submission:
     effort: str | None = None
     priority: TaskPriority = TaskPriority.NORMAL
     activity_id: str | None = None
+    first_task: bool = False
+
+    def permits_project(self, project: ProjectRecord) -> bool:
+        return not self.first_task or (
+            self.scope == PermissionScope.READ_ONLY.value and bool(self.provider)
+            and self.provider in project.allowed_providers
+            and (not project.auto_failover or len(project.allowed_providers) == 1)
+        )
 
     @property
     def writes(self) -> bool:
@@ -693,8 +701,11 @@ class PanelJobs:
     def submit(self, project: ProjectRecord, prompt: str, provider: str | None = None,
                scope: str = PermissionScope.READ_ONLY.value, *, model: str | None = None,
                effort: str | None = None, priority: TaskPriority = TaskPriority.NORMAL,
-               directory_identity: str | None | object = ANY_DIRECTORY) -> str:
-        job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority)
+               directory_identity: str | None | object = ANY_DIRECTORY, first_task: bool = False) -> str:
+        job = Submission(f"web-{uuid.uuid4().hex}", project.project_id, prompt, provider, scope, model, effort, priority,
+                         first_task=first_task)
+        if not job.permits_project(project):
+            raise RequestError(409, "error.project_policy")
         with self.changed:
             lane = self.write_waiting if job.writes else self.waiting
             if self.closing or len(lane) >= MAX_WAITING:
@@ -753,6 +764,8 @@ class PanelJobs:
             project = self.engine.store.get_project(job.project_id)
             if project is None:
                 return "error.project_removed"
+            if not job.permits_project(project):
+                return "error.project_policy"
             if job.writes:
                 self.engine.run_managed_task(
                     project_path=Path(project.canonical_path), prompt=WRITE_COORDINATOR_PROMPT,
@@ -2334,6 +2347,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
 
     def _read_submission(self) -> tuple[ProjectRecord, str, dict[str, Any]]:
         data = self._read_json()
+        first_task = data.pop("first_task", False)
+        if type(first_task) is not bool:
+            raise RequestError(400, "error.submission")
         if (not {"project_id", "prompt"} <= data.keys() <= {
                 "project_id", "prompt", "provider", "scope", "model", "effort", "priority",
             }
@@ -2354,6 +2370,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         options = {key: data[key] for key in ("provider", "scope", "model", "effort") if key in data}
         options["priority"] = TaskPriority(data.get("priority", TaskPriority.NORMAL.value))
         options["directory_identity"] = directory_identity
+        if first_task:
+            options["first_task"] = True
         for key in ("model", "effort"):
             validate_option_operand(options.get(key), key)
         return project, prompt.strip(), options
@@ -3077,11 +3095,6 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 raise RequestError(409, "error.local_state")
             plan["revision"] = digest
             if rollback:
-                # A later profile may share a key created by this backup.
-                removed = {str(c.path) for c in changes if c.kind == "owner_key" and c.after is None}
-                if removed:
-                    restored = {c.path: c.after for c in changes if c.kind == "mcp"}
-                    clients.require_unreferenced_keys(engine.paths, removed, restored)
                 return
             for change in changes:
                 if not change.before:
