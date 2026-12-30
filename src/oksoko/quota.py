@@ -865,7 +865,8 @@ class QuotaRouter:
                       else known_candidates or unknown_candidates)
         if (policy == RoutingPolicy.SMART_ROUTING and smart_choices
                 and len({c["quota_pool"] for c in comparable}) > 1
-                and all(c["provider"] in smart_choices for c in comparable)):
+                and all(c["provider"] in smart_choices and smart_choices[c["provider"]].status == "comparable"
+                        for c in comparable)):
             # Only compare eligible profiles in the current quota and account tier.
             # Use the same latency, token and recency tie-breaks as model selection.
             best, _ = best_evidence([smart_choices[c["provider"]] for c in comparable])

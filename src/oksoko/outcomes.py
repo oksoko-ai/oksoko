@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import stat
 from collections.abc import Callable
@@ -18,15 +19,62 @@ _VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner"
 _PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 2 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
 
 
+def normalized_request(text: str) -> str:
+    """Fold Turkish dotted I and accept unaccented Turkish keyboard input."""
+    return text.casefold().translate(str.maketrans("ıöüğşç", "iougsc")).replace("\u0307", "")
+
+
 def outcome_category(text: str, mode: str = "analysis") -> str:
-    folded = text.casefold()
-    if any(word in folded for word in ("karşılaştır", "kıyasla", "compare", "versus")):
-        return f"{mode}:comparison"
-    if any(word in folded for word in ("özet", "summary", "summarize")):
-        return f"{mode}:summary"
-    if any(word in folded for word in ("risk", "denetle", "audit", "review", "incele")):
-        return f"{mode}:review"
-    return f"{mode}:analysis"
+    """Classify the requested deliverable. This hint never grants permissions."""
+    request = normalized_request(text)
+    # Exclude prohibitions and references to fixes from imperative actions.
+    action = re.sub(r"\b(review|analy[sz]e|explain|summari[sz]e|test|inspect) (?:the |a )?"
+                    r"(?:(?:proposed|schema|database|login) ){0,3}(?:fix|change|patch|update|report)\b",
+                    r"\1", request)
+    action = re.sub(
+        r"\b(?:do not|don't|never|without|no|avoid|how to|propose a|suggest a)"
+        r"\s+(?:making\s+)?(?:fix(?:es|ing)?|changes?|changing|implement(?:ing)?|edit(?:ing)?|write|modify|update)\b",
+        " ", action,
+    )
+
+    def has(pattern: str) -> bool:
+        return bool(re.search(r"\b(?:" + pattern + r")\b", action))
+
+    docs = has(r"readme(?:\.md)?|docs?|documentation|belge\w*|dokuman\w*|kilavuz\w*")
+    schema = has(r"schema|sema(?:si\w*|yi|da|ya)?|migrations?|migrate|backfill|"
+                 r"veri\w* (?:\w+ ){0,3}(?:tasi\w*|goc\w*)")
+    change = has(r"add|create|write|update|change|alter|modify|implement|build|develop|remove|drop|rename|"
+                 r"ekle(?:yin)?|olustur|yaz(?:in)?|guncelle|degistir|gelistir|kaldir|uygula")
+    fix = has(r"fix|repair|resolve|correct|patch|duzelt(?:in|iniz)?|onar|gider(?:in)?|coz(?:un)?")
+    review = has(r"review|inspect|audit|examine|check|denetle\w*|incele(?:me|yin)?|gozden gecir|kontrol et")
+    analysis = has(r"analy[sz]e|analysis|investigate|diagnose|explain|analiz|arastir|acikla|neden")
+    migration = has(r"migrate|backfill|tasi|schema change|sema degisikligi|veri tasima|data migration")
+    if schema and (change or (migration and not (review or analysis))):
+        kind = "schema"
+    elif (docs and (fix or change or has(r"edit|revise|rewrite|duzenle"))) or has(r"document|belgele"):
+        kind = "documentation"
+    elif fix:
+        kind = "fix"
+    elif has(r"tests?|testler\w*|testi|testini|specs?") and (
+        has(r"write|add|create|generate|implement|cover|yaz(?:in|ma)?|ekle(?:yin)?|olustur|uret|test et")
+        or re.match(r"^\s*(?:please )?test\b", action)
+    ):
+        kind = "test"
+    elif has(r"report|rapor|raporla(?:yin)?|bildir"):
+        kind = "report"
+    elif has(r"implement|develop|feature development|ozellik gelistir\w*|ozellik ekle"):
+        kind = "feature"
+    elif has(r"compare|comparison|contrast|versus|vs|karsilastir\w*|kiyasla\w*"):
+        kind = "comparison"
+    elif has(r"ozet\w*|summary|summari[sz]e"):
+        kind = "summary"
+    elif change:
+        kind = "feature"
+    elif review or (has("risks?") and not analysis):
+        kind = "review"
+    else:
+        kind = "analysis"
+    return f"{mode}:{kind}"
 
 
 def director_scope(mode: Mode, scope: PermissionScope) -> PermissionScope:

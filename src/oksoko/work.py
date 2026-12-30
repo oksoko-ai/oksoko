@@ -336,17 +336,30 @@ def team_work_summary(store: StateStore, director: TaskRecord) -> list[dict[str,
     return [_summarize_attempts(store, task, index) for index, task in enumerate((director, *workers))]
 
 
-def effort_evidence(task: TaskRecord | None, attempts: Iterable[dict[str, Any]]) -> dict[str, str | None]:
+def effort_evidence(
+    task: TaskRecord | None, attempts: Iterable[dict[str, Any]], store: StateStore | None = None,
+) -> dict[str, str | None]:
     """Separate the selected effort from the launched and reported one. A blank selection is the provider default."""
     requested = _attribution_label((task.execution_spec or {}).get("effort")) if task else None
-    planned = reported = None
+    planned = reported = attempt_id = recommended = None
     for attempt in attempts:
         if attempt.get("launch_acknowledged", attempt.get("launch_authorized")):
+            attempt_id = attempt.get("attempt_id")
             planned = _attribution_label(attempt.get("effort"))
             reported = _attribution_label(json.loads(attempt.get("report") or "{}").get("reasoning_effort"))
     if (reported or "").lower() in {"default", "unknown", "auto"}:
         reported = None
-    return {"requested": requested, "planned": planned, "reported": reported,
+    if store and task and attempt_id:
+        for event in store.list_events(project_id=task.project_id, task_id=task.task_id,
+                                       event_type="attempt.started", limit=500):
+            payload = event["payload"]
+            if isinstance(payload, dict) and payload.get("attempt_id") == attempt_id:
+                route = payload.get("routing")
+                if isinstance(route, dict):
+                    recommended = _attribution_label(route.get("recommended_effort"))
+                break
+    return {"requested": requested, "recommended": recommended, "planned": planned, "sent": planned,
+            "reported": reported,
             "source": "requested" if requested else "smart_routing" if planned else "provider_default"}
 
 
@@ -384,7 +397,7 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
         })
         previous_profile = profile
     return {"subtask": subtask, "status": task.status.value if task else "pending", **fields,
-            "effort_evidence": effort_evidence(task, attempts), "attempts": history}
+            "effort_evidence": effort_evidence(task, attempts, store), "attempts": history}
 
 
 class WorkService:

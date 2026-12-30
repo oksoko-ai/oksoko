@@ -130,7 +130,7 @@ from oksoko.models import (
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
 from oksoko.install_evidence import MANAGED_RUN, SOURCE_READ_RECEIPT, InstallEvidence
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
-from oksoko.smart_routing import CandidateEvidence, attribution_label, best_evidence, comparable_evidence
+from oksoko.smart_routing import CandidateEvidence, attribution_label, best_evidence, comparable_evidence, estimate_difficulty
 from oksoko.outcomes import OutcomeEvidence, completed_attempt, director_scope, outcome_category, owner_attempts
 from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
@@ -3120,7 +3120,7 @@ class OksokoEngine:
         choices = {}
         if policy == RoutingPolicy.SMART_ROUTING and prompt:
             choices = self.smart_choices(outcome_category(prompt), Role.DIRECTOR.value, allowed,
-                                         scope=director_scope, model=model, effort=effort)
+                                         scope=director_scope, model=model, effort=effort, prompt=prompt)
         decision = self._route(
             smart_choices=choices, evidence_scope=director_scope,
             project=project, policy=policy, snapshots=snapshots, initial_selection=not handover, model=model, effort=effort,
@@ -3199,7 +3199,14 @@ class OksokoEngine:
         if decision.selected_provider:
             selected = decision.selected_provider
             report["planned_model"], report["planned_effort"] = self._attempt_selection(selected, model, effort, choices)
-            report["verified_work_items"] = choices[selected].fresh_samples if selected in choices else None
+            choice = choices.get(selected)
+            report["verified_work_items"] = choice.fresh_samples if choice and choice.status == "comparable" else None
+            if choice and choice.difficulty:
+                report["category"] = outcome_category(prompt)
+                report["difficulty"] = asdict(choice.difficulty)
+                report["reason"] += " " + choice.difficulty.reason
+                if choice.status != "comparable":
+                    report["reason"] += ", no comparable history"
         if handover:
             targets = {}
             ranked = sorted(decision.candidates, key=lambda item: item["provider"] != decision.selected_provider)
@@ -3260,8 +3267,10 @@ class OksokoEngine:
     def smart_choices(
         self, category: str, role: str, providers: list[str], *,
         scope: PermissionScope, model: str | None = None, effort: str | None = None,
+        prompt: str = "",
     ) -> dict[str, CandidateEvidence]:
         """Rank supported tuples within each profile's admitted quota scope."""
+        difficulty = estimate_difficulty(prompt, category) if prompt else None
         requested_model, requested_effort = model, effort
         rows = self._owner_history(category, role, scope)
         if scope == PermissionScope.CHAT_ONLY:
@@ -3275,7 +3284,7 @@ class OksokoEngine:
             by_provider.setdefault(row["provider"], []).append(row)
         choices = {}
         for provider in providers:
-            if provider not in by_provider:
+            if provider not in by_provider and difficulty is None:
                 continue
             adapter = self.registry.get(provider)
             profile = self.registry.get_profile(provider)
@@ -3286,9 +3295,10 @@ class OksokoEngine:
                 fixed = fixed or profile.model
             catalog = {option.id: option for option in adapter.model_catalog()}
             default = catalog.get(requested_model or fixed or adapter.default_model)
-            scope = default.quota_scope if default else "default"
+            quota_scope = default.quota_scope if default else "default"
             candidates = []
-            for row in by_provider[provider]:
+            history = by_provider.get(provider, [])
+            for row in history:
                 model, effort = row["model"], row["effort"]
                 if requested_model is not None and requested_model != model:
                     continue
@@ -3299,7 +3309,7 @@ class OksokoEngine:
                 if any(value is not None and attribution_label(value) is None for value in (model, effort)):
                     continue
                 option = catalog.get(model or adapter.default_model)
-                if model is not None and (not option or option.quota_scope != scope):
+                if model is not None and (not option or option.quota_scope != quota_scope):
                     continue
                 if effort is not None and (not option or effort not in option.efforts):
                     continue
@@ -3308,10 +3318,22 @@ class OksokoEngine:
                     continue
                 if RoutingPolicy.SMART_ROUTING.allows_billing_class(self._provider_billing_class(provider, model)):
                     candidates.append(candidate)
-            evidence = comparable_evidence(candidates, by_provider[provider], category, role)
+            evidence = comparable_evidence(candidates, history, category, role)
             eligible = [evidence[key] for key in candidates if evidence[key].status == "comparable"]
             if eligible:
-                choices[provider], _ = best_evidence(eligible)
+                winner, _ = best_evidence(eligible)
+                choices[provider] = replace(winner, difficulty=difficulty)
+            elif difficulty:
+                # Stay on the configured model and quota pool. An advisory effort
+                # must never require a different model or override a preference.
+                hint = difficulty.recommended_effort
+                selected = requested_effort
+                if (selected is None and hint and default and hint in default.efforts
+                        and not self._model_selection_denials([provider], requested_model, hint, probe=False)):
+                    selected = hint
+                choices[provider] = CandidateEvidence(
+                    (provider, requested_model, selected), "insufficient_samples", difficulty=difficulty,
+                )
         return choices
 
     def _quality_performance(
@@ -3399,7 +3421,7 @@ class OksokoEngine:
         if policy == RoutingPolicy.SMART_ROUTING:
             if smart_choices is None and prompt and evidence_scope is not None:
                 smart_choices = self.smart_choices(outcome_category(prompt), role.value, providers,
-                                                   scope=evidence_scope, model=model, effort=effort)
+                                                   scope=evidence_scope, model=model, effort=effort, prompt=prompt)
             options["smart_choices"] = smart_choices
         else:
             smart_choices = None
@@ -3886,7 +3908,7 @@ class OksokoEngine:
         if effort is not None:
             reasons.append("saved effort" if saved.get("effort") == effort else "explicit effort")
         choice = (choices or {}).get(provider)
-        if choice and choice.candidate[1:] == planned and (model is None or effort is None):
+        if choice and choice.status == "comparable" and choice.candidate[1:] == planned and (model is None or effort is None):
             reasons.append(f"{choice.fresh_samples} verified work items")
         elif choices is not None and (model is None or effort is None):
             reasons.append("no comparable history")
@@ -3894,7 +3916,15 @@ class OksokoEngine:
             reasons.append("saved reserve")
         if model is None and planned[0] and not choice:
             reasons.append("configured model")
-        return {"policy": RoutingPolicy(project.routing_policy).value, "reason": ", ".join(reasons)}
+        record = {"policy": RoutingPolicy(project.routing_policy).value}
+        if choice and choice.difficulty:
+            difficulty = choice.difficulty
+            reasons.append(difficulty.reason)
+            record.update(intent=difficulty.intent, difficulty=difficulty.level)
+            if difficulty.recommended_effort:
+                record["recommended_effort"] = difficulty.recommended_effort
+        record["reason"] = ", ".join(reasons)[:200]
+        return record
 
     @staticmethod
     def _requested_or_smart(
@@ -3902,7 +3932,7 @@ class OksokoEngine:
     ) -> tuple[str | None, str | None]:
         # Resolve again on failover. Never carry another profile's override across attempts.
         choice = (choices or {}).get(provider)
-        if choice and choice.status == "comparable":
+        if choice and (choice.status == "comparable" or (choice.status == "insufficient_samples" and choice.difficulty)):
             profile, selected_model, selected_effort = choice.candidate
             if profile == provider and model in (None, selected_model) and effort in (None, selected_effort):
                 return selected_model, selected_effort
@@ -5329,7 +5359,7 @@ class OksokoEngine:
                 and not pinned and _council_selection is None):
             _worker_choices = self.smart_choices(
                 outcome_category(spec.description), Role.WORKER.value, project.allowed_providers,
-                scope=spec.permission_scope, model=model, effort=effort,
+                scope=spec.permission_scope, model=model, effort=effort, prompt=spec.description,
             )
         # Council and comparison stages have a fixed input contract. In particular a memory
         # excerpt can never replace the pinned bytes and receipt required for a source review.
@@ -6847,7 +6877,7 @@ class OksokoEngine:
         if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
             _director_choices = self.smart_choices(
                 outcome_category(clean_prompt), Role.DIRECTOR.value, project.allowed_providers,
-                scope=director_scope, model=model, effort=effort,
+                scope=director_scope, model=model, effort=effort, prompt=clean_prompt,
             )
         incompatible = self._model_selection_denials(targets, model, effort, choices=_director_choices)
         if director_provider in incompatible:

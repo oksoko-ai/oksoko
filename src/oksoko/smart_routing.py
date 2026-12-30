@@ -13,7 +13,7 @@ from sys import float_info
 from typing import TYPE_CHECKING, Any, Literal
 
 from oksoko.models import QuotaSnapshot, RoutingDecision, parse_iso
-from oksoko.outcomes import _VERIFIER_PRIORITY
+from oksoko.outcomes import _VERIFIER_PRIORITY, normalized_request, outcome_category
 from oksoko.security import sanitize_persisted_text
 
 if TYPE_CHECKING:
@@ -41,6 +41,48 @@ def selection_line(policy: str, provider: str, model: str | None, effort: str | 
             f"effort {value(effort, reported_effort)} · {reason}")
 
 
+@dataclass(frozen=True)
+class Difficulty:
+    intent: str
+    level: str
+    factors: tuple[str, ...]
+    recommended_effort: str | None
+
+    @property
+    def reason(self) -> str:
+        return f"{self.intent} {self.level} difficulty, " + ", ".join(self.factors)
+
+
+def estimate_difficulty(text: str, category: str | None = None) -> Difficulty:
+    """Local routing hints only. Neither prompt length nor delimiters grant capabilities."""
+    request = normalized_request(text)
+    intent = (category or outcome_category(text)).rsplit(":", 1)[-1]
+    factors = []
+    if re.search(r"\b(?:unclear|unknown|intermittent|sporadic|belirsiz|bazen|ara sira|bilinmeyen)\b", request):
+        factors.append("uncertainty")
+    if re.search(r"\b(?:across|multiple|all files|project wide|repo wide|tum|birden fazla|genelinde)\b", request):
+        factors.append("wide scope")
+    if re.search(r"\b(?:depend\w*|integration\w*|upstream|downstream|bagimli\w*|entegrasyon\w*)\b", request):
+        factors.append("dependencies")
+    areas = (r"api|backend|server|sunucu", r"ui|frontend|client|arayuz", r"database|db|sql|veritabani",
+             r"auth\w*|login|giris", r"payment\w*|odeme\w*")
+    if sum(bool(re.search(r"\b(?:" + area + r")\b", request)) for area in areas) > 1:
+        factors.append("multiple areas")
+    if intent == "schema" or re.search(
+        r"\b(?:data loss|production data|veri kaybi|canli veri\w*|drop table|backfill|rollback)\b", request,
+    ):
+        factors.append("data risk")
+    if "data risk" in factors or len(factors) >= 2:
+        level = "high"
+    elif factors or intent in {"fix", "feature", "test"}:
+        level = "medium"
+    else:
+        level = "low"
+    # Leave ordinary read requests at the provider default.
+    effort = level if level != "low" or intent == "documentation" else None
+    return Difficulty(intent, level, tuple(factors or ["local change" if effort else "limited scope"]), effort)
+
+
 ModelEffort = tuple[str, str | None, str | None]
 
 
@@ -55,6 +97,7 @@ class CandidateEvidence:
     mean_reported_tokens: float | None = None
     token_samples: int = 0
     latest_outcome_at: str | None = None
+    difficulty: Difficulty | None = None
 
 
 @dataclass(frozen=True)

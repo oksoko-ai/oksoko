@@ -639,7 +639,7 @@ class WorkExecution:
             # validates its own tuple again before routing and launch.
             if denied and (self.owner or self.engine.config).routing_policy == RoutingPolicy.SMART_ROUTING:
                 for role in (Role.DIRECTOR, Role.WORKER):
-                    choices = self.service.smart_choices(self.category, role.value, list(denied), **self.preferences)
+                    choices = self._smart_choices(role.value, list(denied))
                     denied = self.engine._model_selection_denials(
                         list(denied), self.preferences.get("model"), self.preferences.get("effort"),
                         probe=False, choices=choices,
@@ -769,6 +769,12 @@ class WorkExecution:
                 raise WorkFailed(translate("tr", "error.agy_workspace")) from None
         return workspace
 
+    def _smart_choices(self, role: str, providers: list[str]):
+        # Stage instructions and prior chat must not change the user's intent.
+        return self.service.smart_choices(
+            self.category, role, providers, prompt=self.job["text"], **self.preferences,
+        )
+
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
         self.engine.refresh_config()
         allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
@@ -777,7 +783,7 @@ class WorkExecution:
         path = self._workspace("plan", allowed)
         decision = self.engine._route(
             project=self.owner, role=role, **self.preferences,
-            smart_choices=(self.service.smart_choices(self.category, role.value, allowed, **self.preferences)
+            smart_choices=(self._smart_choices(role.value, allowed)
                            if (self.owner or self.engine.config).routing_policy == RoutingPolicy.SMART_ROUTING else None),
             initial_selection=True,
             allowed_providers=allowed,
@@ -887,9 +893,9 @@ class WorkExecution:
         smart = project.routing_policy == RoutingPolicy.SMART_ROUTING
         choices = {}
         if smart:
-            choices["director"] = self.service.smart_choices(self.category, "director", providers, **self.preferences)
+            choices["director"] = self._smart_choices("director", providers)
             if workers:
-                choices["worker"] = self.service.smart_choices(self.category, "worker", providers, **self.preferences)
+                choices["worker"] = self._smart_choices("worker", providers)
 
         def performance(role: str) -> dict[str, tuple[float, float, int]] | None:
             if self.preferences or not rank or project.routing_policy != RoutingPolicy.MAX_QUALITY:

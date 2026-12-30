@@ -953,7 +953,7 @@ def _run_efforts(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, str |
 
     return [
         {"task_id": item.task_id, "role": item.role.value, "provider": item.assigned_provider,
-         **effort_evidence(item, engine.store.list_attributed_attempts(item.task_id))}
+         **effort_evidence(item, engine.store.list_attributed_attempts(item.task_id), engine.store)}
         for item in (task, *engine.store.list_child_tasks(task.task_id))
     ]
 
