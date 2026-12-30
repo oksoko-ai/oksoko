@@ -5,6 +5,9 @@ Notable changes to Oksoko are documented here.
 ## [0.8.10]
 
 - Separate client setup, account selection and access. Check the selected client in a fresh session. Follow a shared job by ID and retrieve missed results before acknowledging delivery.
+- Recover launch, check and delivery evidence with `task-status --receipt`. Direct writes can include concurrent edits. Project and job status show retained copies and their sizes.
+- Confirm the original project and owner on reconnect. CLI and MCP missed results separate `attention` from terminal `jobs`. Acknowledge only after delivery.
+- Check nonblocking pipe support before `warm-codex` probes providers or creates turn receipts.
 - Classify English and Turkish requests locally. Use scope and data risk for effort recommendations. Eligible independent reviews and bound checks can inform later routing. Keep recommendations, adapter inputs and provider reports distinct.
 - Distinguish incomplete answers and test claims from verified delivery. Recognize Laravel, PHPUnit and Composer test records only with execution evidence. Patch comparison checks remain disabled.
 - Add opt-in `auto` memory reads for small notes and retained summaries. Legacy reads still default to `full`.

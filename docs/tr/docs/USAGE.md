@@ -8,9 +8,13 @@ Onaylı hesabı ve README.md içeren kayıtlı projeyi seçin. **Çalış** ekra
 
 Düzenlemede doğrudan SOLO yazımı çalışma klasörünü hemen değiştirir. TEAM yazımı incelemeye ayrı bir kopya sunar. Uygulamayı onaylamadan önce farkı ve testleri kontrol edin. Telefonda aynı işi açıp teslimatı inceleyin ve gerekirse uygulamadan önce düzeltme isteyin.
 
-Doğrudan CLI görevinde istek anahtarını saklayın ve ilk projede `oksoko task-status TASK_ID_OR_KEY` ile sorgulayın. Panel görevinde İşler bölümündeki kaydı açın. Aşağıdaki paylaşılan iş akışı komutları ortak kuyruğa gönderilen işler için geçerlidir.
+Doğrudan CLI görevinde istek anahtarını saklayın. Görevin başlatıldığı projede `oksoko task-status TASK_ID_OR_KEY --receipt` ile görev ve alt görevlerin başlatma kayıtlarını, denetim sonuçlarını ve teslimat durumunu inceleyin. Doğrudan yazmada `observed_in_project` başkalarının eşzamanlı değişikliklerini de içerebilir.
 
-Paylaşılan iş akışlarında tek istek kimliğini ve dönen iş kimliğini saklayın. Planı ve seçim gerekçesini gösterin. Bağlıyken `oksoko_work_status` (`follow_seconds: 20`) veya `oksoko work status JOB_ID --follow 20 --attribution` ile izleyin. Yeniden bağlanınca aynı sahip, proje ve arayüzle bekleyen kimlikleri ve `oksoko_work_missed` ya da `oksoko work missed` listesini kontrol edin. İlgili sonuçları, başarısızlıkları ve iptalleri bir kez gösterdikten sonra `oksoko_work_ack` veya `oksoko work ack JOB_ID` ile alındı onayı verin. Telegram bildirimini yinelemeyin. Kapalı istemci sonucu göstermek için yeniden bağlantı bekleyebilir.
+Saklanan çalışma kopyalarını ve teslimatları `oksoko status --json` ile inceleyin. Uygulama veya ret sonrasında kalan kopyalar da hesaba katılır. Paylaşılan işin durumunda saklanan kopyaların boyutları `private_copy_bytes` ve `older_copy_bytes` alanlarında gösterilir. Boyut `null` ise bilinmiyor demektir.
+
+Panel görevinde İşler bölümündeki kaydı açın. Aşağıdaki paylaşılan iş akışı komutları ortak kuyruğa gönderilen işler için geçerlidir.
+
+Paylaşılan iş akışlarında tek istek kimliğini ve dönen iş kimliğini saklayın. Planı ve seçim gerekçesini gösterin. Bağlıyken `oksoko_work_status` (`follow_seconds: 20`) veya `oksoko work status JOB_ID --follow 20 --attribution` ile izleyin. Yeniden bağlanınca aynı arayüzde ilk projeyi ve iş sahibini doğrulayın. Bekleyen kimlikleri yeniden sorgulayın ve `oksoko_work_missed` ya da `oksoko work missed` çıktısını inceleyin. `jobs` içindeki ilgili sonuçları, başarısızlıkları ve iptalleri bir kez gösterin. Yalnızca sonucu kullanıcıya iletilen bitmiş işler için `oksoko_work_ack` veya `oksoko work ack JOB_ID` ile alındı onayı verin. `attention` içindeki işleri (`paused_quota`, `blocked`, `needs_review`, `interrupted`) ayrı bildirin ve bunlara alındı onayı vermeyin. Listeleri okumak işlerin durumunu değiştirmez. Telegram bildirimini yinelemeyin. Kapalı istemci sonucu göstermek için yeniden bağlantı bekleyebilir.
 
 Kota duraklamasında kayıtlı kanıtı kontrol edin. Yalnızca güvenli ve bitmemiş bir adımı izinli, uygun bir hesaba devredin. Tamamlanan işi veya gerçekleşip gerçekleşmediği belirsiz bir yazmayı ya da dış işlemi tekrarlamayın. Bağlantı koparsa durumu sorgulayın. Yetki reddinde izin bekleyin. İptalde durun.
 
@@ -573,7 +577,7 @@ Zamanlanmış iş için `--run-at` ile UTC farkını içeren bir saat verin. Dö
 
 `work submit --mode auto --effort low "Notları özetle"` ile desteklenen bir efor seçebilirsiniz. Model için `--model` kullanın. MCP alanları `model` ve `effort`. Otomatik seçim için bu alanları boş bırakın. Bağımlı adımlar önceki doğrulanmış sonuçları alır. Geçersiz plan işi durdurur.
 
-Aynı proje ve hesapta `work status JOB_ID --follow 20 --attribution` ile en fazla 20 saniye bekleyin. Yeniden bağlanınca `work missed` ile kaçırılan sonuçları alın. Sonucu kullanıcıya gösterdikten sonra `work ack JOB_ID` ile teslimi kaydedin. MCP araçları `oksoko_work_status`, `oksoko_work_missed` ve `oksoko_work_ack`. Hesap kotasındaki değişim eşzamanlı işleri de içerebilir.
+İlk projeyi ve iş sahibini doğrulayın. `work status JOB_ID --follow 20 --attribution` ile en fazla 20 saniye bekleyin. Yeniden bağlanınca `work missed` ile bitmiş işlerin sonuçlarını (`jobs`) ve işlem bekleyen işleri (`attention`) ayrı inceleyin. Yalnızca bitmiş işin sonucunu kullanıcıya gösterdikten sonra `work ack JOB_ID` ile teslimi kaydedin. MCP araçları `oksoko_work_status`, `oksoko_work_missed` ve `oksoko_work_ack`. Hesap kotasındaki değişim eşzamanlı işleri de içerebilir.
 
 Zamanlanmış işe `--max-steps 3 --max-duration 300 --max-repairs 1 --verification both` ekleyerek sınır koyabilirsiniz. Bu seçimde kurallara dayalı doğrulama ve bağımsız inceleme gerekir. `--max-tokens` ve `--max-quota-points` çağrılar arasında gözlenen kullanıma göre işi durdurur. Başlamış çağrının tüketimini sınırlayamaz. Ölçüm eksikse iş durur. Hesap kotasındaki değişim tek göreve bağlanamadığından kota puanı sınırı seçilirse ölçülemeyen ilk denemeden sonra iş durur. Bu ayarlar komut çalıştırma veya yazma izni vermez.
 
@@ -777,5 +781,5 @@ Yalnızca listelenen `opencode/*-free` modelleri kullanılabilir. Katalog deneti
 ### İsteğe bağlı karşılaştırma ve yerel denemeler
 
 - `oksoko arena "İki öneri ver" --candidate PROFIL_A --baseline PROFIL_B --require "örnek" --confirm --json` her seçeneği bir kez çalıştırır. Aynı metin koşullarını anonim yanıtlara uygular. Doğruluğu ayrıca inceleyin.
-- `oksoko warm-codex "Üç risk yaz" "Riskleri sırala" --profile PROFIL --idempotency-key inceleme-01 --confirm --json` desteklenen yapılandırmada iki salt okunur isteği tek oturumda çalıştırır. Hesap değişirse veya oturumun süresi dolarsa durur. Belirsiz teslimi yeni anahtarla tekrarlamadan önce kaydı inceleyin.
+- `oksoko warm-codex "Üç risk yaz" "Riskleri sırala" --profile PROFIL --idempotency-key inceleme-01 --confirm --json` desteklenen yapılandırmada iki salt okunur isteği tek oturumda çalıştırır. Platform engellemesiz boru işlemlerini desteklemiyorsa `warm-codex` sağlayıcıyı sorgulamadan ve tur makbuzu oluşturmadan durur. Hesap değişirse veya oturumun süresi dolarsa durur. Belirsiz teslimi yeni anahtarla tekrarlamadan önce kaydı inceleyin.
 - `oksoko spend simulate "abc" --task demo --idempotency-key demo-01 --unit-price 0.01 --task-cap 0.03 --day-cap 0.05 --project-cap 1 --json` çevrimdışı maliyet denemesidir. Varsayılan sınırlar sıfırdır. Abonelik kotasını paraya çevirmez.
