@@ -49,7 +49,7 @@ from oksoko.models import (
     utc_now_iso,
 )
 from oksoko.platform import get_platform
-from oksoko.proof import recorded_command
+from oksoko.proof import MAX_CHECK_COMMANDS, recorded_command
 from oksoko.council_sources import SourceRead, observed_source_read
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
@@ -473,7 +473,8 @@ class CodexTurnEvidence:
         self._turn_thread: str | None = None
         self._mixed_threads = False
         self.usage_tokens: int | None = None
-        self._check_commands: deque[dict[str, Any]] = deque(maxlen=32)
+        self._check_commands: list[dict[str, Any]] = []
+        self._tool_denied = False
         self._source_reads: deque[SourceRead] = deque(maxlen=1024)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
@@ -587,16 +588,20 @@ class CodexTurnEvidence:
                     while self._message_bytes > MAX_RECORD_BYTES or len(self._messages) > 64:
                         self._message_bytes -= len(self._messages.popleft())
                         self._dropped_messages = True
-            if isinstance(item, dict) and item.get("type") == "command_execution":
-                command = recorded_command(item.get("command"), item.get("exit_code"))
-                if command and item.get("status") in ("completed", "failed"):
-                    self._check_commands.append(command)
-                if not self.completed and not self._turn_failed:
+            if not self.completed and not self._turn_failed and isinstance(item, dict):
+                if item.get("status") in ("declined", "denied", "rejected"):
+                    self._tool_denied = True
+                if item.get("type") == "command_execution":
+                    status, code = item.get("status"), item.get("exit_code")
+                    if status == "completed" or (status == "failed" and code != 0):
+                        command = recorded_command(item.get("command"), code, item.get("aggregated_output"))
+                        # Keep an overflow sentinel rather than evicting an early failure.
+                        if command and len(self._check_commands) <= MAX_CHECK_COMMANDS:
+                            self._check_commands.append(command)
                     read = observed_source_read(item.get("command"), item.get("aggregated_output"),
                                                 item.get("status"), item.get("exit_code"))
                     if read and read not in self._source_reads:
                         self._source_reads.append(read)
-            if not self.completed and not self._turn_failed and isinstance(item, dict):
                 return self._item_progress(item)
         elif kind == "turn.completed":
             progress = not self.completed and not self._turn_failed
@@ -706,7 +711,9 @@ class CodexTurnEvidence:
             metadata["usage_tokens"] = self.usage_tokens
         if self._source_reads and ok and not self._mixed_threads:
             metadata["source_reads"] = tuple(self._source_reads)
-        if self._check_commands and ok:
+        if self._tool_denied and ok and not self._mixed_threads:
+            metadata["tool_denied"] = True
+        if 0 < len(self._check_commands) <= MAX_CHECK_COMMANDS and ok and not self._mixed_threads:
             metadata["check_commands"] = list(self._check_commands)
         if not ok and self.invalid_reason is not None:
             metadata["invalid_reason"] = self.invalid_reason
@@ -1077,6 +1084,8 @@ class CodexAdapter(BaseAdapter):
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
         if ok and (checks := summary.metadata.get("check_commands")):
             metadata["check_commands"] = checks
+        if ok and summary.metadata.get("tool_denied") is True:
+            metadata["tool_denied"] = True
         if ok and (source_reads := summary.metadata.get("source_reads")):
             metadata["source_reads"] = source_reads
         message = summary.metadata.get("final_message")

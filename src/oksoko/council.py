@@ -30,8 +30,8 @@ from oksoko.council_round2 import (
     RoundTwoBudgetError, round_two_packets,
 )
 from oksoko.council_sources import (
-    SOURCE_EVIDENCE_VERSION, SOURCE_PROMPT_VERSION, pinned_sources, source_contract, source_paths, source_review,
-    verify_checked_out_sources,
+    SOURCE_EVIDENCE_VERSION, SOURCE_OPTIONS, SOURCE_PROMPT_VERSION, pinned_sources, source_contract, source_paths,
+    source_preflight, source_review, verify_checked_out_sources,
 )
 from oksoko.fleets import FleetMember, parse_fleet_member
 from oksoko.git_utils import GitError, GitExecutableMissing, create_isolated_worktree, inspect_git
@@ -41,11 +41,12 @@ from oksoko.models import (
 )
 from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import UnsafePathError, get_platform
-from oksoko.runner import OUTPUT_TRUNCATION_MARKER, capture_process_evidence, open_private_text
+from oksoko.runner import capture_process_evidence, open_private_text
 from oksoko.security import (
     SecurityError, _frame_redacted_output, frame_untrusted_output, redact_data, redact_secrets, validate_argv_text,
 )
 from oksoko.store import FencingTokenError, StoreError, TaskCanceledError
+from oksoko.verification import is_denial_answer, is_empty_answer, is_truncated_answer
 
 _READ = PermissionScope.READ_ONLY
 _WRITE = PermissionScope.WORKSPACE_WRITE
@@ -627,17 +628,19 @@ def _failure_code(result, raw, process, evidence, attempt, output):
         return "spawn_error"
     if (process and process.returncode != 0) or (raw and raw.returncode not in (-1, 0)):
         return "nonzero_exit"
-    if (OUTPUT_TRUNCATION_MARKER.strip() in output or process and (
+    if (is_truncated_answer(output) or process and (
         process.output_incomplete or process.stdout_truncated and not process.stdout_validation
     )):
         return "truncated_output"
     if ((raw and raw.raw_metadata.get("parse_error"))
             or (process and process.stdout_validation == (False, None))):
         return "parse_error" if process is None or process.stdout_bytes else "missing_report"
-    if result["status"] == TaskStatus.SUCCEEDED.value and output.strip():
-        return None
     if result["status"] == TaskStatus.SUCCEEDED.value:
-        return "missing_report"
+        if is_empty_answer(output):
+            return "missing_report"
+        if raw and raw.raw_metadata.get("tool_denied") is True:
+            return "tool_denied"
+        return None
     return kind or "process_error"
 
 
@@ -650,6 +653,35 @@ def _frozen_sources_complete(summary):
     expected = [(f"r2-{index}", entry["provider"]) for index, entry in enumerate(reports, 1)]
     return expected == [(member["report_id"], member["provider"])
                         for member in summary.get("round_members", {}).get("2", ())]
+
+
+def _source_coverage(summary):
+    """Keep ordinary participation distinct from receipts for every declared source."""
+    required = summary.get("required_sources") or {}
+    paths = summary.get("source_paths") or []
+    if not (required or paths or summary.get("source_review_contract") == "files"):
+        return "not_requested"
+    members = summary.get("round_members", {}).get("1", [])
+    reports = {row["report_id"]: row for row in summary.get("round_reports", {}).get("1", [])}
+    if (summary.get("source_review_contract") != "files" or not summary.get("project_id")
+            or not summary.get("base_commit") or not required or set(required) != set(paths)
+            or len(paths) != len(required) or not members or len(reports) != len(members)):
+        return "unverified"
+    for member in members:
+        report = reports.get(member.get("report_id"), {})
+        receipt = report.get("source_review") or {}
+        if (member.get("status") != "reported" or member.get("process_completion") != "verified"
+                or not member.get("task_id") or member["task_id"] != report.get("task_id")
+                or member.get("provider") != report.get("provider")
+                or receipt != member.get("source_review") or receipt.get("status") != "verified"
+                or receipt.get("observed_read") is not True or receipt.get("scope") != _READ.value
+                or not receipt.get("attempt_id") or receipt.get("task_id") != member["task_id"]
+                or receipt.get("project_id") != summary.get("project_id")
+                or receipt.get("base_commit") != summary.get("base_commit")
+                or receipt.get("evidence_version") != SOURCE_EVIDENCE_VERSION
+                or receipt.get("sources") != dict.fromkeys(required, "verified")):
+            return "unverified"
+    return "verified"
 
 
 def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
@@ -691,9 +723,11 @@ def council_outcome(summary: dict[str, Any]) -> dict[str, Any]:
                  and summary.get(_SPLIT_VERIFIED) == split_fingerprint(records)
                  and not _merge_issues(records, set(summary.get("synthesis_targets", ()))))
     audit = not summary.get("fix") or summary.get("audit_status") == "valid"
+    sources = _source_coverage(summary)
     return dict(execution_complete=execution, rounds=rounds, participation_complete=participation,
                 coverage_complete=delivered, decisions_complete=decisions, audit_complete=audit,
-                complete=execution and participation and decisions and audit)
+                source_coverage=sources, complete=execution and participation and decisions and audit
+                and sources != "unverified")
 
 
 class StaleRevisionError(ValueError):
@@ -1226,7 +1260,7 @@ class Council:
                 and _digest(previous.description or "") == record.get("prompt_sha256")
                 and store.completion_verified(previous.task_id)):
             cached = _normalize_newlines(previous.result_summary or "").strip()
-            if cached and "[truncated by Oksoko" not in cached and OUTPUT_TRUNCATION_MARKER.strip() not in cached:
+            if not is_empty_answer(cached) and not is_truncated_answer(cached):
                 self._store_clarification(directory, record, previous.task_id, redact_secrets(cached))
                 record["recovered"] = True
         if record["status"] == "requested":
@@ -1671,8 +1705,10 @@ class Council:
         output = result.get("final_message") or raw_output
         diagnostic = ((process.stderr.strip() if process else "") or raw_output) if scope == _READ else ""
         result["code"] = _failure_code(result, raw, process, evidence, attempt, output)
-        if result["code"] is None and OUTPUT_TRUNCATION_MARKER.strip() in raw_output:
+        if result["code"] is None and raw_output != output and is_truncated_answer(raw_output):
             result["code"] = "truncated_output"
+        if result["code"] is None and scope == _READ and summary["phase"] == "review" and is_denial_answer(output):
+            result["code"] = "source_unavailable"
         if result["code"] in ("timeout", "cancelled"):
             details = getattr(process, "diagnostics", None)
             diagnostic = details.message() if details else result["code"]
@@ -1686,11 +1722,12 @@ class Council:
                 result["diagnostic"] = _diagnostic(diagnostic or parse_error or result.get("error_message") or "")
         result["launched"] = bool(attempt and attempt["launch_acknowledged"])
         if summary["phase"] == "review" and member.get("round") == 1:
-            member["process_completion"] = "verified" if result["code"] is None and (
-                attempt and attempt["completion_verified"]
-            ) else "unverified"
+            completed = result["launched"] and attempt["completion_verified"]
+            member["process_completion"] = "verified" if completed else "unverified"
+            member["answer_received"] = result["launched"] and not is_empty_answer(output)
+            member["result_usable"] = bool(completed and member["answer_received"] and result["code"] is None)
             if sources := summary.get("required_sources"):
-                if member["process_completion"] == "verified":
+                if member["result_usable"]:
                     proof = raw.raw_metadata.get("source_reads", ()) if raw else ()
                     member["source_review"] = source_review(
                         sources, output, proof, evidence.get("source_context"),
@@ -2537,8 +2574,7 @@ class Council:
                     # Older task summaries are usable only when bound to a saved report digest.
                     cached = previous.result_summary
                 cached = _normalize_newlines(cached or "").strip()
-                if (cached and "[truncated by Oksoko" not in cached
-                        and OUTPUT_TRUNCATION_MARKER.strip() not in cached
+                if (not is_empty_answer(cached) and not is_truncated_answer(cached)
                         and (not digest or _digest(cached) == digest)):
                     response = cached
         self._finish_round_two_part(directory, summary, member, packets, packet, save, task_id=task_id, response=response,
@@ -3460,7 +3496,7 @@ class Council:
         reports = {entry["report_id"] if summary["rounds"] == 2 else entry["provider"]:
                    self._read_report(directory, entry)
                    for entries in summary["round_reports"].values() for entry in entries}
-        if automatic and any(OUTPUT_TRUNCATION_MARKER.strip() in report for report in reports.values()):
+        if automatic and any(is_truncated_answer(report) for report in reports.values()):
             save(chair_continuation="member_evidence_incomplete")
             return
         rows = [row for source, text in reports.items() for row in _extract(source, text)]
@@ -3776,6 +3812,9 @@ class Council:
         summary["source_paths"] = list(required)
         if required:
             summary["source_prompt_version"] = SOURCE_PROMPT_VERSION
+            summary["source_preflight"] = source_preflight(
+                required, {name: self.engine.registry.get(name) for name in requested},
+            )
 
         def save(**updates):
             summary.update(updates)
@@ -3828,25 +3867,34 @@ class Council:
                             if probe:
                                 break  # The council cannot start, so no other CLI has to report its version.
                     if unavailable:
+                        summary["source_preflight"]["unavailable_reviewers"] = unavailable
                         save(stop_code="source_receipt_unsupported", unresolved_loss=True)
-                        raise ValueError("Source-read receipts are unavailable for: " + ", ".join(unavailable))
+                        raise ValueError("K01 source-read receipts are unavailable for: " + ", ".join(unavailable)
+                                         + ". " + " ".join(SOURCE_OPTIONS))
 
                 # Check everything local before any provider CLI starts, also for its version, account or models.
                 if excluded := self._excluded(by_name, explicit=summary["explicit_members"], reading=True):
+                    summary["source_preflight"]["unavailable_reviewers"] = list(excluded)
                     for name, denial in excluded.items():
                         self._skip(summary, by_name[name], *denial)
                     save(stop_code="source_review_incomplete", unresolved_loss=True)
                     raise ValueError(_UNAVAILABLE_READERS + ", ".join(excluded))
-                require_receipts(probe=False)
                 checkout = inspect_git(self.root, local_only=True)
                 source_commit = checkout.head_sha
                 if not source_commit or checkout.is_dirty:
                     raise ValueError("A source review requires a clean, pinned Git checkout.")
-                sources = pinned_sources(
-                    self.root, source_commit, summary["source_paths"], self.engine.config.sensitive_excludes,
-                    [self.engine.registry.get(member["provider"]) for member in summary["members"]],
-                )
+                try:
+                    sources = pinned_sources(
+                        self.root, source_commit, summary["source_paths"], self.engine.config.sensitive_excludes,
+                        [self.engine.registry.get(member["provider"]) for member in summary["members"]],
+                        preflight=summary["source_preflight"],
+                    )
+                except (ValueError, GitError):
+                    save(stop_code="source_review_incomplete", unresolved_loss=True)
+                    raise
+                require_receipts(probe=False)
                 self._rehearse_checkout(source_commit, sources)
+                save()
                 require_receipts(probe=True)
                 summary["required_sources"] = sources
             invalid = False
@@ -3903,7 +3951,7 @@ class Council:
 
             rows = []
             for source_name, text in reports.items():
-                if OUTPUT_TRUNCATION_MARKER.strip() in text:
+                if is_truncated_answer(text):
                     incomplete = summary.setdefault("incomplete_reports", [])
                     if source_name not in incomplete:
                         incomplete.append(source_name)

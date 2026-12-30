@@ -377,6 +377,10 @@ class BoundedJsonObserver:
             failed = (parsed.get("type") == "result" and isinstance(subtype, str)
                       and (subtype == "error" or subtype.startswith("error_")))
             metadata = {key: parsed.get(key) for key in ("is_error", "num_turns", "subtype")}
+            if isinstance(parsed.get("permission_denials"), list) and parsed["permission_denials"]:
+                metadata["tool_denied"] = True
+            if parsed.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
+                metadata["output_truncated"] = True
             completed = (
                 parsed.get("type") == "result"
                 and parsed.get("subtype") == "success"
@@ -395,6 +399,8 @@ class BoundedJsonObserver:
                     None,
                 )
             metadata = {key: parsed[key] for key in ("status", "model", "is_error", "finished_reason") if key in parsed}
+            if parsed.get("finished_reason") in ("max_tokens", "length", "MAX_TOKENS"):
+                metadata["output_truncated"] = True
             failed = status in ("error", "failed", "failure") or parsed.get("finished_reason") == "error"
             completed = (
                 isinstance(session_id, str)
@@ -414,6 +420,8 @@ class BoundedJsonObserver:
             text_val = parsed.get("text")
             stop_reason = parsed.get("stopReason")
             metadata = {}
+            if stop_reason == "max_tokens":
+                metadata["output_truncated"] = True
             failed = False
             completed = (
                 isinstance(session_id, str) and bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id))
@@ -471,7 +479,7 @@ class BoundedJsonObserver:
             return None
         raw = self._output.text.encode("utf-8", errors="replace")
         text = raw[:max_bytes].decode("utf-8", errors="ignore")
-        if len(raw) > max_bytes:
+        if len(raw) > max_bytes or self._output.metadata.get("output_truncated") is True:
             text += OUTPUT_TRUNCATION_MARKER
         return JsonTerminalOutput(text, self._output.session_id, self._output.metadata)
 

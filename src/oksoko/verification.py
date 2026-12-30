@@ -8,7 +8,7 @@ import os
 import re
 import stat
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ from oksoko.runner import OUTPUT_TRUNCATION_MARKER
 from oksoko.security import MAX_PERSISTED_TEXT_CHARS
 
 _EMPTY_PATCH_SHA256 = hashlib.sha256(b"").hexdigest()
-_STORED_CUT_RE = re.compile(r"…\[truncated by Oksoko: ([1-9][0-9]*) chars\]\Z")
+_STORED_CUT_RE = re.compile(r"…\[truncated by Oksoko: ([1-9][0-9]{0,15}) chars\]\Z")
 _EXPLICIT_TRUNCATION_RE = re.compile(
     r"\[truncated(?:\s*[^\]]*)?\]"
     r"|\.\.\.\s*\(\s*(?:truncated|omitted|elided|more)[^)]*\)"
@@ -26,11 +26,28 @@ _EXPLICIT_TRUNCATION_RE = re.compile(
     r"|(?:\.{3}|…)\s*(?:etc\.?|and\s+so\s+on|more\s+files?)\s*$",
     re.IGNORECASE,
 )
-# Quotes alone can surround an actual cut. Only exempt a complete, standalone
-# definition so it cannot hide an omission elsewhere in the answer.
-_TRUNCATION_DEFINITION_RE = re.compile(
-    r"""the (?:marker|literal|token) ([`'"])\[truncated\]\1 """
-    r"(?:indicates|means|denotes|signals) (?:missing text|(?:that )?text is missing)\.",
+# A quote by itself can surround a real cut. Only ignore matching quotes
+# in an explicit citation or definition, and check every other marker.
+_QUOTED_MARKER = re.compile(
+    r"""(?P<quote>[`'"])(?:\.\.\.\[output truncated by Oksoko\]|"""
+    r"""(?:…|\.\.\.)?\[truncated(?: by Oksoko(?:: \d+ chars)?)?\])(?P=quote)""",
+    re.IGNORECASE,
+)
+_CITATION_BEFORE = re.compile(
+    r"\b(?:quotes?|quoted|cites?|cited|mentions?|contains?|emits?|prints?|displays?|recognizes?|matches?|"
+    r"uses?|writes?|shows?|returns?|example|literal|token|örnek|alıntı|içeriyor|yazdırır)"
+    r"(?:\s+(?:the|a|literal|marker|string|token|text|value|example))*[ :]*$",
+    re.IGNORECASE,
+)
+_CITATION_AFTER = re.compile(
+    r"^\s*(?:(?:indicates|means|denotes|signals) (?:missing text|(?:that )?text is missing)\."
+    r"|(?:(?:is|as) (?:a |the )?(?:marker|literal|token)|(?:appears|is quoted) in|"
+    r"işaret(?:i|ini)|ifadesi|metni|dizesi)\b)",
+    re.IGNORECASE,
+)
+_OMISSION = re.compile(
+    r"\b(?:omitted|partial (?:review|result|answer)|missing from this (?:answer|report)|"
+    r"rest (?:is )?(?:missing|cut)|kalanı (?:eksik|kesildi|atlandı))\b",
     re.IGNORECASE,
 )
 _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
@@ -76,6 +93,29 @@ _DENIAL_PATTERNS = (
         r"erişim\s+reddedildi|izin\s+reddedildi)\b",
         re.IGNORECASE,
     ),
+    re.compile(
+        r"\b(?:tool (?:call|use|request|execution|invocation)|(?:read|file|folder|directory|access|permission) request|"
+        r"(?:the )?(?:read|bash|shell|list|write) tool|access to [^\n.]{1,80})"
+        r"\s+(?:(?:was|is|has been) )?(?:denied|blocked|refused|rejected)\b"
+        r"|\b(?:tool|permission|access) (?:denied|blocked|rejected)\b"
+        r"|\b(?:could not|couldn['’]t|cannot|can['’]t|failed to|unable to) "
+        r"(?:open|read|access|inspect|list|scan|enter|traverse|enumerate|write)\b"
+        r"|\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+"
+        r"(?:(?:was|were|is|are) )?(?:unreadable|inaccessible|unavailable|missing|not found|not accessible)\b"
+        r"|\b(?:skipped|did not inspect|did not read|could not enter) (?:the |a |all )?"
+        r"(?:nested |sub)?(?:directories|directory|folders?|files?)\b"
+        r"|\b(?:no such file or directory|permission denied)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:erişemedim|erişemiyorum|ulaşamadım|okuyamadım|okuyamıyorum|açamadım|açamıyorum|"
+        r"inceleyemedim|listeleyemedim|tarayamadım|giremedim|erişimim yok|erişim iznim yok|"
+        r"(?:araç|araç çağrısı|araç kullanımı|okuma isteği|erişim isteği|erişim izni|izin|erişim) "
+        r"(?:reddedildi|engellendi|verilmedi)|(?:alt )?(?:klasör|dizin|dosya) "
+        r"(?:eksik|bulunamadı|okunamadı|erişilemiyor|erişilemedi)|"
+        r"alt (?:klasörleri|dizinleri) (?:atladım|tarayamadım|incelemedim))\b",
+        re.IGNORECASE,
+    ),
 )
 _EN_INVENTORY_VERB_RE = re.compile(
     r"\b(?:list|enumerate|inventory|output|return|show|print|give|provide|report)\b",
@@ -111,6 +151,29 @@ _TR_FILTER_QUALIFIER_RE = re.compile(
     r"\b(?:içeren|yalnızca|sadece|değişen|hatalı|kullanılmayan)\b",
     re.IGNORECASE,
 )
+_COUNT_REQUEST = re.compile(
+    r"\b(?:how many (?:\w+ ){0,3}files|count (?:the |all |these )*files|(?:total )?number of files|"
+    r"file count|kaç (?:tane )?dosya|dosya sayısı\w*|dosyaları say|dosyaların sayısı\w*)\b",
+    re.IGNORECASE,
+)
+_COUNT_LINE = re.compile(
+    r"(?:(?:bu )?(?:klasörde|dizinde|projede)\s+)?"
+    r"(?:(?:there (?:are|is)|i found|found|total(?: of)?|toplam|(?:total )?file count|"
+    r"(?:this|the) (?:folder|directory|project) (?:has|contains)|"
+    r"(?:total )?(?:number of )?files|dosya sayısı|dosyalar)\s*[:=]?\s*)?"
+    r"([0-9]{1,12})(?:\s+(?:files?|(?:tane )?dosya)(?:\s+(?:in total|found|var|bulundu|mevcut|"
+    r"bulunuyor|in (?:this|the) (?:folder|directory|project)))?)?",
+    re.IGNORECASE,
+)
+_NO_FILES = re.compile(r"(?:no files(?: found)?|(?:hiç )?dosya (?:yok|bulunamadı))", re.IGNORECASE)
+_COVERAGE = re.compile(
+    r"(?:(?:i (?:have )?)?(?:listed|reviewed|read|inspected|checked|included) (?:all|every) (?:\d+ )?files?|"
+    r"all (?:\d+ )?files (?:were |have been )?(?:listed|reviewed|read|included|checked)|"
+    r"(?:full|complete|exhaustive) (?:file (?:list|inventory)|list of files)|"
+    r"(?:tüm|bütün) (?:\d+ )?dosyalar[ıi]? (?:inceledim|okudum|listeledim|incelendi|listelendi)|"
+    r"(?:tam|eksiksiz) dosya (?:listesi|envanteri))\b",
+    re.IGNORECASE,
+)
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s*")
 _INLINE_PATH_RE = re.compile(r"`[^`]+`|[^\s,`]+(?:/[^\s,`]+|\.\w+)")
 
@@ -124,6 +187,15 @@ class ResultValidationReport:
     expected_paths: tuple[str, ...] = ()
     observed_paths: tuple[str, ...] = ()
     missing_paths: tuple[str, ...] = ()
+
+    @property
+    def answered(self) -> bool:
+        return self.category != "empty"
+
+    @property
+    def verified(self) -> bool:
+        """A usable answer alone does not establish that its contents are correct."""
+        return self.passed and bool(self.checks) and all(item["passed"] is True for item in self.checks)
 
 
 def eligible_relative_paths(project_dir: Path) -> tuple[str, ...]:
@@ -175,6 +247,8 @@ def is_empty_answer(output: str) -> bool:
     stripped = output.strip()
     if not stripped or stripped in {"[]", "{}", "null", '""', "''"}:
         return True
+    if re.fullmatch(r'```(?:json|text)?\s*(?:(?:\[\s*\]|\{\s*\}|null|"")\s*)?```', stripped, re.I):
+        return True
     return not any(ch.isalnum() for ch in stripped)
 
 
@@ -183,8 +257,6 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     if not isinstance(output, str):
         return False
     suffix = OUTPUT_TRUNCATION_MARKER.strip()
-    if suffix in output:
-        return True
     if joined and (record := joined.lstrip()).startswith(answer := output.strip()):
         rest = record.removeprefix(answer)
         stored = _STORED_CUT_RE.search(rest)
@@ -197,7 +269,16 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     marker = _STORED_CUT_RE.search(output)
     if marker is not None and marker.start() <= MAX_PERSISTED_TEXT_CHARS:
         return True
-    if _EXPLICIT_TRUNCATION_RE.search(output) and not _TRUNCATION_DEFINITION_RE.fullmatch(output.strip()):
+
+    def citation(match: re.Match[str]) -> str:
+        before = output[max(0, match.start() - 100):match.start()]
+        after = output[match.end():match.end() + 100]
+        if _CITATION_BEFORE.search(before) or _CITATION_AFTER.match(after):
+            return ""
+        return match[0]
+
+    visible = output if _OMISSION.search(output) else _QUOTED_MARKER.sub(citation, output)
+    if suffix in visible or _EXPLICIT_TRUNCATION_RE.search(visible):
         return True
     if len(re.findall(r"(?m)^```", output)) % 2 == 1:
         return True
@@ -231,23 +312,41 @@ def _normalize_candidate_path(raw: str) -> str | None:
         token = token[len("/project/"):]
     elif token.startswith("project/"):
         token = token[len("project/"):]
-    if token.startswith("/"):
-        token = token.lstrip("/")
-    if not token or token in {".", ".."} or "/../" in f"/{token}/":
+    if not token or token.startswith("/") or token in {".", ".."} or "/../" in f"/{token}/":
         return None
     return token
 
 
+@dataclass
+class _Inventory:
+    paths: list[str] = field(default_factory=list)
+    counts: list[int] = field(default_factory=list)
+    valid: bool = True
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate inventory key")
+    return result
+
+
 def extract_reported_paths(output: str) -> set[str]:
     """Extract normalized relative file path candidates from plain text, Markdown, or JSON output."""
+    return set(_reported_inventory(output).paths)
+
+
+def _reported_inventory(output: str) -> _Inventory:
     if not isinstance(output, str) or not output.strip():
-        return set()
-    found: set[str] = set()
+        return _Inventory(valid=False)
+    inventory = _Inventory()
 
     def add(raw: str) -> None:
         normalized = _normalize_candidate_path(raw)
         if normalized:
-            found.add(normalized)
+            inventory.paths.append(normalized)
+        else:
+            inventory.valid = False
 
     # Support JSON arrays or objects listing file paths.
     stripped = output.strip()
@@ -255,16 +354,24 @@ def extract_reported_paths(output: str) -> set[str]:
     json_candidate = fence.group(1).strip() if fence else stripped
     if json_candidate.startswith(("[", "{")):
         try:
-            parsed = json.loads(json_candidate)
+            parsed = json.loads(json_candidate, object_pairs_hook=_unique_keys)
         except (ValueError, RecursionError):
             parsed = None
         if isinstance(parsed, (list, dict)):
             if isinstance(parsed, dict):
+                for count_key in ("count", "file_count", "total"):
+                    if count_key in parsed:
+                        count = parsed.pop(count_key)
+                        if type(count) is not int or count < 0:
+                            return _Inventory(valid=False)
+                        inventory.counts.append(count)
+                if not parsed and inventory.counts:
+                    return inventory
                 if len(parsed) != 1:
-                    return set()
+                    return _Inventory(valid=False)
                 key, items = next(iter(parsed.items()))
                 if key not in ("files", "paths", "relative_paths", "inventory") or not isinstance(items, list):
-                    return set()
+                    return _Inventory(valid=False)
             else:
                 items = parsed
             for item in items:
@@ -273,25 +380,38 @@ def extract_reported_paths(output: str) -> set[str]:
                 elif isinstance(item, dict):
                     keys = item.keys() & {"path", "file", "relative_path"}
                     if len(keys) != 1 or item.keys() - keys - {"size", "size_bytes"}:
-                        return set()
+                        return _Inventory(valid=False)
                     if any(type(item[k]) is not int or item[k] < 0 for k in item.keys() - keys):
-                        return set()
+                        return _Inventory(valid=False)
                     path = item[next(iter(keys))]
                     if not isinstance(path, str):
-                        return set()
+                        return _Inventory(valid=False)
                     add(path)
                 else:
-                    return set()
-            return found
-        return set()
+                    return _Inventory(valid=False)
+            return inventory
+        return _Inventory(valid=False)
 
     # Only a positive inventory section can supply entries. An ambiguous
     # heading cannot silently turn an exclusions list into evidence.
-    for line in output.splitlines():
+    lines = output.splitlines()
+    for line in lines:
         heading = line.strip().strip("#*: ").casefold()
+        label = heading.rstrip(".: ")
+        if _NO_FILES.fullmatch(label):
+            inventory.counts.append(0)
+            continue
+        if (count := _COUNT_LINE.fullmatch(label)) and (not label.isdecimal() or len(lines) == 1):
+            inventory.counts.append(int(count[1]))
+            continue
+        if _COVERAGE.fullmatch(label):
+            if number := re.search(r"\b[0-9]{1,12}\b", label):
+                inventory.counts.append(int(number[0]))
+            continue
         if heading in {"included files", "files", "inventory", "file inventory", "dosyalar", "dosya listesi"}:
             continue
         if line.lstrip().startswith(("#", "**")) or line.rstrip().endswith(":"):
+            inventory.valid = False
             break
         body, bullet = _BULLET_PREFIX_RE.subn("", line)
         cleaned = body.strip()
@@ -315,8 +435,10 @@ def extract_reported_paths(output: str) -> set[str]:
         )
         if "`" not in head or (bullet and re.fullmatch(r"`[^`]+`", head)):
             add(head)
+        else:
+            inventory.valid = False
 
-    return found
+    return inventory
 
 
 def validate_work_result(
@@ -326,9 +448,10 @@ def validate_work_result(
     project_dir: Path | None = None,
     joined: str | None = None,
     has_folder: bool = False,
+    tool_denied: bool = False,
+    output_truncated: bool = False,
 ) -> ResultValidationReport:
     """Validate a workflow result deterministically without running commands or comparing patches."""
-    del has_folder  # Reserved for caller clarity; project_dir drives inventory checks.
     if is_empty_answer(output):
         reason = "The agent returned an empty answer."
         return ResultValidationReport(
@@ -337,8 +460,18 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
+    request_text = request_text if isinstance(request_text, str) else ""
+    filtered = _EN_FILTER_QUALIFIER_RE.search(request_text) or _TR_FILTER_QUALIFIER_RE.search(request_text)
+    count_requested = not filtered and bool(_COUNT_REQUEST.search(request_text))
     exhaustive = is_exhaustive_file_inventory_request(request_text)
-    if is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
+    if count_requested and not re.search(r"\b(?:list|enumerate|inventory|paths?|listele\w*|envanter\w*|yolları)\b",
+                                         request_text, re.I):
+        exhaustive = False
+    if not filtered:
+        exhaustive |= any(_COVERAGE.match(line.strip("#*: .")) for line in output.splitlines())
+        if not exhaustive and project_dir is not None and re.search(r"\b(?:files?|dosya)\b", output, re.I):
+            count_requested |= bool(_COUNT_LINE.fullmatch(output.strip("#*: .\n\t")))
+    if output_truncated or is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
         reason = "The agent returned a truncated answer."
         return ResultValidationReport(
             passed=False,
@@ -346,7 +479,7 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
-    if is_denial_answer(output):
+    if tool_denied or is_denial_answer(output):
         reason = "The agent refused or claimed it could not inspect the requested material."
         return ResultValidationReport(
             passed=False,
@@ -354,27 +487,41 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
-    if exhaustive:
+    if exhaustive or count_requested or (has_folder and project_dir is None):
         try:
             expected = eligible_relative_paths(Path(project_dir)) if project_dir is not None else None
         except (OSError, ValueError):
             expected = None
         if expected is None:
-            reason = "Cannot verify exhaustive file inventory without a readable, complete project snapshot."
+            reason = "Cannot verify the result without a readable, complete project snapshot."
             return ResultValidationReport(
                 passed=False,
                 category="incomplete_inventory",
                 reason=reason,
                 checks=({"label": "Eksiksiz dosya envanteri", "passed": False, "detail": reason},),
             )
-        observed = extract_reported_paths(output)
+        inventory = _reported_inventory(output)
+        observed = set(inventory.paths)
+        if not exhaustive:
+            passed = (inventory.valid and bool(inventory.counts) and set(inventory.counts) == {len(expected)}
+                      and (not observed or (observed == set(expected) and len(inventory.paths) == len(expected))))
+            detail = (f"Verified the count of {len(expected)} eligible files." if passed else
+                      f"The answer must report the exact count of {len(expected)} eligible files.")
+            return ResultValidationReport(
+                passed, "ok" if passed else "incorrect_count", None if passed else detail,
+                ({"label": "File count", "passed": passed, "detail": detail},),
+                expected_paths=expected, observed_paths=tuple(sorted(observed)),
+            )
         missing = tuple(path for path in expected if path not in observed)
         matched_count = len(expected) - len(missing)
-        if missing or (expected and observed.difference(expected)):
+        wrong_count = any(value != len(expected) for value in inventory.counts)
+        if (missing or not inventory.valid or observed.difference(expected) or wrong_count
+                or len(inventory.paths) != len(expected) or (count_requested and not inventory.counts)
+                or (not expected and not inventory.counts and not output.strip().startswith(("{", "[")))):
             preview = ", ".join(missing[:5])
             extra = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
             if not missing:
-                preview = "none; unexpected entries or ambiguous prose"
+                preview = "none; incorrect count, duplicate or unexpected entries, or ambiguous prose"
             reason = (
                 f"Exhaustive file inventory incomplete: {matched_count}/{len(expected)} "
                 f"eligible relative paths reported (missing: {preview}{extra})."

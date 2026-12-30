@@ -17,6 +17,12 @@ from oksoko.security import (
 )
 
 MAX_SOURCE_BYTES = 64 * 1024
+MAX_SOURCE_FILES = 24
+SOURCE_OPTIONS = (
+    "Choose smaller tracked text files or split the review into separate councils.",
+    "Select reviewers that can provide full source-read receipts.",
+    "For an ordinary review without verified source coverage, start a new council without the Source files line.",
+)
 SOURCE_PROMPT_VERSION = 2
 # Version 2 proves the text that the model was shown. Older receipts have no version and prove only
 # the output of the reading command.
@@ -47,8 +53,12 @@ def source_paths(brief):
     line, end = lines[0]
     body = _SOURCE_LINE.fullmatch(line[end:])
     paths = tuple(p.strip(" \t") for p in body[1].split(",")) if body else ()
-    if len(lines) != 1 or not paths or len(paths) > 24 or len(paths) != len(set(paths)) or not all(map(_safe_relative, paths)):
-        raise ValueError("Source files must list distinct, non-sensitive project-relative paths.")
+    if len(paths) > MAX_SOURCE_FILES:
+        raise ValueError(f"K01 Source files limit is {MAX_SOURCE_FILES} files, {len(paths)} requested. "
+                         + " ".join(SOURCE_OPTIONS))
+    if len(lines) != 1 or not paths or len(paths) != len(set(paths)) or not all(map(_safe_relative, paths)):
+        raise ValueError(f"Source files must list 1 to {MAX_SOURCE_FILES} distinct, non-sensitive "
+                         "project-relative paths on one line.")
     # Saved review metadata uses paths as keys, where structured redaction also applies.
     metadata = dict.fromkeys(paths, "unverified")
     if redact_data(metadata) != metadata:
@@ -83,17 +93,37 @@ def source_contract(version):
     )
 
 
-def pinned_sources(root, commit, paths, excludes, readers=()):
+def source_preflight(paths, readers):
+    """Describe the declared K01 contract without probing any provider."""
+    limits = {name: min(MAX_SOURCE_BYTES, getattr(reader, "source_receipt_max_bytes", None) or MAX_SOURCE_BYTES)
+              for name, reader in readers.items()}
+    return {
+        "contract": "K01", "declared_files": len(paths), "max_files": MAX_SOURCE_FILES,
+        "max_source_bytes": MAX_SOURCE_BYTES, "reader_limits_bytes": limits,
+        "effective_limit_bytes": min(limits.values(), default=MAX_SOURCE_BYTES),
+        "missing_paths": [], "size_issues": [], "unavailable_reviewers": [], "options": list(SOURCE_OPTIONS),
+    }
+
+
+def pinned_sources(root, commit, paths, excludes, readers=(), *, preflight=None):
     """Read bounded, regular Git blobs, without relying on the mutable checkout.
 
     ``readers`` are the adapters whose reviewers must still read every source. A source that one of
     them can never show byte for byte stops the review before a provider is called. What a checkout does to the
     bytes is a separate question, which only a checkout can answer.
     """
+    if len(paths) > MAX_SOURCE_FILES:
+        raise ValueError(f"K01 Source files limit is {MAX_SOURCE_FILES} files. " + " ".join(SOURCE_OPTIONS))
+    if not all(map(_safe_relative, paths)) or len(set(paths)) != len(paths):
+        raise ValueError("Source files must list distinct, non-sensitive project-relative paths.")
     normalized_text = any(getattr(reader, "source_reads_normalize_text", False) for reader in readers)
     max_bytes = min((limit for reader in readers if (limit := getattr(reader, "source_receipt_max_bytes", None))),
                     default=None)
     sources = {}
+    missing, size_issues = [], []
+    limit = min(MAX_SOURCE_BYTES, max_bytes or MAX_SOURCE_BYTES)
+    if preflight is not None:
+        preflight.update(missing_paths=missing, size_issues=size_issues)
     for path in paths:
         parts = path.split("/")
         if any(is_sensitive_path("/".join(parts[:i]), excludes) for i in range(1, len(parts) + 1)):
@@ -104,14 +134,15 @@ def pinned_sources(root, commit, paths, excludes, readers=()):
         fields = mode.split()
         if (entry.returncode or record != path.encode() + b"\0" or len(fields) != 3
                 or fields[0] not in (b"100644", b"100755") or fields[1] != b"blob"):
-            raise ValueError("A required source is not a regular tracked file at the pinned commit.")
+            missing.append(path)
+            continue
         oid = fields[2].decode("ascii")
         size = _run_git(["--no-replace-objects", "cat-file", "-s", oid], root)
-        if size.returncode or not size.stdout.strip().isdigit() or not 0 < int(size.stdout) <= MAX_SOURCE_BYTES:
-            raise ValueError("A required source exceeds the bounded source-read contract or is empty.")
-        if max_bytes is not None and int(size.stdout) > max_bytes:
-            raise ValueError(f"A required source is larger than a selected reviewer can read completely "
-                             f"({max_bytes} bytes). Choose smaller sources or other reviewers.")
+        if size.returncode or not size.stdout.strip().isdigit():
+            raise GitError("The pinned source size could not be verified.")
+        if not 0 < int(size.stdout) <= limit:
+            size_issues.append({"path": path, "bytes": int(size.stdout), "limit_bytes": limit})
+            continue
         blob = _run_git(["--no-replace-objects", "cat-file", "blob", oid], root, text=False)
         if blob.returncode or len(blob.stdout) != int(size.stdout):
             raise GitError("The pinned source could not be verified.")
@@ -130,6 +161,14 @@ def pinned_sources(root, commit, paths, excludes, readers=()):
             raise ValueError("A selected reviewer cannot read a required source byte for byte: use UTF-8 text "
                              "with LF line endings and no byte order mark, or choose other reviewers.")
         sources[path] = sha256(blob.stdout).hexdigest()
+    if missing or size_issues:
+        issues = []
+        if missing:
+            issues.append("Missing or not a regular tracked file at the pinned commit: " + ", ".join(missing))
+        for issue in size_issues:
+            issues.append(f"{issue['path']} ({issue['bytes']} bytes) is outside the bounded required source "
+                          f"range of 1 to {issue['limit_bytes']} bytes")
+        raise ValueError("K01: " + ". ".join(issues) + ". " + " ".join(SOURCE_OPTIONS))
     return sources
 
 

@@ -37,6 +37,7 @@ from oksoko.billing import BillingEvidence
 from oksoko.models import Availability, CapabilitySupport, ErrorKind, PermissionScope, QuotaModelType, QuotaSnapshot
 from oksoko.opencode_models import is_free_model, rank_free_models
 from oksoko.platform import configured_xdg_path, get_platform
+from oksoko.proof import MAX_CHECK_COMMANDS, recorded_command
 from oksoko.runner import JsonTerminalOutput, ProcessResult, ProcessRunner, build_sanitized_env
 from oksoko.security import redact_secrets, validate_option_operand
 
@@ -128,6 +129,16 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 return False, None
         return self._read_events((event,))
 
+    @staticmethod
+    def _shell_check(part, state, session_id):
+        inputs, details = state.get("input"), state.get("metadata")
+        if (not session_id or session_id != part.get("sessionID", session_id)
+                or part.get("tool") != "bash" or state.get("status") != "completed"
+                or not isinstance(inputs, dict) or not isinstance(details, dict)
+                or details.get("truncated") is True):
+            return None
+        return recorded_command(inputs.get("command"), details.get("exit"), state.get("output"))
+
     def _read_events(self, events: Iterable[dict[str, Any]]) -> tuple[bool, str | None]:
         text_parts: list[str] = []
         final_text = None
@@ -138,12 +149,17 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
         terminal_error = None
         structured_model_failure = False
         metadata: dict[str, Any] = {}
+        checks = []
+        mixed_sessions = False
         for event in events:
             kind = event.get("type")
             part = event.get("part")
             candidate = event.get("sessionID") or event.get("session_id")
             if isinstance(candidate, str) and _SESSION_PATTERN.fullmatch(candidate):
+                mixed_sessions |= session_id is not None and candidate != session_id
                 session_id = candidate if redact_secrets(candidate) == candidate else None
+            if candidate is not None and candidate != session_id:
+                mixed_sessions = True
             subtype = event.get("subtype", "success")
             if (kind == "error" or event.get("is_error") is True
                     or (isinstance(subtype, str) and (subtype == "error" or subtype.startswith("error_")))):
@@ -181,6 +197,13 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                 final_text = None
                 step_text_start = len(text_parts)
             elif kind == "tool_use" or (isinstance(part, dict) and part.get("type") == "tool"):
+                if kind == "tool_use" and isinstance(part, dict) and part.get("type") == "tool":
+                    state = part.get("state")
+                    if isinstance(state, dict):
+                        if state.get("status") in ("denied", "rejected"):
+                            metadata["tool_denied"] = True
+                        if len(checks) <= MAX_CHECK_COMMANDS and (check := self._shell_check(part, state, candidate)):
+                            checks.append(check)
                 work_started = True
                 completed = False
                 final_text = None
@@ -206,6 +229,8 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
             return False, terminal_error
         if not completed or final_text is None:
             return False, None
+        if 0 < len(checks) <= MAX_CHECK_COMMANDS and not mixed_sessions:
+            metadata["check_commands"] = checks
         self._output = JsonTerminalOutput(redact_secrets(final_text), session_id, metadata)
         return True, None
 
@@ -873,7 +898,8 @@ class OpenCodeAdapter(BaseAdapter):
         return replace(
             result,
             output_text=redact_secrets(result.output_text),
-            raw_metadata={key: value for key, value in result.raw_metadata.items() if key == "usage_tokens"},
+            raw_metadata={key: value for key, value in result.raw_metadata.items()
+                          if key in ("usage_tokens", "check_commands", "tool_denied")},
         )
 
     def execute(

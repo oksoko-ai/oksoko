@@ -111,13 +111,22 @@ class AcceptanceReport:
     workspace_name: str
     bound_to: str | None = None  # e.g. a deliverable/manifest sha256
     schema: str = REPORT_SCHEMA
+    task_id: str | None = None
+    attempt_id: str | None = None
 
     def content(self) -> dict[str, Any]:
         """Deterministic content covered by the digest (no timestamps or durations)."""
         return {
             "schema": self.schema, "passed": self.passed, "bound_to": self.bound_to,
+            **self._identity(),
             "results": [r.deterministic() for r in self.results],
         }
+
+    def _identity(self) -> dict[str, str | None]:
+        # Preserve the digest of standalone reports created before task binding.
+        if self.task_id is None and self.attempt_id is None:
+            return {}
+        return {"task_id": self.task_id, "attempt_id": self.attempt_id}
 
     def digest(self) -> str:
         raw = json.dumps(self.content(), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -127,6 +136,7 @@ class AcceptanceReport:
         return {
             "schema": self.schema, "passed": self.passed, "created_at": self.created_at,
             "workspace_name": self.workspace_name, "bound_to": self.bound_to,
+            **self._identity(),
             "results": [r.to_dict() for r in self.results], "digest": self.digest(),
         }
 
@@ -346,6 +356,8 @@ def run_acceptance_criteria(
     max_output_bytes: int = MAX_OUTPUT_BYTES,
     env: Mapping[str, str] | None = None,
     bound_to: str | None = None,
+    task_id: str | None = None,
+    attempt_id: str | None = None,
     deadline: float | None = None,
     canceled: Callable[[], bool] | None = None,
 ) -> AcceptanceReport:
@@ -355,10 +367,15 @@ def run_acceptance_criteria(
     missing workspace, bad limits). Per-criterion problems yield ``rejected`` results and no
     command is executed. ``bound_to`` (for example a deliverable manifest SHA-256) is part of
     the report digest so the report cannot be reattached to a different deliverable.
+    For a managed delivery, both task and attempt IDs also participate in the digest.
     An optional absolute monotonic deadline and cancellation callback bound a suite.
     """
     if isinstance(criteria, (str, bytes, Mapping)) or not isinstance(criteria, Sequence):
         raise AcceptanceError("criteria must be a list")
+    if task_id is not None or attempt_id is not None:
+        if (not all(isinstance(value, str) and value.strip() for value in (task_id, attempt_id))
+                or not isinstance(bound_to, str) or not re.fullmatch(r"[0-9a-f]{64}", bound_to)):
+            raise AcceptanceError("Task checks require a task, an attempt and a manifest digest")
     if not 1 <= max_criteria <= 1000 or len(criteria) > max_criteria:
         raise AcceptanceError(f"at most {max_criteria} criteria are allowed")
     if not (0 < default_timeout_s <= max_timeout_s) or max_output_bytes < 1:
@@ -401,8 +418,13 @@ def run_acceptance_criteria(
 
     created = utc_now_iso()
     name = root.name
+
+    def report(results: tuple[CriterionResult, ...]) -> AcceptanceReport:
+        return AcceptanceReport(bool(results) and all(r.passed for r in results), results, created, name,
+                                bound_to, task_id=task_id, attempt_id=attempt_id)
+
     if not prepared:
-        return AcceptanceReport(False, (), created, name, bound_to)
+        return report(())
 
     if any(problem for _, problem, _, _ in prepared):
         results: list[CriterionResult] = []
@@ -413,7 +435,7 @@ def run_acceptance_criteria(
                 str(cid)[:200], REJECTED if problem else SKIPPED, argv, None, "", "", False, False, 0,
                 problem or "not executed because another criterion was rejected",
             ))
-        return AcceptanceReport(False, tuple(results), created, name, bound_to)
+        return report(tuple(results))
 
     child_env = _child_env(env)
     run = [
@@ -421,7 +443,7 @@ def run_acceptance_criteria(
                  deadline=deadline, canceled=canceled)
         for crit, _, cwd, timeout in prepared
     ]
-    return AcceptanceReport(all(r.passed for r in run), tuple(run), created, name, bound_to)
+    return report(tuple(run))
 
 
 __all__ = [
