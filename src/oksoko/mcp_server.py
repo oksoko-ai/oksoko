@@ -483,10 +483,14 @@ class _PendingRequest:
     memory: MemoryRead = field(default_factory=MemoryRead)
 
     def verify_response(self) -> None:
-        for check in self.response_checks:
-            check()
+        def authorize() -> None:
+            for check in self.response_checks:
+                check()
+
         if self.memory.verify:
-            self.memory.verify()
+            self.memory.verify(authorize)
+        else:
+            authorize()
 
 
 def _cancellation_target(msg: Any) -> str | int | None:

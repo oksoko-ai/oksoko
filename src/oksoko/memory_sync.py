@@ -7,9 +7,11 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable, Iterable
+from contextlib import closing, nullcontext
 from dataclasses import asdict, dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
@@ -179,11 +181,26 @@ def _sources(entries: list[dict], sections: dict, notes: str) -> list[dict]:
     return sources
 
 
+def _file_stamp(path: Path) -> tuple[int, ...] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _data_version(db: sqlite3.Connection | None) -> int | None:
+    if db is None:
+        return None
+    # Exhaust the statement so the next sample sees commits even in WAL mode.
+    return db.execute("PRAGMA data_version").fetchall()[0][0]
+
+
 @dataclass
 class MemoryRead:
     """Only validation and cursor publication survive response construction."""
 
-    verify: Callable[[], None] | None = None
+    verify: Callable[[Callable[[], None]], None] | None = None
     commit: Callable[[], None] | None = None
 
 
@@ -210,7 +227,7 @@ class MemorySync:
 
     @staticmethod
     def _snapshot(engine: OksokoEngine, project_id: str, mode: str, allow_entries: bool,
-                  include_stale: bool) -> tuple[CheckpointRecord | None, list[dict], bool]:
+                  include_stale: bool) -> tuple[CheckpointRecord | None, list[dict], bool, bool]:
         checkpoint = engine.store.get_latest_checkpoint(project_id)
         entries, incomplete = [], False
         linked = checkpoint and any(item.startswith(REFERENCE_PREFIX) for item in checkpoint.decisions)
@@ -220,7 +237,7 @@ class MemorySync:
             decisions = (engine._private_memory.resolve_decisions(project_id, checkpoint.decisions)
                          if mode == "full" and allow_entries else live_decisions(checkpoint.decisions, entries))
             checkpoint = replace(checkpoint, decisions=decisions)
-        return checkpoint, entries, incomplete
+        return checkpoint, entries, incomplete, allow_entries and (mode != "full" or bool(linked))
 
     def read(self, engine: OksokoEngine, project: ProjectRecord, args: dict, *,
              connection: tuple, allow_entries: bool, pending: MemoryRead) -> dict:
@@ -232,7 +249,9 @@ class MemorySync:
         include_stale = args.get("include_stale", False)
 
         def snapshot():
-            checkpoint, entries, incomplete = self._snapshot(engine, project_id, mode, allow_entries, include_stale)
+            checkpoint, entries, incomplete, uses_private = self._snapshot(
+                engine, project_id, mode, allow_entries, include_stale,
+            )
             notes = ""
             if project.workspace_type == WorkspaceType.DEVELOPMENT:
                 if mode == "full":
@@ -243,19 +262,47 @@ class MemorySync:
                     notes = without_managed_blocks(raw)
                     if not notes.strip():
                         notes = ""
-            return checkpoint, entries, incomplete, notes
+            return checkpoint, entries, incomplete, notes, uses_private
 
-        def fingerprint(checkpoint, entries, incomplete, notes):
-            return self._digest(json.dumps([asdict(checkpoint) if checkpoint else None, entries, incomplete],
-                                           sort_keys=True)), self._digest(notes)
+        def fingerprint(checkpoint, entries, incomplete, notes, uses_private):
+            data = [asdict(checkpoint) if checkpoint else None, entries, incomplete, uses_private]
+            return self._digest(json.dumps(data, sort_keys=True)), self._digest(notes)
 
         # Render from the same bounded view we fingerprint. Only digests survive the read.
-        checkpoint, entries, incomplete, notes = snapshot()
-        expected = fingerprint(checkpoint, entries, incomplete, notes)
+        checkpoint, entries, incomplete, notes, watch_entries = snapshot()
+        expected = fingerprint(checkpoint, entries, incomplete, notes, watch_entries)
 
-        def verify() -> None:
-            if fingerprint(*snapshot()) != expected:
-                raise SecurityError("Project memory changed during read")
+        state_path = engine.store.db_path
+        paths = [state_path]
+        # Immutable state readers cannot observe a newly created WAL through
+        # data_version. Windows may use immutable reads on checkpointed state.
+        wal = state_path.with_name(state_path.name + "-wal")
+        if engine.store._immutable or (os.name == "nt" and engine.store._read_only):
+            paths.append(wal)
+        if watch_entries:
+            paths.append(engine._private_memory.path)
+        if project.workspace_type == WorkspaceType.DEVELOPMENT:
+            paths.append(root / "devam.md")
+
+        def verify(authorize: Callable[[], None]) -> None:
+            # Pin connections, never transactions or writer locks, across notes I/O.
+            # data_version is comparable only on the same live connection. File
+            # stamps also cover replacement and creation of an absent memory DB.
+            stamps = {path: _file_stamp(path) for path in paths}
+            if stamps[state_path] is None or (engine.store._immutable and stamps[wal] is not None):
+                raise SecurityError("Cannot verify live project state")
+            watcher = engine._private_memory.watch_changes() if watch_entries else nullcontext()
+            with closing(engine.store._connect(busy_timeout_ms=250)) as state, watcher as private:
+                versions = _data_version(state), _data_version(private)
+                if fingerprint(*snapshot()) != expected:
+                    raise SecurityError("Project memory changed during read")
+                # Linearize at the final admission and connection scope check.
+                # Both version intervals must span that point. Later commits
+                # can follow this read, including while the output pipe blocks.
+                authorize()
+                if (versions != (_data_version(state), _data_version(private))
+                        or any(_file_stamp(path) != stamp for path, stamp in stamps.items())):
+                    raise SecurityError("Project memory changed during read")
 
         pending.verify = verify
         if mode == "full":

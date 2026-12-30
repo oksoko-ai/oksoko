@@ -9,6 +9,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
@@ -422,6 +423,122 @@ class MemorySyncTests(unittest.TestCase):
         self.assertTrue(denied["result"]["isError"])
         self.assertTrue(removed["result"]["isError"])
         self.assertEqual(json.loads(retry["result"]["content"][0]["text"])["mode"], "delta")
+
+    def test_read_only_multi_project_watches_absent_memory_without_creating_it(self):
+        reader = OksokoEngine(paths=self.engine.paths, read_only=True, registry=self.engine.registry,
+                              config=self.engine.config)
+        server = self.client(reader, multi_project=True)
+        baseline = self.call(server, mode="summary")
+        self.assertFalse(reader._private_memory.path.exists())
+        read = reader.memory.read_notes
+        created = []
+
+        def create_during_read(root):
+            notes = read(root)
+            if not created:
+                self.save("pin:new", "newly committed")
+                created.append(True)
+            return notes
+
+        # Arm only once the direct response has been rendered.
+        def serialize(data):
+            self.enterContext(patch.object(reader.memory, "read_notes", side_effect=create_during_read))
+            return redact_data(data)
+
+        with patch("oksoko.mcp_server.redact_data", side_effect=serialize):
+            denied = self.call(server, mode="summary", denied=True)
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertTrue(created)
+        self.assertIn("newly committed", str(self.delta(baseline, server)))
+
+    def test_final_notes_read_cannot_publish_deleted_memory_or_lost_lease(self):
+        for stdio in (False, True):
+            for change in ("delete", "release"):
+                with self.subTest(stdio=stdio, change=change):
+                    server = self.client(read_only=False)
+                    session = self.register(server, "first")
+                    baseline = self.call(server, mode="summary")
+                    sync = server._memory_sync
+                    previous = sync._projects
+                    key = f"pin:{stdio}-{change}"
+                    self.save(key, "private pending text")
+                    args = dict(mode="delta", cursor=baseline["cursor"], context_retained=True,
+                                project_path=str(self.path))
+                    wire = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                       "params": {"name": "oksoko_read_memory", "arguments": args}})
+                    encode = json.dumps
+                    read = self.engine.memory.read_notes
+                    armed = False
+                    changed = []
+
+                    def serialize(data, **kwargs):
+                        nonlocal armed
+                        encoded = encode(data, **kwargs)
+                        if "private pending text" in encoded and isinstance(data, dict):
+                            if (stdio and "jsonrpc" in data) or (not stdio and kwargs.get("indent") == 2):
+                                armed = True
+                        return encoded
+
+                    def during_notes(root):
+                        notes = read(root)
+                        if armed and not changed:
+                            if change == "release":
+                                self.engine.store.release_session(session["session_id"])
+                            else:
+                                self.delete(key)
+                            changed.append(change)
+                        return notes
+
+                    with patch("oksoko.mcp_server.json.dumps", side_effect=serialize), patch.object(
+                        self.engine.memory, "read_notes", side_effect=during_notes
+                    ):
+                        if stdio:
+                            out = io.BytesIO()
+                            server.serve_stdio(io.BytesIO((wire + "\n").encode()), out)
+                            denied = json.loads(out.getvalue())
+                        else:
+                            denied = self.call(server, denied=True, **args)
+                    self.assertEqual(changed, [change])
+                    self.assertTrue(denied["result"]["isError"])
+                    self.assertNotIn("private pending text", str(denied))
+                    self.assertIs(sync._projects, previous)
+                    if change == "release":
+                        self.delete(key)
+                    elif not stdio:
+                        self.assertEqual(self.delta(baseline, server)["mode"], "unchanged")
+                        self.call(server, name="oksoko_close_session", **session)
+
+    def test_concurrent_wal_commit_during_final_admission_invalidates_snapshot(self):
+        self.save("pin:pending", "private pending text")
+        server = self.client(multi_project=True)
+        verify = self.engine.store.verify_admission
+        encode = json.dumps
+        armed = False
+        committed = []
+
+        def serialize(data, **kwargs):
+            nonlocal armed
+            encoded = encode(data, **kwargs)
+            if kwargs.get("indent") == 2 and "private pending text" in encoded:
+                armed = True
+            return encoded
+
+        def admission(*args, **kwargs):
+            project = verify(*args, **kwargs)
+            if armed and not committed:
+                pool.submit(self.delete, "pin:pending").result(timeout=5)
+                committed.append(True)
+            return project
+
+        # Keep WAL open so a main-file timestamp check alone cannot see the deletion.
+        with self.engine._private_memory._database(), ThreadPoolExecutor(max_workers=1) as pool, patch(
+            "oksoko.mcp_server.json.dumps", side_effect=serialize
+        ), patch.object(self.engine.store, "verify_admission", side_effect=admission):
+            denied = self.call(server, mode="summary", denied=True)
+        self.assertEqual(committed, [True])
+        self.assertIn("UNAUTHORIZED", str(denied))
+        self.assertNotIn("private pending text", str(denied))
+        self.assertFalse(server._memory_sync._projects)
 
     def test_lease_released_during_outer_frame_encoding_withholds_memory(self):
         self.save("pin:private", "private wire marker")

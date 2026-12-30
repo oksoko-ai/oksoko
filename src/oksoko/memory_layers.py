@@ -549,7 +549,12 @@ class PrivateMemoryStore:
             with process_lock:
                 yield from self._database_connection(write=write)
 
-    def _database_connection(self, *, write: bool) -> Iterator[sqlite3.Connection | None]:
+    @contextmanager
+    def watch_changes(self) -> Iterator[sqlite3.Connection | None]:
+        """Pin a read-only connection without pinning a transaction snapshot."""
+        yield from self._database_connection(write=False, watch=True)
+
+    def _database_connection(self, *, write: bool, watch: bool = False) -> Iterator[sqlite3.Connection | None]:
         platform = get_platform()
         flags = os.O_CREAT | os.O_RDWR if write else os.O_RDONLY
         try:
@@ -577,6 +582,10 @@ class PrivateMemoryStore:
         mode = "rw" if write else "ro"
         with closing(sqlite3.connect(f"{self.path.as_uri()}?mode={mode}", uri=True)) as db:
             db.row_factory = sqlite3.Row
+            if watch:
+                db.execute("PRAGMA busy_timeout = 250")
+                yield db
+                return
             if write:
                 db.execute("PRAGMA journal_mode = WAL")
                 db.execute("PRAGMA secure_delete = ON")
