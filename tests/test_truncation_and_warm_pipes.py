@@ -15,6 +15,25 @@ class TruncationTests(unittest.TestCase):
             answer = f"The marker {quote}[truncated]{quote} indicates missing text."
             with self.subTest(answer=answer):
                 self.assertTrue(validate_work_result("Explain the marker", answer).passed)
+        self.assertFalse(is_truncated_answer('The literal "[truncated]" means that text is missing.'))
+
+    def test_quoted_marker_with_prose_is_not_evidence_of_a_complete_answer(self):
+        definition = "The marker `[truncated]` indicates missing text."
+        for answer in (
+            '"[truncated]" remaining risks were omitted.',
+            "Partial review '[truncated]' continues here.",
+            "The marker `[truncated]` indicates remaining risks were omitted.",
+            "The marker `[truncated]` indicates missing text from this answer.",
+            "The marker `[truncated]' indicates missing text.",
+            "Remaining risks were omitted. " + definition,
+            definition + " Remaining risks were omitted.",
+            definition + '\n"[truncated]" more text',
+            "Partial review" + OUTPUT_TRUNCATION_MARKER + "Next section",
+        ):
+            with self.subTest(answer=answer):
+                report = validate_work_result("List the risks", answer)
+                self.assertFalse(report.passed)
+                self.assertEqual(report.category, "truncated")
 
     def test_ambiguous_or_real_cuts_still_require_review(self):
         explanation = "The marker `[truncated]` indicates missing text."

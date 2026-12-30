@@ -26,10 +26,12 @@ _EXPLICIT_TRUNCATION_RE = re.compile(
     r"|(?:\.{3}|…)\s*(?:etc\.?|and\s+so\s+on|more\s+files?)\s*$",
     re.IGNORECASE,
 )
-# Only a literal followed by more prose on the same line is unambiguous.
-# Keep terminal markers, extended notices and unmatched quotes fail-closed.
-_INLINE_TRUNCATION_LITERAL_RE = re.compile(
-    r"""(?<!\S)([`'"])\[truncated\]\1(?=[,.:;!?]?[ \t]+\w)"""
+# Quotes alone can surround an actual cut. Only exempt a complete, standalone
+# definition so it cannot hide an omission elsewhere in the answer.
+_TRUNCATION_DEFINITION_RE = re.compile(
+    r"""the (?:marker|literal|token) ([`'"])\[truncated\]\1 """
+    r"(?:indicates|means|denotes|signals) (?:missing text|(?:that )?text is missing)\.",
+    re.IGNORECASE,
 )
 _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     r"(?m)^\s*(?:[-*+]|\d+[.)])?\s*(?:\.{3}|…)\s*$"
@@ -181,7 +183,7 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     if not isinstance(output, str):
         return False
     suffix = OUTPUT_TRUNCATION_MARKER.strip()
-    if output.rstrip().endswith(suffix):
+    if suffix in output:
         return True
     if joined and (record := joined.lstrip()).startswith(answer := output.strip()):
         rest = record.removeprefix(answer)
@@ -195,9 +197,8 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     marker = _STORED_CUT_RE.search(output)
     if marker is not None and marker.start() <= MAX_PERSISTED_TEXT_CHARS:
         return True
-    for indicator in _EXPLICIT_TRUNCATION_RE.finditer(output):
-        if not _INLINE_TRUNCATION_LITERAL_RE.match(output, indicator.start() - 1):
-            return True
+    if _EXPLICIT_TRUNCATION_RE.search(output) and not _TRUNCATION_DEFINITION_RE.fullmatch(output.strip()):
+        return True
     if len(re.findall(r"(?m)^```", output)) % 2 == 1:
         return True
     if exhaustive and _EXHAUSTIVE_ELLIPSIS_RE.search(output.rstrip()):

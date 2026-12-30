@@ -8,8 +8,9 @@ import os
 import re
 import secrets
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass, replace
+from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -32,24 +33,53 @@ TTL_SECONDS = 1800
 _FIELDS = ("next_step", "open_issues", "pending_items", "decisions", "summary",
            "failed_attempts", "test_evidence", "completed_items")
 _IMPORTANT = re.compile(
-    r"^[ \t#*>-]*(?:\[ \]|\[?(?:pinned|pin|decision|approved|todo|open|critical|risk|sabit|karar|"
-    r"onaylı|bekleyen|açık|kritik)\b)", re.IGNORECASE | re.MULTILINE,
+    r"^[ \t#*>+-]*(?:(?P<task>\[ \])|\[?(?:"
+    r"(?P<pin>pinned|pin|sabit|sabitlenmiş)|(?P<risk>critical|risk|blocker|kritik|engel)|"
+    r"(?P<approved>approved|onaylı|onaylanan)|(?P<decision>decision|karar)|"
+    r"(?P<open>todo|open|pending|next|bekleyen|açık|yapılacak)"
+    r")\b)[^\r\n]*", re.IGNORECASE | re.MULTILINE,
 )
 
 
 def _excerpt(text: str) -> str:
     if len(text) <= EXCERPT_CHARS:
         return text
-    # Important lines can be near the end of an otherwise routine notes file.
-    lines = {}
+    # Bound each history even when every line is marked. Keep the most recent
+    # approval separate from later decisions that may still be proposals.
+    groups = defaultdict(lambda: deque(maxlen=EXCERPT_CHARS))
     for match in _IMPORTANT.finditer(text):
-        label = match.group().strip(" \t#*>-[").casefold()
-        end = text.find("\n", match.start(), match.start() + 96)
-        lines[label] = text[match.start():end if end >= 0 else match.start() + 96]
-    if not lines:
-        return text[:EXCERPT_CHARS]
-    width = max(1, (EXCERPT_CHARS - len(lines)) // len(lines))
-    return "\n".join(line[:width] for line in lines.values())[:EXCERPT_CHARS]
+        groups[match.lastgroup].append((match.start(), match.group()))
+    if not groups:
+        return text[:EXCERPT_CHARS - 1] + "…"
+
+    # Keep the current approval and decision, and make room for multiple
+    # constraints, risks and open tasks before considering older history.
+    current = []
+    for kind, group in groups.items():
+        current.append(group.pop())
+        if group and kind not in ("approved", "decision"):
+            current.append(group.pop())
+
+    # Fit short lines first so long ones can share all the space left over.
+    # Charge one newline per line, with a credit for the final newline.
+    remaining = EXCERPT_CHARS + 1
+    parts = {}
+    current.sort(key=lambda entry: len(entry[1]))
+    for index, (start, line) in enumerate(current):
+        width = remaining // (len(current) - index) - 1
+        parts[start] = line if len(line) <= width else line[:width - 1] + "…"
+        remaining -= len(parts[start]) + 1
+
+    # Use spare space for earlier lines, newest of each kind first.
+    for batch in zip_longest(*(reversed(group) for group in groups.values())):
+        if not remaining:
+            break
+        for entry in batch:
+            if entry and len(entry[1]) + 1 <= remaining:
+                start, line = entry
+                parts[start] = line
+                remaining -= len(line) + 1
+    return "\n".join(parts[start] for start in sorted(parts))
 
 
 @dataclass(frozen=True)

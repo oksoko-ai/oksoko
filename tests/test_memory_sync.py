@@ -20,7 +20,7 @@ from oksoko.core import OksokoEngine
 from oksoko.mcp_server import OksokoMCPServer
 from oksoko.memory import MemoryConflictError, STATE_END, STATE_START
 from oksoko.memory_projection import MAX_ENTRY_BYTES, REFERENCE_PREFIX
-from oksoko.memory_sync import MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS
+from oksoko.memory_sync import EXCERPT_CHARS, MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS, _excerpt
 from oksoko.models import WorkspaceType
 
 
@@ -307,6 +307,50 @@ class MemorySyncTests(unittest.TestCase):
             self.assertIn(text, str(summary))
         self.assertEqual(self.delta(summary)["mode"], "unchanged")
         self.assertEqual(self.engine.get_memory("workspace", "old", project_path=self.path)["value"], "antique")
+
+    def test_repeated_priorities_fit_exactly_and_truncation_tracks_the_source(self):
+        priorities = "\n".join((
+            "[PIN] Keep the backup", "Risk: Duplicate writes", "[PIN] Preserve audit logs",
+            "Approved decision: Keep the old schema", "Open work: Test restore",
+            "- [ ] Check logs", "[PIN] Verify permissions", "Risk: ",
+        ))
+        priorities = priorities.ljust(EXCERPT_CHARS - 4, "x") + " end"
+        self.notes.write_text("Routine notes\n" + priorities, encoding="utf-8")
+        summary = self.call(mode="summary")
+        item, = summary["items"]
+        self.assertEqual(item["text"], priorities)
+        self.assertTrue(item["truncated"])
+        self.assertTrue(summary["truncated"])
+
+        self.notes.write_text(priorities, encoding="utf-8")
+        delta = self.delta(summary)
+        item, = delta["changed"]
+        self.assertEqual(item["text"], priorities)
+        self.assertFalse(item["truncated"])
+        self.assertFalse(delta["truncated"])
+
+    def test_priority_overflow_retains_approval_and_open_work_in_both_languages(self):
+        for pin, risk, approved, decision, work in (
+            ("[PIN]", "Risk:", "Approved decision:", "Decision:", "Open work:"),
+            ("[SABİT]", "Kritik:", "Onaylı karar:", "Karar:", "Açık iş:"),
+        ):
+            with self.subTest(approved=approved):
+                required = [
+                    f"{pin} first", f"{risk} first", f"{pin} second", f"{risk} second",
+                    f"{approved} Retain the previous schema through the end of next week",
+                    f"{work} Test restore in staging and verify the rollback logs",
+                    "- [ ] Verify alerts",
+                ]
+                notes = "\n".join([
+                    *(f"{approved} previous {i}" for i in range(30)), *required,
+                    *(f"{decision} draft {i} " + "x" * 400 for i in range(30)),
+                ])
+                excerpt = _excerpt(notes)
+                self.assertLessEqual(len(excerpt), EXCERPT_CHARS)
+                for line in required:
+                    self.assertIn(line, excerpt.splitlines())
+                self.assertIn(f"{decision} draft 29 ", excerpt)
+                self.assertTrue(excerpt.endswith("…"))
 
     def test_bilingual_search_exact_ids_filenames_redaction_and_fts_parity(self):
         self.save("ops", "Kimlik doğrulama hatası. Veritabanı yedekleme. See setup.py")
