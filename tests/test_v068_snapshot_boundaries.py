@@ -669,6 +669,30 @@ class SnapshotBoundaryTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(self.general.calls)
 
+    def test_saved_folder_claims_without_a_snapshot_fail_without_replay(self):
+        self.file(self.parent / "notes.txt")
+        folder = self.parent.relative_to(self.folders).as_posix()
+        for index, (prompt, answer) in enumerate((
+            ("List all files", "notes.txt"),
+            ("Count the files", "1"),
+            ("Review the selected files", "1 file"),
+            ("Review the selected files", "I reviewed all files.\nnotes.txt"),
+            ("Review the selected files", "I cannot read the files."),
+        )):
+            with self.subTest(prompt=prompt, answer=answer):
+                job = self.work.submit(None, {
+                    "text": prompt, "mode": "shadow", "request_id": f"saved-{index}", "folder": folder,
+                })
+                self.work.save_stage(job["id"], "watch", {
+                    "director_provider": self.general.name, "task_id": "prior", "output": answer,
+                    "worker_results": [], "complete": True,
+                })
+                result = self.run_job(job)
+                self.assertEqual(result["status"], "failed")
+                self.assertIsNone(result["result"])
+                self.assertFalse(self.general.calls)
+                self.assertFalse(self.restricted.calls)
+
     def test_legacy_pause_keeps_ignoring_an_unreadable_child(self):
         unreadable = self.file(self.parent / "unreadable" / "inside.txt").parent
         job, _ = self.legacy_snapshot(self.parent)

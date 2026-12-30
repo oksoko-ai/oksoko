@@ -469,7 +469,7 @@ def validate_work_result(
         exhaustive = False
     if not filtered:
         exhaustive |= any(_COVERAGE.match(line.strip("#*: .")) for line in output.splitlines())
-        if not exhaustive and project_dir is not None and re.search(r"\b(?:files?|dosya)\b", output, re.I):
+        if not exhaustive and (has_folder or project_dir is not None) and re.search(r"\b(?:files?|dosya)\b", output, re.I):
             count_requested |= bool(_COUNT_LINE.fullmatch(output.strip("#*: .\n\t")))
     if output_truncated or is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
         reason = "The agent returned a truncated answer."
@@ -487,7 +487,9 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
-    if exhaustive or count_requested or (has_folder and project_dir is None):
+    # Saved reviews can outlive their snapshot. Only inventory and count
+    # assertions need the original path set to establish correctness.
+    if exhaustive or count_requested:
         try:
             expected = eligible_relative_paths(Path(project_dir)) if project_dir is not None else None
         except (OSError, ValueError):
