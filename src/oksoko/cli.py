@@ -49,7 +49,7 @@ from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.state_ownership import runtime_guard
 from oksoko.store import (
     WORKER_REPORT_KINDS, CheckpointedReadBusyError, FencingTokenError, LeaseConflictError, ProjectDirectoryChangedError,
-    StateStore, StoreError,
+    StateStore, StoreError, applied_delivery_digests,
     has_managed_worker_marker, is_managed_worker_readonly, safe_error_detail, sqlite_error_message,
 )
 from oksoko.work import IMAGE_MEDIA, MAX_ATTACHMENT_TEXT, MAX_IMAGE_BYTES, TEXT_SUFFIXES, WorkService
@@ -451,6 +451,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_task_status = sub.add_parser("task-status", help="Look up a project task by task ID or idempotency key")
     p_task_status.add_argument("idempotency_key", metavar="TASK_ID_OR_KEY", nargs="?")
     p_task_status.add_argument("--task-id", help="Look up this task ID, or require a supplied key to match it")
+    p_task_status.add_argument("--receipt", action="store_true", help="Include launch, check and delivery evidence")
     p_task_status.add_argument("--reconcile", action="store_true", help="Reconcile stale execution without dispatch")
 
     p_report = sub.add_parser("report", help="Submit or list advisory updates from an active worker attempt")
@@ -756,7 +757,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     work = p_work.add_subparsers(dest="action", required=True)
     work.add_parser("serve", help="Run the shared queue and Autopilot scheduler in the foreground")
     work.add_parser("list", help="List local workflows")
-    work.add_parser("missed", help="Read unacknowledged terminal results in the local queue")
+    work.add_parser("missed", help="Read undelivered results and jobs needing attention in the local queue")
     work.add_parser("ack", help="Acknowledge a delivered local result").add_argument("job_id")
     p_submit = work.add_parser("submit", help="Queue a workflow or prepare an Autopilot approval")
     p_submit.add_argument("--mode", choices=sorted(MODES), required=True)
@@ -879,8 +880,10 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
     service = WorkService(ConversationService(engine), start=args.action == "serve")
     try:
         project_id = engine.require_project(args.project.resolve()).project_id if args.project is not None and (
-            args.action in ("list", "status", "missed", "ack")
+            args.action in ("list", "status", "missed", "ack", "resume", "approve", "cancel")
         ) else None
+        if args.action in ("status", "resume", "approve", "cancel"):
+            service.require_bound_job(args.job_id, project_id)
         if args.action == "serve":
             print("Oksoko workflow queue is running.", file=sys.stderr, flush=True)
             try:
@@ -888,15 +891,24 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             except KeyboardInterrupt:
                 return 0
         elif args.action == "list":
-            _print_output({"jobs": [english_job(job)
-                                    for job in service.list(project_id=project_id)]}, args.json)
+            jobs = service.list(project_id=project_id, exact_project=True, local_only=True)
+            for job in jobs:
+                for metric in job["metrics"]:
+                    metric.pop("quota_points", None)
+                    metric.pop("tokens", None)
+            _print_output({"jobs": [english_job(job) for job in jobs]}, args.json)
         elif args.action == "missed":
-            _print_output({"jobs": [english_job(job) for job in service.missed(project_id=project_id)]}, args.json)
+            batch = service.reconnect(project_id=project_id)
+            batch["jobs"] = [english_job(job) for job in batch["jobs"]]
+            _print_output(batch, args.json)
         elif args.action == "ack":
             _print_output(service.acknowledge(args.job_id, project_id=project_id), args.json)
         elif args.action == "submit":
-            data: dict[str, Any] = {"text": args.text, "mode": args.mode, "request_id": args.request_id or uuid4().hex}
+            request_id = args.request_id if args.request_id is not None else uuid4().hex
+            data: dict[str, Any] = {"text": args.text, "mode": args.mode, "request_id": request_id}
             if args.folder is not None:
+                if args.project is not None:
+                    raise ValueError("Select either --project or --folder for a workflow")
                 data["folder"] = args.folder
             elif args.project is not None:
                 project = engine.require_project(args.project.resolve())
@@ -923,8 +935,6 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
             if args.candidate_count is not None:
                 data["candidate_count"] = args.candidate_count
             _print_output(english_job(service.present(service.submit(None, data))), args.json)
-        elif args.action == "approve":
-            _print_output(english_job(service.approve(args.job_id, args.digest)), args.json)
         elif args.action == "status":
             job = service.feedback(args.job_id, project_id=project_id, include_attribution=args.attribution,
                                    follow_seconds=args.follow)
@@ -934,7 +944,9 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 job["quota_history"] = work_history(service, args.job_id)
             _print_output(english_job(job), args.json)
         else:
-            _print_output(english_job(getattr(service, args.action)(args.job_id)), args.json)
+            job = (service.approve(args.job_id, args.digest) if args.action == "approve"
+                   else getattr(service, args.action)(args.job_id))
+            _print_output(english_job(service.present(job, project_id=project_id)), args.json)
         return 0
     finally:
         service.close()
@@ -958,15 +970,66 @@ def _run_efforts(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, str |
     ]
 
 
-def _run_selections(engine: OksokoEngine, task: TaskRecord) -> list[str]:
+def _delivery_receipt(engine: OksokoEngine, task: TaskRecord) -> dict[str, Any]:
+    if not task.deliverable_path:
+        if task.permission_scope != PermissionScope.WORKSPACE_WRITE:
+            return {"state": "not_applicable", "changed_files": []}
+        if task.status == TaskStatus.SUCCEEDED and task.mode == Mode.SOLO:
+            events = engine.store.list_events(project_id=task.project_id, task_id=task.task_id,
+                                              event_type="task.transitioned", limit=1)
+            payload = events[0]["payload"] if events else {}
+            observed = payload.get("observed_changes") if isinstance(payload, dict) else None
+            if isinstance(observed, dict) and isinstance(observed.get("changed_files"), list):
+                return {"state": "observed_in_project", "file_count": observed.get("file_count"),
+                        "changed_files": observed["changed_files"][:100]}
+        return {"state": "unknown", "changed_files": None}
+    project = engine.store.get_project(task.project_id)
+    if project is None:
+        return {"state": "unknown", "changed_files": None}
+    engine.require_project(Path(project.canonical_path), expected_project_id=task.project_id)
+    _, manifest, digest = engine._verify_project_delivery(project, task.task_id, recorded=Path(task.deliverable_path))
+    if digest != engine.store.recorded_delivery_digest(task.project_id, task.task_id):
+        return {"state": "unknown", "changed_files": None}
+    applied = any(digest in applied_delivery_digests(event["payload"]) for event in engine.store.list_events(
+        project_id=task.project_id, task_id=task.task_id, event_type="deliverable.applied", limit=500,
+    ))
+    discarded = engine.store.delivery_discarded(task.project_id, task.task_id, digest)
+    proof = engine._delivery_proof(task.project_id, task.task_id, digest)
+    files = manifest["files"]
+    return {
+        "state": "applied" if applied else "discarded" if discarded else "pending",
+        "changed_files": [item["path"] for item in files[:100]], "file_count": len(files),
+        "checks": proof["check_outcomes"], "claims": [
+            {key: claim[key] for key in ("kind", "claimed", "status")} for claim in proof["claims"]
+        ],
+    }
+
+
+def _run_receipt(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, Any]]:
     from oksoko.mcp_attribution import task_evidence
 
-    return [
-        f"{item.role.value} {attempt['selection']}"
-        for item in (task, *engine.store.list_child_tasks(task.task_id, project_id=task.project_id))
-        for attempt in task_evidence(engine.store, item)["attempts"]
-        if attempt["launch_acknowledged"] and attempt["selection"]
-    ]
+    rows = []
+    for item in (task, *engine.store.list_child_tasks(task.task_id, project_id=task.project_id)):
+        delivery = _quota_result(_delivery_receipt, engine, item)
+        rows.append({**task_evidence(engine.store, item), "delivery": delivery})
+    return rows
+
+
+def _delivery_lines(receipt: object) -> str:
+    if not isinstance(receipt, list):
+        return ""
+    lines = []
+    for row in receipt:
+        delivery = row["delivery"]
+        state = delivery.get("state", "unknown")
+        if state == "not_applicable":
+            continue
+        files = delivery.get("changed_files") or []
+        names = ", ".join(ascii(name) for name in files[:5])
+        checks = delivery.get("checks", {})
+        lines.append(f"Delivery {row['task_id']}: {state}, tests {checks.get('test', 'unknown')}"
+                     + (f", {delivery['file_count']} files ({names})" if files else ""))
+    return "".join(f"\n{line}" for line in lines)
 
 
 def _effort_text(row: dict[str, str | None]) -> str:
@@ -1156,6 +1219,9 @@ def _run_task_status(engine: OksokoEngine, project_path: Path, args: argparse.Na
         return failure("task_unavailable", "Task or project unavailable, or request key does not match")
     if key is None and data["task"] is None:
         return failure("task_not_found", "Task not found in the requested project")
+    if args.receipt and data["task"]:
+        record = engine.store.get_task(data["task"]["task_id"])
+        data["receipt"] = _quota_result(_run_receipt, engine, record)
     _print_output(data, args.json)
     return 0
 
@@ -2135,7 +2201,11 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             }
             from oksoko.quota_reporting import project_history
 
-            data["selection"] = _quota_result(_run_selections, eng, outcome.task)
+            receipt = data["receipt"] = _quota_result(_run_receipt, eng, outcome.task)
+            data["selection"] = [
+                f"{row['role']} {attempt['selection']}" for row in receipt for attempt in row["attempts"]
+                if attempt["launch_acknowledged"] and attempt["selection"]
+            ] if isinstance(receipt, list) else receipt
             data["effort"] = _quota_result(_run_efforts, eng, outcome.task)
             data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
             diagnostics = [proc.diagnostics for proc in processes if (proc.timed_out or proc.canceled)
@@ -2164,6 +2234,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     ))
                     + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
+                    + _delivery_lines(d["receipt"])
                     + _kept_checkout_lines([d, *d["worker_results"], *d["failovers"],
                                             *(entry for worker in d["worker_results"]
                                               for entry in worker.get("failovers", ()))])
@@ -2724,6 +2795,13 @@ def _print_status(data: dict[str, Any]) -> None:
                 size /= 1000
         print(f"  Kept checkouts: {len(kept['checkouts'])} in {kept['directory']}, {display}")
         print(f"    {sum(item['in_use'] for item in kept['checkouts'])} may be in use. Oksoko does not delete them.")
+    deliveries = data.get("kept_deliveries")
+    if deliveries and (deliveries["deliveries"] or deliveries["total_bytes"] is None):
+        size = deliveries["total_bytes"]
+        count = len(deliveries["deliveries"])
+        pending = sum(item["pending"] for item in deliveries["deliveries"])
+        display = "size unknown" if size is None else f"{size:,} B"
+        print(f"  Kept deliveries: {count} in {deliveries['directory']}, {display} ({pending} pending)")
     print(f"  Tasks:   {len(data['tasks'])} recent")
     for t in data["tasks"][:5]:
         print(f"    - {t['task_id']} [{t['status']}] dir={t['director']} assigned={t['assigned']} {t['description']}")

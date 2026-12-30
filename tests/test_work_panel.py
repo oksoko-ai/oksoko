@@ -1679,6 +1679,9 @@ class WorkPanelTests(unittest.TestCase):
                 db.execute("UPDATE panel_work SET status = 'needs_review' WHERE id = ?", (key,))
         for key in keys:
             kept = older / f"{key}-kept"
+            (kept / "sample").write_bytes(b"keep")
+            self.assertEqual(work.get(key)["older_copy_bytes"], [4])
+            (kept / "sample").unlink()
             self.assertEqual(work.get(key)["older_copies"], [str(kept)])
             self.assertEqual(work.cancel(key)["older_copies"], [str(kept)])
             self.assertTrue(kept.exists())

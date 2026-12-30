@@ -45,7 +45,7 @@ from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
     IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, normalize_autopilot_config, phase_label, phase_labels,
-    recovered_stage,
+    older_copy_sizes, private_copy_bytes, recovered_stage,
     attachment_file, blocked_stage_message, check_stage_output, cut_legacy_report, quota_stage_message,
     remove_attachment, remove_folder_copy, stage_context_intact, stage_key, work_directory_name, work_providers,
     work_workspace,
@@ -227,7 +227,7 @@ def _stage_record(raw: bytes | None) -> dict[str, Any] | None:
         record = json.loads(raw.decode("utf-8")) if raw is not None else None
     except (ValueError, RecursionError):
         return None
-    return record if isinstance(record, dict) else None
+    return record if isinstance(record, dict) and record else None
 
 
 def _workspace_identity(raw: bytes | None) -> str | None:
@@ -516,6 +516,11 @@ class WorkService:
             "result", "error", "selection", "share_state", "created_at", "updated_at",
         )}
         data["workspace_id"] = row["chat_workspace_id"]
+        data["terminal"] = row["status"] in TERMINAL
+        # Shared stages operate on chat context or isolated copies.
+        data["delivery"] = {"state": "not_applicable", "changed_files": [], "applied": False}
+        data["test_result"] = None
+        data["quota_scope"] = "account_observations_only"
         for column in ("requested_model", "requested_effort"):
             if row[column] is not None:
                 data[column] = row[column]
@@ -548,6 +553,8 @@ class WorkService:
         except (TypeError, ValueError, RecursionError):
             folder = None
         data["folder"] = folder["path"] if isinstance(folder, dict) and isinstance(folder.get("path"), str) else None
+        if not data["project_id"] and isinstance(folder, dict) and isinstance(folder.get("project_id"), str):
+            data["project_id"] = folder["project_id"] or None
         data.update(private_copy=str(copy) if has_copy else None, older_copies=[])
         if copy is not None and row["folder"]:
             data["older_copies"] = [str(path) for path in self.engine.store.workspace_checkouts(copy)
@@ -671,6 +678,10 @@ class WorkService:
             ):
                 raise ConversationError(404, "İş bulunamadı.")
             job = self._public(connection, row, metric_columns=metrics)
+            if job["private_copy"]:
+                job["private_copy_bytes"] = private_copy_bytes(self.engine, job_id, Path(job["private_copy"]))
+            if job["older_copies"]:
+                job["older_copy_bytes"] = older_copy_sizes(self.engine, job["older_copies"])
             job["who_did_the_work"] = self._who_did_the_work(connection, job)
             if include_attribution:
                 job["attribution"] = self._team_attribution(connection, job)
@@ -738,8 +749,6 @@ class WorkService:
             {"stage": row["stage"], "role": row["workflow_role"], **row["latest_handover"],
              "reason": row["handover_reason"]} for row in job["task_attribution"] if row["latest_handover"]
         ]
-        job["terminal"] = job["status"] in TERMINAL
-        job["quota_scope"] = "account_observations_only"
         return job
 
     def feedback(
@@ -780,11 +789,34 @@ class WorkService:
             rows = connection.execute(
                 f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work w
                     WHERE owner_scope IS ? AND status IN (?,?,?)
+                    AND (owner_scope IS NOT NULL OR share_state IS NOT 'sent' OR NOT EXISTS (
+                        SELECT 1 FROM telegram_thread_links t WHERE t.work_job_id = w.id
+                        AND t.owner_scope IS NULL AND t.conversation_id = w.chat_id
+                        AND t.workspace_id IS w.chat_workspace_id AND t.telegram_message_id > 0
+                    ))
                     AND NOT EXISTS (SELECT 1 FROM panel_work_ack a WHERE a.work_id = w.id)
                     ORDER BY updated_at, id""", (owner_scope, *TERMINAL),
             )
             ids = list(islice((row["id"] for row in rows if self._delivery_matches(row, project_id, projects)), 10))
         return [self.feedback(job_id, owner_scope=owner_scope, project_id=project_id) for job_id in ids]
+
+    def reconnect(
+        self, *, owner_scope: str | None = None, project_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Separate actionable stops from terminal deliveries. Never resume or acknowledge on read."""
+        with self.conversations._database() as connection:
+            projects = self.engine.store.list_projects() if project_id else []
+            rows = connection.execute(
+                f"""SELECT {_SUMMARY_COLUMNS} FROM panel_work WHERE owner_scope IS ?
+                    AND status IN ('paused_quota', 'blocked', 'needs_review', 'interrupted')
+                    ORDER BY updated_at DESC, id""", (owner_scope,),
+            )
+            attention = list(islice(({
+                "job_id": row["id"], "status": row["status"], "phase": row["phase"],
+                "project_id": project_id, "updated_at": row["updated_at"],
+            } for row in rows if not continues_after_restart(dict(row))
+                and self._delivery_matches(row, project_id, projects)), 10))
+        return {"jobs": self.missed(owner_scope=owner_scope, project_id=project_id), "attention": attention}
 
     def acknowledge(
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
@@ -917,14 +949,26 @@ class WorkService:
                 previous_provider = provider
         return values
 
+    def require_bound_job(self, job_id: str, project_id: str | None, *, owner_scope: str | None = None) -> None:
+        """Check the immutable job binding before reads or actions."""
+        with self.conversations._database() as connection:
+            row = self._row(connection, job_id, columns=_SUMMARY_COLUMNS + ", owner_scope")
+            if row["owner_scope"] != owner_scope or (project_id is not None and not self._delivery_matches(
+                row, project_id, self.engine.store.list_projects(),
+            )):
+                raise ConversationError(404, "İş bulunamadı.")
+
     def list(
         self, *, owner_scope: str | None = None, project_id: str | None = None, exact_project: bool = False,
+        local_only: bool = False,
     ) -> list[dict[str, Any]]:
         with self._job_database(owner_scope) as (connection, columns, metrics):
             if connection is None:
                 return []
             scope = "AND owner_scope = ?" if owner_scope is not None else ""
             params = (owner_scope,) if owner_scope is not None else ()
+            if local_only:
+                scope += " AND owner_scope IS NULL"
             limit = "LIMIT 100" if project_id is None else ""
             rows = connection.execute(
                 f"""SELECT {columns} FROM panel_work WHERE typeof(id) = 'text' {scope} ORDER BY
@@ -1616,6 +1660,13 @@ class WorkService:
             return idle
         attempts = store.list_attempts(task.task_id)
         children = store.list_child_tasks(task.task_id, project_id=project.project_id)
+        if task.status == TaskStatus.NEEDS_REVIEW or any(
+            attempt["launch_authorized"]
+            and (not attempt["launch_acknowledged"] or attempt["status"] in {"running", "launch_uncertain"})
+            for attempt in attempts
+        ) or any(child.status == TaskStatus.NEEDS_REVIEW or store.has_uncertain_launch(child.task_id)
+                 for child in children):
+            return "needs_review", _RECOVERY_REVIEW, None
         if not canceling:
             frame = _stage_record(job["frame"]) or {}
             result = recovered_stage(
@@ -1628,13 +1679,6 @@ class WorkService:
                 ):
                     return "failed", translate("tr", "error.folder_context_changed"), None
                 return "queued", None, asdict(result)
-        if task.status == TaskStatus.NEEDS_REVIEW or any(
-            attempt["launch_authorized"]
-            and (not attempt["launch_acknowledged"] or attempt["status"] in {"running", "launch_uncertain"})
-            for attempt in attempts
-        ) or any(child.status == TaskStatus.NEEDS_REVIEW or store.has_uncertain_launch(child.task_id)
-                 for child in children):
-            return "needs_review", _RECOVERY_REVIEW, None
         if canceling or task.status == TaskStatus.CANCELED:
             return "canceled", None, None
         if task.status == TaskStatus.BLOCKED:

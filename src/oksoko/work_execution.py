@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.conversation import _private_directory
-from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec
+from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec, storage_meter
 from oksoko.git_utils import (
     GitError, GitExecutableMissing, _directory_identity, _rmtree_readonly, _run_git,
     is_real_directory,
@@ -384,6 +384,40 @@ def _held_workspace(
         yield (path if fd is None else Path()), fd
 
 
+def older_copy_sizes(engine: OksokoEngine, copies: list[str]) -> list[int | None]:
+    """Measure only legacy checkouts directly below a project in the private worktree root."""
+    opened, size = storage_meter()
+    root = engine.paths.worktrees_dir
+    sizes = []
+    for item in copies:
+        path = Path(item)
+        amount = None
+        if path.parent.parent == root and ".." not in path.parts:
+            try:
+                with opened(root) as (fd, device), opened(path.parent, fd) as (parent, current):
+                    if current == device:
+                        amount = size(path, parent, device)
+            except (OSError, ValueError, RecursionError):
+                pass
+        sizes.append(amount)
+    return sizes
+
+
+def private_copy_bytes(engine: OksokoEngine, job_id: str, path: Path) -> int | None:
+    """Measure a retained folder or image without following replacement links."""
+    name = work_directory_name(job_id)
+    try:
+        if path == engine.paths.conversation_workspace_dir / name:
+            with _held_workspace(engine) as (root, fd):
+                _, size = storage_meter()
+                return size(root / name, fd, os.fstat(fd).st_dev if fd is not None else root.lstat().st_dev)
+        with _held_workspace(engine, name, "image") as (root, fd):
+            info = os.lstat(root / path.name, dir_fd=fd)
+            return info.st_size if stat.S_ISREG(info.st_mode) else None
+    except (OSError, ValueError, RecursionError, UnsafePathError):
+        return None
+
+
 def stage_context_intact(engine: OksokoEngine, workspace: Path) -> bool:
     """Tell whether a stage directory with a folder copy holds only plain files and directories."""
     platform = get_platform()
@@ -572,10 +606,18 @@ def recovered_stage(
         return None
     workers = []
     by_key = {child.idempotency_key: child for child in children}
-    for index, subtask in enumerate(team_recipe(task.execution_spec) or ()):
+    recipe = team_recipe(task.execution_spec)
+    if task.mode == Mode.TEAM and recipe is None:
+        return None
+    for index, subtask in enumerate(recipe or ()):
         child = by_key.get(team_worker_key(task.task_id, index, subtask.get("idempotency_key")))
         if child is None:
+            if subtask["mandatory"]:
+                return None
             continue
+        if subtask["mandatory"] and (child.status != TaskStatus.SUCCEEDED
+                                     or not engine.store.completion_verified(child.task_id)):
+            return None
         if (worker := _stored_worker(engine, child, cut=_cut_report if complete_frame else cut_legacy_report)) is None:
             return None
         workers.append(worker)
@@ -1451,8 +1493,14 @@ class WorkExecution:
             self.job_id, AUTOPILOT_BUDGET_STAGE, {"started_at": now_utc.isoformat(), "complete": True},
         )
         budget_record = self.service.completed_stage(self.job_id, AUTOPILOT_BUDGET_STAGE) or {}
-        started_utc = parse_iso(budget_record.get("started_at")) or now_utc
+        started_utc = parse_iso(budget_record.get("started_at"))
+        if started_utc is None or started_utc > now_utc:
+            raise IncompleteStage("Autopilot start time cannot be verified.", status="needs_review")
         started_monotonic = time.monotonic()
+
+        if self.attachment and "data" in self.attachment:
+            self._check_autopilot_limits(config, started_monotonic, started_utc, [])
+            self._read_image()
 
         max_steps = config["max_steps"]
         max_repairs = config["max_repairs"]
@@ -1610,11 +1658,9 @@ class WorkExecution:
                         self.folder, snapshot, project_id=self.owner.project_id if self.owner else None,
                         saved_answer=True,
                     )
-        if self.attachment and "data" in self.attachment:
-            self._check_autopilot_cost([])
-        self._read_image()
         if self.mode == "autopilot" and self.autopilot_config is not None:
             return self._autopilot()
+        self._read_image()
         if self.mode == "court":
             return self._court()
         if self.mode == "tournament":

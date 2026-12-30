@@ -487,11 +487,9 @@ def trial_in_use(store: StateStore, trial: dict[str, Any]) -> bool:
             and (start is None or isinstance(start, str)) and not store.process_gone(pid, start))
 
 
-def _kept_checkouts(directory: Path, store: StateStore, project_id: str) -> dict[str, Any]:
-    """Count file and link sizes with one budget for all checkouts."""
+def storage_meter():
+    """Return no-follow directory operations sharing one bounded file-count budget."""
     remaining = _CHECKOUT_SIZE_LIMIT
-    checkouts = []
-    total: int | None = 0
     platform = get_platform()
 
     @contextmanager
@@ -512,6 +510,8 @@ def _kept_checkouts(directory: Path, store: StateStore, project_id: str) -> dict
 
     def size(path: Path, parent: int | None, device: int) -> int:
         nonlocal remaining
+        if not remaining:
+            raise OSError("Storage size limit reached")
         count = 0
         with opened(path, parent) as (fd, current):
             if current != device:
@@ -528,6 +528,14 @@ def _kept_checkouts(directory: Path, store: StateStore, project_id: str) -> dict
                     count += size(child, fd, device) if is_real_directory(info) else info.st_size
         return count
 
+    return opened, size
+
+
+def _kept_checkouts(directory: Path, store: StateStore, project_id: str) -> dict[str, Any]:
+    """Count file and link sizes with one budget for all checkouts."""
+    opened, size = storage_meter()
+    checkouts = []
+    total: int | None = 0
     try:
         with opened(directory) as (fd, device):
             names = sorted(os.listdir(directory if fd is None else fd))
@@ -552,7 +560,7 @@ def _kept_checkouts(directory: Path, store: StateStore, project_id: str) -> dict
                 if not is_real_directory(info):
                     continue
                 try:
-                    amount = size(path, fd, device) if remaining and info.st_dev == device else None
+                    amount = size(path, fd, device) if info.st_dev == device else None
                 except (OSError, ValueError, RecursionError):
                     amount = None
                 checkouts.append({"path": str(path), "task_id": task_id, "size_bytes": amount, "in_use": in_use})
@@ -667,6 +675,36 @@ def _unresolved_deliveries(paths: OksokoPaths, tx: sqlite3.Connection, project_i
         elif digest not in discarded and not (digest in applied and capture in (None, digest)):
             unresolved.append({"task_id": task_id, "manifest_sha256": digest})
     return unresolved
+
+
+def _kept_deliveries(paths: OksokoPaths, store: StateStore, project_id: str) -> dict[str, Any]:
+    """Include resolved captures in disk usage and missing pending captures in the inventory."""
+    directory = paths.deliverables_dir / project_id
+    entries = []
+    total: int | None = 0
+    try:
+        directory = paths.delivery_location(project_id)
+        with store.read_transaction() as tx:
+            pending = {item["task_id"] for item in _unresolved_deliveries(paths, tx, project_id)}
+        opened, size = storage_meter()
+        with ExitStack() as stack:
+            names = set()
+            if directory.exists():
+                fd, device = stack.enter_context(opened(directory))
+                names = {name for name in os.listdir(directory if fd is None else fd) if not name.startswith(".")}
+            for name in sorted(names | pending):
+                path = paths.delivery_location(project_id, name) if name not in names else directory / name
+                amount = None
+                if name in names:
+                    try:
+                        amount = size(path, fd, device)
+                    except (OSError, ValueError, RecursionError):
+                        pass
+                entries.append({"task_id": name, "path": str(path), "size_bytes": amount, "pending": name in pending})
+                total = total + amount if total is not None and amount is not None else None
+    except (OSError, ValueError, StoreError, sqlite3.Error):
+        total = None
+    return {"directory": str(directory), "deliveries": entries, "total_bytes": total}
 
 
 class OksokoEngine:
@@ -2458,7 +2496,8 @@ class OksokoEngine:
             else None
         )
         return {
-            **({"kept_checkouts": _kept_checkouts(self._worktree_root(proj), self.store, proj.project_id)}
+            **({"kept_checkouts": _kept_checkouts(self._worktree_root(proj), self.store, proj.project_id),
+                "kept_deliveries": _kept_deliveries(self.paths, self.store, proj.project_id)}
                if include_kept_checkouts else {}),
             "clock_skew_suspected": clock_skew_suspected([
                 snap for name, snap in self.store.list_quota_snapshots().items() if name in proj.allowed_providers
@@ -7646,6 +7685,7 @@ class OksokoEngine:
                         delivery_review = problem
                     res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=problem)
                 director_proof = None
+                observed_changes = None
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
                         and not self.store.is_task_cancel_requested(task_rec.task_id)):
                     try:
@@ -7673,8 +7713,14 @@ class OksokoEngine:
                     try:
                         if before is None:
                             raise GitError("Missing project file snapshot")
-                        if before == project_file_snapshot(project_root, **snapshot_options):
+                        after = project_file_snapshot(project_root, **snapshot_options)
+                        if before == after:
                             review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
+                        else:
+                            # This records differences during the attempt, including possible concurrent edits.
+                            changes = sorted(path.as_posix() for path in before.keys() | after.keys()
+                                             if before.get(path) != after.get(path))
+                            observed_changes = {"file_count": len(changes), "changed_files": changes[:100]}
                     except (GitError, OSError):
                         delivery_review = translate("en", "error.write_changes_unverified")
                 elif (res.ok and permission_scope == PermissionScope.WORKSPACE_WRITE
@@ -7825,6 +7871,7 @@ class OksokoEngine:
                         deliverable_path=str(director_delivery.deliverable_dir) if director_delivery else None,
                         deliverable_manifest_sha256=director_delivery.manifest_sha256 if director_delivery else None,
                         delivery_proof=director_proof,
+                        observed_changes=observed_changes,
                         completion_checkpoint=cp,
                         expected_session_id=current_session.session_id,
                         expected_fencing_token=current_session.fencing_token,

@@ -194,6 +194,17 @@ def _warm(engine, project, directory, args):
         raise ValueError("Supply two nonempty bounded prompts")
     if not args.idempotency_key.strip() or len(args.idempotency_key) > 512:
         raise ValueError("Supply a nonempty idempotency key of at most 512 characters")
+    # Some runtimes support nonblocking sockets but not anonymous pipes.
+    # Reject them before admission, provider probes or creating a turn receipt.
+    try:
+        read_fd, write_fd = os.pipe()
+        try:
+            os.set_blocking(write_fd, False)
+        finally:
+            os.close(write_fd)
+            os.close(read_fd)
+    except (AttributeError, OSError, ValueError) as exc:
+        raise PolicyViolationError("Warm Codex requires nonblocking pipe support") from exc
     digest = hashlib.sha256(args.idempotency_key.encode()).hexdigest()
     keys = [f"warm-cli:{digest}:{index}" for index in (1, 2)]
     member = FleetMember(args.profile)

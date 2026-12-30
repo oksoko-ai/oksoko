@@ -300,7 +300,7 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
     by_id = {"job_id": text}
     definitions = {
         "list": ("List workflows belonging to the bound owner and project.", {}, []),
-        "missed": ("Get unacknowledged terminal results for this owner and bound project. Reading does not acknowledge.", {}, []),
+        "missed": ("Read undelivered results and separate attention items for this owner and project. Acknowledge only delivered terminal jobs.", {}, []),
         "ack": ("Acknowledge a terminal result after delivering it in chat.", by_id, ["job_id"]),
         "submit": ("Queue an existing Oksoko workflow for the bound project.",
                    {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
@@ -1052,7 +1052,7 @@ class OksokoMCPServer:
         if action == "list":
             return {"jobs": [service.present(job, **scope) for job in service.list(**scope)]}
         if action == "missed":
-            return {"jobs": service.missed(**scope)}
+            return service.reconnect(**scope)
         if action == "ack":
             return service.acknowledge(args["job_id"], **scope)
         if action == "submit":
@@ -1063,7 +1063,8 @@ class OksokoMCPServer:
             return service.present(job, **scope)
         if action == "get":
             return service.feedback(**args, **scope, canceled=pending.canceled)
-        return getattr(service, action)(**args, owner_scope=owner_scope)
+        service.require_bound_job(args["job_id"], **scope)
+        return service.present(getattr(service, action)(**args, owner_scope=owner_scope), **scope)
 
     def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:
         worker = self.external_worker

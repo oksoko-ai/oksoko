@@ -162,6 +162,14 @@ class WarmTests(WorkflowCase):
     def trace(self):
         return [json.loads(line) for line in self.wire.read_text().splitlines()]
 
+    def test_unsupported_pipe_fails_before_provider_checks(self):
+        with patch("oksoko.workflow_cli.os.set_blocking", side_effect=OSError, create=True):
+            reply = self.cli(*self.warm, "first", "second", "--confirm", expected=1)
+        self.assertIn("nonblocking pipe support", reply["error"])
+        self.probe.assert_not_called()
+        self.login.assert_not_called()
+        self.assertFalse(self.wire.exists())
+
     def test_same_process_and_thread_two_separate_managed_grants(self):
         result = self.cli(*self.warm, "first", "second", "--confirm")
         self.assertEqual([row["output"] for row in result["turns"]], ["Final\n\nsecond message"] * 2)
