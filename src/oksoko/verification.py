@@ -59,8 +59,7 @@ _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
 # A tool or agent can report the failure of the current read. Only treat
 # ambiguous output verbs as descriptions when their subject identifies source code.
 _SOURCE_ERROR_VERB = (
-    r"\b(?:[\w-]+\.\w+(?::\d+(?::\d+)?)?`?|"
-    r"handler|parser|function|method|code|endpoint|route|middleware|module|class|service|validator|controller|helper|view|guard)"
+    r"\b(?:[\w-]+\.\w+:\d+(?::\d+)?`?|handler|parser|function|method|code)"
     r"[ \t]+(?:logs?|raises?|returns?|reports?|prints?|displays?|emits?)"
 )
 _ERROR_DESCRIPTION = re.compile(

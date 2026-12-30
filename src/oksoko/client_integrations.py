@@ -183,8 +183,33 @@ def _is_owner_key_option(option: str, args: list[str]) -> bool:
     return "acp-serve" in args and option.startswith("--o") and "--owner-key-file".startswith(option)
 
 
+def _iter_mcp_server_entries(doc: Any):
+    """Yield every MCP server entry from server maps at any depth, failing closed if malformed."""
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid client configuration")
+    stack: list[Any] = [doc]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in ("mcpServers", "mcp_servers"):
+                    if not isinstance(value, dict):
+                        raise ValueError("Invalid server map")
+                    for entry in value.values():
+                        if not isinstance(entry, dict):
+                            raise ValueError("Invalid server entry")
+                        yield entry
+                        stack.append(entry)
+                elif isinstance(value, (dict, list)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append(item)
+
+
 def require_unreferenced_keys(paths, keys, restored, home=None):
-    """Inspect every server, including aliases left in a restored client file."""
+    """Inspect every server, including nested aliases left in a restored client file."""
     files = {profile.mcp_path for profile in discover_client_profiles(paths, home)} | restored.keys()
     protected = {Path(key).resolve() for key in keys}
     for path in files:
@@ -194,26 +219,31 @@ def require_unreferenced_keys(paths, keys, restored, home=None):
         try:
             toml = path.suffix == ".toml"
             doc = tomllib.loads(content) if toml else integrations._JSON.decode(content)
-            servers = doc.get("mcp_servers" if toml else "mcpServers", {})
-            for entry in servers.values():
+            for entry in _iter_mcp_server_entries(doc):
                 args = entry.get("args", [])
                 if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                     raise ValueError("Invalid server arguments")
                 for index, arg in enumerate(args):
                     option, sep, option_value = arg.partition("=")
-                    if sep and _is_owner_key_option(option, args):
-                        if not Path(option_value).is_absolute():
-                            raise ValueError("Ambiguous owner key path")
-                        value = option_value
+                    if _is_owner_key_option(option, args):
+                        if sep:
+                            if not option_value or not Path(option_value).is_absolute():
+                                raise ValueError("Ambiguous owner key path")
+                            value = option_value
+                        else:
+                            if index + 1 >= len(args):
+                                raise ValueError("Ambiguous owner key path")
+                            next_arg = args[index + 1]
+                            if not next_arg or not Path(next_arg).is_absolute():
+                                raise ValueError("Ambiguous owner key path")
+                            value = next_arg
                     elif index and "=" not in args[index - 1] and _is_owner_key_option(args[index - 1], args):
-                        if not Path(arg).is_absolute():
-                            raise ValueError("Ambiguous owner key path")
                         value = arg
                     else:
                         value = option_value if (sep and arg.startswith("-")) else arg
                     if value and Path(value).is_absolute() and Path(value).resolve() in protected:
                         raise ValueError("Owner key still in use")
-        except (AttributeError, ValueError, RuntimeError) as exc:
+        except (AttributeError, OSError, RecursionError, RuntimeError, TypeError, ValueError) as exc:
             raise ValueError("Cannot verify exclusive owner key use") from exc
 
 

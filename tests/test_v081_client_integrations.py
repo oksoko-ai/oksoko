@@ -135,6 +135,98 @@ class ClientIntegrationTests(unittest.TestCase):
         self.assertFalse(self.key.exists())
         self.assertIn("ordinary", json.loads(self.claude.read_text())["mcpServers"])
 
+    def test_nested_claude_project_and_server_map_aliases_block_rollback(self):
+        from oksoko.cli import build_parser
+
+        parser = build_parser()
+        result = self.apply(profiles=["claude"])
+        base = json.loads(self.claude.read_text())
+        project_dir = self.root / "demo-project"
+        project_dir.mkdir()
+        # A private file inside the project directory must not be read during rollback checks.
+        project_mcp = project_dir / ".mcp.json"
+        self.write(project_mcp, json.dumps({"mcpServers": {"external": {"args": [str(self.key)]}}}))
+
+        blocked_cases = (
+            ("project_external_o_abs", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": {"alias": {
+                    "command": "/opt/oksoko",
+                    "args": ["mcp-serve", "--multi-project", "--external-workflows", f"--external-o={self.key}"],
+                }}}
+            }), ["mcp-serve", "--multi-project", "--external-workflows", f"--external-o={self.key}"]),
+            ("project_external_owner_abs", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": {"alias": {
+                    "command": "/opt/oksoko",
+                    "args": ["mcp-serve", "--multi-project", "--external-workflows", f"--external-owner={self.key}"],
+                }}}
+            }), ["mcp-serve", "--multi-project", "--external-workflows", f"--external-owner={self.key}"]),
+            ("project_external_o_rel", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": {"alias": {
+                    "command": "/opt/oksoko",
+                    "args": ["mcp-serve", "--multi-project", "--external-workflows", "--external-o=owner.key"],
+                }}}
+            }), ["mcp-serve", "--multi-project", "--external-workflows", "--external-o=owner.key"]),
+            ("project_dangling_owner_opt", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": {"alias": {
+                    "command": "/opt/oksoko",
+                    "args": ["mcp-serve", "--multi-project", "--external-workflows", "--external-o"],
+                }}}
+            }), None),
+            ("deeply_nested_server_map", lambda d: d.update({
+                "nested": [{"workspace": {"mcp_servers": {"alias": {
+                    "command": "/opt/oksoko",
+                    "args": ["acp-serve", "--o", "owner.key"],
+                }}}}]
+            }), ["acp-serve", "--o", "owner.key"]),
+            ("malformed_nested_server_map", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": ["not-a-dict"]}
+            }), None),
+            ("malformed_nested_server_entry", lambda d: d.setdefault("projects", {}).update({
+                str(project_dir): {"mcpServers": {"alias": "not-a-dict"}}
+            }), None),
+        )
+        for label, mutate, parse_args in blocked_cases:
+            with self.subTest(label=label):
+                if parse_args is not None:
+                    parsed = parser.parse_args(parse_args)
+                    self.assertIsNotNone(
+                        getattr(parsed, "external_owner_key_file", getattr(parsed, "owner_key_file", None))
+                    )
+                doc = json.loads(json.dumps(base))
+                mutate(doc)
+                self.write(self.claude, json.dumps(doc))
+                with self.assertRaises(ValueError):
+                    clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+                self.assertTrue(self.key.exists())
+
+        # Ordinary unrelated nested servers do not block rollback, and project .mcp.json is not read.
+        doc = json.loads(json.dumps(base))
+        doc["projects"] = {
+            str(project_dir): {
+                "mcpServers": {
+                    "ordinary": {
+                        "command": "node",
+                        "args": ["server.js", "--output=out.log", "relative/path.js"],
+                    }
+                }
+            }
+        }
+        self.write(self.claude, json.dumps(doc))
+        load = clients.integrations._load
+        read_paths = []
+
+        def track_load(path):
+            read_paths.append(Path(path).resolve())
+            return load(path)
+
+        with patch.object(clients.integrations, "_load", side_effect=track_load):
+            rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertFalse(self.key.exists())
+        self.assertNotIn(project_mcp.resolve(), read_paths)
+        restored_doc = json.loads(self.claude.read_text())
+        self.assertIn("ordinary", restored_doc["projects"][str(project_dir)]["mcpServers"])
+
     def test_discovery_only_registered_and_defaults(self):
         self.paths.ensure_all()
         roots = self.root / "profiles"
