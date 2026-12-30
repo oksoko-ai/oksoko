@@ -38,8 +38,21 @@ const copy = {
   real: ["Use a real account", "Gerçek hesap kullan"],
   offline: ["Stay offline", "Çevrimdışı kal"],
   unavailable: ["This account cannot run tasks in this project. Check project routing or quota.", "Bu hesap bu projede görev çalıştıramıyor. Proje yönlendirmesini veya kotayı kontrol edin."],
-  skillHint: ["Review or verify the Oksoko Skill for your chosen client in Settings → Integrations.",
-    "Ayarlar → Entegrasyonlar altında seçtiğiniz istemcinin Oksoko becerisini inceleyin veya doğrulayın."],
+  skillHint: ["Choose a client profile and preview Skill only, monitoring or task access. No project is required. Applying changes needs confirmation.",
+    "Bir istemci profili seçip yalnızca beceri, izleme veya görev erişimini önizleyin. Proje gerekmez. Değişiklikler onayla uygulanır."],
+  account: ["Task account", "Görev hesabı"],
+  resume: ["Resume setup", "Kuruluma devam et"],
+  offlineEnd: ["Offline demo only. Resume setup here when you want to use an account.", "Yalnızca çevrimdışı demo. Hesap kullanmak istediğinizde kuruluma buradan devam edin."],
+  clientReady: ["Account and project ready.", "Hesap ve proje hazır."],
+  restart: ["Restart the client. Skill discovery and access in the new session are unverified.", "İstemciyi yeniden başlatın. Yeni oturumda beceri keşfi ve erişim doğrulanmadı."],
+  monitor: ["Monitoring cannot submit tasks. Check the read-only MCP tools in the new session.", "İzleme görev veremez. Yeni oturumda salt okunur MCP araçlarını kontrol edin."],
+  cli: ["Check the Oksoko Skill and local CLI before running this in your client.", "İstemcide çalıştırmadan önce Oksoko becerisini ve yerel CLI’ı kontrol edin."],
+  tools: ["Check the Skill, MCP connection and task tools in your client first. File writes require separate approval.", "Önce istemcide beceriyi, MCP bağlantısını ve görev araçlarını kontrol edin. Dosya yazma ayrıca onay gerektirir."],
+  queue: ["The local task queue is stopped.", "Yerel görev kuyruğu durdu."],
+  copy: ["Copy first task for the client", "İstemci için ilk görevi kopyala"],
+  copied: ["Copied", "Kopyalandı"],
+  reply: ["Use only this project and account. Stop if either is unavailable. Return the result here.",
+    "Yalnızca bu projeyi ve hesabı kullan. Biri kullanılamıyorsa dur. Sonucu buraya getir."],
   telegramHint: ["Set up or verify Telegram privately in Settings → Telegram.",
     "Ayarlar → Telegram altında Telegram’ı gizli olarak kurun veya doğrulayın."],
   demoComplete: ["Offline demo completed.", "Çevrimdışı demo tamamlandı."],
@@ -97,18 +110,23 @@ export function showSetup(ctx, initial, reopen = false) {
   let setup = initial;
   let step = "purpose";
   const selected = new Set();
-  let providerId, projectId;
+  let providerId, projectId, offline = false;
   try {
     const saved = JSON.parse(localStorage.getItem(preferenceKey));
     for (const choice of purposes) if (saved?.purposes?.includes(choice)) selected.add(choice);
     providerId = saved?.providerId;
     projectId = saved?.projectId;
-    if (selected.size && reopen) step = saved.step === "summary" || !selected.has("client") && !selected.has("panel")
-      ? "summary" : "providers";
+    offline = saved?.offline === true;
+    if (offline && !reopen) return;
+    if (selected.size && (reopen || saved.step === "summary")) {
+      step = saved.step === "summary" || !selected.has("client") && !selected.has("panel")
+        ? "summary" : saved.step === "workspace" && initial.workspace_available && !initial.steps.workspace
+          ? "workspace" : "providers";
+    }
   } catch {}
   function remember() {
     try {
-      localStorage.setItem(preferenceKey, JSON.stringify({purposes: [...selected], providerId, projectId, step}));
+      localStorage.setItem(preferenceKey, JSON.stringify({purposes: [...selected], providerId, projectId, step, offline}));
     } catch {}
   }
   let verification = "";
@@ -135,11 +153,17 @@ export function showSetup(ctx, initial, reopen = false) {
     content.querySelector("h3")?.focus();
   }
 
+  function stayOffline() {
+    offline = true;
+    remember();
+    render();
+  }
+
   function demo() {
     showDemo(() => {
       demoComplete = true;
       demoStatus.hidden = false;
-      demoStatus.replaceChildren(message("demoComplete"), " ", button(message("offline"), dismiss));
+      demoStatus.replaceChildren(message("demoComplete"), " ", button(message("offline"), stayOffline));
     });
   }
 
@@ -158,8 +182,9 @@ export function showSetup(ctx, initial, reopen = false) {
   }
 
   const hasDiscovery = () => selected.has("panel") || selected.has("client");
-  const anyReady = () => (setup.providers ?? []).some(agent => agent.ready && (!providerId || agent.id === providerId));
-  const needsWorkspace = () => !!(setup.steps.system && anyReady()
+  const chosenAccount = () => setup.providers?.find(agent => agent.id === providerId);
+  const accountReady = () => chosenAccount()?.ready;
+  const needsWorkspace = () => !!(setup.steps.system && accountReady()
     && !setup.steps.workspace && setup.workspace_available);
 
   async function refreshDetection() {
@@ -184,13 +209,13 @@ export function showSetup(ctx, initial, reopen = false) {
       ?? available.find(item => item.ready) ?? available.find(item => item.detected) ?? available[0];
     const system = setup.system;
     const options = setup.optional_providers ?? [];
-    panel.append(
+    panel.append(...[
       h("div", {class: "row"}, h("strong", null, t(steps.system)),
         system && h("span", null, system.platform, " · Python ", system.python_version),
         pill(t(setup.steps.system ? "ready" : "blocked"), setup.steps.system ? "ok" : "warn")),
       !setup.steps.system && h("p", {class: "muted"}, t("setupSystemBlocked")),
       h("p", null, message("oneAgent")),
-      h("p", {class: "muted"}, message("cached")));
+      h("p", {class: "muted"}, message("cached"))].filter(Boolean));
     const recheck = button(t("recheckDetection"), () => void run(recheck, error, refreshDetection));
     if (agent) {
       providerId = agent.id;
@@ -282,6 +307,8 @@ export function showSetup(ctx, initial, reopen = false) {
     const select = h("select", {onchange: () => { projectId = select.value; remember(); void check(); }},
       options.map(p => h("option", {value: p.id}, p.name)));
     if (options.some(p => p.id === projectId)) select.value = projectId;
+    projectId = select.value;
+    remember();
     const action = h("div", {class: "stack", role: "status"});
     target.replaceChildren(field(t("projects"), select), action);
     async function check() {
@@ -296,6 +323,12 @@ export function showSetup(ctx, initial, reopen = false) {
           action.replaceChildren(message("unavailable"), h("a", {class: "button", href: agentLink(providerId), onclick: dismiss}, t("openAgents")));
           return;
         }
+        if (selected.has("client")) {
+          const client = h("div", {class: "stack"});
+          action.replaceChildren(message("clientReady"), h("strong", null, agentLabel(agent)), client);
+          void clientTask(client, id, agent.id);
+          if (!selected.has("panel")) return;
+        } else action.replaceChildren();
         const start = primary(message("first"), () => void run(start, error, async () => {
           if (activeProjectSubmissions.has(id) || projectSubmissionUnconfirmed(id)) {
             action.replaceChildren(t("projectSubmissionUncertain"),
@@ -321,7 +354,7 @@ export function showSetup(ctx, initial, reopen = false) {
             activeProjectSubmissions.delete(id);
           }
         }));
-        action.replaceChildren(message("panelReady"), h("strong", null, agentLabel(agent)),
+        action.append(message("panelReady"), h("strong", null, agentLabel(agent)),
           h("p", null, message("example")), start, error);
       } catch (problem) {
         action.replaceChildren(error);
@@ -331,23 +364,69 @@ export function showSetup(ctx, initial, reopen = false) {
     await check();
   }
 
-  function summarize(panel) {
-    if (selected.has("client")) {
-      panel.append(h("p", null, message("skillHint")),
-        h("a", {class: "button", href: "#/settings?tab=integrations", onclick: dismiss}, t("integrations")));
+  function integrationLink() {
+    return h("a", {class: "button", href: "#/settings?tab=integrations", onclick: dismiss}, t("integrations"));
+  }
+
+  async function clientTask(target, id, account) {
+    let choice;
+    try { choice = JSON.parse(localStorage.getItem("oksoko.connection")); } catch {}
+    if (!choice?.profile) return;
+    try {
+      const data = await get("/api/integrations/clients");
+      const profile = data.profiles.find(item => item.profile_id === choice.profile);
+      const cli = choice.mode === "skill_only";
+      if (!profile?.skills.length || !profile.skills.every(item => item.status === "current") ||
+          profile.mcp.status === "blocked" ||
+          (!cli && (profile.mcp.status !== "current" || profile.mcp.mode !== choice.mode))) return;
+      target.append(h("strong", null, choice.profile), h("p", null, message("restart")));
+      if (choice.mode === "multi_project_readonly") {
+        target.append(message("monitor"));
+        return;
+      }
+      if (!cli && choice.mode !== "multi_project_workflows") return;
+      if (!cli && !data.queue_running) {
+        target.append(message("queue"));
+        return;
+      }
+      const prompt = [cli ? "Oksoko Skill · CLI" : "Oksoko MCP", t("projects") + " · " + id, message("account") + " · " + account,
+        message("example"), message("reply")].join("\n");
+      const draft = h("textarea", {readonly: true, rows: 5, value: prompt, "aria-label": message("copy")});
+      const copyTask = primary(message("copy"), async () => {
+        try {
+          await navigator.clipboard.writeText(prompt);
+          copyTask.textContent = message("copied");
+        } catch { draft.focus(); draft.select(); }
+      });
+      target.append(h("p", null, message(cli ? "cli" : "tools")), draft, copyTask);
+    } catch (problem) {
+      target.replaceChildren(h("p", {class: "error"}, problem.message));
     }
-    if (selected.has("panel")) {
+  }
+
+  function summarize(panel) {
+    if (hasDiscovery()) {
+      const account = chosenAccount();
       if (!setup.steps.system) panel.append(h("p", null, t("setupSystemBlocked")));
-      else if (!anyReady()) panel.append(h("p", null, message("missingAgent")),
-        button(t("setupProviders"), () => go("providers")));
-      else if (!setup.steps.workspace) panel.append(h("p", null, message("missingProject")),
-        setup.workspace_available ? button(t("chooseFolder"), () => go("workspace"))
-          : h("a", {class: "button", href: "#/projects", onclick: dismiss}, t("projects")));
+      else if (!accountReady()) {
+        const signIn = account?.detected && account.authenticated === false && account.kind !== "local";
+        panel.append(h("p", null, account && [agentLabel(account), " · ", agentState(account), ". "],
+          signIn ? t("setupSignInFirst") : message("missingAgent")),
+          signIn ? h("a", {class: "button primary", href: agentLink(providerId), onclick: dismiss}, t("openAgents"))
+            : primary(t("setupProviders"), () => go("providers")));
+      } else if (!setup.steps.workspace) panel.append(h("p", null, message("missingProject")),
+        setup.workspace_available ? primary(t("chooseFolder"), () => go("workspace"))
+          : h("a", {class: "button primary", href: "#/projects", onclick: dismiss}, t("projects")));
       else {
         const target = h("div", {class: "stack"}, t("loading"));
         panel.append(target);
         void offerExample(target).catch(problem => showError(target, problem));
       }
+    }
+    if (selected.has("client")) {
+      const hint = h("p", null, message("skillHint"));
+      if (accountReady() && setup.steps.workspace && setup.steps.system) panel.append(hint, integrationLink());
+      else panel.append(h("details", null, h("summary", null, t("integrations")), hint, integrationLink()));
     }
     if (selected.has("telegram")) {
       panel.append(h("p", null, message("telegramHint")),
@@ -357,6 +436,12 @@ export function showSetup(ctx, initial, reopen = false) {
 
   function render() {
     const error = errorBox();
+    if (offline) {
+      content.replaceChildren(h("section", {class: "card stack"}, h("h3", null, message("offline")),
+        h("p", null, message("offlineEnd")), button(t("tryDemo"), demo),
+        primary(message("resume"), () => { offline = false; go(step); }), button(message("finish"), dismiss)));
+      return;
+    }
     const heading = {
       purpose: message("purpose"), providers: message("discovery"),
       summary: message("nextActions"),
@@ -366,12 +451,16 @@ export function showSetup(ctx, initial, reopen = false) {
     else if (step === "providers") discover(panel, error);
     else if (step === "workspace") workspace(panel, error);
     else summarize(panel);
+    if (selected.has("client") && ["workspace", "providers"].includes(step)) {
+      panel.append(h("details", null, h("summary", null, t("integrations")), message("skillHint"), integrationLink()));
+    }
 
     demoStatus.hidden = !demoComplete;
-    content.replaceChildren(panel,
+    content.replaceChildren(...[panel,
       step === "providers" && verification && h("p", {role: "status", class: "wrap"}, verification),
       demoStatus, error, h("div", {class: "row between"},
         h("div", {class: "row"}, button(t("tryDemo"), demo),
+          !demoComplete && button(message("offline"), stayOffline),
           step !== "summary" && button(t("setupLater"), dismiss)),
         h("div", {class: "row"},
           step !== "purpose" && button(t("back"), () => go({
@@ -379,7 +468,7 @@ export function showSetup(ctx, initial, reopen = false) {
           }[step])),
           step === "providers" && primary(t("continue"), () => go(needsWorkspace() ? "workspace" : "summary")),
           step === "workspace" && button(message("skipWorkspace"), () => go("summary")),
-          step === "summary" && primary(message("finish"), dismiss))));
+          step === "summary" && button(message("finish"), dismiss)))].filter(Boolean));
   }
 
   render();

@@ -536,9 +536,9 @@ export function mountChat(ctx) {
 
   function updateTargets() {
     const value = store.chatWorkspace;
-    workspace.replaceChildren(h("option", {value: ""}, copy("noProject")),
+    workspace.replaceChildren(...[h("option", {value: ""}, copy("noProject")),
       ...(projects ?? []).map(project => h("option", {value: project.id}, project.name)),
-      value && !selectedProject() && h("option", {value}, projects ? copy("unavailableProject") : t("loading")));
+      value && !selectedProject() && h("option", {value}, projects ? copy("unavailableProject") : t("loading"))].filter(Boolean));
     workspace.value = value;
     const providers = selectedProject()?.providers ?? [];
     projectProvider.replaceChildren(h("option", {value: ""}, t("automatic")),

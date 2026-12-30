@@ -262,3 +262,17 @@ summary { cursor: pointer; font-weight: 500; }
   .segmented button, .button.compact, .lang-toggle button { min-height: 2.75rem; }
   .toasts:has(.toast.error) { top: var(--space-4); bottom: auto; }
 }
+
+dialog, .client-connections { overflow-wrap: anywhere; }
+:is(dialog, .client-connections) :is(.field, select, textarea, .stack, .row) {
+  min-width: 0;
+  max-width: 100%;
+}
+@media (max-width: 767px) {
+  :is(dialog, .client-connections) :is(.button, select, summary, label.row) {
+    min-height: 44px;
+    white-space: normal;
+    align-content: center;
+  }
+  :is(dialog, .client-connections) :is(select, textarea, input) { font-size: 1rem; }
+}
