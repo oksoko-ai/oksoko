@@ -23,7 +23,7 @@ from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
 from oksoko.config import OksokoPaths, linux_state_dirs
 from oksoko.conversation import ConversationError, ConversationService
-from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
+from oksoko.core import REGISTRATION_UNKNOWN, OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
 from oksoko.mcp_attribution import task_evidence
 from oksoko.memory_sync import MemorySync
@@ -547,6 +547,9 @@ class OksokoMCPServer:
         self.max_frame_bytes = max(MAX_WORK_BODY_BYTES + 4096, max_frame_bytes) if external_workflows else max_frame_bytes
         # Sessions registered on THIS stdio connection: session_id -> project_id
         self._owned_sessions: dict[str, str] = {}
+        # Write-capable connections are single-project. Closing a lease must
+        # not turn a revoked director back into an unbound local reader.
+        self._memory_registration: tuple[str, str] | None = None
         self._initialized = False
         self._memory_sync = MemorySync()
 
@@ -632,6 +635,15 @@ class OksokoMCPServer:
             raise FencingTokenError(
                 f"Session {session_id} is not owned by this MCP connection for project {project_id}"
             )
+
+    def _verify_memory_registration(self, project: ProjectRecord) -> None:
+        if self._memory_registration is None:
+            return
+        provider, binding = self._memory_registration
+        self.engine.refresh_config()
+        if (provider not in project.allowed_providers or not self.engine.registry.is_enabled(provider)
+                or binding == REGISTRATION_UNKNOWN or self.engine.registration_binding(provider) != binding):
+            raise SecurityError("The registered memory session is no longer authorized")
 
     @staticmethod
     def _rpc_error(req_id: str | int | None, code: int, message: str) -> dict[str, Any]:
@@ -799,17 +811,19 @@ class OksokoMCPServer:
 
         if name == "oksoko_read_memory":
             proj = self._bound_project(args["project_path"])
+            self._verify_memory_registration(proj)
             lease = None
             if proj.project_id in self._owned_sessions.values():
                 lease = self.engine.store.get_lease(proj.project_id)
-                if not lease or not lease.active or lease.provider not in proj.allowed_providers:
+                if (not lease or not lease.active or not self._memory_registration
+                        or lease.provider != self._memory_registration[0]):
                     raise SecurityError("The registered memory session is no longer authorized")
                 self._verify_connection_owns_session(lease.session_id, proj.project_id)
             # Private workspace entries belong to the local control context.
             # External receipts and worker bindings grant no such permission.
             result = self._memory_sync.read(
                 self.engine, proj, args,
-                connection=(self._external_owner_fingerprint, self.external_worker,
+                connection=(self._external_owner_fingerprint, self.external_worker, self._memory_registration,
                             self.read_only, self.allow_workspace_write, self._external_workflows),
                 allow_entries=self.external_worker is None and self._external_owner_fingerprint is None,
             )
@@ -817,6 +831,7 @@ class OksokoMCPServer:
                 self.engine.store.verify_director_lease(proj.project_id, lease.session_id, lease.fencing_token)
             if self._bound_project(args["project_path"]) != proj:
                 raise SecurityError("Project binding changed during memory read")
+            self._verify_memory_registration(proj)
             return result
 
         if name == "oksoko_register_session":
@@ -826,12 +841,15 @@ class OksokoMCPServer:
                 raise FencingTokenError("WORKER cannot self-register as DIRECTOR")
             proj = self._bound_project(args["project_path"])
             provider = str(args["provider"])
+            self.engine.refresh_config()
             if (is_agy_provider_name(provider) or self.engine.registry.is_native_agy(provider)
                     or self.engine.registry.explicit_dispatch_only(provider)):
                 raise SecurityError("Antigravity is unavailable for MCP director registration")
             mode = Mode(str(args.get("mode", "team")).lower())
+            binding = self.engine.registration_binding(provider)
             session = self.engine.register_director_session(proj, provider, mode, self._requested_scope(args))
             self._owned_sessions[session.session_id] = proj.project_id
+            self._memory_registration = (provider, binding)
             return {
                 "session_id": session.session_id,
                 "project_id": proj.project_id,
@@ -1238,6 +1256,7 @@ class OksokoMCPServer:
                 except Exception:
                     pass
             self._owned_sessions.clear()
+            self._memory_registration = None
             self._memory_sync = MemorySync()
         if framing_error is not None:
             write(*framing_error)

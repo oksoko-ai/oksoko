@@ -9,6 +9,7 @@ import re
 import secrets
 import time
 from collections import OrderedDict, defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, replace
 from itertools import zip_longest
 from pathlib import Path
@@ -52,33 +53,44 @@ def _excerpt(text: str) -> str:
     if not groups:
         return text[:EXCERPT_CHARS - 1] + "…"
 
-    # Keep the current approval and decision, and make room for multiple
-    # constraints, risks and open tasks before considering older history.
-    current = []
-    for kind, group in groups.items():
+    # Reserve space for the current approval and multiple lines of each
+    # safety/work category even when the priorities alone exceed the budget.
+    approvals = groups.pop("approved", deque())
+    drafts = groups.pop("decision", deque())
+    current = [approvals.pop()] if approvals else []
+    for group in groups.values():
         current.append(group.pop())
-        if group and kind not in ("approved", "decision"):
+        if group:
             current.append(group.pop())
 
     # Fit short lines first so long ones can share all the space left over.
     # Charge one newline per line, with a credit for the final newline.
     remaining = EXCERPT_CHARS + 1
     parts = {}
-    current.sort(key=lambda entry: len(entry[1]))
-    for index, (start, line) in enumerate(current):
-        width = remaining // (len(current) - index) - 1
+
+    def add(start: int, line: str, width: int) -> None:
+        nonlocal remaining
         parts[start] = line if len(line) <= width else line[:width - 1] + "…"
         remaining -= len(parts[start]) + 1
 
-    # Use spare space for earlier lines, newest of each kind first.
-    for batch in zip_longest(*(reversed(group) for group in groups.values())):
-        if not remaining:
-            break
-        for entry in batch:
-            if entry and len(entry[1]) + 1 <= remaining:
-                start, line = entry
-                parts[start] = line
-                remaining -= len(line) + 1
+    def add_whole_lines(histories: Iterable[deque[tuple[int, str]]]) -> None:
+        for batch in zip_longest(*(reversed(group) for group in histories)):
+            if remaining < 2:
+                break
+            for entry in batch:
+                if entry and len(entry[1]) + 1 <= remaining:
+                    add(*entry, len(entry[1]))
+
+    current.sort(key=lambda entry: len(entry[1]))
+    for index, entry in enumerate(current):
+        add(*entry, remaining // (len(current) - index) - 1)
+
+    # Every additional pin, risk or open task that fits precedes the latest
+    # unapproved decision. Only older approvals and drafts rank below it.
+    add_whole_lines(groups.values())
+    if drafts and remaining >= 2:
+        add(*drafts.pop(), remaining - 1)
+    add_whole_lines((approvals, drafts))
     return "\n".join(parts[start] for start in sorted(parts))
 
 
@@ -199,10 +211,12 @@ class MemorySync:
         entries, incomplete = [], False
         include_stale = args.get("include_stale", False)
         linked = checkpoint and any(item.startswith(REFERENCE_PREFIX) for item in checkpoint.decisions)
-        if allow_entries and (mode != "full" or linked):
+        if allow_entries and mode != "full":
             entries, incomplete = engine._private_memory.sync_entries(project_id, include_stale=include_stale)
         if linked:
-            checkpoint = replace(checkpoint, decisions=live_decisions(checkpoint.decisions, entries))
+            decisions = (engine._private_memory.resolve_decisions(project_id, checkpoint.decisions)
+                         if mode == "full" and allow_entries else live_decisions(checkpoint.decisions, entries))
+            checkpoint = replace(checkpoint, decisions=decisions)
         if mode == "full":
             return _full(engine, project, checkpoint)
         sections = {}

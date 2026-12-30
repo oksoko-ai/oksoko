@@ -9,7 +9,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,9 +19,10 @@ from oksoko.config import GlobalConfig, resolve_paths
 from oksoko.core import OksokoEngine
 from oksoko.mcp_server import OksokoMCPServer
 from oksoko.memory import MemoryConflictError, STATE_END, STATE_START
-from oksoko.memory_projection import MAX_ENTRY_BYTES, REFERENCE_PREFIX
+from oksoko.memory_projection import MAX_ENTRY_BYTES, MAX_SYNC_ENTRIES, REFERENCE_PREFIX, record_revision
 from oksoko.memory_sync import EXCERPT_CHARS, MAX_ITEMS, MAX_PROJECTS, TTL_SECONDS, _excerpt
 from oksoko.models import WorkspaceType
+from oksoko.platform import get_platform
 
 
 class MemorySyncTests(unittest.TestCase):
@@ -38,10 +39,10 @@ class MemorySyncTests(unittest.TestCase):
         self.project = self.engine.init_project(self.path)
         self.server = self.client()
 
-    def client(self, **options):
+    def client(self, engine=None, **options):
         if not options.get("multi_project"):
             options.setdefault("bound_project_path", self.path)
-        server = OksokoMCPServer(self.engine, **options)
+        server = OksokoMCPServer(engine or self.engine, **options)
         server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         return server
 
@@ -71,6 +72,30 @@ class MemorySyncTests(unittest.TestCase):
     def register(self, server, provider):
         session = self.call(server, name="oksoko_register_session", provider=provider)
         return {k: session[k] for k in ("session_id", "fencing_token")}
+
+    def named_session(self):
+        # Separate operator and MCP engines to exercise disk-backed refresh.
+        root = self.root / "account"
+        if os.name == "nt":
+            get_platform().ensure_private_directory(root)
+        else:
+            root.mkdir(mode=0o700)
+        self.engine.add_auth_profile("codex-blue", provider="codex", config_root=root, confirm=True)
+        self.engine.update_project_config(self.path, allowed_providers=["codex-blue"])
+        with patch("oksoko.core.default_registry", return_value=AdapterRegistry()):
+            reader = OksokoEngine(paths=self.engine.paths)
+        fake = FakeAdapter("codex-blue")
+        self.enterContext(patch.object(reader.registry, "safe_discover", return_value=fake.discover()))
+        self.enterContext(patch.object(reader.registry, "safe_probe_quota", return_value=fake.probe_quota()))
+        server = self.client(reader, read_only=False)
+        return server, self.register(server, "codex-blue"), root
+
+    def publish_decisions(self, decisions):
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        self.call(server, name="oksoko_checkpoint", summary="State", next_step="Continue",
+                  decisions=decisions, **session)
+        self.call(server, name="oksoko_close_session", **session)
 
     def test_legacy_read_shape_and_strict_opt_in_schema(self):
         text = "Başlangıç.\n" + "z" * 11000 + " tail\n"
@@ -208,6 +233,62 @@ class MemorySyncTests(unittest.TestCase):
             self.assertNotIn("hidden after revocation", str(self.call(server, denied=True, **options)))
         self.call(server, name="oksoko_close_session", **session)
 
+    def test_removed_profile_cannot_read_any_mode_or_downgrade_to_an_unbound_reader(self):
+        server, session, _ = self.named_session()
+        self.save("pin:private", "restricted workspace")
+        initial = self.call(server, mode="summary")
+        self.assertIn("restricted workspace", str(initial))
+        self.engine.remove_auth_profile("codex-blue", confirm=True)
+        with patch.object(server._memory_sync, "read") as read:
+            for options in ({}, {"mode": "full"}, {"mode": "summary"}, {"mode": "search", "query": "restricted"},
+                            {"mode": "delta", "cursor": initial["cursor"], "context_retained": True}):
+                with self.subTest(options=options):
+                    result = self.call(server, denied=True, **options)
+                    self.assertIn("UNAUTHORIZED", str(result))
+                    self.assertNotIn("restricted workspace", str(result))
+            self.call(server, name="oksoko_close_session", **session)
+            server.handle_message({"jsonrpc": "2.0", "id": 3, "method": "initialize"})
+            self.call(server, mode="summary", denied=True)
+            read.assert_not_called()
+
+    def test_identical_profile_recreated_between_reads_requires_a_new_session(self):
+        server, session, root = self.named_session()
+        self.save("pin:private", "restricted workspace")
+        initial = self.call(server, mode="summary")
+        self.engine.remove_auth_profile("codex-blue", confirm=True)
+        self.engine.add_auth_profile("codex-blue", provider="codex", config_root=root, confirm=True)
+        self.call(server, mode="summary", denied=True)
+        self.call(server, mode="delta", cursor=initial["cursor"], context_retained=True, denied=True)
+        self.call(server, name="oksoko_close_session", **session)
+        replacement = self.register(server, "codex-blue")
+        fresh = self.delta(initial, server)
+        self.assertTrue(fresh["reset"])
+        self.assertIn("restricted workspace", str(fresh))
+        self.call(server, name="oksoko_close_session", **replacement)
+
+    def test_revocation_during_read_discards_the_response(self):
+        server, session, _ = self.named_session()
+        self.save("pin:private", "restricted workspace")
+        read = server._memory_sync.read
+
+        def revoke(*args, **kwargs):
+            result = read(*args, **kwargs)
+            self.engine.remove_auth_profile("codex-blue", confirm=True)
+            return result
+
+        with patch.object(server._memory_sync, "read", side_effect=revoke):
+            result = self.call(server, mode="summary", denied=True)
+            self.assertIn("UNAUTHORIZED", str(result))
+            self.assertNotIn("restricted workspace", str(result))
+        self.call(server, name="oksoko_close_session", **session)
+
+    def test_disabled_director_cannot_read_memory(self):
+        server = self.client(read_only=False)
+        session = self.register(server, "first")
+        self.engine.registry.disable("first")
+        self.call(server, mode="summary", denied=True)
+        self.call(server, name="oksoko_close_session", **session)
+
     def test_large_single_line_edits_are_small_and_exact_after_redaction(self):
         original = "ş🚦" * 2750 + "a" * 5500
         self.assertEqual(len(original), 11000)
@@ -238,11 +319,8 @@ class MemorySyncTests(unittest.TestCase):
         history, = self.engine.decision_history(project_path=self.path)
         self.assertEqual([row["value"] for row in history["revisions"]], ["old-lilac"])
         first = self.call(mode="summary")
-        server = self.client(read_only=False)
-        session = self.register(server, "first")
         ref = REFERENCE_PREFIX + f"workspace:{entry['id']} (version {current['version'][:12]})"
-        self.call(server, name="oksoko_checkpoint", summary="Current", next_step="Continue", decisions=[ref], **session)
-        self.call(server, name="oksoko_close_session", **session)
+        self.publish_decisions([ref])
         self.assertIn("periwinkle", str(self.call()))
         self.notes.write_text(f"human\n{STATE_START}\nlegacyblue\n{STATE_END}\n", encoding="utf-8")
         before = self.call(mode="summary")
@@ -264,9 +342,83 @@ class MemorySyncTests(unittest.TestCase):
         self.assertNotIn("old-lilac", str(self.engine.decision_history(project_path=self.path)))
         self.assertNotIn("periwinkle", str(self.call()))  # an old version link cannot bind to a new ID
 
+    def test_full_reference_survives_entry_limit_until_revoked(self):
+        entry = self.save("decision:earliest", "private rationale")
+        reference, = self.engine._owner_rationale_decisions(self.project)
+        self.publish_decisions([reference])
+        project = self.project.project_id
+        with self.engine._private_memory._database(write=True) as db:
+            for i in range(MAX_SYNC_ENTRIES):
+                key, version = f"decision:new-{i}", f"{i:032x}"
+                db.execute("INSERT INTO entries VALUES ('workspace', ?, ?, 'newer', ?)", (project, key, version))
+                record_revision(db, project, key, version, None)
+
+        limited = self.call(mode="summary")
+        self.assertTrue(limited["source_limit"])
+        self.assertNotIn("cursor", limited)
+        self.assertNotIn("earliest", str(limited))
+        full = self.call()
+        self.assertEqual(full, self.call(mode="full"))
+        self.assertIn(reference, full["devam_md"])
+        self.assertNotIn("private rationale", str(full))
+        self.assertEqual(full["sha256"], hashlib.sha256(full["devam_md"].encode()).hexdigest())
+        for client in (self.client(external_worker="first"),
+                       self.client(external_workflows=True, external_owner_fingerprint="a" * 64)):
+            with patch.object(self.engine._private_memory, "_database", side_effect=AssertionError):
+                self.assertNotIn("earliest", str(self.call(client)))
+        self.engine.reject_memory_decision(entry["id"], "withdrawn", project_path=self.path,
+                                           expected_version=entry["version"])
+        revoked = self.call()
+        self.assertNotIn("earliest", str(revoked))
+        self.assertIn("No rationale recorded", revoked["devam_md"])
+
+    def test_full_references_ignore_byte_limits_and_respect_versions_and_scope(self):
+        self.project = self.engine.init_project(self.path, workspace_type=WorkspaceType.RESEARCH)
+        older = self.save("decision:older", "private rationale")
+        newer = self.save("decision:newer", "new choice")
+        reference, = self.engine._owner_rationale_decisions(self.project)
+        other = self.root / "other"
+        other.mkdir()
+        self.engine.init_project(other)
+        foreign = self.engine.set_memory("workspace", "decision:foreign", "foreign", project_path=other)
+        personal = self.engine.set_memory("personal", "decision:personal", "personal")
+        note = self.save("ordinary", "note")
+        unrelated = [f"workspace:{row['id']} (version {row['version'][:12]})"
+                     for row in (foreign, personal, note)]
+        self.publish_decisions(["Manual decision", reference + ", " + ", ".join(unrelated)])
+        for limit, size in (("MAX_SYNC_BYTES", 20), ("MAX_ENTRY_BYTES", 15)):
+            with self.subTest(limit=limit), patch("oksoko.memory_projection." + limit, size):
+                self.assertTrue(self.call(mode="summary")["source_limit"])
+                self.assertEqual(self.call()["checkpoint"]["decisions"], ["Manual decision", reference])
+        self.save(older["id"], "changed", expected_version=older["version"])
+        kept = REFERENCE_PREFIX + f"workspace:{newer['id']} (version {newer['version'][:12]})"
+        self.assertEqual(self.call()["checkpoint"]["decisions"], ["Manual decision", kept])
+        self.delete(newer["id"])
+        self.assertEqual(self.call()["checkpoint"]["decisions"], ["Manual decision", "No rationale recorded"])
+
+    def test_full_reference_needs_only_legacy_metadata_and_fails_closed_without_storage(self):
+        reference = REFERENCE_PREFIX + "workspace:decision:legacy (version abcdef012345)"
+        self.publish_decisions([reference])
+        private = self.engine._private_memory
+        self.assertIn("No rationale recorded", self.call()["devam_md"])
+        self.assertFalse(private.path.exists())
+        with private._database(write=True) as db:
+            db.execute("INSERT INTO entries VALUES ('workspace', ?, 'decision:legacy', 'private', 'abcdef01234567')",
+                       (self.project.project_id,))
+
+        def metadata_only(action, table, column, *args):
+            if action == sqlite3.SQLITE_READ and table == "entries" and column == "value":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        with private._database() as db, patch.object(private, "_database", return_value=nullcontext(db)):
+            db.set_authorizer(metadata_only)
+            self.assertIn(reference, self.call()["devam_md"])
+
     def test_conflict_review_and_supersession_remove_only_the_revoked_source(self):
         old = self.save("decision-policy", "purple choice")
         new = self.save("decision_policy", "orange choice")
+        self.publish_decisions(self.engine._owner_rationale_decisions(self.project))
         initial = self.call(mode="summary")
         self.assertIn("purple choice", str(initial))
         self.assertIn("orange choice", str(initial))
@@ -275,6 +427,9 @@ class MemorySyncTests(unittest.TestCase):
         change = self.delta(initial)
         self.assertEqual(len(change["deleted"]), 1)
         self.assertNotIn("purple", str(change))
+        full = self.call()
+        self.assertNotIn(old["id"], str(full))
+        self.assertIn(new["id"], str(full))
         self.assertEqual(self.engine.search_memory("purple", project_path=self.path), [])
         latest = self.save("decision:recent", "green choice")
         self.engine.supersede_memory_decision(new["id"], latest["id"], "replacement", project_path=self.path,
@@ -285,6 +440,7 @@ class MemorySyncTests(unittest.TestCase):
         self.assertIn("green choice", str(after))
         self.assertNotIn("orange", str(after))
         self.assertNotIn(old["id"], str(after))
+        self.assertIn("No rationale recorded", self.call()["devam_md"])
         self.assertEqual(len(self.engine.decision_history(project_path=self.path)), 3)
 
     def test_stale_opt_in_and_priority_under_pressure(self):
@@ -351,6 +507,20 @@ class MemorySyncTests(unittest.TestCase):
                     self.assertIn(line, excerpt.splitlines())
                 self.assertIn(f"{decision} draft 29 ", excerpt)
                 self.assertTrue(excerpt.endswith("…"))
+
+    def test_draft_cannot_displace_repeated_priorities_even_at_exact_capacity(self):
+        for pin, risk, draft in (("[PIN]", "Risk:", "Decision:"), ("[SABİT]", "Kritik:", "Karar:")):
+            lines = [f"{tag} issue {i}" for i in range(4) for tag in (pin, risk)]
+            required = "\n".join([*lines, "Approved: Keep the backup", "Open: Test restore", "- [ ] Audit"])
+            proposal = f"{draft} pending " + "x" * EXCERPT_CHARS
+            with self.subTest(draft=draft):
+                excerpt = _excerpt(required + "\n" + proposal)
+                self.assertTrue(excerpt.startswith(required + "\n" + draft + " pending "))
+                self.assertEqual(len(excerpt), EXCERPT_CHARS)
+                self.assertTrue(excerpt.endswith("…"))
+                exact = required.ljust(EXCERPT_CHARS, "x")
+                self.assertEqual(_excerpt(proposal + "\n" + exact), exact)
+                self.assertEqual(_excerpt(exact + "\n" + proposal), exact)
 
     def test_bilingual_search_exact_ids_filenames_redaction_and_fts_parity(self):
         self.save("ops", "Kimlik doğrulama hatası. Veritabanı yedekleme. See setup.py")

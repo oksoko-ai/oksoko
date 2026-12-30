@@ -22,7 +22,7 @@ from oksoko.context_bundle import ContextSource, FailureMemoryStore, build_conte
 from oksoko.memory import MemoryConflictError, without_managed_blocks
 from oksoko.memory_concepts import concepts, is_identifier
 from oksoko.memory_projection import (
-    clear_revisions, current_entries, has_table, live_decisions, record_revision,
+    clear_revisions, current_entries, current_versions, has_table, live_decisions, record_revision,
 )
 from oksoko.models import ErrorKind, utc_now_iso
 from oksoko.platform import LinuxPlatformAdapter, WindowsPlatform, get_platform
@@ -632,6 +632,11 @@ class PrivateMemoryStore:
             if db is None:
                 return [], False
             return current_entries(db, project_id, bounded=True, include_stale=include_stale)
+
+    def resolve_decisions(self, project_id: str, decisions: list[str]) -> list[str]:
+        """Validate full-read references independently of the summary scan budgets."""
+        with self._database() as db:
+            return live_decisions(decisions, current_versions(db, project_id) if db is not None else ())
 
     def list_for_search(self, layer: str, workspace_id: str) -> list[dict]:
         if layer != "workspace":

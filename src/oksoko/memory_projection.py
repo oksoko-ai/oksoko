@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 
 from oksoko.models import utc_now_iso
@@ -80,20 +81,9 @@ def priority_kind(entry_id: str) -> str:
     return "note"
 
 
-def current_entries(db: sqlite3.Connection, project: str, *, bounded: bool = False,
-                    include_stale: bool = True) -> tuple[list[dict], bool]:
-    """Read metadata and values in one snapshot, excluding revoked rows before ranking.
-
-    The MCP path caps both metadata and payloads. Never redact an arbitrary
-    prefix of a large value, which could break a credential across the cut.
-    """
-    joins, conditions = "", []
-    if has_table(db, "workspace_revisions"):
-        joins = """LEFT JOIN workspace_revisions v ON v.project_id = e.workspace_id
-                   AND v.entry_id = e.id AND v.version = e.version"""
-        written, sequence = "v.written_at", "v.sequence"
-    else:
-        written, sequence = "NULL", "NULL"
+def _live_workspace_filter(db: sqlite3.Connection) -> str:
+    """Share project scoping and revocation rules across values and references."""
+    conditions = ["e.layer = 'workspace'", "e.workspace_id = ?"]
     if has_table(db, "decision_relations"):
         conditions.append("""NOT EXISTS (SELECT 1 FROM decision_relations r
             WHERE r.project_id = e.workspace_id AND r.entry_id = e.id)""")
@@ -102,18 +92,41 @@ def current_entries(db: sqlite3.Connection, project: str, *, bounded: bool = Fal
             WHERE c.project_id = e.workspace_id AND c.status = 'resolved' AND
             ((c.action = 'keep_left' AND c.right_id = e.id AND c.right_version = e.version)
             OR (c.action = 'keep_right' AND c.left_id = e.id AND c.left_version = e.version)))""")
+    return " AND ".join(conditions)
+
+
+def current_versions(db: sqlite3.Connection, project: str) -> Iterable[dict]:
+    """Stream live identities without loading any workspace values or revision history."""
+    query = f"SELECT e.id, e.version FROM entries e WHERE {_live_workspace_filter(db)}"
+    for row in db.execute(query, (project,)):
+        yield dict(row)
+
+
+def current_entries(db: sqlite3.Connection, project: str, *, bounded: bool = False,
+                    include_stale: bool = True) -> tuple[list[dict], bool]:
+    """Read metadata and values in one snapshot, excluding revoked rows before ranking.
+
+    The bounded MCP modes cap both metadata and payloads. Never redact an arbitrary
+    prefix of a large value, which could break a credential across the cut.
+    """
+    joins, conditions = "", _live_workspace_filter(db)
+    if has_table(db, "workspace_revisions"):
+        joins = """LEFT JOIN workspace_revisions v ON v.project_id = e.workspace_id
+                   AND v.entry_id = e.id AND v.version = e.version"""
+        written, sequence = "v.written_at", "v.sequence"
+    else:
+        written, sequence = "NULL", "NULL"
     db.create_function("memory_kind", 1, priority_kind)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
     if not include_stale:
-        conditions.append("(kind <> 'note' OR NOT stale)")
+        conditions += " AND (kind <> 'note' OR NOT stale)"
     # Reserve one place per priority category before applying either budget.
     # Use rowid only to break ties between undated legacy entries.
     query = f"""
         SELECT e.id, e.version, memory_kind(e.id) AS kind, length(CAST(e.value AS BLOB)) AS size,
                COALESCE({written} < ?, 0) AS stale, COALESCE({sequence}, 0) AS revision
         FROM entries e {joins}
-        WHERE e.layer = 'workspace' AND e.workspace_id = ?
-        {''.join(' AND ' + condition for condition in conditions)}
+        WHERE {conditions}
         ORDER BY kind = 'note',
                  ROW_NUMBER() OVER (PARTITION BY memory_kind(e.id)
                                     ORDER BY COALESCE({sequence}, 0) DESC, e.rowid DESC) > 1,
@@ -140,20 +153,25 @@ def current_entries(db: sqlite3.Connection, project: str, *, bounded: bool = Fal
     return entries, omitted
 
 
-def live_decisions(decisions: list[str], entries: list[dict]) -> list[str]:
+def live_decisions(decisions: list[str], entries: Iterable[dict]) -> list[str]:
     """Resolve generated references only against currently visible versions."""
-    if not any(item.startswith(REFERENCE_PREFIX) for item in decisions):
+    references = {
+        item: re.split(r"(?<=\)), (?=workspace:|\+\d+ more$)", item[len(REFERENCE_PREFIX):])
+        for item in decisions if item.startswith(REFERENCE_PREFIX)
+    }
+    if not references:
         return decisions
-    allowed = {
+    # Keep only matches for this checkpoint, even on an unbounded metadata scan.
+    requested = {ref for refs in references.values() for ref in refs}
+    allowed = requested.intersection(
         f"workspace:{sanitize_persisted_text(entry['id'], 64)} (version {entry['version'][:12]})"
         for entry in entries if "version" in entry and priority_kind(entry["id"]) == "decision"
-    }
+    )
     result = []
     for item in decisions:
-        if not item.startswith(REFERENCE_PREFIX):
+        if item not in references:
             result.append(item)
             continue
-        refs = re.split(r"(?<=\)), (?=workspace:|\+\d+ more$)", item[len(REFERENCE_PREFIX):])
-        current = [ref for ref in refs if ref in allowed]
+        current = [ref for ref in references[item] if ref in allowed]
         result.append(REFERENCE_PREFIX + ", ".join(current) if current else "No rationale recorded")
     return result
