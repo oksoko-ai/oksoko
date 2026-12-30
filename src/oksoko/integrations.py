@@ -245,7 +245,7 @@ def can_replace_connection(entry, *, workflows=False, single_project=False):
         return False
     protected = {"--allow-write", "--allow-workspace-write", "--external-worker", "--external-dispatch"}
     if not workflows:
-        protected.add("--external-workflows")
+        protected.update({"--external-workflows", "--external-owner-key-file"})
     if single_project:
         protected.add("--multi-project")
     return not any(arg.split("=", 1)[0] in protected for arg in args)

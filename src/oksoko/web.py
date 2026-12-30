@@ -3046,10 +3046,32 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if commit and data["confirmed"] is not True:
             raise RequestError(400, "error.rejected")
 
+        connection = None
+
         def review(plan, changes):
             # Bind confirmation to private input and output, including unrelated
             # client edits. Only the digest and public plan leave the server.
             snapshot = [[str(c.path), c.before, c.after, c.action] for c in changes]
+            if connection is not None:
+                if clients.panel_connection_state(engine.paths, data["profile"], data["mode"]) != connection:
+                    raise RequestError(409, "error.local_state")
+                snapshot.append(connection[1])
+            if rollback:
+                for change in changes:
+                    if change.kind != "mcp":
+                        continue
+                    owners = []
+                    for content in (change.before, change.after):
+                        _, entry = clients._parse(content, change.path.suffix == ".toml")
+                        args = (entry or {}).get("args", [])
+                        if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+                            raise RequestError(409, "error.local_state")
+                        if any(arg.startswith("--external-") for arg in args):
+                            key, identity = clients.panel_workflow_owner(engine.paths, entry)
+                            owners.append((str(key), identity))
+                    if len(set(owners)) > 1:
+                        raise RequestError(409, "error.local_state")
+                    snapshot.extend(owners)
             digest = hashlib.sha256(json.dumps([plan, snapshot], sort_keys=True).encode()).hexdigest()
             if commit and (plan.get("blocked") or data["revision"] != digest):
                 raise RequestError(409, "error.local_state")
@@ -3059,14 +3081,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 removed = {str(c.path) for c in changes if c.kind == "owner_key" and c.after is None}
                 if removed:
                     restored = {c.path: c.after for c in changes if c.kind == "mcp"}
-                    for profile in clients.discover_client_profiles(engine.paths):
-                        content = (restored[profile.mcp_path] if profile.mcp_path in restored
-                                   else integrations._load(profile.mcp_path))
-                        status, entry = clients._parse(content, profile.provider == "codex")
-                        args = (entry or {}).get("args", [])
-                        if (status not in {"missing", "present"} or not isinstance(args, list)
-                                or any(isinstance(arg, str) and arg.split("=", 1)[-1] in removed for arg in args)):
-                            raise RequestError(409, "error.local_state")
+                    clients.require_unreferenced_keys(engine.paths, removed, restored)
                 return
             for change in changes:
                 if not change.before:
@@ -3087,7 +3102,10 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 if rollback:
                     return clients.rollback_integration_updates(engine.paths, data["backup_id"],
                                                                 confirm=commit, review=review)
+                if data["mode"] != clients.SKILL_ONLY:
+                    connection = clients.panel_connection_state(engine.paths, data["profile"], data["mode"])
                 return clients.apply_integration_updates(engine.paths, profiles=[data["profile"]],
+                                                         owner_key_file=connection[0] if connection else None,
                                                          mode=data["mode"], confirm=commit, review=review)
         except (ValueError, OSError):
             raise RequestError(409, "error.local_state") from None

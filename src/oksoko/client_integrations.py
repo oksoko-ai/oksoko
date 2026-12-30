@@ -142,6 +142,73 @@ def _valid_project(paths, binding):
         return False
 
 
+def _validate_owner(value, info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not re.fullmatch(r"[0-9a-f]{64}\n?", value)
+            or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
+        raise ValueError("Invalid or insecure external owner key")
+
+
+def _owner_digest(key):
+    value = integrations._load(key)
+    if value is None:
+        return None
+    _validate_owner(value, key.lstat())
+    return _digest(value)
+
+
+def panel_workflow_owner(paths, entry, oksoko_bin=None):
+    """Accept only this installation's workflow registration and its existing private key."""
+    args = (entry or {}).get("args")
+    if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
+        raise ValueError("Invalid workflow arguments")
+    option = "--external-owner-key-file="
+    if args[-1].startswith(option):
+        entry = dict(entry, args=[*args[:-1], option[:-1], args[-1][len(option):]])
+    key = Path(entry["args"][-1])
+    if not key.is_absolute() or entry != _entry(paths, WORKFLOWS, oksoko_bin, key):
+        raise ValueError("Unrecognized workflow connection")
+    digest = _owner_digest(key)
+    if digest is None:
+        raise ValueError("Missing external owner key")
+    return key, digest
+
+
+def require_unreferenced_keys(paths, keys, restored):
+    """Do not create or remove an owner still referenced by a different connection."""
+    for profile in discover_client_profiles(paths):
+        content = (restored[profile.mcp_path] if profile.mcp_path in restored
+                   else integrations._load(profile.mcp_path))
+        status, entry = _parse(content, profile.provider == "codex")
+        args = (entry or {}).get("args", [])
+        if (status not in {"missing", "present"} or not isinstance(args, list)
+                or any(not isinstance(arg, str) or arg in keys or arg.split("=", 1)[-1] in keys
+                       for arg in args)):
+            raise ValueError("Cannot verify exclusive owner key use")
+
+
+def panel_connection_state(paths, profile_id, mode):
+    """Include unchanged configuration and owner identity in the private Panel revision."""
+    profile = next((p for p in discover_client_profiles(paths) if p.profile_id == profile_id), None)
+    if profile is None:
+        raise ValueError("Unknown client profile")
+    content = integrations._load(profile.mcp_path)
+    status, entry = _parse(content, profile.provider == "codex")
+    if status == "incompatible" or (status == "corrupt" and content.strip()):
+        raise ValueError("Invalid client configuration")
+    key = paths.config_dir / "external-owner.key"
+    digest = None
+    if entry is not None and entry != _entry(paths, READONLY, None, key):
+        if mode != WORKFLOWS:
+            raise ValueError("Existing connection requires explicit review")
+        key, digest = panel_workflow_owner(paths, entry)
+    elif mode == WORKFLOWS:
+        digest = _owner_digest(key)
+        if digest is None:
+            require_unreferenced_keys(paths, {str(key)}, {profile.mcp_path: None})
+    return key, [str(profile.mcp_path), content, str(key), digest]
+
+
 def _audit_mcp(paths, profile, oksoko_bin):
     path = profile.mcp_path
     try:
@@ -176,9 +243,10 @@ def _audit_mcp(paths, profile, oksoko_bin):
                and all(env.get(k) == v for k, v in pins.items())
                and env.get("OKSOKO_HOME") == pins.get("OKSOKO_HOME"))
     if result["mode"] == WORKFLOWS:
-        option = "--external-owner-key-file"
-        current = (current and option in args and args.index(option) + 1 < len(args)
-                   and Path(args[args.index(option) + 1]).is_absolute())
+        try:
+            panel_workflow_owner(paths, entry, oksoko_bin)
+        except (ValueError, OSError):
+            return dict(result, status="incompatible")
     return dict(result, status="current" if current else "outdated")
 
 
@@ -352,9 +420,8 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
         else:
             if existing is None:
                 changes.insert(0, _Change(key, "owner_key", None, None, "create"))
-            elif (not re.fullmatch(r"[0-9a-f]{64}\n?", existing)
-                  or (os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600))):
-                raise ValueError("Invalid or insecure external owner key")
+            else:
+                _validate_owner(existing, info)
     plan = {"mode": mode, "profiles": effective_profiles, "changes": [c.preview() for c in changes],
             "change_count": len(changes), "blocked": any(c.action == "blocked" for c in changes),
             "applied": False, "backup_id": None}

@@ -307,3 +307,99 @@ class PanelIntegrationTests(fixture.LocalStateCase):
                 backup = result["backup_id"]
         self.request("POST", BASE + "rollback-preview", 409, data={"backup_id": backup})
         self.assertTrue((self.engine.paths.config_dir / "external-owner.key").is_file())
+
+    def test_custom_workflow_owner_is_preserved_and_reviewed(self):
+        from oksoko import client_integrations as clients
+
+        key = self.home / "custom.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        config = self.home / ".claude.json"
+        entry = clients._entry(self.engine.paths, clients.WORKFLOWS, None, key)
+        config.write_text(json.dumps({"mcpServers": {"oksoko": entry}}))
+        original = config.read_bytes()
+        body = {"profile": "claude", "mode": clients.WORKFLOWS}
+        plan, _ = self.request("POST", BASE + "client-preview", data=body)
+        self.assertEqual([c["kind"] for c in plan["changes"]], ["skill"])
+        confirm = {**body, "confirmed": True, "revision": plan["revision"]}
+        other = self.home / "alternate.key"
+        other.write_bytes(key.read_bytes())
+        other.chmod(0o600)
+        alternate = clients._entry(self.engine.paths, clients.WORKFLOWS, None, other)
+        config.write_text(json.dumps({"mcpServers": {"oksoko": alternate}}))
+        self.request("POST", BASE + "client-apply", 409, data=confirm)
+        config.write_bytes(original)
+        if os.name != "nt":
+            key.chmod(0o644)
+            self.request("POST", BASE + "client-apply", 409, data=confirm)
+            key.chmod(0o600)
+        key.write_text("b" * 64)
+        self.request("POST", BASE + "client-apply", 409, data=confirm)
+        key.unlink()
+        self.request("POST", BASE + "client-apply", 409, data=confirm)
+        self.request("POST", BASE + "client-preview", 409, data=body)
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        result, _ = self.request("POST", BASE + "client-apply", data=confirm)
+        self.assertTrue(result["applied"])
+        self.assertEqual(config.read_bytes(), original)
+        check, _ = self.request("POST", BASE + "client-check", data=body)
+        self.assertTrue(check["tools"])
+        backup = {"backup_id": result["backup_id"]}
+        undo, _ = self.request("POST", BASE + "rollback-preview", data=backup)
+        self.request("POST", BASE + "rollback", data={**backup, "confirmed": True, "revision": undo["revision"]})
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(key.read_text(), "a" * 64)
+        self.assertFalse((self.engine.paths.config_dir / "external-owner.key").exists())
+
+    def test_unfamiliar_workflow_connections_are_protected(self):
+        from oksoko import client_integrations as clients
+
+        key = self.home / "custom.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        config = self.home / ".claude.json"
+        entry = clients._entry(self.engine.paths, clients.WORKFLOWS, None, key)
+        body = {"profile": "claude", "mode": clients.WORKFLOWS}
+        for patch_entry in ({"command": "unknown"}, {"env": {"OKSOKO_HOME": "/different"}},
+                            {"args": entry["args"][:-2]}, {"args": entry["args"] + entry["args"][-2:]},
+                            {"args": entry["args"] + ["--read-only"]}, {"args": entry["args"][:-1] + ["relative"]}):
+            with self.subTest(fields=list(patch_entry)):
+                config.write_text(json.dumps({"mcpServers": {"oksoko": {**entry, **patch_entry}}}))
+                self.request("POST", BASE + "client-preview", 409, data=body)
+
+    def test_shared_missing_owner_cannot_be_recreated_by_another_profile(self):
+        body = {"profile": "claude", "mode": "multi_project_workflows"}
+        plan, _ = self.request("POST", BASE + "client-preview", data=body)
+        self.request("POST", BASE + "client-apply", data={**body, "confirmed": True, "revision": plan["revision"]})
+        key = self.engine.paths.config_dir / "external-owner.key"
+        key.unlink()
+        for profile in ("claude", "codex"):
+            self.request("POST", BASE + "client-preview", 409, data={**body, "profile": profile})
+        self.assertFalse(key.exists())
+
+    def test_workflow_owner_review_includes_rollback(self):
+        from oksoko import client_integrations as clients
+
+        key = self.home / "custom.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        config = self.home / ".claude.json"
+        entry = clients._entry(self.engine.paths, clients.WORKFLOWS, None, key)
+        entry["args"][-2:] = ["--external-owner-key-file=" + str(key)]
+        config.write_text(json.dumps({"mcpServers": {"oksoko": entry}}))
+        original = config.read_bytes()
+        body = {"profile": "claude", "mode": clients.WORKFLOWS}
+        plan, _ = self.request("POST", BASE + "client-preview", data=body)
+        result, _ = self.request("POST", BASE + "client-apply",
+                                 data={**body, "confirmed": True, "revision": plan["revision"]})
+        self.assertEqual(json.loads(config.read_text())["mcpServers"]["oksoko"]["args"][-1], str(key))
+        backup = {"backup_id": result["backup_id"]}
+        undo, _ = self.request("POST", BASE + "rollback-preview", data=backup)
+        confirm = {**backup, "confirmed": True, "revision": undo["revision"]}
+        key.write_text("b" * 64)
+        self.request("POST", BASE + "rollback", 409, data=confirm)
+        key.write_text("a" * 64)
+        self.request("POST", BASE + "rollback", data=confirm)
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(key.read_text(), "a" * 64)

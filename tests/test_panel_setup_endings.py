@@ -93,8 +93,44 @@ for (const mode of ["skill_only","multi_project_readonly","multi_project_workflo
     assert.match(dialog.textContent, /Restart.*unverified/);
     assert.equal(!!dialog.querySelector("textarea"), mode === "skill_only" ||
       mode === "multi_project_workflows" && queue_running);
+    const draft = dialog.querySelector("textarea");
+    if (draft) {
+      assert.match(draft.value, /run --mode solo --scope read_only --agent codex/);
+      assert.doesNotMatch(draft.value, /work_submit|work submit|workspace_write/);
+    }
     dialog.close();
   }
+}
+""")
+
+    def test_client_task_pins_named_account_and_refuses_cross_account_failover(self):
+        self.browser(r"""
+const account = {id:"codex-work", ready:true, routable:true};
+const setup = {steps:{system:true, workspace:true}, providers:[account]};
+local.set("oksoko.setup.choices", JSON.stringify({purposes:["client"], providerId:account.id, step:"summary"}));
+const mode = "multi_project_workflows";
+local.set("oksoko.connection", JSON.stringify({profile:"claude", mode}));
+for (const auto_failover of [false, true]) {
+  globalThis.fetch = async path => {
+    if (path === "/api/projects") return json({projects:[{id:"p", name:"P", writable:true, auto_failover,
+      providers:["codex",account.id]}]});
+    if (path === "/api/agents/status?project_id=p") return json({agents:[account]});
+    assert.equal(path, "/api/integrations/clients");
+    return json({queue_running:true, profiles:[{profile_id:"claude", skills:[{status:"current"}],
+      mcp:{status:"current",mode}}]});
+  };
+  const dialog = showSetup(context, setup, true);
+  await flush();
+  const draft = dialog.querySelector("textarea");
+  if (auto_failover) {
+    assert.equal(!!draft, false);
+    assert.match(dialog.textContent, /Automatic failover/);
+  } else {
+    assert.match(draft.value, /--project "\$PROJECT" --json run --mode solo --scope read_only --agent codex-work /);
+    assert.match(draft.value, /local CLI only/);
+    assert.doesNotMatch(draft.value, /work_submit|work submit|workspace_write/);
+  }
+  dialog.close();
 }
 """)
 

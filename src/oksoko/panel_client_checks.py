@@ -27,10 +27,11 @@ def check_connection(paths, profile_id: str, mode: str) -> dict:
         if cli:
             command.extend(["--json", "setup", "check"])
         else:
-            key = paths.config_dir / "external-owner.key"
-            expected = clients._entry(paths, mode, None, key)
             _, actual = clients._parse(integrations._load(profile.mcp_path), profile.provider == "codex")
-            if actual != expected:
+            key = None
+            if mode == clients.WORKFLOWS:
+                key, _ = clients.panel_workflow_owner(paths, actual)
+            elif actual != clients._entry(paths, mode, None, key):
                 return result
             command.extend(["mcp-serve", "--multi-project"])
             if mode == clients.READONLY:

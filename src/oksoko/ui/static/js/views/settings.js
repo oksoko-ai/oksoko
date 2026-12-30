@@ -410,10 +410,11 @@ function clientConnections(ctx, refreshLegacy) {
       const cli = mode.value === "skill_only";
       const tasks = mode.value === "multi_project_workflows";
       const configured = client.mcp.status === "current" && client.mcp.mode === mode.value;
+      const incompatible = !cli && client.mcp.status === "incompatible";
       const blocked = client.skills.some(s => s.status === "blocked") || client.mcp.status === "blocked";
       const stronger = client.mcp.mode === "multi_project_workflows" && mode.value === "multi_project_readonly";
-      preview.disabled = blocked || stronger;
-      test.disabled = blocked || stronger;
+      preview.disabled = blocked || stronger || incompatible;
+      test.disabled = blocked || stronger || incompatible;
       checks.replaceChildren(...[
         h("p", null, tr("Selected access", "Seçilen erişim"), " · ", modes[mode.value]),
         h("p", {class: "muted"}, tr("Discovery and preview grant no access. Confirm the preview to change local files.",
@@ -423,6 +424,10 @@ function clientConnections(ctx, refreshLegacy) {
             client.mcp.status === "missing" ? t("int_absent") : t("unverified"))),
         blocked && h("p", {class: "error"}, tr("Blocked profile. Check file access or choose another profile.",
           "Profil engelli. Dosya erişimini kontrol edin veya başka profil seçin.")),
+        incompatible && h("p", {class: "error"}, tr("Check the existing MCP connection and owner key before updating.",
+          "Güncellemeden önce mevcut MCP bağlantısını ve sahip anahtarını kontrol edin.")),
+        tasks && h("p", null, tr("MCP tasks use project routing. Setup uses the local CLI for a selected account.",
+          "MCP görevleri proje yönlendirmesini kullanır. Kurulum seçili hesap için yerel CLI’ı kullanır.")),
         stronger && h("p", {class: "error"}, tr("Existing task access is protected. Monitoring would replace it.",
           "Mevcut görev erişimi korunuyor. İzleme bu erişimi değiştirir.")),
         h("p", null, "Skill · ", t(skill ? "int_current" : "int_update")),

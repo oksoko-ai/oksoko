@@ -47,7 +47,10 @@ const copy = {
   restart: ["Restart the client. Skill discovery and access in the new session are unverified.", "İstemciyi yeniden başlatın. Yeni oturumda beceri keşfi ve erişim doğrulanmadı."],
   monitor: ["Monitoring cannot submit tasks. Check the read-only MCP tools in the new session.", "İzleme görev veremez. Yeni oturumda salt okunur MCP araçlarını kontrol edin."],
   cli: ["Check the Oksoko Skill and local CLI before running this in your client.", "İstemcide çalıştırmadan önce Oksoko becerisini ve yerel CLI’ı kontrol edin."],
-  tools: ["Check the Skill, MCP connection and task tools in your client first. File writes require separate approval.", "Önce istemcide beceriyi, MCP bağlantısını ve görev araçlarını kontrol edin. Dosya yazma ayrıca onay gerektirir."],
+  direct: ["MCP cannot select one account. Use the local CLI only. Set PROJECT to the verified absolute path registered for this project ID. Stop if failover can switch accounts.",
+    "MCP tek bir hesap seçemez. Yalnızca yerel CLI’ı kullan. PROJECT değişkenini bu proje kimliği için kayıtlı ve doğrulanmış mutlak yola ayarla. Başka hesaba otomatik geçiş mümkünse dur."],
+  failover: ["Automatic failover could switch accounts. Choose a project restricted to this account or with automatic failover off.",
+    "Otomatik geçiş hesabı değiştirebilir. Yalnızca bu hesaba izin veren veya otomatik geçişi kapalı bir proje seçin."],
   queue: ["The local task queue is stopped.", "Yerel görev kuyruğu durdu."],
   copy: ["Copy first task for the client", "İstemci için ilk görevi kopyala"],
   copied: ["Copied", "Kopyalandı"],
@@ -326,7 +329,7 @@ export function showSetup(ctx, initial, reopen = false) {
         if (selected.has("client")) {
           const client = h("div", {class: "stack"});
           action.replaceChildren(message("clientReady"), h("strong", null, agentLabel(agent)), client);
-          void clientTask(client, id, agent.id);
+          void clientTask(client, options.find(p => p.id === id), agent.id);
           if (!selected.has("panel")) return;
         } else action.replaceChildren();
         const start = primary(message("first"), () => void run(start, error, async () => {
@@ -368,7 +371,7 @@ export function showSetup(ctx, initial, reopen = false) {
     return h("a", {class: "button", href: "#/settings?tab=integrations", onclick: dismiss}, t("integrations"));
   }
 
-  async function clientTask(target, id, account) {
+  async function clientTask(target, project, account) {
     let choice;
     try { choice = JSON.parse(localStorage.getItem("oksoko.connection")); } catch {}
     if (!choice?.profile) return;
@@ -389,8 +392,14 @@ export function showSetup(ctx, initial, reopen = false) {
         target.append(message("queue"));
         return;
       }
-      const prompt = [cli ? "Oksoko Skill · CLI" : "Oksoko MCP", t("projects") + " · " + id, message("account") + " · " + account,
-        message("example"), message("reply")].join("\n");
+      if (project.auto_failover && project.providers.length > 1) {
+        target.append(message("failover"));
+        return;
+      }
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(account)) return;
+      const prompt = [message("direct"), t("projects") + " · " + project.id, message("account") + " · " + account,
+        `oksoko --project "$PROJECT" --json run --mode solo --scope read_only --agent ${account} "${message("example")}"`,
+        message("reply")].join("\n");
       const draft = h("textarea", {readonly: true, rows: 5, value: prompt, "aria-label": message("copy")});
       const copyTask = primary(message("copy"), async () => {
         try {
@@ -398,7 +407,7 @@ export function showSetup(ctx, initial, reopen = false) {
           copyTask.textContent = message("copied");
         } catch { draft.focus(); draft.select(); }
       });
-      target.append(h("p", null, message(cli ? "cli" : "tools")), draft, copyTask);
+      target.append(h("p", null, message("cli")), draft, copyTask);
     } catch (problem) {
       target.replaceChildren(h("p", {class: "error"}, problem.message));
     }
