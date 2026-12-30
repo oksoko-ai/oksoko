@@ -36,9 +36,13 @@ Providers use different usage models (`QuotaModelType`: `subscription`, `short_w
 - When multiple active windows exist (e.g., 5-hour window at 80% remaining and 7-day window at 12% remaining), the **bottleneck** (`min(remaining_pct)`) governs usable capacity.
 - **Capability & Enablement Filtering:** Disabled adapters and adapters missing required capabilities (e.g., `director_capable` for directors, `file_editing` for `workspace_write`) are excluded automatically.
 
-## 2. `MAX_QUOTA` Routing & Quota Reserve
+## 2. `SMART_ROUTING`, `MAX_QUOTA` & Quota Reserve
 
-Default policy is `MAX_QUOTA`:
+Clean factory default for new installations and new projects is `SMART_ROUTING` (existing installations and projects keep their explicit policy). Use `oksoko config --global-routing-policy POLICY` to set the default for new projects, `oksoko config --routing-policy POLICY` for the current project, and `oksoko config --show` to inspect both `global_routing_policy` and `project_routing_policy`.
+
+Under `SMART_ROUTING`, direct CLI and TEAM runs use the same verified-history rule as `AUTO` for compatible models and efforts per role, while explicit flags and saved project preferences take precedence. When fewer than 3 comparable verified outcomes exist in the last 60 days, routing falls back to quota-based selection (`MAX_QUOTA`) and defaults. Planned and reported selections remain distinct.
+
+Under `MAX_QUOTA` (or as the quota fallback):
 1. Filter agents to those that are:
    - authorized in the project's provider allowlist,
    - installed and not `auth_required` / `offline` / `exhausted`,

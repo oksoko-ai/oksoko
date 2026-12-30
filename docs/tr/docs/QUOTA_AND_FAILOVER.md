@@ -35,9 +35,13 @@ Sağlayıcıların kullanım modelleri farklıdır (`QuotaModelType`: `subscript
 - Birden fazla etkin pencere varsa kullanılabilir kapasiteyi **en düşük kalan oran** (`min(remaining_pct)`) belirler. Örneğin beş saatlik pencerede %80, yedi günlük pencerede %12 kalmışsa %12 esas alınır.
 - **Yetenek ve etkinlik denetimi.** Devre dışı bağdaştırıcılar ve gerekli yeteneği bulunmayanlar otomatik olarak elenir. Örneğin yöneticiler için `director_capable`, `workspace_write` için `file_editing` gerekir.
 
-## 2. `MAX_QUOTA` ile yönlendirme ve kota rezervi
+## 2. `SMART_ROUTING`, `MAX_QUOTA` ve kota rezervi
 
-Varsayılan politika `MAX_QUOTA`’dır:
+Yeni kurulumlar ve yeni projeler için temiz fabrika varsayılanı `SMART_ROUTING`’tir (mevcut kurulumlar ve projeler açık politikalarını korur). Yeni projelerin varsayılanı için `oksoko config --global-routing-policy POLICY`, geçerli proje için `oksoko config --routing-policy POLICY` ve her ikisini (`global_routing_policy` ile `project_routing_policy`) görmek için `oksoko config --show` kullanın.
+
+`SMART_ROUTING` altında doğrudan CLI ve TEAM çalıştırmaları, rol başına uyumlu model ve eforlar için `AUTO` ile aynı doğrulanmış geçmiş kuralını kullanır; açık seçenekler ve kayıtlı proje tercihleri önceliklidir. Son 60 günde 3'ten az karşılaştırılabilir doğrulanmış sonuç varsa yönlendirme kotaya dayalı seçime (`MAX_QUOTA`) ve varsayılanlara döner. Planlanan ve bildirilen seçimler ayrı tutulur.
+
+`MAX_QUOTA` altında (veya kota yedeği olarak):
 1. Yalnızca şu koşulları sağlayan ajanlar değerlendirilir:
    - projenin sağlayıcı izin listesinde yer alması,
    - kurulu olması ve `auth_required`, `offline` veya `exhausted` durumunda olmaması,

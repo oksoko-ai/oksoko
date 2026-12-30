@@ -4,6 +4,13 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.9]
+
+- Yeni kurulumlar ve yeni projeler için `SMART_ROUTING` temiz fabrika varsayılanı yapıldı; mevcut açık yönlendirme politikaları korunur. Yeni projelerin varsayılanı için `oksoko config --global-routing-policy POLICY` eklendi, `--routing-policy POLICY` geçerli projeyi güncellemeyi sürdürür ve `oksoko config --show` çıktısı `global_routing_policy` ile `project_routing_policy` alanlarını gösterir.
+- Doğrudan CLI ve TEAM çalıştırmaları, rol başına uyumlu model ve eforlar için `AUTO` ile aynı doğrulanmış geçmiş kuralını kullanır; açık seçenekler ve kayıtlı proje tercihleri önceliklidir. Son 60 günde 3'ten az karşılaştırılabilir doğrulanmış sonuç varsa yönlendirme kotaya ve varsayılanlara döner; planlanan ve bildirilen seçimler ayrı tutulur.
+- Yerel MCP `oksoko_read_memory` aracına mevcut varsayılan `full` okumanın yanında `summary`, imleç tabanlı `delta` (`context_retained`, `context_compacted` ve otomatik `summary` sıfırlamaları) ve `search` kipleri ile `full` dışındaki kiplerde isteğe bağlı `include_stale` eklendi. Bellek güvenilmeyen bağlam olarak kalır; K01 kaynak okuma makbuzu yerine geçmez, yazma yetkisi vermez, test kanıtı sayılmaz ve yeniden oynatma yetkisi vermez.
+- Ardından düz metin gelen alıntılanmış satır içi `[truncated]` ifadelerindeki yanlış pozitifler azaltıldı; gerçek kırpılma engellenmeye devam eder.
+
 ## [0.8.8]
 
 - İsteğe bağlı Arena karşılaştırması, aynı oturumda iki salt okunur Codex isteği ve çevrimdışı harcama denemesi eklendi.

@@ -8,7 +8,7 @@
 
 # Oksoko
 
-In v0.8.8, [save project defaults](docs/USAGE.md#saved-project-preferences) for local CLI runs.
+In v0.8.9, new installations and projects default to `SMART_ROUTING` (preserving existing policies), direct CLI and TEAM runs share verified-history selection, and local MCP `oksoko_read_memory` adds `summary`, `delta`, and `search` modes ([Usage](docs/USAGE.md#8-state-review-billing-and-prompt-recovery)).
 
 **English** | [Türkçe](docs/tr/README.md)
 

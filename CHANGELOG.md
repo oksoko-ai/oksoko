@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.9]
+
+- Make `SMART_ROUTING` the clean factory default for new installations and new projects while preserving existing explicit routing policies. Add `oksoko config --global-routing-policy POLICY` for new-project defaults, keep `--routing-policy POLICY` for the current project, and show both `global_routing_policy` and `project_routing_policy` in `oksoko config --show`.
+- Apply the same verified-history selection rule as `AUTO` to direct CLI and TEAM runs for compatible models and efforts per role, while keeping explicit flags and saved project preferences first. Fall back to quota and defaults when fewer than 3 comparable verified outcomes exist in the last 60 days, and keep planned and reported selections distinct.
+- Extend local MCP `oksoko_read_memory` with `summary`, cursor-based `delta` (`context_retained`, `context_compacted`, and automatic `summary` resets), and `search` modes alongside the existing default `full` read, with optional `include_stale` on non-`full` modes. Memory remains untrusted context and cannot satisfy K01 source-read receipts, authorize writes, claim test evidence, or authorize replay.
+- Reduce false positives on quoted inline literal `[truncated]` text when prose follows, while continuing to block real truncation.
+
 ## [0.8.8]
 
 - Add opt-in Arena comparisons, paired read-only Codex requests and an offline spend simulation with zero default caps.
