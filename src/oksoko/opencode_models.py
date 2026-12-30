@@ -14,7 +14,12 @@ from oksoko.private_state import PrivateJsonState
 from oksoko.security import redact_secrets
 
 _FREE_MODEL = re.compile(r"opencode/[A-Za-z0-9][A-Za-z0-9._-]{0,113}-free")
-_CATEGORIES = {"analysis:" + label for label in ("comparison", "summary", "review", "analysis")}
+_CATEGORIES = {
+    "analysis:" + label for label in (
+        "comparison", "summary", "review", "analysis", "schema",
+        "documentation", "fix", "test", "report", "feature",
+    )
+}
 _ROLES = {"director", "worker", "council"}
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\+00:00")
 _MAX_OUTCOMES = 512
