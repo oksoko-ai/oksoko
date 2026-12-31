@@ -49,3 +49,32 @@ class WorkEvidenceTests(TestCase):
             self.assertEqual(reported_counts(dict(input_tokens=10, cached_input_tokens=bad)), {"input_tokens": 10})
         separate = dict(input_tokens=1, cache_read_input_tokens=90, cache_creation_input_tokens=0)
         self.assertEqual(reported_counts(separate), separate)
+
+    def test_four_unavailable_profiles_do_not_expand_the_allowlist(self):
+        lost = [panel.FakeAdapter(name, quota_snapshot=panel.QuotaSnapshot(
+            name, panel.Availability.AUTH_REQUIRED, confidence="high",
+        )) for name in ("alpha", "beta", "gamma", "delta")]
+        survivor = panel.measured_fake("survivor")
+        outsider = panel.measured_fake("outside")
+        work = self.make_service(providers=[*lost, survivor])
+        work.engine.registry.register(outsider)
+        allowed = list(work.engine.config.allowed_providers)
+        request = self.data("Summarize: Deployment completed.", mode="auto")
+        job = self.execute(work, work.submit(None, request))
+        self.assertEqual(work.submit(None, request)["id"], job["id"])
+        self.assertEqual(len(survivor.calls), 1)
+        self.assertEqual(work.get(job["id"])["result"], job["result"])
+        self.assertTrue(all(not a.calls for a in [*lost, outsider]))
+        self.assertEqual(allowed, work.engine.config.allowed_providers)
+
+    def test_no_admitted_alternative_stops_without_a_call(self):
+        lost = panel.FakeAdapter("expired", quota_snapshot=panel.QuotaSnapshot(
+            "expired", panel.Availability.AUTH_REQUIRED, confidence="high",
+        ))
+        work = self.make_service(providers=[lost])
+        job = work.submit(None, self.data("Summarize: Deployment completed.", mode="auto"))
+        work._run(work._claim())
+        saved = work.get(job["id"])
+        self.assertNotEqual(saved["status"], "succeeded")
+        self.assertTrue(saved["error"])
+        self.assertFalse(lost.calls)
