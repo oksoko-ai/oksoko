@@ -972,6 +972,82 @@ class FreshClientIntegrationTests(unittest.TestCase):
             clients.rollback_integration_updates(paths, result["backup_id"], confirm=True)
             self.assertEqual(self.config.read_text(), saved)
 
+    def test_macos_pre_fingerprint_workflow_rollback(self):
+        import io
+        from unittest.mock import Mock
+        from oksoko import cli
+        from oksoko.web import _PanelHandler, RequestError
+
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        home = {"OKSOKO_HOME": str(self.cwd / "explicit")}
+        self.enterContext(patch.dict(os.environ, home))
+        paths = resolve_paths()
+        key = self.cwd / "custom.key"
+        other = self.cwd / "other.key"
+        for path, value in ((key, "a"), (other, "b")):
+            path.write_text(value * 64)
+            path.chmod(0o600)
+        handler = Mock()
+        handler.server.jobs.engine.paths = paths
+
+        def panel(operation, **body):
+            handler._control_body.return_value = body
+            return _PanelHandler._client_connections(handler, operation, handler.path)
+
+        with patch.object(clients, "_environment", return_value=home):
+            split = clients._entry(paths, clients.WORKFLOWS, None, key)
+            joined = dict(split, args=[*split["args"][:-2], f"--external-owner-key-file={key}"])
+            readonly = clients._entry(paths, clients.READONLY, None, key)
+        for via, previous in (("cli", joined), ("panel", joined), ("panel", readonly), ("panel", None)):
+            with self.subTest(via=via, previous=previous):
+                saved = clients._merge("", True, previous) if previous else None
+                if saved is None:
+                    self.config.unlink(missing_ok=True)
+                else:
+                    self.config.write_text(saved)
+                with patch.object(clients, "_environment", return_value=home):
+                    result = clients.apply_integration_updates(
+                        paths, profiles=["codex"], owner_key_file=key, confirm=True)
+                backup = result["backup_id"]
+                installed = self.config.read_text()
+                self.assertEqual(clients._parse(installed, True)[1], split)
+                with patch("oksoko.panel_client_checks.subprocess", TimeoutExpired=subprocess.TimeoutExpired) as probe:
+                    self.assertFalse(check_connection(paths, "codex", clients.WORKFLOWS)["mcp"])
+                    probe.run.assert_not_called()
+                if via == "cli":
+                    args = ["--json", "integrate", "--rollback", backup]
+                    with patch("sys.stdout", new_callable=io.StringIO):
+                        self.assertEqual(cli.main(args), 0)
+                        self.assertEqual(self.config.read_text(), installed)
+                        self.assertEqual(cli.main([*args, "--confirm"]), 0)
+                else:
+                    plan = panel("rollback-preview", backup_id=backup)
+                    self.assertEqual(self.config.read_text(), installed)
+                    self.assertTrue(panel("rollback", backup_id=backup, confirmed=True,
+                                          revision=plan["revision"])["rolled_back"])
+                self.assertEqual(self.config.read_text() if self.config.exists() else None, saved)
+
+        # Even a matching backup digest cannot authorize another owner or environment.
+        saved = clients._merge("", True, joined)
+        for invalid in (dict(split, args=[*split["args"][:-1], str(other)]),
+                        dict(split, env={"OKSOKO_HOME": str(self.cwd)}),
+                        dict(split, env={**home, "HOME": str(self.home)}),
+                        dict(split, env={**home, clients.MCP_ROOTS_ENV: "0" * 64})):
+            installed = clients._merge("", True, invalid)
+            self.config.write_text(installed)
+            change = clients._Change(self.config, "mcp", saved, installed, "update")
+            backup = clients._backup(paths, [change], self.home)
+            with self.assertRaises(ValueError):
+                clients.rollback_integration_updates(paths, backup, confirm=True)
+            with self.assertRaises(RequestError):
+                panel("rollback-preview", backup_id=backup)
+            if invalid["env"] != home:
+                # With no saved owner, only the Panel review checks the installed entry.
+                created = clients._Change(self.config, "mcp", None, installed, "create")
+                with self.assertRaises(RequestError):
+                    panel("rollback-preview", backup_id=clients._backup(paths, [created], self.home))
+            self.assertEqual(self.config.read_text(), installed)
+
     def test_macos_legacy_workflow_update_cli_and_panel(self):
         import io
         from unittest.mock import Mock

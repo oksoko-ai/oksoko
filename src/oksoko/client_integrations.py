@@ -737,7 +737,7 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
             if launcher is not None and not isinstance(launcher, str):
                 raise ValueError("Invalid saved launcher")
             saved_owner = panel_workflow_owner(paths, previous, launcher, allow_legacy=True)
-            if saved_owner != panel_workflow_owner(paths, current, launcher):
+            if saved_owner != panel_workflow_owner(paths, current, launcher, allow_legacy=True):
                 raise ValueError("Rollback would replace a workflow owner")
     manifest_home = Path(manifest.get("home", Path.home()))
     if retained_keys:

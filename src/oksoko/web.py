@@ -3123,14 +3123,14 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     if change.kind != "mcp":
                         continue
                     owners = []
-                    for content, saved in ((change.before, False), (change.after, True)):
+                    for content in (change.before, change.after):
                         _, entry = clients._parse(content, change.path.suffix == ".toml")
                         args = (entry or {}).get("args", [])
                         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                             raise RequestError(409, "error.local_state")
                         if any(arg.startswith("--external-") for arg in args):
                             key, identity = clients.panel_workflow_owner(
-                                engine.paths, entry, allow_legacy=saved,
+                                engine.paths, entry, allow_legacy=True,
                             )
                             owners.append((str(key), identity))
                     if len(set(owners)) > 1:
