@@ -139,8 +139,14 @@ function agentFields(ctx, row) {
   return [
     (row.profile ?? row.provider) && providerLabel(ctx, row.profile ?? row.provider,
       row.profile !== row.provider ? row.provider : undefined), row.model, effortLabel(row),
-    row.tokens != null && t("workTokens", {count: row.tokens}),
+    row.input_tokens == null && row.output_tokens == null && row.tokens != null && t("workTokens", {count: row.tokens}),
     row.input_tokens != null && row.input_tokens !== "unknown" && t("workInputTokens", {count: row.input_tokens}),
+    row.cached_input_tokens != null && row.cached_input_tokens !== "unknown" &&
+      t("workCachedInputTokens", {count: row.cached_input_tokens}),
+    row.cache_read_input_tokens != null && row.cache_read_input_tokens !== "unknown" &&
+      t("workCacheRead", {count: row.cache_read_input_tokens}),
+    row.cache_creation_input_tokens != null && row.cache_creation_input_tokens !== "unknown" &&
+      t("workCacheWrite", {count: row.cache_creation_input_tokens}),
     row.output_tokens != null && row.output_tokens !== "unknown" && t("workOutputTokens", {count: row.output_tokens}),
   ].filter(value => value && value !== "unknown").join(" · ") || t("unknown");
 }

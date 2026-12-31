@@ -757,7 +757,9 @@ const workAttribution = (() => {
   function fields(row) {
     const labels = {
       profile: 'agent_profile', model: 'model', effort: 'effort',
-      input_tokens: 'reported_input_tokens', output_tokens: 'reported_output_tokens',
+      input_tokens: 'reported_input_tokens', cached_input_tokens: 'reported_cached_input_tokens',
+      cache_read_input_tokens: 'cache_read', cache_creation_input_tokens: 'cache_write',
+      output_tokens: 'reported_output_tokens',
     };
     return Object.entries(labels).map(([key, label]) => {
       const value = row[key];

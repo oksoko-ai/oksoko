@@ -39,7 +39,7 @@ from oksoko.runner import OUTPUT_TRUNCATION_MARKER
 from oksoko.security import (
     MAX_PERSISTED_TEXT_CHARS, MAX_REPLY_CHARS, REDACTION_PREFIX, redact_secrets, sanitize_persisted_text,
 )
-from oksoko.store import StoreError
+from oksoko.store import StoreError, reported_counts
 from oksoko.smart_routing import selection_line
 from oksoko.verification import ResultValidationReport, is_empty_answer, is_truncated_answer, validate_work_result
 from oksoko.work_folders import FolderError, snapshot_inventory_matches
@@ -697,7 +697,13 @@ class WorkExecution:
                         break
             self.allowed = [name for name in self.allowed if name not in denied]
             if not self.allowed:
-                raise WorkFailed("No allowed adapter supports the requested model and effort.")
+                message = "No allowed adapter supports the requested model and effort."
+                if any(self.engine.registry.is_native_agy(name) for name in allowed) and (
+                    self.folder or not self.engine.config.os_readonly_sandbox
+                ):
+                    message += (" Antigravity cannot use a shared folder." if self.folder else
+                                " Antigravity is excluded because the OS read-only sandbox is disabled.")
+                raise WorkFailed(message + " Choose an eligible model or omit the explicit selection.")
         self.agy_excluded = not self.allowed and any(self.engine.registry.is_native_agy(name) for name in allowed)
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
@@ -1116,6 +1122,7 @@ class WorkExecution:
                     report.get("model"), report.get("reasoning_effort"),
                 ) if route else None
                 entries.append({
+                    **reported_counts(report),
                     "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
                     "registration": route.get("registration") if route else None,
                     "selection_reason": reason,

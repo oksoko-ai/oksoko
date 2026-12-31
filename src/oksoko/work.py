@@ -35,6 +35,7 @@ from oksoko.panel_i18n import translate, translate_service_text
 from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import (
+    reported_counts,
     FencingTokenError, ProjectAdmission, ProjectIdentityError, StateStore, StoreError, is_sqlite_contention,
     safe_error_detail,
 )
@@ -163,6 +164,11 @@ CREATE TABLE IF NOT EXISTS panel_work_metrics (
     duration_seconds REAL NOT NULL,
     quota_points REAL,
     tokens INTEGER,
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    cache_read_input_tokens INTEGER,
+    cache_creation_input_tokens INTEGER,
+    output_tokens INTEGER,
     verification INTEGER,
     created_at TEXT NOT NULL,
     model TEXT,
@@ -207,7 +213,8 @@ _SUMMARY_COLUMNS = (
 )
 _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
-    "reported_model, reported_effort, selection_reason"
+    "reported_model, reported_effort, selection_reason, input_tokens, cached_input_tokens, output_tokens, "
+    "cache_read_input_tokens, cache_creation_input_tokens"
 )
 
 
@@ -317,6 +324,10 @@ def _attachment(value: Any) -> dict[str, str] | None:
     raise ConversationError(400, "Desteklenen bir metin dosyası veya görsel ekleyin.")
 
 
+_TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "output_tokens",
+                 "cache_read_input_tokens", "cache_creation_input_tokens")
+
+
 def _reported_count(value: Any) -> int | str:
     return value if type(value) is int and 0 <= value < 2**60 else "unknown"
 
@@ -365,7 +376,7 @@ def effort_evidence(
 
 
 def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int) -> dict[str, Any]:
-    fields = {key: "unknown" for key in ("profile", "model", "effort", "input_tokens", "output_tokens")}
+    fields = {key: "unknown" for key in ("profile", "model", "effort", *_TOKEN_FIELDS)}
     history = []
     previous_profile = None
     attempts = store.list_attributed_attempts(task.task_id) if task else ()
@@ -374,13 +385,13 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
             continue
         profile = attempt["provider"]
         report = json.loads(attempt.get("report") or "{}")
+        counts = reported_counts(report)
         fields = {
             "profile": _attribution_label(profile) or "unknown",
             "model": _attribution_label(report.get("model")) or _attribution_label(attempt.get("model")) or "unknown",
             "effort": (_attribution_label(report.get("reasoning_effort")) or _attribution_label(attempt.get("effort"))
                        or "unknown"),
-            "input_tokens": _reported_count(report.get("input_tokens")),
-            "output_tokens": _reported_count(report.get("output_tokens")),
+            **{key: counts.get(key, "unknown") for key in _TOKEN_FIELDS},
         }
         observations = []
         for phase, column in (("before", "before_quota"), ("after", "after_quota")):
@@ -438,6 +449,9 @@ class WorkService:
             if "autopilot_config" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN autopilot_config TEXT")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
+            for column in _TOKEN_FIELDS:
+                if column not in metric_columns:
+                    connection.execute(f"ALTER TABLE panel_work_metrics ADD COLUMN {column} INTEGER")
             for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason",
                            "registration"):
                 if column not in metric_columns:
@@ -1879,12 +1893,14 @@ class WorkService:
         connection.executemany(
             """INSERT OR IGNORE INTO panel_work_metrics
                (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
-                tokens,created_at,model,effort,reported_model,reported_effort,selection_reason,registration)
+                tokens,created_at,model,effort,reported_model,reported_effort,selection_reason,registration,
+                input_tokens,cached_input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens)
                 VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
                 :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort,
-                :reported_model,:reported_effort,:selection_reason,:registration)""",
+                :reported_model,:reported_effort,:selection_reason,:registration,
+                :input_tokens,:cached_input_tokens,:output_tokens,:cache_read_input_tokens,:cache_creation_input_tokens)""",
             ({"model": None, "effort": None, "reported_model": None, "reported_effort": None,
-              "selection_reason": None, "registration": None, **entry} for entry in entries),
+              "selection_reason": None, "registration": None, **dict.fromkeys(_TOKEN_FIELDS), **entry} for entry in entries),
         )
 
     def private_workspace_identity(self, job_id: str) -> str | None:

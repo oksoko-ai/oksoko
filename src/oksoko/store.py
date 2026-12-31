@@ -817,6 +817,16 @@ def safe_error_detail(kind: str | None, message: str | None) -> str | None:
     return detail if detail and detail != kind else None
 
 
+def reported_counts(report: dict[str, Any]) -> dict[str, int]:
+    """Codex reads are included in input. Claude reports reads and writes separately."""
+    counts = {key: value for key in ("input_tokens", "output_tokens", "cached_input_tokens",
+                                       "cache_read_input_tokens", "cache_creation_input_tokens")
+              if type(value := report.get(key)) is int and 0 <= value < 2**60}
+    if "input_tokens" in report and counts.get("cached_input_tokens", 0) > counts.get("input_tokens", -1):
+        counts.pop("cached_input_tokens", None)
+    return counts
+
+
 class StateStore:
     """Thread/process-safe transactional SQLite store."""
 
@@ -6016,11 +6026,7 @@ class StateStore:
                     row = tx.execute("SELECT snapshot_json FROM quota_snapshots WHERE provider = ?",
                                      (attempt["provider"],)).fetchone()
                     quota = self._decode_quota_snapshot(attempt["provider"], row[0]) if row else None
-                    reported = {}
-                    for key in ("input_tokens", "output_tokens"):
-                        count = (report or {}).get(key)
-                        if type(count) is int and 0 <= count < 2**60:
-                            reported[key] = count
+                    reported = reported_counts(report or {})
                     for key in ("model", "reasoning_effort"):
                         label = (report or {}).get(key)
                         if isinstance(label, str) and len(label) <= 240:
