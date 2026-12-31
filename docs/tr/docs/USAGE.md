@@ -577,6 +577,10 @@ Zamanlanmış iş için `--run-at` ile UTC farkını içeren bir saat verin. Dö
 
 ### Ortak bir işi takip etme
 
+AUTO, `19 + 32 kaç?` gibi bağımsız bir isteği tek ajana sorup yanıtı yerel olarak denetleyebilir. Boş veya yanlış yanıt başarısız sayılır. Mevcut planlar, dosyalar, önceki bağlam ve açık inceleme istekleri için ilgili iş akışını koruyun.
+
+Başlatıldığı doğrulanan her denemede `reported_tokens` ve `reported_cache` alanlarını okuyun. Codex önbellek okumaları girdiye dahildir. Claude ayrı okuma ve yazma sayaçları bildirir. Bildirilmeyen değerler bilinmiyor olarak kalır. Makbuzu yeniden okumak yeni çağrı başlatmaz. Hesap kotası başka işlerin tüketimini içerebilir.
+
 `work submit --mode auto --effort low "Notları özetle"` ile desteklenen bir efor seçebilirsiniz. Model için `--model` kullanın. MCP alanları `model` ve `effort`. Otomatik seçim için bu alanları boş bırakın. Bağımlı adımlar önceki doğrulanmış sonuçları alır. Geçersiz plan işi durdurur.
 
 İlk projeyi ve iş sahibini doğrulayın. `work status JOB_ID --follow 20 --attribution` ile en fazla 20 saniye bekleyin. Yeniden bağlanınca `work missed` ile bitmiş işlerin sonuçlarını (`jobs`) ve işlem bekleyen işleri (`attention`) ayrı inceleyin. Yalnızca bitmiş işin sonucunu kullanıcıya gösterdikten sonra `work ack JOB_ID` ile teslimi kaydedin. MCP araçları `oksoko_work_status`, `oksoko_work_missed` ve `oksoko_work_ack`. Hesap kotasındaki değişim eşzamanlı işleri de içerebilir.

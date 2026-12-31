@@ -785,6 +785,10 @@ or the matching MCP tool. The runner observes the schedule when it is active.
 
 ### Follow a workflow across sessions
 
+For a standalone request such as `Add 8 and 15. Return only the result.`, AUTO can ask one agent and check the answer locally. A wrong or empty answer fails. Keep existing plans, files, prior context and explicit reviews on their managed paths.
+
+Read `reported_tokens` and `reported_cache` for each acknowledged attempt. Codex cache reads are included in input. Separate reads and writes from Claude are additional counters. Missing evidence stays unknown. Reopening a receipt does not consume another turn. Account quota windows can include other jobs.
+
 Use `work submit --mode auto --effort low "Summarize the supplied notes"` with a supported effort. You can also pass `--model`. The MCP submission fields are `model` and `effort`. Omit them to allow automatic selection. A simple summary can use one author. For multi-step requests, dependent steps receive verified prior results. An invalid plan stops the job.
 
 Keep the returned job ID. Use `work status JOB_ID --follow 20 --attribution` for a bounded wait. Confirm the original project and owner. On reconnect, `work missed` separates terminal results in `jobs` from `attention`. Use `work ack JOB_ID` only after delivering a terminal result. MCP clients use `oksoko_work_status` with `follow_seconds`, `oksoko_work_missed` and `oksoko_work_ack`. Missing provider measurements remain unknown. A quota change can include other work on the account.

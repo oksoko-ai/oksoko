@@ -4,6 +4,13 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.11]
+
+- AUTO, desteklenen bağımsız aritmetik ve birebir metin yanıtlarını tek ajan çağrısından sonra denetler.
+- CLI, MCP ve Panel her kayıtlı denemede önbellek okumalarını girdi ve çıktıdan ayırır.
+- Linux kurucusu, çalıştırıcı dizini PATH dışında kalsa bile kullanılabilir bir denetim komutu gösterir.
+- Çok projeli iş akışlarında özel çalışma kökü kurulum ayarıyla karşılaştırılır.
+
 ## [0.8.10]
 
 - İstemci kurulumunu, hesap seçimini ve yetkiyi ayırın. Seçilen istemciyi yeni oturumda sınayın. Paylaşılan işi kimliğiyle izleyin ve alındı onayından önce bekleyen sonuçları getirin.

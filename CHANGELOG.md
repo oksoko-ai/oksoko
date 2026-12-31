@@ -2,6 +2,13 @@
 
 Notable changes to Oksoko are documented here.
 
+## [0.8.11]
+
+- AUTO checks supported standalone arithmetic and exact text answers after a single agent turn.
+- CLI, MCP and Panel distinguish cache reads from input and output for each recorded attempt.
+- The Linux installer prints a usable audit command even when the wrapper directory is outside PATH.
+- Multi-project workflow registrations validate custom roots against the installation setting.
+
 ## [0.8.10]
 
 - Separate client setup, account selection and access. Check the selected client in a fresh session. Follow a shared job by ID and retrieve missed results before acknowledging delivery.
