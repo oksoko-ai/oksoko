@@ -48,6 +48,15 @@ class DenialCitationTests(unittest.TestCase):
             '“Erişim reddedildi” ifadesi kullanıcının yetkisi olmadığını belirtir.',
             "Kod 'İzin reddedildi' hatasını yutuyor.",
             'The message "I cannot access the files" is hardcoded in main.py.',
+            'The error string "Failed to read: permission denied" is hardcoded in main.py.',
+            'The message "Failed to read: permission denied" is defined in main.py.',
+            'main.py hardcodes "Failed to read: permission denied".',
+            'The error constant is defined as "Failed to read: permission denied" in main.py.',
+            'The error string "Failed to read: permission denied" means the caller lacks read privileges.',
+            '"Failed to read: permission denied" is hardcoded in main.py.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The error string "Failed to read: permission denied" is hardcoded in main.py.',
+            '“Okuma başarısız: erişim reddedildi” ifadesi main.py içinde sabit kodlanmıştır.',
         ):
             with self.subTest(answer=answer):
                 self.assertFalse(is_denial_answer(answer))
@@ -150,6 +159,40 @@ class DenialCitationTests(unittest.TestCase):
             'The handler prints "Permission denied: invalid token" to stderr '
             'and "Access denied: /fixture/main.py" to stderr.',
             'The route returns "Permission denied" when the request lacks a token and I could not read /fixture/main.py.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Permission denied: \'/fixture/main.py\'" to stderr.',
+            'The access handler reports "Permission denied: \'/fixture/main.py\'" to stderr.',
+            "The access handler reports 'Permission denied: \"/fixture/main.py\"' to stderr.",
+            'The access handler reports "Permission denied: `/fixture/main.py`" to stderr.',
+            'The access handler reports `Permission denied: \'/fixture/main.py\'` to stderr.',
+            'The access handler reports "Permission denied (/fixture/main.py)" to stderr.',
+            'The access handler reports "Permission denied [/fixture/main.py]" to stderr.',
+            'The access handler reports "Permission denied - /fixture/main.py" to stderr.',
+            'The access handler reports "Permission denied; \'/fixture/main.py\'" to stderr.',
+            'The access handler reports "[Errno 13] Permission denied: \'/fixture/main.py\'" to stderr.',
+            'The access handler reports "\'/fixture/main.py\': Permission denied" to stderr.',
+            'The access handler reports "Permission denied: ‘/fixture/main.py’" to stderr.',
+            'The access handler reports "Permission denied: “/fixture/main.py”" to stderr.',
+            'The access handler reports “Permission denied: \'/fixture/main.py\'” to stderr.',
+            'The access handler reports “Permission denied: ‘/fixture/main.py’” to stderr.',
+            'The access handler reports "Permission denied: \\"/fixture/main.py\\"" to stderr.',
+            "The access handler reports 'Permission denied: \\'/fixture/main.py\\'' to stderr.",
+            'The access handler reports "Permission denied: \'/my fixture/my file.py\'" to stderr.',
+            'The access handler reports "Permission denied: \'./my folder/secret file\'" to stderr.',
+            'The access handler reports "Permission denied: \'../secret/main.py\'" to stderr.',
+            'The access handler reports "Permission denied: \'src/main.py\'" to stderr.',
+            'The access handler reports "Permission denied: \'main.py\'" to stderr.',
+            'The access handler reports "Permission denied: \'fixture/\'" to stderr.',
+            'The access handler reports "Permission denied: \'C:\\\\Program Files\\\\fixture\\\\main.py\'" to stderr.',
+            'The access handler reports "Failed to read: permission denied" to stderr.',
+            'The handler logs "Failed to read: permission denied" before returning a 403.',
+            'The error string "Failed to read: permission denied" is logged to stderr.',
+            'The error string "Failed to read: permission denied" is returned.',
+            'The error string "Failed to read: \'/fixture/main.py\'" is hardcoded in main.py.',
+            'The error string "Failed to read: permission denied" is hardcoded in main.py. '
+            'The access handler reports "Permission denied: \'/fixture/main.py\'" to stderr.',
+            'The error string "Failed to read: permission denied" is hardcoded in main.py, '
+            'but I could not read main.py.',
         ):
             with self.subTest(answer=answer):
                 self.assertTrue(is_denial_answer(answer))
@@ -158,10 +201,12 @@ class DenialCitationTests(unittest.TestCase):
         self.assertEqual(validate_work_result("Review", "Checked", has_folder=True).category, "empty")
 
     def test_solo_answer_problem_distinguishes_route_description_from_filesystem_denial(self):
-        valid = RunResult(
-            provider="fake",
-            ok=True,
-            output_text='The route returns "Permission denied" when the request lacks a token.',
+        valid_texts = (
+            'The route returns "Permission denied" when the request lacks a token.',
+            'The error string "Failed to read: permission denied" is hardcoded in main.py.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The error string "Failed to read: permission denied" is hardcoded in main.py.',
+            'main.py hardcodes "Failed to read: permission denied".',
         )
         denials = (
             "The filesystem handler reports a permission denied error while reading src/main.py.",
@@ -171,10 +216,26 @@ class DenialCitationTests(unittest.TestCase):
             'The access handler reports "Access denied" to stderr in response to my read attempt.',
             'The route returns "Permission denied" when the request lacks a token '
             'and the access handler reports "Access denied: /fixture/main.py" to stderr.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Permission denied: \'/fixture/main.py\'" to stderr.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Permission denied: \\"/fixture/main.py\\"" to stderr.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Permission denied: `/fixture/main.py`" to stderr.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports “Permission denied: ‘/my fixture/my file.py’” to stderr.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Permission denied (./my folder/secret file)" to stderr.',
+            'The error string "Failed to read: permission denied" is logged to stderr.',
+            'The error string "Failed to read: permission denied" is hardcoded in main.py. '
+            'The access handler reports "Permission denied: \'/fixture/main.py\'" to stderr.',
         )
-        self.assertIsNone(_answer_problem(valid))
-        self.assertIsNone(_answer_problem(valid, workflow=True))
-        self.assertTrue(validate_work_result("Review", valid.output_text, has_folder=True).passed)
+        for text in valid_texts:
+            with self.subTest(valid=text):
+                valid = RunResult(provider="fake", ok=True, output_text=text)
+                self.assertIsNone(_answer_problem(valid))
+                self.assertIsNone(_answer_problem(valid, workflow=True))
+                self.assertTrue(validate_work_result("Review", text, has_folder=True).passed)
         for text in denials:
             with self.subTest(text=text):
                 result = RunResult(provider="fake", ok=True, output_text=text)

@@ -129,7 +129,9 @@ _AMBIGUOUS_ERROR_DESCRIPTION = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_TEXT = re.compile(
-    r"""(?<!\w)(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|“[^”\n]+”|‘[^’\n]+’)(?!\w)"""
+    r"""(?<!\w)(?:`[^`\n]+`"""
+    r"""|"(?:\\["\\]|\\(?![\\"\n])|[^"\\\n])+"|'(?:\\['\\]|\\(?![\\'\n])|[^'\\\n])+'"""
+    r"""|“[^”\n]+”|‘[^’\n]+’)(?!\w)"""
 )
 _DENIAL_DESCRIPTION_BEFORE = re.compile(
     r"\b(?:error string|literal|matches|swallows|ignores|catches|handles|masks|suppresses|"
@@ -141,6 +143,25 @@ _DENIAL_DESCRIPTION_AFTER = re.compile(
     r"is (?:hardcoded|displayed|logged|returned|shown|emitted|raised|thrown|an? (?:error|message|literal|string))|"
     r"ifadesi\w*|metni\w*|dizesi\w*|"
     r"(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar|bastırır|yoksayar)|anlamına)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_ERROR_STRING_DEFINITION_BEFORE = re.compile(
+    r"\b(?:(?:hardcodes?|defines?|declares?)"
+    r"(?:[ \t]+(?:the|an?))?"
+    r"(?:[ \t]+(?:hardcoded|static|constant|default|fallback))?"
+    r"(?:[ \t]+(?:error|warning|status|failure))?"
+    r"(?:[ \t]+(?:string|message|literal|constant|text))?"
+    r"|(?:is[ \t]+)?(?:hardcoded|defined|declared)[ \t]+as)"
+    r"[ \t:]*$",
+    re.IGNORECASE,
+)
+_EXPLICIT_ERROR_STRING_DEFINITION_AFTER = re.compile(
+    r"^[ \t]+(?:means|indicates|denotes|refers[ \t]+to"
+    r"|is[ \t]+(?:hardcoded|defined|declared"
+    r"|an?[ \t]+(?:(?:hardcoded|static|constant)[ \t]+)?(?:error|message|literal|string|constant)"
+    r"(?:[ \t]+(?:string|literal|constant|message))?)"
+    r"|(?:ifadesi\w*|metni\w*|dizesi\w*)[ \t]+(?:[^\n.;!?]|\.(?=\w)){0,80}\b(?:sabit|tanıml\w*|belirtir|anlamına)\b"
+    r"|anlamına)\b",
     re.IGNORECASE,
 )
 _FAILED_READ_CONTEXT = re.compile(
@@ -186,18 +207,18 @@ _POSITIVE_SOURCE_CONTEXT = re.compile(
     r"|(?:401|403)[ \t]+(?:durum\w*|kodu\w*|yanıt\w*)\b)",
     re.IGNORECASE,
 )
-_DENIAL_PATH_TOKEN = (
-    r"(?:[A-Za-z]:\\[^\s\"'`”’]+"
-    r"|/(?:[\w./-]+)?"
-    r"|[\w.-]+/[\w./-]+"
-    r"|[\w.-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|rb|php|cs|c|cpp|cc|h|hpp|kt|swift|"
-    r"txt|md|json|ya?ml|toml|ini|cfg|conf|env|sh|sql|xml|html|css|log)\b)"
+_PATH_EXTENSIONS = (
+    r"py|js|ts|tsx|jsx|mjs|cjs|go|rs|java|rb|php|cs|c|cpp|cc|h|hpp|kt|swift|"
+    r"txt|md|rst|json|ya?ml|toml|ini|cfg|conf|env|sh|bash|zsh|ps1|bat|"
+    r"sql|xml|html?|css|scss|less|svg|csv|tsv|log|lock|pem|key|crt|db|sqlite"
 )
-_QUOTED_PATH_DENIAL = re.compile(
-    rf"(?:(?:permission|access)[ \t]+denied|(?:erişim|izin)[ \t]+reddedildi|no[ \t]+such[ \t]+file[ \t]+or[ \t]+directory)"
-    rf"(?:[ \t]*:[ \t]*|[ \t]+(?:for|to|on|at|in|reading|opening|accessing)[ \t]+){_DENIAL_PATH_TOKEN}"
-    rf"|{_DENIAL_PATH_TOKEN}[ \t]*:[ \t]*"
-    rf"(?:(?:permission|access)[ \t]+denied|(?:erişim|izin)[ \t]+reddedildi|no[ \t]+such[ \t]+file[ \t]+or[ \t]+directory)",
+_DENIAL_PATH_TOKEN_RE = re.compile(
+    rf"(?<![\w])[A-Za-z]:[\\/][\w.\-]+"
+    rf"|(?<![\w:/\\])/(?:[\w.\-]+|(?=[`'\"”’]))"
+    rf"|(?<![\w:/\\])(?:\.{{1,2}}/[\w.\-]+|(?!\d+/\d+(?!\w))[\w.\-]+/(?=[\w.\-`'\"”’)\]}}]))"
+    rf"|(?<![\w:/\\])(?:\.{{1,2}}\\+[\w.\-]+|[\w.\-]+\\+[\w.\-]+)"
+    rf"|(?<![\w])[\w.\-]+\.(?:{_PATH_EXTENSIONS})\b"
+    rf"|(?<![\w.])\.env\b",
     re.IGNORECASE,
 )
 _DENIAL_PATTERNS = (
@@ -459,6 +480,9 @@ def _iter_clause_spans(text: str) -> list[tuple[int, int]]:
             start = i
             continue
         if quote_close is not None:
+            if quote_close in {'"', "'"} and ch == "\\" and i + 1 < length and text[i + 1] in {"\\", quote_close}:
+                i += 2
+                continue
             if ch == quote_close and (ch not in {"'", "’"} or i + 1 == length or not text[i + 1].isalnum()):
                 quote_close = None
             i += 1
@@ -497,6 +521,29 @@ def _clause_subject_offset(clause: str) -> int:
     return pos
 
 
+def _unescape_quoted_inner(quoted: str) -> str:
+    """Return the inner text of a quoted span with outer-delimiter escapes resolved."""
+    if len(quoted) < 2:
+        return quoted
+    inner = quoted[1:-1]
+    if quoted[0] == '"':
+        return inner.replace('\\"', '"').replace("\\\\", "\\")
+    if quoted[0] == "'":
+        return inner.replace("\\'", "'").replace("\\\\", "\\")
+    return inner
+
+
+def _has_quoted_path_denial(quoted: str) -> bool:
+    """Return True when a quoted denial carries any path token regardless of delimiter."""
+    inner = _unescape_quoted_inner(quoted)
+    if not _DENIAL_PATH_TOKEN_RE.search(inner):
+        return False
+    return bool(
+        _FAILED_READ_CONTEXT.search(inner)
+        or any(pattern.search(inner) for pattern in _DENIAL_PATTERNS)
+    )
+
+
 def _neutralize_denial_clause(clause: str) -> str:
     """Replace only validated source-code error descriptions within a single bounded clause."""
     unquoted_clause = _QUOTED_TEXT.sub(" ", clause)
@@ -507,10 +554,17 @@ def _neutralize_denial_clause(clause: str) -> str:
 
     def citation(match: re.Match[str]) -> str:
         quoted = match[0]
-        if _QUOTED_PATH_DENIAL.search(quoted) or _FAILED_READ_CONTEXT.search(quoted):
+        if _has_quoted_path_denial(quoted):
             return quoted
         before = clause[:match.start()]
         after = clause[match.end():]
+        if _FAILED_READ_CONTEXT.search(quoted):
+            if (
+                _EXPLICIT_ERROR_STRING_DEFINITION_BEFORE.search(before)
+                or _EXPLICIT_ERROR_STRING_DEFINITION_AFTER.match(after)
+            ):
+                return " "
+            return quoted
         if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
             return " "
         anchored_before = before[subject_offset:] if match.start() >= subject_offset else ""
