@@ -30,6 +30,7 @@ _CODEX_PAID_TOKENS = frozenset({"api", "apikey", "console", "bedrock", "vertex",
 _CODEX_CLOUD_TOKENS = frozenset({"bedrock", "vertex", "vertexai", "foundry", "azure", "payg"})
 _CODEX_SUBSCRIPTION = "logged in using chatgpt"
 _IDENTITY = re.compile(r"[A-Za-z0-9_@.:+-]{3,200}\Z")
+_AMBIGUOUS_IDENTITIES = frozenset({"default", "unknown", "none", "null"})
 _ACRONYM_BOUNDARY = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY = re.compile(r"([a-z0-9])([A-Z])")
 _TOKEN_SPLIT = re.compile(r"[\s_./:(),-]+")
@@ -164,6 +165,18 @@ def codex_billing(status: str, authenticated: bool) -> BillingEvidence:
     return BillingEvidence(provenance=provenance)
 
 
+def _claude_identities(status: dict[str, Any]) -> tuple[tuple[str, str], ...] | None:
+    identities: list[tuple[str, str]] = []
+    for key in ("accountId", "userId"):
+        if key not in status or status[key] is None:
+            continue
+        value = status[key]
+        if not isinstance(value, str) or not _IDENTITY.fullmatch(value) or value.casefold() in _AMBIGUOUS_IDENTITIES:
+            return None
+        identities.append((key, value))
+    return tuple(identities) if identities else None
+
+
 def claude_billing(status: dict[str, Any]) -> BillingEvidence:
     provenance = "claude auth status"
     if not isinstance(status, dict):
@@ -194,31 +207,41 @@ def claude_billing(status: dict[str, Any]) -> BillingEvidence:
     modes = tuple(val.strip().lower() if isinstance(val, str) else None for val in raw_billing)
     providers = tuple(val.strip().lower() if isinstance(val, str) else None for val in raw_providers)
 
-    if (
-        billing_valid_types
-        and provider_valid_types
-        and modes[0] == "claude.ai"
-        and all((m or "") in _CLAUDE_SUBSCRIPTION_BILLING for m in modes[1:])
-        and all((p or "") in _CLAUDE_FIRST_PARTY_PROVIDERS for p in providers)
-    ):
-        return BillingEvidence("subscription", "Claude reports a Claude.ai session", provenance)
-
-    # Non-string / malformed billing or provider structures cannot bind an operator acknowledgement.
+    # Non-string / malformed billing or provider structures cannot establish subscription or bind an ack.
     if not billing_valid_types or not provider_valid_types:
         return BillingEvidence(provenance=provenance)
 
-    identities = tuple((key, value) for key in ("accountId", "userId")
-                       if isinstance(value := status.get(key), str) and _IDENTITY.fullmatch(value))
+    is_subscription = (
+        modes[0] == "claude.ai"
+        and all((m or "") in _CLAUDE_SUBSCRIPTION_BILLING for m in modes[1:])
+        and all((p or "") in _CLAUDE_FIRST_PARTY_PROVIDERS for p in providers)
+    )
+
+    identities = _claude_identities(status)
+    account: str | None = None
+    evidence: str | None = None
+    if identities:
+        # Bind to actual account identifiers and the non-secret structure of the provider evidence.
+        tier = status.get("planTier") or status.get("subscriptionType")
+        account = _digest(identities)
+        evidence = _digest((
+            *modes,
+            *providers,
+            tier if isinstance(tier, str) else None,
+        ))
+
+    if is_subscription:
+        return BillingEvidence(
+            "subscription",
+            "Claude reports a Claude.ai session",
+            provenance,
+            account=account,
+            account_evidence=evidence,
+        )
+
     if not identities:
         return BillingEvidence(provenance=provenance)
-    # Bind to actual account identifiers and the non-secret structure of the provider evidence.
-    tier = status.get("planTier") or status.get("subscriptionType")
-    evidence = _digest((
-        *modes,
-        *providers,
-        tier if isinstance(tier, str) else None,
-    ))
-    return BillingEvidence(provenance=provenance, account=_digest(identities), account_evidence=evidence)
+    return BillingEvidence(provenance=provenance, account=account, account_evidence=evidence)
 
 
 def valid_ack(evidence: BillingEvidence, profile: AgentProfile | None, ack: dict[str, str] | None,
