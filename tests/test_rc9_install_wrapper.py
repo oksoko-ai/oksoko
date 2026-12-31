@@ -62,6 +62,9 @@ class PythonDiscoveryTests(unittest.TestCase):
     def test_new_directories_are_closed_to_the_group_under_a_shared_umask(self):
         (self.first_bin / "python3").symlink_to(self.python)
         self.env["PATH"] = os.pathsep.join((str(self.first_bin), os.defpath))
+        # The fixture itself may inherit a group-writable home from the test runner.
+        # Only directories created by the installer are under test here.
+        Path(self.env["HOME"]).chmod(0o700)
         result = subprocess.run([self.bash, "-c", 'umask 0002 && exec "$0" "$1"', self.bash, str(self.installer)],
                                 env=self.env, capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
