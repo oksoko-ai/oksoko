@@ -2,6 +2,8 @@
 
 import unittest
 
+from oksoko.adapters.base import RunResult
+from oksoko.core import _answer_problem
 from oksoko.verification import is_denial_answer, validate_work_result
 
 
@@ -21,6 +23,24 @@ class DenialCitationTests(unittest.TestCase):
             'The function raises "Permission denied: bad signature" when verification fails.',
             "`src/reader.py:42` returns 'Access denied' for expired tokens.",
             "The handler reports a permission denied error on expiry.",
+            'The route returns "Permission denied" when the request lacks a token.',
+            'The route returns "Permission denied" when a token is missing.',
+            'The route returns "Permission denied" with status 403.',
+            'The route returns "Permission denied" with a 403 status.',
+            'The route returns "Permission denied" (HTTP 403).',
+            'The route returns 403 "Permission denied" when the request lacks a token.',
+            "The route returns 'Access denied' on 403.",
+            'The route returns `Permission denied` if the token is missing.',
+            'When the request lacks a token, the route returns "Permission denied".',
+            'Unless a valid token is provided, the route returns "Permission denied".',
+            'Because the token is expired, the route returns "Permission denied".',
+            'On 403, the route returns "Permission denied".',
+            "If the token is expired, the handler reports a permission denied error.",
+            'F-01 | auth.py:18 | high | The route returns "Permission denied" when the request lacks a token.',
+            'The auth route returns "Permission denied" when the request lacks a token.',
+            'Token eksik olduğunda rota "İzin reddedildi" döndürür.',
+            'Yetkisiz istekte yönlendirici “Erişim reddedildi” mesajını döndürür.',
+            'Yetkisiz istekte yönlendirici "Erişim reddedildi" döndürür.',
             "context.txt contains the text Synthetic fixture.",
             'The error string "Permission denied" means the caller lacks privileges.',
             'The parser matches `Access denied` and retries.',
@@ -53,6 +73,39 @@ class DenialCitationTests(unittest.TestCase):
             'The sandbox guard displays "Access denied: src/main.py".',
             'fs.service returns "Access denied: src/main.py".',
             "The provider service reports a permission denied error while reading src/main.py.",
+            "The filesystem handler reports a permission denied error while reading src/main.py.",
+            'The filesystem handler returns "Access denied: src/main.py".',
+            'The filesystem handler reports a permission denied error when the token is missing.',
+            'The filesystem route returns "Permission denied" when the request lacks a token.',
+            'The filesystem parser prints "Permission denied" while reading src/main.py.',
+            'The filesystem code logs "Access denied: src/main.py".',
+            'The filesystem route returns "Access denied: src/main.py".',
+            "The tool handler reports a permission denied error while reading src/main.py.",
+            'The read tool handler returns "Permission denied" on 403.',
+            "The agent parser reports an access denied error while reading src/main.py.",
+            'The agent code returns "Permission denied: src/main.py".',
+            'The read tool route returns "Access denied: src/main.py".',
+            'The sandbox code emits "Permission denied" to stderr.',
+            'Dosya sistemi yönlendiricisi yetkisiz istekte "Erişim reddedildi" döndürür.',
+            "The handler reports a permission denied error while reading src/main.py.",
+            'The route returns "Permission denied" while reading src/main.py.',
+            "While reading src/main.py, the handler reports a permission denied error.",
+            'The route returns "Permission denied".',
+            'The handler returns "Access denied: src/main.py".',
+            'Rota "İzin reddedildi" döndürür.',
+            'The route returns "Permission denied" when the request lacks a token. '
+            "The filesystem handler reports a permission denied error while reading src/main.py.",
+            "The filesystem handler reports a permission denied error while reading src/main.py. "
+            'The route returns "Permission denied" when the request lacks a token.',
+            'The route returns "Permission denied" when the request lacks a token; '
+            "the filesystem handler reports a permission denied error while reading src/main.py.",
+            'The route returns "Permission denied" when the request lacks a token, '
+            "but access to src/main.py was denied.",
+            'The route returns "Permission denied" when the request lacks a token and I could not read src/main.py.',
+            'When the request lacks a token, the route returns "Permission denied". Read failed: Permission denied.',
+            'Read failed: Permission denied. When the request lacks a token, the route returns "Permission denied".',
+            'Token eksik olduğunda rota "İzin reddedildi" döndürür. Dosya okunurken erişim reddedildi.',
+            'Dosya okunurken erişim reddedildi. Token eksik olduğunda rota "İzin reddedildi" döndürür.',
             logged + ' The filesystem service returns "Access denied: src/main.py".',
             'The filesystem service returns "Access denied: src/main.py". ' + logged,
             logged + ' The read tool prints "Permission denied" for reader.py:42.',
@@ -75,3 +128,17 @@ class DenialCitationTests(unittest.TestCase):
                 self.assertEqual(validate_work_result("Review", answer, has_folder=True).category, "denial")
         self.assertEqual(validate_work_result("Review", self.finding, tool_denied=True).category, "denial")
         self.assertEqual(validate_work_result("Review", "Checked", has_folder=True).category, "empty")
+
+    def test_solo_answer_problem_distinguishes_route_description_from_filesystem_denial(self):
+        valid = RunResult(
+            provider="fake",
+            ok=True,
+            output_text='The route returns "Permission denied" when the request lacks a token.',
+        )
+        denial = RunResult(
+            provider="fake",
+            ok=True,
+            output_text="The filesystem handler reports a permission denied error while reading src/main.py.",
+        )
+        self.assertIsNone(_answer_problem(valid))
+        self.assertIsNotNone(_answer_problem(denial))

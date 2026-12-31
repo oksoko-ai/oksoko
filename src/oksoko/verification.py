@@ -56,14 +56,75 @@ _EXHAUSTIVE_ELLIPSIS_RE = re.compile(
     r"|(?:\b(?:etc\.?|and\s+so\s+on|ve\s+benzeri|vb\.?|ve\s+daha\s+fazlası))\s*$",
     re.IGNORECASE,
 )
-# A tool or agent can report the failure of the current read. Only treat
-# ambiguous output verbs as descriptions when their subject identifies source code.
-_SOURCE_ERROR_VERB = (
-    r"\b(?:[\w-]+\.\w+:\d+(?::\d+)?`?|handler|parser|function|method|code)"
-    r"[ \t]+(?:logs?|raises?|returns?|reports?|prints?|displays?|emits?)"
+# A tool or agent can report the failure of the current read. Parse one bounded
+# clause at a time, anchor code subjects to clause boundaries, and require
+# positive source context for ambiguous output/reporting verbs.
+_CLAUSE_LEAD_RE = re.compile(
+    r"^[ \t]*(?:(?:[-*+•]|\d+[.)])[ \t]+)?(?:(?:and|but|however|yet|then|also|ancak|fakat|ama|lakin)[ \t]*,?[ \t]+)?",
+    re.IGNORECASE,
 )
-_ERROR_DESCRIPTION = re.compile(
-    rf"(?:\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses)|{_SOURCE_ERROR_VERB})"
+_CLAUSE_CONJUNCTION_RE = re.compile(
+    r"[ \t]+(?:but|however|yet|although|though|whereas|and|ancak|fakat|ama|lakin)\b",
+    re.IGNORECASE,
+)
+_EN_PRIOR_PREFIX_RE = re.compile(
+    r"^(?:when|if|whenever|where|because|since|unless|on|upon|for|in|at|after|before|without|with|given)\b"
+    r"[^,\n]{1,100},[ \t]+",
+    re.IGNORECASE,
+)
+_TR_PRIOR_PREFIX_RE = re.compile(
+    r"^(?:(?:token|belirteç|oturum|yetki|kimlik|imza|kapsam|istek|kullanıcı)[ \t]+"
+    r"(?:(?:eksik|geçersiz|yok|hatalı)[ \t]+(?:olduğunda|olmayınca|ise|halinde|durumunda)"
+    r"|süresi[ \t]+dol\w*|doğrulan\w*|olmadığında|olmayınca|olmadan)"
+    r"|(?:yetkisiz|kimliksiz|geçersiz|süresi[ \t]+dolmuş)[ \t]+(?:istek\w*|oturum\w*|kullanıcı\w*|çağrı\w*)"
+    r"|(?:401|403|hata|yetki)[ \t]+durum\w*)[ \t]*,?[ \t]+",
+    re.IGNORECASE,
+)
+_SOURCE_LOCATION_SUBJECT = r"`?[\w./-]+\.\w+:\d+(?::\d+)?`?"
+_SOURCE_FILE_SUBJECT = r"`?[\w./-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|rb|php|cs|c|cpp|cc|h|hpp|kt|swift)`?"
+_CODE_MODIFIERS = (
+    r"auth(?:entication|orization)?|login|logout|signup|api|http|https|web|rest|graphql|grpc|rpc|"
+    r"request|response|error|exception|token|jwt|oauth|session|permission|access|rbac|acl|csrf|cors|"
+    r"admin|user|account|profile|billing|checkout|webhook|upload|download|"
+    r"app(?:lication)?|server|client|backend|frontend|json|config|settings|"
+    r"protected|private|public|existing|current|main|core|default|custom|input|output"
+)
+_CODE_NOUNS = (
+    r"handler|parser|function|method|code|route|router|endpoint|middleware|controller|"
+    r"view|validator|checker|decorator|filter|module|class|script|callback|"
+    r"kod|rota|yönlendirici|işleyici|fonksiyon|metot|uç[ \t]+nokta"
+)
+_ANCHORED_CODE_SUBJECT = (
+    rf"(?:(?P<loc>{_SOURCE_LOCATION_SUBJECT})"
+    rf"|{_SOURCE_FILE_SUBJECT}"
+    rf"|(?:(?:the|this|that|each|a|an|bu|ilgili)[ \t]+)?(?:(?:{_CODE_MODIFIERS})[ \t]+)?(?:{_CODE_NOUNS})\b)"
+)
+_AMBIGUOUS_OUTPUT_VERB = (
+    r"(?:logs?|raises?|throws?|returns?|reports?|prints?|displays?|emits?|outputs?|writes?|"
+    r"responds?[ \t]+with|sends?)"
+)
+_TR_OUTPUT_VERB_AFTER = re.compile(
+    r"^[ \t]+(?:(?:hatasını|mesajını|uyarısını|yanıtını|metnini)[ \t]+)?"
+    r"(?:döndür\w*|yazdır\w*|üret\w*|fırlat\w*|göster\w*|logla\w*|bildir\w*|raporla\w*)\b",
+    re.IGNORECASE,
+)
+_ANCHORED_SOURCE_VERB_BEFORE = re.compile(
+    rf"^{_ANCHORED_CODE_SUBJECT}[ \t]+{_AMBIGUOUS_OUTPUT_VERB}"
+    r"(?:[ \t]+(?:(?:an? |the )?(?:HTTP )?(?:401|403|status(?: code)? \d{3})(?:[ \t]+with)?))?"
+    r"(?:[ \t]+|:[ \t]*)$",
+    re.IGNORECASE,
+)
+_ANCHORED_TR_SUBJECT_BEFORE = re.compile(
+    rf"^{_ANCHORED_CODE_SUBJECT}[ \t]*$",
+    re.IGNORECASE,
+)
+_UNAMBIGUOUS_ERROR_DESCRIPTION = re.compile(
+    r"\b(?:swallows?|ignores?|handles?|catches|masks?|suppresses?)"
+    r"[ \t]+(?:an? |the )?(?:permission|access) denied[ \t]+(?:errors?|messages?|exceptions?|strings?)\b",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_ERROR_DESCRIPTION = re.compile(
+    rf"{_ANCHORED_CODE_SUBJECT}[ \t]+{_AMBIGUOUS_OUTPUT_VERB}"
     r"[ \t]+(?:an? |the )?(?:permission|access) denied[ \t]+(?:errors?|messages?|exceptions?|strings?)\b",
     re.IGNORECASE,
 )
@@ -71,14 +132,50 @@ _QUOTED_TEXT = re.compile(
     r"""(?<!\w)(?:`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|“[^”\n]+”|‘[^’\n]+’)(?!\w)"""
 )
 _DENIAL_DESCRIPTION_BEFORE = re.compile(
-    r"\b(?:error string|literal|matches|swallows|catches|handles|explains|recognizes|"
-    r"contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
+    r"\b(?:error string|literal|matches|swallows|ignores|catches|handles|masks|suppresses|"
+    r"explains|recognizes|contains|mentions|quotes|translates|hardcodes)[ \t:]*$",
     re.IGNORECASE,
 )
-_SOURCE_ERROR_BEFORE = re.compile(_SOURCE_ERROR_VERB + r"(?:[ \t]+|:[ \t]*)$", re.IGNORECASE)
 _DENIAL_DESCRIPTION_AFTER = re.compile(
-    r"^[ \t]+(?:means|indicates|denotes|refers to|is (?:hardcoded|displayed|logged|an? (?:error|message))|"
-    r"ifadesi\w*|metni\w*|dizesi\w*|(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar)|anlamına)\b",
+    r"^[ \t]+(?:means|indicates|denotes|refers to|"
+    r"is (?:hardcoded|displayed|logged|returned|shown|emitted|raised|thrown|an? (?:error|message|literal|string))|"
+    r"ifadesi\w*|metni\w*|dizesi\w*|"
+    r"(?:hatasını|mesajını) (?:yutuyor|yakalar|gösterir|işler|açıklar|bastırır|yoksayar)|anlamına)\b",
+    re.IGNORECASE,
+)
+_FAILED_READ_CONTEXT = re.compile(
+    r"\b(?:(?:while|when|upon|after|during)[ \t]+(?:reading|opening|inspecting|listing|scanning|"
+    r"accessing|entering|traversing|checking|viewing|browsing|enumerating)\b"
+    r"|trying[ \t]+to[ \t]+(?:read|open|access|inspect|list|scan|enter|traverse|enumerate)\b"
+    r"|(?:read|open|access|scan|list|inspect|tool|command)[ \t]+failed\b"
+    r"|(?:okurken|okunurken|açarken|açılırken|incelerken|listelerken|tararken|erişirken)\b)",
+    re.IGNORECASE,
+)
+_POSITIVE_SOURCE_CONTEXT = re.compile(
+    r"\b(?:(?:when|if|whenever|because|since|unless)[ \t]+(?:the[ \t]+|an?[ \t]+|no[ \t]+)?(?:valid[ \t]+)?"
+    r"(?:request|caller|user|client|token|session|auth\w*|"
+    r"verification|signature|scope|role|permission|credential|key|header|cookie|account|subject|"
+    r"unauthorized|unauthenticated|forbidden|expired|invalid|missing|lacking|not[ \t]+authorized|"
+    r"not[ \t]+authenticated)\b"
+    r"|(?:on|for|upon|without|with)[ \t]+(?:an?[ \t]+|the[ \t]+)?(?:expir\w+|invalid|missing|absent|bad|"
+    r"unauthoriz\w+|unauthenticat\w+|forbidden|failed|rejected|revoked|malformed|empty|"
+    r"auth\w*[ \t]+failure|status(?:[ \t]+code)?[ \t]+\d{3}|(?:HTTP[ \t]+)?(?:401|403|4\d\d))\b"
+    r"|(?:HTTP[ \t]+(?:401|403|4\d\d)|status(?:[ \t]+code)?[ \t]*(?:=|:|is)?[ \t]*(?:401|403|4\d\d))\b"
+    r"|(?:before|after)[ \t]+(?:returning|sending|responding[ \t]+with)[ \t]+(?:an?[ \t]+|the[ \t]+)?"
+    r"(?:HTTP[ \t]+)?(?:401|403|4\d\d|status[ \t]+\d{3})\b"
+    r"|to[ \t]+(?:stderr|stdout|the[ \t]+log|logs|logger)\b"
+    r"|(?:invalid|missing|expired|bad|revoked)[ \t]+(?:token|session|signature|scope|credential|"
+    r"auth\w*|key|header|role|permission)\b"
+    r"|(?:insufficient[ \t]+(?:privileges?|permissions?|scope)|"
+    r"lacks?[ \t]+(?:a[ \t]+|an[ \t]+|the[ \t]+)?(?:token|permission|scope|role|auth\w*))\b"
+    r"|(?:token|belirteç|oturum|yetki|kimlik|imza|kapsam|istek|kullanıcı)[ \t]+"
+    r"(?:eksik|geçersiz|yok|süresi[ \t]+dol\w*|hatalı|doğrulan\w*|olmadığında|olmayınca|olmadan)\b"
+    r"|(?:yetkisiz|kimliksiz|geçersiz|süresi[ \t]+dolmuş)[ \t]+(?:istek\w*|oturum\w*|kullanıcı\w*|çağrı\w*)\b"
+    r"|(?:401|403)[ \t]+(?:durum\w*|kodu\w*|yanıt\w*)\b)",
+    re.IGNORECASE,
+)
+_QUOTED_PATH_DENIAL = re.compile(
+    r"(?:permission|access)[ \t]+denied[ \t]*:[ \t]*(?:/|[\w.-]+/[\w./-]+)",
     re.IGNORECASE,
 )
 _DENIAL_PATTERNS = (
@@ -120,7 +217,7 @@ _DENIAL_PATTERNS = (
     ),
     re.compile(
         r"\b(?:tool (?:call|use|request|execution|invocation)|(?:read|file|folder|directory|access|permission) request|"
-        r"(?:the )?(?:read|bash|shell|list|write) tool|access to [^\n.]{1,80})"
+        r"(?:the )?(?:read|bash|shell|list|write) tool|access to (?:[^\n.;!?]|\.(?=\w)){1,80})"
         r"\s+(?:(?:was|is|has been) )?(?:denied|blocked|refused|rejected)\b"
         r"|\b(?:tool|permission|access) (?:denied|blocked|rejected)\b"
         r"|\b(?:could not|couldn['’]t|cannot|can['’]t|failed to|unable to) "
@@ -320,6 +417,100 @@ def is_truncated_answer(output: str, *, joined: str | None = None, exhaustive: b
     return False
 
 
+_QUOTE_CLOSE = {'"': '"', "`": "`", "'": "'", "“": "”", "‘": "’"}
+
+
+def _iter_clause_spans(text: str) -> list[tuple[int, int]]:
+    """Split text into bounded clause spans without splitting inside quotes."""
+    spans: list[tuple[int, int]] = []
+    start = 0
+    quote_close: str | None = None
+    length = len(text)
+    i = 0
+    while i < length:
+        ch = text[i]
+        if ch in "\r\n":
+            if i > start:
+                spans.append((start, i))
+            quote_close = None
+            i += 1
+            start = i
+            continue
+        if quote_close is not None:
+            if ch == quote_close and (ch not in {"'", "’"} or i + 1 == length or not text[i + 1].isalnum()):
+                quote_close = None
+            i += 1
+            continue
+        if ch in _QUOTE_CLOSE and (ch not in {"'", "’"} or i == 0 or not text[i - 1].isalnum()):
+            quote_close = _QUOTE_CLOSE[ch]
+            i += 1
+            continue
+        if ch in "|;":
+            spans.append((start, i + 1))
+            i += 1
+            start = i
+            continue
+        if ch in ".!?" and (i + 1 == length or text[i + 1].isspace()):
+            spans.append((start, i + 1))
+            i += 1
+            start = i
+            continue
+        if ch == "," and _CLAUSE_CONJUNCTION_RE.match(text, i + 1):
+            spans.append((start, i + 1))
+            i += 1
+            start = i
+            continue
+        i += 1
+    if start < length:
+        spans.append((start, length))
+    return spans
+
+
+def _clause_subject_offset(clause: str) -> int:
+    """Return the index where the anchored subject begins within a bounded clause."""
+    pos = _CLAUSE_LEAD_RE.match(clause).end()
+    prior = _EN_PRIOR_PREFIX_RE.match(clause, pos) or _TR_PRIOR_PREFIX_RE.match(clause, pos)
+    if prior is not None:
+        pos = prior.end()
+    return pos
+
+
+def _neutralize_denial_clause(clause: str) -> str:
+    """Replace only validated source-code error descriptions within a single bounded clause."""
+    if _FAILED_READ_CONTEXT.search(clause):
+        return clause
+    has_positive_context = bool(_POSITIVE_SOURCE_CONTEXT.search(clause))
+    subject_offset = _clause_subject_offset(clause)
+
+    def citation(match: re.Match[str]) -> str:
+        before = clause[:match.start()]
+        after = clause[match.end():]
+        if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
+            return " "
+        anchored_before = before[subject_offset:] if match.start() >= subject_offset else ""
+        if anchored_before:
+            verb_match = _ANCHORED_SOURCE_VERB_BEFORE.match(anchored_before)
+            if verb_match and (
+                has_positive_context or (verb_match.group("loc") and not _QUOTED_PATH_DENIAL.search(match[0]))
+            ):
+                return " "
+            if _TR_OUTPUT_VERB_AFTER.match(after):
+                subj_match = _ANCHORED_TR_SUBJECT_BEFORE.match(anchored_before)
+                if subj_match and (
+                    has_positive_context or (subj_match.group("loc") and not _QUOTED_PATH_DENIAL.search(match[0]))
+                ):
+                    return " "
+        return match[0]
+
+    result = _QUOTED_TEXT.sub(citation, clause)
+    result = _UNAMBIGUOUS_ERROR_DESCRIPTION.sub(" ", result)
+    res_offset = _clause_subject_offset(result)
+    amb_match = _AMBIGUOUS_ERROR_DESCRIPTION.match(result, res_offset)
+    if amb_match and (has_positive_context or amb_match.group("loc")):
+        result = result[:amb_match.start()] + " " + result[amb_match.end():]
+    return result
+
+
 def is_denial_answer(output: str) -> bool:
     """Return True when the answer refuses or claims inability to inspect the requested material.
 
@@ -327,19 +518,18 @@ def is_denial_answer(output: str) -> bool:
     """
     if not isinstance(output, str) or not output.strip():
         return False
-    # Keep bare diagnostics and scan the rest of the answer even after a citation.
-    def citation(match: re.Match[str]) -> str:
-        before = output[max(0, match.start() - 100):match.start()]
-        after = output[match.end():match.end() + 100]
-        if (
-            _SOURCE_ERROR_BEFORE.search(before)
-            or _DENIAL_DESCRIPTION_BEFORE.search(before)
-            or _DENIAL_DESCRIPTION_AFTER.match(after)
-        ):
-            return " "
-        return match[0]
-
-    text = _ERROR_DESCRIPTION.sub(" ", _QUOTED_TEXT.sub(citation, output))
+    # Parse one bounded clause at a time so source descriptions never mask
+    # genuine denials in adjacent clauses or across statement boundaries.
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in _iter_clause_spans(output):
+        if start > cursor:
+            pieces.append(output[cursor:start])
+        pieces.append(_neutralize_denial_clause(output[start:end]))
+        cursor = end
+    if cursor < len(output):
+        pieces.append(output[cursor:])
+    text = "".join(pieces)
     return any(pattern.search(text) for pattern in _DENIAL_PATTERNS)
 
 
