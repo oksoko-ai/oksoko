@@ -608,14 +608,16 @@ class WorkService:
         return {row["name"] for row in connection.execute("SELECT name FROM pragma_table_info(?)", (table,))}
 
     @contextmanager
-    def _job_database(self, owner_scope: str | None) -> Iterator[tuple[sqlite3.Connection | None, str, str]]:
+    def _job_database(
+        self, owner_scope: str | None, *, require_owner: bool = False,
+    ) -> Iterator[tuple[sqlite3.Connection | None, str, str]]:
         if not self.conversations.read_only:
             with self.conversations._database() as connection:
                 yield connection, _SUMMARY_COLUMNS, _METRIC_COLUMNS
             return
         with self.conversations._read_database() as connection:
             available = self._columns(connection, "panel_work") if connection is not None else set()
-            if not available or (owner_scope is not None and "owner_scope" not in available):
+            if not available or ((require_owner or owner_scope is not None) and "owner_scope" not in available):
                 yield None, "", ""
                 return
             columns = _SUMMARY_COLUMNS
@@ -669,7 +671,7 @@ class WorkService:
         self, job_id: str, *, owner_scope: str | None = None, project_id: str | None = None,
         include_attribution: bool = False, require_binding: bool = False,
     ) -> dict[str, Any]:
-        with self._job_database(owner_scope) as (connection, columns, metrics):
+        with self._job_database(owner_scope, require_owner=require_binding) as (connection, columns, metrics):
             if connection is None:
                 raise ConversationError(404, "İş bulunamadı.")
             if require_binding:
@@ -976,7 +978,7 @@ class WorkService:
         self, *, owner_scope: str | None = None, project_id: str | None = None, exact_project: bool = False,
         local_only: bool = False,
     ) -> list[dict[str, Any]]:
-        with self._job_database(owner_scope) as (connection, columns, metrics):
+        with self._job_database(owner_scope, require_owner=local_only) as (connection, columns, metrics):
             if connection is None:
                 return []
             scope = "AND owner_scope = ?" if owner_scope is not None else ""

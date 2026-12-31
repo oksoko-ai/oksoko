@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +30,9 @@ from oksoko.runner import capture_terminal_report
 class WhoDidTheWorkTests(unittest.TestCase):
     def setUp(self):
         panel_fixture.PanelI18nModesTests.setUp(self)
+        self.enqueue_plan()
+
+    def enqueue_plan(self):
         self.adapter.enqueue(FakeScriptStep(stdout=json.dumps({"steps": ["Compare cost", "Compare quality"]})))
 
     request = panel_fixture.PanelI18nModesTests.request
@@ -208,17 +211,36 @@ class WhoDidTheWorkTests(unittest.TestCase):
             self.assertFalse(response["isError"], response)
             return json.loads(response["content"][0]["text"])
 
-        job = mcp("submit", mode="analysis", text="Compare these approaches", request_id="mcp-summary")
+        def cli(*args):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = cli_main(["--json", "--project", str(project), "work", *args], engine=self.engine)
+            self.assertEqual(code, 0)
+            return json.loads(output.getvalue())
+
+        prompt = "Compare these approaches"
+        job = mcp("submit", mode="analysis", text=prompt, request_id="summary")
         work._run(work._claim())
-        output = io.StringIO()
-        with redirect_stdout(output):
-            code = cli_main(["--json", "work", "status", job["id"]], engine=self.engine)
-        self.assertEqual(code, 0)
-        result = json.loads(output.getvalue())
+        for prefix in ([], ["--project", str(project)]):
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                code = cli_main(["--json", *prefix, "work", "status", job["id"]], engine=self.engine)
+            self.assertEqual(code, 1)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(errors.getvalue().strip(), "oksoko error: Job not found.")
+
+        self.enqueue_plan()
+        local = cli("submit", "--mode", "analysis", "--request-id", "summary", prompt)
+        self.assertNotEqual(local["id"], job["id"])
+        work._run(work._claim())
+        result = cli("status", local["id"])
         self.assertEqual(result["status"], "succeeded", result)
         summary = result["who_did_the_work"]
         self.assertEqual(len(summary), 3)
-        self.assertEqual(mcp("status", job_id=job["id"])["who_did_the_work"], summary)
+        self.assertEqual([row["subtask"] for row in summary], [0, 1, 2])
+        remote = mcp("status", job_id=job["id"])
+        self.assertEqual(remote["status"], "succeeded", remote)
+        self.assertEqual(remote["who_did_the_work"], summary)
 
     def test_validated_native_output_preserves_split_token_counts(self):
         terminal = {"model": "wire-model", "usage": {"input_tokens": 0, "output_tokens": 5}}

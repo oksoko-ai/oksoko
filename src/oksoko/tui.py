@@ -85,10 +85,11 @@ def render_tui_snapshot(
     data["quota_pools"] = engine.quota_summary(project_id=project_id, refresh=False)["quota_pools"]
     work = WorkService(ConversationService(engine, read_only=True), start=False)
     try:
-        data["jobs"] = [english_job(job) for job in work.list(project_id=project_id)]
+        jobs = work.list(project_id=project_id, exact_project=True, local_only=True)
+        data["jobs"] = [english_job(job) for job in jobs]
         if job_id is not None:
             try:
-                data["selected_job"] = english_job(work.get(job_id, project_id=project_id))
+                data["selected_job"] = english_job(work.get(job_id, project_id=project_id, require_binding=True))
             except ConversationError as exc:
                 if exc.status != 404:
                     raise

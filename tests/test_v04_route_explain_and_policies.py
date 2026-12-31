@@ -140,22 +140,35 @@ class RoutingPolicyTests(unittest.TestCase):
         self.assertEqual(report["selected_provider"], "subscription")
         work = WorkService(ConversationService(self.engine), start=False)
         self.addCleanup(work.close)
-        for provider, passed in (("paid", True), ("subscription", False), ("local-test", True)):
-            for _ in range(3):
-                job_id = work.submit(None, {"text": "Summarize this", "mode": "auto", "request_id": uuid4().hex})["id"]
-                task_id = uuid4().hex
-                work.record_metrics([{
-                    "attempt_id": uuid4().hex, "work_id": job_id, "stage": "author", "task_id": task_id,
-                    "category": "analysis:summary", "role": "director", "provider": provider, "duration_seconds": 1,
-                    "quota_points": None, "tokens": None, "created_at": utc_now_iso(),
-                }])
-                work.record_verdict(job_id, task_id, passed, verifier="fixed_tests")
+
+        def seed_outcomes(**binding):
+            for provider, passed in (("paid", True), ("subscription", False), ("local-test", True)):
+                for _ in range(3):
+                    job_id = work.submit(None, {
+                        "text": "Summarize this", "mode": "auto", "request_id": uuid4().hex, **binding,
+                    })["id"]
+                    task_id = uuid4().hex
+                    work.record_metrics([{
+                        "attempt_id": uuid4().hex, "work_id": job_id, "stage": "author", "task_id": task_id,
+                        "category": "analysis:summary", "role": "director", "provider": provider, "duration_seconds": 1,
+                        "quota_points": None, "tokens": None, "created_at": utc_now_iso(),
+                    }])
+                    work.record_verdict(job_id, task_id, passed, verifier="fixed_tests")
+
+        seed_outcomes()
+        report, _ = self.explain(mode=Mode.CHAT, prompt="Summarize this")
+        self.assertEqual(report["selected_provider"], "subscription")
+        self.assertEqual(report["confidence"], "normalized_known")
+
+        seed_outcomes(workspace_id=self.project_id)
         for scope in ("read_only", "workspace_write"):
             report, _ = self.explain(prompt="Summarize this", scope=scope)
+            self.assertEqual(report["selected_provider"], "subscription")
             self.assertEqual(report["confidence"], "normalized_known")
         report, candidates = self.explain(mode=Mode.CHAT, prompt="Summarize this")
         self.assertEqual(report["selected_provider"], "local-test")
         self.assertEqual(report["confidence"], "measured_performance")
+        self.assertIn("3 comparable verified outcomes (100% passed)", report["reason"])
         self.assertFalse(candidates["paid"]["eligible"])
         for kwargs in ({"prompt": "Review this"}, {"prompt": "Summarize this", "effort": "high"}):
             report, _ = self.explain(mode=Mode.CHAT, **kwargs)

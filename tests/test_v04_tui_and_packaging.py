@@ -40,6 +40,7 @@ class TerminalViewerTests(unittest.TestCase):
         self.home = root / "state"
         self.enterContext(patch.dict(os.environ, {
             "OKSOKO_HOME": str(self.home), "OKSOKO_MANAGED": "", "OKSOKO_MANAGED_ROLE": "",
+            "OKSOKO_WEB_PROJECT_ROOT": str(root),
         }))
         self.paths = resolve_paths()
         self.engine = self.open_engine()
@@ -69,7 +70,9 @@ class TerminalViewerTests(unittest.TestCase):
         }
 
     def submit_job(self, work, request_id):
-        return work.submit(None, {"text": "Review a fixture", "mode": "analysis", "request_id": request_id})
+        return work.submit(None, {
+            "text": "Review a fixture", "mode": "analysis", "request_id": request_id, "workspace_id": self.project_id,
+        })
 
     def test_snapshots_agree_with_cli_and_services_after_reopen_without_writes(self):
         task = self.engine.run_managed_task(
@@ -90,16 +93,28 @@ class TerminalViewerTests(unittest.TestCase):
         with patch("oksoko.work.WorkExecution.run", return_value=("Stored job result", [])):
             work._run(claimed)
         queued = self.submit_job(work, "queued")["id"]
+        foreign = work.submit(None, {
+            "text": "Foreign owner fixture", "mode": "analysis", "request_id": "foreign", "folder": self.project.name,
+        }, owner_scope="other-owner", owner_project_id=self.project_id)["id"]
+        unbound = work.submit(None, {"text": "Unbound fixture", "mode": "analysis", "request_id": "unbound"})["id"]
 
         reopened = self.open_engine()
         expected_status = json.loads(self.cli("--json", "status", engine=reopened)[0])
         reopened_work = WorkService(ConversationService(reopened), start=False)
         self.addCleanup(reopened_work.close)
         expected_jobs = json.loads(self.cli("--json", "work", "list", engine=reopened)[0])["jobs"]
-        self.assertEqual(expected_jobs, [english_job(job) for job in reopened_work.list()])
+        local_jobs = reopened_work.list(project_id=self.project_id, exact_project=True, local_only=True)
+        self.assertEqual(expected_jobs, [english_job(job) for job in local_jobs])
         self.assertEqual([(item["id"], item["status"], item["result"]) for item in expected_jobs], [
             (queued, "queued", None), (finished, "succeeded", "Stored job result"),
         ])
+        cli_job = json.loads(self.cli("--json", "work", "status", finished, engine=reopened)[0])
+        selected = english_job(reopened_work.get(finished, project_id=self.project_id, require_binding=True))
+        self.assertEqual({key: cli_job[key] for key in selected}, selected)
+        for job_id in (foreign, unbound):
+            stdout, stderr = self.cli("--json", "work", "status", job_id, engine=reopened, expected=1)
+            self.assertEqual(stdout, "")
+            self.assertIn("Job not found", stderr)
         before = self.state_files()
 
         connect = sqlite3.connect
@@ -118,11 +133,17 @@ class TerminalViewerTests(unittest.TestCase):
             snapshot = json.loads(self.cli("tui", "--once", "--job", finished, "--json")[0])
             detail = json.loads(self.cli("--json", "tui", "--task", task.task_id)[0])["selected_task"]
             self.assertEqual(self.cli("tui", "--job", finished)[0], output)
+            for job_id in (foreign, unbound):
+                stdout, stderr = self.cli("tui", "--once", "--json", "--job", job_id, expected=1)
+                self.assertEqual(stdout, "")
+                self.assertIn("Workflow job not found", stderr)
+                self.assertNotIn(job_id, output)
+                self.assertNotIn(job_id, json.dumps(snapshot))
 
         self.assertEqual(snapshot["project"], expected_status["project"])
         self.assertEqual(snapshot["lease"], expected_status["lease"])
         self.assertEqual(snapshot["jobs"], expected_jobs)
-        self.assertEqual(snapshot["selected_job"], english_job(reopened_work.get(finished)))
+        self.assertEqual(snapshot["selected_job"], selected)
         for actual, expected in zip(snapshot["tasks"], expected_status["tasks"], strict=True):
             del expected["description"]
             self.assertEqual({key: actual[key] for key in expected}, expected)
@@ -167,7 +188,6 @@ class TerminalViewerTests(unittest.TestCase):
                 "UPDATE panel_work SET result = ? WHERE id = ?", (f"Result {token}\x1b[2J", job_id),
             )
             connection.execute("ALTER TABLE panel_work DROP COLUMN folder")
-            connection.execute("ALTER TABLE panel_work DROP COLUMN owner_scope")
             connection.execute("ALTER TABLE panel_work_metrics DROP COLUMN model")
             connection.execute("ALTER TABLE panel_work_metrics DROP COLUMN effort")
         before = self.state_files()
@@ -178,6 +198,19 @@ class TerminalViewerTests(unittest.TestCase):
             self.assertNotIn(token, output)
             self.assertNotIn("\x1b", output)
         self.assertIsNone(json.loads(machine)["selected_job"]["folder"])
+        self.assertEqual(self.state_files(), before)
+
+    def test_history_without_owner_information_is_hidden_without_migration(self):
+        work = WorkService(self.conversations, start=False)
+        self.addCleanup(work.close)
+        job_id = self.submit_job(work, "missing-owner")["id"]
+        with self.conversations._database() as connection:
+            connection.execute("ALTER TABLE panel_work DROP COLUMN owner_scope")
+        before = self.state_files()
+        self.assertEqual(json.loads(self.cli("tui", "--once", "--json")[0])["jobs"], [])
+        stdout, stderr = self.cli("tui", "--once", "--job", job_id, expected=1)
+        self.assertEqual(stdout, "")
+        self.assertIn("Workflow job not found", stderr)
         self.assertEqual(self.state_files(), before)
 
     def test_terminal_retries_busy_state_then_refreshes_and_exits_on_interrupt(self):
