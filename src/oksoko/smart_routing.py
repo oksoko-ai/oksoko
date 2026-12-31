@@ -13,7 +13,7 @@ from sys import float_info
 from typing import TYPE_CHECKING, Any, Literal
 
 from oksoko.models import QuotaSnapshot, RoutingDecision, parse_iso
-from oksoko.outcomes import _VERIFIER_PRIORITY, normalized_request, outcome_category
+from oksoko.outcomes import _VERIFIER_PRIORITY, normalized_request, outcome_category, request_action, single_answer
 from oksoko.security import sanitize_persisted_text
 
 if TYPE_CHECKING:
@@ -55,8 +55,12 @@ class Difficulty:
 
 def estimate_difficulty(text: str, category: str | None = None) -> Difficulty:
     """Local routing hints only. Neither prompt length nor delimiters grant capabilities."""
-    request = normalized_request(text)
+    action = request_action(text)
+    request = normalized_request(action)
     intent = (category or outcome_category(text)).rsplit(":", 1)[-1]
+    answer = single_answer(action)
+    if answer and answer.kind == intent:
+        return Difficulty(intent, "low", ("one verifiable answer",), None)
     factors = []
     if re.search(r"\b(?:unclear|unknown|intermittent|sporadic|belirsiz|bazen|ara sira|bilinmeyen)\b", request):
         factors.append("uncertainty")

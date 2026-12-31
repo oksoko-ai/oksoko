@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import operator
 import re
 import sqlite3
 import stat
@@ -22,15 +23,71 @@ from oksoko.verification import is_empty_answer
 _VERIFIER_PRIORITY = {None: 0, "independent_agent": 1, "fixed_tests": 2, "owner": 3}
 _PRIORITY_SQL = "CASE verifier WHEN 'owner' THEN 3 WHEN 'fixed_tests' THEN 2 WHEN 'independent_agent' THEN 1 ELSE 0 END"
 
+_ANSWER_FORMAT = (
+    r"(?:(?:only (?:return|write|give|show)|(?:return|write|give|show) only) the (?:result|answer)"
+    r"|(?:sadece|yaln[ıi]zca) (?:sonucu|cevab[ıi]|yan[ıi]t[ıi]) (?:yaz(?:[ıi]n)?|ver(?:in)?))"
+)
+_INTEGER = r"[+-]?[0-9]{1,12}"
+_INFIX_OPERATIONS = {"plus": "+", "arti": "+", "minus": "-", "eksi": "-",
+                     "times": "*", "carpi": "*"}
+_INTEGER_OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul}
+_NAMED_OPERATIONS = (
+    (re.compile(rf"add (?P<left>{_INTEGER}) (?:and|to) (?P<right>{_INTEGER})", re.I), "+"),
+    (re.compile(rf"subtract (?P<right>{_INTEGER}) from (?P<left>{_INTEGER})", re.I), "-"),
+    (re.compile(rf"multiply (?P<left>{_INTEGER}) (?:by|and) (?P<right>{_INTEGER})", re.I), "*"),
+    (re.compile(rf"(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER})(?:['’](?:y?[ıiuü]))? topla", re.I), "+"),
+)
+_INFIX = re.compile(
+    rf"(?:(?:what is|calculate|hesapla) )?({_INTEGER})"
+    rf"(?:[ \t]*([+*−×-])[ \t]*| ({'|'.join(_INFIX_OPERATIONS)}) )"
+    rf"({_INTEGER})(?: kac(?: eder)?)?",
+)
+_LITERAL = re.compile(
+    r'(?:say|repeat|return|write|söyle|soyle|tekrarla|yaz)(?: exactly| aynen)? "([^\W_][\w ,.!?-]{0,79})"'
+    r'|"([^\W_][\w ,.!?-]{0,79})" (?:aynen )?(?:yaz|söyle|soyle|tekrarla)', re.I,
+)
+
 
 def normalized_request(text: str) -> str:
     """Fold Turkish dotted I and accept unaccented Turkish keyboard input."""
     return text.casefold().translate(str.maketrans("ıöüğşç", "iougsc")).replace("\u0307", "")
 
 
+def request_action(text: str) -> str:
+    """Separate a standalone result-only directive from the action it formats."""
+    action = re.sub(rf"^{_ANSWER_FORMAT}(?:[.!?:,]|\n|$)\s*", "", text.strip(), flags=re.I)
+    return re.sub(rf"(?:[.!?,]\s*|\n\s*){_ANSWER_FORMAT}[.!]?$", "", action, flags=re.I)
+
+
+@dataclass(frozen=True)
+class SingleAnswer:
+    kind: str
+    expected: str
+
+
+def single_answer(action: str) -> SingleAnswer | None:
+    """Recognize fully specified chat answers and compute a verification value."""
+    if len(action) > 160 or "\n" in action or "\r" in action:
+        return None
+    task = re.sub(r"^(?:please|lütfen|lutfen) ", "", action, flags=re.I).rstrip(".?!")
+    if match := _LITERAL.fullmatch(task):
+        return SingleAnswer("literal", match[1] or match[2])
+    if match := _INFIX.fullmatch(normalized_request(task)):
+        left, symbol, word, right = match.groups()
+        op = _INFIX_OPERATIONS[word] if word else symbol.translate(str.maketrans("×−", "*-"))
+        return SingleAnswer("arithmetic", str(_INTEGER_OPERATIONS[op](int(left), int(right))))
+    for pattern, op in _NAMED_OPERATIONS:
+        if match := pattern.fullmatch(task):
+            return SingleAnswer("arithmetic", str(_INTEGER_OPERATIONS[op](int(match["left"]), int(match["right"]))))
+    return None
+
+
 def outcome_category(text: str, mode: str = "analysis") -> str:
     """Classify the requested deliverable. This hint never grants permissions."""
-    request = normalized_request(text)
+    action = request_action(text)
+    if answer := single_answer(action):
+        return f"{mode}:{answer.kind}"
+    request = normalized_request(action)
     # Exclude prohibitions and references to fixes from imperative actions.
     action = re.sub(r"\b(review|analy[sz]e|explain|summari[sz]e|test|inspect) (?:the |a )?"
                     r"(?:(?:proposed|schema|database|login) ){0,3}(?:fix|change|patch|update|report)\b",

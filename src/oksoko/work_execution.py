@@ -28,7 +28,7 @@ from oksoko.git_utils import (
     GitError, GitExecutableMissing, _directory_identity, _rmtree_readonly, _run_git,
     is_real_directory,
 )
-from oksoko.outcomes import WorkflowHistory, outcome_category
+from oksoko.outcomes import SingleAnswer, WorkflowHistory, outcome_category, request_action, single_answer
 from oksoko.models import (
     ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
     normalize_subtask_dependencies, parse_iso, team_dependencies, team_recipe, team_worker_key,
@@ -900,6 +900,7 @@ class WorkExecution:
         self, name: str, prompt: str, *, allowed: list[str] | None = None,
         pinned: str | None = None, workers: list[SubtaskSpec] | None = None,
         image: Path | None = None, rank: bool = False, independent_workers: bool = False,
+        route_reason: str | None = None,
     ) -> tuple[StageResult, str]:
         if self.service.stopping(self.job_id):
             raise WorkCanceled
@@ -968,7 +969,7 @@ class WorkExecution:
         director_rank = performance("director")
         worker_rank = performance("worker") if workers else None
         before = self.engine._routing_snapshots(providers, self.preferences.get("model"))
-        self.service.progress(self.job_id, name, "running", provider=pinned)
+        self.service.progress(self.job_id, name, "running", provider=pinned, selection=route_reason)
         context_changed = threading.Event()
 
         def folder_guard() -> str | None:
@@ -1035,6 +1036,8 @@ class WorkExecution:
         if rank or name in ("author", "candidate-a"):
             selection = next((row["selection_reason"] for row in reversed(entries)
                               if row["role"] == "director"), None)
+        if route_reason:
+            selection = f"{route_reason} · {selection}" if selection else route_reason
         self.service.progress(self.job_id, name, outcome.task.status.value, provider=outcome.director_provider,
                               selection=selection, children=outcome.worker_results)
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
@@ -1300,6 +1303,19 @@ class WorkExecution:
                 verification=list(report.checks),
             )
         return report
+
+    def _answer_once(self, answer: SingleAnswer) -> tuple[str, list[dict[str, Any]]]:
+        reason = f"Auto selected one author stage for a standalone {answer.kind} request with a local answer check."
+        outcome, text = self._stage(
+            "author", self._prompt("Answer the request directly. Return only the answer in plain text."),
+            rank=True, route_reason=reason,
+        )
+        report = self._require_valid_result(text, outcome.task_id)
+        passed = text.strip() == answer.expected
+        check = {"label": "Exact answer", "passed": passed}
+        if not passed:
+            raise WorkFailed("The agent returned an incorrect answer.", verification=[*report.checks, check])
+        return text, [*report.checks, check]
 
     def _team(self, *, council: bool = False) -> tuple[str, list[dict[str, Any]]]:
         plan: tuple[PlannedStep, ...] = (
@@ -1685,6 +1701,12 @@ class WorkExecution:
             return self._tournament()
         if self.mode == "shadow":
             return self._shadow()
+        # A reopened plan or team stage keeps its saved recipe and dependencies.
+        if (self.mode == "auto" and not (self.folder or self.attachment or self.job["context"])
+                and self.job.get("phase") in (None, "author")
+                and (answer := single_answer(request_action(self.job["text"])))
+                and not self._saved_stage("plan")):
+            return self._answer_once(answer)
         if (self.mode in ("auto", "autopilot") and self.category.endswith(":summary")
                 and _simple_summary(self.job["text"])):
             outcome, text = self._stage("author", self._prompt("Return a concise, grounded summary."), rank=True)
