@@ -1,5 +1,7 @@
 """Offline checks for access errors discussed in review results."""
 
+import errno
+import os
 import unittest
 
 from oksoko.adapters.base import RunResult
@@ -14,6 +16,8 @@ class DenialCitationTests(unittest.TestCase):
 
     def test_error_descriptions_are_readable_folder_results(self):
         for answer in (
+            'The handler catches PermissionError. The route returns "Permission denied" on 403.',
+            'The parser matches "Access denied: missing scope" and retries.',
             self.finding,
             self.source,
             'The handler logs "Permission denied: invalid token" before returning a 403.',
@@ -199,6 +203,46 @@ class DenialCitationTests(unittest.TestCase):
                 self.assertEqual(validate_work_result("Review", answer, has_folder=True).category, "denial")
         self.assertEqual(validate_work_result("Review", self.finding, tool_denied=True).category, "denial")
         self.assertEqual(validate_work_result("Review", "Checked", has_folder=True).category, "empty")
+
+    def test_filesystem_diagnostics_take_precedence_over_source_explanations(self):
+        source = 'The error string "Failed to read: permission denied" is hardcoded in main.py'
+        names = ("Makefile", "archive.unlisted", "my project", "Özel 'dosya' ve \"notlar\"")
+        diagnostics = [
+            str(OSError(code, os.strerror(code), name))
+            for code in (errno.EACCES, errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.EIO)
+            for name in names
+        ]
+        diagnostics.extend((
+            "[WinError 5] Access is denied: 'Private Files'",
+            "[WinError 3] The system cannot find the path specified",
+            "PermissionError: Permission denied",
+            repr(PermissionError(errno.EACCES, "Permission denied")),
+            "OSError: Operation not permitted",
+            "NotADirectoryError: Project",
+            "FileNotFoundError: missing input",
+            "EACCES: permission denied, open 'Makefile'",
+            "Permission denied: 'Makefile'",
+            "Access denied: ‘Özel proje’",
+            "Permission denied: `archive.unlisted`",
+            r'Permission denied: \"my project\"',
+            "'project files': Permission denied",
+            "Failed to read: 'Makefile'",
+        ))
+        for diagnostic in diagnostics:
+            report = f'The access handler reports "{diagnostic}" to stderr'
+            for answer in (
+                f"{source}. {report}.",
+                f"{report}. {source}.",
+                f"{source} and {report}.",
+                f"{report}\n{source}.",
+                f'The parser matches "{diagnostic}" and retries.',
+            ):
+                with self.subTest(answer=answer):
+                    self.assertTrue(is_denial_answer(answer))
+                    self.assertEqual(validate_work_result("Review", answer, has_folder=True).category, "denial")
+                    result = RunResult(provider="fake", ok=True, output_text=answer)
+                    self.assertIsNotNone(_answer_problem(result))
+                    self.assertIsNotNone(_answer_problem(result, workflow=True))
 
     def test_solo_answer_problem_distinguishes_route_description_from_filesystem_denial(self):
         valid_texts = (

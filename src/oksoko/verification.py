@@ -207,6 +207,24 @@ _POSITIVE_SOURCE_CONTEXT = re.compile(
     r"|(?:401|403)[ \t]+(?:durum\w*|kodu\w*|yanıt\w*)\b)",
     re.IGNORECASE,
 )
+# Check diagnostic syntax on the original answer. A quoted target can be any
+# filesystem name, and its punctuation can also split a clause or end a quote.
+_FILESYSTEM_FAILURE = (
+    r"(?:permission denied|access (?:is )?denied|operation not permitted|"
+    r"no such file or directory|not a directory|is a directory|read-only file system|"
+    r"input/output error|failed to (?:read|open|access|list|inspect)|"
+    r"erişim reddedildi|izin reddedildi)"
+)
+_FILESYSTEM_DIAGNOSTIC_RE = re.compile(
+    r"\b(?:errno|winerror|windows error|system error)\s*[:=]?\s*-?\d+\b"
+    r"|(?<!except )\b(?:OSError|IOError|PermissionError|FileNotFoundError|NotADirectoryError|"
+    r"IsADirectoryError|FileExistsError|WindowsError|UnauthorizedAccessException|"
+    r"AccessDeniedException|NoSuchFileException|FileSystemException)\b[ \t]*(?::[ \t]*\S|\(\s*\d+,)"
+    r"|\b(?:EACCES|EPERM|ENOENT|ENOTDIR|EISDIR|EROFS|EIO|ERROR_ACCESS_DENIED)\b[ \t]*[:,]"
+    rf"|\b{_FILESYSTEM_FAILURE}\s*:\s*\\?[\"'‘“`]"
+    rf"|[\"'’”`]\s*:\s*{_FILESYSTEM_FAILURE}\b",
+    re.IGNORECASE,
+)
 _PATH_EXTENSIONS = (
     r"py|js|ts|tsx|jsx|mjs|cjs|go|rs|java|rb|php|cs|c|cpp|cc|h|hpp|kt|swift|"
     r"txt|md|rst|json|ya?ml|toml|ini|cfg|conf|env|sh|bash|zsh|ps1|bat|"
@@ -594,6 +612,8 @@ def is_denial_answer(output: str) -> bool:
     """
     if not isinstance(output, str) or not output.strip():
         return False
+    if _FILESYSTEM_DIAGNOSTIC_RE.search(output):
+        return True
     # Parse one bounded clause at a time so source descriptions never mask
     # genuine denials in adjacent clauses or across statement boundaries.
     pieces: list[str] = []
