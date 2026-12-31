@@ -746,6 +746,27 @@ def is_managed_mcp_wrapper(path: Path) -> bool:
     return True
 
 
+WORKFLOW_ROOT_ENV = "OKSOKO_WEB_PROJECT_ROOT"
+
+
+def workflow_root_environment() -> dict[str, str]:
+    """Read the operator's setting independently of client and provider environments."""
+    raw = os.environ.get(WORKFLOW_ROOT_ENV)
+    if raw is None:
+        return {}
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts or path == Path(path.anchor):
+        raise ValueError(f"{WORKFLOW_ROOT_ENV} must be an absolute project directory")
+    try:
+        # Windows checks reparse points before expanding short names.
+        checked = get_platform().resolve_long_path(path)
+        if checked.resolve(strict=True) != checked or not checked.is_dir():
+            raise ValueError
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"{WORKFLOW_ROOT_ENV} must be an existing directory without links") from exc
+    return {WORKFLOW_ROOT_ENV: raw}
+
+
 def _verify_oksoko_mcp_entry(
     entry: object,
     *,
@@ -834,6 +855,7 @@ def _verify_oksoko_mcp_entry(
             deny("MCP server --project path must be a valid project directory")
         flags = flags[2:]
 
+    user_workflows = False
     if allow_user_external_mcp:
         if not flags or flags.pop(0) != "mcp-serve":
             deny("MCP server entry must invoke Oksoko mcp-serve")
@@ -876,6 +898,7 @@ def _verify_oksoko_mcp_entry(
             deny("Read-only and external MCP flags cannot be combined")
         if multi and "--external-dispatch" in seen:
             deny("Multi-project MCP does not support external dispatch")
+        user_workflows = multi and "--external-workflows" in seen and not project_scoped and anchor_root is None
     else:
         if len(flags) != 2 or flags[0] != "mcp-serve" or flags[1] != "--read-only" or bound_project is None:
             deny("MCP server entry must invoke `oksoko --project <path> mcp-serve --read-only`")
@@ -885,6 +908,19 @@ def _verify_oksoko_mcp_entry(
         entry_env = {}
     if not isinstance(entry_env, dict):
         deny("MCP server env must be an object")
+    if WORKFLOW_ROOT_ENV in entry_env:
+        from oksoko.store import has_managed_worker_marker
+
+        if not user_workflows or has_managed_worker_marker():
+            deny(f"{WORKFLOW_ROOT_ENV} requires a user-level multi-project workflow registration")
+        try:
+            expected = workflow_root_environment()
+        except ValueError as exc:
+            raise ProviderContextError(str(exc), project_scoped=project_scoped) from exc
+        if not expected or entry_env[WORKFLOW_ROOT_ENV] != expected[WORKFLOW_ROOT_ENV]:
+            deny(f"{WORKFLOW_ROOT_ENV} does not match a configured installation workflow root")
+        # Check the remaining installation pins unchanged, including the complete macOS set.
+        entry_env = {k: v for k, v in entry_env.items() if k != WORKFLOW_ROOT_ENV}
     # Empty overrides and a fingerprint are valid only as the complete generated set.
     if (get_platform().os_family == "macos"
             and entry_env == macos_mcp_environment(expected_state_roots)):

@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, integrations
-from .adapters.context import SOURCE_MCP_LAUNCHER
+from .adapters.context import SOURCE_MCP_LAUNCHER, WORKFLOW_ROOT_ENV, workflow_root_environment
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
 from .config import MCP_ROOTS_ENV, OksokoPaths, load_global_config, validated_macos_mcp_environment
 from .git_utils import _restore_move
@@ -125,7 +125,10 @@ def _entry(paths, mode, oksoko_bin, key):
         args.append("--read-only")
     else:
         args.extend(["--external-workflows", "--external-owner-key-file", str(key)])
-    return {"command": command, "args": args, "env": _environment(paths)}
+    env = _environment(paths)
+    if mode == WORKFLOWS:
+        env.update(workflow_root_environment())
+    return {"command": command, "args": args, "env": env}
 
 
 def _parse(text, toml):
@@ -186,6 +189,9 @@ def panel_workflow_owner(paths, entry, oksoko_bin=None, *, allow_legacy=False):
         raise ValueError("Unrecognized workflow connection")
     # Explicit homes already accepted the joined owner-key option before fingerprinting.
     legacy_entry = entry if expected["env"].get("OKSOKO_HOME") else original
+    if allow_legacy and isinstance(entry.get("env"), dict) and WORKFLOW_ROOT_ENV not in entry["env"]:
+        # Pre-upgrade registrations can be migrated or restored with the same owner.
+        expected["env"].pop(WORKFLOW_ROOT_ENV, None)
     if entry != expected and not (allow_legacy and _is_legacy_macos_entry(paths, legacy_entry, expected)):
         raise ValueError("Unrecognized workflow connection")
     digest = _owner_digest(key)
@@ -317,6 +323,13 @@ def _audit_mcp(paths, profile, oksoko_bin):
             result["mode"] = READONLY
     env = entry.get("env", {})
     pins = _environment(paths)
+    if result["mode"] == WORKFLOWS:
+        try:
+            pins.update(workflow_root_environment())
+        except ValueError as exc:
+            return dict(result, status="incompatible", reason=str(exc))
+    elif isinstance(env, dict) and WORKFLOW_ROOT_ENV in env:
+        return dict(result, status="incompatible")
     command, prefix = _launcher(oksoko_bin)
     current = (result["mode"] and "mcp-serve" in flags and entry.get("command") == command
                and args[:len(prefix)] == prefix
@@ -475,6 +488,10 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
             if previous is not None and ("args" in previous or set(previous) != {"command"}):
                 if not integrations.can_replace_connection(previous, workflows=mode == WORKFLOWS):
                     raise ValueError("Existing connection requires explicit review")
+                previous_env = previous.get("env")
+                if (isinstance(previous_env, dict) and WORKFLOW_ROOT_ENV in previous_env
+                        and "--external-workflows" not in previous["args"]):
+                    raise ValueError("Unexpected workflow root on a non-workflow connection")
                 if any(arg.startswith("--external-") for arg in previous["args"]):
                     owner, _ = panel_workflow_owner(paths, previous, oksoko_bin, allow_legacy=True)
                     if owner_key_file is not None and owner != key:

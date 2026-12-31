@@ -19,7 +19,7 @@ from queue import Full, Queue
 from typing import Any, BinaryIO, Callable
 
 from oksoko import __version__
-from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
+from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper, workflow_root_environment
 from oksoko.auth_profiles import is_agy_provider_name
 from oksoko.config import OksokoPaths, linux_state_dirs, resolve_paths, validated_macos_mcp_environment
 from oksoko.conversation import ConversationError, ConversationService
@@ -1448,7 +1448,9 @@ def render_integration_dry_run(
                for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
     if external_args and "--external-workflows" in external_args:
-        if workflow_root := os.environ.get("OKSOKO_WEB_PROJECT_ROOT"):
+        if multi_project:
+            env.update(workflow_root_environment())
+        elif workflow_root := os.environ.get("OKSOKO_WEB_PROJECT_ROOT"):
             env["OKSOKO_WEB_PROJECT_ROOT"] = workflow_root
     json_entry: dict[str, Any] = {"command": command, "args": args}
     toml_args = "[" + ", ".join(_toml_string(item) for item in args) + "]"
