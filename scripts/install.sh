@@ -451,5 +451,5 @@ import json, sys
 count = json.load(sys.stdin).get("needs_attention_count")
 sys.exit(0 if type(count) is int and count > 0 else 1)
 ' 2>/dev/null; then
-  echo "Run 'oksoko integrate --audit' to review client Skill/MCP entries and decide whether to update them."
+  printf "Run '%s integrate --audit' to review client Skill/MCP entries and decide whether to update them.\n" '"$HOME"/.local/bin/oksoko'
 fi
