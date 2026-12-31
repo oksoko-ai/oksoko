@@ -12,9 +12,11 @@ import secrets
 import stat
 import threading
 import tomllib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
+from oksoko.git_utils import GitError, _directory_identity, _restore_move
 from oksoko.mcp_server import render_integration_dry_run
 from oksoko.platform import UnsafePathError, get_platform
 from oksoko.security import redact_data, sanitize_persisted_text
@@ -87,7 +89,181 @@ def _load(path):
         return None
 
 
-def _save(path, before, after):
+@dataclass(frozen=True)
+class _RollbackSource:
+    """Bind a rollback to the file inspected for review and its private backup."""
+
+    text: str
+    info: os.stat_result
+    backup: Path
+    index: int
+    permissions: int | None
+
+
+def _entry_stat(path, parent):
+    try:
+        return os.stat(path if parent is None else path.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _directory_stat(path, fd):
+    return get_platform().lstat(path) if fd is None else os.fstat(fd)
+
+
+def _pending_error(path, pending):
+    return ValueError(f"Interrupted client rollback for {path}. Review the retained file at {pending}")
+
+
+def _check_recovery(directory, fd, path, index):
+    info = _directory_stat(directory, fd)
+    if not get_platform().verify_private_path(directory, info, 0o700):
+        raise UnsafePathError(f"Unsafe rollback directory: {directory}")
+    for name in os.listdir(directory if fd is None else fd):
+        if name.startswith(f"pending-{index}-"):
+            raise _pending_error(path, directory / name)
+    return info
+
+
+def _local_recovery(path, backup):
+    return path.parent / f".oksoko-rollback-{backup.name}"
+
+
+def _rollback_source(path, backup, index, permissions):
+    with ExitStack() as stack:
+        try:
+            parent = stack.enter_context(_directory(path.parent))
+            info = _entry_stat(path, parent)
+        except FileNotFoundError:
+            info = None
+        # Report a pending capture even if the public file is missing or
+        # unreadable. Its absence alone cannot prove a completed removal.
+        with _directory(backup) as fd:
+            _check_recovery(backup, fd, path, index)
+        local = _local_recovery(path, backup)
+        try:
+            with _directory(local) as fd:
+                _check_recovery(local, fd, path, index)
+        except FileNotFoundError:
+            pass
+        if info is None:
+            return None
+        text = _read(path, parent)
+        if text is None:
+            raise ValueError("Client file changed during review")
+        return _RollbackSource(text, info, backup, index, permissions)
+
+
+def _stage_rollback(path, parent, text, permissions):
+    leaf = path if parent is None else path.name
+    fd = get_platform().open_nofollow(leaf, os.O_CREAT | os.O_EXCL | os.O_WRONLY, dir_fd=parent)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(text.encode("utf-8"))
+        stream.flush()
+        if permissions is not None and os.name != "nt":
+            # Only change our exclusively created inode, before publication.
+            os.fchmod(fd, permissions & 0o777)
+        os.fsync(fd)
+        return os.fstat(fd)
+
+
+def _rollback_in(path, parent, source, after, directory):
+    """Return False only if the initial move needs a different filesystem."""
+    with _directory(directory) as storage:
+        private = _check_recovery(directory, storage, path, source.index)
+        client = _directory_stat(path.parent, parent)
+        if directory == source.backup and private.st_dev != client.st_dev:
+            return False
+        directories = {
+            path.parent: _directory_identity(client),
+            directory: _directory_identity(private),
+        }
+        token = f"{source.index}-{secrets.token_hex(12)}"
+        pending = directory / f"pending-{token}"
+        proposal = directory / f"proposed-{token}"
+        retained = directory / f"retained-{token}"
+
+        def move(old, new):
+            # Traverse from the volume root without following any symlink,
+            # and bind both ends of every rename to the pinned directories.
+            _restore_move(Path(path.anchor), old, new, directories)
+
+        def put_back():
+            try:
+                move(pending, path)
+            except (OSError, ValueError, GitError):
+                if _entry_stat(pending, storage) is not None:
+                    raise _pending_error(path, pending) from None
+                raise  # The return move succeeded but syncing it failed.
+
+        if _read(path, parent) != source.text:
+            raise ValueError("Client file changed during review")
+        staged = None if after is None else _stage_rollback(proposal, storage, after, source.permissions)
+        try:
+            move(path, pending)
+        except FileExistsError:
+            raise  # A pre-existing destination is never ours to move.
+        except BaseException as exc:
+            # A rename can have succeeded before a directory fsync failed.
+            if _entry_stat(pending, storage) is not None:
+                put_back()
+            elif directory == source.backup and isinstance(exc, OSError) and exc.errno == errno.EXDEV:
+                return False  # Includes bind mounts with the same device ID.
+            raise
+        try:
+            moved = _entry_stat(pending, storage)
+            if (moved is None or not os.path.samestat(moved, source.info) or moved.st_mode != source.info.st_mode
+                    or _read(pending, storage) != source.text):
+                raise ValueError("Client file changed during rollback")
+            if staged is not None:
+                actual = _entry_stat(proposal, storage)
+                if actual is None or not os.path.samestat(actual, staged) or _read(proposal, storage) != after:
+                    raise ValueError("Staged client file changed during rollback")
+                move(proposal, path)
+            elif _entry_stat(path, parent) is not None:
+                raise ValueError("Client file reappeared during rollback")
+        except BaseException:
+            current = _entry_stat(path, parent)
+            if (staged is not None and current is not None and os.path.samestat(current, staged)
+                    and _entry_stat(proposal, storage) is None):
+                # Publication took effect before the error. Retry the sync,
+                # never replace the public file or change its permissions.
+                if parent is not None:
+                    os.fsync(parent)
+                    os.fsync(storage)
+                move(pending, retained)
+            else:
+                put_back()
+            raise
+        # An editor may still write through a descriptor to the old inode.
+        # Keep it recoverable even after a successful rollback.
+        move(pending, retained)
+        return True
+
+
+def _save_rollback(path, source, after):
+    with _directory(path.parent) as parent:
+        if parent is not None:
+            get_platform().lock_directory(parent, exclusive=True)
+        try:
+            if path.anchor == source.backup.anchor and _rollback_in(path, parent, source, after, source.backup):
+                return
+            # Cross-device renames cannot provide the required guarantees.
+            local = _local_recovery(path, source.backup)
+            try:
+                os.mkdir(local if parent is None else local.name, 0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            if parent is not None:
+                os.fsync(parent)
+            _rollback_in(path, parent, source, after, local)
+        except GitError as exc:
+            raise ValueError("Cannot safely move the client file during rollback") from exc
+
+
+def _save(path, before: str | _RollbackSource | None, after):
+    if isinstance(before, _RollbackSource):
+        return _save_rollback(path, before, after)
     with _directory(path.parent, create=after is not None) as parent:
         leaf = path if parent is None else path.name
         if parent is not None:

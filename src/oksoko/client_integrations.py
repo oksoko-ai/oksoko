@@ -662,13 +662,13 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
     retained_keys = set()
     for index, record in enumerate(manifest["files"]):
         path = Path(record["path"])
-        current = integrations._load(path)
         original = None
         if not record["created"]:
             original = integrations._load(directory / f"{index}.bak")
             if original is None or _digest(original) != record["before_sha256"]:
                 raise ValueError("Damaged integration backup")
         if record["kind"] == "owner_key":
+            current = integrations._load(path)
             if current is None:
                 raise ValueError("External owner key is missing")
             _validate_owner(current, path.lstat())
@@ -677,19 +677,27 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
             retained_keys.add(path)
             changes.append((_Change(path, "owner_key", current, current, "retain"), None))
             continue
+        if record["kind"] not in ("mcp", "skill"):
+            raise ValueError("Unknown integration backup file kind")
+        source = integrations._rollback_source(path, directory, index, record.get("mode"))
+        if source is None:
+            if original is None:
+                continue
+            raise ValueError("A client file changed since the integration update")
+        current = source.text
         if current == original:
             continue
         action = "remove" if original is None else "restore"
-        if current is None or _digest(current) != record["after_sha256"]:
+        if _digest(current) != record["after_sha256"]:
             # Clients such as Claude Code keep their own state in the MCP file.
             restored = (_restore_entry(current, original, record["after_sha256"], path.suffix == ".toml")
-                        if record["kind"] == "mcp" and current is not None else None)
+                        if record["kind"] == "mcp" else None)
             if restored is None:
                 raise ValueError("A client file changed since the integration update")
             if restored == current:
                 continue
             original, action = restored, "restore_entry"
-        changes.append((_Change(path, record["kind"], current, original, action), record.get("mode")))
+        changes.append((_Change(path, record["kind"], current, original, action), source))
     # Older backups may have replaced one workflow owner with another.
     for change, _ in changes:
         if change.kind != "mcp":
@@ -722,16 +730,9 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
         review(result, [change for change, _ in changes])
     if confirm is True:
         _require_control(paths)
-        for change, permissions in reversed(changes):
+        for change, source in reversed(changes):
             if change.kind == "owner_key" or change.action == "retain":
                 continue
-            integrations._save(change.path, change.before, change.after)
-            if permissions is not None and os.name != "nt":
-                with integrations._directory(change.path.parent) as parent:
-                    fd = get_platform().open_nofollow(change.path.name, os.O_RDONLY, dir_fd=parent, private=False)
-                    try:
-                        os.fchmod(fd, permissions)
-                    finally:
-                        os.close(fd)
+            integrations._save(change.path, source, change.after)
         result["rolled_back"] = True
     return result
