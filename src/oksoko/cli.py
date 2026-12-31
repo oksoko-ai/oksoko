@@ -1626,9 +1626,10 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         )
         mcp_read_only = (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)
         eng = engine or OksokoEngine(
-            paths=mcp_paths, require_existing=args.command == "mcp-serve",
+            require_existing=args.command == "mcp-serve",
             read_only=read_only_observability or mcp_read_only,
             allow_missing_db=(mcp_read_only and bool(args.multi_project)),
+            **({"paths": mcp_paths} if mcp_paths is not None else {}),
         )
         eng.require_control_context()
         if args.command in workflow_cli.COMMANDS:
