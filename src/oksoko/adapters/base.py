@@ -39,6 +39,7 @@ from oksoko.runner import (
     ProcessResult,
     ProcessRunner,
     build_sanitized_env,
+    reported_token_counts,
 )
 
 ADAPTER_CONTRACT_VERSION = "1.0"
@@ -312,13 +313,21 @@ def classify_terminal_result(proc: ProcessResult, terminal_error: str | None) ->
     return classify_cli_error(proc.returncode, proc.stdout, proc.stderr, proc.timed_out, proc.canceled)
 
 
-def reported_usage_tokens(usage: Any) -> int | None:
-    if not isinstance(usage, dict):
+def reported_usage_tokens(usage: Any, *, provider: str | None = None) -> int | None:
+    counts = reported_token_counts(usage, provider)
+    if "input_tokens" not in counts or "output_tokens" not in counts:
         return None
-    counts = [usage.get(key) for key in ("input_tokens", "output_tokens")]
-    if all(type(count) is int and 0 <= count < 2**60 for count in counts):
-        return sum(counts)
-    return None
+    total = counts["input_tokens"] + counts["output_tokens"]
+    if provider == "claude":
+        cache = ("cache_read_input_tokens", "cache_creation_input_tokens")
+        if any(key in usage for key in cache):
+            if not all(key in counts for key in cache):
+                return None
+            total += sum(counts[key] for key in cache)
+    if (provider == "codex" and "total_tokens" in usage
+            and (type(usage["total_tokens"]) is not int or usage["total_tokens"] != total)):
+        return None
+    return total if total < 2**60 else None
 
 
 class BoundedJsonObserver:
@@ -333,6 +342,7 @@ class BoundedJsonObserver:
         self._size = 0
         self._overflow = False
         self._output: JsonTerminalOutput | None = None
+        self._terminal_count = 0
 
     def feed(self, chunk: bytes | str | None) -> None:
         if chunk is None or self._overflow:
@@ -350,6 +360,7 @@ class BoundedJsonObserver:
 
     def result(self) -> tuple[bool, str | None]:
         self._output = None
+        self._terminal_count = 0
         if self._overflow or not self._chunks:
             return False, None
         return self._parse_output(b"".join(self._chunks))
@@ -432,8 +443,14 @@ class BoundedJsonObserver:
         else:
             return False, None
 
-        if (tokens := reported_usage_tokens(parsed.get("usage"))) is not None:
-            metadata["usage_tokens"] = tokens
+        # A stream can have multiple result records. Its final answer may still
+        # be usable, but there is no unambiguous usage for this invocation.
+        self._terminal_count += 1
+        if self._terminal_count == 1 and (self.mode != "claude" or completed):
+            if self.mode == "claude":
+                metadata.update(reported_token_counts(parsed.get("usage"), self.mode))
+            if (tokens := reported_usage_tokens(parsed.get("usage"), provider=self.mode)) is not None:
+                metadata["usage_tokens"] = tokens
         text = text_val if isinstance(text_val, str) else ""
         terminal_error = None
         if failed or parsed.get("is_error") is True:
@@ -1295,7 +1312,7 @@ class BaseAdapter(ABC):
                 is_canceled_fn=is_canceled_fn,
                 on_output_chunk=on_output_chunk,
                 log_name=request.log_name,
-                stdout_observer=self.stdout_observer(),
+                stdout_observer=self._request_observer(request),
                 **preparation,
             )
         except ProviderContextError as exc:
@@ -1319,6 +1336,9 @@ class BaseAdapter(ABC):
     def stdout_observer(self):
         """Optionally validate framed stdout independently of the display buffer."""
         return None
+
+    def _request_observer(self, request: RunRequest):
+        return self.stdout_observer()
 
     def allow_env_keys(self, allow_paid_api_fallback: bool) -> tuple[str, ...]:
         """Optional env vars explicitly needed by this adapter (paid API keys only if allowed)."""

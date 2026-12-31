@@ -53,7 +53,7 @@ from oksoko.proof import MAX_CHECK_COMMANDS, recorded_command
 from oksoko.council_sources import SourceRead, observed_source_read
 from oksoko.runner import (
     DEFAULT_MAX_OUTPUT_BYTES, MAX_RECORD_BYTES, OUTPUT_TRUNCATION_MARKER,
-    JsonTerminalOutput, ProcessProgress, ProcessResult, build_sanitized_env,
+    JsonTerminalOutput, ProcessProgress, ProcessResult, build_sanitized_env, reported_token_counts,
 )
 from oksoko.security import redact_secrets, validate_option_operand
 
@@ -461,7 +461,7 @@ def _loads_tracking_duplicates(
 class CodexTurnEvidence:
     """Track one complete JSONL turn without retaining the transcript."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, session_usage: bool = False) -> None:
         self.valid = True
         self.completed = False
         self.invalid_reason: str | None = None
@@ -472,6 +472,8 @@ class CodexTurnEvidence:
         self._started_thread: str | None = None
         self._turn_thread: str | None = None
         self._mixed_threads = False
+        self.session_usage = session_usage
+        self._counts: dict[str, int] = {}
         self.usage_tokens: int | None = None
         self._check_commands: list[dict[str, Any]] = []
         self._tool_denied = False
@@ -609,9 +611,13 @@ class CodexTurnEvidence:
                 self._invalidate("duplicate_turn_completed")
             elif not isinstance(event.get("usage"), dict):
                 self._invalidate("missing_usage")
-            self.usage_tokens = reported_usage_tokens(event.get("usage"))
+            usage = event.get("usage")
+            total = reported_usage_tokens(usage, provider="codex")
+            if progress and not self.session_usage:
+                self._counts = reported_token_counts(usage, "codex")
+                self.usage_tokens = total
             self.completed = True
-            if progress and self.usage_tokens is not None:
+            if progress and total is not None:
                 return ProcessProgress.TURN_COMPLETED
         elif kind in ("turn.failed", "error") or kind.startswith("error."):
             self._turn_failed = self._turn_failed or kind == "turn.failed"
@@ -707,8 +713,10 @@ class CodexTurnEvidence:
         ok, _ = self.result()
         if self.invalid_reason == "mixed_threads":
             return JsonTerminalOutput("", self.session_id, {"invalid_reason": self.invalid_reason})
-        if self.usage_tokens is not None:
-            metadata["usage_tokens"] = self.usage_tokens
+        if ok:
+            metadata.update(self._counts)
+            if self.usage_tokens is not None:
+                metadata["usage_tokens"] = self.usage_tokens
         if self._source_reads and ok and not self._mixed_threads:
             metadata["source_reads"] = tuple(self._source_reads)
         if self._tool_denied and ok and not self._mixed_threads:
@@ -1021,6 +1029,11 @@ class CodexAdapter(BaseAdapter):
     def stdout_observer(self) -> CodexTurnEvidence:
         return CodexTurnEvidence()
 
+    def _request_observer(self, request: RunRequest) -> CodexTurnEvidence:
+        # A resumed thread can report cumulative usage. Without a trusted baseline
+        # it is still completion evidence, but cannot be charged to this attempt.
+        return CodexTurnEvidence(session_usage=True) if request.resume_session_id else self.stdout_observer()
+
     def parse_output(self, proc: ProcessResult) -> RunResult:
         metadata: dict[str, object] = {}
         if proc.diagnostics is not None:
@@ -1063,8 +1076,10 @@ class CodexAdapter(BaseAdapter):
             else:
                 metadata["parse_error"] = "Missing or invalid Codex turn completion"
 
-        if (tokens := summary.metadata.get("usage_tokens")) is not None:
-            metadata["usage_tokens"] = tokens
+        if completed:
+            metadata.update(reported_token_counts(summary.metadata, "codex"))
+            if (tokens := summary.metadata.get("usage_tokens")) is not None:
+                metadata["usage_tokens"] = tokens
         if isinstance(tolerated := summary.metadata.get("tolerated_duplicate_keys"), list) and tolerated:
             metadata["tolerated_duplicate_keys"] = tolerated
             metadata["tolerated_duplicate_key_count"] = summary.metadata.get("tolerated_duplicate_key_count")

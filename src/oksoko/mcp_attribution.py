@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from oksoko.models import Role, RoutingPolicy, TaskRecord, parse_iso
+from oksoko.runner import reported_token_counts, unique_report_fields
 from oksoko.smart_routing import selection_line
 from oksoko.security import SecurityError, sanitize_persisted_text
 from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, StateStore
@@ -16,10 +17,30 @@ from oksoko.work_execution import phase_labels, stage_key, work_workspace
 
 def _object(raw: str | None) -> dict[str, Any]:
     try:
-        value = json.loads(raw) if raw else None
+        value = json.loads(raw, object_pairs_hook=unique_report_fields) if raw else None
     except (ValueError, TypeError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _reported_cache(report: dict[str, Any]) -> dict[str, Any]:
+    """Keep the legacy input/output pair intact. Never infer cache use from quota."""
+    inclusive = "cached_input_tokens" in report
+    separate = "cache_read_input_tokens" in report or "cache_creation_input_tokens" in report
+    result: dict[str, Any] = {"read": "unknown", "write": "unknown", "included_in_input": None}
+    if inclusive == separate:
+        return result
+    if inclusive:
+        counts = reported_token_counts(report, "codex")
+        if "cached_input_tokens" in counts:
+            result.update(read=counts["cached_input_tokens"], included_in_input=True)
+    else:
+        counts = reported_token_counts(report, "claude")
+        if "cache_read_input_tokens" in counts or "cache_creation_input_tokens" in counts:
+            result.update(read=_reported_count(counts.get("cache_read_input_tokens")),
+                          write=_reported_count(counts.get("cache_creation_input_tokens")),
+                          included_in_input=False)
+    return result
 
 
 def _selection(profile, model, effort) -> dict[str, str | None]:
@@ -99,6 +120,7 @@ def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
             "elapsed_seconds": (end - start).total_seconds() if start and end and end >= start else None,
             "reported_tokens": {side: _reported_count(report.get(side + "_tokens"))
                                 for side in ("input", "output")},
+            "reported_cache": _reported_cache(report),
             "account_quota_observations": _observations(row, (history or {}).get(row["attempt_id"], {}))
             if acknowledged else [],
         })

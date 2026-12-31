@@ -65,6 +65,38 @@ def capture_terminal_report(enabled: bool):
         _terminal_report.reset(token)
 
 
+def unique_report_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return fields
+
+
+def reported_token_counts(usage: Any, provider: str | None = None) -> dict[str, int]:
+    """Keep only bounded counters whose meaning is known for this terminal record."""
+    if not isinstance(usage, dict):
+        return {}
+
+    def valid(value: Any) -> bool:
+        return type(value) is int and 0 <= value < 2**60
+
+    keys = ("input_tokens", "output_tokens")
+    if provider == "claude":
+        # Claude reports uncached input, cache reads and cache creation separately.
+        keys += ("cache_read_input_tokens", "cache_creation_input_tokens")
+    counts = {key: usage[key] for key in keys if valid(usage.get(key))}
+    if provider == "codex":
+        # Codex includes reads in input. The Responses detail and CLI field must agree.
+        reads = [usage["cached_input_tokens"]] if "cached_input_tokens" in usage else []
+        details = usage.get("input_tokens_details")
+        if isinstance(details, dict) and "cached_tokens" in details:
+            reads.append(details["cached_tokens"])
+        if (reads and all(valid(n) and n == reads[0] for n in reads)
+                and ("input_tokens" not in usage or reads[0] <= counts.get("input_tokens", -1))):
+            counts["cached_input_tokens"] = reads[0]
+    return counts
+
+
 class _TerminalReport:
     """Collect numeric usage and model metadata from a validated CLI response."""
 
@@ -74,6 +106,7 @@ class _TerminalReport:
         self.buffer = bytearray()
         self.fields: dict[str, Any] = {}
         self.overflow = False
+        self._terminal: dict[str, Any] | None = None
 
     def feed(self, chunk: bytes | None) -> ProcessProgress | None:
         progress = self.observer.feed(chunk)
@@ -91,7 +124,7 @@ class _TerminalReport:
 
     def _read(self, raw: bytes | bytearray, *, event_stream: bool) -> None:
         try:
-            value = json.loads(raw, object_pairs_hook=self._unique_fields)
+            value = json.loads(raw, object_pairs_hook=unique_report_fields)
         except (ValueError, RecursionError):
             return
         if not isinstance(value, dict):
@@ -99,27 +132,33 @@ class _TerminalReport:
         kind = value.get("type")
         if event_stream and kind not in ("thread.started", "turn.completed", "result"):
             return
-        for key in ("model", "reasoning_effort"):
-            if isinstance(value.get(key), str):
-                self.fields[key] = value[key]
-        usage = value.get("usage")
-        if isinstance(usage, dict) and (not event_stream or kind in ("turn.completed", "result")):
-            for key in ("input_tokens", "output_tokens"):
-                count = usage.get(key)
-                if type(count) is int and 0 <= count < 2**60:
-                    self.fields[key] = count
+        from oksoko.smart_routing import attribution_label
 
-    @staticmethod
-    def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("Duplicate JSON key")
-        return fields
+        fields = {key: label for key in ("model", "reasoning_effort")
+                  if (label := attribution_label(value.get(key))) is not None}
+        if kind == "thread.started":
+            if self._terminal is None:
+                self.fields.update(fields)
+            return
+        if not getattr(self.observer, "session_usage", False):
+            provider = "codex" if kind == "turn.completed" else getattr(self.observer, "mode", None)
+            fields.update(reported_token_counts(value.get("usage"), provider))
+        if self._terminal is None:
+            self._terminal = fields
+            self.fields.update(fields)
+        elif self._terminal != fields:
+            # A second, conflicting result cannot patch missing fields of the first.
+            self.fields.clear()
 
-    def result(self) -> dict[str, Any]:
-        if not self.line_oriented and not self.overflow:
+    def result(self, summary: JsonTerminalOutput | None = None) -> dict[str, Any]:
+        if not self.line_oriented and not self.overflow and self.buffer:
             self._read(self.buffer, event_stream=False)
-        return self.fields
+            self.buffer.clear()
+        if summary is not None and getattr(self.observer, "mode", None) == "claude":
+            # The Claude observer also validates JSONL, including ambiguous multi-result streams.
+            labels = {k: v for k, v in self.fields.items() if k in ("model", "reasoning_effort")}
+            return {**labels, **reported_token_counts(summary.metadata, "claude")}
+        return dict(self.fields)
 
 
 @contextmanager
@@ -1182,7 +1221,9 @@ class ProcessRunner:
                     if output_summary is not None:
                         stdout_json = output_summary(capture_limit)
                     if validation[0] and report is not None and destination is not None:
-                        destination.update(report.result())
+                        if fields := report.result(stdout_json):
+                            destination.clear()
+                            destination.update(fields)
                 except Exception:
                     validation = (False, None)
                     observer_invalid_reason = "observer_failed"
