@@ -819,12 +819,12 @@ def safe_error_detail(kind: str | None, message: str | None) -> str | None:
 
 def reported_counts(report: dict[str, Any]) -> dict[str, int]:
     """Codex reads are included in input. Claude reports reads and writes separately."""
-    counts = {key: value for key in ("input_tokens", "output_tokens", "cached_input_tokens",
-                                       "cache_read_input_tokens", "cache_creation_input_tokens")
-              if type(value := report.get(key)) is int and 0 <= value < 2**60}
-    if "input_tokens" in report and counts.get("cached_input_tokens", 0) > counts.get("input_tokens", -1):
-        counts.pop("cached_input_tokens", None)
-    return counts
+    from oksoko.runner import reported_token_counts
+
+    inclusive = "cached_input_tokens" in report
+    separate = "cache_read_input_tokens" in report or "cache_creation_input_tokens" in report
+    provider = None if inclusive == separate else ("codex" if inclusive else "claude")
+    return reported_token_counts(report, provider)
 
 
 class StateStore:

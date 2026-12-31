@@ -338,6 +338,7 @@ class BoundedJsonObserver:
 
     def __init__(self, mode: str) -> None:
         self.mode = mode
+        self.session_usage = False
         self._chunks: list[bytes] = []
         self._size = 0
         self._overflow = False
@@ -446,7 +447,7 @@ class BoundedJsonObserver:
         # A stream can have multiple result records. Its final answer may still
         # be usable, but there is no unambiguous usage for this invocation.
         self._terminal_count += 1
-        if self._terminal_count == 1 and (self.mode != "claude" or completed):
+        if not self.session_usage and self._terminal_count == 1 and (self.mode != "claude" or completed):
             if self.mode == "claude":
                 metadata.update(reported_token_counts(parsed.get("usage"), self.mode))
             if (tokens := reported_usage_tokens(parsed.get("usage"), provider=self.mode)) is not None:
@@ -1338,7 +1339,10 @@ class BaseAdapter(ABC):
         return None
 
     def _request_observer(self, request: RunRequest):
-        return self.stdout_observer()
+        observer = self.stdout_observer()
+        if request.resume_session_id and isinstance(observer, BoundedJsonObserver):
+            observer.session_usage = True
+        return observer
 
     def allow_env_keys(self, allow_paid_api_fallback: bool) -> tuple[str, ...]:
         """Optional env vars explicitly needed by this adapter (paid API keys only if allowed)."""

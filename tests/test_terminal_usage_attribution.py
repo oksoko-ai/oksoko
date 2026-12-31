@@ -103,6 +103,17 @@ class TerminalUsageTests(unittest.TestCase):
             self.assertFalse(report.buffer)
             self.assertEqual(observer.output_summary(1024).metadata.get("usage_tokens"), total)
 
+    def test_resumed_json_session_does_not_bill_the_entire_session_again(self):
+        from oksoko.adapters.claude import ClaudeAdapter
+
+        observer = ClaudeAdapter()._request_observer(SimpleNamespace(resume_session_id="prior"))
+        report = _TerminalReport(observer)
+        report.feed(claude_result(CLAUDE))
+        self.assertEqual(observer.result(), (True, None))
+        summary = observer.output_summary(1024)
+        self.assertNotIn("usage_tokens", summary.metadata)
+        self.assertEqual(report.result(summary), {})
+
     def test_invalid_claude_cache_counters_do_not_replace_valid_siblings(self):
         for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
             for bad in (None, -1, True, 2**60, "0"):

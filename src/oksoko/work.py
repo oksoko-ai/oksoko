@@ -738,7 +738,7 @@ class WorkService:
                 "attempts": [{key: attempt[key] for key in (
                     "number", "status", "error_kind", "launch_acknowledged", "completion_verified",
                     "started_at", "finished_at", "elapsed_seconds", "planned", "reported", "selection",
-                    "reported_tokens", "account_quota_observations",
+                    "reported_tokens", "reported_cache", "account_quota_observations",
                 )} for attempt in row["attempts"]],
             })
         # Historical metrics contain account-wide changes and unsplit usage counts.

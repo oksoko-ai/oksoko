@@ -75,6 +75,9 @@ class SharedFeedbackTests(unittest.TestCase):
                 self.assertEqual(attempt["reported"]["model"], "observed")
                 self.assertIsNone(attempt["reported"]["effort"])
                 self.assertEqual(attempt["reported_tokens"], {"input": 11, "output": 0})
+                self.assertEqual(attempt["reported_cache"], {
+                    "read": 5, "write": "unknown", "included_in_input": True,
+                })
                 self.assertEqual(attempt["account_quota_observations"][0]["windows"][0]["reset_at"],
                                  "2026-01-02T00:00:00Z")
             for expected in (False, True):
