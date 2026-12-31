@@ -302,8 +302,11 @@ and confirm with `oksoko integrate --apply --profiles claude codex --mode multi_
 skips all updates for a profile with a blocked Skill or MCP file. A blocked
 `owner_key` is never skipped. Keep the backup ID to preview
 `oksoko integrate --rollback <id>` and confirm with
-`oksoko integrate --rollback <id> --confirm`. Reconnect the client and
-verify discovery after applying changes.
+`oksoko integrate --rollback <id> --confirm`. Integration rollback restores
+client settings and intentionally retains any existing shared external owner
+key at its private path so unchanged references remain valid; recognized
+active references or a missing/tampered owner key still block rollback.
+Reconnect the client and verify discovery after applying changes.
 
 <a name="upgrade-from-v075"></a>
 <a name="upgrade-and-rollback-from-v03x"></a>

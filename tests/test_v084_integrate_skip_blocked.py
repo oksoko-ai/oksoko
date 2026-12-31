@@ -86,10 +86,16 @@ class SkipBlockedTests(unittest.TestCase):
             self.assertTrue(path.is_file())
         if os.name == "posix":
             self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        key_bytes = self.key.read_bytes()
+        key_stat = self.key.lstat()
         result = clients.rollback_integration_updates(self.paths, plan["backup_id"], confirm=True)
         self.assertTrue(result["rolled_back"])
-        for path in files:
+        self.assertEqual(result["retained_keys"], [str(self.key)])
+        for path in (self.home / ".claude.json", self.home / ".claude/skills/oksoko/SKILL.md"):
             self.assertFalse(path.exists())
+        self.assertTrue(self.key.is_file())
+        self.assertEqual(self.key.read_bytes(), key_bytes)
+        self.assertTrue(os.path.samestat(key_stat, self.key.lstat()))
 
     def test_blocked_owner_key_still_refuses(self):
         self.key.mkdir(parents=True)

@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from pathlib import Path
@@ -13,7 +14,6 @@ from unittest.mock import patch
 
 from oksoko import client_integrations as clients
 from oksoko.config import resolve_paths
-from oksoko.git_utils import GitError
 from oksoko.panel_client_checks import check_connection
 from oksoko.platform import UnsafePathError
 from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, preflight
@@ -51,8 +51,9 @@ class ClientIntegrationTests(unittest.TestCase):
         return clients.apply_integration_updates(self.paths, **self.options, **options,
                                                  owner_key_file=self.key, confirm=True)
 
-    def assert_restored(self, before, *, workflows=False):
-        # Rollback restores client files and keys, leaving the verified installation intact.
+    def assert_restored(self, before, *, workflows=False, expected_key=None):
+        # Rollback restores client files while intentionally retaining the shared owner key
+        # and leaving the verified installation intact.
         after = self.snapshot()
         for root in preflight(self.paths):
             self.assertEqual(root.classification, "owned")
@@ -60,6 +61,8 @@ class ClientIntegrationTests(unittest.TestCase):
         if workflows:
             after.pop(self.paths.db_file)
             self.assertEqual(StateStore(self.paths.db_file, immutable=True).list_projects(), [])
+            if expected_key is not None:
+                self.assertEqual(after.pop(self.key), expected_key)
         self.assertEqual(before, after)
 
     def test_batch_preserves_custom_owner_and_rejects_replacement(self):
@@ -125,6 +128,8 @@ class ClientIntegrationTests(unittest.TestCase):
                     clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
                 self.assertTrue(self.key.exists())
         # Ordinary unrelated servers with relative paths or `--` must not block rollback.
+        key_bytes = self.key.read_bytes()
+        key_stat = self.key.lstat()
         doc = json.loads(json.dumps(base))
         doc["mcpServers"]["ordinary"] = {
             "command": "node",
@@ -133,7 +138,10 @@ class ClientIntegrationTests(unittest.TestCase):
         self.write(self.claude, json.dumps(doc))
         rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
         self.assertTrue(rolled["rolled_back"])
-        self.assertFalse(self.key.exists())
+        self.assertEqual(rolled["retained_keys"], [str(self.key)])
+        self.assertTrue(self.key.is_file())
+        self.assertEqual(self.key.read_bytes(), key_bytes)
+        self.assertTrue(os.path.samestat(key_stat, self.key.lstat()))
         self.assertIn("ordinary", json.loads(self.claude.read_text())["mcpServers"])
 
     def test_nested_claude_project_and_server_map_aliases_block_rollback(self):
@@ -220,10 +228,15 @@ class ClientIntegrationTests(unittest.TestCase):
             read_paths.append(Path(path).resolve())
             return load(path)
 
+        key_bytes = self.key.read_bytes()
+        key_stat = self.key.lstat()
         with patch.object(clients.integrations, "_load", side_effect=track_load):
             rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
         self.assertTrue(rolled["rolled_back"])
-        self.assertFalse(self.key.exists())
+        self.assertEqual(rolled["retained_keys"], [str(self.key)])
+        self.assertTrue(self.key.is_file())
+        self.assertEqual(self.key.read_bytes(), key_bytes)
+        self.assertTrue(os.path.samestat(key_stat, self.key.lstat()))
         self.assertNotIn(project_mcp.resolve(), read_paths)
         restored_doc = json.loads(self.claude.read_text())
         self.assertIn("ordinary", restored_doc["projects"][str(project_dir)]["mcpServers"])
@@ -356,13 +369,23 @@ class ClientIntegrationTests(unittest.TestCase):
         after = self.snapshot()
         again = self.apply()
         self.assertEqual(again["changes"], [])
+        key_bytes = self.key.read_bytes()
+        key_stat = self.key.lstat()
         preview = clients.rollback_integration_updates(self.paths, backup_id)
         self.assertEqual(self.snapshot(), after)
+        self.assertEqual(preview["retained_keys"], [str(self.key)])
+        self.assertIn({
+            "path": str(self.key), "kind": "owner_key", "action": "retain",
+            "reason": "Shared external owner key is retained at its private path",
+        }, preview["changes"])
         output = json.dumps([audit, plan, applied, again, preview])
         self.assertNotIn(marker, output)
         self.assertFalse(self.key.read_text().strip() in output)
-        clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
-        self.assert_restored(before, workflows=True)
+        rolled = clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertEqual(rolled["retained_keys"], [str(self.key)])
+        self.assertTrue(os.path.samestat(key_stat, self.key.lstat()))
+        self.assert_restored(before, workflows=True, expected_key=(key_bytes, stat.S_IMODE(key_stat.st_mode)))
 
     def test_skill_only_and_rollback_guards(self):
         result = self.apply(profiles=["codex"], mode="skill_only")
@@ -455,7 +478,7 @@ class ClientIntegrationTests(unittest.TestCase):
             clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
         self.assertEqual(before, self.snapshot())
 
-    def test_rollback_race_nested_alias_created_between_scan_and_key_removal(self):
+    def test_rollback_concurrent_nested_reference_during_last_read_retains_key_without_move_or_delete(self):
         project_dir = self.root / "race-project"
         project_dir.mkdir()
         nested_alias_doc = json.dumps({
@@ -473,6 +496,43 @@ class ClientIntegrationTests(unittest.TestCase):
                 }
             }
         })
+        result = self.apply(profiles=["claude"])
+        original_key = self.key.read_bytes()
+        original_stat = self.key.lstat()
+        original_mode = stat.S_IMODE(original_stat.st_mode)
+        real_load = clients.integrations._load
+        injected = False
+
+        def write_nested_ref_after_agy_read(path):
+            nonlocal injected
+            value = real_load(path)
+            if not injected and Path(path) == self.agy:
+                # Independent writer creates a nested MCP reference after the last read of agy.
+                self.write(self.agy, nested_alias_doc)
+                injected = True
+            return value
+
+        with patch.object(clients.integrations, "_load", side_effect=write_nested_ref_after_agy_read), \
+             patch.object(clients, "_restore_move") as restore_move:
+            rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+
+        self.assertTrue(injected)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertEqual(rolled["retained_keys"], [str(self.key)])
+        self.assertIn("retain", [c["action"] for c in rolled["changes"] if c["kind"] == "owner_key"])
+        restore_move.assert_not_called()
+        self.assertFalse(self.claude.exists())
+        self.assertTrue(self.key.is_file())
+        self.assertEqual(self.key.read_bytes(), original_key)
+        self.assertEqual(stat.S_IMODE(self.key.lstat().st_mode), original_mode)
+        self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
+        self.assertEqual(self.agy.read_text(encoding="utf-8"), nested_alias_doc)
+        self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
+
+    def test_rollback_concurrent_writes_preserve_key_and_unaffected_configs(self):
+        nested_alias_doc = json.dumps({
+            "nested": [{"mcpServers": {"alias": {"args": [f"--external-owner-key-file={self.key}"]}}}]
+        })
         cases = (
             ("other_client_during_review", "review", self.agy, nested_alias_doc),
             ("restored_client_after_save", "after_mcp_save", self.claude, nested_alias_doc),
@@ -484,7 +544,8 @@ class ClientIntegrationTests(unittest.TestCase):
                     path.unlink(missing_ok=True)
                 result = self.apply(profiles=["claude"])
                 original_key = self.key.read_bytes()
-                original_mode = stat.S_IMODE(self.key.stat().st_mode)
+                original_stat = self.key.lstat()
+                original_mode = stat.S_IMODE(original_stat.st_mode)
                 save = clients.integrations._save
                 injected = False
 
@@ -501,110 +562,149 @@ class ClientIntegrationTests(unittest.TestCase):
                         self.write(target, payload)
                         injected = True
 
-                if inject_at == "review":
-                    with self.assertRaises(ValueError):
-                        clients.rollback_integration_updates(
+                with patch.object(clients, "_restore_move") as restore_move:
+                    if inject_at == "review":
+                        rolled = clients.rollback_integration_updates(
                             self.paths, result["backup_id"], confirm=True, review=inject_during_review,
                         )
-                else:
-                    with patch.object(clients.integrations, "_save", side_effect=inject_after_mcp_save):
-                        with self.assertRaises(ValueError):
-                            clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+                    else:
+                        with patch.object(clients.integrations, "_save", side_effect=inject_after_mcp_save):
+                            rolled = clients.rollback_integration_updates(
+                                self.paths, result["backup_id"], confirm=True,
+                            )
 
                 self.assertTrue(injected)
-                self.assertTrue(self.key.exists())
+                self.assertTrue(rolled["rolled_back"])
+                self.assertEqual(rolled["retained_keys"], [str(self.key)])
+                restore_move.assert_not_called()
+                self.assertTrue(self.key.is_file())
                 self.assertEqual(self.key.read_bytes(), original_key)
-                self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), original_mode)
+                self.assertEqual(stat.S_IMODE(self.key.lstat().st_mode), original_mode)
+                self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
                 self.assertEqual(target.read_text(encoding="utf-8"), payload)
+                self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
 
-    def test_rollback_race_alias_created_during_key_removal_recovers_key(self):
+    def test_rollback_retry_and_missing_or_tampered_owner_key_checks(self):
         result = self.apply(profiles=["claude"])
+        backup_id = result["backup_id"]
         original_key = self.key.read_bytes()
-        original_mode = stat.S_IMODE(self.key.stat().st_mode)
-        nested_alias_doc = json.dumps({
-            "nested": [{"mcpServers": {"alias": {"args": [f"--external-owner-key-file={self.key}"]}}}]
-        })
-        real_move = clients._restore_move
-        moved_once = False
+        original_stat = self.key.lstat()
+        original_mode = stat.S_IMODE(original_stat.st_mode)
 
-        def race_during_removal(root, source, target, directories=None):
-            nonlocal moved_once
-            real_move(root, source, target, directories)
-            if not moved_once and source == self.key:
-                moved_once = True
-                self.write(self.agy, nested_alias_doc)
+        # Simulate an interrupted rollback where MCP is restored but Skill fails, then retry.
+        real_save = clients.integrations._save
+        failed_once = False
 
-        with patch.object(clients, "_restore_move", side_effect=race_during_removal):
-            with self.assertRaises(ValueError) as ctx:
-                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        def fail_on_skill(path, before, after):
+            nonlocal failed_once
+            if not failed_once and path.name == "SKILL.md":
+                failed_once = True
+                raise OSError("simulated fsync failure")
+            real_save(path, before, after)
 
-        self.assertTrue(moved_once)
-        self.assertNotIn(original_key.decode("utf-8").strip(), str(ctx.exception))
-        self.assertTrue(self.key.exists())
-        self.assertEqual(self.key.read_bytes(), original_key)
-        self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), original_mode)
-        self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
+        with patch.object(clients.integrations, "_save", side_effect=fail_on_skill):
+            with self.assertRaises(OSError):
+                clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.assertTrue(failed_once)
+        self.assertFalse(self.claude.exists())
+        self.assertTrue((self.home / ".claude/skills/oksoko/SKILL.md").exists())
+        self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
 
-    def test_rollback_race_concurrent_user_file_at_key_is_never_deleted_and_original_not_lost(self):
-        result = self.apply(profiles=["claude"])
-        original_key = self.key.read_bytes()
-        original_mode = stat.S_IMODE(self.key.stat().st_mode)
-        nested_alias_doc = json.dumps({
-            "projects": {"/demo": {"mcpServers": {"alias": {"args": [f"--external-o={self.key}"]}}}}
-        })
-        user_payload = b"concurrent-user-file\n"
-        real_move = clients._restore_move
-        moved_once = False
+        # Retry finishes restoring the remaining skill and still retains the key untouched.
+        retried = clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.assertTrue(retried["rolled_back"])
+        self.assertEqual(retried["retained_keys"], [str(self.key)])
+        self.assertFalse((self.home / ".claude/skills/oksoko/SKILL.md").exists())
+        self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
 
-        def race_with_user_file(root, source, target, directories=None):
-            nonlocal moved_once
-            real_move(root, source, target, directories)
-            if not moved_once and source == self.key:
-                moved_once = True
-                self.write(self.agy, nested_alias_doc)
-                self.key.write_bytes(user_payload)
+        # A subsequent preview/retry sees no client mutations left and still reports the retained key.
+        again_preview = clients.rollback_integration_updates(self.paths, backup_id)
+        self.assertEqual(again_preview["retained_keys"], [str(self.key)])
+        self.assertEqual([c["action"] for c in again_preview["changes"]], ["retain"])
+        again_apply = clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.assertTrue(again_apply["rolled_back"])
+        self.assertEqual(again_apply["retained_keys"], [str(self.key)])
+        self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
 
-        with patch.object(clients, "_restore_move", side_effect=race_with_user_file):
-            with self.assertRaises(ValueError) as ctx:
-                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
-
-        self.assertTrue(moved_once)
-        self.assertNotIn(original_key.decode("utf-8").strip(), str(ctx.exception))
-        self.assertEqual(self.key.read_bytes(), user_payload)
-        retained = list(self.key.parent.glob(".oksoko-rm-*"))
-        self.assertEqual(len(retained), 1)
-        self.assertEqual(retained[0].read_bytes(), original_key)
-        self.assertEqual(stat.S_IMODE(retained[0].stat().st_mode), original_mode)
-        self.assertIn(str(retained[0]), str(ctx.exception))
-
-    def test_rollback_retains_key_when_exclusive_removal_unavailable(self):
-        result = self.apply(profiles=["claude"])
-        original_key = self.key.read_bytes()
-        with patch.object(clients, "_restore_move", side_effect=GitError("Atomic no-replace rename is unavailable")):
+        # Tampered owner key permissions or content blocks rollback.
+        if os.name != "nt":
+            self.key.chmod(0o644)
             with self.assertRaises(ValueError):
-                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
-        self.assertTrue(self.key.exists())
-        self.assertEqual(self.key.read_bytes(), original_key)
+                clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+            self.key.chmod(original_mode)
 
-    def test_rollback_does_not_delete_concurrent_user_file_when_unreferenced(self):
+        self.key.write_bytes(b"b" * 64 + b"\n")
+        with self.assertRaises(ValueError):
+            clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.key.write_bytes(original_key)
+
+        # Missing owner key (including a prior interrupted staged removal) blocks rollback instead of claiming complete.
+        staged = self.key.parent / ".oksoko-rm-prior"
+        self.key.rename(staged)
+        with self.assertRaises(ValueError):
+            clients.rollback_integration_updates(self.paths, backup_id)
+        with self.assertRaises(ValueError):
+            clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
+        self.assertFalse(self.key.exists())
+        self.assertEqual(staged.read_bytes(), original_key)
+
+    def test_rollback_actual_concurrent_writer_thread_never_loses_owner_key(self):
         result = self.apply(profiles=["claude"])
-        user_payload = b"concurrent-user-file\n"
-        real_move = clients._restore_move
-        moved_once = False
+        original_key = self.key.read_bytes()
+        original_stat = self.key.lstat()
+        original_mode = stat.S_IMODE(original_stat.st_mode)
+        concurrent_doc = json.dumps({
+            "projects": {
+                str(self.root / "concurrent"): {
+                    "mcpServers": {
+                        "alias": {
+                            "command": "/opt/oksoko",
+                            "args": ["mcp-serve", "--multi-project", "--external-workflows", f"--external-o={self.key}"],
+                        }
+                    }
+                }
+            }
+        })
+        start_writer = threading.Event()
+        writer_done = threading.Event()
+        writer_error = []
 
-        def create_user_file_after_stage(root, source, target, directories=None):
-            nonlocal moved_once
-            real_move(root, source, target, directories)
-            if not moved_once and source == self.key:
-                moved_once = True
-                self.key.write_bytes(user_payload)
+        def concurrent_writer():
+            try:
+                start_writer.wait(timeout=5)
+                self.write(self.agy, concurrent_doc)
+            except BaseException as exc:  # pragma: no cover - test diagnostic
+                writer_error.append(exc)
+            finally:
+                writer_done.set()
 
-        with patch.object(clients, "_restore_move", side_effect=create_user_file_after_stage):
+        thread = threading.Thread(target=concurrent_writer, daemon=True)
+        thread.start()
+        real_load = clients.integrations._load
+
+        def trigger_writer_after_agy_read(path):
+            value = real_load(path)
+            if Path(path) == self.agy and not start_writer.is_set():
+                start_writer.set()
+                writer_done.wait(timeout=5)
+            return value
+
+        with patch.object(clients.integrations, "_load", side_effect=trigger_writer_after_agy_read), \
+             patch.object(clients, "_restore_move") as restore_move:
             rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
 
-        self.assertTrue(moved_once)
+        thread.join(timeout=5)
+        self.assertEqual(writer_error, [])
+        self.assertTrue(writer_done.is_set())
         self.assertTrue(rolled["rolled_back"])
-        self.assertEqual(self.key.read_bytes(), user_payload)
+        self.assertEqual(rolled["retained_keys"], [str(self.key)])
+        restore_move.assert_not_called()
+        self.assertFalse(self.claude.exists())
+        self.assertEqual(self.agy.read_text(encoding="utf-8"), concurrent_doc)
+        self.assertTrue(self.key.is_file())
+        self.assertEqual(self.key.read_bytes(), original_key)
+        self.assertEqual(stat.S_IMODE(self.key.lstat().st_mode), original_mode)
+        self.assertTrue(os.path.samestat(original_stat, self.key.lstat()))
         self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
 
 
@@ -681,10 +781,21 @@ class FreshClientIntegrationTests(unittest.TestCase):
             self.assertIsNone(check["mcp"])
         else:
             self.assertTrue(check["mcp"] and check["tools"], check)
+        key_before = (self.key.read_bytes(), self.key.lstat()) if workflows else None
+        preview = self.integrate("--rollback", result["backup_id"])
+        self.assertFalse(preview["rolled_back"])
+        self.assertEqual(preview["retained_keys"], [str(self.key)] if workflows else [])
         undo = self.integrate("--rollback", result["backup_id"], "--confirm")
         self.assertTrue(undo["rolled_back"])
-        for path in (*skills, self.config, self.key):
+        self.assertEqual(undo["retained_keys"], [str(self.key)] if workflows else [])
+        for path in (*skills, self.config):
             self.assertFalse(path.exists(), path)
+        if workflows:
+            self.assertTrue(self.key.is_file())
+            self.assertEqual(self.key.read_bytes(), key_before[0])
+            self.assertTrue(os.path.samestat(key_before[1], self.key.lstat()))
+        else:
+            self.assertFalse(self.key.exists())
         self.assertEqual(self.paths.db_file.exists(), workflows)
         self.assertEqual({r.classification for r in preflight(self.paths)}, {"owned"})
 

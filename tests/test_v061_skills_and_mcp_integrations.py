@@ -335,11 +335,21 @@ class PanelIntegrationTests(fixture.LocalStateCase):
         self.assertEqual(json.loads(config.read_text())["other"], "changed")
         self.request("POST", BASE + "client-preview", 409, data={**data, "mode": "multi_project_readonly"})
         backup = {"backup_id": result["backup_id"]}
+        owner_key = self.engine.paths.config_dir / "external-owner.key"
+        key_bytes = owner_key.read_bytes()
+        key_stat = owner_key.lstat()
         undo, _ = self.request("POST", BASE + "rollback-preview", data=backup)
         self.assertFalse(undo["rolled_back"])
+        self.assertEqual(undo["retained_keys"], [str(owner_key)])
+        self.assertIn("retain", [c["action"] for c in undo["changes"] if c["kind"] == "owner_key"])
         self.request("POST", BASE + "rollback", 409, data={**backup, "revision": "stale", "confirmed": True})
-        self.request("POST", BASE + "rollback", data={**backup, "revision": undo["revision"], "confirmed": True})
+        rolled, _ = self.request("POST", BASE + "rollback", data={**backup, "revision": undo["revision"], "confirmed": True})
+        self.assertTrue(rolled["rolled_back"])
+        self.assertEqual(rolled["retained_keys"], [str(owner_key)])
         self.assertEqual(config.read_text(), '{"other":"changed"}')
+        self.assertTrue(owner_key.is_file())
+        self.assertEqual(owner_key.read_bytes(), key_bytes)
+        self.assertTrue(os.path.samestat(key_stat, owner_key.lstat()))
 
     def test_client_profile_rejects_foreign_files_and_arbitrary_targets(self):
         body = {"profile": "claude", "mode": "skill_only"}

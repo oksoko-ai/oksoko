@@ -808,7 +808,7 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     modes = p_int.add_mutually_exclusive_group()
     modes.add_argument("--audit", action="store_true", help="Audit registered client Skill and MCP compatibility")
     modes.add_argument("--apply", action="store_true", help="Preview or apply reversible Skill and MCP updates")
-    modes.add_argument("--rollback", metavar="BACKUP_ID", help="Preview or roll back an integration backup")
+    modes.add_argument("--rollback", metavar="BACKUP_ID", help="Preview or roll back an integration backup (retains shared owner keys)")
     p_int.add_argument(
         "--mode",
         choices=("skill_only", "multi_project_readonly", "multi_project_workflows"),

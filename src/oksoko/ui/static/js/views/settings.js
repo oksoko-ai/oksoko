@@ -359,6 +359,8 @@ function clientConnections(ctx, refreshLegacy) {
     if (ctx.signal.aborted || (undo ? body.backup_id !== backup.value.trim()
       : body.profile !== profile.value || body.mode !== mode.value)) return;
     const failure = errorBox();
+    const hasMutations = plan.changes.some(item => item.action !== "retain");
+    const retained = Array.isArray(plan.retained_keys) ? plan.retained_keys : [];
     const confirm = primary(undo ? tr("Restore backup", "Yedeği geri yükle") :
       tr("Back up and apply", "Yedekle ve uygula"), () => void run(confirm, failure, async () => {
       const result = await post(base + (undo ? "rollback" : "client-apply"),
@@ -367,16 +369,25 @@ function clientConnections(ctx, refreshLegacy) {
       dialog.close();
       backup.value = result.backup_id;
       remember();
-      receipt.textContent = (undo ? tr("Restored · ", "Geri yüklendi · ") : tr("Backup ID · ", "Yedek kimliği · ")) + result.backup_id;
+      const retainedAfter = Array.isArray(result.retained_keys) ? result.retained_keys : [];
+      receipt.textContent = (undo ? tr("Restored · ", "Geri yüklendi · ") : tr("Backup ID · ", "Yedek kimliği · "))
+        + result.backup_id
+        + (undo && retainedAfter.length ? " · " + tr("Owner key retained: ", "Sahip anahtarı korundu: ") + retainedAfter.join(", ") : "");
       await Promise.all([load(), refreshLegacy()]);
-    }), {disabled: !writable || plan.blocked || !plan.revision || !plan.changes.length});
+    }), {disabled: !writable || plan.blocked || !plan.revision || !hasMutations});
     const actions = {create: tr("Create", "Oluştur"), update: tr("Update", "Güncelle"), repair: tr("Repair", "Onar"),
       blocked: t("blocked"), remove: t("int_remove"), restore: tr("Restore", "Geri yükle"),
-      restore_entry: tr("Restore Oksoko entry", "Oksoko kaydını geri yükle")};
+      restore_entry: tr("Restore Oksoko entry", "Oksoko kaydını geri yükle"),
+      retain: tr("Retain owner key", "Sahip anahtarını koru")};
     const dialog = showDialog(t("preview"), h("div", {class: "stack"},
       h("strong", {class: "wrap"}, undo ? body.backup_id : body.profile + " · " + modes[body.mode]),
       plan.changes.length ? h("ul", null, plan.changes.map(item =>
         h("li", {class: "wrap"}, actions[item.action] ?? item.action, " · ", item.path))) : t("int_unchanged"),
+      undo && !hasMutations && plan.changes.length > 0 && h("p", {class: "muted"}, t("int_unchanged")),
+      undo && retained.length > 0 && h("p", {class: "muted"}, tr(
+        "Shared external owner key is retained at its private path and will not be moved or deleted.",
+        "Ortak dış sahip anahtarı özel yolunda korunur; taşınmaz veya silinmez.",
+      )),
       plan.blocked && h("p", {class: "error"}, tr("Unsafe file. No changes will be made.", "Güvenli olmayan dosya. Değişiklik yapılmayacak.")),
       failure, confirm));
     ctx.signal.addEventListener("abort", () => dialog.close(), {once: true});

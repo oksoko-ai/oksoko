@@ -503,8 +503,15 @@ globalThis.fetch = async (path, options) => {
     mcp:profile_id === "c" ? {status:"current",mode:"multi_project_workflows"} : {status:"missing"}
   }))});
   requests.push([path, JSON.parse(options.body)]);
+  if (path.endsWith("rollback-preview")) return json(
+    JSON.parse(options.body).backup_id === "retained-only"
+      ? {changes:[{action:"retain", kind:"owner_key", path:"/private/external-owner.key"}],
+         retained_keys:["/private/external-owner.key"], revision:"review-only"}
+      : {changes:[{action:"retain", kind:"owner_key", path:"/private/external-owner.key"}, {action:"restore_entry", path:"fixture"}],
+         retained_keys:["/private/external-owner.key"], revision:"review"}
+  );
   if (path.endsWith("preview")) return json({changes:[{action:"restore_entry", path:"fixture"}],revision:"review"});
-  return json({backup_id:"backup",rolled_back:true});
+  return json({backup_id:"backup",rolled_back:true,retained_keys:["/private/external-owner.key"]});
 };
 mountSettings(context);
 await flush();
@@ -535,8 +542,18 @@ card.querySelector("input").value = "backup";
 click(card,"Preview rollback");
 await flush();
 assert.deepEqual(requests.at(-1), ["/api/integrations/rollback-preview",{backup_id:"backup"}]);
+assert.ok(dialogs.textContent.includes("Retain owner key"));
+assert.ok(dialogs.textContent.includes("/private/external-owner.key"));
 click(dialogs,"Restore backup");
 await flush();
 assert.deepEqual(requests.at(-1), ["/api/integrations/rollback",{backup_id:"backup",confirmed:true,revision:"review"}]);
-assert.equal(requests.length,5);
+assert.ok(card.textContent.includes("Owner key retained: /private/external-owner.key"));
+card.querySelector("input").value = "retained-only";
+click(card,"Preview rollback");
+await flush();
+assert.ok(dialogs.textContent.includes("Retain owner key"));
+const restoreBtn = dialogs.querySelectorAll("button").find(b => b.textContent === "Restore backup");
+assert.ok(restoreBtn.disabled);
+click(dialogs,t("close"));
+assert.equal(requests.length,6);
 """)
