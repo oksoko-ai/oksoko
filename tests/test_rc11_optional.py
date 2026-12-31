@@ -27,6 +27,8 @@ class NarrowStabilizationTests(unittest.TestCase):
     cli = fixtures.RC5StabilizationTests.cli
 
     def test_relative_xdg_uses_defaults_and_pins_owner_xdg_in_mcp_proposal(self):
+        import hashlib
+
         home = self.root / 'home'
         home.mkdir()
         rel = {'XDG_CONFIG_HOME': './relative', 'XDG_STATE_HOME': 'state', 'XDG_DATA_HOME': '../data'}
@@ -46,25 +48,33 @@ class NarrowStabilizationTests(unittest.TestCase):
             alias = self.root / 'abs-alias'
             alias.symlink_to(home, target_is_directory=True)
             os.environ['XDG_STATE_HOME'] = str(alias)
-            # Linux pins all three roots. macOS keeps its native Application
-            # Support defaults unless the caller supplies absolute overrides.
-            state = {'XDG_STATE_HOME': str(home.resolve())}
+            canonical_home = home.resolve()
+            state = {'XDG_STATE_HOME': str(canonical_home)}
+            # Empty macOS pins keep config and data under Application Support.
+            support = canonical_home / 'Library/Application Support/oksoko'
+            mac_roots = [str(support / 'config'), str(support / 'data'), str(canonical_home / 'oksoko')]
             for platform, expected in (
                 (LinuxPlatformAdapter(), {
                     **state,
-                    'XDG_CONFIG_HOME': str(home.resolve() / '.config'),
-                    'XDG_DATA_HOME': str(home.resolve() / '.local/share'),
+                    'XDG_CONFIG_HOME': str(canonical_home / '.config'),
+                    'XDG_DATA_HOME': str(canonical_home / '.local/share'),
                 }),
-                (MacOSPlatformAdapter(), state),
+                (MacOSPlatformAdapter(), {
+                    **state,
+                    'OKSOKO_HOME': '',
+                    'XDG_CONFIG_HOME': '',
+                    'XDG_DATA_HOME': '',
+                    'OKSOKO_MCP_ROOTS_SHA256': hashlib.sha256(json.dumps(mac_roots).encode()).hexdigest(),
+                }),
             ):
                 with self.subTest(platform=platform.os_family), patch(
-                    'oksoko.mcp_server.get_platform', return_value=platform
+                    'oksoko.platform._DEFAULT_PLATFORM', platform
                 ):
                     preview = render_integration_dry_run(project_path=str(self.repo))
                     entry = preview['claude_code (~/.claude.json or .mcp.json)']['mcpServers']['oksoko']
                     self.assertEqual(entry['env'], expected)
-                    self.assertEqual(platform.resolve_dirs(home.resolve(), entry['env']),
-                                     platform.resolve_dirs(home.resolve(), state))
+                    self.assertEqual(platform.resolve_dirs(canonical_home, entry['env']),
+                                     platform.resolve_dirs(canonical_home, state))
         self.assertEqual(list(home.iterdir()), [])
 
     def test_new_secret_signatures_are_idempotent_and_preserve_near_misses(self):

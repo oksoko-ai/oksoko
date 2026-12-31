@@ -56,9 +56,16 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
             with redirect_stdout(output):
                 self.assertEqual(cli_main(["--json", "--project", str(self.proj), "integrate", "--dry-run", *flags]), 0)
             preview = json.loads(output.getvalue())
+        expected = settings.copy()
+        if get_platform().os_family == "macos":
+            import hashlib
+
+            home = Path(settings["OKSOKO_HOME"])
+            roots = [str(home / kind) for kind in ("config", "data", "state")]
+            expected["OKSOKO_MCP_ROOTS_SHA256"] = hashlib.sha256(json.dumps(roots).encode()).hexdigest()
         for client in ("claude_code (~/.claude.json or .mcp.json)", "antigravity_cli (mcp_config.json)"):
             server = preview[client]["mcpServers"]["oksoko"]
-            self.assertEqual(server["env"], settings)
+            self.assertEqual(server["env"], expected)
             self.assertEqual(server["args"][-3:], ["--external-owner-key-file", str(key), "--external-workflows"])
         self.assertIn("OKSOKO_WEB_PROJECT_ROOT", preview["codex_cli (~/.codex/config.toml)"])
         self.assertEqual(sorted(self.root.iterdir()), [self.proj])

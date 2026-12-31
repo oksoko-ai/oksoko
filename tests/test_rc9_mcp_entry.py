@@ -31,13 +31,22 @@ class MCPEntryTests(unittest.TestCase):
                     for key in ("CONFIG", "DATA", "STATE")}
 
     def test_clean_client_uses_same_store_and_quoted_entry(self):
+        from oksoko.platform import get_platform
+
         with patch.dict(os.environ, self.clean | self.xdg, clear=True):
             with redirect_stdout(StringIO()):
                 self.assertEqual(main(["--project", str(self.project), "init", "--workspace-type",
                                        WorkspaceType.GENERAL_CHAT.value]), 0)
             config = render_integration_dry_run(project_path=str(self.project))
         entry = config["claude_code (~/.claude.json or .mcp.json)"]["mcpServers"]["oksoko"]
-        self.assertEqual(entry["env"], {key: str(Path(value).resolve()) for key, value in self.xdg.items()})
+        expected = {key: str(Path(value).resolve()) for key, value in self.xdg.items()}
+        if get_platform().os_family == "macos":
+            import hashlib
+
+            roots = [str(Path(expected[f"XDG_{kind}_HOME"]) / "oksoko") for kind in ("CONFIG", "DATA", "STATE")]
+            expected["OKSOKO_HOME"] = ""
+            expected["OKSOKO_MCP_ROOTS_SHA256"] = hashlib.sha256(json.dumps(roots).encode()).hexdigest()
+        self.assertEqual(entry["env"], expected)
         self.assertEqual(tomllib.loads(config["codex_cli (~/.codex/config.toml)"])["mcp_servers"]["oksoko"], entry)
         stdio = '{"jsonrpc":"2.0","id":1,"method":"initialize"}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
         invocations = (
