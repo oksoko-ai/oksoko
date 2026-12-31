@@ -25,6 +25,8 @@ class AutoSingleAnswerTests(unittest.TestCase):
         cases = (
             ("Add 17 and 25. Only write the result.", "42", "arithmetic"),
             ("Sadece sonucu yaz: 17 ile 25'i topla.", "42", "arithmetic"),
+            ("Yalnızca 18 ile 23 toplamının sonucunu tek sayı olarak yaz.", "41", "arithmetic"),
+            ("13 × 6 işleminin sonucu nedir?", "78", "arithmetic"),
             ("Subtract 15 from 3.", "-12", "arithmetic"),
             ("6 ÇARPI 9 kaç eder?", "54", "arithmetic"),
             ('Repeat "Good morning!"', "Good morning!", "literal"),
@@ -77,6 +79,7 @@ class AutoSingleAnswerTests(unittest.TestCase):
         starter = self.submit(work, "2 + 3")
         self.assertEqual(self.run_claimed(work, starter["id"])["status"], "succeeded")
         cases = (
+            ("8 + 4!", {}),
             ("Rapor yaz", {}),
             ("Girişi düzelt", {}),
             ("Projeyi denetle", {}),

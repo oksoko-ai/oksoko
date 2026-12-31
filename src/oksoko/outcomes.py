@@ -32,6 +32,11 @@ _INFIX_OPERATIONS = {"plus": "+", "arti": "+", "minus": "-", "eksi": "-",
                      "times": "*", "carpi": "*"}
 _INTEGER_OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul}
 _NAMED_OPERATIONS = (
+    (re.compile(
+        rf"(?:yaln[ıi]zca |sadece )?(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER}) "
+        r"(?:toplam[ıi](?:n[ıi]n sonucunu|n[ıi]) (?:tek say[ıi] olarak )?(?:yaz|ver)|toplam[ıi] (?:nedir|kaç))",
+        re.I,
+    ), "+"),
     (re.compile(rf"add (?P<left>{_INTEGER}) (?:and|to) (?P<right>{_INTEGER})", re.I), "+"),
     (re.compile(rf"subtract (?P<right>{_INTEGER}) from (?P<left>{_INTEGER})", re.I), "-"),
     (re.compile(rf"multiply (?P<left>{_INTEGER}) (?:by|and) (?P<right>{_INTEGER})", re.I), "*"),
@@ -40,7 +45,7 @@ _NAMED_OPERATIONS = (
 _INFIX = re.compile(
     rf"(?:(?:what is|calculate|hesapla) )?({_INTEGER})"
     rf"(?:[ \t]*([+*−×-])[ \t]*| ({'|'.join(_INFIX_OPERATIONS)}) )"
-    rf"({_INTEGER})(?: kac(?: eder)?)?",
+    rf"({_INTEGER})(?: kac(?: eder)?| (?:isleminin )?sonucu (?:nedir|kac))?",
 )
 _LITERAL = re.compile(
     r'(?:say|repeat|return|write|söyle|soyle|tekrarla|yaz)(?: exactly| aynen)? "([^\W_][\w ,.!?-]{0,79})"'
@@ -68,6 +73,9 @@ class SingleAnswer:
 def single_answer(action: str) -> SingleAnswer | None:
     """Recognize fully specified chat answers and compute a verification value."""
     if len(action) > 160 or "\n" in action or "\r" in action:
+        return None
+    # An exclamation mark directly after an operand may denote a factorial.
+    if re.search(r"[0-9]![.?!]*$", action):
         return None
     task = re.sub(r"^(?:please|lütfen|lutfen) ", "", action, flags=re.I).rstrip(".?!")
     if match := _LITERAL.fullmatch(task):
