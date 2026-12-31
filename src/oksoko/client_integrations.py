@@ -26,7 +26,7 @@ from typing import Any
 from . import __version__, integrations
 from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
-from .config import OksokoPaths, load_global_config
+from .config import MCP_ROOTS_ENV, OksokoPaths, load_global_config, macos_mcp_environment
 from .git_utils import _restore_move
 from .platform import configured_xdg_path, get_platform
 from .state_ownership import StateOwnershipError, ensure_roots, preflight, runtime_guard
@@ -97,6 +97,7 @@ def _environment(paths):
         if (configured_xdg_path(os.environ, "OKSOKO_HOME") is not None
                 or tuple(map(platform.canonical_state_path, resolved)) != directories):
             raise ValueError("Cannot reproduce macOS application roots for MCP")
+        return macos_mcp_environment(directories)
     return pins
 
 
@@ -168,17 +169,27 @@ def _owner_digest(key):
     return _digest(value)
 
 
-def panel_workflow_owner(paths, entry, oksoko_bin=None):
+def panel_workflow_owner(paths, entry, oksoko_bin=None, *, allow_legacy=False):
     """Accept only this installation's workflow registration and its existing private key."""
     args = (entry or {}).get("args")
     if not isinstance(args, list) or not args or not all(isinstance(a, str) for a in args):
         raise ValueError("Invalid workflow arguments")
+    original = entry
     option = "--external-owner-key-file="
     if args[-1].startswith(option):
         entry = dict(entry, args=[*args[:-1], option[:-1], args[-1][len(option):]])
     key = Path(entry["args"][-1])
-    if not key.is_absolute() or entry != _entry(paths, WORKFLOWS, oksoko_bin, key):
+    expected = _entry(paths, WORKFLOWS, oksoko_bin, key)
+    if not key.is_absolute():
         raise ValueError("Unrecognized workflow connection")
+    if entry != expected:
+        # Only explicit updates may reuse a pre-native macOS registration.
+        if not allow_legacy or MCP_ROOTS_ENV not in expected["env"]:
+            raise ValueError("Unrecognized workflow connection")
+        roots = (paths.config_dir, paths.data_dir, paths.state_dir)
+        legacy = {name: str(root.parent) for name, root in zip(_XDG_ROOTS, roots, strict=True)}
+        if original != dict(expected, env=legacy):
+            raise ValueError("Unrecognized workflow connection")
     digest = _owner_digest(key)
     if digest is None:
         raise ValueError("Missing external owner key")
@@ -272,7 +283,7 @@ def panel_connection_state(paths, profile_id, mode):
     if entry is not None and entry != _entry(paths, READONLY, None, key):
         if mode != WORKFLOWS:
             raise ValueError("Existing connection requires explicit review")
-        key, digest = panel_workflow_owner(paths, entry)
+        key, digest = panel_workflow_owner(paths, entry, allow_legacy=True)
     elif mode == WORKFLOWS:
         digest = _owner_digest(key)
         if digest is None:
@@ -316,7 +327,7 @@ def _audit_mcp(paths, profile, oksoko_bin):
                and env.get("OKSOKO_HOME") == pins.get("OKSOKO_HOME"))
     if result["mode"] == WORKFLOWS:
         try:
-            panel_workflow_owner(paths, entry, oksoko_bin)
+            panel_workflow_owner(paths, entry, oksoko_bin, allow_legacy=True)
         except (ValueError, OSError):
             return dict(result, status="incompatible")
     return dict(result, status="current" if current else "outdated")
@@ -466,7 +477,7 @@ def _prepare(paths, profiles, mode, home, skill_source, oksoko_bin, owner_key_fi
                 if not integrations.can_replace_connection(previous, workflows=mode == WORKFLOWS):
                     raise ValueError("Existing connection requires explicit review")
                 if any(arg.startswith("--external-") for arg in previous["args"]):
-                    owner, _ = panel_workflow_owner(paths, previous, oksoko_bin)
+                    owner, _ = panel_workflow_owner(paths, previous, oksoko_bin, allow_legacy=True)
                     if owner_key_file is not None and owner != key:
                         raise ValueError("Cannot replace an existing workflow owner")
                     existing_owners.add(owner)

@@ -18,7 +18,7 @@ from threading import Lock
 from typing import Any
 
 from oksoko.claude_statusline import statusline_supported, valid_statusline_profile
-from oksoko.config import linux_state_dirs
+from oksoko.config import linux_state_dirs, macos_mcp_environment
 from oksoko.platform import configured_xdg_path, get_platform
 from oksoko.security import redact_secrets
 from oksoko.adapters.install_layout import InstallLayout, describe_install, executable_chain, is_npm_vendor
@@ -885,6 +885,11 @@ def _verify_oksoko_mcp_entry(
         entry_env = {}
     if not isinstance(entry_env, dict):
         deny("MCP server env must be an object")
+    # Empty overrides and a fingerprint are valid only as the complete generated set.
+    if (allow_user_external_mcp and get_platform().os_family == "macos"
+            and entry_env == macos_mcp_environment(expected_state_roots)):
+        launch_env = {**launch_env, **entry_env}
+        entry_env = {}
     allowed_env = {"OKSOKO_HOME", "APPDATA", "LOCALAPPDATA"} if os.name == "nt" else _MCP_ALLOWED_ENV_KEYS
     if not set(entry_env.keys()).issubset(allowed_env):
         deny("MCP server env contains disallowed variables")

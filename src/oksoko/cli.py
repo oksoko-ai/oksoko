@@ -27,7 +27,8 @@ from oksoko.adapters.registry import AdapterContractError
 from oksoko.auth_profiles import AUTH_PROFILE_PROVIDERS
 from oksoko.claude_statusline import STALE_SOURCE, read_last_reading, statusline_supported, write_statusline
 from oksoko.config import (
-    OksokoPaths, load_global_config, resolve_paths, save_global_config, update_global_config, set_agy_model,
+    MCP_ROOTS_ENV, OksokoPaths, load_global_config, mcp_roots_fingerprint, resolve_paths, save_global_config,
+    update_global_config, set_agy_model,
     set_cross_account_failover, set_route_named_accounts, set_worker_limits,
 )
 from oksoko.conversation import ConversationError, ConversationService
@@ -1584,7 +1585,13 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             except telegram_bot.BotError as exc:
                 print(f"oksoko error: {redact_secrets(str(exc))}", file=sys.stderr)
                 return 1
+        mcp_paths = None
         if args.command == "mcp-serve":
+            if MCP_ROOTS_ENV in os.environ and get_platform().os_family == "macos":
+                mcp_paths = engine.paths if engine is not None else resolve_paths()
+                roots = (mcp_paths.config_dir, mcp_paths.data_dir, mcp_paths.state_dir)
+                if mcp_roots_fingerprint(roots) != os.environ[MCP_ROOTS_ENV]:
+                    raise ValueError("MCP application roots do not match the registered installation")
             if args.allow_workspace_write and not args.allow_write:
                 raise PolicyViolationError("--allow-workspace-write requires --allow-write")
             if args.read_only and args.allow_write:
@@ -1595,7 +1602,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             if external_args and args.allow_write:
                 raise ValueError("External MCP options require disabled legacy MCP write tools")
             if args.external_owner_key_file is not None:
-                paths = engine.paths if engine is not None else resolve_paths()
+                paths = mcp_paths or (engine.paths if engine is not None else resolve_paths())
                 if is_managed_worker_readonly(paths.db_file):
                     raise PolicyViolationError("Managed workers cannot reserve external jobs")
                 external_owner_fingerprint = load_external_owner_fingerprint(
@@ -1619,7 +1626,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
         )
         mcp_read_only = (args.command == "mcp-serve" and not args.allow_write and external_owner_fingerprint is None)
         eng = engine or OksokoEngine(
-            require_existing=args.command == "mcp-serve",
+            paths=mcp_paths, require_existing=args.command == "mcp-serve",
             read_only=read_only_observability or mcp_read_only,
             allow_missing_db=(mcp_read_only and bool(args.multi_project)),
         )

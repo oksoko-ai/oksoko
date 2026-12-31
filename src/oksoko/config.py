@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -27,6 +28,7 @@ from oksoko.security import SecurityError, redact_secrets, validate_option_opera
 from oksoko.state_ownership import ensure_roots, inspect_roots, runtime_guard
 
 CONVERSATION_WORKSPACE_NAME = "general_chat"
+MCP_ROOTS_ENV = "OKSOKO_MCP_ROOTS_SHA256"
 SHARED_DEFAULT_STATUSLINE_STATE_ENV = "OKSOKO_CLAUDE_DEFAULT_STATUSLINE_STATE_DIR"
 DEFAULT_PROVIDERS = ["claude", "codex"]
 PLUGIN_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -268,6 +270,22 @@ def linux_state_dirs(
     owner = wrapper_owner_home(argv0)
     home = owner or Path(source.get("HOME") or Path.home()).absolute()
     return plat.resolve_dirs(home, source)
+
+
+def mcp_roots_fingerprint(roots: tuple[Path, Path, Path]) -> str:
+    return hashlib.sha256(json.dumps(list(map(str, roots))).encode()).hexdigest()
+
+
+def macos_mcp_environment(roots: tuple[Path, Path, Path]) -> dict[str, str]:
+    """Clear inherited overrides for native directories and bind the resulting roots."""
+    config, data, state = roots
+    return {
+        "OKSOKO_HOME": "",
+        "XDG_CONFIG_HOME": str(config.parent) if config.name == "oksoko" else "",
+        "XDG_DATA_HOME": str(data.parent) if data.name == "oksoko" else "",
+        "XDG_STATE_HOME": str(state.parent),
+        MCP_ROOTS_ENV: mcp_roots_fingerprint(roots),
+    }
 
 
 def resolve_paths(
