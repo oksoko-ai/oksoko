@@ -27,7 +27,7 @@ from . import __version__, integrations
 from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
 from .config import OksokoPaths, load_global_config
-from .git_utils import _restore_move
+from .git_utils import GitError, _restore_move
 from .platform import get_platform
 from .state_ownership import StateOwnershipError, ensure_roots, preflight, runtime_guard
 from .store import StateStore, StoreError, is_managed_worker_readonly
@@ -208,9 +208,9 @@ def _iter_mcp_server_entries(doc: Any):
                     stack.append(item)
 
 
-def require_unreferenced_keys(paths, keys, restored, home=None):
+def require_unreferenced_keys(paths, keys, restored, home=None, *, extra_paths=()):
     """Inspect every server, including nested aliases left in a restored client file."""
-    files = {profile.mcp_path for profile in discover_client_profiles(paths, home)} | restored.keys()
+    files = {profile.mcp_path for profile in discover_client_profiles(paths, home)} | restored.keys() | set(extra_paths)
     protected = {Path(key).resolve() for key in keys}
     for path in files:
         content = restored[path] if path in restored else integrations._load(path)
@@ -648,6 +648,61 @@ def _restore_entry(current, original, after_sha256, toml):
         return None
 
 
+def _remove_owner_key_safely(paths, change, home, restored_mcp_paths):
+    """Remove an owner key only when exclusive non-reference holds before and after removal.
+
+    Stage the key aside with an atomic no-replace rename before the post-removal
+    verification so recovery never overwrites a concurrent user file and never
+    loses the original key.
+    """
+    key = change.path
+    with integrations._directory(key.parent) as parent:
+        directories = None
+        if parent is not None:
+            get_platform().lock_directory(parent, exclusive=True)
+            parent_info = os.fstat(parent)
+            directories = {key.parent: f"{parent_info.st_dev}:{parent_info.st_ino}"}
+        if integrations._read(key, parent) != change.before:
+            raise ValueError("Client file changed during review")
+        require_unreferenced_keys(paths, {key}, {}, home, extra_paths=restored_mcp_paths)
+        staged = key.parent / (".oksoko-rm-" + secrets.token_hex(12))
+        try:
+            _restore_move(key.parent, key, staged, directories)
+        except (GitError, OSError) as exc:
+            raise ValueError("Owner key retained: cannot establish exclusive key removal") from exc
+
+        def recover(reason: str) -> None:
+            try:
+                _restore_move(key.parent, staged, key, directories)
+            except (GitError, OSError) as exc:
+                raise ValueError(
+                    f"Owner key retained at {staged}: {reason}; concurrent file at {key} preserved"
+                ) from exc
+            raise ValueError(f"Owner key retained: {reason}")
+
+        try:
+            current_staged = integrations._read(staged, parent)
+        except (OSError, ValueError):
+            recover("owner key changed during removal")
+        if current_staged != change.before:
+            recover("owner key changed during removal")
+
+        try:
+            require_unreferenced_keys(paths, {key}, {}, home, extra_paths=restored_mcp_paths)
+        except (OSError, ValueError):
+            recover("cannot verify exclusive owner key use after removal")
+
+        try:
+            final_staged = integrations._read(staged, parent)
+        except (OSError, ValueError):
+            recover("owner key changed during removal")
+        if final_staged != change.before:
+            recover("owner key changed during removal")
+
+        leaf = staged if parent is None else staged.name
+        os.unlink(leaf, dir_fd=parent)
+
+
 def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False, review=None):
     if not isinstance(backup_id, str) or not re.fullmatch(r"[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}", backup_id):
         raise ValueError("Invalid integration backup ID")
@@ -696,16 +751,24 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
                 raise ValueError("Invalid saved launcher")
             if panel_workflow_owner(paths, previous, launcher) != panel_workflow_owner(paths, current, launcher):
                 raise ValueError("Rollback would replace a workflow owner")
+    manifest_home = Path(manifest.get("home", Path.home()))
     removed = {c.path for c, _ in changes if c.kind == "owner_key" and c.after is None}
     if removed:
         restored = {c.path: c.after for c, _ in changes if c.kind == "mcp"}
-        require_unreferenced_keys(paths, removed, restored, Path(manifest.get("home", Path.home())))
+        require_unreferenced_keys(paths, removed, restored, manifest_home)
     result = {"backup_id": backup_id, "changes": [c.preview() for c, _ in changes], "rolled_back": False}
     if review is not None:
         review(result, [change for change, _ in changes])
     if confirm is True:
         _require_control(paths)
+        non_key_removals = []
+        key_removals = []
         for change, permissions in reversed(changes):
+            if change.kind == "owner_key" and change.after is None:
+                key_removals.append((change, permissions))
+            else:
+                non_key_removals.append((change, permissions))
+        for change, permissions in non_key_removals:
             integrations._save(change.path, change.before, change.after)
             if permissions is not None and os.name != "nt":
                 with integrations._directory(change.path.parent) as parent:
@@ -714,5 +777,9 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
                         os.fchmod(fd, permissions)
                     finally:
                         os.close(fd)
+        if key_removals:
+            restored_mcp_paths = {c.path for c, _ in changes if c.kind == "mcp"}
+            for change, _ in key_removals:
+                _remove_owner_key_safely(paths, change, manifest_home, restored_mcp_paths)
         result["rolled_back"] = True
     return result

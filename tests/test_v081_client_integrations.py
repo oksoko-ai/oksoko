@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from oksoko import client_integrations as clients
 from oksoko.config import resolve_paths
+from oksoko.git_utils import GitError
 from oksoko.panel_client_checks import check_connection
 from oksoko.platform import UnsafePathError
 from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, preflight
@@ -453,6 +454,158 @@ class ClientIntegrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             clients.rollback_integration_updates(self.paths, backup_id, confirm=True)
         self.assertEqual(before, self.snapshot())
+
+    def test_rollback_race_nested_alias_created_between_scan_and_key_removal(self):
+        project_dir = self.root / "race-project"
+        project_dir.mkdir()
+        nested_alias_doc = json.dumps({
+            "projects": {
+                str(project_dir): {
+                    "mcpServers": {
+                        "alias": {
+                            "command": "/opt/oksoko",
+                            "args": [
+                                "mcp-serve", "--multi-project", "--external-workflows",
+                                f"--external-o={self.key}",
+                            ],
+                        }
+                    }
+                }
+            }
+        })
+        cases = (
+            ("other_client_during_review", "review", self.agy, nested_alias_doc),
+            ("restored_client_after_save", "after_mcp_save", self.claude, nested_alias_doc),
+            ("corrupt_other_client_after_save", "after_mcp_save", self.agy, "{corrupt"),
+        )
+        for label, inject_at, target, payload in cases:
+            with self.subTest(label=label):
+                for path in (self.claude, self.agy, self.key):
+                    path.unlink(missing_ok=True)
+                result = self.apply(profiles=["claude"])
+                original_key = self.key.read_bytes()
+                original_mode = stat.S_IMODE(self.key.stat().st_mode)
+                save = clients.integrations._save
+                injected = False
+
+                def inject_during_review(_result, _changes):
+                    nonlocal injected
+                    if not injected:
+                        self.write(target, payload)
+                        injected = True
+
+                def inject_after_mcp_save(path, before, after):
+                    nonlocal injected
+                    save(path, before, after)
+                    if not injected and path == self.claude:
+                        self.write(target, payload)
+                        injected = True
+
+                if inject_at == "review":
+                    with self.assertRaises(ValueError):
+                        clients.rollback_integration_updates(
+                            self.paths, result["backup_id"], confirm=True, review=inject_during_review,
+                        )
+                else:
+                    with patch.object(clients.integrations, "_save", side_effect=inject_after_mcp_save):
+                        with self.assertRaises(ValueError):
+                            clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+
+                self.assertTrue(injected)
+                self.assertTrue(self.key.exists())
+                self.assertEqual(self.key.read_bytes(), original_key)
+                self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), original_mode)
+                self.assertEqual(target.read_text(encoding="utf-8"), payload)
+
+    def test_rollback_race_alias_created_during_key_removal_recovers_key(self):
+        result = self.apply(profiles=["claude"])
+        original_key = self.key.read_bytes()
+        original_mode = stat.S_IMODE(self.key.stat().st_mode)
+        nested_alias_doc = json.dumps({
+            "nested": [{"mcpServers": {"alias": {"args": [f"--external-owner-key-file={self.key}"]}}}]
+        })
+        real_move = clients._restore_move
+        moved_once = False
+
+        def race_during_removal(root, source, target, directories=None):
+            nonlocal moved_once
+            real_move(root, source, target, directories)
+            if not moved_once and source == self.key:
+                moved_once = True
+                self.write(self.agy, nested_alias_doc)
+
+        with patch.object(clients, "_restore_move", side_effect=race_during_removal):
+            with self.assertRaises(ValueError) as ctx:
+                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+
+        self.assertTrue(moved_once)
+        self.assertNotIn(original_key.decode("utf-8").strip(), str(ctx.exception))
+        self.assertTrue(self.key.exists())
+        self.assertEqual(self.key.read_bytes(), original_key)
+        self.assertEqual(stat.S_IMODE(self.key.stat().st_mode), original_mode)
+        self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
+
+    def test_rollback_race_concurrent_user_file_at_key_is_never_deleted_and_original_not_lost(self):
+        result = self.apply(profiles=["claude"])
+        original_key = self.key.read_bytes()
+        original_mode = stat.S_IMODE(self.key.stat().st_mode)
+        nested_alias_doc = json.dumps({
+            "projects": {"/demo": {"mcpServers": {"alias": {"args": [f"--external-o={self.key}"]}}}}
+        })
+        user_payload = b"concurrent-user-file\n"
+        real_move = clients._restore_move
+        moved_once = False
+
+        def race_with_user_file(root, source, target, directories=None):
+            nonlocal moved_once
+            real_move(root, source, target, directories)
+            if not moved_once and source == self.key:
+                moved_once = True
+                self.write(self.agy, nested_alias_doc)
+                self.key.write_bytes(user_payload)
+
+        with patch.object(clients, "_restore_move", side_effect=race_with_user_file):
+            with self.assertRaises(ValueError) as ctx:
+                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+
+        self.assertTrue(moved_once)
+        self.assertNotIn(original_key.decode("utf-8").strip(), str(ctx.exception))
+        self.assertEqual(self.key.read_bytes(), user_payload)
+        retained = list(self.key.parent.glob(".oksoko-rm-*"))
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained[0].read_bytes(), original_key)
+        self.assertEqual(stat.S_IMODE(retained[0].stat().st_mode), original_mode)
+        self.assertIn(str(retained[0]), str(ctx.exception))
+
+    def test_rollback_retains_key_when_exclusive_removal_unavailable(self):
+        result = self.apply(profiles=["claude"])
+        original_key = self.key.read_bytes()
+        with patch.object(clients, "_restore_move", side_effect=GitError("Atomic no-replace rename is unavailable")):
+            with self.assertRaises(ValueError):
+                clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+        self.assertTrue(self.key.exists())
+        self.assertEqual(self.key.read_bytes(), original_key)
+
+    def test_rollback_does_not_delete_concurrent_user_file_when_unreferenced(self):
+        result = self.apply(profiles=["claude"])
+        user_payload = b"concurrent-user-file\n"
+        real_move = clients._restore_move
+        moved_once = False
+
+        def create_user_file_after_stage(root, source, target, directories=None):
+            nonlocal moved_once
+            real_move(root, source, target, directories)
+            if not moved_once and source == self.key:
+                moved_once = True
+                self.key.write_bytes(user_payload)
+
+        with patch.object(clients, "_restore_move", side_effect=create_user_file_after_stage):
+            rolled = clients.rollback_integration_updates(self.paths, result["backup_id"], confirm=True)
+
+        self.assertTrue(moved_once)
+        self.assertTrue(rolled["rolled_back"])
+        self.assertEqual(self.key.read_bytes(), user_payload)
+        self.assertEqual(list(self.key.parent.glob(".oksoko-rm-*")), [])
 
 
 @unittest.skipUnless(os.name == "posix", "Disposable POSIX home without an installed wrapper")
