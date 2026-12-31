@@ -86,16 +86,18 @@ _XDG_ROOTS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
 def _environment(paths):
     directories = (paths.config_dir, paths.data_dir, paths.state_dir)
     root = paths.config_dir.parent
-    if directories == (root / "config", root / "data", root / "state"):
-        return {"OKSOKO_HOME": str(root)}
     if get_platform().os_family == "macos":
         return validated_macos_mcp_environment(paths)
+    if directories == (root / "config", root / "data", root / "state"):
+        return {"OKSOKO_HOME": str(root)}
     return {name: str(directory.parent) for name, directory in zip(_XDG_ROOTS, directories, strict=True)}
 
 
 def _is_legacy_macos_entry(paths, entry, expected):
     if MCP_ROOTS_ENV not in expected["env"]:
         return False
+    if home := expected["env"]["OKSOKO_HOME"]:
+        return entry == dict(expected, env={"OKSOKO_HOME": home})
     roots = (paths.config_dir, paths.data_dir, paths.state_dir)
     legacy = {name: str(root.parent) for name, root in zip(_XDG_ROOTS, roots, strict=True)}
     return entry == dict(expected, env=legacy)
@@ -182,7 +184,9 @@ def panel_workflow_owner(paths, entry, oksoko_bin=None, *, allow_legacy=False):
     expected = _entry(paths, WORKFLOWS, oksoko_bin, key)
     if not key.is_absolute():
         raise ValueError("Unrecognized workflow connection")
-    if entry != expected and not (allow_legacy and _is_legacy_macos_entry(paths, original, expected)):
+    # Explicit homes already accepted the joined owner-key option before fingerprinting.
+    legacy_entry = entry if expected["env"].get("OKSOKO_HOME") else original
+    if entry != expected and not (allow_legacy and _is_legacy_macos_entry(paths, legacy_entry, expected)):
         raise ValueError("Unrecognized workflow connection")
     digest = _owner_digest(key)
     if digest is None:

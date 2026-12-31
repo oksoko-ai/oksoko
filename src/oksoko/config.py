@@ -277,8 +277,11 @@ def mcp_roots_fingerprint(roots: tuple[Path, Path, Path]) -> str:
 
 
 def macos_mcp_environment(roots: tuple[Path, Path, Path]) -> dict[str, str]:
-    """Clear inherited overrides for native directories and bind the resulting roots."""
+    """Bind each macOS launch to its roots, replacing any inherited fingerprint."""
     config, data, state = roots
+    root = config.parent
+    if roots == (root / "config", root / "data", root / "state"):
+        return {"OKSOKO_HOME": str(root), MCP_ROOTS_ENV: mcp_roots_fingerprint(roots)}
     return {
         "OKSOKO_HOME": "",
         "XDG_CONFIG_HOME": str(config.parent) if config.name == "oksoko" else "",
@@ -293,6 +296,8 @@ def validated_macos_mcp_environment(paths: OksokoPaths) -> dict[str, str]:
     platform = get_platform()
     roots = (paths.config_dir, paths.data_dir, paths.state_dir)
     env = macos_mcp_environment(roots)
+    if env["OKSOKO_HOME"]:
+        return env
     pins = {name: value for name, value in env.items() if name.startswith("XDG_") and value}
     resolved = platform.resolve_dirs(Path.home(), {**os.environ, **pins})
     if (configured_xdg_path(os.environ, "OKSOKO_HOME") is not None

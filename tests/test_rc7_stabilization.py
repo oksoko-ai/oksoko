@@ -293,7 +293,12 @@ class AdmissionAndDeliveryTests(unittest.TestCase):
         self.assertEqual(claude, codex)
         self.assertEqual(codex["command"], sys.executable)
         self.assertEqual(codex["args"][-4:], ["--project", str(self.repo.resolve()), "mcp-serve", "--read-only"])
-        self.assertEqual(codex["env"], {"OKSOKO_HOME": str(state.resolve())})
+        expected = {"OKSOKO_HOME": str(state.resolve())}
+        if sys.platform == "darwin":
+            from oksoko.config import MCP_ROOTS_ENV, mcp_roots_fingerprint
+            root = state.resolve()
+            expected[MCP_ROOTS_ENV] = mcp_roots_fingerprint((root / "config", root / "data", root / "state"))
+        self.assertEqual(codex["env"], expected)
 
     def test_quota_merge_and_summary_keep_authoritative_denials(self):
         from dataclasses import replace

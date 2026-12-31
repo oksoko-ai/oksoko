@@ -1430,14 +1430,14 @@ def render_integration_dry_run(
     ]
     args = [*prefix, *target, *(external_args or ["--read-only"])]
     override = os.environ.get("OKSOKO_HOME")
-    if override and (os.name == "nt" or Path(override).is_absolute()):
+    if os.name != "nt" and get_platform().os_family == "macos":
+        env = validated_macos_mcp_environment(resolve_paths())
+    elif override and (os.name == "nt" or Path(override).is_absolute()):
         root = Path(override).expanduser()
         env = {"OKSOKO_HOME": str(root.absolute() if os.name == "nt" else root.resolve())}
     elif os.name == "nt":
         env = {key: str(path) for key in ("APPDATA", "LOCALAPPDATA")
                if (path := configured_xdg_path(os.environ, key))}
-    elif get_platform().os_family == "macos":
-        env = validated_macos_mcp_environment(resolve_paths())
     elif get_platform().os_family == "linux":
         roots = linux_state_dirs(get_platform(), oksoko_bin)
         env = {key: str(root.parent.resolve()) for key, root in zip(

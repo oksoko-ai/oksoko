@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oksoko import client_integrations as clients
-from oksoko.config import resolve_paths
+from oksoko.config import mcp_roots_fingerprint, resolve_paths
 from oksoko.panel_client_checks import check_connection
 from oksoko.platform import MacOSPlatformAdapter, UnsafePathError
 from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, preflight
@@ -818,7 +818,10 @@ class FreshClientIntegrationTests(unittest.TestCase):
                     self.assertEqual(resolve_paths(), paths)
                 self.assertEqual(len({paths.config_dir, paths.data_dir, paths.state_dir}), 3)
         with patch.dict(os.environ, {"OKSOKO_HOME": str(self.cwd), **overrides}):
-            self.assertEqual(clients._environment(resolve_paths()), {"OKSOKO_HOME": str(self.cwd)})
+            roots = (self.cwd / "config", self.cwd / "data", self.cwd / "state")
+            self.assertEqual(clients._environment(resolve_paths()), {
+                "OKSOKO_HOME": str(self.cwd), clients.MCP_ROOTS_ENV: mcp_roots_fingerprint(roots),
+            })
 
     def test_macos_native_owner_and_stale_pins(self):
         self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
@@ -892,6 +895,82 @@ class FreshClientIntegrationTests(unittest.TestCase):
                 engine.assert_not_called()
                 db.assert_not_called()
                 owner.assert_not_called()
+
+    def test_macos_stale_inherited_fingerprint(self):
+        from oksoko.adapters.context import ProviderContextError, _verify_oksoko_mcp_entry
+        from oksoko.mcp_server import render_integration_dry_run
+
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        with patch.dict(os.environ, {"HOME": str(self.cwd)}):
+            stale = clients._environment(resolve_paths())[clients.MCP_ROOTS_ENV]
+        script = ("import oksoko.platform as p; p._DEFAULT_PLATFORM=p.MacOSPlatformAdapter(); "
+                  "from oksoko.cli import main; raise SystemExit(main())")
+        for overrides in ({}, {"XDG_DATA_HOME": str(self.cwd / "partial")},
+                          {"OKSOKO_HOME": str(self.cwd / "explicit")}):
+            with self.subTest(overrides=overrides), patch.dict(os.environ, overrides):
+                paths = resolve_paths()
+                dry = render_integration_dry_run(multi_project=True)
+                entry = dry["antigravity_cli (mcp_config.json)"]["mcpServers"]["oksoko"]
+                applied = clients.apply_integration_updates(paths, profiles=["codex"], mode=clients.READONLY,
+                                                            confirm=True)
+                self.assertTrue(applied["applied"])
+                self.assertEqual(tomllib.loads(self.config.read_text())["mcp_servers"]["oksoko"], entry)
+                launch = {**os.environ, clients.MCP_ROOTS_ENV: stale, "OKSOKO_HOME": str(self.cwd / "other")}
+                options = dict(launch_env=launch, cwd=self.cwd, project_root=None, anchor_root=None,
+                               expected_state_roots=(paths.config_dir, paths.data_dir, paths.state_dir),
+                               allow_user_external_mcp=True)
+                _verify_oksoko_mcp_entry(entry, **options)
+                args = entry["args"]
+                command = [sys.executable, "-B", "-c", script, *args[args.index("mcp-serve"):]]
+
+                def serve(env):
+                    return subprocess.run(command, env=env, cwd=self.cwd, capture_output=True, text=True,
+                                          input='{"jsonrpc":"2.0","method":"initialize","id":1}\n', timeout=20)
+
+                child = {**launch, **entry["env"]}
+                run = serve(child)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(json.loads(run.stdout)["result"]["serverInfo"]["name"], "oksoko")
+                for name in (["OKSOKO_HOME"] if "OKSOKO_HOME" in overrides else ["HOME", "OKSOKO_HOME"]):
+                    drift = {name: str(self.cwd / "drift")}
+                    with self.assertRaises(ProviderContextError):
+                        _verify_oksoko_mcp_entry(dict(entry, env={**entry["env"], **drift}), **options)
+                    run = serve({**child, **drift})
+                    self.assertEqual(run.returncode, 1)
+                    self.assertIn("MCP application roots", run.stderr)
+                clients.rollback_integration_updates(paths, applied["backup_id"], confirm=True)
+
+    def test_macos_explicit_home_legacy_migration(self):
+        from oksoko.adapters.context import _verify_oksoko_mcp_entry
+
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        home = {"OKSOKO_HOME": str(self.cwd / "explicit")}
+        self.enterContext(patch.dict(os.environ, home))
+        paths = resolve_paths()
+        key = self.cwd / "custom.key"
+        key.write_text("a" * 64)
+        key.chmod(0o600)
+        for mode in (clients.READONLY, clients.WORKFLOWS):
+            current = clients._entry(paths, mode, None, key)
+            legacy = dict(current, env=home)
+            _verify_oksoko_mcp_entry(legacy, launch_env=dict(os.environ), cwd=self.cwd, project_root=None,
+                                     expected_state_roots=(paths.config_dir, paths.data_dir, paths.state_dir),
+                                     anchor_root=None, allow_user_external_mcp=True)
+            saved = clients._merge("", True, legacy)
+            self.config.write_text(saved)
+            clients.panel_connection_state(paths, "codex", mode)
+            if mode == clients.WORKFLOWS:
+                joined = dict(legacy, args=[*legacy["args"][:-2], f"--external-owner-key-file={key}"])
+                self.assertEqual(clients.panel_workflow_owner(paths, joined, allow_legacy=True)[0], key)
+                for invalid in ({"OKSOKO_HOME": str(self.cwd)}, {**home, "XDG_DATA_HOME": str(self.cwd)},
+                                {**home, clients.MCP_ROOTS_ENV: "0" * 64}):
+                    with self.assertRaises(ValueError):
+                        clients.panel_workflow_owner(paths, dict(legacy, env=invalid), allow_legacy=True)
+            result = clients.apply_integration_updates(paths, profiles=["codex"], mode=mode, confirm=True)
+            self.assertTrue(result["applied"])
+            self.assertEqual(clients._parse(self.config.read_text(), True), ("present", current))
+            clients.rollback_integration_updates(paths, result["backup_id"], confirm=True)
+            self.assertEqual(self.config.read_text(), saved)
 
     def test_macos_legacy_workflow_update_cli_and_panel(self):
         import io
