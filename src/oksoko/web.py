@@ -3123,13 +3123,15 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     if change.kind != "mcp":
                         continue
                     owners = []
-                    for content in (change.before, change.after):
+                    for content, saved in ((change.before, False), (change.after, True)):
                         _, entry = clients._parse(content, change.path.suffix == ".toml")
                         args = (entry or {}).get("args", [])
                         if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
                             raise RequestError(409, "error.local_state")
                         if any(arg.startswith("--external-") for arg in args):
-                            key, identity = clients.panel_workflow_owner(engine.paths, entry)
+                            key, identity = clients.panel_workflow_owner(
+                                engine.paths, entry, allow_legacy=saved,
+                            )
                             owners.append((str(key), identity))
                     if len(set(owners)) > 1:
                         raise RequestError(409, "error.local_state")

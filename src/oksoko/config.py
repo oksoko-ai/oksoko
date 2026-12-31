@@ -288,6 +288,19 @@ def macos_mcp_environment(roots: tuple[Path, Path, Path]) -> dict[str, str]:
     }
 
 
+def validated_macos_mcp_environment(paths: OksokoPaths) -> dict[str, str]:
+    """Verify native roots against the installation before clearing inherited overrides."""
+    platform = get_platform()
+    roots = (paths.config_dir, paths.data_dir, paths.state_dir)
+    env = macos_mcp_environment(roots)
+    pins = {name: value for name, value in env.items() if name.startswith("XDG_") and value}
+    resolved = platform.resolve_dirs(Path.home(), {**os.environ, **pins})
+    if (configured_xdg_path(os.environ, "OKSOKO_HOME") is not None
+            or tuple(map(platform.canonical_state_path, resolved)) != roots):
+        raise ValueError("Cannot reproduce macOS application roots for MCP")
+    return env
+
+
 def resolve_paths(
     base_dir: Path | None = None,
     *,

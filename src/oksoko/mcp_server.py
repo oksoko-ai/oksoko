@@ -21,7 +21,7 @@ from typing import Any, BinaryIO, Callable
 from oksoko import __version__
 from oksoko.adapters.context import SOURCE_MCP_LAUNCHER, is_managed_mcp_wrapper
 from oksoko.auth_profiles import is_agy_provider_name
-from oksoko.config import OksokoPaths, linux_state_dirs
+from oksoko.config import OksokoPaths, linux_state_dirs, resolve_paths, validated_macos_mcp_environment
 from oksoko.conversation import ConversationError, ConversationService
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec, validate_task_timeout
 from oksoko.external_jobs import ExternalDispatchRequest, ExternalLaunch, cancel_external_job, launch_external_job
@@ -1436,6 +1436,8 @@ def render_integration_dry_run(
     elif os.name == "nt":
         env = {key: str(path) for key in ("APPDATA", "LOCALAPPDATA")
                if (path := configured_xdg_path(os.environ, key))}
+    elif get_platform().os_family == "macos":
+        env = validated_macos_mcp_environment(resolve_paths())
     elif get_platform().os_family == "linux":
         roots = linux_state_dirs(get_platform(), oksoko_bin)
         env = {key: str(root.parent.resolve()) for key, root in zip(

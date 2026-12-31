@@ -886,7 +886,7 @@ def _verify_oksoko_mcp_entry(
     if not isinstance(entry_env, dict):
         deny("MCP server env must be an object")
     # Empty overrides and a fingerprint are valid only as the complete generated set.
-    if (allow_user_external_mcp and get_platform().os_family == "macos"
+    if (get_platform().os_family == "macos"
             and entry_env == macos_mcp_environment(expected_state_roots)):
         launch_env = {**launch_env, **entry_env}
         entry_env = {}

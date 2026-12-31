@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -865,10 +866,20 @@ class FreshClientIntegrationTests(unittest.TestCase):
         # Exercise a real child process with the macOS adapter even on Linux.
         script = ("import oksoko.platform as p; p._DEFAULT_PLATFORM=p.MacOSPlatformAdapter(); "
                   "from oksoko.cli import main; raise SystemExit(main())")
+        frames = "".join(json.dumps({"jsonrpc": "2.0", **request}) + "\n" for request in (
+            {"id": 1, "method": "initialize"},
+            {"method": "notifications/initialized"},
+            {"id": 2, "method": "tools/list"},
+        ))
         run = subprocess.run([sys.executable, "-B", "-c", script, *entry["args"][-3:]],
                              env={**os.environ, **conflicts, **entry["env"]}, cwd=self.cwd,
-                             input="", capture_output=True, text=True, timeout=20)
+                             input=frames, capture_output=True, text=True, timeout=20)
         self.assertEqual(run.returncode, 0, run.stderr)
+        replies = {r["id"]: r["result"] for r in map(json.loads, run.stdout.splitlines())}
+        self.assertEqual(replies[1]["serverInfo"]["name"], "oksoko")
+        names = {tool["name"] for tool in replies[2]["tools"]}
+        self.assertTrue({"oksoko_projects", "oksoko_status"} <= names)
+        self.assertFalse(any(name.startswith("oksoko_work_") for name in names))
         with patch.dict(os.environ, {**entry["env"], "HOME": str(self.cwd)}):
             resolve_paths().ensure_all()
         for mode in (clients.READONLY, clients.WORKFLOWS):
@@ -914,9 +925,9 @@ class FreshClientIntegrationTests(unittest.TestCase):
             saved = clients._merge(source, toml, legacy)
             profile.mcp_path.write_text(saved)
             self.assertEqual(clients._audit_mcp(paths, profile, None)["status"], "outdated")
-            with patch("oksoko.panel_client_checks.subprocess.run") as probe:
+            with patch("oksoko.panel_client_checks.subprocess", TimeoutExpired=subprocess.TimeoutExpired) as probe:
                 self.assertFalse(check_connection(paths, name, clients.WORKFLOWS)["mcp"])
-                probe.assert_not_called()
+                probe.run.assert_not_called()
             with self.assertRaises(ValueError):
                 clients.panel_connection_state(paths, name, clients.READONLY)
             if toml:
@@ -924,7 +935,9 @@ class FreshClientIntegrationTests(unittest.TestCase):
                 with patch("sys.stdout", new_callable=io.StringIO):
                     self.assertEqual(cli.main(args), 0)
                     self.assertEqual(profile.mcp_path.read_text(), saved)
+                with patch("sys.stdout", new_callable=io.StringIO) as output:
                     self.assertEqual(cli.main([*args, "--confirm"]), 0)
+                    result = json.loads(output.getvalue())
             else:
                 handler = Mock()
                 handler.server.jobs.engine.paths = paths
@@ -941,6 +954,93 @@ class FreshClientIntegrationTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(identity, key.stat()))
             self.assertEqual(key.read_text(), "a" * 64)
             self.assertFalse((paths.config_dir / "external-owner.key").exists())
+
+            backup = result["backup_id"]
+            changed = dict(current, args=[*current["args"][:-1], str(self.cwd / "other.key")])
+            profile.mcp_path.write_text(clients._merge(updated, toml, changed))
+            for confirm in (False, True):
+                with self.assertRaises(ValueError):
+                    clients.rollback_integration_updates(paths, backup, confirm=confirm)
+            profile.mcp_path.write_text(updated)
+            if toml:
+                args = ["--json", "integrate", "--rollback", backup]
+                with patch("sys.stdout", new_callable=io.StringIO):
+                    self.assertEqual(cli.main(args), 0)
+                    self.assertEqual(profile.mcp_path.read_text(), updated)
+                    self.assertEqual(cli.main([*args, "--confirm"]), 0)
+            else:
+                handler._control_body.return_value = {"backup_id": backup}
+                plan = _PanelHandler._client_connections(handler, "rollback-preview", handler.path)
+                self.assertEqual(profile.mcp_path.read_text(), updated)
+                handler._control_body.return_value = dict(backup_id=backup, confirmed=True, revision=plan["revision"])
+                self.assertTrue(_PanelHandler._client_connections(handler, "rollback", handler.path)["rolled_back"])
+            self.assertEqual(profile.mcp_path.read_text(), saved)
+            self.assertTrue(os.path.samestat(identity, key.stat()))
+            self.assertEqual(key.read_text(), "a" * 64)
+
+    def test_macos_legacy_readonly_panel_update(self):
+        from unittest.mock import Mock
+        from oksoko.web import _PanelHandler, RequestError
+
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        paths = resolve_paths()
+        current = clients._entry(paths, clients.READONLY, None, None)
+        roots = (paths.config_dir, paths.data_dir, paths.state_dir)
+        legacy = dict(current, env=dict(zip(clients._XDG_ROOTS, (str(r.parent) for r in roots), strict=True)))
+        handler = Mock()
+        handler.server.jobs.engine.paths = paths
+        body = {"profile": "codex", "mode": clients.READONLY}
+        handler._control_body.return_value = body
+        for invalid in (dict(legacy, command="/wrong/oksoko"),
+                        dict(legacy, args=legacy["args"][:-1]),
+                        dict(legacy, env={**legacy["env"], "OKSOKO_HOME": str(self.cwd)})):
+            self.config.write_text(clients._merge("", True, invalid))
+            with self.assertRaises(RequestError):
+                _PanelHandler._client_connections(handler, "client-preview", handler.path)
+        saved = clients._merge("", True, legacy)
+        self.config.write_text(saved)
+        with patch("oksoko.panel_client_checks.subprocess", TimeoutExpired=subprocess.TimeoutExpired) as probe:
+            self.assertFalse(check_connection(paths, "codex", clients.READONLY)["mcp"])
+            probe.run.assert_not_called()
+        plan = _PanelHandler._client_connections(handler, "client-preview", handler.path)
+        self.assertEqual(self.config.read_text(), saved)
+        handler._control_body.return_value = dict(body, confirmed=True, revision=plan["revision"])
+        self.assertTrue(_PanelHandler._client_connections(handler, "client-apply", handler.path)["applied"])
+        self.assertEqual(clients._parse(self.config.read_text(), True), ("present", current))
+
+    def test_macos_dry_run_formats_and_scope(self):
+        from oksoko.adapters.context import _verify_oksoko_mcp_entry, ProviderContextError
+        from oksoko.mcp_server import render_integration_dry_run
+
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        owner = ["--external-workflows", "--external-owner-key-file", str(self.cwd / "owner.key")]
+        conflicts = {name: str(self.cwd / name) for name in ("OKSOKO_HOME", *clients._XDG_ROOTS)}
+        for overrides in ({}, {"XDG_DATA_HOME": str(self.cwd / "data base")}, {"OKSOKO_HOME": str(self.cwd)}):
+            with patch.dict(os.environ, overrides):
+                paths = resolve_paths()
+                pins = clients._environment(paths)
+                for multi in (False, True):
+                    for flags in (None, owner):
+                        result = render_integration_dry_run(project_path=str(self.cwd), multi_project=multi,
+                                                           external_args=flags)
+                        entry = result["claude_code (~/.claude.json or .mcp.json)"]["mcpServers"]["oksoko"]
+                        self.assertEqual(entry["env"], pins)
+                        self.assertEqual(result["antigravity_cli (mcp_config.json)"]["mcpServers"]["oksoko"], entry)
+                        toml = tomllib.loads(result["codex_cli (~/.codex/config.toml)"])
+                        self.assertEqual(toml["mcp_servers"]["oksoko"], entry)
+                        self.assertEqual(shlex.split(result["antigravity_cli (command)"]), [
+                            "/usr/bin/env", *(f"{k}={v}" for k, v in pins.items()), entry["command"], *entry["args"]])
+                        target = ["mcp-serve", "--multi-project"] if multi else ["--project", str(self.cwd), "mcp-serve"]
+                        tail = [*target, *(flags or ["--read-only"])]
+                        self.assertEqual(entry["args"][-len(tail):], tail)
+                        options = dict(launch_env={**os.environ, **conflicts}, cwd=self.cwd, project_root=self.cwd,
+                                       expected_state_roots=(paths.config_dir, paths.data_dir, paths.state_dir),
+                                       anchor_root=None, allow_user_external_mcp=multi or bool(flags))
+                        _verify_oksoko_mcp_entry(entry, **options)
+                        if clients.MCP_ROOTS_ENV in pins:
+                            bad = dict(entry, env={**pins, clients.MCP_ROOTS_ENV: "0" * 64})
+                            with self.assertRaises(ProviderContextError):
+                                _verify_oksoko_mcp_entry(bad, **options)
 
     def test_fresh_read_only(self):
         self.exercise_install(clients.READONLY)

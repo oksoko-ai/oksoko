@@ -26,9 +26,9 @@ from typing import Any
 from . import __version__, integrations
 from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
-from .config import MCP_ROOTS_ENV, OksokoPaths, load_global_config, macos_mcp_environment
+from .config import MCP_ROOTS_ENV, OksokoPaths, load_global_config, validated_macos_mcp_environment
 from .git_utils import _restore_move
-from .platform import configured_xdg_path, get_platform
+from .platform import get_platform
 from .state_ownership import StateOwnershipError, ensure_roots, preflight, runtime_guard
 from .store import StateStore, StoreError, is_managed_worker_readonly
 
@@ -88,17 +88,17 @@ def _environment(paths):
     root = paths.config_dir.parent
     if directories == (root / "config", root / "data", root / "state"):
         return {"OKSOKO_HOME": str(root)}
-    platform = get_platform()
-    # Native macOS config and data share a parent and cannot be encoded as XDG bases.
-    pins = {name: str(directory.parent) for name, directory in zip(_XDG_ROOTS, directories, strict=True)
-            if platform.os_family != "macos" or directory.name == "oksoko"}
-    if platform.os_family == "macos":
-        resolved = platform.resolve_dirs(Path.home(), {**os.environ, **pins})
-        if (configured_xdg_path(os.environ, "OKSOKO_HOME") is not None
-                or tuple(map(platform.canonical_state_path, resolved)) != directories):
-            raise ValueError("Cannot reproduce macOS application roots for MCP")
-        return macos_mcp_environment(directories)
-    return pins
+    if get_platform().os_family == "macos":
+        return validated_macos_mcp_environment(paths)
+    return {name: str(directory.parent) for name, directory in zip(_XDG_ROOTS, directories, strict=True)}
+
+
+def _is_legacy_macos_entry(paths, entry, expected):
+    if MCP_ROOTS_ENV not in expected["env"]:
+        return False
+    roots = (paths.config_dir, paths.data_dir, paths.state_dir)
+    legacy = {name: str(root.parent) for name, root in zip(_XDG_ROOTS, roots, strict=True)}
+    return entry == dict(expected, env=legacy)
 
 
 def _launcher(oksoko_bin: str | None) -> tuple[str, list[str]]:
@@ -182,14 +182,8 @@ def panel_workflow_owner(paths, entry, oksoko_bin=None, *, allow_legacy=False):
     expected = _entry(paths, WORKFLOWS, oksoko_bin, key)
     if not key.is_absolute():
         raise ValueError("Unrecognized workflow connection")
-    if entry != expected:
-        # Only explicit updates may reuse a pre-native macOS registration.
-        if not allow_legacy or MCP_ROOTS_ENV not in expected["env"]:
-            raise ValueError("Unrecognized workflow connection")
-        roots = (paths.config_dir, paths.data_dir, paths.state_dir)
-        legacy = {name: str(root.parent) for name, root in zip(_XDG_ROOTS, roots, strict=True)}
-        if original != dict(expected, env=legacy):
-            raise ValueError("Unrecognized workflow connection")
+    if entry != expected and not (allow_legacy and _is_legacy_macos_entry(paths, original, expected)):
+        raise ValueError("Unrecognized workflow connection")
     digest = _owner_digest(key)
     if digest is None:
         raise ValueError("Missing external owner key")
@@ -280,7 +274,8 @@ def panel_connection_state(paths, profile_id, mode):
         raise ValueError("Invalid client configuration")
     key = paths.config_dir / "external-owner.key"
     digest = None
-    if entry is not None and entry != _entry(paths, READONLY, None, key):
+    readonly = _entry(paths, READONLY, None, key)
+    if entry is not None and entry != readonly and not _is_legacy_macos_entry(paths, entry, readonly):
         if mode != WORKFLOWS:
             raise ValueError("Existing connection requires explicit review")
         key, digest = panel_workflow_owner(paths, entry, allow_legacy=True)
@@ -737,7 +732,8 @@ def rollback_integration_updates(paths, backup_id: str, *, confirm: bool = False
             launcher = previous.get("command") if args[:1] == ["mcp-serve"] else None
             if launcher is not None and not isinstance(launcher, str):
                 raise ValueError("Invalid saved launcher")
-            if panel_workflow_owner(paths, previous, launcher) != panel_workflow_owner(paths, current, launcher):
+            saved_owner = panel_workflow_owner(paths, previous, launcher, allow_legacy=True)
+            if saved_owner != panel_workflow_owner(paths, current, launcher):
                 raise ValueError("Rollback would replace a workflow owner")
     manifest_home = Path(manifest.get("home", Path.home()))
     if retained_keys:
