@@ -146,9 +146,21 @@ _DENIAL_DESCRIPTION_AFTER = re.compile(
 _FAILED_READ_CONTEXT = re.compile(
     r"\b(?:(?:while|when|upon|after|during)[ \t]+(?:reading|opening|inspecting|listing|scanning|"
     r"accessing|entering|traversing|checking|viewing|browsing|enumerating)\b"
-    r"|trying[ \t]+to[ \t]+(?:read|open|access|inspect|list|scan|enter|traverse|enumerate)\b"
-    r"|(?:read|open|access|scan|list|inspect|tool|command)[ \t]+failed\b"
-    r"|(?:okurken|okunurken|açarken|açılırken|incelerken|listelerken|tararken|erişirken)\b)",
+    r"|(?:try(?:ing)?|tried|attempt(?:ing|ed)?)[ \t]+to[ \t]+(?:read|open|access|inspect|list|scan|"
+    r"enter|traverse|enumerate|view|check|browse)\b"
+    r"|(?:read|open|access|scan|list|inspect(?:ion)?|tool|command)[ \t]+failed\b"
+    r"|(?:failed|unable)[ \t]+to[ \t]+(?:read|open|access|inspect|list|scan|enter|traverse|enumerate|"
+    r"view|check|browse)\b"
+    r"|(?:my|our|the[ \t]+agent(?:'s|’s)?)[ \t]+(?:(?:file|folder|directory|workspace|repo(?:sitory)?|project)[ \t]+)?"
+    r"(?:read|open|access|inspect(?:ion)?|list(?:ing)?|scan|lookup|check|view|browse|traversal|enumeration|"
+    r"tool|command)(?:[ \t]+(?:attempt|request|call|operation|command|action))?\b"
+    r"|(?:read|open|inspect(?:ion)?|list(?:ing)?|scan|traversal|enumeration)[ \t]+(?:attempt|operation)\b"
+    r"|(?:when|as|after|while|upon)[ \t]+(?:i|we|the[ \t]+agent)[ \t]+(?:tr(?:y|ied)|attempt(?:ed)?|read|"
+    r"open(?:ed)?|access(?:ed)?|inspect(?:ed)?|list(?:ed)?|scann(?:ed)?|check(?:ed)?|view(?:ed)?|enter(?:ed)?)\b"
+    r"|(?:okurken|okunurken|açarken|açılırken|incelerken|listelerken|tararken|erişirken)\b"
+    r"|(?:okuma|açma|inceleme|listeleme|tarama|erişim)[ \t]+(?:girişim\w*|deneme\w*|isteğ\w*|işlem\w*|başarısız\w*)"
+    r"|(?:okumaya|açmaya|incelemeye|listelemeye|taramaya|erişmeye)[ \t]+çalış\w*"
+    r"|(?:okuyamadım|açamadım|erişemedim|inceleyemedim|listeleyemedim|tarayamadım)\b)",
     re.IGNORECASE,
 )
 _POSITIVE_SOURCE_CONTEXT = re.compile(
@@ -174,8 +186,18 @@ _POSITIVE_SOURCE_CONTEXT = re.compile(
     r"|(?:401|403)[ \t]+(?:durum\w*|kodu\w*|yanıt\w*)\b)",
     re.IGNORECASE,
 )
+_DENIAL_PATH_TOKEN = (
+    r"(?:[A-Za-z]:\\[^\s\"'`”’]+"
+    r"|/(?:[\w./-]+)?"
+    r"|[\w.-]+/[\w./-]+"
+    r"|[\w.-]+\.(?:py|js|ts|tsx|jsx|go|rs|java|rb|php|cs|c|cpp|cc|h|hpp|kt|swift|"
+    r"txt|md|json|ya?ml|toml|ini|cfg|conf|env|sh|sql|xml|html|css|log)\b)"
+)
 _QUOTED_PATH_DENIAL = re.compile(
-    r"(?:permission|access)[ \t]+denied[ \t]*:[ \t]*(?:/|[\w.-]+/[\w./-]+)",
+    rf"(?:(?:permission|access)[ \t]+denied|(?:erişim|izin)[ \t]+reddedildi|no[ \t]+such[ \t]+file[ \t]+or[ \t]+directory)"
+    rf"(?:[ \t]*:[ \t]*|[ \t]+(?:for|to|on|at|in|reading|opening|accessing)[ \t]+){_DENIAL_PATH_TOKEN}"
+    rf"|{_DENIAL_PATH_TOKEN}[ \t]*:[ \t]*"
+    rf"(?:(?:permission|access)[ \t]+denied|(?:erişim|izin)[ \t]+reddedildi|no[ \t]+such[ \t]+file[ \t]+or[ \t]+directory)",
     re.IGNORECASE,
 )
 _DENIAL_PATTERNS = (
@@ -477,12 +499,16 @@ def _clause_subject_offset(clause: str) -> int:
 
 def _neutralize_denial_clause(clause: str) -> str:
     """Replace only validated source-code error descriptions within a single bounded clause."""
-    if _FAILED_READ_CONTEXT.search(clause):
+    unquoted_clause = _QUOTED_TEXT.sub(" ", clause)
+    if _FAILED_READ_CONTEXT.search(unquoted_clause):
         return clause
     has_positive_context = bool(_POSITIVE_SOURCE_CONTEXT.search(clause))
     subject_offset = _clause_subject_offset(clause)
 
     def citation(match: re.Match[str]) -> str:
+        quoted = match[0]
+        if _QUOTED_PATH_DENIAL.search(quoted) or _FAILED_READ_CONTEXT.search(quoted):
+            return quoted
         before = clause[:match.start()]
         after = clause[match.end():]
         if _DENIAL_DESCRIPTION_BEFORE.search(before) or _DENIAL_DESCRIPTION_AFTER.match(after):
@@ -490,17 +516,13 @@ def _neutralize_denial_clause(clause: str) -> str:
         anchored_before = before[subject_offset:] if match.start() >= subject_offset else ""
         if anchored_before:
             verb_match = _ANCHORED_SOURCE_VERB_BEFORE.match(anchored_before)
-            if verb_match and (
-                has_positive_context or (verb_match.group("loc") and not _QUOTED_PATH_DENIAL.search(match[0]))
-            ):
+            if verb_match and (has_positive_context or verb_match.group("loc")):
                 return " "
             if _TR_OUTPUT_VERB_AFTER.match(after):
                 subj_match = _ANCHORED_TR_SUBJECT_BEFORE.match(anchored_before)
-                if subj_match and (
-                    has_positive_context or (subj_match.group("loc") and not _QUOTED_PATH_DENIAL.search(match[0]))
-                ):
+                if subj_match and (has_positive_context or subj_match.group("loc")):
                     return " "
-        return match[0]
+        return quoted
 
     result = _QUOTED_TEXT.sub(citation, clause)
     result = _UNAMBIGUOUS_ERROR_DESCRIPTION.sub(" ", result)

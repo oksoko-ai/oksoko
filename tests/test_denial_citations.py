@@ -38,6 +38,7 @@ class DenialCitationTests(unittest.TestCase):
             "If the token is expired, the handler reports a permission denied error.",
             'F-01 | auth.py:18 | high | The route returns "Permission denied" when the request lacks a token.',
             'The auth route returns "Permission denied" when the request lacks a token.',
+            'The access handler returns "Access denied: missing scope" on 403.',
             'Token eksik olduğunda rota "İzin reddedildi" döndürür.',
             'Yetkisiz istekte yönlendirici “Erişim reddedildi” mesajını döndürür.',
             'Yetkisiz istekte yönlendirici "Erişim reddedildi" döndürür.',
@@ -122,6 +123,33 @@ class DenialCitationTests(unittest.TestCase):
             self.finding + "\nmain.py: Permission denied.",
             'The parser matches "Access denied". I could not read the folder.',
             "'İzin reddedildi' hatasını yutuyor. Klasörü okuyamadım.",
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Access denied: /fixture/main.py" to stderr in response to my read attempt.',
+            'The access handler reports "Access denied: /fixture/main.py" to stderr in response to my read attempt. '
+            'The route returns "Permission denied" when the request lacks a token.',
+            'The access handler reports "Access denied: /fixture/main.py" to stderr.',
+            'The route returns "Access denied: /fixture/main.py" when the request lacks a token.',
+            'The handler logs "Permission denied: src/main.py" before returning a 403.',
+            'reader.py:42 prints "Access denied: /fixture/main.py" to stderr.',
+            'The error string "Access denied: /fixture/main.py" is logged to stderr.',
+            'The parser matches "Permission denied: /fixture/main.py" and retries.',
+            'The access handler reports "Access denied: main.py" to stderr.',
+            'The access handler reports "/fixture/main.py: Access denied" to stderr.',
+            'The access handler reports "Access denied for /fixture/main.py" to stderr.',
+            'Yetkisiz istekte işleyici "Erişim reddedildi: /fixture/main.py" döndürür.',
+            'The access handler reports "Access denied" to stderr in response to my read attempt.',
+            'The handler prints "Permission denied: invalid token" to stderr in response to my read attempt.',
+            'The handler reports "Access denied" to stderr when I tried to read the file.',
+            'The handler reports a permission denied error to stderr in response to my read attempt.',
+            'The handler swallows permission denied errors in response to my read attempt.',
+            'Okuma girişimime yanıt olarak işleyici "Erişim reddedildi" döndürür.',
+            'The route returns "Permission denied" when the request lacks a token '
+            'and the access handler reports "Access denied: /fixture/main.py" to stderr in response to my read attempt.',
+            'The route returns "Permission denied" when the request lacks a token '
+            'and the access handler reports "Access denied: /fixture/main.py" to stderr.',
+            'The handler prints "Permission denied: invalid token" to stderr '
+            'and "Access denied: /fixture/main.py" to stderr.',
+            'The route returns "Permission denied" when the request lacks a token and I could not read /fixture/main.py.',
         ):
             with self.subTest(answer=answer):
                 self.assertTrue(is_denial_answer(answer))
@@ -135,10 +163,21 @@ class DenialCitationTests(unittest.TestCase):
             ok=True,
             output_text='The route returns "Permission denied" when the request lacks a token.',
         )
-        denial = RunResult(
-            provider="fake",
-            ok=True,
-            output_text="The filesystem handler reports a permission denied error while reading src/main.py.",
+        denials = (
+            "The filesystem handler reports a permission denied error while reading src/main.py.",
+            'The route returns "Permission denied" when the request lacks a token. '
+            'The access handler reports "Access denied: /fixture/main.py" to stderr in response to my read attempt.',
+            'The access handler reports "Access denied: /fixture/main.py" to stderr.',
+            'The access handler reports "Access denied" to stderr in response to my read attempt.',
+            'The route returns "Permission denied" when the request lacks a token '
+            'and the access handler reports "Access denied: /fixture/main.py" to stderr.',
         )
         self.assertIsNone(_answer_problem(valid))
-        self.assertIsNotNone(_answer_problem(denial))
+        self.assertIsNone(_answer_problem(valid, workflow=True))
+        self.assertTrue(validate_work_result("Review", valid.output_text, has_folder=True).passed)
+        for text in denials:
+            with self.subTest(text=text):
+                result = RunResult(provider="fake", ok=True, output_text=text)
+                self.assertIsNotNone(_answer_problem(result))
+                self.assertIsNotNone(_answer_problem(result, workflow=True))
+                self.assertEqual(validate_work_result("Review", text, has_folder=True).category, "denial")
