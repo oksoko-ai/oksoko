@@ -28,7 +28,7 @@ from .adapters.context import SOURCE_MCP_LAUNCHER
 from .auth_profiles import DEFAULT_CONFIG_ROOT_NAMES
 from .config import OksokoPaths, load_global_config
 from .git_utils import _restore_move
-from .platform import get_platform
+from .platform import configured_xdg_path, get_platform
 from .state_ownership import StateOwnershipError, ensure_roots, preflight, runtime_guard
 from .store import StateStore, StoreError, is_managed_worker_readonly
 
@@ -80,13 +80,24 @@ def _digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_XDG_ROOTS = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+
+
 def _environment(paths):
     directories = (paths.config_dir, paths.data_dir, paths.state_dir)
     root = paths.config_dir.parent
     if directories == (root / "config", root / "data", root / "state"):
         return {"OKSOKO_HOME": str(root)}
-    names = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
-    return {name: str(directory.parent) for name, directory in zip(names, directories, strict=True)}
+    platform = get_platform()
+    # Native macOS config and data share a parent and cannot be encoded as XDG bases.
+    pins = {name: str(directory.parent) for name, directory in zip(_XDG_ROOTS, directories, strict=True)
+            if platform.os_family != "macos" or directory.name == "oksoko"}
+    if platform.os_family == "macos":
+        resolved = platform.resolve_dirs(Path.home(), {**os.environ, **pins})
+        if (configured_xdg_path(os.environ, "OKSOKO_HOME") is not None
+                or tuple(map(platform.canonical_state_path, resolved)) != directories):
+            raise ValueError("Cannot reproduce macOS application roots for MCP")
+    return pins
 
 
 def _launcher(oksoko_bin: str | None) -> tuple[str, list[str]]:
@@ -301,6 +312,7 @@ def _audit_mcp(paths, profile, oksoko_bin):
                and args[:len(prefix)] == prefix
                and isinstance(env, dict) and "HOME" not in env
                and all(env.get(k) == v for k, v in pins.items())
+               and ("OKSOKO_HOME" in pins or not (env.keys() - pins.keys()).intersection(_XDG_ROOTS))
                and env.get("OKSOKO_HOME") == pins.get("OKSOKO_HOME"))
     if result["mode"] == WORKFLOWS:
         try:

@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -375,10 +376,10 @@ class PanelIntegrationTests(fixture.LocalStateCase):
             self.assertTrue(check["tools"], check)
             self.assertFalse(check["client_session_verified"])
         (self.home / ".claude.json").write_text('{"mcpServers":{"oksoko":{"command":"untrusted"}}}')
-        with patch("oksoko.panel_client_checks.subprocess.run") as run:
+        with patch("oksoko.panel_client_checks.subprocess", TimeoutExpired=subprocess.TimeoutExpired) as probe:
             check, _ = self.request("POST", BASE + "client-check", data=body)
             self.assertFalse(check["mcp"])
-            run.assert_not_called()
+            self.assertFalse(probe.run.called, "Unexpected client probe")
 
     def test_rollback_preserves_later_profile_owner_key(self):
         for name in ("claude", "codex"):

@@ -15,7 +15,7 @@ from unittest.mock import patch
 from oksoko import client_integrations as clients
 from oksoko.config import resolve_paths
 from oksoko.panel_client_checks import check_connection
-from oksoko.platform import UnsafePathError
+from oksoko.platform import MacOSPlatformAdapter, UnsafePathError
 from oksoko.state_ownership import OWNER_FILE, StateOwnershipError, preflight
 from oksoko.store import StateStore, StoreError
 
@@ -798,6 +798,49 @@ class FreshClientIntegrationTests(unittest.TestCase):
             self.assertFalse(self.key.exists())
         self.assertEqual(self.paths.db_file.exists(), workflows)
         self.assertEqual({r.classification for r in preflight(self.paths)}, {"owned"})
+
+    def test_macos_launch_roots_round_trip(self):
+        adapter = MacOSPlatformAdapter()
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", adapter))
+        names = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
+        for mask in range(8):
+            overrides = {name: str(self.home / name) for i, name in enumerate(names) if mask & (1 << i)}
+            with self.subTest(overrides=overrides), patch.dict(os.environ, overrides):
+                paths = resolve_paths()
+                entry = clients._entry(paths, clients.READONLY, None, None)
+                pins = entry["env"]
+                self.assertEqual({k: pins[k] for k in overrides}, overrides)
+                with patch.dict(os.environ, {"HOME": str(self.home), **pins}, clear=True):
+                    self.assertEqual(resolve_paths(), paths)
+                self.assertEqual(len({paths.config_dir, paths.data_dir, paths.state_dir}), 3)
+        with patch.dict(os.environ, {"OKSOKO_HOME": str(self.cwd), **overrides}):
+            self.assertEqual(clients._environment(resolve_paths()), {"OKSOKO_HOME": str(self.cwd)})
+
+    def test_macos_native_owner_and_stale_pins(self):
+        self.enterContext(patch("oksoko.platform._DEFAULT_PLATFORM", MacOSPlatformAdapter()))
+        paths = resolve_paths()
+        for name in ("OKSOKO_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            with patch.dict(os.environ, {name: str(self.cwd)}), self.assertRaises(ValueError):
+                clients._environment(paths)
+        self.config.write_text('theme = "dark"\n[mcp_servers.other]\ncommand = "other"\n')
+        options = dict(profiles=["codex"], confirm=True, owner_key_file=self.cwd / "custom.key")
+        clients.apply_integration_updates(paths, **options)
+        doc = tomllib.loads(self.config.read_text())
+        self.assertEqual(doc["theme"], "dark")
+        self.assertEqual(doc["mcp_servers"]["other"], {"command": "other"})
+        entry = doc["mcp_servers"]["oksoko"]
+        key, digest = clients.panel_workflow_owner(paths, entry)
+        self.assertEqual(key, options["owner_key_file"])
+        with patch.dict(os.environ, entry["env"]):
+            self.assertEqual(clients.panel_workflow_owner(resolve_paths(), entry), (key, digest))
+        stale = dict(entry, env={**entry["env"], "XDG_CONFIG_HOME": str(paths.config_dir.parent)})
+        with self.assertRaises(ValueError):
+            clients.panel_workflow_owner(paths, stale)
+        readonly = clients._entry(paths, clients.READONLY, None, None)
+        readonly["env"] = stale["env"]
+        self.config.write_text(clients._merge("", True, readonly))
+        profile = next(p for p in clients.discover_client_profiles(paths) if p.profile_id == "codex")
+        self.assertEqual(clients._audit_mcp(paths, profile, None)["status"], "outdated")
 
     def test_fresh_read_only(self):
         self.exercise_install(clients.READONLY)
