@@ -365,7 +365,6 @@ _FAILED_INPUT = re.compile(
     r"\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+(?:(?:was|were|is|are) )?"
     r"(?:unreadable|inaccessible|unavailable|not found|not accessible"
     r"|missing(?!\s+(?:(?:an?|the|its|one|two|three|several|some)\b|['\"`“‘])))\b"  # Not "missing a key"
-    rf"|missing (?:an?|the) (?:(?:[\w.-]+ ){{0,3}}?(?:{_INPUT_NOUN})\b|[`'\"]?{_NAMED_INPUT})"
     r"|\b(?:klasör|dizin|dosya) (?:bulunamadı|okunamadı|erişilemiyor|erişilemedi|eksik(?!\s+(?:bir|iki|üç)\b))\b"
     r"|\b(?:klasöre|dizine|dosyaya) (?:erişilemiyor|erişilemedi)\b",
     re.IGNORECASE,
@@ -397,7 +396,8 @@ _AGENT = (r"(?:\b(?:i|we)\b(?:\s+\w+(?:['’]\w+)?){0,3}?\s+|\A\W*(?:(?:unfortun
           r"|\b(?:i|we)\b[^.!?;]{1,120}?\b(?:but|so|and|yet)\s+)")
 # "the file" or its name, but not "any files that contain TODO" and not "auth.py issues"
 _FILE_OBJECT = (
-    rf"(?:(?:the|this|that|your|any such|an?|any)\s+(?:[\w.-]+\s+){{0,2}}?(?:{_INPUT_NOUN})|[`'\"“‘]?{_NAMED_INPUT})"
+    rf"(?:(?:the|this|that|your|any such)\s+(?:[\w.-]+\s+){{0,2}}?(?:{_INPUT_NOUN})|(?:an?|any)\s+(?:{_INPUT_NOUN})(?=\s+(?:named|called)\b)"
+    rf"|[`'\"“‘]?{_NAMED_INPUT})"
     r"(?=\s*(?:[.,;:!?)]|$)|\s+(?:in|at|on|under|anywhere|here|so|and|or|but|named|called)\b)"
 )
 _INPUT_INABILITY = re.compile(
@@ -409,8 +409,13 @@ _INPUT_INABILITY = re.compile(
     r"|\b(?:there is|there['’]s) nothing to (?:read|summari[sz]e|quote|review|analy[sz]e|translate)\b"
     r"|\b(?:aç|oku|ulaş|eriş|incele|özetle|listele|çevir|çıkar)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)\b"
     # "Dosyayı bulamadım", not "dosyada hata bulamadım"
-    rf"|(?:\b(?:dosyayı|klasörü|dizini|belgeyi)|\b(?:adında|adlı|isimli|böyle)\s+(?:bir\s+)?(?:dosya|klasör|dizin|belge)(?:yı|ü|i|yi)?"
+    rf"|(?:\b(?:dosyayı|klasörü|dizini|belgeyi)|\b(?:adında|adlı|isimli)\s+(?:bir\s+)?(?:dosya|klasör|dizin|belge)(?:yı|ü|i|yi)?"
     rf"|{_NAMED_INPUT}(?:['’]\w+|\s+(?:dosyasını|belgesini))?)(?:\s+(?:projede|klasörde|burada|orada))?\s+bul(?:amadım|amıyorum)\b",
+    re.IGNORECASE,
+)
+# Said about a file that the request named
+_REQUESTED_ABSENCE = re.compile(
+    rf"\bmissing (?:an?|the) (?:file )?[`'\"]?(?P<path>{_NAMED_INPUT})|\b(?P<such>böyle bir (?:dosya|klasör|belge)\w* bul(?:amadım|amıyorum))\b",
     re.IGNORECASE,
 )
 _ACCESS_VERB = re.compile(
@@ -847,7 +852,13 @@ def answer_access_problem(
         paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
         if existence_only and (absence or absent) and not inability:
             continue
-        if any(pattern.search(clause) for pattern in _DENIAL_PATTERNS) or (
+        requested = _REQUESTED_ABSENCE.search(clause) if targets or needs_input else None
+        if requested and (
+            bool(targets) if requested["such"]
+            else not targets or requested["path"].strip("`'\"’”").casefold() in targets
+        ):
+            failed = True
+        elif any(pattern.search(clause) for pattern in _DENIAL_PATTERNS) or (
             absence and not (paths and _MISSING_REQUEST.search(request))
             and not (optional and (paths <= optional if paths else _OPTIONAL_INPUT.search(clause)))
         ):

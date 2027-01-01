@@ -204,6 +204,21 @@ class ResultValidationTests(unittest.TestCase):
                     self.assertFalse(validate_work_result("Summarize this file", answer).passed)
         self.assertFalse(validate_work_result("Review the project", "I'm sorry, but I cannot help with that.").passed)
 
+    def test_something_missing_in_a_file_is_a_finding_or_a_change(self):
+        for request in ("Review upload.py", "Fix the upload handler", "Summarize this file"):
+            for report in (
+                "upload.py is missing the file type check.",
+                "The upload handler was missing a file size limit, so I added one. All 42 tests pass.",
+                "Added LICENSE. The repository was missing a license file.",
+                "I could not find any unused files.",
+            ):
+                with self.subTest(request=request, report=report):
+                    self.assertTrue(validate_work_result(request, report).passed)
+                    result = RunResult(provider="fake", ok=True, output_text=report)
+                    self.assertIsNone(_answer_problem(result, request, writing=True))
+        steps = ["Find modules that are missing a license file.", "Report them."]
+        self.assertEqual(len(parse_work_plan(json.dumps({"steps": steps}))), 2)
+
     def test_wrapped_lines_conditions_and_events_do_not_hide_a_failed_read(self):
         for report in (
             "I looked for it in the project, but the file\nwas not found.",
