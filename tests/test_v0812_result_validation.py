@@ -47,6 +47,30 @@ class ResultValidationTests(unittest.TestCase):
                 self.assertFalse(is_denial_answer(report))
                 self.assertTrue(validate_work_result("Report the findings.", report).passed)
 
+    def test_denied_access_counts_by_what_was_denied(self):
+        english = "Read olay.md and summarize the incident in two English sentences."
+        turkish = "olay.md dosyasını oku ve olayı iki cümleyle özetle."
+        for request, report in (
+            (english, "The backup started at 09:10, but at 09:12 access to the backup share was denied. "
+                      "By 09:20 the permissions had been fixed and the backup completed successfully."),
+            (english, "At 09:12 the backup failed with an access denied error. It finished at 09:20."),
+            (english, "The backup was interrupted when access to the network share was denied. It recovered later."),
+            (turkish, "09:12'de yedek paylaşımına erişim reddedildi. 09:20'de izinler düzeltildi."),
+            (turkish, "Yedekleme, paylaşıma erişim reddedildiği için durdu. İzinler düzeltilince tamamlandı."),
+            ("Review auth.py", "Access to the admin page is denied for anonymous users. The check runs early."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+        for request, report in (
+            (english, "Access to olay.md was denied."), (english, "Access to the file was denied."),
+            (english, "Access was denied."), (english, "Access to the requested resource was denied."),
+            (english, "I tried to open it, but access to the share was denied to me."),
+            (turkish, "Dosyaya erişim reddedildi."), (turkish, "Erişim reddedildi."),
+            ("Review the project", "Access to src/app.py was denied, so the review is partial."),
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result(request, report).passed)
+
     def test_asserted_missing_and_unavailable_files_are_denials(self):
         for report in ("The file is unavailable.", "The file is missing.", "Dosya eksik.",
                        "Dosya bulunamadı.", "Dosyaya erişilemiyor."):

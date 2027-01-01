@@ -264,7 +264,7 @@ _DENIAL_PATTERNS = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"^\s*(?:error:\s*)?(?:access\s+denied|permission\s+denied)\b",
+        r"^\s*(?:error:\s*)?(?:(?:access|permission)\s+denied\b|(?:access|permission)\s+(?:was|is|has\s+been)\s+denied[.!]?\s*$)",
         re.IGNORECASE,
     ),
     re.compile(
@@ -326,12 +326,23 @@ _REPORTED_ACCESS = re.compile(
     r"|(?:access|permission) (?:was |is )?denied|(?:erişim|izin) reddedildi)\b",
     re.IGNORECASE,
 )
+# Access to something other than the material of the task is what the answer reports, not a failed read.
+_OWN_MATERIAL = (r"files?|(?:sub)?folders?|(?:sub)?director(?:y|ies)|documents?|projects?|workspaces?|repo(?:sitor(?:y|ies))?|"
+                 r"sources?|code(?:base)?|materials?|contents?|tools?|checkouts?|requested|required|needed|specified|it|them|this|these")
+_OTHER_RESOURCE_DENIED = re.compile(
+    rf"\b(?<!tool )(?<!read )access to (?!(?:[^\n.;!?]|\.(?=\w)){{0,80}}?(?:\b(?:{_OWN_MATERIAL})\b|[/\\]|\w\.\w))"
+    r"[^\n.;!?,]{1,80}?\s+(?:(?:was|is|had been|has been|being)\s+)?(?:denied|blocked|refused|rejected)\b"
+    r"|\b(?!(?:dosya|klasör|dizin|proje|belge|kaynak|kod|araç|içer|depo)\w*|bu|ona|buna)\w+(?:[ae]|[ıiuü]na|[ıiuü]ne)"
+    r"\s+erişim(?:in|i)?\s+(?:reddedil\w*|engellen\w*|verilmedi\w*)",
+    re.IGNORECASE,
+)
 _EVENT_SOURCE = re.compile(
-    r"\b(?:(?:logs?|records?|incident report|audit trail) (?:shows?|records?|indicates?|reports?)"
+    r"(?:\b(?:at|by|around|saat)?\s*\d{1,2}[:.]\d{2}\b"  # An agent does not time its own refusal.
+    r"|\b(?:logs?|records?|incident report|audit trail) (?:shows?|records?|indicates?|reports?)"
     r"|according to (?:the )?(?:log|records?|report)|(?:günlüğüne|kayıtlarına?|raporuna) göre"
     r"|(?:günlük|kayıtlar?|rapor)\b.{0,100}\b(?:gösteriyor|belirtiyor)"
     r"|(?:job|service|deployment|pipeline|backup|build|(?:ci|build|deploy\w*) step|step)\b.{0,80}"
-    r"\b(?:failed|stopped|aborted)\s+(?:after|because|with))\b",
+    r"\b(?:failed|stopped|aborted)\s+(?:after|because|with)\b)",
     re.IGNORECASE,
 )
 _ACCESS_BEHAVIOR = re.compile(
@@ -711,10 +722,13 @@ def _denial_clause(clause: str) -> str:
         end = lead + condition.end()
         head = _UNAVAILABLE_INPUT.sub(" ", _ABSENT_INPUT.sub(" ", visible[:end]))
         visible = head + visible[end:]
+    first_person = re.search(r"\b(?:i|we|my|our|me|us|ben|biz|benim|bizim|bana)\b", visible, re.I)
+    if not first_person:
+        visible = _OTHER_RESOURCE_DENIED.sub(" ", visible)
     if (
         (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible))
         and not _FAILED_READ_CONTEXT.search(visible)
-        and not re.search(r"\b(?:i|we|my|our|ben|biz|benim|bizim)\b", visible, re.I)
+        and not first_person
     ):
         visible = _REPORTED_ACCESS.sub(" ", visible)
     return visible
