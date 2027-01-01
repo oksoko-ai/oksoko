@@ -92,7 +92,10 @@ def client_update_status(paths: OksokoPaths, *, refresh: bool = False) -> dict[s
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "oksoko_projects",
-        "description": "List authorized projects and directory identities. Ask the user to choose a canonical path.",
+        "description": (
+            "List authorized projects and directory identities. Ask the user to choose a canonical path. "
+            "Selecting a project does not stop local CLI agents from reading other files your account can read."
+        ),
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
@@ -132,6 +135,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
                 "prompt": {"type": "string"},
+                "read_limit": {
+                    "type": "string",
+                    "enum": ["project"],
+                    "description": "Refuse to select an agent unless reading is technically limited to the project.",
+                },
             },
             "additionalProperties": False,
         },
@@ -302,10 +310,17 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
         "list": ("List workflows belonging to the bound owner and project.", {}, []),
         "missed": ("Read undelivered results and separate attention items for this owner and project. Acknowledge only delivered terminal jobs.", {}, []),
         "ack": ("Acknowledge a terminal result after delivering it in chat.", by_id, ["job_id"]),
-        "submit": ("Queue an existing Oksoko workflow for the bound project.",
+        "submit": ("Queue an existing Oksoko workflow for the bound project. "
+                   "Read-only: local CLI agents cannot change files, but can read other files your account can read. "
+                   "Pass read_limit='project' to refuse launch unless reading is technically limited to the project.",
                    {"text": text, "request_id": text, "mode": {"type": "string", "enum": sorted(MODES)},
                     "run_at": text, "attachment": {"type": "object"},
                     "autopilot": {"type": "object"}, "model": text, "effort": text,
+                    "read_limit": {
+                        "type": "string",
+                        "enum": ["project"],
+                        "description": "Refuse to start unless reading is technically limited to the project.",
+                    },
                     "candidate_count": {
                         "type": "integer", "minimum": MIN_TOURNAMENT_CANDIDATES,
                         "maximum": MAX_TOURNAMENT_CANDIDATES,
@@ -643,7 +658,10 @@ class OksokoMCPServer:
                 "workspace_type": project.workspace_type.value, "allowed_providers": project.allowed_providers,
                 "identity_status": identity,
             })
-        return {"projects": rows}
+        return {
+            "projects": rows,
+            "access_scope": self.engine.describe_launch_access(PermissionScope.READ_ONLY),
+        }
 
     def _requested_scope(self, args: dict[str, Any]) -> PermissionScope:
         scope = PermissionScope(str(args.get("permission_scope", PermissionScope.READ_ONLY.value)))
@@ -870,6 +888,7 @@ class OksokoMCPServer:
                         for provider in self.engine.store.active_shared_read_providers(project.project_id))
             ):
                 status["lease"] = None
+            status["access_scope"] = self.engine.describe_launch_access(PermissionScope.READ_ONLY)
             return status
 
         if name == "oksoko_quota":
@@ -902,7 +921,7 @@ class OksokoMCPServer:
                 project, mode=Mode(args.get("mode", Mode.SOLO.value)),
                 scope=PermissionScope(args.get("scope", PermissionScope.READ_ONLY.value)),
                 routing_policy=args.get("policy"), model=args.get("model"), effort=args.get("effort"),
-                prompt=args.get("prompt", ""),
+                prompt=args.get("prompt", ""), read_limit=args.get("read_limit"),
             )
 
         if name == EXTERNAL_WORKER_PREFLIGHT:

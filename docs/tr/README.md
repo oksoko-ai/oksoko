@@ -119,7 +119,7 @@ Katılımı, kapsamı ve karar durumunu ayrı kontrol edin. Komut tamamlansa da 
 
 ## Erişim, gizlilik ve ücretler
 
-Oksoko yerel çalışır ve görev durumunu SQLite’ta tutar. Verdiğiniz erişim kapsamında istemler, proje dosyaları, incelemeler ve kontrol noktası bağlamı sağlayıcıya gidebilir. Sırları çalışma alanı dışında tutun. Proje erişimini sınırlayın ve yerel günlükleri koruyun. Yalıtılmış yazma teslimatlarını ve içerik özetini uygulamaya onay vermeden önce inceleyin. [Güvenlik kılavuzuna](docs/SECURITY.md) bakın.
+Oksoko yerel çalışır ve görev durumunu SQLite’ta tutar. Verdiğiniz erişim kapsamında istemler, proje dosyaları, incelemeler ve kontrol noktası bağlamı sağlayıcıya gidebilir. Salt okunur kip ajanın neyi değiştirebileceğini sınırlar, yerel bir CLI ajanının neyi okuyabileceğini sınırlamaz: ajan hesabınızın okuyabildiği diğer dosyaları yine okuyabilir. Okuma teknik olarak projeyle sınırlanmadıkça başlatmayı reddetmek için `oksoko run` veya `oksoko work submit` komutunda `--read-limit project` (MCP’de `read_limit: "project"`) kullanın. Sırları çalışma alanı dışında tutun. Proje erişimini sınırlayın ve yerel günlükleri koruyun. Yalıtılmış yazma teslimatlarını ve içerik özetini uygulamaya onay vermeden önce inceleyin. [Güvenlik kılavuzuna](docs/SECURITY.md) ve [Bilinen sınırlamalara](KNOWN_LIMITATIONS.md) bakın.
 
 Gerçek işler sağlayıcıların CLI oturumlarını kullanır. Oksoko uygunluk doğrulanamazsa çalıştırmayı engeller (fail-closed) ve ücretli API’ye geçişe izin vermez. Kullanımı onaylamadan önce abonelik koşullarını, aşım ayarlarını ve varsa kredi politikasını kontrol edin. Sağlayıcının sınırları ve ücretleri geçerlidir.
 

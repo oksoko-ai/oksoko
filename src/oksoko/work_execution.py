@@ -24,15 +24,15 @@ from oksoko.client_evidence import attempt_model_comparison, client_action_detai
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.conversation import _private_directory
-from oksoko.core import OksokoEngine, QuotaAdmissionDenied, RunOutcome, SubtaskSpec, storage_meter
+from oksoko.core import OksokoEngine, PolicyViolationError, QuotaAdmissionDenied, RunOutcome, SubtaskSpec, storage_meter
 from oksoko.git_utils import (
     GitError, GitExecutableMissing, _directory_identity, _rmtree_readonly, _run_git,
     is_real_directory,
 )
 from oksoko.outcomes import SingleAnswer, WorkflowHistory, outcome_category, request_action, single_answer
 from oksoko.models import (
-    ErrorKind, Mode, PermissionScope, QuotaSnapshot, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
-    normalize_subtask_dependencies, parse_iso, team_dependencies, team_recipe, team_worker_key,
+    ErrorKind, Mode, PermissionScope, QuotaSnapshot, ReadLimit, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
+    normalize_read_limit, normalize_subtask_dependencies, parse_iso, team_dependencies, team_recipe, team_worker_key,
 )
 from oksoko.panel_i18n import get_catalog, translate
 from oksoko.platform import UnsafePathError, get_platform
@@ -664,6 +664,7 @@ class WorkExecution:
         self.job = job
         self.job_id = job["id"]
         self.mode = job["mode"]
+        self.read_limit = normalize_read_limit(job.get("read_limit"))
         self.candidate_count = job.get("candidate_count") or DEFAULT_TOURNAMENT_CANDIDATES
         raw_autopilot = job.get("autopilot_config")
         self.autopilot_config = normalize_autopilot_config(
@@ -1018,6 +1019,7 @@ class WorkExecution:
                         subtasks=workers, timeout_seconds=self.timeout, idempotency_key=key,
                         expected_project_id=project.project_id,
                         allow_paid_api_fallback=False, conversation_work=True,
+                        read_limit=self.read_limit,
                         _director_choices=choices.get("director"), _worker_choices=choices.get("worker"),
                         **self.preferences,
                         director_performance=director_rank, worker_performance=worker_rank, input_image=image,
@@ -1352,6 +1354,7 @@ class WorkExecution:
             SubtaskSpec(
                 self._prompt(step.instruction), provider=peer, permission_scope=PermissionScope.CHAT_ONLY,
                 effort=self.preferences.get("effort"),
+                read_limit=self.read_limit,
                 acceptance_criteria="Return grounded written findings for this subtask. Stay within the given scope.",
                 timeout_seconds=self.timeout,
                 subtask_id=step.subtask_id,
@@ -1707,6 +1710,13 @@ class WorkExecution:
             raise WorkFailed(translate("tr", "error.agy_shared"))
         if not self.allowed:
             raise WorkFailed("Bu iş için kullanılabilir bir ajan ayarlanmalı.")
+        if self.read_limit == ReadLimit.PROJECT:
+            try:
+                self.engine._require_read_limit(
+                    self.read_limit, PermissionScope.READ_ONLY, allowed_providers=self.allowed,
+                )
+            except PolicyViolationError as exc:
+                raise WorkFailed(str(exc), status="blocked") from None
         if self.folder:
             self.service.folders.check(self.folder)
             # Recovery may finish from saved answers alone, without opening another stage.

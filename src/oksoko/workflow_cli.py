@@ -19,7 +19,7 @@ from oksoko.adapters.codex import CodexAdapter
 from oksoko.arena_benchmark import BenchmarkTask, run_arena_benchmark
 from oksoko.core import OksokoEngine, PolicyViolationError, SubtaskSpec
 from oksoko.fleets import FleetMember, parse_fleet_members
-from oksoko.models import Mode, PermissionScope, TaskStatus, validate_task_timeout
+from oksoko.models import Mode, PermissionScope, TaskStatus, normalize_read_limit, validate_task_timeout
 from oksoko.modes_advanced import AgentRequest, AgentResponse, WorkflowError
 from oksoko.runner import MAX_RECORD_BYTES
 from oksoko.verification import is_denial_answer, is_empty_answer, is_truncated_answer
@@ -55,6 +55,8 @@ def add_parsers(commands, *, json_errors: bool) -> None:
     warm.add_argument("--idle-ttl", type=float, default=60, metavar="SECONDS", help="Maximum idle time between turns")
     for parser in (arena, warm):
         parser.add_argument("--scope", choices=("chat_only", "read_only"), default="chat_only")
+        parser.add_argument("--read-limit", choices=("project",), default=None,
+                            help="Refuse to start unless reading is technically limited to the project")
         parser.add_argument("--timeout", type=int, default=120, help="Per-request timeout in seconds")
         parser.add_argument("--confirm", action="store_true", help="Authorize these requests and their quota use")
     spend = commands.add_parser("spend", help="Run offline metering simulations only")
@@ -78,6 +80,7 @@ def _managed_requests(engine, project, directory, args, members):
     """Use the same pinned, one-attempt worker admission as a council clarification."""
     root = Path(project.canonical_path)
     scope = PermissionScope(args.scope)
+    read_limit = normalize_read_limit(getattr(args, "read_limit", None))
     registrations = {}
     selections = set()
     for member in members:
@@ -86,6 +89,7 @@ def _managed_requests(engine, project, directory, args, members):
         if (name not in project.allowed_providers or adapter is None or not engine.registry.is_enabled(name)
                 or engine.registry.managed_execution_block(name)):
             raise PolicyViolationError("Each option must be an enabled, allowed managed profile")
+        engine._require_read_limit(read_limit, scope, provider=name)
         model = engine._resolve_attempt_model(name, member.model) or adapter.default_model
         selection = (name, model, member.effort)
         if selection in selections:
@@ -110,7 +114,10 @@ def _managed_requests(engine, project, directory, args, members):
         return engine.delegate_subtask(
             project_path=root, parent_session_id=session.session_id, parent_fencing_token=session.fencing_token,
             parent_task_id=None,
-            spec=SubtaskSpec(prompt, provider=member.profile, permission_scope=scope, timeout_seconds=args.timeout),
+            spec=SubtaskSpec(
+                prompt, provider=member.profile, permission_scope=scope, timeout_seconds=args.timeout,
+                read_limit=read_limit,
+            ),
             _council_stage=True, _council_attempt_limit=1, _council_selection=member,
             _council_registration=registrations[member.profile], _council_guard=guard, _warm_turn=warm_turn,
         )
@@ -180,6 +187,7 @@ def _arena(engine, project, directory, args):
         entry["usage_tokens"] = usage.get(report.provider_by_label[entry["label"]])
     complete = all(entry["status"] == "evaluated" for entry in outcomes)
     data["status"] = "completed" if complete else "incomplete"
+    data["access_scope"] = engine.describe_launch_access(PermissionScope(args.scope))
     return data, 0 if complete else 1
 
 
@@ -236,7 +244,11 @@ def _warm(engine, project, directory, args):
                     previous = receipt.receipt_id
         except WarmCodexError as exc:
             raise PolicyViolationError(str(exc)) from None
-    return {"status": "completed", "turns": turns}, 0
+    return {
+        "status": "completed",
+        "turns": turns,
+        "access_scope": engine.describe_launch_access(PermissionScope(args.scope), provider=args.profile),
+    }, 0
 
 
 def command(engine: OksokoEngine, path: Path, args: argparse.Namespace) -> tuple[dict[str, Any], int]:

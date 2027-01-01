@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 import weakref
 import threading
@@ -108,6 +109,7 @@ from oksoko.models import (
     QuotaModelType,
     QuotaSnapshot,
     QuotaWindow,
+    ReadLimit,
     ReplayBlockReason,
     Role,
     RoutingDecision,
@@ -117,6 +119,7 @@ from oksoko.models import (
     TaskRecord,
     TaskStatus,
     WorkspaceType,
+    normalize_read_limit,
     normalize_subtask_dependencies,
     parse_iso,
     team_dependencies,
@@ -387,6 +390,132 @@ _PROMPT_REVIEW = (
 # Opaque sentinel for a profile whose registration cannot be bound (missing alias or adapter).
 REGISTRATION_UNKNOWN = "UNKNOWN"
 _REGISTRATION_CHANGED = "The original council account registration is missing or has changed; owner review required."
+READONLY_ACCESS_SUMMARY = (
+    "Read-only: this agent cannot change files, but it can read other files your account can read."
+)
+_READ_LIMIT_REFUSAL = (
+    "Refused before launch: --read-limit project cannot be enforced because local CLI agents can read "
+    "other files your account can read (even with os_readonly_sandbox, which binds the filesystem read-only). "
+    "Run Oksoko under an OS account that cannot read the other files, or send the request without --read-limit project."
+)
+
+
+def _is_api_only_adapter(adapter: BaseAdapter | None) -> bool:
+    if adapter is None:
+        return False
+    from oksoko.adapters._verified_api import VerifiedAPIAdapter
+    from oksoko.adapters.openai_compat import OpenAICompatLocalAdapter
+    from oksoko.adapters.openrouter import OpenRouterAdapter
+
+    return isinstance(adapter, (VerifiedAPIAdapter, OpenRouterAdapter, OpenAICompatLocalAdapter))
+
+
+def describe_launch_access(
+    permission_scope: PermissionScope | str,
+    *,
+    adapter: BaseAdapter | None = None,
+    provider: str | None = None,
+    capabilities: AdapterCapabilities | None = None,
+    platform_name: str | None = None,
+    os_readonly_sandbox: bool = False,
+    isolated_copy: bool | None = None,
+) -> dict[str, Any]:
+    """Describe effective read and write access of a launch from real runtime facts.
+
+    Only limits that Oksoko applies itself count as verified. A provider's own sandbox or client check does not.
+    """
+    scope = PermissionScope(permission_scope)
+    plat = platform_name or sys.platform
+    provider_name = provider or (getattr(adapter, "name", None) if adapter is not None else None)
+    caps = capabilities
+    if caps is None and adapter is not None:
+        caps = adapter.capabilities()
+        if isinstance(adapter, AgyAdapter) and not os_readonly_sandbox:
+            caps = replace(caps, readonly_sandbox=CapabilitySupport.UNSUPPORTED)
+    readonly_cap = caps.readonly_sandbox if caps is not None else CapabilitySupport.PARTIAL
+
+    if _is_api_only_adapter(adapter):
+        return {
+            "permission_scope": scope.value,
+            "provider": provider_name,
+            "platform": plat,
+            "os_readonly_sandbox": bool(os_readonly_sandbox),
+            "readonly_sandbox_capability": readonly_cap.value,
+            "write": "none",
+            "write_enforced_by": "none",
+            "write_verification": "verified",
+            "read": "sent_by_oksoko",
+            "read_enforced": True,
+            "read_verification": "verified",
+            "summary": "API provider without file tools: it cannot change files and only receives what Oksoko sends.",
+        }
+
+    # No current local CLI combination limits reading to the project directory:
+    # Linux Bubblewrap os_readonly_sandbox binds the whole filesystem read-only.
+    read_scope = "account"
+    read_enforced = False
+    read_verification = "not verified"
+
+    if scope == PermissionScope.WORKSPACE_WRITE:
+        write_scope = "isolated_copy" if isolated_copy is not False else "project_directory"
+        if isinstance(adapter, CodexAdapter):
+            write_enforced_by = "provider_sandbox"
+            write_verification = "not verified"
+        else:
+            write_enforced_by = "none"
+            write_verification = "not verified"
+        if write_scope == "isolated_copy":
+            summary = (
+                "Write (isolated copy): changes stay in an isolated copy for review, "
+                "but this agent can read other files your account can read."
+            )
+        else:
+            summary = (
+                "Write (project directory): this agent can change files in the project "
+                "and can read other files your account can read."
+            )
+    else:
+        write_scope = "none"
+        if os_readonly_sandbox and plat == "linux":
+            write_enforced_by = "os_sandbox"
+            write_verification = "verified"
+        elif os_readonly_sandbox and plat != "linux":
+            write_enforced_by = "none"
+            write_verification = "not verified"
+        elif isinstance(adapter, AgyAdapter) or readonly_cap == CapabilitySupport.UNSUPPORTED:
+            write_enforced_by = "none"
+            write_verification = "not verified"
+        elif isinstance(adapter, CodexAdapter):
+            write_enforced_by = "provider_sandbox"
+            write_verification = "not verified"
+        elif isinstance(adapter, ClaudeAdapter):
+            write_enforced_by = "provider_client"
+            write_verification = "not verified"
+        elif readonly_cap == CapabilitySupport.SUPPORTED:
+            from oksoko.adapters.kimi import KimiCodeAdapter
+            write_enforced_by = (
+                "os_sandbox" if isinstance(adapter, KimiCodeAdapter) and plat == "linux" else "provider_sandbox"
+            )
+            write_verification = "not verified"
+        else:
+            write_enforced_by = "provider_client"
+            write_verification = "not verified"
+        summary = READONLY_ACCESS_SUMMARY
+
+    return {
+        "permission_scope": scope.value,
+        "provider": provider_name,
+        "platform": plat,
+        "os_readonly_sandbox": bool(os_readonly_sandbox),
+        "readonly_sandbox_capability": readonly_cap.value,
+        "write": write_scope,
+        "write_enforced_by": write_enforced_by,
+        "write_verification": write_verification,
+        "read": read_scope,
+        "read_enforced": read_enforced,
+        "read_verification": read_verification,
+        "summary": summary,
+    }
 
 
 
@@ -408,12 +537,14 @@ class SubtaskSpec:
     effort: str | None = None
     default_effort: bool = False
     model: str | None = None
+    read_limit: ReadLimit | None = None
 
     def __post_init__(self) -> None:
         if type(self.default_effort) is not bool or (self.default_effort and self.effort is not None):
             raise ValueError("Invalid worker default effort selection")
         validate_option_operand(self.model, "model")
         validate_option_operand(self.effort, "effort")
+        object.__setattr__(self, "read_limit", normalize_read_limit(self.read_limit))
         object.__setattr__(self, "depends_on", normalize_subtask_dependencies(self.depends_on))
 
     def to_dict(self) -> dict[str, Any]:
@@ -432,6 +563,7 @@ class SubtaskSpec:
             **({"model": self.model} if self.model is not None else {}),
             **({"default_effort": True} if self.default_effort else {}),
             **({"effort": self.effort} if self.effort is not None else {}),
+            **({"read_limit": self.read_limit.value} if self.read_limit is not None else {}),
         }
 
     @classmethod
@@ -449,6 +581,7 @@ class SubtaskSpec:
             depends_on=data.get("depends_on", ()),
             subtask_id=data.get("subtask_id"),
             model=data.get("model"), effort=data.get("effort"), default_effort=data.get("default_effort", False),
+            read_limit=normalize_read_limit(data.get("read_limit")),
         )
 
 
@@ -474,6 +607,7 @@ class RunOutcome:
     usage_tokens: int | None = None
     duration_seconds: float | None = None
     kept_checkout: str | None = None
+    access_scope: dict[str, Any] | None = None
 
 
 _CHECKOUT_SIZE_LIMIT = 200_000
@@ -2848,6 +2982,59 @@ class OksokoEngine:
             return replace(caps, readonly_sandbox=CapabilitySupport.UNSUPPORTED)
         return caps
 
+    def describe_launch_access(
+        self,
+        permission_scope: PermissionScope | str,
+        *,
+        provider: str | None = None,
+        isolated_copy: bool | None = None,
+    ) -> dict[str, Any]:
+        adapter = self.registry.get(provider) if provider else None
+        caps = self._effective_capabilities(provider) if provider and adapter is not None else None
+        return describe_launch_access(
+            permission_scope,
+            adapter=adapter,
+            provider=provider,
+            capabilities=caps,
+            os_readonly_sandbox=self.config.os_readonly_sandbox,
+            isolated_copy=isolated_copy,
+        )
+
+    def describe_task_access(self, task: TaskRecord) -> dict[str, Any]:
+        isolated = bool(task.worktree_path) or task.role == Role.WORKER or task.mode == Mode.TEAM
+        return self.describe_launch_access(
+            task.permission_scope,
+            provider=task.assigned_provider or task.director_provider,
+            isolated_copy=isolated if task.permission_scope == PermissionScope.WORKSPACE_WRITE else None,
+        )
+
+    def _provider_enforces_read_limit(self, provider: str, scope: PermissionScope) -> bool:
+        return bool(self.describe_launch_access(scope, provider=provider)["read_enforced"])
+
+    def _require_read_limit(
+        self,
+        read_limit: ReadLimit | None,
+        scope: PermissionScope,
+        *,
+        provider: str | None = None,
+        allowed_providers: Sequence[str] = (),
+    ) -> None:
+        if read_limit != ReadLimit.PROJECT:
+            return
+        if provider is not None:
+            if not self._provider_enforces_read_limit(provider, scope):
+                raise PolicyViolationError(_READ_LIMIT_REFUSAL)
+            return
+        candidates = [
+            name for name in allowed_providers
+            if self.registry.is_enabled(name)
+            and not self.registry.managed_execution_block(name)
+            and not self.registry.requires_explicit_selection(name)
+            and self._provider_enforces_read_limit(name, scope)
+        ]
+        if not candidates:
+            raise PolicyViolationError(_READ_LIMIT_REFUSAL)
+
     def _capabilities_map(self) -> dict[str, AdapterCapabilities]:
         return {n: self._effective_capabilities(n) for n in self.registry.names()}
 
@@ -3164,20 +3351,22 @@ class OksokoEngine:
     def explain_route(
         self, project_path: Path, *, mode: Mode = Mode.SOLO, scope: PermissionScope = PermissionScope.READ_ONLY,
         routing_policy: RoutingPolicy | str | None = None, model: str | None = None, effort: str | None = None,
-        prompt: str = "", probe: bool = False,
+        prompt: str = "", probe: bool = False, read_limit: ReadLimit | str | None = None,
     ) -> dict[str, Any]:
         """Explain admission using registered adapters and cached (or opt-in probed) evidence."""
         return self._explain_project_route(
             self.require_project(project_path), mode=mode, scope=scope, routing_policy=routing_policy,
-            model=model, effort=effort, prompt=prompt, probe=probe,
+            model=model, effort=effort, prompt=prompt, probe=probe, read_limit=read_limit,
         )
 
     def _explain_project_route(
         self, project: ProjectRecord, *, mode: Mode, scope: PermissionScope,
         routing_policy: RoutingPolicy | str | None, model: str | None, effort: str | None, prompt: str,
         handover: bool = False, target_provider: str | None = None, probe: bool = False,
+        read_limit: ReadLimit | str | None = None,
     ) -> dict[str, Any]:
         self.refresh_config()
+        resolved_read_limit = normalize_read_limit(read_limit)
         root = Path(project.canonical_path)
         mode, prompt = parse_mode_prefix(prompt, explicit_mode=Mode(mode))
         scope = self._session_scope(mode, PermissionScope(scope))
@@ -3221,6 +3410,10 @@ class OksokoEngine:
                 name: ("unsafe_prompt", "Antigravity read-only prompts cannot begin with a slash command")
                 for name in self.registry.native_agy_names()
             })
+        if resolved_read_limit == ReadLimit.PROJECT:
+            for name in project.allowed_providers:
+                if not self._provider_enforces_read_limit(name, director_scope):
+                    exclusions[name] = ("read_limit_unenforceable", _READ_LIMIT_REFUSAL)
         policy = RoutingPolicy(routing_policy if routing_policy is not None else project.routing_policy)
         source = None
         excluded_pools = set()
@@ -3309,9 +3502,16 @@ class OksokoEngine:
                 "Billing evidence was not probed in this offline dry-run. "
                 "Re-run with --probe to verify live billing and preview routing."
             )
+        access_scope = self.describe_launch_access(
+            director_scope,
+            provider=decision.selected_provider,
+            isolated_copy=(mode == Mode.TEAM) if director_scope == PermissionScope.WORKSPACE_WRITE else None,
+        )
         report = {
             "dry_run": True, "probed": bool(probe),
             "project_id": project.project_id, "mode": mode.value, "effective_scope": director_scope.value,
+            **({"read_limit": resolved_read_limit.value} if resolved_read_limit is not None else {}),
+            "access_scope": access_scope,
             "selected_provider": decision.selected_provider, "effective_policy": decision.policy.value,
             "reason": reason, "confidence": decision.confidence,
             "estimated_comparison": decision.estimated_comparison,
@@ -3733,6 +3933,7 @@ class OksokoEngine:
         effort: str | None = None,
         unsandboxed_read: bool = False,
         agy_readonly: bool = False,
+        read_limit: ReadLimit | None = None,
         expected_registration: str | None = None,
         launch_guard: Callable[[], str | None] | None = None,
     ) -> None:
@@ -3767,6 +3968,10 @@ class OksokoEngine:
                     raise WorkerUnavailable(_AGY_READONLY)
                 if unsandboxed_read and config.os_readonly_sandbox:
                     raise WorkerUnavailable(translate("en", "error.admission_sandbox_changed"))
+                if read_limit == ReadLimit.PROJECT and not self._provider_enforces_read_limit(
+                    provider, PermissionScope.WORKSPACE_WRITE if write_project is not None else PermissionScope.READ_ONLY
+                ):
+                    raise WorkerUnavailable(_READ_LIMIT_REFUSAL)
                 self._require_billing(provider)
                 if write_project is not None:
                     self._require_separate_checkout(write_project)
@@ -4376,12 +4581,17 @@ class OksokoEngine:
             # The pool owns the app-server group. Each attempt grants one in-process
             # RPC submission, never ownership of the shared process.
             in_process = warm_turn is not None or (role == Role.WORKER and self.registry.is_in_process_openai(provider))
+            att_task_id = self.store.get_attempt_task_id(attempt_id)
+            att_read_limit = None
+            if att_task_id is not None:
+                att_task = self.store.get_task(att_task_id, project_id=project.project_id)
+                if att_task is not None:
+                    att_read_limit = normalize_read_limit((att_task.execution_spec or {}).get("read_limit"))
             spool_cfg = None
             if not in_process and isinstance(runner, ProcessRunner):
                 from oksoko.attempt_spool import prepare_attempt_spool
 
                 cur_lease = self.store.get_lease(project.project_id)
-                att_task_id = self.store.get_attempt_task_id(attempt_id)
                 if att_task_id is not None:
                     spool_cfg = prepare_attempt_spool(
                         self.store.db_path.parent,
@@ -4395,6 +4605,7 @@ class OksokoEngine:
                 write_project=write_project, in_process=in_process,
                 unsandboxed_read=read_only and not config.os_readonly_sandbox,
                 agy_readonly=read_only and self.registry.is_native_agy(provider),
+                read_limit=att_read_limit,
                 adapter=adapter, expected_registration=expected_registration,
                 launch_guard=guard,
             )
@@ -5243,7 +5454,8 @@ class OksokoEngine:
                           kept_checkout=existing_checkout(task.worktree_path), worker_results=workers,
                           failovers=self._checkout_failovers(task),
                           final_output=final or task.result_summary or "", final_message=final, checkpoint_id=checkpoint_id,
-                          needs_human_action=task.error_message if task.status == TaskStatus.NEEDS_REVIEW else None)
+                          needs_human_action=task.error_message if task.status == TaskStatus.NEEDS_REVIEW else None,
+                          access_scope=self.describe_task_access(task))
 
     def _wait_for_worker_capacity(self, reserve: Callable[[], Any]) -> Any:
         # The reservation checks cancellation and fencing in the same transaction.
@@ -5434,11 +5646,17 @@ class OksokoEngine:
             if (parent.execution_spec or {}).get("allow_paid_api_fallback"):
                 raise PolicyViolationError("Paid API fallback is not supported in Oksoko v0.1")
             allow_no_changes = (parent.execution_spec or {}).get("allow_no_changes") is True
-            spec = replace(spec, has_external_side_effects=(
-                spec.has_external_side_effects or parent.has_external_side_effects
-            ))
+            parent_read_limit = normalize_read_limit((parent.execution_spec or {}).get("read_limit"))
+            effective_read_limit = spec.read_limit or parent_read_limit
+            spec = replace(
+                spec,
+                has_external_side_effects=(spec.has_external_side_effects or parent.has_external_side_effects),
+                read_limit=effective_read_limit,
+            )
 
         worker_execution_spec = {"requested_provider": spec.provider}
+        if spec.read_limit is not None:
+            worker_execution_spec["read_limit"] = spec.read_limit.value
         if spec.effort is not None:
             worker_execution_spec["effort"] = spec.effort
         if _council_base_commit is not None:
@@ -5533,6 +5751,12 @@ class OksokoEngine:
         agy_slash_prompt = (bool(self.registry.native_agy_names())
                             and spec.permission_scope != PermissionScope.WORKSPACE_WRITE
                             and spec.description.lstrip().startswith("/"))
+        self._require_read_limit(
+            spec.read_limit,
+            spec.permission_scope,
+            provider=spec.provider,
+            allowed_providers=project.allowed_providers,
+        )
         if self.registry.is_native_agy(spec.provider) and agy_slash_prompt:
             raise WorkerUnavailable("Antigravity read-only prompts cannot begin with a slash command")
         pinned = external_job_id is not None or _patch_candidate is not None or _council_stage
@@ -6748,14 +6972,18 @@ class OksokoEngine:
             raise PolicyViolationError("Stored working directory requires manual review")
         model = spec.get("model")
         effort = spec.get("effort")
+        read_limit = normalize_read_limit(spec.get("read_limit"))
         validate_option_operand(model, "model")
         validate_option_operand(effort, "effort")
+        resolved_read_limit = normalize_read_limit(read_limit)
         referenced = {dep for deps in team_dependencies(recipe).values() for dep in deps}
         subtasks = []
         for index, item in enumerate(recipe):
             sub = SubtaskSpec.from_dict(item)
             local_id = sub.subtask_id or (sub.idempotency_key if index in referenced else None)
-            subtasks.append(replace(sub, idempotency_key=None, subtask_id=local_id))
+            subtasks.append(replace(
+                sub, idempotency_key=None, subtask_id=local_id, read_limit=sub.read_limit or read_limit,
+            ))
         if any(not scope_allows(source.permission_scope, sub.permission_scope) for sub in subtasks):
             raise PolicyViolationError("Worker permission scope exceeds its parent task's scope")
         if source.permission_scope == PermissionScope.WORKSPACE_WRITE:
@@ -6792,6 +7020,7 @@ class OksokoEngine:
                 working_subdir=subdir,
                 model=model,
                 effort=effort,
+                read_limit=read_limit,
                 allow_no_changes=spec.get("allow_no_changes") is True,
                 _rerun_source=source,
                 _rerun_checkpoint=checkpoint,
@@ -6884,6 +7113,7 @@ class OksokoEngine:
         working_subdir: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        read_limit: ReadLimit | str | None = None,
         conversation_work: bool = False,
         _director_choices: dict[str, CandidateEvidence] | None = None,
         _worker_choices: dict[str, CandidateEvidence] | None = None,
@@ -6914,6 +7144,7 @@ class OksokoEngine:
         )
         validate_option_operand(model, "model")
         validate_option_operand(effort, "effort")
+        resolved_read_limit = normalize_read_limit(read_limit)
         project_root = Path(project.canonical_path)
         if not project.allowed_providers:
             raise PolicyViolationError("Project has no allowed_providers configured")
@@ -6985,7 +7216,11 @@ class OksokoEngine:
             self._require_separate_checkout(target_cwd)
 
         subtasks = [
-            replace(sub, has_external_side_effects=sub.has_external_side_effects or has_external_side_effects)
+            replace(
+                sub,
+                has_external_side_effects=sub.has_external_side_effects or has_external_side_effects,
+                read_limit=sub.read_limit or resolved_read_limit,
+            )
             for sub in (subtasks or [])
         ]
         plan = [sub.to_dict() for sub in subtasks]
@@ -7014,6 +7249,7 @@ class OksokoEngine:
             "working_dir": str(target_cwd),
             "model": model,
             "effort": effort,
+            **({"read_limit": resolved_read_limit.value} if resolved_read_limit is not None else {}),
             "idempotent": idempotent,
             "has_external_side_effects": has_external_side_effects,
             "allow_paid_api_fallback": effective_paid_fallback,
@@ -7087,6 +7323,7 @@ class OksokoEngine:
                     ("first_account_binding", original.get("first_account_binding") != requested.get("first_account_binding")),
                     ("subtasks", original.get("subtasks", []) != requested["subtasks"]),
                     ("model", original.get("model") != requested["model"]),
+                    ("read_limit", original.get("read_limit") != requested.get("read_limit")),
                     ("working_subdir", original.get("working_subdir") != requested["working_subdir"]),
                     ("allow_no_changes", original.get("allow_no_changes", False) != allow_no_changes),
                     ("allow_paid_api_fallback", original.get("allow_paid_api_fallback", False) != effective_paid_fallback),
@@ -7113,6 +7350,19 @@ class OksokoEngine:
                             raise PolicyViolationError("The re-run checkpoint is unavailable")
 
         director_scope = self._director_scope(resolved_mode, permission_scope)
+        self._require_read_limit(
+            resolved_read_limit,
+            director_scope,
+            provider=director_provider,
+            allowed_providers=project.allowed_providers,
+        )
+        for sub in subtasks:
+            self._require_read_limit(
+                sub.read_limit,
+                sub.permission_scope,
+                provider=sub.provider,
+                allowed_providers=project.allowed_providers,
+            )
         targets = self._probe_targets(project.allowed_providers, director_scope)
         if project.routing_policy == RoutingPolicy.SMART_ROUTING and _director_choices is None:
             _director_choices = self.smart_choices(
@@ -7393,6 +7643,7 @@ class OksokoEngine:
                         if next_retry
                         else f"Blocked ({queue_status.value}): {routing_decision.reason}"
                     ),
+                    access_scope=self.describe_task_access(task_rec),
                 )
             chosen = routing_decision.selected_provider
 
@@ -7642,6 +7893,7 @@ class OksokoEngine:
                         checkpoint_id=cp.checkpoint_id,
                         routing_decision=routing_decision,
                         needs_human_action=reason_msg,
+                        access_scope=self.describe_task_access(task_rec),
                     )
 
             if not self.store.completion_verified(task_rec.task_id, before_dispatch=True):
@@ -7655,6 +7907,7 @@ class OksokoEngine:
                 return RunOutcome(
                     task=task_rec, session=current_session, director_provider=current_provider,
                     final_output="", worker_results=worker_results, needs_human_action=reason,
+                    access_scope=self.describe_task_access(task_rec),
                 )
 
             # --- Director Execution Loop with Automatic Quota Failover ---
@@ -7978,6 +8231,7 @@ class OksokoEngine:
                         routing_decision=routing_decision,
                         needs_human_action="Task canceled.",
                         kept_checkout=existing_checkout(task_rec.worktree_path),
+                        access_scope=self.describe_task_access(task_rec),
                     )
 
                 if not internal and not res.ok and res.error_kind != ErrorKind.NONE:
@@ -8061,6 +8315,7 @@ class OksokoEngine:
                         final_message=redact_secrets(final) if isinstance(final, str) and final else None,
                         usage_tokens=res.raw_metadata.get("usage_tokens"),
                         duration_seconds=res.duration_seconds,
+                        access_scope=self.describe_task_access(task_rec),
                     )
 
                 kept = None
@@ -8120,6 +8375,7 @@ class OksokoEngine:
                             kept_checkout=kept,
                             checkpoint_id=cp.checkpoint_id,
                             needs_human_action="Ambiguous side effects: manual review required before retry.",
+                            access_scope=self.describe_task_access(task_rec),
                         )
 
                     # Each dispatch owns a separate director session. Capture its progress before saving
@@ -8279,6 +8535,7 @@ class OksokoEngine:
                             checkpoint_id=cp.checkpoint_id,
                             routing_decision=routing_decision,
                             needs_human_action=failover_hint or f"Task paused_quota. Next retry at {next_retry}.",
+                            access_scope=self.describe_task_access(task_rec),
                         )
 
                 if (res.error_kind == ErrorKind.AUTH_REQUIRED and not denied_before_launch
@@ -8355,6 +8612,7 @@ class OksokoEngine:
                     routing_decision=routing_decision,
                     needs_human_action=redact_secrets(reason or res.error_kind.value),
                     kept_checkout=existing_checkout(director_worktree.worktree_path) if director_worktree else kept,
+                    access_scope=self.describe_task_access(task_rec),
                 )
         except ExecutionHeartbeatLost as exc:
             try:
@@ -8387,6 +8645,7 @@ class OksokoEngine:
                 final_output="", worker_results=worker_results, failovers=failovers,
                 routing_decision=routing_decision, needs_human_action=task_rec.error_message if review else "Task canceled.",
                 kept_checkout=existing_checkout(task_rec.worktree_path),
+                access_scope=self.describe_task_access(task_rec),
             )
         except BaseException:
             self._release_after_failure(current_session.session_id)
@@ -8674,11 +8933,25 @@ class OksokoEngine:
             try:
                 validate_option_operand(spec.get("model"), "model")
                 validate_option_operand(spec.get("effort"), "effort")
+                stored_read_limit = normalize_read_limit(spec.get("read_limit"))
                 scope = self._session_scope(task.mode, task.permission_scope)
                 if scope != task.permission_scope:
                     raise PolicyViolationError("Stored execution recipe exceeds the task permission scope")
                 self._require_subtask_scopes(task.mode, scope, restored_subtasks or [])
-            except (PolicyViolationError, SecurityError) as exc:
+                self._require_read_limit(
+                    stored_read_limit,
+                    self._director_scope(task.mode, scope),
+                    provider=preferred_provider,
+                    allowed_providers=project.allowed_providers,
+                )
+                for sub in restored_subtasks or ():
+                    self._require_read_limit(
+                        sub.read_limit or stored_read_limit,
+                        sub.permission_scope,
+                        provider=sub.provider,
+                        allowed_providers=project.allowed_providers,
+                    )
+            except (PolicyViolationError, SecurityError, ValueError) as exc:
                 self.store.append_event("recovery.task_blocked", "oksoko.core", {"reason": str(exc)},
                                         project_id=project.project_id, task_id=task.task_id)
                 continue
@@ -8930,6 +9203,7 @@ class OksokoEngine:
                     working_subdir=working_subdir,
                     model=spec.get("model"),
                     effort=spec.get("effort"),
+                    read_limit=stored_read_limit,
                     allow_paid_api_fallback=bool(spec.get("allow_paid_api_fallback", False)),
                     allow_no_changes=spec.get("allow_no_changes") is True,
                     _resume_task_id=task.task_id,

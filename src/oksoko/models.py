@@ -64,6 +64,23 @@ class PermissionScope(str, Enum):
     WORKSPACE_WRITE = "workspace_write"
 
 
+class ReadLimit(str, Enum):
+    PROJECT = "project"
+
+
+def normalize_read_limit(value: ReadLimit | str | None) -> ReadLimit | None:
+    if value is None:
+        return None
+    if isinstance(value, ReadLimit):
+        return value
+    if isinstance(value, str):
+        try:
+            return ReadLimit(value)
+        except ValueError:
+            pass
+    raise ValueError("read_limit must be 'project' when specified")
+
+
 def scope_allows(parent: PermissionScope, child: PermissionScope) -> bool:
     scopes = (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY, PermissionScope.WORKSPACE_WRITE)
     return scopes.index(child) <= scopes.index(parent)
@@ -218,12 +235,14 @@ def team_recipe(spec: dict[str, Any] | None) -> list[dict[str, Any]] | None:
         return None
     plan = spec.get("subtasks")
     if (not isinstance(plan, list)
+            or spec.get("read_limit") not in (None, *(limit.value for limit in ReadLimit))
             or any(type(spec.get(flag)) is not bool for flag in
                    ("idempotent", "has_external_side_effects", "allow_paid_api_fallback"))):
         return None
     for item in plan:
         if (not isinstance(item, dict) or not isinstance(item.get("description"), str)
                 or item.get("permission_scope") not in tuple(scope.value for scope in PermissionScope)
+                or item.get("read_limit") not in (None, *(limit.value for limit in ReadLimit))
                 or any(type(item.get(flag)) is not bool for flag in
                        ("mandatory", "idempotent", "has_external_side_effects"))
                 or any(item.get(field) is not None and not isinstance(item[field], str)

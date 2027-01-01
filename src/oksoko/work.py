@@ -27,8 +27,10 @@ from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
     _private_directory, _timestamp, recent_context,
 )
+from oksoko.core import PolicyViolationError
 from oksoko.models import (
-    ErrorKind, Mode, PermissionScope, ProjectRecord, TaskRecord, TaskStatus, parse_iso, team_recipe, team_worker_key,
+    ErrorKind, Mode, PermissionScope, ProjectRecord, ReadLimit, TaskRecord, TaskStatus,
+    normalize_read_limit, parse_iso, team_recipe, team_worker_key,
 )
 from oksoko.outcomes import OutcomeEvidence, workflow_attempt
 from oksoko.smart_routing import CandidateEvidence, attribution_label as _attribution_label
@@ -131,6 +133,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     requested_model TEXT,
     requested_effort TEXT,
     autopilot_config TEXT,
+    read_limit TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -212,7 +215,7 @@ TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
-    "chat_workspace_id, candidate_count, requested_model, requested_effort, autopilot_config"
+    "chat_workspace_id, candidate_count, requested_model, requested_effort, autopilot_config, read_limit"
 )
 _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
@@ -458,6 +461,8 @@ class WorkService:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN candidate_count INTEGER")
             if "autopilot_config" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN autopilot_config TEXT")
+            if "read_limit" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN read_limit TEXT")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
             for column in _TOKEN_FIELDS:
                 if column not in metric_columns:
@@ -545,7 +550,8 @@ class WorkService:
         data["delivery"] = {"state": "not_applicable", "changed_files": [], "applied": False}
         data["test_result"] = None
         data["quota_scope"] = "account_observations_only"
-        for column in ("requested_model", "requested_effort"):
+        data["access_scope"] = self.engine.describe_launch_access(PermissionScope.READ_ONLY)
+        for column in ("requested_model", "requested_effort", "read_limit"):
             if row[column] is not None:
                 data[column] = row[column]
         copy = self._private_copy_path(row)
@@ -668,6 +674,8 @@ class WorkService:
                 columns = columns.replace(", candidate_count", ", NULL AS candidate_count")
             if "autopilot_config" not in available:
                 columns = columns.replace(", autopilot_config", ", NULL AS autopilot_config")
+            if "read_limit" not in available:
+                columns = columns.replace(", read_limit", ", NULL AS read_limit")
             available_metrics = self._columns(connection, "panel_work_metrics")
             metrics = ", ".join(
                 column if column in available_metrics else f"NULL AS {column}"
@@ -1087,7 +1095,7 @@ class WorkService:
             raise ConversationError(400, "Scoped workflows require a bound project and a new conversation.")
         if not {"text", "mode", "request_id"} <= data.keys() <= {
             "text", "mode", "request_id", "run_at", "attachment", "folder", "candidate_count", "workspace_id",
-            "model", "effort", "autopilot",
+            "model", "effort", "autopilot", "read_limit",
         } or ("workspace_id" in data and (owner_scope is not None or not isinstance(data["workspace_id"], str))):
             raise ConversationError(400, "İş isteği geçersiz.")
         workspace_id = data.get("workspace_id")
@@ -1100,6 +1108,10 @@ class WorkService:
         preferences = {key: data[key] for key in ("model", "effort") if data.get(key) is not None}
         if any(_attribution_label(value) is None for value in preferences.values()):
             raise ConversationError(400, "Invalid model or effort preference.")
+        try:
+            read_limit = normalize_read_limit(data.get("read_limit"))
+        except ValueError as exc:
+            raise ConversationError(400, str(exc)) from None
         candidate_count = data.get("candidate_count", DEFAULT_TOURNAMENT_CANDIDATES)
         if "candidate_count" in data and (
             mode != "tournament" or type(candidate_count) is not int
@@ -1190,6 +1202,8 @@ class WorkService:
                     inputs.append(preferences)
                 if autopilot_config is not None:
                     inputs.append({"autopilot": autopilot_config})
+                if read_limit is not None:
+                    inputs.append({"read_limit": read_limit.value})
                 return _digest(inputs)
 
             digest = request_digest(folder)
@@ -1212,6 +1226,14 @@ class WorkService:
             context = "" if chat_id is None or mode == "autopilot" else recent_context(connection, chat_id)
             if not (folder or context or (attachment and "text" in attachment)) and _explicit_file_request(text):
                 raise ConversationError(400, "Bu iş dosya incelemesi istiyor. Proje veya klasör seçin ya da dosyayı ekleyin.")
+            if read_limit == ReadLimit.PROJECT:
+                providers, _ = self.folder_policy(folder, owner_project_id, chat_workspace_id=workspace_id)
+                try:
+                    self.engine._require_read_limit(
+                        read_limit, PermissionScope.READ_ONLY, allowed_providers=providers,
+                    )
+                except PolicyViolationError as exc:
+                    raise ConversationError(409, str(exc)) from None
             required = candidate_count + 1 if mode == "tournament" else INDEPENDENT_AGENT_COUNTS.get(mode)
             if required:
                 profiles = self.engine.registry.profiles_map()
@@ -1246,15 +1268,16 @@ class WorkService:
                 """INSERT INTO panel_work (id, chat_id, request_key, request_digest, text, title, mode, context,
                    attachment, attachment_name, folder, status, run_at, created_at, updated_at, owner_scope,
                    owner_project_id, chat_workspace_id, candidate_count, requested_model, requested_effort,
-                   autopilot_config)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   autopilot_config, read_limit)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (job_id, chat_id, key, digest, text, title, mode, context,
                  json.dumps(attachment, ensure_ascii=False), attachment["name"] if attachment else None,
                  json.dumps(folder, ensure_ascii=False) if folder else None, status, stamp, now_text, now_text,
                  owner_scope, owner_project_id, workspace_id, candidate_count if mode == "tournament" else None,
                  preferences.get("model"), preferences.get("effort"),
                  json.dumps(autopilot_config, ensure_ascii=False, sort_keys=True)
-                 if autopilot_config is not None else None),
+                 if autopilot_config is not None else None,
+                 read_limit.value if read_limit is not None else None),
             )
             connection.execute(
                 """UPDATE chats SET updated_at = ?, title = CASE

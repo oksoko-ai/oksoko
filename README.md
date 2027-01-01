@@ -119,7 +119,7 @@ Check participation, coverage and decision status separately. A finished command
 
 ## Access, privacy and charges
 
-Oksoko runs locally and stores task state in SQLite. A provider can receive prompts, project files, reviews and checkpoint context under the access you grant. Keep secrets out of the workspace. Restrict project access and protect local logs. Review isolated write deliveries and their digest before approving application. See [Security](docs/SECURITY.md).
+Oksoko runs locally and stores task state in SQLite. A provider can receive prompts, project files, reviews and checkpoint context under the access you grant. Read-only mode limits what an agent can change, not what a local CLI agent can read: it can still read other files your account can read. Pass `--read-limit project` on `oksoko run` or `oksoko work submit` (or `read_limit: "project"` in MCP) to refuse launch unless reading is technically limited to the project. Keep secrets out of the workspace. Restrict project access and protect local logs. Review isolated write deliveries and their digest before approving application. See [Security](docs/SECURITY.md) and [Known Limitations](KNOWN_LIMITATIONS.md).
 
 Real work uses provider CLI sessions. Oksoko uses fail-closed eligibility checks and blocks paid API fallback. Check subscription terms, overage settings and any credit policy before confirming usage. Provider limits and charges still apply.
 

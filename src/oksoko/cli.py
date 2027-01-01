@@ -482,6 +482,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_explain.add_argument("--prompt", default="", help="Include prompt-dependent admission and outcome matching")
     p_explain.add_argument("--probe", action="store_true",
                            help="Run read-only provider billing/sign-in discovery before explaining routing")
+    p_explain.add_argument("--read-limit", choices=("project",), default=None,
+                           help="Require technical enforcement limiting file reads to the project")
     p_explain.add_argument("--json", action="store_true", default=argparse.SUPPRESS,
                            help="Emit machine-readable JSON output")
 
@@ -570,7 +572,13 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         "--scope",
         choices=["chat_only", "read_only", "workspace_write"],
         default=None,
-        help="chat_only: answer only, no file access; read_only: may read the project; workspace_write: may edit files. --delegate workers edit an isolated copy and return a delivery, a SOLO agent can edit the project folder directly (default: read_only)",
+        help="chat_only/read_only: cannot change files, but local CLI agents can still read other files your account can read; workspace_write: may edit files (--delegate workers edit an isolated copy, SOLO can edit the project directly; default: read_only)",
+    )
+    p_run.add_argument(
+        "--read-limit",
+        choices=("project",),
+        default=None,
+        help="Refuse to start unless reading is technically limited to the project",
     )
     p_run.add_argument("--allow-no-changes", action="store_true",
                        help="Allow a write task and its workers to succeed without changing files")
@@ -777,6 +785,10 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     p_submit.add_argument("--run-at", help="ISO 8601 time with offset for Autopilot")
     p_submit.add_argument("--model", help="Require this model for the shared workflow")
     p_submit.add_argument("--effort", help="Require this reasoning effort for the shared workflow")
+    p_submit.add_argument(
+        "--read-limit", choices=("project",), default=None,
+        help="Refuse to start unless reading is technically limited to the project",
+    )
     p_submit.add_argument("--max-steps", type=int, help="Autopilot only. Maximum bounded steps (1-10)")
     p_submit.add_argument("--max-duration", type=float, help="Autopilot only. Maximum total duration in seconds")
     p_submit.add_argument("--max-tokens", type=int, help="Autopilot only. Cumulative token cost cap")
@@ -940,6 +952,8 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
                 data["autopilot"] = autopilot_opts
             if args.candidate_count is not None:
                 data["candidate_count"] = args.candidate_count
+            if args.read_limit is not None:
+                data["read_limit"] = args.read_limit
             _print_output(english_job(service.present(service.submit(None, data))), args.json)
         elif args.action == "status":
             job = service.feedback(args.job_id, project_id=project_id, include_attribution=args.attribution,
@@ -1023,7 +1037,7 @@ def _run_receipt(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, Any]]
                           if attempt["error_message"]), None)
             if issue:
                 delivery.update(error_message=issue)
-        rows.append({**evidence, "delivery": delivery})
+        rows.append({**evidence, "delivery": delivery, "access_scope": engine.describe_task_access(item)})
     return rows
 
 
@@ -1488,6 +1502,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 return reader.explain_route(
                     project_path, mode=Mode(args.mode), scope=PermissionScope(args.scope), routing_policy=args.policy,
                     model=args.model, effort=args.effort, prompt=args.prompt, probe=bool(getattr(args, "probe", False)),
+                    read_limit=getattr(args, "read_limit", None),
                 )
 
             if engine is not None:
@@ -2183,6 +2198,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     has_external_side_effects=args.has_external_side_effects,
                     timeout_seconds=args.timeout, model=args.delegate_model, effort=worker_effort,
                     default_effort=args.delegate_effort == "default",
+                    read_limit=args.read_limit,
                 ))
 
             from oksoko.runner import capture_process_evidence
@@ -2199,6 +2215,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     timeout_seconds=args.timeout,
                     model=args.model,
                     effort=args.effort,
+                    read_limit=args.read_limit,
                     working_subdir=args.subdir,
                     idempotency_key=args.idempotency_key,
                     has_external_side_effects=args.has_external_side_effects,
@@ -2224,12 +2241,14 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     or (None if error_kind == "none" else error_kind),
                 }, ensure_ascii=False, separators=(",", ":")))
                 return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
+            access_scope = outcome.access_scope or eng.describe_task_access(outcome.task)
             data = {
                 "task_id": outcome.task.task_id,
                 "status": outcome.task.status.value,
                 "director": outcome.director_provider,
                 "fencing_token": outcome.session.fencing_token,
                 "checkpoint_id": outcome.checkpoint_id,
+                "access_scope": access_scope,
                 "failovers": outcome.failovers,
                 "worker_results": outcome.worker_results,
                 **({"kept_checkout": outcome.kept_checkout} if outcome.kept_checkout else {}),
@@ -2268,6 +2287,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 lambda d: print(
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
+                    + f"Access: {d['access_scope']['summary']}\n"
                     + "".join(f"Warning: {warning}\n" for warning in d["warnings"])
                     + ("".join(f"Route: {line}\n" for line in d["selection"]) if isinstance(d["selection"], list) else "")
                     + ("" if args.reporting == "brief" else (
@@ -2737,6 +2757,8 @@ def _print_auth_profiles(data: dict[str, Any]) -> None:
 
 def _print_route_explanation(data: dict[str, Any]) -> None:
     print(f"Routing policy {data['effective_policy']} ({data['mode']}, {data['effective_scope']})")
+    if access := data.get("access_scope"):
+        print(f"Access: {access['summary']}")
     print(data["reason"])
     if data["selected_provider"]:
         from oksoko.smart_routing import selection_line

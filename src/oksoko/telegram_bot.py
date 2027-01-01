@@ -129,7 +129,10 @@ MESSAGES_TR: dict[str, str] = {
         "Bir işi durdurmak için \"#3 dur\" yazabilirsiniz ya da mesajınızdaki Durdur düğmesine basabilirsiniz."
     ),
     "choose_project": "Bu iş hangi proje için?",
-    "card": "Yeni iş\nProje: {project}\nİş: {text}",
+    "card": (
+        "Yeni iş\nProje: {project}\nİş: {text}\n"
+        "Salt okunur: bu ajan dosyaları değiştiremez, ancak hesabınızın okuyabildiği diğer dosyaları okuyabilir."
+    ),
     "card_attachment": "📎 {name}",
     "card_follow_up": "#{parent} işinin devamı\nProje: {project}\nCevabın: {text}",
     "btn_follow_up": "↩️ #{job} işinin devamı ({project})",
