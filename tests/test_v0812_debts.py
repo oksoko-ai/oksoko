@@ -302,11 +302,11 @@ class SmallDebtTests(unittest.TestCase):
     def test_old_pairing_commands_do_not_count_in_either_receiver(self):
         manager, session, data = self.pairing()
         command = "/start " + ("0000-0000" if data["code"] != "0000-0000" else "1111-1111")
-        message = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "text": command, "date": 199}
+        message = {"chat": {"id": 7, "type": "private"}, "from": {"id": 7}, "text": command, "date": 79}
         for _ in range(5):
             manager._poll_message(session, message)
         self.assertEqual(session.attempts, 0)
-        manager.handle_incoming_message("private", 7, 7, command, "Example", None, 199)
+        manager.handle_incoming_message("private", 7, 7, command, "Example", None, 79)
         self.assertEqual(session.attempts, 0)
         self.assertIsNotNone(manager.handle_incoming_message(
             "private", 7, 7, "/start " + data["code"], "Example", None, 200,
@@ -320,7 +320,7 @@ class SmallDebtTests(unittest.TestCase):
               patch.object(telegram_pairing, "_frame", return_value=b"")):
             sender = connect.return_value.__enter__.return_value
             telegram_pairing.forward_pairing(
-                self.paths, token, "private", 7, 7, "/start " + data["code"], "Example", None, 199,
+                self.paths, token, "private", 7, 7, "/start " + data["code"], "Example", None, 79,
             )
         request = sender.sendall.call_args.args[0]
         receiver = Mock()

@@ -369,6 +369,12 @@ _PLAIN_QUALIFIERS = frozenset(
     "input referenced such following said and or but so because bir bu şu o istenen belirtilen gerekli kaynak ve ama adında diye"
     .split()
 )
+_FIRST_PERSON = re.compile(r"\b(?:i|we|my|our|me|us|ben|biz|benim|bizim|bana)\b", re.IGNORECASE)
+_MENTION_WORDS = frozenset(
+    "access denied blocked refused rejected file files folder folders directory missing found exist does were been have "
+    "with that this from into what when which review read open explain summarize describe check list find tell show "
+    "erişim reddedildi dosya dosyası dosyayı klasör bulunamadı eksik için olan incele özetle açıkla oku".split()
+)
 _EXISTENCE_REQUEST = re.compile(
     r"\b(?:does\s+.+\s+exist|is\s+there\s+.+|(?:check|tell me|confirm)\s+(?:if|whether)\s+.+\s+exists?"
     r"|.+\s+(?:var m[ıi]|mevcut mu))\s*[?.!]*$",
@@ -409,6 +415,7 @@ UNVERIFIED_INPUT_REASON = (
     "The answer reports an unavailable input and completion is unverified. "
     "Review the answer and provide the required input if needed."
 )
+TRUNCATED_ANSWER_REASON = "The agent returned a truncated answer."
 ACCESS_DENIAL_REASON = (
     "The agent could not access the requested material or a tool was denied. "
     "Check access or provide the material directly."
@@ -719,7 +726,8 @@ def _neutralize_denial_clause(clause: str) -> str:
     return result
 
 
-def _denial_clause(clause: str) -> str:
+def _denial_clause(clause: str, *, keep_resources: bool = False) -> str:
+    """Remove conditions and reported events. Other resources can be kept to judge them with the whole answer."""
     visible = _neutralize_denial_clause(clause)
     lead = _CLAUSE_LEAD_RE.match(visible).end()
     condition = _CONDITIONAL_INPUT.match(visible[lead:])
@@ -727,8 +735,8 @@ def _denial_clause(clause: str) -> str:
         end = lead + condition.end()
         head = _UNAVAILABLE_INPUT.sub(" ", _ABSENT_INPUT.sub(" ", visible[:end]))
         visible = head + visible[end:]
-    first_person = re.search(r"\b(?:i|we|my|our|me|us|ben|biz|benim|bizim|bana)\b", visible, re.I)
-    if not first_person:
+    first_person = _FIRST_PERSON.search(visible)
+    if not first_person and not keep_resources:
         visible = _OTHER_RESOURCE_DENIED.sub(" ", visible)
     if (
         (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible))
@@ -747,6 +755,31 @@ def _names_other_input(clause: str, start: int, request: str, targets: set[str])
     qualified = _QUALIFIED_INPUT.match(clause, max(0, clause.rfind(" ", 0, max(0, start - 1)) + 1))
     name = qualified[1].casefold() if qualified else ""
     return bool(name) and name not in _PLAIN_QUALIFIERS and name not in request.casefold()
+
+
+def _is_reported_finding(mentions: list[str], remaining: int, request: str) -> bool:
+    """Accept a missing file or denied resource as a finding only if the answer says something besides it.
+
+    A statement about something that the request names needs more, because it is probably the failed read itself.
+    """
+    def stems(text: str) -> set[str]:
+        words = (word.rsplit(".", 1)[0] for word in re.findall(r"[\w.-]+", text.casefold()))
+        return {word[:5] for word in words if len(word) >= 4 and word not in _MENTION_WORDS}
+
+    named = stems(request)
+    return remaining >= (12 if any(stems(mention) & named for mention in mentions) else 6)
+
+
+def _is_structured_review(output: str) -> bool:
+    """A reviewer describes the answer of another agent. Its JSON verdict is parsed and checked by the caller."""
+    try:
+        payload = json.loads(re.sub(r"\A\s*```(?:json)?\s*|\s*```\s*\Z", "", output), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return False
+    checks = payload.get("checks") if isinstance(payload, dict) else None
+    return isinstance(checks, list) and bool(checks) and all(
+        isinstance(check, dict) and type(check.get("passed")) is bool for check in checks
+    )
 
 
 def _plan_instructions(output: str) -> str | None:
@@ -772,13 +805,18 @@ def answer_access_problem(
         return "denial", ACCESS_DENIAL_REASON
     if not isinstance(output, str) or not output.strip():
         return None
+    if not request_text and _is_structured_review(output):
+        return None
     output = _plan_instructions(output) or output
     if _FILESYSTEM_DIAGNOSTIC_RE.search(output):
         return "denial", ACCESS_DENIAL_REASON
 
     request = request_text.strip()
     targets = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(request)}
-    existence_only = bool(_EXISTENCE_REQUEST.fullmatch(request)) and not _INPUT_OPERATION.search(request)
+    existence_only = bool(
+        _EXISTENCE_REQUEST.fullmatch(request) and not _INPUT_OPERATION.search(request)
+        and (targets or _INPUT_TARGET.search(request) or re.search(r"\b[A-Z]{4,}\b", request))
+    )
     needs_input = bool(_INPUT_OPERATION.search(request) and (targets or _INPUT_TARGET.search(request)))
     optional = set()
     if len(targets) > 1:
@@ -791,11 +829,21 @@ def answer_access_problem(
     limitations = []
     remarks = 0  # Something that could not be done with material that was read, such as a comparison
     evidence = []
+    mentions = []  # Missing files and denied resources that can be findings
+    remaining = 0
     for start, end in _iter_clause_spans(output):
         clause = _denial_clause(output[start:end])
+        told = _denial_clause(output[start:end], keep_resources=True)
+        mention = _OTHER_RESOURCE_DENIED.search(told) if told != clause else None
+        if not _INPUT_GUIDANCE.match(clause.strip()) and not _FIRST_PERSON.search(clause):
+            remaining += len(re.findall(r"\w[\w.'’-]*", clause))
         absent = _ABSENT_INPUT.search(_DESCRIBED_CASE.sub(" ", clause))
         if absent and _names_other_input(absent.string, absent.start(), request, targets):
+            mentions.append(absent.string[max(0, absent.string.rfind(" ", 0, max(0, absent.start() - 1))):absent.end()])
+            remaining -= len(re.findall(r"\w[\w.'’-]*", mentions[-1]))
             absent = None
+        if mention and not re.search(r"(?:diğinde|irse|ince)\Z", mention[0], re.I):
+            mentions.append(mention[0])
         unavailable = _UNAVAILABLE_INPUT.search(clause)
         denial = any(pattern.search(clause) for pattern in _DENIAL_PATTERNS)
         inability = needs_input and _INPUT_INABILITY.search(clause)
@@ -814,6 +862,8 @@ def answer_access_problem(
                 evidence.append(plain)
 
     if not limitations:
+        if mentions and not existence_only and not _is_reported_finding(mentions, remaining, request):
+            return ("required_input", REQUIRED_INPUT_REASON) if needs_input else ("denial", ACCESS_DENIAL_REASON)
         if remarks and sum(len(clause.split()) for clause in evidence) < 12:
             return "required_input", REQUIRED_INPUT_REASON
         return None
@@ -1013,7 +1063,7 @@ def validate_work_result(
         if not exhaustive and folder_context and re.search(r"\b(?:files?|dosya)\b", output, re.I):
             count_requested |= bool(_COUNT_LINE.fullmatch(output.strip("#*: .\n\t")))
     if output_truncated or is_truncated_answer(output, joined=joined, exhaustive=exhaustive):
-        reason = "The agent returned a truncated answer."
+        reason = TRUNCATED_ANSWER_REASON
         return ResultValidationReport(
             passed=False,
             category="truncated",

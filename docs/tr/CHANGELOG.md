@@ -10,7 +10,7 @@ Oksoko'daki önemli değişiklikler burada kaydedilir.
 - Her denemede Claude Code’un bildirdiği modeller gösterilir, seçilen modelden farklıysa uyarı verilir. Hiçbir şey yeniden başlatılmaz.
 - İstemci bir işlemi reddederse, örneğin Antigravity’de, “dosya değişmedi” demek yerine reddedilen işlemin adı gösterilir. Kısmi değişiklikler inceleme için saklanır, izinler genişletilmez.
 - Proje seçerken ve iş gönderirken ajanın neyi okuyup yazabileceği belirtilir. `--read-limit project` veya MCP’de `read_limit`, okuma teknik olarak projeyle sınırlanamıyorsa işi başlatmaz. Bugün hiçbir yerel CLI ajanı bu koşulu sağlamaz.
-- Paylaşılan işte yanıt, her işçinin denetimi ve son inceleme gerçek nedenleriyle ayrı gösterilir. Başarısız oturum kontrolü artık çıkış yapılmış sayılmaz. Zorunlu değerlendirmesi doğrulanamayan Eleştirel inceleme işi elle incelemeye geçer.
+- Paylaşılan işte yanıt, her işçinin denetimi ve son inceleme gerçek nedenleriyle ayrı gösterilir. Başarısız oturum kontrolü artık çıkış yapılmış sayılmaz. Zorunlu değerlendirmesi doğrulanamayan Eleştirel inceleme ve Yanıtları karşılaştır işleri elle incelemeye geçer, yanıtları saklanır.
 - `oksoko work resume ID` yarıda kalan salt okunur adımı önizler, `--confirm` yalnızca o adımı yeniden başlatır. Biten adımlar tekrarlanmaz. MCP onayı önizlemenin özetini gerektirir.
 - Paylaşılan işin neden beklediği ve sıradaki yeri gösterilir, başkalarının işlerine ait ayrıntılar gösterilmez.
 - Yalnızca sizin kaydettiğiniz projeler listelenir. Desteklenen eforlar, yeniden kullanılan istek anahtarında farklı olan alanlar ve günlükte çıktı gösterilmediğinde sonraki adım belirtilir.

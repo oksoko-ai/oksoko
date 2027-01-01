@@ -9,13 +9,13 @@ from io import StringIO
 import test_agy_managed as agy
 import test_v04_outcome_evidence as outcomes
 import test_rc5_stabilization as fixtures
-from oksoko.adapters.base import BoundedJsonObserver
+from oksoko.adapters.base import BoundedJsonObserver, RunResult
 from oksoko.adapters.claude import ClaudeAdapter, ClaudeStreamObserver
 from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
 from oksoko.cli import main
 from oksoko.client_evidence import model_match_status, model_matches
 from oksoko.conversation import ConversationService
-from oksoko.core import SubtaskSpec
+from oksoko.core import SubtaskSpec, _client_issue
 from oksoko.mcp_attribution import task_evidence
 from oksoko.models import ErrorKind, PermissionScope, TaskStatus
 from oksoko.work import WorkService
@@ -164,6 +164,14 @@ class ClaudeEvidenceTests(unittest.TestCase):
         attempt, = result["task_evidence"][0]["attempts"]
         self.assertEqual(attempt["passed"]["model"], "haiku")
         self.assertEqual(attempt["reported"]["model"], "claude-sonnet-5-5")
+
+
+class QuotaAfterDenialTests(unittest.TestCase):
+    def test_usage_limit_stays_the_reason_after_a_declined_action(self):
+        report = {"tool_denied": True, "denied_action_names": ["command_execution"]}
+        for kind, named in ((ErrorKind.QUOTA_EXHAUSTED, False), (ErrorKind.PROCESS_ERROR, True)):
+            result = RunResult(provider="codex", ok=False, output_text="", error_kind=kind, raw_metadata=report)
+            self.assertEqual(_client_issue(result) is not None, named)
 
 
 class RoutingEvidenceTests(unittest.TestCase):

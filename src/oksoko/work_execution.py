@@ -246,8 +246,11 @@ class WorkFailed(Exception):
         verification: list[dict[str, Any]] | None = None,
         error_kind: ErrorKind | None = None,
         error_detail: str | None = None,
+        result: str | None = None,
     ) -> None:
+        """``result`` keeps finished answers readable when only their mandatory review is missing."""
         super().__init__(message)
+        self.result = result
         self.status = status
         self.verification = list(verification or ())
         self.error_kind = error_kind
@@ -592,6 +595,13 @@ def remove_folder_copy(
 def stage_key(job_id: str, stage: str, attempt: int = 0) -> str:
     base = f"panel-work-{job_id}-{stage}"
     return base if attempt <= 0 else f"{base}-r{attempt}"
+
+
+def attempt_keys(job_id: str, stage: str, key: str) -> list[str]:
+    """Return the keys of a stage up to its current one, so an interrupted attempt stays in usage and receipts."""
+    base = stage_key(job_id, stage)
+    last = int(key.removeprefix(base + "-r")) if key != base else 0
+    return [stage_key(job_id, stage, attempt) for attempt in range(last + 1)]
 
 
 def is_stage_key(job_id: str, stage: str, key: str) -> bool:
@@ -1676,6 +1686,7 @@ class WorkExecution:
                 review_reason_text("review_unverified", "tr"),
                 status="needs_review",
                 verification=list(report.checks) + checks,
+                result=_clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"),
             )
         self._record_agent_verdict(submission.task_id, verdict, checks)
         self._record_review_subject(
@@ -1749,6 +1760,9 @@ class WorkExecution:
         if self.candidate_count > 2 and score_summary:
             heading += f" {score_summary}."
         sections = [f"## Yanıt {label}\n{answer}" for label, answer in zip(labels, choices, strict=True)]
+        if len(scores) != self.candidate_count:
+            raise WorkFailed(heading, status="needs_review", verification=verdicts,
+                             result=_clean("\n\n".join([heading, *sections])))
         return _clean("\n\n".join([heading, *sections])), verdicts
 
     def _shadow(self) -> tuple[str, list[dict[str, Any]]]:

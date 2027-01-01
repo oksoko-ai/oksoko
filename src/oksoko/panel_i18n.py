@@ -734,7 +734,6 @@ _TRANSLATIONS = {
     'wait.no_runner_active': ('Etkin bir iş yürütücüsü yok (sıra konumu: {position}). Web panelini veya `oksoko work serve` komutunu başlatın.', 'No workflow runner is active (queue position {position}). Start the web panel or run `oksoko work serve`.'),
     'wait.quota': ('Uygun ajan kotası bekleniyor (sıfırlanma zamanı bilinmiyor).', 'Waiting for eligible agent quota (reset time unknown).'),
     'wait.quota_reset': ('Uygun ajan kotası bekleniyor (sıfırlanma: {reset_at}).', 'Waiting for eligible agent quota (resets at {reset_at}).'),
-    'wait.project_lock': ('Proje kilidi nedeniyle bekliyor (sıra konumu: {position}).', 'Waiting for project lock to clear (queue position {position}).'),
     'wait.scheduled': ('Zamanlanan çalıştırma saati bekleniyor ({run_at}).', 'Waiting for scheduled time ({run_at}).'),
     'wait.awaiting_approval': ('Çalıştırma zamanı için açık onay bekleniyor ({run_at}).', 'Waiting for explicit schedule approval ({run_at}).'),
     'wait.ready': ('Sırada sonraki iş olarak çalışmaya hazır.', 'Ready to run next in queue.'),

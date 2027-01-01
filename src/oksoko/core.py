@@ -171,7 +171,7 @@ from oksoko.store import (
 from oksoko.timeline import handoff_measurements, reset_timing
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
 from oksoko.verification import (
-    ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON, VerificationReport,
+    ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, TRUNCATED_ANSWER_REASON, UNVERIFIED_INPUT_REASON, VerificationReport,
     answer_access_problem, check_delivery_acceptance, is_empty_answer, is_truncated_answer,
 )
 from oksoko.warm_codex import ManagedWarmTurn
@@ -271,6 +271,11 @@ def _has_usable_output(result: RunResult) -> bool:
     final = result.raw_metadata.get("final_message")
     text = final if isinstance(final, str) and final.strip() else result.output_text
     return not is_empty_answer(text.replace(OUTPUT_TRUNCATION_MARKER.strip(), ""))
+
+
+def _client_issue(result: RunResult) -> str | None:
+    """Name a refused client action. A usage limit that ended the run stays the reason, so its pause and failover work."""
+    return None if result.error_kind == ErrorKind.QUOTA_EXHAUSTED else client_action_message(result.raw_metadata)
 
 
 def _answer_problem(
@@ -380,7 +385,7 @@ class BillingAdmissionDenied(WorkerUnavailable):
 _CACHED_TASK_STATES = {TaskStatus.SUCCEEDED, TaskStatus.NEEDS_REVIEW, TaskStatus.FAILED, TaskStatus.CANCELED}
 _NO_CHANGES = translate("en", "error.no_changes")
 _AGY_READONLY = translate("en", "error.agy_readonly")
-_TRUNCATED_ANSWER = "The agent returned a truncated answer."
+_TRUNCATED_ANSWER = TRUNCATED_ANSWER_REASON
 _NO_OUTPUT = translate("en", "error.no_output")
 _UNFINISHED_DELIVERY = translate("en", "error.unfinished_delivery")
 _UNCAPTURED_CHANGES = translate("en", "error.changes_not_captured")
@@ -4763,7 +4768,7 @@ class OksokoEngine:
                             is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
                             **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
                         )
-                    client_issue = client_action_message(result.raw_metadata)
+                    client_issue = _client_issue(result)
                     if (client_issue and result.error_kind not in (ErrorKind.CANCELED, ErrorKind.TIMEOUT)
                             and (result.raw_metadata.get("tool_denied") is True or result.ok or not read_only)):
                         refused = result.raw_metadata.get("tool_denied") is True
@@ -6196,7 +6201,7 @@ class OksokoEngine:
                 denied_before_launch = denied_before_launch and not launched
                 run_attempts += int(launched)
 
-                client_issue = client_action_message(res.raw_metadata) if writing and not res.ok else None
+                client_issue = _client_issue(res) if writing and not res.ok else None
                 retained = bool(res.raw_metadata.get("retain_worktree") or client_issue)
                 checkout_path = worktree_handle.worktree_path if worktree_handle else None
                 if not retained and (request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id)):
@@ -8074,7 +8079,7 @@ class OksokoEngine:
                 review_kind = ErrorKind.PROCESS_ERROR
                 has_output = _has_usable_output(res)
                 writing = permission_scope == PermissionScope.WORKSPACE_WRITE
-                client_issue = client_action_message(res.raw_metadata) if writing and not res.ok else None
+                client_issue = _client_issue(res) if writing and not res.ok else None
                 if client_issue:
                     delivery_review = res.error_message or client_issue
                     review_kind = res.error_kind

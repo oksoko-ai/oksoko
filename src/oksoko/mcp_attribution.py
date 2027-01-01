@@ -13,7 +13,7 @@ from oksoko.smart_routing import selection_line
 from oksoko.security import SecurityError, sanitize_persisted_text
 from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, StateStore
 from oksoko.work import WorkService, _attribution_label, _reported_count
-from oksoko.work_execution import is_stage_key, phase_labels, stage_key, work_workspace
+from oksoko.work_execution import attempt_keys, is_stage_key, phase_labels, work_workspace
 
 
 def _object(raw: str | None) -> dict[str, Any]:
@@ -182,20 +182,18 @@ def workflow_evidence(service: WorkService, job_id: str, owner: str | None, proj
         ).fetchall()
     store = service.engine.store
     evidence = []
-    for binding in bindings:
-        stage, workspace, key = binding
+    for stage, workspace, current in bindings:
         bounded = re.fullmatch(r"autopilot-(?:step-(?:[1-9]|10)|verify-[1-4]|repair-[1-3])", stage)
-        if (stage not in phase_labels and not bounded) or not is_stage_key(job_id, stage, key):
+        if (stage not in phase_labels and not bounded) or not is_stage_key(job_id, stage, current):
             raise SecurityError("Invalid workflow stage binding")
-        root = store.find_task_by_idempotency_key(workspace, key)
-        if root is None:
-            continue
-        if (root.parent_task_id or root.role != Role.DIRECTOR
-                or root.working_dir != str(work_workspace(service.engine, job_id, stage))
-                or (root.execution_spec or {}).get("source_project_id") != source):
-            raise SecurityError("Invalid workflow task binding")
-        for task in [root, *store.list_child_tasks(root.task_id, project_id=workspace)]:
-            if task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
+        roots = (store.find_task_by_idempotency_key(workspace, key) for key in attempt_keys(job_id, stage, current))
+        for root in filter(None, roots):
+            if (root.parent_task_id or root.role != Role.DIRECTOR
+                    or root.working_dir != str(work_workspace(service.engine, job_id, stage))
+                    or (root.execution_spec or {}).get("source_project_id") != source):
                 raise SecurityError("Invalid workflow task binding")
-            evidence.append({"stage": stage, "parent_task_id": task.parent_task_id, **task_evidence(store, task)})
+            for task in [root, *store.list_child_tasks(root.task_id, project_id=workspace)]:
+                if task.director_provider == EXTERNAL_DIRECTOR_PROVIDER:
+                    raise SecurityError("Invalid workflow task binding")
+                evidence.append({"stage": stage, "parent_task_id": task.parent_task_id, **task_evidence(store, task)})
     return evidence

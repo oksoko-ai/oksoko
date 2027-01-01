@@ -41,7 +41,7 @@ def council_history(store, summary):
 
 
 def work_history(service, job_id):
-    from oksoko.work_execution import is_stage_key
+    from oksoko.work_execution import attempt_keys, is_stage_key
 
     rows = []
     store = service.engine.store
@@ -55,8 +55,8 @@ def work_history(service, job_id):
                     "SELECT stage, project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ?",
                     (job_id,),
                 ):
-                    if is_stage_key(job_id, stage, key):
-                        task = store.find_task_by_idempotency_key(project, key)
+                    for used in attempt_keys(job_id, stage, key) if is_stage_key(job_id, stage, key) else ():
+                        task = store.find_task_by_idempotency_key(project, used)
                         if task:
                             rows.extend(dict(row, stage=stage) for row in task_rows(store, project, task.task_id))
     return report(job_id, rows)

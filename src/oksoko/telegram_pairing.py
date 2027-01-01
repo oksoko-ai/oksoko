@@ -33,6 +33,7 @@ _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _COMMAND = re.compile(r"/start\s+([a-z0-9]{4})-?([a-z0-9]{4})", re.IGNORECASE | re.ASCII)
 _USERNAME = re.compile(r"[A-Za-z0-9_]{1,32}")
 _CONFLICT = "Another Telegram client is receiving updates for this bot."
+_CLOCK_TOLERANCE_SECONDS = 120  # The clock of this computer can run ahead of the time in a message.
 _ACTIVE = {"waiting", "candidate"}
 _BRIDGE_LOCK = "pairing.lock"
 _BRIDGE_MAX = 8192
@@ -316,7 +317,7 @@ class TelegramPairingManager:
             self._refresh(session)
             if session.state != "waiting":
                 return None
-            if type(message_date) is int and message_date < int(session.started_at):
+            if type(message_date) is int and message_date < int(session.started_at) - _CLOCK_TOLERANCE_SECONDS:
                 return None
             if not hmac.compare_digest(session.code_hash, digest):
                 session.attempts += 1

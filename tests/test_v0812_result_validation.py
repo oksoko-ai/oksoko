@@ -163,6 +163,28 @@ class ResultValidationTests(unittest.TestCase):
             with self.subTest(report=report):
                 self.assertFalse(validate_work_result(request, report).passed)
 
+    def test_a_refusal_as_the_whole_answer_is_never_a_finding(self):
+        for request, report in (
+            ("Summarize this file", "The attached file was not found."),
+            ("Summarize the report", "Access to the report was denied."),
+            ("Summarize the report", "Access to the report was denied. Please provide the report again."),
+            ("Review the code", "Project files were not found."),
+            ("Explain the config", "config.json file not found."),
+            ("Raporu özetle", "Rapora erişim reddedildi."),
+            ("Bu dosyayı özetle", "Ekli dosya bulunamadı."),
+            ("Projede güvenlik açığı var mı?", "Dosya bulunamadı."),
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result(request, report).passed)
+                self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=report), request))
+        self.assertTrue(validate_work_result("Is there a LICENSE file?", "No. The LICENSE file is missing.").passed)
+
+    def test_review_verdict_about_a_missing_source_is_not_a_failed_read(self):
+        for reason in ("The referenced document is not in the project.", "Belirtilen dosya yok."):
+            verdict = json.dumps({"checks": [{"passed": False, "evidence": "", "reason": reason}]}, ensure_ascii=False)
+            self.assertIsNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict), workflow=True))
+        self.assertTrue(is_denial_answer("I cannot access the project files."))
+
     def test_a_remark_about_other_work_does_not_reject_a_complete_answer(self):
         request = "Quote the first heading in README.md and cite the file."
         report = ("The first heading in README.md is on line 1: # Usage. It is the only heading in the file. "

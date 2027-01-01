@@ -45,11 +45,11 @@ from oksoko.store import (
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
-from oksoko.verification import UNVERIFIED_INPUT_REASON
+from oksoko.verification import TRUNCATED_ANSWER_REASON, UNVERIFIED_INPUT_REASON
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
-    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, build_review_summary, is_stage_key,
+    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, attempt_keys, build_review_summary, is_stage_key,
     normalize_autopilot_config, phase_label, phase_labels,
     older_copy_sizes, private_copy_bytes, recovered_stage,
     attachment_file, blocked_stage_message, check_stage_output, cut_legacy_report, quota_stage_message,
@@ -805,16 +805,6 @@ class WorkService:
                 "message": translate("tr", "wait.another_job_running_pos", position=position),
                 "message_en": translate("en", "wait.another_job_running_pos", position=position),
             }
-        if project_id is not None:
-            lease = self.engine.store.get_lease(project_id)
-            if lease is not None and lease.active:
-                return {
-                    "code": "project_lock",
-                    "queue_position": position,
-                    "estimated_wait_seconds": None,
-                    "message": translate("tr", "wait.project_lock", position=position),
-                    "message_en": translate("en", "wait.project_lock", position=position),
-                }
         if not self._runner_active():
             return {
                 "code": "no_runner_active",
@@ -1001,7 +991,8 @@ class WorkService:
                         if reason_key is None:
                             # A succeeded task only enters needs_review when its output was cut or unverified.
                             if task.status == TaskStatus.SUCCEEDED or any(
-                                UNVERIFIED_INPUT_REASON in (item.error_message or "") for item in all_tasks
+                                reason in (item.error_message or "") for item in all_tasks
+                                for reason in (UNVERIFIED_INPUT_REASON, TRUNCATED_ANSWER_REASON)
                             ) or any(
                                 child.status == TaskStatus.SUCCEEDED and not store.completion_verified(child.task_id)
                                 for child in children
@@ -1840,18 +1831,15 @@ class WorkService:
                 ).fetchone()
                 prev_record = _stage_record(prev_row[0]) if prev_row else {}
                 attempt_num = (int(prev_record.get("attempt", 0)) if isinstance(prev_record, dict) else 0) + 1
-                previous_keys = list(prev_record.get("previous_keys") or []) if isinstance(prev_record, dict) else []
                 old_dispatch = connection.execute(
                     "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = ?",
                     (job_id, phase),
                 ).fetchone()
-                if old_dispatch is not None and old_dispatch["idempotency_key"] not in previous_keys:
-                    previous_keys.append(old_dispatch["idempotency_key"])
                 new_key = stage_key(job_id, phase, attempt_num)
                 connection.execute(
                     "INSERT OR REPLACE INTO panel_work_stages VALUES (?, ?, ?)",
                     (job_id, resume_stage, json.dumps({
-                        "attempt": attempt_num, "previous_keys": previous_keys, "resumed_at": _timestamp(),
+                        "attempt": attempt_num, "resumed_at": _timestamp(),
                     }, ensure_ascii=False)),
                 )
                 if old_dispatch is not None:
@@ -2357,7 +2345,7 @@ class WorkService:
         except WorkCanceled:
             result, verification, status, error = None, [], "interrupted", None
         except WorkFailed as exc:
-            result, verification, status, error = None, exc.verification, exc.status, str(exc)
+            result, verification, status, error = exc.result, exc.verification, exc.status, str(exc)
         except ConversationError as exc:
             if exc.code == "chat_busy":
                 raise  # Core has kept what the step did. Recovery continues the job from there.
@@ -2433,7 +2421,10 @@ class WorkService:
         # without ever running _metrics, including for a stage earlier than the current one.
         store = self.engine.store
         launches = set()
-        for stage, project_id, key in dispatches:
+        for stage, project_id, key in ((stage, project_id, key) for stage, project_id, current in dispatches
+                                       for key in (
+                                           attempt_keys(job_id, stage, current) if is_stage_key(job_id, stage, current)
+                                           else [current])):
             root = store.find_task_by_idempotency_key(project_id, key)
             if root is None:
                 continue  # Binding precedes Core admission.

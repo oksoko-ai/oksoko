@@ -30,6 +30,7 @@ from oksoko.cli import main as cli_main
 from oksoko.config import GlobalConfig, OksokoPaths, save_global_config
 from oksoko.conversation import ConversationService
 from oksoko.core import OksokoEngine
+from oksoko.mcp_attribution import workflow_evidence
 from oksoko.mcp_server import OksokoMCPServer
 from oksoko.models import (
     AgentProfile,
@@ -294,6 +295,20 @@ class HonestReviewStateTests(unittest.TestCase):
         final = next(item for item in summary["subjects"] if item["subject"] == "final_answer")
         self.assertTrue(final["required"])
         self.assertEqual(final["state"], "required_missing")
+        self.assertIn("Substantive court proposal.", done["result"])
+
+    def test_tournament_without_a_valid_judgement_needs_review_and_keeps_the_answers(self) -> None:
+        def handler(request, _count):
+            judging = request.working_dir.name.startswith("judge")
+            return FakeScriptStep(stdout="not-json" if judging else f"Answer from {request.working_dir.name}.")
+
+        service = self._service([FakeAdapter(name, dynamic_handler=handler) for name in ("one", "two", "three")])
+        job = service.submit(None, {"text": "Compare plans.", "mode": "tournament", "request_id": "t-1"})
+        service._run(service._claim())
+        done = service.get(job["id"])
+        self.assertEqual(done["status"], "needs_review", done)
+        self.assertEqual(done["review_summary"]["missing_required"], 2)
+        self.assertIn("Answer from candidate-a.", done["result"])
 
 
 _KILLED_RUNNER = """
@@ -458,7 +473,7 @@ class NeedsReviewRecoveryTests(unittest.TestCase):
 
         service = self._service([FakeAdapter("one", dynamic_handler=handler)])
         job = service.submit(None, {"text": "Analyze modules.", "mode": "analysis", "request_id": "req-b7-team"})
-        self._simulate_killed_stage(service, job["id"], "team")
+        old_task, _ = self._simulate_killed_stage(service, job["id"], "team")
 
         recovered = service.get(job["id"])
         self.assertIn("plan", recovered["recovery"]["completed_steps"])
@@ -466,6 +481,10 @@ class NeedsReviewRecoveryTests(unittest.TestCase):
         service._run(service._claim())
         self.assertEqual(service.get(job["id"])["status"], "succeeded")
         self.assertNotIn("plan", calls)
+        # The killed attempt was never measured, so the job has no complete usage, and its receipt stays.
+        self.assertIsNone(service.work_usage(job["id"])["tokens"])
+        receipts = [row["task_id"] for row in workflow_evidence(service, job["id"], None, None)]
+        self.assertIn(old_task, receipts)
         self.assertIn("team", calls)
 
     def test_interrupted_job_with_a_registered_folder_can_resume(self) -> None:
@@ -652,7 +671,7 @@ class WaitingReasonsTests(unittest.TestCase):
             self.assertNotIn("secret_proj", serialized)
             self.assertNotIn(proj_a.project_id, serialized)
 
-    def test_no_runner_active_scheduled_approval_quota_and_project_lock(self) -> None:
+    def test_no_runner_active_scheduled_approval_and_quota(self) -> None:
         service = self._service([FakeAdapter("one")])
 
         # 1. No runner active (start=False)
@@ -686,24 +705,6 @@ class WaitingReasonsTests(unittest.TestCase):
         self.assertEqual(paused["wait_reason"]["reset_at"], reset_at)
         self.assertIsInstance(paused["wait_reason"]["estimated_wait_seconds"], int)
 
-        # 4. Project lock
-        projects_root = self.root / "projects"
-        proj_dir = projects_root / "locked"
-        proj_dir.mkdir(parents=True)
-        (proj_dir / "README.md").write_text("Locked", encoding="utf-8")
-        with patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(projects_root)}):
-            service.folders.root = projects_root.resolve()
-            proj = service.engine.init_project(proj_dir, allowed_providers=["one"])
-            lease_session = service.engine.store.create_director_session(
-                proj.project_id, "one", Mode.CHAT, permission_scope=PermissionScope.CHAT_ONLY,
-            )
-            self.addCleanup(service.engine.store.release_session, lease_session.session_id)
-            j_locked = service.submit(None, {
-                "text": "Locked project work", "mode": "analysis", "request_id": "lock-1", "folder": "locked",
-            })
-            locked = service.get(j_locked["id"])
-            self.assertEqual(locked["wait_reason"]["code"], "project_lock")
-
     def test_i18n_catalogs_cover_en_and_tr(self) -> None:
         self.assertTrue(check_catalogs())
         en = get_catalog("en")
@@ -713,7 +714,6 @@ class WaitingReasonsTests(unittest.TestCase):
             "wait.another_job_running",
             "wait.no_runner_active",
             "wait.quota",
-            "wait.project_lock",
             "wait.scheduled",
             "wait.awaiting_approval",
             "review.optional_missing",

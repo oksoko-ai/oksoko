@@ -8,7 +8,7 @@ Notable changes to Oksoko are documented here.
 - Show the models that Claude Code reports for each attempt and warn if they differ from the selected model. Nothing is started again.
 - Name the action that a client refused, for example in Antigravity, instead of reporting that no file changed. Partial changes are kept for review and permissions are not widened.
 - State what an agent can read and write when you choose a project or send a job. `--read-limit project`, or `read_limit` in MCP, refuses the launch unless reading is technically limited to the project. No local CLI agent can meet this today.
-- Separate the answer, the check of each worker and the final review in shared work, each with its real reason. A failed sign-in check no longer reads as signed out. A Court job needs review if its mandatory review cannot be verified.
+- Separate the answer, the check of each worker and the final review in shared work, each with its real reason. A failed sign-in check no longer reads as signed out. Court and Tournament jobs need review if a mandatory review cannot be verified, and keep the answers.
 - Preview an interrupted read-only step with `oksoko work resume ID` and restart only this step with `--confirm`. Finished steps are not repeated. MCP confirmation needs the digest of the preview.
 - Show why a shared job waits and its place in the queue, without details of other owners' jobs.
 - List only projects that you registered. Name supported efforts, the fields that differ for a reused request key, and the next step where logs omit output.
