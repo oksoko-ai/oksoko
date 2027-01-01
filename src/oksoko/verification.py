@@ -361,7 +361,7 @@ _DESCRIBED_DENIAL = re.compile(
 _FAILED_INPUT = re.compile(
     r"\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+(?:(?:was|were|is|are) )?"
     r"(?:unreadable|inaccessible|unavailable|not found|not accessible"
-    r"|missing(?!\s+(?:(?:an?|the|its|one|two|three|several|some)\b|['\"`“‘\[{(])))\b"  # Not "missing a key"
+    r"|missing(?!\s+(?:(?:an?|the|its|one|two|three|several|some)\b|['\"`“‘])))\b"  # Not "missing a key"
     r"|\b(?:klasör|dizin|dosya) (?:bulunamadı|okunamadı|erişilemiyor|erişilemedi|eksik(?!\s+(?:bir|iki|üç)\b))\b"
     r"|\b(?:klasöre|dizine|dosyaya) (?:erişilemiyor|erişilemedi)\b",
     re.IGNORECASE,
@@ -388,18 +388,24 @@ _INPUT_OPERATION = re.compile(
     re.IGNORECASE,
 )
 _INPUT_TARGET = re.compile(rf"\b(?:{_INPUT_NOUN}|dosya\w*|klasör\w*|dizin\w*)\b", re.IGNORECASE)
+# Only the agent itself can be unable here. "Users cannot review orders" and "could not find any bugs" are results.
+_AGENT = (r"(?:\b(?:i|we)\b(?:\s+\w+(?:['’]\w+)?){0,3}?\s+|\A\W*(?:(?:unfortunately|sorry|regrettably),?\s+)?"
+          r"|\b(?:so|therefore|and|but)\s+(?:it\s+)?)")
+_FILE_OBJECT = (rf"(?:(?:the|a|an|any|this|that|your)\s+)?(?:[\w.-]+\s+){{0,2}}?(?:{_INPUT_NOUN})\b"
+                rf"|[`'\"“‘]?{_NAMED_INPUT}")
 _INPUT_INABILITY = re.compile(
-    r"\b(?:(?:not (?:able to|been able to)|(?:wasn|weren)['’]t able to|"
-    r"can't|cannot|could not|couldn['’]t|unable to|failed to)\s+"
-    r"(?:open|read|access|inspect|summari[sz]e|quote|list|analy[sz]e|review|extract|translate|compare|find)"
-    r"|(?:do not|don['’]t) have (?:permission|access) to"
-    r"|(?:there is|there['’]s) nothing to (?:read|summari[sz]e|quote|review|analy[sz]e|translate)"
-    r"|(?:aç|oku|ulaş|eriş|incele|özetle|listele|bul|çevir|çıkar)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)"
-    r")\b",
+    rf"{_AGENT}(?:(?:was\s+|were\s+|am\s+|are\s+)?not\s+(?:able to|been able to)|(?:wasn|weren)['’]t able to"
+    r"|can['’]t|cannot|could not|couldn['’]t|(?:was\s+|were\s+|am\s+|are\s+)?unable to|failed to)\s+"
+    rf"(?:(?:open|read|access|inspect|summari[sz]e|quote|list|analy[sz]e|review|extract|translate|compare)\b"
+    rf"|(?:find|locate)\s+(?:{_FILE_OBJECT}))"
+    r"|\b(?:i|we)\s+(?:do not|don['’]t) have (?:permission|access) to\b"
+    r"|\b(?:there is|there['’]s) nothing to (?:read|summari[sz]e|quote|review|analy[sz]e|translate)\b"
+    r"|\b(?:aç|oku|ulaş|eriş|incele|özetle|listele|çevir|çıkar)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)\b"
+    rf"|(?:\b(?:dosya|klasör|dizin|belge)\w*|{_NAMED_INPUT})(?:\s+\w+){{0,3}}?\s+bul(?:a)?(?:madım|mıyorum|amıyorum)\b",
     re.IGNORECASE,
 )
 _ACCESS_VERB = re.compile(
-    r"\b(?:open|read|access|inspect|list|find|permission|nothing to)\b"
+    r"\b(?:open|read|access|inspect|list|find|locate|permission|nothing to)\b"
     r"|(?:aç|oku|ulaş|eriş|incele|listele|bul)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)",
     re.IGNORECASE,
 )
@@ -811,8 +817,12 @@ def answer_access_problem(
     remarks = other_words = 0
     evidence = []
     total_words = len(output.split())
+    kept = []  # The answer without the exempt parts. A refusal can span clauses, so it is searched as a whole.
+    cursor = 0
     for start, end in _iter_clause_spans(output):
         clause = _denial_clause(output[start:end])
+        kept += output[cursor:start], clause
+        cursor = end
         absence = _FAILED_INPUT.search(clause)
         absent = _ABSENT_INPUT.search(clause)
         unavailable = _UNAVAILABLE_INPUT.search(clause)
@@ -829,7 +839,7 @@ def answer_access_problem(
             remarks += 1
         elif absent or unavailable or inability:
             # Another named file is a finding, unless the request means a file that it does not name.
-            if not paths or paths & targets or total_words < 10 or needs_input and not targets:
+            if not paths or paths & targets or not targets:
                 limited.append(bool(optional) and (paths <= optional if paths else bool(_OPTIONAL_INPUT.search(clause))))
         else:
             plain = clause.strip()
@@ -838,7 +848,8 @@ def answer_access_problem(
             if words >= 4 and not _INPUT_GUIDANCE.match(plain):
                 evidence.append(plain)
 
-    if failed:
+    whole = "".join([*kept, output[cursor:]])
+    if failed or any(pattern.search(whole) for pattern in _DENIAL_PATTERNS):
         if not needs_input:
             return "denial", ACCESS_DENIAL_REASON
         return (("unverified_input", UNVERIFIED_INPUT_REASON) if evidence or total_words >= 15
