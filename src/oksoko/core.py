@@ -279,14 +279,14 @@ def _client_issue(result: RunResult) -> str | None:
 
 
 def _answer_problem(
-    result: RunResult, request_text: str = "", *, writing: bool = False, workflow: bool = False,
+    result: RunResult, request_text: str = "", *, writing: bool = False, workflow: bool = False, review: bool = False,
 ) -> str | None:
     """A clean process exit can still leave an unusable result."""
     if not result.ok:
         return None
     answer = _conversation_attempt_output(result) or result.output_text
     if problem := answer_access_problem(
-        request_text, answer, tool_denied=result.raw_metadata.get("tool_denied") is True,
+        request_text, answer, tool_denied=result.raw_metadata.get("tool_denied") is True, review=review,
     ):
         return problem[1]
     # A workflow validates its original answer before saving a stage. Keep that
@@ -7137,6 +7137,7 @@ class OksokoEngine:
         _directory_identity: str | None = None,
         _launch_guard: Callable[[], str | None] | None = None,
         _work_result_request: str | None = None,
+        _work_review: bool = False,
     ) -> RunOutcome:
         """Execute a managed task with dynamic DIRECTOR leadership, checkpoints, and safe failover."""
         self.require_control_context()
@@ -8085,7 +8086,7 @@ class OksokoEngine:
                     review_kind = res.error_kind
                 problem = _answer_problem(
                     res, clean_prompt if _work_result_request is None else _work_result_request,
-                    writing=writing, workflow=conversation_work,
+                    writing=writing, workflow=conversation_work, review=_work_review,
                 )
                 rejected_answer = None
                 partial_chat = None

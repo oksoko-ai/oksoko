@@ -1201,6 +1201,7 @@ class WorkExecution:
                         director_performance=director_rank, worker_performance=worker_rank, input_image=image,
                         _source_project_id=self.owner.project_id if self.owner is not None else None,
                         _independent_workers=independent_workers,
+                        _work_review=name.startswith(("verify", "judge-", "autopilot-verify-")),
                         _work_result_request=self.job["text"] if name in ("author", "team", "watch", "final") else "",
                         _launch_guard=launch_guard if self.folder or self.cost_bounded else None,
                     )

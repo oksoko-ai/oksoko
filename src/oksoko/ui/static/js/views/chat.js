@@ -125,12 +125,8 @@ function localText(item, key = "message") {
 }
 
 function workNotes(job) {
-  return [localText(job.wait_reason), localText(job.review_summary, "notice")].filter(Boolean)
+  return [localText(job.wait_reason), localText(job.review_summary, "notice"), localText(job.recovery)].filter(Boolean)
     .map(text => h("p", {class: "wrap muted"}, text));
-}
-
-function workProblem(job) {
-  return job.recovery ? localText(job.recovery) : reasonLabel(job.error_detail || job.error);
 }
 
 function workCard(job, open, revise) {
@@ -140,7 +136,7 @@ function workCard(job, open, revise) {
     job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", null, step.label))),
     job.result && h("p", {class: "wrap"}, job.result),
     job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
-    (job.error_detail || job.error) && h("p", {class: "wrap error"}, workProblem(job)),
+    (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
     h("div", {class: "row"}, button(t("workDetails"), () => open(false)),
       job.result && job.chat_id && button(t("askRevision"), () => revise(job)),
       job.status === "failed" && button(t("workWhyFailed"), () => open(true))));
@@ -316,7 +312,7 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
         step.label, " · ", t(step.status)))),
       job.result && h("p", {class: "wrap"}, job.result),
       job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
-      (job.error_detail || job.error) && h("p", {class: "wrap error"}, workProblem(job)),
+      (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
       job.verification?.length > 0 && h("details", null, h("summary", null, t("workVerification")),
         h("ul", null, job.verification.map(check => h("li", {class: "wrap"}, check.label, " · ",
           t(check.passed == null ? "unverified" : check.passed ? "passed" : "failed"),

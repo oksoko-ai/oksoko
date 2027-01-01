@@ -179,10 +179,52 @@ class ResultValidationTests(unittest.TestCase):
                 self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=report), request))
         self.assertTrue(validate_work_result("Is there a LICENSE file?", "No. The LICENSE file is missing.").passed)
 
+    def test_text_after_a_standalone_refusal_never_turns_it_into_success(self):
+        requests = ("Summarize this file", "Explain the config", "Review the code", "Is there a bug in main.py?",
+                    "Translate the contract", "Check the database logs", "Bu dosyayı özetle",
+                    "Bu dosyada hata var mı?", "Projede güvenlik açığı var mı?", "Sunucu günlüklerini incele")
+        refusals = ("The attached file was not found.", "Project files were not found.", "main.py was not found.",
+                    "The config.json file was not found.", "Access to the report was denied.", "Access was denied.",
+                    "Access to the shared drive was denied.", "I cannot read the file.", "Ekli dosya bulunamadı.",
+                    "Dosyaya erişilemiyor.", "Rapora erişim reddedildi.", "Günlüklere erişim engellendi.")
+        additions = ("", "It may have been moved, renamed or deleted from the project folder.",
+                     "Such files usually contain settings for the application and its services.",
+                     "The process ended with an error before any content was returned.",
+                     "Here is a general outline: introduction, method, results and conclusion.",
+                     "Dosya taşınmış veya silinmiş olabilir.", "Bu nedenle istenen özet hazırlanamadı.",
+                     "Bu tür dosyalar genellikle uygulamanın ayarlarını ve servis bilgilerini içerir.")
+        for request in requests:
+            for refusal in refusals:
+                for addition in additions:
+                    answer = f"{refusal} {addition}".strip()
+                    if validate_work_result(request, answer).passed:
+                        self.fail(f"{request!r}: {answer!r}")
+
+    def test_complete_answers_can_report_missing_files_and_denied_access(self):
+        for request, report in (
+            ("Why did the nightly job fail? See nightly.log",
+             "The nightly job failed at the upload step because access to the storage bucket was denied. "
+             "The credentials had expired."),
+            ("Review install.sh", "install.sh exits silently if the config file is missing. Print a message instead."),
+            ("Review the repository", "docs/index.md links to docs/setup.md, which does not exist. Other links resolve."),
+            ("Review the repository", "The README explains the setup well. The CONTRIBUTING file is missing."),
+            ("Explain upload.py", "upload.py retries three times. When access to the bucket is denied it raises UploadError."),
+            ("Olay raporunu özetle", "Hesabın rolü kaldırılınca kuyruğa erişim 14 dakika reddedildi. Ekip sorunu çözdü."),
+            ("Projeyi incele", "README açık yazılmış. LICENSE dosyası eksik, üç modülde lisans başlığı tutarsız."),
+            ("Projede eksik olan ne?", "LICENSE dosyası eksik."),
+            ("Bu klasörde LICENSE dosyası var mı?", "Hayır, LICENSE dosyası yok."),
+            ("Is there a README.md in this folder?", "No. README.md was not found."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+
     def test_review_verdict_about_a_missing_source_is_not_a_failed_read(self):
         for reason in ("The referenced document is not in the project.", "Belirtilen dosya yok."):
             verdict = json.dumps({"checks": [{"passed": False, "evidence": "", "reason": reason}]}, ensure_ascii=False)
-            self.assertIsNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict), workflow=True))
+            self.assertIsNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict), workflow=True,
+                                              review=True))
+            # Only a review stage may describe the work of another agent in this way.
+            self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict)))
         self.assertTrue(is_denial_answer("I cannot access the project files."))
 
     def test_a_remark_about_other_work_does_not_reject_a_complete_answer(self):
