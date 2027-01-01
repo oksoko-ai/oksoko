@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -458,14 +459,26 @@ def create_isolated_worktree(
         })
         gitfile = target / ".git"
         pending = git_dir / "gitdir.lock"
-        with pending.open("xb") as file:
-            file.write((gitfile.as_posix().encode("utf-8") if os.name == "nt" else os.fsencode(gitfile)) + b"\n")
+        lock_info = None
+        moved = False
         try:
+            with pending.open("xb") as file:
+                lock_info = os.fstat(file.fileno())
+                file.write((gitfile.as_posix().encode("utf-8") if os.name == "nt" else os.fsencode(gitfile)) + b"\n")
             _move_onto_empty_directory(staged, target)
+            moved = True
+            if not os.path.samestat(lock_info, pending.lstat()):
+                raise OSError("The Git worktree lock changed during checkout creation")
             pending.replace(git_dir / "gitdir")
-        except OSError:
-            with suppress(OSError):
-                pending.unlink()
+        except (OSError, UnicodeError) as exc:
+            if lock_info is not None:
+                with suppress(OSError):
+                    if os.path.samestat(lock_info, pending.lstat()):
+                        pending.unlink()
+            if moved:
+                repair = ("'" + str(target).replace("'", "''") + "'") if os.name == "nt" else shlex.quote(str(target))
+                raise GitError(f"The new checkout at {target} needs repair. "
+                               f"Run git worktree repair {repair}\n{exc}") from exc
             raise
     except (GitError, OSError) as exc:
         kept = f" The new checkout stays at {staged}." if staged is not None and os.path.lexists(staged) else ""
@@ -1536,6 +1549,11 @@ def _rollback_restore(
     """Undo every move. If a directory was replaced meanwhile, the journal stays for the original one."""
     move_root = Path(os.path.commonpath((root, journal)))
     _require_directories(directories or {})
+
+    def matches(path: Path, entry: dict[str, Any], actual: dict[str, list[str]]) -> bool:
+        info = path.lstat()
+        return actual == entry["after"] and [info.st_dev, info.st_ino] == entry["new_inode"]
+
     for number, entry in reversed(list(enumerate(plan["entries"]))):
         target = _safe_entry(root, entry["path"])
         backup = journal / f"old-{number}"
@@ -1545,14 +1563,17 @@ def _rollback_restore(
         has_backup = os.path.lexists(backup)
         installed = entry["after"] is not None and not staged_present
         if installed and actual is not None:
-            info = target.lstat()
-            if actual != entry["after"] or [info.st_dev, info.st_ino] != entry["new_inode"]:
+            if not matches(target, entry, actual):
                 raise GitError(f"Concurrent change during restore recovery. Original retained in {journal}")
             _restore_move(move_root, target, staged, directories)
-            # Once removed, detect an editor that wrote before the move completed.
-            if _restore_identity(staged, plan["algorithm"], permissions=plan.get("permissions", False)) != entry["after"]:
-                if not os.path.lexists(target):
-                    _restore_move(move_root, staged, target, directories)
+            staged_present = True
+        if staged_present:
+            # A prior rollback can have moved an edited file here before it stopped.
+            staged_actual = _restore_identity(staged, plan["algorithm"], permissions=plan.get("permissions", False))
+            if staged_actual is None or not matches(staged, entry, staged_actual):
+                if entry["after"] is not None and staged_actual is not None and not os.path.lexists(target):
+                    with suppress(FileExistsError):
+                        _restore_move(move_root, staged, target, directories)
                 raise GitError(f"Concurrent change during restore recovery. Original retained in {journal}")
         if has_backup:
             if os.path.lexists(target):
@@ -1686,7 +1707,7 @@ def _read_restore_plan(journal: Path) -> tuple[dict[str, Any], str]:
 
 def _recover_restore(
     root: Path, state: Path, application: RestoreApplication | None, directories: Mapping[Path, str], *,
-    own: str | None = None, unmoved: bool = False,
+    own: str | None = None, unmoved: bool = False, project_rel_path: Path = Path("."),
 ) -> tuple[str, str, list[str]] | None:
     """Finish or roll back a journal. A failed apply may recover only the journal it created."""
     journal = state / "active"
@@ -1730,6 +1751,15 @@ def _recover_restore(
             or (retired and journal.name.startswith("committed-") and not committed)):
         raise GitError("Cannot verify the pending restore journal")
     receipt = plan.get("application")
+    if "application" not in plan:
+        try:
+            paths = [entry["path"] for entry in plan["entries"]]
+            _check_project_paths(paths, project_rel_path)
+            for name in paths:
+                _safe_entry(root, name)
+        except (GitError, OSError, KeyError, TypeError) as exc:
+            raise GitError(f"Cannot recover {journal} within the registered project. "
+                           "Review the journal and recover it from the checkout that owns all its paths.") from exc
     if ("application" in plan or pending_id is not None) and (
         application is None or not isinstance(receipt, dict) or receipt.get("project_id") != application.project_id
     ):
@@ -2213,8 +2243,8 @@ def _restore_state_lock(state: Path, *, create: bool = True) -> Iterator[None]:
 
 def restore_backups(
     target_root: Path, *, remove: Iterable[str] = (),
-    pending_ids: Callable[[], set[str]] | None = None,
-) -> dict[str, int]:
+    pending_ids: Callable[[], set[str] | None] | None = None,
+) -> dict[str, int | None]:
     """List backup and set-aside journal sizes and remove only explicitly selected archives."""
     root = target_root.resolve(strict=True)
     if git_checkout_root(root) != root:
@@ -2253,9 +2283,10 @@ def restore_backups(
                 archives.setdefault(path.name, []).append(path)
         if selected - archives.keys():
             raise GitError("Selected restore backup is unavailable")
-        if any(name.startswith("retired-") for name in selected) or (
-            selected and pending_ids is not None and any(f"committed-{key}" in selected for key in pending_ids())
-        ):
+        tracked = {name: name.split("-", 1)[1] for name in selected if not name.startswith("cleanup")}
+        pending = pending_ids() if tracked and pending_ids is not None else None
+        if any((name.startswith("retired-") if pending is None else key in pending)
+               for name, key in tracked.items()):
             raise GitError("Selected backup has a pending restore. Complete it with deliverables apply first.")
         if any(len(archives[name]) > 1 for name in selected):
             raise GitError("Multiple restore backups have the same identifier")
@@ -2263,7 +2294,13 @@ def restore_backups(
             path, = archives.pop(name)
             _rmtree_readonly(path)
             _sync_dir(path.parent)
-        return {name: sum(size(path) for path in paths) for name, paths in sorted(archives.items())}
+        sizes: dict[str, int | None] = {}
+        for name, paths in sorted(archives.items()):
+            try:
+                sizes[name] = sum(size(path) for path in paths)
+            except OSError:
+                sizes[name] = None
+        return sizes
 
 
 def _is_restore_downgrade_marker(path: Path) -> bool:
@@ -2415,10 +2452,24 @@ def active_restore_id(project_path: Path, project_id: str) -> str | None:
 def _linked_restore_guard(marker: Path, state: Path) -> Iterator[None]:
     """Keep legacy restore code out while an administrative journal may need recovery."""
     if not os.path.lexists(marker):
-        with marker.open("xb") as output:
-            output.write(_RESTORE_DOWNGRADE_MARKER)
-            output.flush()
-            os.fsync(output.fileno())
+        fd, name = tempfile.mkstemp(prefix=f"{marker.name}-", dir=marker.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(_RESTORE_DOWNGRADE_MARKER)
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                if os.name == "nt":
+                    _publish_move(temporary, marker)
+                else:
+                    os.link(temporary, marker, follow_symlinks=False)
+            except FileExistsError:
+                if not _is_restore_downgrade_marker(marker):
+                    raise GitError("Cannot verify the linked-worktree recovery marker") from None
+        finally:
+            with suppress(FileNotFoundError):
+                temporary.unlink()
         _sync_dir(marker.parent)
     elif not _is_restore_downgrade_marker(marker):
         raise GitError("Cannot verify the linked-worktree recovery marker")
@@ -2453,6 +2504,7 @@ def restore_deliverable(
         raise GitError("Restore tracking requires both read and update access")
     directories = directories or (application.directories if application is not None else {})
     state = _restore_state_path(root)
+    scope = _project_scope(project_rel_path.as_posix()) if project_rel_path is not None else Path(".")
     with ExitStack() as locks:
         _require_directories(directories)  # Before the first write
         locks.enter_context(_restore_state_lock(state))
@@ -2471,8 +2523,8 @@ def restore_deliverable(
             if application is not None:
                 raise GitError("Managed restore requires an approved manifest digest")
             if legacy_journal:
-                _recover_restore(root, legacy, application, directories)
-            _recover_restore(root, state, application, directories)
+                _recover_restore(root, legacy, application, directories, project_rel_path=scope)
+            _recover_restore(root, state, application, directories, project_rel_path=scope)
         try:
             manifest, digest = verify_deliverable_with_digest(deliverable_dir, sensitive_excludes=sensitive_excludes)
         except (GitError, OSError) as exc:
@@ -2495,11 +2547,11 @@ def restore_deliverable(
                 *_, already_applied = _restore_receipt(application, receipt, committed=False)
         if expected_manifest_sha256 is not None:
             if legacy_journal and os.path.lexists(legacy / "active"):
-                recovered = _recover_restore(root, legacy, application, directories)
+                recovered = _recover_restore(root, legacy, application, directories, project_rel_path=scope)
             else:
-                recovered = _recover_restore(root, state, application, directories)
+                recovered = _recover_restore(root, state, application, directories, project_rel_path=scope)
                 if recovered is None and legacy_journal:
-                    recovered = _recover_restore(root, legacy, application, directories)
+                    recovered = _recover_restore(root, legacy, application, directories, project_rel_path=scope)
             if (application is not None and application.pending_id is not None
                     and application.verified_receipt is not None
                     and recovered is None
@@ -2595,7 +2647,7 @@ def restore_deliverable(
                 # A failed sync leaves the outcome uncertain. Keep the journal.
                 raise
             try:
-                _recover_restore(root, state, application, directories, own=own, unmoved=unmoved)
+                _recover_restore(root, state, application, directories, own=own, unmoved=unmoved, project_rel_path=scope)
             except (GitError, OSError):
                 _require_directories(directories)  # This reason says more than a missing file or a conflict with it.
                 raise

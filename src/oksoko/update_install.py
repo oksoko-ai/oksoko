@@ -88,6 +88,10 @@ class _MissingGitError(UpdateError):
     """The source updater needs system Git."""
 
 
+class _ActivationRefused(UpdateError):
+    """Activation stopped before replacing the wrapper."""
+
+
 def _owned_directory(info: os.stat_result, *, private: bool = False) -> None:
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & (0o077 if private else 0o022):
         raise UnsafeDirectoryError(_UNSAFE + permission_hint())
@@ -135,7 +139,21 @@ def apply_blocker() -> str | None:
 def _service_managed(home: Path, source: Path) -> bool:
     if source.is_relative_to((home / ".local/share/oksoko-panel/releases").resolve()):
         return True
-    if os.environ.get("INVOCATION_ID") or any(
+    units = ("oksoko.service", "oksoko-bot.service", "oksoko-panel.service")
+    if sys.platform.startswith("linux"):
+        try:
+            groups = Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            groups = []
+        paths = [path for line in groups if (path := line.split(":", 2)[-1]).startswith("/") and path != "/"]
+        if any(unit in path.split("/") for path in paths for unit in units):
+            return True
+        # A terminal runs its shells in a scope of their own. A process directly in a service, or without
+        # a readable control group, can belong to an installation under another unit name.
+        in_service = any(path.rstrip("/").endswith(".service") for path in paths)
+        if os.environ.get("INVOCATION_ID") and (in_service or not paths):
+            return True
+    if any(
         "oksoko" in os.environ.get(name, "").lower() for name in ("LAUNCH_JOBKEY_LABEL", "XPC_SERVICE_NAME")
     ):
         return True
@@ -146,7 +164,6 @@ def _service_managed(home: Path, source: Path) -> bool:
         Path(base) / scope for base in ("/etc/systemd", "/usr/lib/systemd", "/lib/systemd")
         for scope in ("system", "user")
     ))
-    units = ("oksoko.service", "oksoko-bot.service", "oksoko-panel.service")
     if any(os.path.lexists(directory / unit) for directory in directories for unit in units):
         return True
     if systemctl := find_executable_on_path("systemctl"):
@@ -441,12 +458,13 @@ def _activate(installation: _Installation, directory_fd: int | None, source: Pat
             (installation.contents, installation.wrapper_stat),
         )
         return
-    fd, filename = tempfile.mkstemp(prefix=".oksoko-update-", dir=installation.wrapper.parent)
-    temporary = Path(filename)
+    temporary = None
+    replacing = False
     try:
-        _write_wrapper(
-            fd, _wrapper_contents(installation.interpreter, source, desktop_data=installation.desktop_data), 0o755,
-        )
+        contents = _wrapper_contents(installation.interpreter, source, desktop_data=installation.desktop_data)
+        fd, filename = tempfile.mkstemp(prefix=".oksoko-update-", dir=installation.wrapper.parent)
+        temporary = Path(filename)
+        _write_wrapper(fd, contents, stat.S_IMODE(installation.wrapper_stat.st_mode))
         with _wrapper_directory(installation.home) as live_fd:
             contents, info = _read_wrapper(live_fd)
             if (not os.path.samestat(os.fstat(directory_fd), os.fstat(live_fd))
@@ -454,12 +472,18 @@ def _activate(installation: _Installation, directory_fd: int | None, source: Pat
                     or not os.path.samestat(info, installation.wrapper_stat)
                     or info.st_ctime_ns != installation.wrapper_stat.st_ctime_ns):
                 raise UpdateError("The installed wrapper changed during the update. Retry through the current wrapper.")
+            replacing = True
             os.replace(temporary.name, _WRAPPER, src_dir_fd=live_fd, dst_dir_fd=live_fd)
+    except (OSError, ValueError, UpdateError) as exc:
+        if replacing:
+            raise
+        raise _ActivationRefused(str(exc)) from exc
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -505,7 +529,11 @@ def _install_release(version: str, *, bootstrap: bool = False) -> dict:
                 _write_wrapper(fd, installation.contents, stat.S_IMODE(installation.wrapper_stat.st_mode))
                 # Once activation starts, retain the source even if the process is interrupted.
                 keep = True
-                _activate(installation, directory_fd, repo / "src")
+                try:
+                    _activate(installation, directory_fd, repo / "src")
+                except (_ActivationRefused, windows_install.WrapperChangedError):
+                    keep = False
+                    raise
             finally:
                 if not keep:
                     if installation.windows:

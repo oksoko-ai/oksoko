@@ -1466,11 +1466,8 @@ def render_integration_dry_run(
         env = {key: str(path.resolve())
                for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME")
                if (path := configured_xdg_path(os.environ, key))}
-    if external_args and "--external-workflows" in external_args:
-        if multi_project:
-            env.update(workflow_root_environment())
-        elif workflow_root := os.environ.get("OKSOKO_WEB_PROJECT_ROOT"):
-            env["OKSOKO_WEB_PROJECT_ROOT"] = workflow_root
+    if multi_project and external_args and "--external-workflows" in external_args:
+        env.update(workflow_root_environment())
     json_entry: dict[str, Any] = {"command": command, "args": args}
     toml_args = "[" + ", ".join(_toml_string(item) for item in args) + "]"
     toml = f"[mcp_servers.oksoko]\ncommand = {_toml_string(command)}\nargs = {toml_args}\n"

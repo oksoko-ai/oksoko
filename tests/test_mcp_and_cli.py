@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
@@ -49,9 +50,8 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
         flags = ["--external-workflows", "--external-owner-key-file", str(key)]
         settings = {
             "OKSOKO_HOME": str(self.root.resolve(strict=True) / "oksoko_home"),
-            "OKSOKO_WEB_PROJECT_ROOT": str(self.root),
         }
-        with patch.dict(os.environ, settings):
+        with patch.dict(os.environ, {**settings, "OKSOKO_WEB_PROJECT_ROOT": str(self.root)}):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(cli_main(["--json", "--project", str(self.proj), "integrate", "--dry-run", *flags]), 0)
@@ -67,7 +67,8 @@ class TestMcpCliAndExtensibility(unittest.TestCase):
             server = preview[client]["mcpServers"]["oksoko"]
             self.assertEqual(server["env"], expected)
             self.assertEqual(server["args"][-3:], ["--external-owner-key-file", str(key), "--external-workflows"])
-        self.assertIn("OKSOKO_WEB_PROJECT_ROOT", preview["codex_cli (~/.codex/config.toml)"])
+        server = tomllib.loads(preview["codex_cli (~/.codex/config.toml)"])["mcp_servers"]["oksoko"]
+        self.assertEqual(server["env"], expected)
         self.assertEqual(sorted(self.root.iterdir()), [self.proj])
 
     def test_external_worker_preflight_is_opt_in_and_uses_cached_quota(self) -> None:

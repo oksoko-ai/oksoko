@@ -224,7 +224,7 @@ MESSAGES_TR: dict[str, str] = {
     ),
     "delivery_discarded": "Bu değişiklik paketi Oksoko’da atıldı.",
     "delivery_reconfirm": "Önceki ret bu pakete doğrulanabilir biçimde bağlı değil. Yeni karttan karar verin.",
-    "delivery_rejected": "#{job} için değişiklik paketi reddedildi.",
+    "delivery_rejected": "#{job} için değişiklik paketi Telegram’da reddedildi. Paket Oksoko panelinde ve CLI’da duruyor.",
     "diff_empty": "Dosya içeriklerinde gösterilecek metin farkı yok.",
     "diff_skipped": "{path}: dosya büyük, ikili veya güvenli olarak okunamadı.",
     "diff_truncated": "… (değişikliğin devamı gösterilmedi)",
@@ -1377,7 +1377,9 @@ class Bot:
                 name = " ".join(value for key in ("first_name", "last_name")
                                 if isinstance(value := user.get(key), str))
                 # These fixed replies may go to an unapproved pairing candidate.
-                accepted = self.pairing_hook("private", sender, sender, text, name, user.get("username"))
+                args = ("private", sender, sender, text, name, user.get("username"))
+                date = message.get("date")
+                accepted = self.pairing_hook(*args, date) if type(date) is int else self.pairing_hook(*args)
                 self.api.call("sendMessage", chat_id=sender, text=PAIRING_PROMPT if accepted else msg("pairing_invalid"))
                 return
         if not private or sender not in self.config.allowed_user_ids:
@@ -2968,7 +2970,15 @@ def run(paths: OksokoPaths, *, once: bool = False, pairing_hook: Callable[..., d
     state = _state_dir(paths)
     with ExitStack() as resources:
         try:
-            lock = resources.enter_context(_telegram_lock(paths))
+            # A status probe can briefly take the same lock while the new bot starts.
+            for attempt in range(6):
+                try:
+                    lock = resources.enter_context(_telegram_lock(paths))
+                    break
+                except BlockingIOError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.05)
             _write_lock_owner(lock, "starting")
         except BlockingIOError:
             raise BotError("Another oksoko bot is already running for this Oksoko home") from None

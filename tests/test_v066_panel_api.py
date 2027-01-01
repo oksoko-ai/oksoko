@@ -69,6 +69,9 @@ class PanelApiContractTests(unittest.TestCase):
         class FakeRequest:
             response = b""
 
+            def settimeout(self, _timeout):
+                pass
+
             @staticmethod
             def recv(_size, _flags):
                 return b"GET / HTTP/1.1\r\nAccept-Language: en\r\n\r\n"

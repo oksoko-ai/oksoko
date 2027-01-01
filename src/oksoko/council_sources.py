@@ -181,7 +181,7 @@ def verify_checked_out_sources(directory, sources):
         except (OSError, SecurityError, UnsafePathError):
             data = None
         if data is None or sha256(data).hexdigest() != digest:
-            raise GitError("An isolated checkout does not hold the pinned bytes of a required source. Git attributes "
+            raise GitError(f"An isolated checkout does not hold the pinned bytes of required source {path!r}. Git attributes "
                            "or line-ending settings, a local replacement ref, or another file whose name differs only "
                            "in letter case can cause this.")
 

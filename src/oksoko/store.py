@@ -846,9 +846,11 @@ class StateStore:
     def __init__(
         self, db_path: Path, *, verify_delivery: Callable[[TaskRecord], Callable[[], None]] | None = None,
         create: bool = True, read_only: bool = False, immutable: bool = False, allow_missing: bool = False,
+        worktrees_dir: Path | None = None,
     ) -> None:
         platform = get_platform()
         self.db_path = db_path
+        self._worktrees_dir = worktrees_dir
         self._verify_delivery = verify_delivery
         self._refused_launches: set[str] = set()  # Granted attempts whose agent a last check kept from starting.
         self._immutable = immutable
@@ -2016,10 +2018,10 @@ class StateStore:
         with closing(self._connect()) as conn:
             return self._require_active_project_tx(conn, project_id)["pending_restore_id"]
 
-    def pending_restore_ids(self) -> set[str]:
+    def pending_restore_ids(self) -> set[str] | None:
         with self.read_transaction() as conn:
             if not any(row["name"] == "pending_restore_id" for row in conn.execute("PRAGMA table_info(projects)")):
-                return set()
+                return None
             return {row[0] for row in conn.execute(
                 "SELECT pending_restore_id FROM projects WHERE pending_restore_id IS NOT NULL"
             )}
@@ -2394,17 +2396,17 @@ class StateStore:
                        AND deliverable_path IS NULL ORDER BY task_id""", (project_id,))
                 if os.path.lexists(task["worktree_path"])
             ]
-            if any(item["manifest_sha256"] is None for item in deliveries):
-                return {"status": "blocked", **result, "blockers": ["unverified_deliverable"],
-                        "unresolved_deliverables": deliveries}
+            unverified = [item["task_id"] for item in deliveries if item["manifest_sha256"] is None]
             if (deliveries or checkouts) and not discard_deliverables:
+                blockers = (["unverified_deliverable"] if unverified else ["deliverable"] * bool(deliveries))
                 return {"status": "blocked", **result,
-                        "blockers": ["deliverable"] * bool(deliveries) + ["retained_checkout"] * bool(checkouts),
+                        "blockers": blockers + ["retained_checkout"] * bool(checkouts),
                         "unresolved_deliverables": deliveries, "retained_checkouts": checkouts}
             for item in deliveries:
-                self.append_event("deliverable.discarded", "oksoko.user",
-                                  {"manifest_sha256": item["manifest_sha256"]},
-                                  project_id=project_id, task_id=item["task_id"], conn=tx)
+                if item["manifest_sha256"] is not None:
+                    self.append_event("deliverable.discarded", "oksoko.user",
+                                      {"manifest_sha256": item["manifest_sha256"]},
+                                      project_id=project_id, task_id=item["task_id"], conn=tx)
             self._cancel_reserved_jobs_tx(tx, project_id, "forget")
             if tx.execute("SELECT 1 FROM sqlite_master WHERE name='project_preferences' AND type='table'").fetchone():
                 tx.execute("DELETE FROM project_preferences WHERE project_id=?", (project_id,))
@@ -2414,6 +2416,8 @@ class StateStore:
                        "pending_restore_manifest_sha256 = NULL, updated_at = ? WHERE project_id = ?",
                        ("archived:" + project_id, now, project_id))
             details = {"retained_checkouts": [item["task_id"] for item in checkouts]} if checkouts else {}
+            if unverified:
+                details["unverified_deliverables"] = unverified
             if abandoned:
                 details["abandoned_restore"] = pending_id or "unidentified"
             self.append_event("project.forgotten", "oksoko.user", details, project_id=project_id, conn=tx)
@@ -2508,17 +2512,32 @@ class StateStore:
             wt = WorkspaceType(wt_raw)
         except ValueError:
             wt = WorkspaceType.DEVELOPMENT
+        name = row["name"]
+        try:
+            raw_grants = row["provider_grants_json"] if "provider_grants_json" in row.keys() else None
+            raw_policy = (row["allowed_providers_json"], "{}" if raw_grants in (None, "") else raw_grants,
+                          row["quota_reserves_json"])
+            if not all(isinstance(raw, str) for raw in raw_policy):
+                raise ValueError("Invalid project policy encoding")
+            allowed, grants, reserves = map(json.loads, raw_policy)
+            if (not isinstance(allowed, list) or not all(isinstance(item, str) for item in allowed)
+                    or not isinstance(grants, dict) or not all(isinstance(grant, str) for grant in grants.values())
+                    or not isinstance(reserves, dict)
+                    or not all(type(value) in (float, int) and math.isfinite(value) for value in reserves.values())):
+                raise ValueError("Invalid project policy")
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            name = f"{name} (damaged)"
+            allowed, grants, reserves = [], {}, {}
         return ProjectRecord(
             project_id=row["project_id"],
-            name=row["name"],
+            name=name,
             canonical_path=row["canonical_path"],
-            allowed_providers=json.loads(row["allowed_providers_json"]),
-            provider_grants=(json.loads(row["provider_grants_json"] or "{}")
-                             if "provider_grants_json" in row.keys() else {}),
+            allowed_providers=allowed,
+            provider_grants=grants,
             auto_failover=bool(row["auto_failover"]),
             auto_resume=bool(row["auto_resume"]),
             routing_policy=row["routing_policy"],
-            quota_reserves=json.loads(row["quota_reserves_json"]),
+            quota_reserves=reserves,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             workspace_type=wt,
@@ -2768,7 +2787,7 @@ class StateStore:
         resolved, identity = self._identify_project(path)
         if self._allow_missing and not self._db_ready_if_exists():
             return None
-        conn = self._connect()
+        conn = self._project_read_connection()
         try:
             row = self._single_project_alias(self._project_aliases(conn, resolved, identity))
             if row and row["directory_identity"] not in (None, identity):
@@ -2981,22 +3000,34 @@ class StateStore:
             conn.close()
 
     def get_project(self, project_id: str) -> ProjectRecord | None:
-        with closing(self._connect()) as conn:
+        with closing(self._project_read_connection()) as conn:
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             return self._row_to_project(row) if row and not self._is_forgotten(row) else None
 
     def get_project_and_directory(self, project_id: str) -> tuple[ProjectRecord, str | None] | None:
         """Return a project with its recorded directory identity, as one snapshot."""
-        with closing(self._connect()) as conn:
+        with closing(self._project_read_connection()) as conn:
             row = conn.execute("SELECT * FROM projects WHERE project_id = ?", (project_id,)).fetchone()
             if row is None or self._is_forgotten(row):
                 return None
             return self._row_to_project(row), row["directory_identity"] if "directory_identity" in row.keys() else None
 
+    def _project_read_connection(self) -> sqlite3.Connection:
+        # Let project readers report damaged policy text instead of aborting iteration.
+        def decode(raw: bytes) -> str | bytes:
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return raw
+
+        conn = self._connect()
+        conn.text_factory = decode
+        return conn
+
     def list_projects(self) -> list[ProjectRecord]:
         if self._allow_missing and not self._db_ready_if_exists():
             return []
-        with closing(self._connect()) as conn:
+        with closing(self._project_read_connection()) as conn:
             return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
                     if not self._is_forgotten(row)]
 
@@ -3010,7 +3041,7 @@ class StateStore:
 
     def project_directory_records(self) -> list[tuple[str, Path, str | None, str, str | None]]:
         """Read each active directory with its purpose and optional internal registration evidence."""
-        with closing(self._connect()) as conn:
+        with closing(self._project_read_connection()) as conn:
             return [(row["project_id"], Path(row["canonical_path"]), row["directory_identity"],
                      row["workspace_type"] if "workspace_type" in row.keys() else "development",
                      row["internal_workspace_identity"] if "internal_workspace_identity" in row.keys() else None)
@@ -3018,7 +3049,7 @@ class StateStore:
 
     def archived_project_directories(self) -> list[tuple[str, Path, str | None]]:
         """Retain origin metadata for stale context and exact-digest delivery receipts."""
-        with closing(self._connect()) as conn:
+        with closing(self._project_read_connection()) as conn:
             return [(row["project_id"], Path(row["archived_path"] if "archived_path" in row.keys()
                                               else row["canonical_path"]), row["directory_identity"])
                     for row in conn.execute("SELECT * FROM projects") if self._is_forgotten(row)]
@@ -5569,15 +5600,28 @@ class StateStore:
 
     def workspace_checkouts(self, directory: Path) -> list[Path]:
         """Return the recorded checkouts of the internal projects in a private workspace."""
-        if self._allow_missing and not self._db_ready_if_exists():
+        if self._worktrees_dir is None or (self._allow_missing and not self._db_ready_if_exists()):
             return []
         prefix = os.path.join(os.path.realpath(directory), "")
+        root = self._worktrees_dir.absolute()
+        checkouts = []
         with closing(self._connect()) as conn:
-            return [Path(path) for path, in conn.execute(
-                """SELECT tasks.worktree_path FROM projects JOIN tasks USING (project_id)
+            for project_id, raw in conn.execute(
+                """SELECT projects.project_id, CAST(tasks.worktree_path AS BLOB)
+                   FROM projects JOIN tasks USING (project_id)
                    WHERE substr(projects.canonical_path, 1, ?) = ? AND typeof(tasks.worktree_path) = 'text'
                    ORDER BY tasks.worktree_path""", (len(prefix), prefix),
-            )]
+            ):
+                try:
+                    path_text = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                path = Path(path_text)
+                if ("\x00" not in path_text and path.is_absolute() and path_text == os.path.normpath(path_text)
+                        and str(path) == path_text and str(path.parent.parent) == str(root)
+                        and path.parent.name == project_id):
+                    checkouts.append(path)
+        return checkouts
 
     def inspect_project_queue(self, project_id: str) -> list[dict[str, Any]]:
         """Read queue entries and identify unapplied deliveries by their recorded digests."""

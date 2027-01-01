@@ -299,7 +299,7 @@ class ForgetTests(unittest.TestCase):
     def test_digestless_and_pending_deliverables_and_exact_discard(self):
         delivery = self.paths.delivery_location(self.project_id, "worker")
         delivery.mkdir(parents=True)
-        self.assertEqual(self.forget(discard_deliverables=True)["blockers"], ["unverified_deliverable"])
+        self.assertEqual(self.forget()["blockers"], ["unverified_deliverable"])
         manifest = delivery / "manifest.json"
         original = b'{"task_id":"worker","files":[]}'
         digest = hashlib.sha256(original).hexdigest()

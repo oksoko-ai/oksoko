@@ -1388,7 +1388,7 @@ class ReplacedDirectoryTests(unittest.TestCase):
                 git_utils._mkdir_private(state)
                 git_utils._mkdir_private(state / name)
                 self.assertEqual(git_utils.restore_backups(project), {name: 0})
-                for pending in (lambda: {restore_id}, set, None):
+                for pending in (lambda: {restore_id}, lambda: None, None):
                     with self.assertRaisesRegex(git_utils.GitError, "Selected backup has a pending restore"):
                         git_utils.restore_backups(project, remove=[name], pending_ids=pending)
                     self.assertTrue((state / name).is_dir())

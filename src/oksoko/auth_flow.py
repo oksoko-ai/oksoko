@@ -548,6 +548,7 @@ class AuthFlowService:
     def _monitor(self, flow: _Flow) -> None:
         output = _TerminalOutput()
         eof = False
+        exited = False
         verifier = None
         result: list[bool] = []
 
@@ -570,8 +571,12 @@ class AuthFlowService:
                     exit_code = flow.proc.poll()
                     if exit_code is not None:
                         if not eof:
-                            # Descendants may still own the terminal or pipe.
-                            break
+                            # An empty nonblocking read can race with exit. After rechecking,
+                            # a pipe that stays open may belong to a descendant.
+                            if exited or exit_code != 0:
+                                break
+                            exited = True
+                            continue
                         if exit_code != 0:
                             break
                         if verifier is None:

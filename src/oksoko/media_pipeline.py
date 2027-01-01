@@ -217,7 +217,7 @@ def _inspect_zip(source: IO[bytes], limits: MediaLimits, deadline: float, clock:
     try:
         with zipfile.ZipFile(_BoundedArchiveReader(source, limits.max_zip_directory_bytes)) as archive:
             _check_zip_members(archive, limits, deadline, clock)
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, UnicodeDecodeError) as exc:
         raise MediaPipelineError("Office file is not a valid ZIP container") from exc
 
 
@@ -345,18 +345,19 @@ def discover_media_tools(
             try:
                 real = candidate.resolve(strict=True)
                 dir_mode = directory.stat().st_mode
-                mode = real.stat().st_mode
-            except OSError:
-                continue
-            if not stat.S_ISREG(mode) or not os.access(real, os.X_OK):
-                continue
-            if workspace is not None and (real == workspace or workspace in real.parents):
-                result = ToolDiscovery(name, False, reason="inside workspace; ignored as untrusted")
+            except (OSError, RuntimeError):
                 continue
             if dir_mode & (stat.S_IWGRP | stat.S_IWOTH) and not dir_mode & stat.S_ISVTX:
                 result = ToolDiscovery(name, False, reason="writable directory; ignored as untrusted")
                 continue
-            result = ToolDiscovery(name, True, str(candidate))
+            try:
+                _trusted_tool_path(real, workspace, executable=True)
+            except (OSError, MediaPipelineError):
+                continue
+            except ValueError as exc:
+                result = ToolDiscovery(name, False, reason=str(exc))
+                continue
+            result = ToolDiscovery(name, True, str(real))
             break
         found[name] = result
     return found
@@ -412,14 +413,14 @@ def _run_media_process(argv: list[str], *, cwd: Path, env: dict[str, str], shell
         return subprocess.CompletedProcess(argv, child.returncode, stdout.read(max_output_bytes + 1))
 
 
-def _trusted_tool_path(path: str | Path, root: Path, *, executable: bool) -> Path:
+def _trusted_tool_path(path: str | Path, root: Path | None, *, executable: bool) -> Path:
     """Validate a tool path; ValueError messages name the failed check but never include paths."""
     candidate = Path(path)
     if not candidate.is_absolute():
         raise ValueError("tool path is not absolute")
     if ".." in candidate.parts:
         raise ValueError("tool path contains a '..' component")
-    if candidate == root or root in candidate.parents:
+    if root is not None and (candidate == root or root in candidate.parents):
         raise ValueError("tool path is inside the workspace root")
     _reject_link_components(candidate)
     mode = candidate.stat().st_mode

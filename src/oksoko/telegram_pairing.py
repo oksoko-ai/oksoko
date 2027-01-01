@@ -142,7 +142,8 @@ def _frame(connection: socket.socket) -> bytes:
 
 
 def forward_pairing(paths: OksokoPaths, token: str, chat_type: str, chat_id: int,
-                    from_id: int, text: str, display_name: str, username: str | None) -> dict | None:
+                    from_id: int, text: str, display_name: str, username: str | None,
+                    message_date: int | None = None) -> dict | None:
     """Forward a pairing attempt from a separate bot process over authenticated loopback."""
     if chat_type != "private" or not _user_id(from_id) or type(chat_id) is not int or chat_id != from_id:
         return None
@@ -150,8 +151,11 @@ def forward_pairing(paths: OksokoPaths, token: str, chat_type: str, chat_id: int
         return None
     try:
         port, pairing_id = _read_lock_record(paths, _BRIDGE_LOCK).decode("ascii").split()
-        payload = json.dumps([pairing_id, _digest(text.strip().split()[1]).hex(),
-                              from_id, _name(display_name, token), _username(username)]).encode()
+        fields = [pairing_id, _digest(text.strip().split()[1]).hex(),
+                  from_id, _name(display_name, token), _username(username)]
+        if message_date is not None:
+            fields.append(message_date)
+        payload = json.dumps(fields).encode()
         request = _signature(token, b"pairing request ", payload) + b" " + payload
         with socket.create_connection(("127.0.0.1", int(port)), timeout=0.5) as connection:
             connection.sendall(request + b"\n")
@@ -167,6 +171,7 @@ class _Session:
     id: str
     token: str = field(repr=False)
     code_hash: bytes = field(repr=False)
+    started_at: float
     expires_at: float
     deadline: float
     state: str = "waiting"
@@ -241,8 +246,9 @@ class TelegramPairingManager:
                 return _error("Telegram pairing is closed.")
             if self._session is not None and self._session.state in _ACTIVE:
                 self._finish(self._session, "cancelled")
-            session = _Session(secrets.token_urlsafe(18), token, _digest(code),
-                               self._clock() + ttl_seconds, self._monotonic() + ttl_seconds)
+            now = self._clock()
+            session = _Session(secrets.token_urlsafe(18), token, _digest(code), now,
+                               now + ttl_seconds, self._monotonic() + ttl_seconds)
             self._session = session
             session.expiry = threading.Timer(ttl_seconds, self._expire, args=(session,))
             session.expiry.daemon = True
@@ -305,10 +311,12 @@ class TelegramPairingManager:
         return None
 
     def _match(self, session: _Session, digest: bytes, user_id: int,
-               display_name: str, username: str | None) -> dict | None:
+               display_name: str, username: str | None, message_date: int | None = None) -> dict | None:
         with self._lock:
             self._refresh(session)
             if session.state != "waiting":
+                return None
+            if type(message_date) is int and message_date < int(session.started_at):
                 return None
             if not hmac.compare_digest(session.code_hash, digest):
                 session.attempts += 1
@@ -323,13 +331,15 @@ class TelegramPairingManager:
             return {"message": PAIRING_PROMPT}
 
     def handle_incoming_message(self, chat_type: str, chat_id: int, from_id: int,
-                                text: str, display_name: str, username: str | None) -> dict | None:
+                                text: str, display_name: str, username: str | None,
+                                message_date: int | None = None) -> dict | None:
         if chat_type != "private" or not _user_id(from_id) or type(chat_id) is not int or chat_id != from_id:
             return None
         match = _COMMAND.fullmatch(text.strip()) if isinstance(text, str) else None
         with self._lock:
             if match and self._session is not None:
-                return self._match(self._session, _digest("".join(match.groups())), from_id, display_name, username)
+                return self._match(self._session, _digest("".join(match.groups())), from_id,
+                                   display_name, username, message_date)
         return None
 
     def get_pairing(self, pairing_id: str, *, include_expert: bool = False) -> dict:
@@ -502,17 +512,17 @@ class TelegramPairingManager:
             signature, _, payload = _frame(connection).partition(b" ")
             if not hmac.compare_digest(signature, _signature(token, b"pairing request ", payload)):
                 return
-            pairing_id, raw_digest, user_id, display_name, username = json.loads(payload)
+            pairing_id, raw_digest, user_id, display_name, username, *dates = json.loads(payload)
             if pairing_id != session.id or not _user_id(user_id):
                 return
             digest = bytes.fromhex(raw_digest)
-            if self._match(session, digest, user_id, display_name, username):
+            if self._match(session, digest, user_id, display_name, username, *dates):
                 connection.sendall(_signature(token, b"pairing accepted ", payload) + b"\n")
         except (OSError, TypeError, ValueError):
             pass
 
     def _poll_updates(self, session: _Session) -> tuple[str, int] | None:
-        offset = None
+        seen_through = None
         while not session.stop_waiting.is_set():
             with self._lock:
                 self._refresh(session)
@@ -523,8 +533,8 @@ class TelegramPairingManager:
             if remaining <= 0:
                 return
             try:
-                updates = self._request(token, "getUpdates", min(TELEGRAM_TIMEOUT, remaining),
-                                        offset=offset, timeout=1, allowed_updates=["message"])
+                # Sending an offset would confirm every earlier update, including ordinary bot messages.
+                updates = self._request(token, "getUpdates", min(TELEGRAM_TIMEOUT, remaining), timeout=1)
             except TelegramRequestError as exc:
                 if exc.status == 409:
                     with self._lock:
@@ -537,9 +547,9 @@ class TelegramPairingManager:
                     if not isinstance(update, dict) or type(update.get("update_id")) is not int:
                         continue
                     update_id = update["update_id"]
-                    if offset is not None and update_id < offset:
+                    if seen_through is not None and update_id <= seen_through:
                         continue
-                    offset = update_id + 1
+                    seen_through = update_id
                     user_id = self._poll_message(session, update.get("message"))
                     if user_id is not None:
                         return token, user_id
@@ -560,7 +570,8 @@ class TelegramPairingManager:
             return None
         name = " ".join(value for key in ("first_name", "last_name")
                         if isinstance(value := user.get(key), str))
-        if self._match(session, _digest(text.strip().split()[1]), user_id, name, user.get("username")):
+        if self._match(session, _digest(text.strip().split()[1]), user_id, name,
+                       user.get("username"), message.get("date")):
             return user_id
         return None
 

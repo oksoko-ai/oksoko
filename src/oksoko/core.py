@@ -908,7 +908,7 @@ class OksokoEngine:
             self._loaded_config = self.config
             self.store = StateStore(self.paths.db_file, verify_delivery=self._verify_checkpoint_delivery,
                                     create=not require_existing, read_only=read_only, immutable=immutable,
-                                    allow_missing=allow_missing_db)
+                                    allow_missing=allow_missing_db, worktrees_dir=self.paths.worktrees_dir)
             weakref.finalize(self, lifetime.pop_all().close)
         self.registry = registry or default_registry(
             disabled_names=set(config.disabled_adapters) if config else None,

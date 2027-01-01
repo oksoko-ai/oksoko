@@ -1268,9 +1268,11 @@ class PanelServer(http.server.ThreadingHTTPServer):
             return self.telegram_pairing.start_pairing()
 
     def process_request(self, request, client_address) -> None:
-        if not self.slots.acquire(blocking=False):
+        # Wait in the accept loop so waiting requests do not create more handlers.
+        if not self.slots.acquire(timeout=2):
             language = "en"
             try:
+                request.settimeout(0.1)
                 peek = request.recv(2048, socket.MSG_PEEK)
                 if b"accept-language: tr" in peek.lower():
                     language = "tr"

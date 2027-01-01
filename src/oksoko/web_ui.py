@@ -69,6 +69,7 @@ const deliverables = element('deliverables');
 const deliverableMessage = element('deliverable-message');
 const scopeInputs = Array.from(document.querySelectorAll('input[name="scope"]'));
 let deliveryKey = null;
+let deliveryLoadError = '';
 const active = new Set(['starting', 'leased', 'running']);
 const waiting = new Set(['queued', 'pending', 'paused_quota', 'blocked', 'needs_review']);
 let token = '';
@@ -283,7 +284,7 @@ function localDate(value) {
 
 function render(state) {
   const encoded = JSON.stringify(state);
-  if (encoded === previousState) return;
+  if (encoded === previousState && deliveryKey !== null) return;
   previousState = encoded;
   renderedState = state;
   const opened = new Set(Array.from(jobs.querySelectorAll('details[open][data-id]'), row => row.dataset.id));
@@ -327,7 +328,7 @@ function render(state) {
     jobs.append(row);
   }
   renderQuotas(state);
-  // Deliverables are verified on disk, so list them again only when a job finishes or starts.
+  // Verify deliverables again after a job starts or finishes, or after a failed request.
   const key = projects.value + '|' + finished.map(job => job.id + job.status).join(',') + '|' + running.length;
   if (key !== deliveryKey) {
     deliveryKey = key;
@@ -418,13 +419,20 @@ function showScope() {
 
 async function loadDeliverables(current) {
   const project = projects.value;
+  const key = deliveryKey;
   if (!project || !token) return;
   try {
     const data = await request('/api/projects/' + encodeURIComponent(project) + '/deliverables');
-    if (current !== generation || project !== projects.value) return;
+    if (current !== generation || project !== projects.value || key !== deliveryKey) return;
+    if (deliveryLoadError && deliverableMessage.textContent === deliveryLoadError) deliverableMessage.textContent = '';
+    deliveryLoadError = '';
     renderDeliverables(project, data.deliverables || []);
   } catch (error) {
-    if (current === generation) deliverableMessage.textContent = error.message;
+    if (current === generation && key === deliveryKey) {
+      deliveryKey = null;
+      deliveryLoadError = error.message;
+      deliverableMessage.textContent = deliveryLoadError;
+    }
   }
 }
 

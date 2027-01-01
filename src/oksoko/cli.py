@@ -227,7 +227,8 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
     )
     p_forget.add_argument("project_id_or_path")
     p_forget.add_argument("--confirm", action="store_true", help="Confirm removal of the registration")
-    p_forget.add_argument("--discard-deliverables", action="store_true", help="Discard pending verified packages and leave unreviewed checkouts behind")
+    p_forget.add_argument("--discard-deliverables", action="store_true",
+                          help="Discard pending delivery records, including those without a verified digest")
     p_forget.add_argument("--abandon-restore", action="store_true", help="Give up an interrupted restore whose checkout no longer exists")
     p_forget.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
 
@@ -1485,12 +1486,12 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 raise ValueError("Removing restore backups requires --confirm")
             from oksoko.git_utils import restore_backups
 
-            def pending_ids() -> set[str]:
+            def pending_ids() -> set[str] | None:
                 if engine is not None:
                     return engine.store.pending_restore_ids()
                 db_path = resolve_paths().db_file
                 if not os.path.lexists(db_path):
-                    return set()
+                    return None
                 return StateStore(db_path, read_only=True).pending_restore_ids()
 
             backups = restore_backups(args.root, remove=args.remove, pending_ids=pending_ids)
@@ -1956,10 +1957,17 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
             elif status == "forgotten":
                 print(f"Forgot project {result['project_id']}."
                       + (" Its interrupted restore was given up." if result.get("abandoned_restore") else ""))
+                for item in result.get("discarded_deliverables", ()):
+                    if item["manifest_sha256"] is None:
+                        print(f"Set aside the unverified delivery for task {item['task_id']}.")
                 if directory := result.get("kept_checkouts_dir"):
                     print(f"Checkouts remain in {directory}. Inspect each one before deleting it.")
             elif status == "blocked":
                 print("Project removal blocked by " + ", ".join(result["blockers"]) + ".")
+                for item in result.get("unresolved_deliverables", ()):
+                    if item["manifest_sha256"] is None:
+                        print(f"Task {item['task_id']} has a delivery without a verified digest. "
+                              "Use --discard-deliverables to set it aside when forgetting the project.")
                 if waiting := result.get("waiting_tasks"):
                     print("Cancel the listed tasks first" + _cancel_hint(result["canonical_path"], windows=os.name == "nt"))
                     print("Tasks: " + ", ".join(f"{task['task_id']} ({task['status']})" for task in waiting))
