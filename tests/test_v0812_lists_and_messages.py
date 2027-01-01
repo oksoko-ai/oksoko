@@ -23,7 +23,7 @@ from oksoko.telegram_bot import registered_project_identity, registered_projects
 
 class UserProjectListingTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.paths = resolve_paths(self.root / "oksoko")
         self.adapter = FakeAdapter("fixture")
         self.engine = OksokoEngine(
