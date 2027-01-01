@@ -1471,10 +1471,19 @@ class Bot:
         if status.get("duplicate"):
             return
         jobs = status.get("jobs") or []
-        lines = [msg("thread_status_header")] + [
-            msg("thread_status_line", title=job["title"], state=_PANEL_STATES.get(job["status"], job["status"]))
-            for job in jobs
-        ] if jobs else [msg("thread_no_jobs")]
+        lines = [msg("thread_status_header")]
+        for job in jobs:
+            line = msg("thread_status_line", title=job["title"], state=_PANEL_STATES.get(job["status"], job["status"]))
+            detail = (
+                (job.get("wait_reason") or {}).get("message")
+                or (job.get("recovery") or {}).get("message")
+                or (job.get("review_summary") or {}).get("notice")
+            )
+            if detail:
+                line += f" — {detail}"
+            lines.append(line)
+        if not jobs:
+            lines = [msg("thread_no_jobs")]
         card = self._new_card()
         payload = {"message": source}
         row = [self._button(card, msg("btn_thread_status"), "thread_status", payload, chat_id)]

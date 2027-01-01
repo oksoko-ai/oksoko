@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from oksoko.client_evidence import attempt_model_comparison, client_action_detail, reported_models
+from oksoko.adapters.claude import CLAUDE_PROBE_UNCLEAR_MESSAGE
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.conversation import _private_directory
@@ -31,8 +32,9 @@ from oksoko.git_utils import (
 )
 from oksoko.outcomes import SingleAnswer, WorkflowHistory, outcome_category, request_action, single_answer
 from oksoko.models import (
-    ErrorKind, Mode, PermissionScope, QuotaSnapshot, ReadLimit, Role, RoutingPolicy, TaskRecord, TaskStatus, WorkspaceType,
-    normalize_read_limit, normalize_subtask_dependencies, parse_iso, team_dependencies, team_recipe, team_worker_key,
+    Availability, ErrorKind, Mode, PermissionScope, QuotaSnapshot, ReadLimit, Role, RoutingPolicy, TaskRecord,
+    TaskStatus, WorkspaceType, normalize_read_limit, normalize_subtask_dependencies, parse_iso, team_dependencies,
+    team_recipe, team_worker_key,
 )
 from oksoko.panel_i18n import get_catalog, translate
 from oksoko.platform import UnsafePathError, get_platform
@@ -242,10 +244,79 @@ class WorkFailed(Exception):
     def __init__(
         self, message: str, *, status: str = "failed",
         verification: list[dict[str, Any]] | None = None,
+        error_kind: ErrorKind | None = None,
+        error_detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.verification = list(verification or ())
+        self.error_kind = error_kind
+        self.error_detail = error_detail
+
+
+def review_reason_text(code: str, lang: str) -> str:
+    key = f"review.reason.{code}"
+    if key in get_catalog(lang):
+        return translate(lang, key)
+    return translate(lang, "review.reason.error")
+
+
+def build_review_summary(
+    subjects: list[dict[str, Any]], *, answer_status: str, lang: str = "tr",
+) -> dict[str, Any]:
+    """Build one top-level review summary separating answer, worker checks, and final review."""
+    normalized: list[dict[str, Any]] = []
+    for item in subjects:
+        code = item.get("reason_code")
+        reason = item.get("reason")
+        reason_en = item.get("reason_en")
+        if code and not reason:
+            reason = review_reason_text(code, lang)
+        if code and not reason_en:
+            reason_en = review_reason_text(code, "en")
+        normalized.append({
+            "subject": item["subject"],
+            "stage": item.get("stage"),
+            "required": bool(item.get("required", False)),
+            "state": item["state"],
+            "provider": item.get("provider"),
+            "reason_code": code,
+            "reason": reason,
+            "reason_en": reason_en,
+        })
+    missing_optional = [item for item in normalized if item["state"] == "optional_missing"]
+    missing_required = [item for item in normalized if item["state"] == "required_missing"]
+    notice = None
+    notice_en = None
+    if missing_required:
+        reasons_tr = "; ".join(dict.fromkeys(
+            f"{item['subject']}: {item['reason']}" for item in missing_required if item.get("reason")
+        ))
+        reasons_en = "; ".join(dict.fromkeys(
+            f"{item['subject']}: {item['reason_en'] or item['reason']}" for item in missing_required
+            if item.get("reason_en") or item.get("reason")
+        ))
+        notice = translate("tr", "review.notice_required", count=len(missing_required), reasons=reasons_tr)
+        notice_en = translate("en", "review.notice_required", count=len(missing_required), reasons=reasons_en)
+    elif missing_optional:
+        reasons_tr = "; ".join(dict.fromkeys(
+            f"{item['subject']}: {item['reason']}" for item in missing_optional if item.get("reason")
+        ))
+        reasons_en = "; ".join(dict.fromkeys(
+            f"{item['subject']}: {item['reason_en'] or item['reason']}" for item in missing_optional
+            if item.get("reason_en") or item.get("reason")
+        ))
+        notice = translate("tr", "review.notice_optional", count=len(missing_optional), reasons=reasons_tr)
+        notice_en = translate("en", "review.notice_optional", count=len(missing_optional), reasons=reasons_en)
+    return {
+        "answer_status": answer_status,
+        "complete": not missing_required and not missing_optional,
+        "missing_optional": len(missing_optional),
+        "missing_required": len(missing_required),
+        "subjects": normalized,
+        "notice": notice if lang == "tr" else notice_en,
+        "notice_en": notice_en,
+    }
 
 
 def blocked_stage_message(kind: ErrorKind) -> str:
@@ -518,8 +589,17 @@ def remove_folder_copy(
         shutil.rmtree(copy, ignore_errors=True)
 
 
-def stage_key(job_id: str, stage: str) -> str:
-    return f"panel-work-{job_id}-{stage}"
+def stage_key(job_id: str, stage: str, attempt: int = 0) -> str:
+    base = f"panel-work-{job_id}-{stage}"
+    return base if attempt <= 0 else f"{base}-r{attempt}"
+
+
+def is_stage_key(job_id: str, stage: str, key: str) -> bool:
+    base = stage_key(job_id, stage)
+    if key == base:
+        return True
+    prefix = base + "-r"
+    return key.startswith(prefix) and key[len(prefix):].isdigit() and int(key[len(prefix):]) >= 1
 
 
 def work_providers(
@@ -718,6 +798,7 @@ class WorkExecution:
         self.agy_excluded = not self.allowed and any(self.engine.registry.is_native_agy(name) for name in allowed)
         self.reserves = self.owner.quota_reserves if self.owner else self.engine.config.quota_reserves
         self.timeout = min(_FOLDER_TIMEOUT, self.engine.config.default_timeout_seconds) if self.folder else _TIMEOUT
+        self._review_subjects: list[dict[str, Any]] = []
         self.source = json.dumps({
             "request": job["text"], "previous_chat_context": job["context"],
             "text_attachment": self.attachment if self.attachment and "text" in self.attachment else None,
@@ -844,10 +925,17 @@ class WorkExecution:
             )
 
     def _choose(self, allowed: list[str], role: Role = Role.DIRECTOR) -> str | None:
+        selected, _, _, _ = self._choose_with_reason(allowed, role)
+        return selected
+
+    def _choose_with_reason(
+        self, allowed: list[str], role: Role = Role.DIRECTOR,
+    ) -> tuple[str | None, str | None, str | None, str | None]:
         self.engine.refresh_config()
         allowed = work_providers(self.engine, allowed, has_folder=bool(self.folder))
         if not allowed:
-            return None
+            code = "no_other_eligible_profile"
+            return None, code, review_reason_text(code, "tr"), review_reason_text(code, "en")
         path = self._workspace("plan", allowed)
         decision = self.engine._route(
             project=self.owner, role=role, **self.preferences,
@@ -862,7 +950,81 @@ class WorkExecution:
             quota_pools=self.engine._quota_pools_map(),
             project_reserves=self.reserves,
         )
-        return decision.selected_provider
+        if decision.selected_provider is not None:
+            return decision.selected_provider, None, None, None
+        code = self._classify_ineligible_candidates(allowed, decision.candidates)
+        return None, code, review_reason_text(code, "tr"), review_reason_text(code, "en")
+
+    def _classify_ineligible_candidates(
+        self, allowed: list[str], candidates: list[dict[str, Any]],
+    ) -> str:
+        # Inspect real candidate rejections and cached snapshots so we never mislabel
+        # an unclear probe or unverified sign-in as "no other eligible profile" or "signed out".
+        notes: list[str] = []
+        statuses: list[str] = []
+        for item in candidates:
+            if item.get("provider") not in allowed:
+                continue
+            notes.append(str(item.get("note") or "").lower())
+            statuses.append(str(item.get("status") or "").lower())
+        snapshots = [snap for name in allowed if (snap := self.engine.store.get_quota_snapshot(name)) is not None]
+        snap_messages = [str(snap.error_message or "").lower() for snap in snapshots]
+        combined = " ".join([*notes, *statuses, *snap_messages])
+        if ("could not be checked" in combined
+                or CLAUDE_PROBE_UNCLEAR_MESSAGE.lower() in combined
+                or "probe_unclear" in combined):
+            return "probe_unclear"
+        if (any(snap.availability == Availability.AUTH_REQUIRED for snap in snapshots)
+                or "auth_required" in combined or "sign-in" in combined or "sign_in" in combined):
+            return "no_verified_sign_in"
+        if (any(snap.availability == Availability.EXHAUSTED for snap in snapshots)
+                or any(term in combined for term in ("quota", "exhausted", "reserve", "paused_quota"))):
+            return "quota"
+        return "no_other_eligible_profile"
+
+    def _classify_review_failure(self, exc: WorkFailed, allowed: list[str]) -> tuple[str, str, str]:
+        detail = (exc.error_detail or str(exc) or "").lower()
+        if exc.error_kind == ErrorKind.TIMEOUT or "timed out" in detail:
+            code = "timeout"
+        elif exc.status == "paused_quota" or exc.error_kind == ErrorKind.QUOTA_EXHAUSTED:
+            code = "quota"
+        elif "could not be checked" in detail or CLAUDE_PROBE_UNCLEAR_MESSAGE.lower() in detail:
+            code = "probe_unclear"
+        elif exc.error_kind == ErrorKind.AUTH_REQUIRED or "auth_required" in detail:
+            code = self._classify_ineligible_candidates(allowed, [])
+            if code == "no_other_eligible_profile":
+                code = "no_verified_sign_in"
+        elif exc.status == "blocked":
+            code = self._classify_ineligible_candidates(allowed, [])
+            if code == "no_other_eligible_profile":
+                code = "error"
+        else:
+            code = "error"
+        return code, review_reason_text(code, "tr"), review_reason_text(code, "en")
+
+    def _record_review_subject(
+        self,
+        subject: str,
+        *,
+        stage: str | None,
+        required: bool,
+        state: str,
+        provider: str | None = None,
+        reason_code: str | None = None,
+        reason: str | None = None,
+        reason_en: str | None = None,
+    ) -> None:
+        entry = {
+            "subject": subject,
+            "stage": stage,
+            "required": required,
+            "state": state,
+            "provider": provider,
+            "reason_code": reason_code,
+            "reason": reason,
+            "reason_en": reason_en,
+        }
+        self._review_subjects = [item for item in self._review_subjects if item["subject"] != subject] + [entry]
 
     def _independent(self) -> list[str]:
         if chosen := self.service.completed_stage(self.job_id, "roles"):
@@ -948,7 +1110,7 @@ class WorkExecution:
             _internal_workspace=True,
             routing_policy=self.owner.routing_policy if self.owner else self.engine.config.routing_policy,
         )
-        key = stage_key(self.job_id, name)
+        key = self.service.stage_dispatch_key(self.job_id, name)
         self.service.bind_stage(self.job_id, name, project.project_id, key)
         task = self.engine.store.find_task_by_idempotency_key(project.project_id, key)
         if workers and task:
@@ -1037,7 +1199,7 @@ class WorkExecution:
                     raise FolderError(reason) from None
         except QuotaAdmissionDenied:
             self.service.progress(self.job_id, name, "paused_quota", provider=pinned)
-            raise WorkFailed("Uygun ajan kotası dolu.", status="paused_quota") from None
+            raise WorkFailed("Uygun ajan kotası dolu.", status="paused_quota", error_kind=ErrorKind.QUOTA_EXHAUSTED) from None
         finally:
             done.set()
             watcher.join()
@@ -1054,27 +1216,49 @@ class WorkExecution:
         self.service.progress(self.job_id, name, outcome.task.status.value, provider=outcome.director_provider,
                               selection=selection, children=outcome.worker_results)
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
-            raise WorkFailed(quota_stage_message(outcome.task.error_message), status="paused_quota")
+            raise WorkFailed(
+                quota_stage_message(outcome.task.error_message), status="paused_quota",
+                error_kind=ErrorKind.QUOTA_EXHAUSTED, error_detail=outcome.task.error_message,
+            )
         if reason := client_action_detail(outcome.task.error_message):
-            raise WorkFailed(reason, status=outcome.task.status.value)
+            raise WorkFailed(
+                reason, status=outcome.task.status.value,
+                error_kind=outcome.task.error_kind, error_detail=outcome.task.error_message,
+            )
         if outcome.task.status == TaskStatus.NEEDS_REVIEW:
             if outcome.task.error_message == UNVERIFIED_INPUT_REASON:
                 raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review")
             raise WorkFailed(
                 "Bu adımın sonucu insan incelemesi gerektiriyor.",
                 status=TaskStatus.NEEDS_REVIEW.value,
+                error_kind=outcome.task.error_kind, error_detail=outcome.task.error_message,
             )
         if outcome.task.status == TaskStatus.BLOCKED:
             self._check_autopilot_cost([])
-            raise WorkFailed(blocked_stage_message(outcome.task.error_kind), status=TaskStatus.BLOCKED.value)
+            raise WorkFailed(
+                blocked_stage_message(outcome.task.error_kind), status=TaskStatus.BLOCKED.value,
+                error_kind=outcome.task.error_kind, error_detail=outcome.task.error_message,
+            )
         if outcome.task.error_kind == ErrorKind.TIMEOUT:
-            raise WorkFailed(f"Ajan bu adımı {self.timeout} saniye içinde tamamlayamadı.")
+            raise WorkFailed(
+                f"Ajan bu adımı {self.timeout} saniye içinde tamamlayamadı.",
+                error_kind=ErrorKind.TIMEOUT, error_detail=outcome.task.error_message,
+            )
         if outcome.task.error_kind == ErrorKind.POLICY_REFUSAL:
-            raise WorkFailed(translate("tr", "error.member_policy_refusal"))
+            raise WorkFailed(
+                translate("tr", "error.member_policy_refusal"),
+                error_kind=ErrorKind.POLICY_REFUSAL, error_detail=outcome.task.error_message,
+            )
         if outcome.task.status != TaskStatus.SUCCEEDED:
             if outcome.task.error_message in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON):
-                raise WorkFailed(outcome.task.error_message)
-            raise WorkFailed(translate("tr", "error.step_failed"))
+                raise WorkFailed(
+                    outcome.task.error_message, error_kind=outcome.task.error_kind,
+                    error_detail=outcome.task.error_message,
+                )
+            raise WorkFailed(
+                translate("tr", "error.step_failed"),
+                error_kind=outcome.task.error_kind, error_detail=outcome.task.error_message,
+            )
         output = _outcome_text(self.engine, outcome)
         if is_empty_answer(output):
             raise WorkFailed("Ajan geçerli bir sonuç döndürmedi.")
@@ -1301,19 +1485,44 @@ class WorkExecution:
         report = self._require_valid_result(output, task_id)
         deterministic = list(report.checks)
         allowed = self._remaining(producers)
-        if not self._choose(allowed):
+        chosen, reason_code, reason_tr, reason_en = self._choose_with_reason(allowed)
+        if not chosen:
+            code = reason_code or "no_other_eligible_profile"
+            self._record_review_subject(
+                "final_answer", stage="verify", required=False, state="optional_missing",
+                reason_code=code, reason=reason_tr, reason_en=reason_en,
+            )
+            label = (
+                "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor"
+                if code == "no_other_eligible_profile" else (reason_tr or review_reason_text(code, "tr"))
+            )
             return deterministic + [
                 {"label": "Yanıt alındı", "passed": True},
-                {"label": "Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor", "passed": None},
+                {"label": label, "passed": None},
             ]
         try:
             checks, passed = self._review("verify", output, allowed)
         except IncompleteStage:
             raise
-        except WorkFailed:
-            return deterministic + [{"label": "Bağımsız değerlendirme tamamlanamadı", "passed": None}]
+        except WorkFailed as exc:
+            code, reason_tr, reason_en = self._classify_review_failure(exc, allowed)
+            self._record_review_subject(
+                "final_answer", stage="verify", required=False, state="optional_missing",
+                reason_code=code, reason=reason_tr, reason_en=reason_en,
+            )
+            return deterministic + [{"label": reason_tr, "passed": None}]
         if passed is not None:
             self._record_agent_verdict(task_id, passed, checks)
+            self._record_review_subject(
+                "final_answer", stage="verify", required=False,
+                state="passed" if passed else "failed",
+                provider=checks[0].get("provider") if checks else None,
+            )
+        else:
+            self._record_review_subject(
+                "final_answer", stage="verify", required=False, state="optional_missing",
+                reason_code="review_unverified",
+            )
         return deterministic + checks
 
     def _require_valid_result(self, output: str, task_id: str) -> ResultValidationReport:
@@ -1337,6 +1546,7 @@ class WorkExecution:
         report = self._require_valid_result(text, outcome.task_id)
         passed = text.strip() == answer.expected
         check = {"label": "Exact answer", "passed": passed}
+        self._record_review_subject("final_answer", stage=None, required=False, state="not_requested")
         if not passed:
             raise WorkFailed("The agent returned an incorrect answer.", verification=[*report.checks, check])
         return text, [*report.checks, check]
@@ -1388,22 +1598,47 @@ class WorkExecution:
             providers.add(worker["provider"])
             output = worker.get("final_message") or worker.get("output") or ""
             reviewers = self._remaining({worker["provider"], outcome.director_provider})
-            if (worker.get("status") != TaskStatus.SUCCEEDED.value or not worker.get("task_id")
-                    or is_empty_answer(output) or not self._choose(reviewers)):
-                continue
+            subject = f"worker-{index}"
             phase = f"verify-worker-{index}"
+            if (worker.get("status") != TaskStatus.SUCCEEDED.value or not worker.get("task_id")
+                    or is_empty_answer(output)):
+                self._record_review_subject(subject, stage=phase, required=False, state="not_requested")
+                continue
+            chosen, reason_code, reason_tr, reason_en = self._choose_with_reason(reviewers)
+            if not chosen:
+                self._record_review_subject(
+                    subject, stage=phase, required=False, state="optional_missing",
+                    reason_code=reason_code or "no_other_eligible_profile",
+                    reason=reason_tr, reason_en=reason_en,
+                )
+                continue
             try:
                 checks, verdict = self._review(
                     phase, output, reviewers, critique=f"Worker subtask: {plan[index - 1].instruction}",
                 )
             except IncompleteStage:
                 raise
-            except WorkFailed:
+            except WorkFailed as exc:
+                code, reason_tr, reason_en = self._classify_review_failure(exc, reviewers)
+                self._record_review_subject(
+                    subject, stage=phase, required=False, state="optional_missing",
+                    reason_code=code, reason=reason_tr, reason_en=reason_en,
+                )
                 continue
             if verdict is not None:
                 self._record_agent_verdict(worker["task_id"], verdict, checks)
+                self._record_review_subject(
+                    subject, stage=phase, required=False,
+                    state="passed" if verdict else "failed",
+                    provider=checks[0].get("provider") if checks else None,
+                )
                 worker_checks.append({"label": f"Alt görev {index} değerlendirmesi", "passed": verdict,
                                       "detail": " ".join(check.get("detail", "") for check in checks)})
+            else:
+                self._record_review_subject(
+                    subject, stage=phase, required=False, state="optional_missing",
+                    reason_code="review_unverified",
+                )
         return text, self._review_task(text, providers, outcome.task_id) + worker_checks
 
     def _court(self) -> tuple[str, list[dict[str, Any]]]:
@@ -1419,9 +1654,31 @@ class WorkExecution:
             pinned=critic,
         )
         reviewers = self._remaining({author, submission.director_provider, critic, criticism.director_provider})
-        checks, verdict = self._review("verify", text, reviewers, pinned=judge, critique=critique)
-        if verdict is not None:
-            self._record_agent_verdict(submission.task_id, verdict, checks)
+        try:
+            checks, verdict = self._review("verify", text, reviewers, pinned=judge, critique=critique)
+        except WorkFailed as exc:
+            code, reason_tr, reason_en = self._classify_review_failure(exc, reviewers)
+            self._record_review_subject(
+                "final_answer", stage="verify", required=True, state="required_missing",
+                provider=judge, reason_code=code, reason=reason_tr, reason_en=reason_en,
+            )
+            raise
+        if verdict is None:
+            self._record_review_subject(
+                "final_answer", stage="verify", required=True, state="required_missing",
+                provider=judge, reason_code="review_unverified",
+            )
+            raise WorkFailed(
+                review_reason_text("review_unverified", "tr"),
+                status="needs_review",
+                verification=list(report.checks) + checks,
+            )
+        self._record_agent_verdict(submission.task_id, verdict, checks)
+        self._record_review_subject(
+            "final_answer", stage="verify", required=True,
+            state="passed" if verdict else "failed",
+            provider=checks[0].get("provider") if checks else judge,
+        )
         return _clean(f"## Yanıt\n{text}\n\n## Eleştiri\n{critique}"), list(report.checks) + checks
 
     def _tournament(self) -> tuple[str, list[dict[str, Any]]]:
@@ -1452,10 +1709,19 @@ class WorkExecution:
             used_judges.add(judge)
             if passed is not None:
                 self._record_agent_verdict(outcome.task_id, passed, checks)
+                self._record_review_subject(
+                    f"candidate-{label.lower()}", stage=phase, required=True,
+                    state="passed" if passed else "failed", provider=judge,
+                )
                 criteria = {check["criterion_id"]: check["passed"] for check in checks}
                 scores[label] = sum(criteria.values())
                 if criteria["scope"] and criteria["grounding"]:
                     qualified[label] = scores[label]
+            else:
+                self._record_review_subject(
+                    f"candidate-{label.lower()}", stage=phase, required=True,
+                    state="required_missing", provider=judge, reason_code="review_unverified",
+                )
             choices.append(answer)
             verdicts.extend({**check, "label": f"{label} · {check['label']}"} for check in checks)
         score_summary = ", ".join(f"{label} {score}/{len(_CRITERIA)}" for label, score in scores.items())
@@ -1627,11 +1893,19 @@ class WorkExecution:
                         )
                     failure_reasons.append(report.reason or "Deterministic verification failed.")
 
+            if not failure_reasons and verification_mode == "deterministic":
+                self._record_review_subject("final_answer", stage=None, required=False, state="not_requested")
             if not failure_reasons and verification_mode in ("independent_agent", "both"):
                 self._check_autopilot_limits(config, started_monotonic, started_utc, round_checks)
                 allowed = self._remaining({last_producer})
-                if not self._choose(allowed):
-                    reason = "Independent verification requires another eligible agent."
+                chosen, reason_code, reason_tr, reason_en = self._choose_with_reason(allowed)
+                if not chosen:
+                    code = reason_code or "no_other_eligible_profile"
+                    self._record_review_subject(
+                        "final_answer", stage=f"autopilot-verify-{repair_index + 1}", required=True,
+                        state="required_missing", reason_code=code, reason=reason_tr, reason_en=reason_en,
+                    )
+                    reason = reason_en or "Independent verification requires another eligible agent."
                     raise WorkFailed(reason, status="failed", verification=[*round_checks, {
                         "label": reason, "passed": False, "detail": reason,
                         "stop_reason": "verification_unavailable",
@@ -1644,6 +1918,11 @@ class WorkExecution:
                     except IncompleteStage:
                         raise
                     except WorkFailed as exc:
+                        code, reason_tr, reason_en = self._classify_review_failure(exc, allowed)
+                        self._record_review_subject(
+                            "final_answer", stage=f"autopilot-verify-{repair_index + 1}", required=True,
+                            state="required_missing", reason_code=code, reason=reason_tr, reason_en=reason_en,
+                        )
                         if exc.status in ("needs_review", "paused_quota", "blocked"):
                             raise
                         reason = str(exc) or "Independent verification could not be completed."
@@ -1655,9 +1934,22 @@ class WorkExecution:
                         round_checks.extend(agent_checks)
                         if passed is True:
                             self._record_agent_verdict(last_task_id, True, agent_checks)
+                            self._record_review_subject(
+                                "final_answer", stage=f"autopilot-verify-{repair_index + 1}", required=True,
+                                state="passed", provider=agent_checks[0].get("provider") if agent_checks else None,
+                            )
                         else:
                             if passed is False:
                                 self._record_agent_verdict(last_task_id, False, agent_checks)
+                                self._record_review_subject(
+                                    "final_answer", stage=f"autopilot-verify-{repair_index + 1}", required=True,
+                                    state="failed", provider=agent_checks[0].get("provider") if agent_checks else None,
+                                )
+                            else:
+                                self._record_review_subject(
+                                    "final_answer", stage=f"autopilot-verify-{repair_index + 1}", required=True,
+                                    state="required_missing", reason_code="review_unverified",
+                                )
                             failed_details = [
                                 check.get("detail") or check.get("label") or "Verification criterion failed."
                                 for check in agent_checks if check.get("passed") is not True

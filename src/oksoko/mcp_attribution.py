@@ -13,7 +13,7 @@ from oksoko.smart_routing import selection_line
 from oksoko.security import SecurityError, sanitize_persisted_text
 from oksoko.store import EXTERNAL_DIRECTOR_PROVIDER, StateStore
 from oksoko.work import WorkService, _attribution_label, _reported_count
-from oksoko.work_execution import phase_labels, stage_key, work_workspace
+from oksoko.work_execution import is_stage_key, phase_labels, stage_key, work_workspace
 
 
 def _object(raw: str | None) -> dict[str, Any]:
@@ -185,7 +185,7 @@ def workflow_evidence(service: WorkService, job_id: str, owner: str | None, proj
     for binding in bindings:
         stage, workspace, key = binding
         bounded = re.fullmatch(r"autopilot-(?:step-(?:[1-9]|10)|verify-[1-4]|repair-[1-3])", stage)
-        if (stage not in phase_labels and not bounded) or key != stage_key(job_id, stage):
+        if (stage not in phase_labels and not bounded) or not is_stage_key(job_id, stage, key):
             raise SecurityError("Invalid workflow stage binding")
         root = store.find_task_by_idempotency_key(workspace, key)
         if root is None:

@@ -713,6 +713,38 @@ _TRANSLATIONS = {
     'verification.independent': ('Bağımsız değerlendirme için ayrı bir uygun ajan gerekiyor', 'Independent review requires another eligible agent'),
     'verification.incomplete': ('Bağımsız değerlendirme tamamlanamadı', 'Independent review could not be completed'),
     'verification.subtask': ('Alt görev {count} değerlendirmesi', 'Subtask {count} review'),
+    'review.not_requested': ('İstenmedi', 'Not requested'),
+    'review.optional_missing': ('İsteğe bağlı değerlendirme eksik', 'Optional review missing'),
+    'review.required_missing': ('Zorunlu değerlendirme eksik', 'Required review missing'),
+    'review.passed': ('Geçti', 'Passed'),
+    'review.failed': ('Başarısız', 'Failed'),
+    'review.reason.no_other_eligible_profile': ('Bağımsız değerlendirme için başka bir uygun profil yok.', 'No other eligible profile is available for independent review.'),
+    'review.reason.no_verified_sign_in': ('Bağımsız değerlendirici için doğrulanmış bir oturum bulunamadı.', 'No verified sign-in is available for an independent reviewer.'),
+    'review.reason.probe_unclear': ('Bağımsız değerlendiricinin oturum durumu denetlenemedi.', 'The independent reviewer sign-in status could not be checked.'),
+    'review.reason.quota': ('Bağımsız değerlendiricinin kullanılabilir kotası yok.', 'No independent reviewer has available quota.'),
+    'review.reason.timeout': ('Bağımsız değerlendirme zaman aşımına uğradı.', 'Independent review timed out.'),
+    'review.reason.review_unverified': ('Bağımsız değerlendirme çıktısı doğrulanamadı.', 'Independent review output could not be verified.'),
+    'review.reason.error': ('Bağımsız değerlendirme tamamlanamadı.', 'Independent review could not be completed.'),
+    'review.notice_optional': ('Yanıt tamamlandı, ancak {count} isteğe bağlı bağımsız değerlendirme eksik: {reasons}', 'Answer completed, but {count} optional independent review(s) are missing: {reasons}'),
+    'review.notice_required': ('{count} zorunlu bağımsız değerlendirme tamamlanamadı: {reasons}', '{count} required independent review(s) could not be completed: {reasons}'),
+    'wait.another_job_running': ('Öncesinde başka bir iş çalışıyor.', 'Waiting behind another running job.'),
+    'wait.another_job_running_pos': ('Öncesinde başka bir iş çalışıyor (sıra konumu: {position}).', 'Waiting behind another running job (queue position {position}).'),
+    'wait.queued_behind_others': ('Sırada bekleyen {ahead} işin ardından çalışacak (sıra konumu: {position}).', 'Queued behind {ahead} earlier job(s) (queue position {position}).'),
+    'wait.no_runner_active': ('Etkin bir iş yürütücüsü yok (sıra konumu: {position}). Web panelini veya `oksoko work serve` komutunu başlatın.', 'No workflow runner is active (queue position {position}). Start the web panel or run `oksoko work serve`.'),
+    'wait.quota': ('Uygun ajan kotası bekleniyor (sıfırlanma zamanı bilinmiyor).', 'Waiting for eligible agent quota (reset time unknown).'),
+    'wait.quota_reset': ('Uygun ajan kotası bekleniyor (sıfırlanma: {reset_at}).', 'Waiting for eligible agent quota (resets at {reset_at}).'),
+    'wait.project_lock': ('Proje kilidi nedeniyle bekliyor (sıra konumu: {position}).', 'Waiting for project lock to clear (queue position {position}).'),
+    'wait.scheduled': ('Zamanlanan çalıştırma saati bekleniyor ({run_at}).', 'Waiting for scheduled time ({run_at}).'),
+    'wait.awaiting_approval': ('Çalıştırma zamanı için açık onay bekleniyor ({run_at}).', 'Waiting for explicit schedule approval ({run_at}).'),
+    'wait.ready': ('Sırada sonraki iş olarak çalışmaya hazır.', 'Ready to run next in queue.'),
+    'recovery.interrupted_step': ('{step} adımı kesildi (yazma yok, yeniden başlatma yeni ajan çağrısı kullanabilir; tamamlanan adımlar: {completed}). Önizleme için: {command}', 'Step `{step}` was interrupted (no file writes, resuming may use a new provider call; completed steps: {completed}). Preview next step: {command}'),
+    'recovery.cannot_resume_write': ('Dosya yazabilen adımlar bu yolla sürdürülemez.', 'Steps that could write files cannot be resumed this way.'),
+    'recovery.cannot_resume_cut': ('Kesilmiş veya doğrulanmamış yanıt üreten bir adım sürdürülemez.', 'A step that produced a cut or unverified answer cannot be resumed this way.'),
+    'recovery.cannot_resume_copy_changed': ('Seçilen klasör veya kaydedilmiş kopyası değiştiği için iş sürdürülemez.', 'The selected folder or its saved copy changed, so this job cannot be resumed.'),
+    'recovery.cannot_resume_running': ('Önceki denemenin sona erdiği doğrulanamadı.', 'The previous attempt is not proven to have ended.'),
+    'recovery.cannot_resume_context': ('İşin bağlamı veya adım kaydı doğrulanamadı.', 'The job context or stage record could not be verified.'),
+    'recovery.cannot_resume_other': ('Bu iş doğrudan sürdürülemez; inceleyip gerekirse iptal edin.', 'This job cannot be resumed directly; review and cancel it if needed.'),
+    'recovery.confirm_resume': ('Kesilen adımı sürdür', 'Resume interrupted step'),
     'onboarding.title': ('Kurulum', 'Setup'),
     'onboarding.help': ('Ajanlarınızı seçin, aboneliklerini doğrulayın, ardından planı hazırlayıp onaylayın.', 'Choose your agents, verify their subscriptions, then prepare and approve the plan.'),
     'onboarding.check': ('Kurulumu denetleyin', 'Check setup'),
@@ -820,7 +852,7 @@ if not check_catalogs():
 _LEGACY = {
     text: key
     for key, pair in _TRANSLATIONS.items()
-    if key.startswith(("error.", "phase.", "verification."))
+    if key.startswith(("error.", "phase.", "verification.", "review.", "wait.", "recovery."))
     for text in pair
     if "{" not in text
 }
@@ -906,12 +938,51 @@ def translate_service_text(lang: str, text: str) -> str:
 
 def english_job(job: dict[str, Any]) -> dict[str, Any]:
     # Translate only service labels, leaving the saved result and review details alone.
-    if job["error"]:
+    if job.get("error"):
         job["error"] = translate_service_text("en", job["error"])
     for field in ("steps", "verification"):
         for item in job.get(field, ()):
             if isinstance(label := item.get("label"), str):
                 item["label"] = " · ".join(translate_service_text("en", part) for part in label.split(" · "))
+    if isinstance(wait := job.get("wait_reason"), dict):
+        wait = dict(wait)
+        if isinstance(wait.get("message_en"), str):
+            wait["message"] = wait.pop("message_en")
+        elif isinstance(wait.get("message"), str):
+            wait["message"] = translate_service_text("en", wait["message"])
+        job["wait_reason"] = wait
+    if isinstance(summary := job.get("review_summary"), dict):
+        summary = dict(summary)
+        if isinstance(summary.get("notice_en"), str):
+            summary["notice"] = summary.pop("notice_en")
+        elif isinstance(summary.get("notice"), str):
+            summary["notice"] = translate_service_text("en", summary["notice"])
+        subjects = []
+        for subject in summary.get("subjects") or ():
+            if isinstance(subject, dict):
+                item = dict(subject)
+                if isinstance(item.get("reason_en"), str):
+                    item["reason"] = item.pop("reason_en")
+                elif isinstance(item.get("reason"), str):
+                    item["reason"] = translate_service_text("en", item["reason"])
+                subjects.append(item)
+        summary["subjects"] = subjects
+        job["review_summary"] = summary
+    if isinstance(recovery := job.get("recovery"), dict):
+        recovery = dict(recovery)
+        for field in ("message", "reason"):
+            en_key = f"{field}_en"
+            if isinstance(recovery.get(en_key), str):
+                recovery[field] = recovery.pop(en_key)
+            elif isinstance(recovery.get(field), str):
+                recovery[field] = translate_service_text("en", recovery[field])
+        job["recovery"] = recovery
+    for field in ("message", "reason"):
+        en_key = f"{field}_en"
+        if isinstance(job.get(en_key), str):
+            job[field] = job.pop(en_key)
+        elif isinstance(job.get(field), str):
+            job[field] = translate_service_text("en", job[field])
     return job
 
 

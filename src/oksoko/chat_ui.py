@@ -935,6 +935,16 @@ function jobCard(job, inChat) {
   card.append(head);
   const subtitle = [workflowLabel(job.mode), job.folder, job.run_at ? workDate(job.run_at) : '', job.attachment?.name];
   card.append(element('p', redact(subtitle.filter(Boolean).join(' · ')), 'work-muted'));
+  if (job.wait_reason?.message) {
+    const waitText = panelLocale.language === 'en' && job.wait_reason.message_en
+      ? job.wait_reason.message_en : job.wait_reason.message;
+    card.append(element('p', redact(waitText), 'work-muted'));
+  }
+  if (job.review_summary?.notice) {
+    const noticeText = panelLocale.language === 'en' && job.review_summary.notice_en
+      ? job.review_summary.notice_en : job.review_summary.notice;
+    card.append(element('p', redact(noticeText), 'work-muted'));
+  }
   if (job.error) card.append(element('p', redact(job.error), 'error'));
   if (job.steps.length) {
     card.append(workDetails(t('panel.progress'), job.steps.map(step => [
@@ -974,6 +984,9 @@ function jobCard(job, inChat) {
   const actions = element('div', undefined, 'work-actions');
   if (job.approval) actions.append(workButton(t('approval.review_schedule'), 'approve', job.id, true));
   if (job.status === 'paused_quota') actions.append(workButton(t('panel.resume'), 'resume', job.id, true));
+  if (job.status === 'needs_review' && job.recovery?.can_resume) {
+    actions.append(workButton(t('recovery.confirm_resume'), 'resume_review', job.id, true));
+  }
   if ((pendingWorkStates.has(job.status) && job.status !== 'canceling') || job.status === 'paused_quota') {
     actions.append(workButton(t('panel.stop'), 'cancel', job.id));
   }
@@ -1289,7 +1302,19 @@ async function jobAction(button) {
     }
     if (action === 'resume') {
       const data = await api(workPath(job.id) + '/resume', {}, owner);
-      if (owner === session) updateJob(data.job);
+      if (owner === session && data.job) updateJob(data.job);
+    }
+    if (action === 'resume_review') {
+      const preview = await api(workPath(job.id) + '/resume', {}, owner);
+      if (owner !== session) return;
+      const info = preview.preview;
+      if (info && info.can_resume) {
+        const promptText = panelLocale.language === 'en' && info.message_en ? info.message_en : info.message;
+        if (window.confirm(promptText)) {
+          const confirmed = await api(workPath(job.id) + '/resume', {confirm: true, digest: info.digest}, owner);
+          if (owner === session && confirmed.job) updateJob(confirmed.job);
+        }
+      }
     }
     if (action === 'share') {
       const data = await api(workPath(job.id) + '/share', {}, owner);

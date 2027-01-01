@@ -39,8 +39,8 @@ from oksoko.platform import get_platform
 from oksoko.security import sanitize_persisted_text
 from oksoko.store import (
     reported_counts,
-    FencingTokenError, ProjectAdmission, ProjectIdentityError, StateStore, StoreError, is_sqlite_contention,
-    safe_error_detail,
+    FencingTokenError, ProjectAdmission, ProjectIdentityError, StateStore, StoreError, default_pid_alive,
+    is_sqlite_contention, safe_error_detail,
 )
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
@@ -48,7 +48,8 @@ from oksoko.telegram_bot import (
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
-    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, normalize_autopilot_config, phase_label, phase_labels,
+    IncompleteStage, WorkCanceled, WorkExecution, WorkFailed, build_review_summary, is_stage_key,
+    normalize_autopilot_config, phase_label, phase_labels,
     older_copy_sizes, private_copy_bytes, recovered_stage,
     attachment_file, blocked_stage_message, check_stage_output, cut_legacy_report, quota_stage_message,
     remove_attachment, remove_folder_copy, stage_context_intact, stage_key, work_directory_name, work_providers,
@@ -134,6 +135,7 @@ CREATE TABLE IF NOT EXISTS panel_work (
     requested_effort TEXT,
     autopilot_config TEXT,
     read_limit TEXT,
+    review_summary TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE (chat_id, request_key)
@@ -215,7 +217,8 @@ TELEGRAM_THREAD_ACTIONS = ("follow_up", "status", "cancel")
 _SUMMARY_COLUMNS = (
     "id, chat_id, title, text, mode, status, phase, run_at, result, error, selection, share_state, "
     "created_at, updated_at, steps, verification, attachment_name, request_digest, review, folder, owner_project_id, "
-    "chat_workspace_id, candidate_count, requested_model, requested_effort, autopilot_config, read_limit"
+    "chat_workspace_id, candidate_count, requested_model, requested_effort, autopilot_config, read_limit, "
+    "review_summary"
 )
 _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
@@ -463,6 +466,8 @@ class WorkService:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN autopilot_config TEXT")
             if "read_limit" not in columns:
                 connection.execute("ALTER TABLE panel_work ADD COLUMN read_limit TEXT")
+            if "review_summary" not in columns:
+                connection.execute("ALTER TABLE panel_work ADD COLUMN review_summary TEXT")
             metric_columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
             for column in _TOKEN_FIELDS:
                 if column not in metric_columns:
@@ -539,6 +544,7 @@ class WorkService:
 
     def _public(
         self, connection: sqlite3.Connection, row: sqlite3.Row, *, metric_columns: str = _METRIC_COLUMNS,
+        listed: bool = False,
     ) -> dict[str, Any]:
         data = {key: row[key] for key in (
             "id", "chat_id", "title", "text", "mode", "status", "phase", "run_at",
@@ -568,7 +574,7 @@ class WorkService:
         if data["error"]:
             data["error"] = translate_service_text("tr", data["error"])
         steps = _load_steps(row["steps"])
-        data["steps"] = self._active_steps(row, steps)
+        data["steps"] = self._active_steps(connection, row, steps)
         # Like the steps, these values are only shown here. A damaged one must not hide the job or the list.
         try:
             verification = json.loads(row["verification"])
@@ -622,9 +628,439 @@ class WorkService:
         data["review"] = None
         if row["status"] == "succeeded" and row["mode"] not in ("court", "tournament"):
             data["review"] = {"digest": _digest(["review", row["id"], row["result"]]), "passed": row["review"]}
+        data["review_summary"] = self._review_summary(row, data)
+        data["wait_reason"] = self._wait_reason(connection, row, project_id=data["project_id"])
+        data["recovery"] = (self._recovery_info(connection, row, verify_copy=not listed)
+                            if row["status"] == "needs_review" else None)
+        if (row["status"] == "needs_review" and data["recovery"] is not None
+                and row["error"] in (None, _RECOVERY_REVIEW)):
+            data["error"] = data["recovery"]["message"]
         return data
 
-    def _active_steps(self, row: sqlite3.Row, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _review_summary(self, row: sqlite3.Row, data: dict[str, Any]) -> dict[str, Any] | None:
+        raw = row["review_summary"] if "review_summary" in row.keys() else None
+        if isinstance(raw, str) and raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict) and isinstance(parsed.get("subjects"), list):
+                    return parsed
+            except (TypeError, ValueError, RecursionError):
+                pass
+        if row["status"] not in TERMINAL and row["status"] != "needs_review":
+            return None
+        verification = data.get("verification") or []
+        if not verification:
+            return None
+        # Fallback for legacy jobs saved before review_summary was recorded.
+        subjects: list[dict[str, Any]] = []
+        required = row["mode"] in ("court", "tournament") or (
+            isinstance(data.get("autopilot"), dict)
+            and data["autopilot"].get("verification") in ("independent_agent", "both")
+        )
+        missing_check = next(
+            (check for check in verification if check.get("passed") is None),
+            None,
+        )
+        if missing_check is not None:
+            subjects.append({
+                "subject": "final_answer",
+                "stage": "verify",
+                "required": required,
+                "state": "required_missing" if required else "optional_missing",
+                "provider": missing_check.get("provider"),
+                "reason_code": "no_other_eligible_profile",
+            })
+        elif any(check.get("provider") for check in verification):
+            passed_all = all(check.get("passed") is True for check in verification if check.get("provider"))
+            provider = next((check.get("provider") for check in verification if check.get("provider")), None)
+            subjects.append({
+                "subject": "final_answer",
+                "stage": "verify",
+                "required": required,
+                "state": "passed" if passed_all else "failed",
+                "provider": provider,
+                "reason_code": None,
+            })
+        else:
+            subjects.append({
+                "subject": "final_answer",
+                "stage": None,
+                "required": False,
+                "state": "not_requested",
+                "provider": None,
+                "reason_code": None,
+            })
+        return build_review_summary(subjects, answer_status=row["status"])
+
+    def _runner_active(self) -> bool:
+        if self._thread.is_alive():
+            return True
+        path = self.conversations._history_dir / "work-runner"
+        if not path.is_dir():
+            return False
+        try:
+            with get_platform().directory_lock(path):
+                return False
+        except BlockingIOError:
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _quota_reset_at(self, row: sqlite3.Row, project_id: str | None) -> tuple[str | None, int | None]:
+        now = datetime.now(timezone.utc)
+        providers: list[str] = []
+        try:
+            folder = json.loads(row["folder"]) if row["folder"] else None
+            providers, _ = self.folder_policy(
+                folder if isinstance(folder, dict) else None,
+                row["owner_project_id"],
+                chat_workspace_id=row["chat_workspace_id"],
+            )
+        except Exception:
+            providers = list(self.engine.config.allowed_providers)
+        earliest: tuple[datetime, str] | None = None
+        for name in providers:
+            snapshot = self.engine.store.get_quota_snapshot(name)
+            if snapshot is None:
+                continue
+            for window in snapshot.windows:
+                if window.remaining_pct is not None and window.remaining_pct > 0:
+                    continue
+                if window.reset_at and (dt := parse_iso(window.reset_at)) is not None and dt > now:
+                    if earliest is None or dt < earliest[0]:
+                        earliest = (dt, window.reset_at)
+        if earliest is None:
+            return None, None
+        return earliest[1], max(0, int((earliest[0] - now).total_seconds()))
+
+    def _wait_reason(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, *, project_id: str | None,
+    ) -> dict[str, Any] | None:
+        status = row["status"]
+        now = datetime.now(timezone.utc)
+        now_iso = _timestamp()
+        if status == "awaiting_approval":
+            run_at = row["run_at"] or ""
+            return {
+                "code": "awaiting_approval",
+                "queue_position": None,
+                "estimated_wait_seconds": None,
+                "run_at": row["run_at"],
+                "message": translate("tr", "wait.awaiting_approval", run_at=run_at),
+                "message_en": translate("en", "wait.awaiting_approval", run_at=run_at),
+            }
+        if status == "scheduled":
+            run_at = row["run_at"]
+            dt = parse_iso(run_at) if isinstance(run_at, str) else None
+            if dt is not None and dt > now:
+                wait_seconds = max(0, int((dt - now).total_seconds()))
+                return {
+                    "code": "scheduled",
+                    "queue_position": None,
+                    "estimated_wait_seconds": wait_seconds,
+                    "run_at": run_at,
+                    "message": translate("tr", "wait.scheduled", run_at=run_at),
+                    "message_en": translate("en", "wait.scheduled", run_at=run_at),
+                }
+        elif status == "paused_quota":
+            reset_at, wait_seconds = self._quota_reset_at(row, project_id)
+            if reset_at is not None:
+                return {
+                    "code": "quota",
+                    "queue_position": None,
+                    "estimated_wait_seconds": wait_seconds,
+                    "reset_at": reset_at,
+                    "message": translate("tr", "wait.quota_reset", reset_at=reset_at),
+                    "message_en": translate("en", "wait.quota_reset", reset_at=reset_at),
+                }
+            return {
+                "code": "quota",
+                "queue_position": None,
+                "estimated_wait_seconds": None,
+                "reset_at": None,
+                "message": translate("tr", "wait.quota"),
+                "message_en": translate("en", "wait.quota"),
+            }
+        elif status != "queued":
+            return None
+
+        # Compute 1-based queue position without exposing any details of other jobs.
+        ahead = connection.execute(
+            """SELECT COUNT(*) FROM panel_work
+               WHERE (status = 'queued' OR (status = 'scheduled' AND julianday(run_at) <= julianday(?)))
+               AND (created_at < ? OR (created_at = ? AND id < ?))""",
+            (now_iso, row["created_at"], row["created_at"], row["id"]),
+        ).fetchone()[0]
+        position = int(ahead) + 1
+        running_exists = connection.execute(
+            "SELECT 1 FROM panel_work WHERE status IN ('running', 'canceling') AND id != ? LIMIT 1",
+            (row["id"],),
+        ).fetchone() is not None
+        if running_exists:
+            return {
+                "code": "another_job_running",
+                "queue_position": position,
+                "estimated_wait_seconds": None,
+                "message": translate("tr", "wait.another_job_running_pos", position=position),
+                "message_en": translate("en", "wait.another_job_running_pos", position=position),
+            }
+        if project_id is not None:
+            lease = self.engine.store.get_lease(project_id)
+            if lease is not None and lease.active:
+                return {
+                    "code": "project_lock",
+                    "queue_position": position,
+                    "estimated_wait_seconds": None,
+                    "message": translate("tr", "wait.project_lock", position=position),
+                    "message_en": translate("en", "wait.project_lock", position=position),
+                }
+        if not self._runner_active():
+            return {
+                "code": "no_runner_active",
+                "queue_position": position,
+                "estimated_wait_seconds": None,
+                "message": translate("tr", "wait.no_runner_active", position=position),
+                "message_en": translate("en", "wait.no_runner_active", position=position),
+            }
+        if position > 1:
+            return {
+                "code": "queued_behind_others",
+                "queue_position": position,
+                "estimated_wait_seconds": None,
+                "message": translate("tr", "wait.queued_behind_others", ahead=position - 1, position=position),
+                "message_en": translate("en", "wait.queued_behind_others", ahead=position - 1, position=position),
+            }
+        return {
+            "code": "ready",
+            "queue_position": 1,
+            "estimated_wait_seconds": None,
+            "message": translate("tr", "wait.ready"),
+            "message_en": translate("en", "wait.ready"),
+        }
+
+    @staticmethod
+    def _snapshot_copy_matches(snapshot: Path, copy_dir: Path) -> bool:
+        """Check that a stage's copied folder still matches its snapshot byte-for-byte."""
+        def walk_files(root: Path) -> dict[str, bytes] | None:
+            entries: dict[str, bytes] = {}
+            try:
+                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                    dirnames.sort()
+                    filenames.sort()
+                    base = Path(dirpath)
+                    for name in filenames:
+                        full = base / name
+                        info = os.lstat(full)
+                        if not os.path.isfile(full) or full.is_symlink() or info.st_nlink != 1:
+                            return None
+                        rel = full.relative_to(root).as_posix()
+                        entries[rel] = hashlib.sha256(full.read_bytes()).digest()
+            except (OSError, ValueError):
+                return None
+            return entries
+
+        snap_files = walk_files(snapshot)
+        copy_files = walk_files(copy_dir)
+        return snap_files is not None and copy_files is not None and snap_files == copy_files
+
+    def _recovery_info(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, *, verify_copy: bool = True,
+    ) -> dict[str, Any]:
+        """Tell what was interrupted and whether the step can restart. A list skips the reading of folder copies;
+        the preview of `resume` and the confirmed resume always verify them.
+        """
+        job_id = row["id"]
+        phase = row["phase"]
+        steps = _load_steps(row["steps"])
+        completed_steps = [
+            step["phase"] for step in steps
+            if step.get("status") == "succeeded" and isinstance(step.get("phase"), str)
+        ]
+        if {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
+            for saved_row in connection.execute(
+                "SELECT stage FROM panel_work_stages WHERE work_id = ?", (job_id,),
+            ):
+                stage = saved_row["stage"]
+                if (isinstance(stage, str) and ":" not in stage and stage not in ("roles",)
+                        and stage not in completed_steps):
+                    completed_steps.append(stage)
+        completed_text = ", ".join(completed_steps) if completed_steps else "none"
+        completed_text_tr = ", ".join(completed_steps) if completed_steps else "yok"
+        next_preview_cmd = f"oksoko work resume {job_id}"
+        next_confirm_cmd = f"oksoko work resume {job_id} --confirm"
+        cancel_cmd = f"oksoko work cancel {job_id}"
+
+        could_write = False
+        may_incur_cost = True
+        old_attempt_ended = True
+        context_intact = True
+        reason_key: str | None = None
+
+        if row["error"] in (_RECOVERY_RUNNING, _RECOVERY_CANCELING):
+            old_attempt_ended = False
+            reason_key = "recovery.cannot_resume_running"
+        elif not isinstance(phase, str) or not phase:
+            context_intact = False
+            reason_key = "recovery.cannot_resume_context"
+        else:
+            # Check if stage already saved a damaged or cut result.
+            saved_stage_row = None
+            if {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
+                saved_stage_row = connection.execute(
+                    "SELECT CAST(result AS BLOB) FROM panel_work_stages WHERE work_id = ? AND stage = ?",
+                    (job_id, phase),
+                ).fetchone()
+            if saved_stage_row is not None:
+                parsed_saved = _stage_record(saved_stage_row[0])
+                if parsed_saved is None:
+                    context_intact = False
+                    reason_key = "recovery.cannot_resume_context"
+                else:
+                    try:
+                        check_stage_output(parsed_saved, cut_legacy_report)
+                    except IncompleteStage:
+                        reason_key = "recovery.cannot_resume_cut"
+
+            # Check folder & snapshot integrity if this job has a folder.
+            if reason_key is None and verify_copy and row["folder"]:
+                try:
+                    folder = json.loads(row["folder"])
+                    if not isinstance(folder, dict):
+                        raise FolderError("Invalid folder")
+                    self.folders.check(folder)
+                    snapshot = work_workspace(self.engine, job_id, "snapshot")
+                    ws = work_workspace(self.engine, job_id, phase)
+                    if os.path.lexists(snapshot):
+                        self.folders.snapshot(
+                            folder, snapshot,
+                            project_id=row["owner_project_id"] or row["chat_workspace_id"],
+                            reuse_only=True,
+                        )
+                    if os.path.lexists(ws / "project"):
+                        if not stage_context_intact(self.engine, ws):
+                            raise FolderError("Stage context changed")
+                        if os.path.isdir(snapshot) and not self._snapshot_copy_matches(snapshot, ws / "project"):
+                            raise FolderError("Saved copy changed")
+                except (FolderError, ValueError, TypeError, OSError):
+                    context_intact = False
+                    reason_key = "recovery.cannot_resume_copy_changed"
+
+            # Inspect Core project, lease, task, and attempts for the interrupted stage.
+            if reason_key is None:
+                store = self.engine.store
+                ws = work_workspace(self.engine, job_id, phase)
+                dispatch = None
+                if {"work_id", "stage", "project_id", "idempotency_key"} <= self._columns(connection, "panel_work_dispatches"):
+                    dispatch = connection.execute(
+                        "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = ?",
+                        (job_id, phase),
+                    ).fetchone()
+                try:
+                    project = store.get_project_by_path(ws)
+                except (ProjectIdentityError, ValueError):
+                    project = None
+                    context_intact = False
+                    reason_key = "recovery.cannot_resume_context"
+                if reason_key is None and dispatch is not None and (
+                    project is None or project.project_id != dispatch["project_id"]
+                ):
+                    context_intact = False
+                    reason_key = "recovery.cannot_resume_context"
+                if reason_key is None and project is not None:
+                    if not self.conversations.read_only:
+                        with suppress(StoreError, sqlite3.Error):
+                            store.reconcile_stale_leases(project_id=project.project_id)
+                    lease = store.get_lease(project.project_id)
+                    if lease is not None and lease.active:
+                        old_attempt_ended = False
+                        reason_key = "recovery.cannot_resume_running"
+                    key = dispatch["idempotency_key"] if dispatch is not None else self._dispatch_key(connection, job_id, phase)
+                    task = store.find_task_by_idempotency_key(project.project_id, key)
+                    if task is not None:
+                        children = store.list_child_tasks(task.task_id, project_id=project.project_id)
+                        all_tasks = (task, *children)
+                        if any(
+                            item.permission_scope not in (PermissionScope.CHAT_ONLY, PermissionScope.READ_ONLY)
+                            for item in all_tasks
+                        ):
+                            could_write = True
+                            reason_key = "recovery.cannot_resume_write"
+                        if reason_key is None:
+                            for item in all_tasks:
+                                for att in store.list_attempts(item.task_id):
+                                    pid = att.get("pid")
+                                    if att.get("status") == "running" and (pid is None or default_pid_alive(pid)):
+                                        old_attempt_ended = False
+                                        reason_key = "recovery.cannot_resume_running"
+                                        break
+                                if reason_key is not None:
+                                    break
+                        if reason_key is None:
+                            # A succeeded task only enters needs_review when its output was cut or unverified.
+                            if task.status == TaskStatus.SUCCEEDED or any(
+                                child.status == TaskStatus.SUCCEEDED and not store.completion_verified(child.task_id)
+                                for child in children
+                            ):
+                                reason_key = "recovery.cannot_resume_cut"
+                            elif (row["error"] or "").strip() and any(
+                                marker in (row["error"] or "").lower()
+                                for marker in ("truncat", "unverified", "cut", "kesil", "start time")
+                            ):
+                                reason_key = "recovery.cannot_resume_cut"
+
+        can_resume = reason_key is None and not could_write and old_attempt_ended and context_intact
+        reason_tr = translate("tr", reason_key) if reason_key else None
+        reason_en = translate("en", reason_key) if reason_key else None
+        if can_resume:
+            message_tr = translate(
+                "tr", "recovery.interrupted_step",
+                step=phase, completed=completed_text_tr, command=next_preview_cmd,
+            )
+            message_en = translate(
+                "en", "recovery.interrupted_step",
+                step=phase, completed=completed_text, command=next_preview_cmd,
+            )
+        else:
+            message_tr = f"{reason_tr or translate('tr', 'recovery.cannot_resume_other')} ({cancel_cmd})"
+            message_en = f"{reason_en or translate('en', 'recovery.cannot_resume_other')} ({cancel_cmd})"
+        return {
+            "interrupted_step": phase,
+            "completed_steps": completed_steps,
+            "could_write": could_write,
+            "may_incur_cost": may_incur_cost,
+            "old_attempt_ended": old_attempt_ended,
+            "context_intact": context_intact,
+            "can_resume": can_resume,
+            "reason": reason_tr,
+            "reason_en": reason_en,
+            "next_command": next_confirm_cmd if can_resume else cancel_cmd,
+            "preview_command": next_preview_cmd if can_resume else cancel_cmd,
+            "message": message_tr,
+            "message_en": message_en,
+            "digest": _digest(["resume-review", job_id, phase, row["updated_at"]]) if can_resume else None,
+        }
+
+    def stage_dispatch_key(self, job_id: str, stage: str) -> str:
+        with self.conversations._database() as connection:
+            return self._dispatch_key(connection, job_id, stage)
+
+    def _dispatch_key(self, connection: sqlite3.Connection, job_id: str, stage: str) -> str:
+        """Return the key of the newest confirmed attempt. An open connection holds the admission lock, so a second
+        one in the same process would wait for itself.
+        """
+        if {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
+            row = connection.execute(
+                "SELECT CAST(result AS BLOB) FROM panel_work_stages WHERE work_id = ? AND stage = ?",
+                (job_id, f"{stage}:resume"),
+            ).fetchone()
+            record = _stage_record(row[0]) if row is not None else None
+            if isinstance(record, dict) and type(record.get("attempt")) is int and record["attempt"] >= 1:
+                return stage_key(job_id, stage, record["attempt"])
+        return stage_key(job_id, stage)
+
+    def _active_steps(
+        self, connection: sqlite3.Connection, row: sqlite3.Row, steps: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
         phase = row["phase"]
         if row["status"] not in ACTIVE or phase is None:
             return steps
@@ -634,7 +1070,9 @@ class WorkService:
             return steps
         if project is None:
             return steps
-        task = self.engine.store.find_task_by_idempotency_key(project.project_id, stage_key(row["id"], phase))
+        task = self.engine.store.find_task_by_idempotency_key(
+            project.project_id, self._dispatch_key(connection, row["id"], phase),
+        )
         if task is None:
             return steps
         children = self.engine.store.list_child_tasks(task.task_id)
@@ -676,6 +1114,8 @@ class WorkService:
                 columns = columns.replace(", autopilot_config", ", NULL AS autopilot_config")
             if "read_limit" not in available:
                 columns = columns.replace(", read_limit", ", NULL AS read_limit")
+            if "review_summary" not in available:
+                columns = columns.replace(", review_summary", ", NULL AS review_summary")
             available_metrics = self._columns(connection, "panel_work_metrics")
             metrics = ", ".join(
                 column if column in available_metrics else f"NULL AS {column}"
@@ -889,22 +1329,22 @@ class WorkService:
         if not any(step.get("phase") == "team" for step in job["steps"]):
             return []
         store = self.engine.store
-        key = stage_key(job["id"], "team")
+        key = self._dispatch_key(connection, job["id"], "team")
         director = None
         if {"work_id", "stage", "project_id", "idempotency_key"} <= self._columns(connection, "panel_work_dispatches"):
             dispatch = connection.execute(
-                "SELECT project_id FROM panel_work_dispatches WHERE work_id = ? AND stage = 'team' AND idempotency_key = ?",
-                (job["id"], key),
+                "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = 'team'",
+                (job["id"],),
             ).fetchone()
-            if dispatch is not None:
-                director = store.find_task_by_idempotency_key(dispatch["project_id"], key)
+            if dispatch is not None and is_stage_key(job["id"], "team", dispatch["idempotency_key"]):
+                director = store.find_task_by_idempotency_key(dispatch["project_id"], dispatch["idempotency_key"])
         if director is None and {"work_id", "stage", "result"} <= self._columns(connection, "panel_work_stages"):
             saved = connection.execute(
                 "SELECT result FROM panel_work_stages WHERE work_id = ? AND stage = 'team'", (job["id"],),
             ).fetchone()
             if saved is not None and (task_id := json.loads(saved["result"]).get("task_id")):
                 director = store.get_task(task_id)
-        return team_work_summary(store, director) if director and director.idempotency_key == key else []
+        return team_work_summary(store, director) if director and is_stage_key(job["id"], "team", director.idempotency_key or "") else []
 
     def _team_attribution(self, connection: sqlite3.Connection, job: dict[str, Any]) -> list[dict[str, Any]]:
         stage = next((step for step in job["steps"] if step.get("phase") == "team"), None)
@@ -922,7 +1362,7 @@ class WorkService:
         task_id = result.get("task_id")
         director = store.get_task(task_id) if task_id else None
         if (director is None or director.mode != Mode.TEAM or director.parent_task_id is not None
-                or director.idempotency_key != stage_key(job["id"], "team")):
+                or not is_stage_key(job["id"], "team", director.idempotency_key or "")):
             return []
         workers = {task.task_id: task for task in store.list_child_tasks(director.task_id, project_id=director.project_id)}
         tokens = {}
@@ -1038,7 +1478,7 @@ class WorkService:
                 projects = self.engine.store.list_projects()
                 matches = self._delivery_matches if exact_project else self._folder_matches_project
                 rows = islice((row for row in rows if matches(row, project_id, projects)), 100)
-            return [self._public(connection, row, metric_columns=metrics) for row in rows]
+            return [self._public(connection, row, metric_columns=metrics, listed=True) for row in rows]
 
     def folder_policy(
         self, folder: dict[str, str] | None, owner_project_id: str | None = None, *,
@@ -1347,23 +1787,82 @@ class WorkService:
         self._wake.set()
         return status if change else None
 
-    def resume(self, job_id: str, *, owner_scope: str | None = None) -> dict[str, Any]:
+    def resume(
+        self, job_id: str, *, owner_scope: str | None = None, confirm: bool = False, digest: Any = None,
+    ) -> dict[str, Any]:
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = self._row(connection, job_id, owner_scope)
-            if row["status"] != "paused_quota":
+            if row["status"] == "paused_quota":
+                self._expire_approvals(connection, _timestamp())
+                pending = connection.execute(
+                    """SELECT COUNT(*) FROM panel_work
+                       WHERE status IN ('awaiting_approval','scheduled','queued','running','canceling')""",
+                ).fetchone()[0]
+                if pending >= MAX_PENDING:
+                    raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar deneyin.")
+                connection.execute(
+                    "UPDATE panel_work SET status = 'queued', error = NULL, updated_at = ? WHERE id = ?",
+                    (_timestamp(), job_id),
+                )
+            elif row["status"] == "needs_review":
+                info = self._recovery_info(connection, row)
+                if not confirm:
+                    return {
+                        **info,
+                        "job_id": job_id,
+                        "id": job_id,
+                        "status": "needs_review",
+                        "preview": True,
+                        "confirm_required": True,
+                    }
+                if not info["can_resume"]:
+                    raise ConversationError(409, info["reason"] or translate("tr", "recovery.cannot_resume_other"))
+                if digest is not None and (not info["digest"] or not _valid_digest(digest, info["digest"])):
+                    raise ConversationError(409, "Sürdürme önizlemesi değişti. Yeniden kontrol edin.")
+                self._expire_approvals(connection, _timestamp())
+                pending = connection.execute(
+                    """SELECT COUNT(*) FROM panel_work
+                       WHERE status IN ('awaiting_approval','scheduled','queued','running','canceling')""",
+                ).fetchone()[0]
+                if pending >= MAX_PENDING:
+                    raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar deneyin.")
+                phase = row["phase"]
+                resume_stage = f"{phase}:resume"
+                prev_row = connection.execute(
+                    "SELECT CAST(result AS BLOB) FROM panel_work_stages WHERE work_id = ? AND stage = ?",
+                    (job_id, resume_stage),
+                ).fetchone()
+                prev_record = _stage_record(prev_row[0]) if prev_row else {}
+                attempt_num = (int(prev_record.get("attempt", 0)) if isinstance(prev_record, dict) else 0) + 1
+                previous_keys = list(prev_record.get("previous_keys") or []) if isinstance(prev_record, dict) else []
+                old_dispatch = connection.execute(
+                    "SELECT project_id, idempotency_key FROM panel_work_dispatches WHERE work_id = ? AND stage = ?",
+                    (job_id, phase),
+                ).fetchone()
+                if old_dispatch is not None and old_dispatch["idempotency_key"] not in previous_keys:
+                    previous_keys.append(old_dispatch["idempotency_key"])
+                new_key = stage_key(job_id, phase, attempt_num)
+                connection.execute(
+                    "INSERT OR REPLACE INTO panel_work_stages VALUES (?, ?, ?)",
+                    (job_id, resume_stage, json.dumps({
+                        "attempt": attempt_num, "previous_keys": previous_keys, "resumed_at": _timestamp(),
+                    }, ensure_ascii=False)),
+                )
+                if old_dispatch is not None:
+                    connection.execute(
+                        "UPDATE panel_work_dispatches SET idempotency_key = ? WHERE work_id = ? AND stage = ?",
+                        (new_key, job_id, phase),
+                    )
+                updated = connection.execute(
+                    """UPDATE panel_work SET status = 'queued', error = NULL, updated_at = ?
+                       WHERE id = ? AND status = 'needs_review'""",
+                    (_timestamp(), job_id),
+                )
+                if not updated.rowcount:
+                    raise ConversationError(409, "Bu iş zaten sürdürüldü veya durumu değişti.")
+            else:
                 raise ConversationError(409, "Yalnızca kota bekleyen iş sürdürülebilir.")
-            self._expire_approvals(connection, _timestamp())
-            pending = connection.execute(
-                """SELECT COUNT(*) FROM panel_work
-                   WHERE status IN ('awaiting_approval','scheduled','queued','running','canceling')""",
-            ).fetchone()[0]
-            if pending >= MAX_PENDING:
-                raise ConversationError(409, "İş sırası dolu. Bir iş tamamlandığında tekrar deneyin.")
-            connection.execute(
-                "UPDATE panel_work SET status = 'queued', error = NULL, updated_at = ? WHERE id = ?",
-                (_timestamp(), job_id),
-            )
         self._wake.set()
         return self.get(job_id, owner_scope=owner_scope)
 
@@ -1531,7 +2030,7 @@ class WorkService:
                 """SELECT id, status, error, phase FROM panel_work WHERE chat_id = ? AND owner_scope IS ?
                    ORDER BY created_at DESC, id""", thread,
             ) if _cancel_change(row, single=False) is not None]
-            return [self._public(connection, row, metric_columns="") for row in rows], cancelable
+            return [self._public(connection, row, metric_columns="", listed=True) for row in rows], cancelable
 
     def telegram_follow_up(
         self, *, user_id: int, update_id: int, chat_id: int, message_id: int, text: str, bot_binding: str,
@@ -1564,7 +2063,14 @@ class WorkService:
                 return {"duplicate": True}
         jobs, cancelable = self._thread_jobs(link)
         return {"duplicate": False, "conversation_id": link["conversation_id"], "work_job_id": link["work_job_id"],
-                "jobs": [{"id": job["id"], "title": job["title"], "status": job["status"]} for job in jobs],
+                "jobs": [{
+                    "id": job["id"],
+                    "title": job["title"],
+                    "status": job["status"],
+                    "wait_reason": job.get("wait_reason"),
+                    "review_summary": job.get("review_summary"),
+                    "recovery": job.get("recovery"),
+                } for job in jobs],
                 "cancelable": cancelable}
 
     def telegram_cancel(
@@ -1838,8 +2344,10 @@ class WorkService:
     def _run(self, job: dict[str, Any]) -> None:
         job_id = job["id"]
         work_directory_name(job_id)  # A damaged row must not reach any file.
+        execution = None
         try:
-            result, verification = WorkExecution(self, job).run()
+            execution = WorkExecution(self, job)
+            result, verification = execution.run()
             status, error = "succeeded", None
         except WorkCanceled:
             result, verification, status, error = None, [], "interrupted", None
@@ -1855,13 +2363,21 @@ class WorkService:
             if is_sqlite_contention(exc):
                 raise
             result, verification, status, error = None, [], "failed", "İş tamamlanamadı. Yeniden deneyebilirsiniz."
+        review_summary_json = None
+        if execution is not None and execution._review_subjects:
+            review_summary_json = json.dumps(
+                build_review_summary(execution._review_subjects, answer_status=status),
+                ensure_ascii=False,
+            )
         with self.conversations._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if self._row(connection, job_id)["status"] == "canceling":
                 result, verification, status, error = None, [], "canceled", None
             connection.execute(
-                """UPDATE panel_work SET status = ?, result = ?, verification = ?, error = ?, updated_at = ?
-                   WHERE id = ?""", (status, result, json.dumps(verification), error, _timestamp(), job_id),
+                """UPDATE panel_work SET status = ?, result = ?, verification = ?, error = ?,
+                   review_summary = COALESCE(?, review_summary), updated_at = ?
+                   WHERE id = ?""",
+                (status, result, json.dumps(verification), error, review_summary_json, _timestamp(), job_id),
             )
             if status == "succeeded" and result:
                 connection.execute(
@@ -2002,7 +2518,7 @@ class WorkService:
                    WHERE d.work_id = ? AND d.project_id = ? AND d.idempotency_key = ?""",
                 (job_id, attempt["project_id"], attempt["idempotency_key"]),
             ).fetchone()
-        if not dispatch or stage_key(job_id, dispatch[0]) != attempt["idempotency_key"]:
+        if not dispatch or not is_stage_key(job_id, dispatch[0], attempt["idempotency_key"]):
             return None
         if attempt["registration"] not in (None, self.engine.registration_binding(attempt["provider"])):
             return None

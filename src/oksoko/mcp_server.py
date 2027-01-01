@@ -331,7 +331,9 @@ def _workflow_tool_specs() -> list[dict[str, Any]]:
                 {**by_id, "include_attribution": {"type": "boolean"},
                  "follow_seconds": {"type": "integer", "minimum": 0, "maximum": 30}}, ["job_id"]),
         "cancel": ("Request cancellation of an owned workflow.", by_id, ["job_id"]),
-        "resume": ("Resume an owned workflow paused by quota.", by_id, ["job_id"]),
+        "resume": ("Resume an owned workflow paused by quota, or preview resuming an interrupted read-only step. "
+                   "After the user agrees, pass confirm=true with the digest of the preview.",
+                   {**by_id, "confirm": {"type": "boolean"}, "digest": text}, ["job_id"]),
         "approve": ("Explicitly approve an owned Autopilot schedule with the displayed digest.",
                     {**by_id, "digest": text}, ["job_id", "digest"]),
     }
@@ -1069,20 +1071,34 @@ class OksokoMCPServer:
         service = self._work_service
         scope = {"owner_scope": owner_scope, "project_id": project.project_id}
         if action == "list":
-            return {"jobs": [service.present(job, **scope) for job in service.list(**scope)]}
+            from oksoko.panel_i18n import english_job
+            return {"jobs": [english_job(service.present(job, **scope)) for job in service.list(**scope)]}
         if action == "missed":
             return service.reconnect(**scope)
         if action == "ack":
             return service.acknowledge(args["job_id"], **scope)
         if action == "submit":
+            from oksoko.panel_i18n import english_job
             job = service.submit(
                 None, {**args, "folder": service.folder_for_project(Path(project.canonical_path))},
                 owner_scope=owner_scope, owner_project_id=project.project_id, admission=admission,
             )
-            return service.present(job, **scope)
+            return english_job(service.present(job, **scope))
         if action == "get":
-            return service.feedback(**args, **scope, canceled=pending.canceled)
+            from oksoko.panel_i18n import english_job
+            return english_job(service.feedback(**args, **scope, canceled=pending.canceled))
         service.require_bound_job(args["job_id"], **scope)
+        if action == "resume":
+            from oksoko.panel_i18n import english_job
+            # A confirmation has to name the preview that the user saw. Without a digest it cannot match.
+            confirm = args.get("confirm") is True
+            resumed = service.resume(
+                args["job_id"], owner_scope=owner_scope, confirm=confirm,
+                digest=args.get("digest", "") if confirm else None,
+            )
+            if resumed.get("preview"):
+                return english_job(resumed)
+            return english_job(service.present(resumed, **scope))
         return service.present(getattr(service, action)(**args, owner_scope=owner_scope), **scope)
 
     def _require_external_worker(self) -> tuple[ProjectRecord, AgentProfile]:

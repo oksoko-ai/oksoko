@@ -2534,8 +2534,11 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                 return 200, {"job": service.approve(key, data["digest"])}
             if action == "/cancel" and (not data or data.keys() == {"delete_copy"} and data["delete_copy"] is True):
                 return 200, {"job": service.cancel(key, delete_copy=bool(data))}
-            if action == "/resume" and not data:
-                return 200, {"job": service.resume(key)}
+            if action == "/resume" and (
+                not data or (data.keys() <= {"confirm", "digest"} and type(data.get("confirm", False)) is bool)
+            ):
+                result = service.resume(key, confirm=bool(data.get("confirm", False)), digest=data.get("digest"))
+                return 200, ({"preview": result} if result.get("preview") else {"job": result})
             if action == "/review" and set(data) == {"digest", "passed"}:
                 return 200, {"job": service.review(key, data["digest"], data["passed"])}
             if action == "/share" and not data:

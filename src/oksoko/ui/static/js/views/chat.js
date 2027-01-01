@@ -120,14 +120,27 @@ function workSchedule(job) {
     missedSchedule(job) && h("span", {class: "schedule-note muted"}, t("workMissedSchedule")));
 }
 
+function localText(item, key = "message") {
+  return item?.[locale.lang === "en" && item[key + "_en"] ? key + "_en" : key];
+}
+
+function workNotes(job) {
+  return [localText(job.wait_reason), localText(job.review_summary, "notice")].filter(Boolean)
+    .map(text => h("p", {class: "wrap muted"}, text));
+}
+
+function workProblem(job) {
+  return job.recovery ? localText(job.recovery) : reasonLabel(job.error_detail || job.error);
+}
+
 function workCard(job, open, revise) {
   return h("article", {class: "card"}, h("div", {class: "row between"}, h("h3", null, job.title),
     pill(t(job.status), isActive(job) ? "info" : job.status === "succeeded" ? "ok" : job.status === "failed" ? "danger" : "warn")),
-    h("p", {class: "muted"}, modeLabel(job.mode)), workSchedule(job),
+    h("p", {class: "muted"}, modeLabel(job.mode)), workSchedule(job), workNotes(job),
     job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", null, step.label))),
     job.result && h("p", {class: "wrap"}, job.result),
     job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
-    (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
+    (job.error_detail || job.error) && h("p", {class: "wrap error"}, workProblem(job)),
     h("div", {class: "row"}, button(t("workDetails"), () => open(false)),
       job.result && job.chat_id && button(t("askRevision"), () => revise(job)),
       job.status === "failed" && button(t("workWhyFailed"), () => open(true))));
@@ -244,6 +257,15 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
       });
       return control;
     }
+    function resumePreview({preview: step}) {
+      if (!step?.can_resume) return load();
+      preview.hidden = false;
+      controls.hidden = true;
+      preview.replaceChildren(h("h3", null, t("resume")), h("p", {class: "wrap"}, localText(step)),
+        h("div", {class: "row"}, action("resume", "/resume", {confirm: true, digest: step.digest}),
+          button(t("cancel"), () => { preview.hidden = true; controls.hidden = false; })));
+      preview.querySelector("button").focus();
+    }
     function sharePreview({share}) {
       preview.hidden = false;
       controls.hidden = true;
@@ -262,6 +284,7 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
       job.cancelable && action(job.deletes_folder_copy ? "workCancelCopy" : job.private_copy ? "int_remove" : "cancel",
         "/cancel"),
       job.status === "paused_quota" && action("resume", "/resume"),
+      job.recovery?.can_resume && action("resume", "/resume", {}, resumePreview),
       canApprove(job) && action("workApproveSchedule", "/approve", {digest: job.approval.digest}),
       job.status === "succeeded" && job.review?.digest && verdict == null
         && button(t("workReview"), () => {
@@ -282,7 +305,7 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
       h("div", {class: "row between"}, h("h3", {class: "wrap"}, job.title), pill(t(job.status), job.status === "failed" ? "danger" : "neutral")),
       h("p", {class: "muted"}, modeLabel(job.mode),
         job.candidate_count && " · " + t("workCandidateCount", {count: job.candidate_count})),
-      workSchedule(job),
+      workSchedule(job), workNotes(job),
       job.folder && h("p", {class: "wrap"}, t("context"), " · ", job.folder),
       job.private_copy && h("p", {class: "wrap"},
         t(job.deletes_folder_copy && job.folder ? "workCopyKept" : "workCopyRetry"), " · ", job.private_copy),
@@ -293,7 +316,7 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
         step.label, " · ", t(step.status)))),
       job.result && h("p", {class: "wrap"}, job.result),
       job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
-      (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
+      (job.error_detail || job.error) && h("p", {class: "wrap error"}, workProblem(job)),
       job.verification?.length > 0 && h("details", null, h("summary", null, t("workVerification")),
         h("ul", null, job.verification.map(check => h("li", {class: "wrap"}, check.label, " · ",
           t(check.passed == null ? "unverified" : check.passed ? "passed" : "failed"),

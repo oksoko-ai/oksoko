@@ -805,6 +805,9 @@ def build_parser(*, json_run_errors: bool = False) -> _RedactingArgumentParser:
         command.add_argument("job_id")
         if action == "approve":
             command.add_argument("--digest", required=True, help="Schedule approval digest shown by status")
+        if action == "resume":
+            command.add_argument("--confirm", action="store_true",
+                                 help="Confirm resuming an interrupted chat-only/read-only step after preview")
         if action == "status":
             command.add_argument("--follow", type=int, nargs="?", const=20, default=0, metavar="SECONDS",
                                  help="Wait with backoff for up to 30 seconds (default 20)")
@@ -964,6 +967,12 @@ def _run_work_command(engine: OksokoEngine, args: argparse.Namespace) -> int:
 
                 job["quota_history"] = work_history(service, args.job_id)
             _print_output(english_job(job), args.json)
+        elif args.action == "resume":
+            resumed = service.resume(args.job_id, confirm=bool(getattr(args, "confirm", False)))
+            if resumed.get("preview"):
+                _print_output(english_job(resumed), args.json)
+            else:
+                _print_output(english_job(service.present(resumed, project_id=project_id)), args.json)
         else:
             job = (service.approve(args.job_id, args.digest) if args.action == "approve"
                    else getattr(service, args.action)(args.job_id))
@@ -2250,6 +2259,15 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 }, ensure_ascii=False, separators=(",", ":")))
                 return 0 if outcome.task.status == TaskStatus.SUCCEEDED else 2
             access_scope = outcome.access_scope or eng.describe_task_access(outcome.task)
+            needs_human_action = outcome.needs_human_action
+            if (outcome.task.status == TaskStatus.NEEDS_REVIEW
+                    and outcome.task.execution_spec is not None
+                    and "oksoko rerun" not in (needs_human_action or "")):
+                rerun_hint = (
+                    f"Preview a rerun with `oksoko rerun {outcome.task.task_id}` "
+                    "(add `--confirm` to submit)."
+                )
+                needs_human_action = f"{needs_human_action} {rerun_hint}" if needs_human_action else rerun_hint
             data = {
                 "task_id": outcome.task.task_id,
                 "status": outcome.task.status.value,
@@ -2262,7 +2280,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 **({"kept_checkout": outcome.kept_checkout} if outcome.kept_checkout else {}),
                 "output": outcome.final_output,
                 **({"final_message": outcome.final_message} if outcome.final_message else {}),
-                "needs_human_action": outcome.needs_human_action,
+                "needs_human_action": needs_human_action,
                 **({"error_kind": outcome.task.error_kind.value} if outcome.task.error_message else {}),
                 **({"deliverable_path": outcome.task.deliverable_path} if outcome.task.deliverable_path else {}),
             }

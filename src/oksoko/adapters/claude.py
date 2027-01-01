@@ -70,6 +70,7 @@ CLAUDE_ISOLATED_SETTINGS_REFUSAL_MESSAGE = (
 )
 CLAUDE_OFFLINE_MESSAGE = "Claude CLI not found; quota stays unknown."
 CLAUDE_AUTH_MESSAGE = "Claude is not logged in with a verified subscription account; quota stays unknown."
+CLAUDE_PROBE_UNCLEAR_MESSAGE = "Claude sign-in status could not be checked; quota stays unknown."
 CLAUDE_PAID_API_MESSAGE = "Claude uses paid API billing; subscription quota is not measured and stays unknown."
 _OBSERVATION_CONTEXT: ContextVar[tuple[Path, str] | None] = ContextVar(
     "oksoko_claude_stream_observation", default=None,
@@ -116,6 +117,9 @@ _LIMIT_NOTICE = re.compile(
 _AUTH = re.compile(
     r"\b(?:auth[_ ]error|auth_required|authentication[_ ](?:error|failed|required)|not_logged_in|"
     r"invalid_api_key|invalid token|permission_error|oauth token expired)\b", re.I,
+)
+_SIGNED_OUT_TEXT = re.compile(
+    r"\b(?:not logged in|not authenticated|logged out|please (?:log ?in|sign in)|run /login)\b", re.I,
 )
 _POLICY = re.compile(
     r"\b(?:(?:safety|content|usage)[_ ]policy|policy[_ ](?:refusal|violation|error)|"
@@ -586,37 +590,14 @@ class ClaudeAdapter(BaseAdapter):
         probe_cwd = _probe_cwd()
         version = self.native_version(context)
 
-        rc_a, out_a, err_a = run_probe_cmd(
-            [binary, "auth", "status"], context=context, cwd=probe_cwd
+        authenticated, auth_method, notes, billing, quota_account, unclear = self._probe_auth_status(
+            binary, context, probe_cwd,
         )
-        status_ok = rc_a == 0 and bool(out_a)
-        authenticated: bool | None = None if status_ok else False
-        auth_method: str | None = None
-        notes = ""
-        billing = BillingEvidence(provenance="claude auth status")
-        quota_account = None
-        if not status_ok:
-            notes = err_a[:200] if err_a and self.config_root is None else "Not logged in"
-        if out_a and (status_ok or self.config_root is not None):
-            try:
-                data = json.loads(out_a, object_pairs_hook=unique_provider_json)
-                if not isinstance(data, dict):
-                    raise ValueError("Invalid Claude auth status")
-                if (self.config_root is not None and "configDirectory" in data
-                        and not _config_directory_matches(data["configDirectory"], self.config_root)):
-                    authenticated = False
-                    notes = "Claude config directory does not match the bound auth profile"
-                elif status_ok:
-                    authenticated = data.get("loggedIn") is True
-                    billing = claude_billing(data)
-                    if authenticated and billing.mode == "subscription":
-                        quota_account = _claude_quota_account(data)
-                    method = data.get("authMethod") or "unknown"
-                    tier = data.get("planTier") or data.get("subscriptionType") or ""
-                    auth_method = f"{method} ({tier})" if tier else str(method)
-            except (ValueError, RecursionError):
-                if status_ok:
-                    notes = "Could not parse `claude auth status` JSON"
+        if unclear:
+            # One immediate read-only repeat is allowed when the probe is unclear.
+            authenticated, auth_method, notes, billing, quota_account, _ = self._probe_auth_status(
+                binary, context, probe_cwd,
+            )
 
         context.verify()
         return AdapterDiscovery(
@@ -632,6 +613,49 @@ class ClaudeAdapter(BaseAdapter):
             notes=notes,
             healthy=version is not None,
         )
+
+    def _probe_auth_status(
+        self, binary: str, context: NativeContext, probe_cwd: Path,
+    ) -> tuple[bool | None, str | None, str, BillingEvidence, tuple[str, str | None] | None, bool]:
+        rc_a, out_a, err_a = run_probe_cmd(
+            [binary, "auth", "status"], context=context, cwd=probe_cwd,
+        )
+        billing = BillingEvidence(provenance="claude auth status")
+        out_text = (out_a or "").strip()
+        err_text = (err_a or "").strip()
+
+        if out_text:
+            try:
+                data = json.loads(out_text, object_pairs_hook=unique_provider_json)
+            except (ValueError, RecursionError):
+                data = None
+            if isinstance(data, dict):
+                if (self.config_root is not None and "configDirectory" in data
+                        and not _config_directory_matches(data["configDirectory"], self.config_root)):
+                    return (
+                        False, None, "Claude config directory does not match the bound auth profile",
+                        billing, None, False,
+                    )
+                logged_in = data.get("loggedIn")
+                if logged_in is False:
+                    return False, None, "Not logged in", billing, None, False
+                if rc_a == 0 and logged_in is True:
+                    billing = claude_billing(data)
+                    quota_account = _claude_quota_account(data) if billing.mode == "subscription" else None
+                    method = data.get("authMethod") or "unknown"
+                    tier = data.get("planTier") or data.get("subscriptionType") or ""
+                    auth_method = f"{method} ({tier})" if tier else str(method)
+                    return True, auth_method, "", billing, quota_account, False
+                return None, None, "Claude auth status could not be checked", billing, None, True
+            if rc_a == 0:
+                return None, None, "Could not parse `claude auth status` JSON; sign-in status could not be checked", billing, None, True
+
+        combined = f"{err_text}\n{out_text}".strip()
+        if rc_a != 0 and _SIGNED_OUT_TEXT.search(combined):
+            return False, None, "Not logged in", billing, None, False
+        if "timed out" in err_text.lower():
+            return None, None, "Claude auth status timed out and could not be checked", billing, None, True
+        return None, None, "Claude auth status could not be checked", billing, None, True
 
     def probe_quota(self) -> QuotaSnapshot:
         return self.probe_quota_for()
@@ -652,6 +676,8 @@ class ClaudeAdapter(BaseAdapter):
                 availability, message = Availability.OFFLINE, CLAUDE_OFFLINE_MESSAGE
             elif discovery.billing.mode == "paid_api":
                 availability, message = Availability.AUTH_REQUIRED, CLAUDE_PAID_API_MESSAGE
+            elif discovery.authenticated is None:
+                availability, message = Availability.AUTH_REQUIRED, CLAUDE_PROBE_UNCLEAR_MESSAGE
             else:
                 availability, message = Availability.AUTH_REQUIRED, CLAUDE_AUTH_MESSAGE
             return QuotaSnapshot(
@@ -866,6 +892,8 @@ def claude_quota_diagnostic(snapshot: QuotaSnapshot) -> dict[str, Any]:
             state = "offline"
         elif snapshot.error_message == CLAUDE_PAID_API_MESSAGE:
             state = "paid_api"
+        elif snapshot.error_message == CLAUDE_PROBE_UNCLEAR_MESSAGE:
+            state = "probe_unclear"
         else:
             state = "auth_required"
     elif source == f"{claude_statusline.SOURCE}:missing":
