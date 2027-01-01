@@ -719,6 +719,7 @@ _TRANSLATIONS = {
     'review.passed': ('Geçti', 'Passed'),
     'review.failed': ('Başarısız', 'Failed'),
     'review.reason.no_other_eligible_profile': ('Bağımsız değerlendirme için başka bir uygun profil yok.', 'No other eligible profile is available for independent review.'),
+    'review.reason.profile_unavailable': ('Bağımsız değerlendirme için izinli olan başka profil başlatılamadı. `oksoko doctor` ile denetleyin.', 'Another profile is allowed for the independent review, but it could not be started. Check it with `oksoko doctor`.'),
     'review.reason.no_verified_sign_in': ('Bağımsız değerlendirici için doğrulanmış bir oturum bulunamadı.', 'No verified sign-in is available for an independent reviewer.'),
     'review.reason.probe_unclear': ('Bağımsız değerlendiricinin oturum durumu denetlenemedi.', 'The independent reviewer sign-in status could not be checked.'),
     'review.reason.quota': ('Bağımsız değerlendiricinin kullanılabilir kotası yok.', 'No independent reviewer has available quota.'),

@@ -977,9 +977,13 @@ class WorkExecution:
         if (any(snap.availability == Availability.AUTH_REQUIRED for snap in snapshots)
                 or "auth_required" in combined or "sign-in" in combined or "sign_in" in combined):
             return "no_verified_sign_in"
+        # Every kind of message can contain the word quota. Only the recorded state or the named rule shows a limit.
         if (any(snap.availability == Availability.EXHAUSTED for snap in snapshots)
-                or any(term in combined for term in ("quota", "exhausted", "reserve", "paused_quota"))):
+                or any(status in ("exhausted", "shared_pool_exhausted", "reserved_for_critical") for status in statuses)
+                or any(term in note for note in notes for term in ("quota reserve", "exhausted", "quota threshold"))):
             return "quota"
+        if "not_installed" in statuses or any(snap.availability == Availability.OFFLINE for snap in snapshots):
+            return "profile_unavailable"
         return "no_other_eligible_profile"
 
     def _classify_review_failure(self, exc: WorkFailed, allowed: list[str]) -> tuple[str, str, str]:

@@ -255,6 +255,24 @@ class HonestReviewStateTests(unittest.TestCase):
         self.assertEqual(final["reason_code"], "no_verified_sign_in")
         self.assertNotIn("signed out", (final["reason"] or "").lower())
 
+    def test_unavailable_reviewer_is_not_reported_as_a_quota_limit(self) -> None:
+        for availability, message, expected in (
+            (Availability.OFFLINE, "Adapter quota probe error: entry cannot be verified", "profile_unavailable"),
+            (Availability.EXHAUSTED, "Waiting", "quota"),
+        ):
+            with self.subTest(availability=availability):
+                one = FakeAdapter("one", dynamic_handler=lambda *_: FakeScriptStep(stdout="Complete analysis answer."))
+                two = FakeAdapter("two", installed=availability != Availability.OFFLINE,
+                                  quota_snapshot=QuotaSnapshot("two", availability, error_message=message))
+                service = self._service([one, two])
+                service.engine.store.save_quota_snapshot(two.probe_quota())
+                job = service.submit(None, {"text": "Check risks.", "mode": "shadow", "request_id": availability.value})
+                service._run(service._claim())
+                done = service.get(job["id"])
+                self.assertEqual(done["status"], "succeeded", done)
+                final = next(item for item in done["review_summary"]["subjects"] if item["subject"] == "final_answer")
+                self.assertEqual(final["reason_code"], expected)
+
     def test_mandatory_court_review_unverified_becomes_needs_review(self) -> None:
         def handler(request, _count):
             stage = request.working_dir.name
