@@ -466,6 +466,16 @@ function compare(ctx, project) {
   });
 }
 
+const deliveryUnfinishedMark = item => item?.unfinished && !item.applied
+  ? pill(t("deliveryUnfinished"), "warn") : null;
+const deliveryUnfinishedHint = item => item?.unfinished
+  ? h("p", {class: "error wrap"}, item.error_message || t("deliveryUnfinishedHint")) : null;
+
+function deliveryForJob(job, deliveries) {
+  return job.scope === "workspace_write" && ["succeeded", "needs_review"].includes(job.status)
+    ? deliveries.get(job.id) : undefined;
+}
+
 export function jobCard(ctx, project, job, writable, delivery) {
   const endpoint = pathFor(project.id) + "/tasks/" + encodeURIComponent(job.id);
   const error = errorBox();
@@ -482,12 +492,13 @@ export function jobCard(ctx, project, job, writable, delivery) {
   const tone = {active: "info", waiting: "warn", failed: "danger"}[group] || (job.status === "succeeded" ? "ok" : "neutral");
   return h("article", {class: "card"},
     h("div", {class: "row between"}, h("h3", null, job.title),
-      pill(t(job.status), tone)),
+      h("div", {class: "row"}, pill(t(job.status), tone), deliveryUnfinishedMark(delivery))),
     h("p", {class: "muted"}, [job.provider && providerLabel(ctx, job.provider), job.scope && t(job.scope === "workspace_write" ? "write" : "readOnly"),
       job.effort_evidence && effortLabel(job), dateLabel(job.updated_at)]
       .filter(Boolean).join(" · ")),
     job.result && h("details", null, h("summary", null, t("result")), h("p", {class: "wrap"}, job.result)),
     reason && h("p", {class: "wrap error"}, reasonLabel(reason)),
+    deliveryUnfinishedHint(delivery),
     job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
     job.who_did_the_work?.length > 0 && h("details", null, h("summary", null, t("attribution")), attribution(job.who_did_the_work)),
     persisted && h("div", {class: "row"},
@@ -623,8 +634,7 @@ function deliveryPreview(ctx, project, item) {
     const unrelated = preview.unrelated_changed_files?.length
       ? h("section", {class: "stack tight"}, h("h3", null, t("unrelatedLocalChanges")),
         h("ul", null, preview.unrelated_changed_files.map(path => h("li", {class: "wrap"}, path)))) : null;
-    const unfinished = delivery.unfinished
-      ? h("p", {class: "error wrap"}, delivery.error_message || t("deliveryUnfinishedHint")) : null;
+    const unfinished = deliveryUnfinishedHint(delivery);
     content.replaceChildren(proofSummary(preview.proof), ...[unfinished, exclusionDetails, unreadable, unrelated].filter(Boolean),
       renderDiff(preview),
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
@@ -638,7 +648,7 @@ function deliveryPreview(ctx, project, item) {
 export function deliverable(ctx, project, item) {
   return h("article", {class: "card"}, h("h3", null, item.title || (locale.mode === "expert" ? item.branch_name || item.task_id : t("deliverable"))),
     item.verified ? h("div", {class: "row"}, pill(t(item.applied ? "applied" : "verified"), "ok"),
-      item.unfinished && !item.applied && pill(t("deliveryUnfinished"), "warn"),
+      deliveryUnfinishedMark(item),
       h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
     item.error_message && h("p", {class: "error wrap"}, item.error_message),
     item.verified && h("details", null, h("summary", null, t("files", {count: item.file_count})),
@@ -871,7 +881,7 @@ export function mountProjects(ctx) {
           const jobs = state.jobs.filter(job => jobGroup(job) === group);
           return h("section", {class: "stack tight"}, h("h2", null, t(group), " · ", jobs.length),
             jobs.length ? jobs.map(job => jobCard(ctx, currentProject, job, state.writable !== false,
-              job.status === "succeeded" && job.scope === "workspace_write" && byTask.get(job.id)))
+              deliveryForJob(job, byTask)))
               : h("p", {class: "muted"}, t("noResults")));
         }));
       }
