@@ -1,4 +1,4 @@
-"""Regression tests for v0.8.12 project lists and actionable error messages (B10, B11)."""
+"""Regression tests for v0.8.12 project lists and actionable error messages."""
 
 from __future__ import annotations
 

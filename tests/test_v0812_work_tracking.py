@@ -1,4 +1,4 @@
-"""Regression tests for v0.8.12 shared work tracking (B5, B7, B8)."""
+"""Regression tests for v0.8.12 shared work tracking."""
 
 from __future__ import annotations
 
