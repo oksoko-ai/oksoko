@@ -185,7 +185,7 @@ Agree on confirmation for actual provider calls, source exposure, file writes, q
 ### Resume only the authorized work
 
 - For a managed project task, inspect `status`, `task-status` and the saved checkpoint for the same project, and check for an active lease. `oksoko --project "$PROJECT" --json resume` can resume multiple queued or paused tasks in the project. Obtain authorization for that queue scope and respect backoff. If the user approves only one managed task, do not substitute this project-wide command. If the receipt requires the original prompt or human review, keep it pending and ask the owner to reconcile it.
-- For a shared job, inspect `work status JOB_ID`, reconcile existing output, and use `work resume JOB_ID` only for an authorized job in `paused_quota`. Check that job's receipt again.
+- For a shared job, inspect `work status JOB_ID`, reconcile existing output, and use `work resume JOB_ID` for an authorized job in `paused_quota`. In `needs_review` the same command only previews an interrupted read-only step. Show the preview to the user and add `--confirm` (MCP: `confirm` with the preview `digest`) only after they agree. Check that job's receipt again.
 - For a project council, inspect the existing reports and stopped state. With explicit retry approval, use `oksoko --project "$PROJECT" council retry COUNCIL_ID` on the original checkout. A held Round 2 member or part and `--resume-chair` each require their own approval. Use the installed command's supported options and recheck coverage and synthesis after retry.
 
 ## Preview client configuration

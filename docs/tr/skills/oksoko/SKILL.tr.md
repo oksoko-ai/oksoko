@@ -100,7 +100,7 @@ Gerçek sağlayıcı çağrısı, dosya paylaşımı, yazma, kuyruk değişikli�
 ### Yalnızca onaylı işi sürdürme
 
 - Yönetilen proje işinde aynı projedeki `status`, `task-status`, kayıtlı kontrol noktasını ve etkin kilidi inceleyin. `oksoko --project "$PROJECT" --json resume` projedeki birden çok sıradaki/duraklatılmış işi sürdürebilir; bu kuyruk kapsamı için onay alın ve bekleme politikasına uyun. Yalnızca bir işe onay varsa proje çapında komutu kullanmayın. Makbuz özgün istem veya insan incelemesi istiyorsa bekletip sahibinden uzlaştırma isteyin.
-- Paylaşılan iş için `work status JOB_ID` ile çıktıyı inceleyin; yalnızca onaylı `paused_quota` işi için `work resume JOB_ID` kullanıp makbuzu yeniden kontrol edin.
+- Paylaşılan iş için `work status JOB_ID` ile çıktıyı inceleyin; onaylı `paused_quota` işi için `work resume JOB_ID` kullanın. `needs_review` durumunda aynı komut yarıda kalan salt okunur adımı yalnızca önizler. Önizlemeyi kullanıcıya gösterin, `--confirm` seçeneğini (MCP’de önizlemenin `digest` değeriyle `confirm`) ancak kullanıcı kabul edince ekleyin. Makbuzu yeniden kontrol edin.
 - Proje konsülünde mevcut raporları ve durma durumunu inceleyin. Açık yeniden deneme onayıyla asıl checkout’ta `oksoko --project "$PROJECT" council retry COUNCIL_ID` kullanın. Tutulan Round 2 üyesi/bölümü ve `--resume-chair` ayrı ayrı onay ister. Desteklenen seçeneklerle kapsamı ve sentezi yeniden kontrol edin.
 
 ## İstemci yapılandırmasını önizleme

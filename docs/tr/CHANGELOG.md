@@ -4,6 +4,19 @@
 
 Oksoko'daki önemli değişiklikler burada kaydedilir.
 
+## [0.8.12]
+
+- Başarısız okuma, yanıtta anlatılan içerikten ayrılır. Olay özetleri, eksik parantez bulguları ve koşullu plan adımları artık ret sayılmaz. Yalnızca istenen dosyayı okuyamadığını söyleyen yanıt başarılı görünmez. “Bu dosya var mı?” sorusuna yok yanıtı geçerlidir.
+- Her denemede Claude Code’un bildirdiği modeller gösterilir, seçilen modelden farklıysa uyarı verilir. Hiçbir şey yeniden başlatılmaz.
+- İstemci bir işlemi reddederse, örneğin Antigravity’de, “dosya değişmedi” demek yerine reddedilen işlemin adı gösterilir. Kısmi değişiklikler inceleme için saklanır, izinler genişletilmez.
+- Proje seçerken ve iş gönderirken ajanın neyi okuyup yazabileceği belirtilir. `--read-limit project` veya MCP’de `read_limit`, okuma teknik olarak projeyle sınırlanamıyorsa işi başlatmaz. Bugün hiçbir yerel CLI ajanı bu koşulu sağlamaz.
+- Paylaşılan işte yanıt, her işçinin denetimi ve son inceleme gerçek nedenleriyle ayrı gösterilir. Başarısız oturum kontrolü artık çıkış yapılmış sayılmaz. Zorunlu değerlendirmesi doğrulanamayan Eleştirel inceleme işi elle incelemeye geçer.
+- `oksoko work resume ID` yarıda kalan salt okunur adımı önizler, `--confirm` yalnızca o adımı yeniden başlatır. Biten adımlar tekrarlanmaz. MCP onayı önizlemenin özetini gerektirir.
+- Paylaşılan işin neden beklediği ve sıradaki yeri gösterilir, başkalarının işlerine ait ayrıntılar gösterilmez.
+- Yalnızca sizin kaydettiğiniz projeler listelenir. Desteklenen eforlar, yeniden kullanılan istek anahtarında farklı olan alanlar ve günlükte çıktı gösterilmediğinde sonraki adım belirtilir.
+- Yarıda kalan uygulama geri alınırken düzenleyicinin kaydettiği değişiklik korunur. v0.7.7 öncesi kurtarma kayıtları yalnızca kayıtlı projenin içinde geri yüklenir.
+- Basit toplamalarda Türkçe karaktersiz yazım kabul edilir. Yarım kalan teslimler iş kartından önizlenir. Bağlantı arkasındaki medya araçları bulunur, güncelleme çalıştırıcının izinlerini korur, eşleştirme sırasında gelen iletiler bot için onaylanmadan bırakılır ve kaydı bozuk proje listeyi durdurmaz.
+
 ## [0.8.11]
 
 - AUTO, desteklenen bağımsız aritmetik ve birebir metin yanıtlarını tek ajan çağrısından sonra denetler.
