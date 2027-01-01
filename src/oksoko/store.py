@@ -568,6 +568,15 @@ CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_id, cr
 """
 
 
+def is_user_project(project: ProjectRecord, paths: Any | None = None) -> bool:
+    """Return True for user-registered projects, excluding internal workspaces."""
+    if project.internal_workspace:
+        return False
+    if paths is not None and paths.is_conversation_workspace(project.canonical_path):
+        return False
+    return True
+
+
 def is_sqlite_contention(exc: BaseException) -> bool:
     if not isinstance(exc, sqlite3.OperationalError):
         return False
@@ -2514,6 +2523,8 @@ class StateStore:
             workspace_type=wt,
             max_parallel_workers=row["max_parallel_workers"],
             guardian_enabled=bool(row["guardian_enabled"]) if "guardian_enabled" in row.keys() else False,
+            internal_workspace=(bool(row["internal_workspace_identity"])
+                                if "internal_workspace_identity" in row.keys() else False),
         )
 
     @staticmethod
@@ -2987,6 +2998,10 @@ class StateStore:
         with closing(self._connect()) as conn:
             return [self._row_to_project(row) for row in conn.execute("SELECT * FROM projects ORDER BY updated_at DESC")
                     if not self._is_forgotten(row)]
+
+    def list_user_projects(self, paths: Any | None = None) -> list[ProjectRecord]:
+        """List user-registered projects, excluding internal job and conversation workspaces."""
+        return [project for project in self.list_projects() if is_user_project(project, paths)]
 
     def list_project_directories(self) -> list[tuple[str, Path, str | None]]:
         """Read active paths and recorded identities together for context filtering."""

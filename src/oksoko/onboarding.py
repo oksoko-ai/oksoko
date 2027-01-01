@@ -39,7 +39,7 @@ from oksoko.platform import (
     UnsafePathError, find_executable_on_path, find_posix_cli, find_windows_cli, get_platform,
 )
 from oksoko.security import sanitize_persisted_text
-from oksoko.store import LeaseConflictError, ProjectApprovalChanged, ProjectIdentityError
+from oksoko.store import LeaseConflictError, ProjectApprovalChanged, ProjectIdentityError, is_user_project
 from oksoko.work_folders import FolderError, WorkFolders
 
 PLAN_VERSION = 1
@@ -352,8 +352,7 @@ class OnboardingService:
     def _workspaces(self) -> list[dict[str, Any]]:
         return [
             {"id": project.project_id, "name": _text(project.name), "workspace_type": project.workspace_type.value}
-            for project in self.engine.store.list_projects()
-            if not is_conversation_project(project.canonical_path, self.engine.paths)
+            for project in self.engine.store.list_user_projects(self.engine.paths)
         ]
 
     def _profile_block(self, provider: str, profile: AgentProfile | None) -> str | None:
@@ -717,7 +716,7 @@ class OnboardingService:
                 raise OnboardingError(400, "error.invalid_project")
             self._provider_names([data["add_provider"]])
             project = self.engine.store.get_project(project_id)
-            if project is None or is_conversation_project(project.canonical_path, self.engine.paths):
+            if project is None or not is_user_project(project, self.engine.paths):
                 raise OnboardingError(404, "error.project_removed")
             if self.folders is None:
                 raise OnboardingError(503, "error.work_history")
@@ -744,7 +743,7 @@ class OnboardingService:
             existing = engine.store.get_project_by_path(path)
             if project is not None and existing != project:
                 raise OnboardingError(409, "error.onboarding_stale")
-            if existing is not None and is_conversation_project(existing.canonical_path, engine.paths):
+            if existing is not None and not is_user_project(existing, engine.paths):
                 raise OnboardingError(400, "error.onboarding_request")
             workspace = {
                 "folder": binding["path"],

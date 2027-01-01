@@ -19,6 +19,7 @@ from oksoko.adapters.base import (
     ModelOption,
     RunRequest,
     RunResult,
+    format_unsupported_effort_message,
     parse_json_terminal,
     prelaunch_denial_metadata,
     run_probe_cmd,
@@ -280,13 +281,15 @@ class AgyAdapter(BaseAdapter):
     ) -> None:
         if effort is not None:
             options = self.model_catalog() if catalog is None else catalog
-            supported = bool(model) and effort in _EFFORT_LEVELS and any(
-                (option.id == f"{model}-{effort}" and not option.efforts)
-                or (option.id == model and effort in option.efforts)
-                for option in options
+            supported_efforts = tuple(
+                level for level in _EFFORT_LEVELS if bool(model) and any(
+                    (option.id == f"{model}-{level}" and not option.efforts)
+                    or (option.id == model and level in option.efforts)
+                    for option in options
+                )
             )
-            if not supported:
-                raise ValueError("Adapter 'agy' does not support the requested effort for this model")
+            if effort not in supported_efforts:
+                raise ValueError(format_unsupported_effort_message(self.name, supported_efforts))
             return
         if catalog is not None:
             # Preserve the established base aliases when the CLI lists their effort-specific variants.

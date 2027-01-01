@@ -616,6 +616,7 @@ class ProjectRecord:
     workspace_type: WorkspaceType = WorkspaceType.DEVELOPMENT
     max_parallel_workers: int | None = None
     guardian_enabled: bool = False
+    internal_workspace: bool = False
     provider_grants: dict[str, str] = field(default_factory=dict, repr=False)
 
 

@@ -35,7 +35,7 @@ from oksoko.platform import UnsafePathError, configured_xdg_path, get_platform
 from oksoko.security import SecurityError, redact_data, redact_secrets
 from oksoko.store import (
     EXTERNAL_DIRECTOR_PROVIDER, SHARED_READ_DIRECTOR, DirectorAdmission, FencingTokenError, LeaseConflictError, StoreError,
-    ProjectAdmission, sqlite_error_message,
+    ProjectAdmission, is_user_project, sqlite_error_message,
 )
 from oksoko.work import MAX_WORK_BODY_BYTES, WorkService
 from oksoko.work_execution import MAX_TOURNAMENT_CANDIDATES, MIN_TOURNAMENT_CANDIDATES, MODES
@@ -622,10 +622,10 @@ class OksokoMCPServer:
     def _projects(self) -> dict[str, Any]:
         rows = []
         if self.multi_project:
-            projects = self.engine.store.list_projects()
+            projects = self.engine.store.list_user_projects(self.engine.paths)
         else:
             bound = self.engine.store.get_project(self._bound_project_id)
-            projects = [bound] if bound else []
+            projects = [bound] if bound and is_user_project(bound, self.engine.paths) else []
         for project in projects:
             path = Path(project.canonical_path)
             try:

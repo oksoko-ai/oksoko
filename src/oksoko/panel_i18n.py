@@ -515,6 +515,26 @@ _TRANSLATIONS = {
     'error.admission_metadata_probe_failed': ('Ajan bilgileri doğrulanamadı. Yeniden doğrulayın.', 'Agent information could not be confirmed. Verify it again.'),
     'error.admission_billing_denied': ('Faturalandırma ayarları doğrulanamadı. Ajan hesabını kontrol edin.', 'Billing settings could not be confirmed. Check the agent account.'),
     'error.admission_model_unverified': ('Seçilen model doğrulanamadı.', 'The selected model could not be verified.'),
+    'error.unsupported_effort_supported': (
+        '{adapter} adaptörü bu model için istenen akıl yürütme düzeyini desteklemiyor (desteklenen düzeyler: {efforts})',
+        'Adapter {adapter} does not support the requested effort for this model (supported efforts: {efforts})',
+    ),
+    'error.unsupported_effort_none': (
+        '{adapter} adaptörü bu model için istenen akıl yürütme düzeyini desteklemiyor (bu model akıl yürütme düzeyini desteklemiyor)',
+        'Adapter {adapter} does not support the requested effort for this model (this model supports no effort levels)',
+    ),
+    'error.idempotency_policy_fields': (
+        'Tekrar anahtarı farklı bir görev politikasına bağlı (farklı alanlar: {fields})',
+        'Idempotency key is already bound to a different task policy (differing fields: {fields})',
+    ),
+    'error.idempotency_worker_fields': (
+        'Tekrar anahtarı farklı bir çalışan isteğine bağlı (farklı alanlar: {fields})',
+        'Idempotency key is already bound to a different worker request (differing fields: {fields})',
+    ),
+    'error.idempotency_plan_fields': (
+        'Tekrar anahtarı farklı bir yürütme planına bağlı (farklı alanlar: {fields})',
+        'Idempotency key is already bound to a different execution plan (differing fields: {fields})',
+    ),
     'admission.quota_reserve': ('{provider} için kalan kota kritik işler için ayrıldı (--priority critical kullanın).', 'Provider {provider} blocked by Quota Reserve (use --priority critical)'),
     'admission.quota_unknown': ('{provider} için %{threshold} sert kota eşiği güncel kota bilgisi gerektiriyor.', 'Provider {provider} unavailable: Hard quota threshold ({threshold}%) requires fresh quota telemetry'),
     'admission.quota_threshold': ('{provider} için kullanılabilir kota %{usable}, sert kota eşiği %{threshold}.', 'Provider {provider} unavailable: Usable capacity {usable}% is below hard quota threshold {threshold}%'),
@@ -835,11 +855,16 @@ def translate(lang: str, key: str, **values: object) -> str:
 _ADMISSION_TEMPLATES = tuple(
     (key, re.compile(re.escape(_CATALOGS["en"][key])
                      .replace(r"\{provider\}", r"(?P<provider>'[\w.-]+')")
+                     .replace(r"\{adapter\}", r"(?P<adapter>'[\w.-]+')")
                      .replace(r"\{usable\}", r"(?P<usable>[\d.]+)")
                      .replace(r"\{threshold\}", r"(?P<threshold>[\d.]+)")
-                     .replace(r"\{settings\}", r"(?P<settings>\w+(?:, \w+)*)")))
+                     .replace(r"\{settings\}", r"(?P<settings>\w+(?:, \w+)*)")
+                     .replace(r"\{efforts\}", r"(?P<efforts>[\w-]+(?:, [\w-]+)*)")
+                     .replace(r"\{fields\}", r"(?P<fields>\w+(?:, \w+)*)")))
     for key in ("admission.quota_reserve", "admission.quota_unknown", "admission.quota_threshold",
-                "error.admission_settings_named")
+                "error.admission_settings_named", "error.unsupported_effort_supported",
+                "error.unsupported_effort_none", "error.idempotency_policy_fields",
+                "error.idempotency_worker_fields", "error.idempotency_plan_fields")
 )
 
 

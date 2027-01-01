@@ -79,7 +79,9 @@ from oksoko.quota import quota_pool_aliases
 from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize_persisted_text, validate_option_operand
 from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
-from oksoko.store import ANY_DIRECTORY, LeaseConflictError, ProjectDirectoryChangedError, StoreError, safe_error_detail
+from oksoko.store import (
+    ANY_DIRECTORY, LeaseConflictError, ProjectDirectoryChangedError, StoreError, is_user_project, safe_error_detail,
+)
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
 from oksoko.ui.assets import load_asset, render_index_html
@@ -1458,7 +1460,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if not PROJECT_ID.fullmatch(project_id):
             raise RequestError(400, "error.invalid_project")
         project = self.server.jobs.engine.store.get_project(project_id)
-        if project is None or is_conversation_project(project.canonical_path, self.server.jobs.engine.paths):
+        if project is None or not is_user_project(project, self.server.jobs.engine.paths):
             raise RequestError(404, "error.project_removed")
         return project
 
@@ -3427,7 +3429,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         project = self._project(data["project_id"])
                 status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
             elif self.command == "GET" and self.path == "/api/projects":
-                projects = self.server.jobs.engine.store.list_projects()
+                projects = self.server.jobs.engine.store.list_user_projects(self.server.jobs.engine.paths)
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,
@@ -3435,7 +3437,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                      "work_folder": self._project_work_folder(project),
                      "writable": not self.server.jobs.engine.store._read_only,
                      "routing_configurable": self._project_routing_configurable(project)}
-                    for project in projects if not is_conversation_project(project.canonical_path, self.server.jobs.engine.paths)
+                    for project in projects
                 ]}
             elif self.command == "GET" and self.path.startswith("/api/projects/"):
                 project = self._project(unquote(self.path.removeprefix("/api/projects/")))

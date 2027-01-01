@@ -9,7 +9,7 @@ import subprocess
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -941,6 +941,20 @@ def run_probe_cmd(
     return proc.returncode if proc.returncode is not None else -1, out_text, err_text
 
 
+def format_unsupported_effort_message(adapter_name: str, supported_efforts: Iterable[str]) -> str:
+    """Format an unsupported-effort error with the model's supported effort levels."""
+    efforts = tuple(dict.fromkeys(str(item) for item in supported_efforts if item))
+    if efforts:
+        return (
+            f"Adapter {adapter_name!r} does not support the requested effort for this model "
+            f"(supported efforts: {', '.join(efforts)})"
+        )
+    return (
+        f"Adapter {adapter_name!r} does not support the requested effort for this model "
+        "(this model supports no effort levels)"
+    )
+
+
 class BaseAdapter(ABC):
     accepts_image_input = False
     """Versioned Universal AgentAdapter contract implemented by every CLI or plugin adapter."""
@@ -1030,7 +1044,8 @@ class BaseAdapter(ABC):
         if option is None and model not in (None, "default"):
             raise ValueError(f"Adapter {self.name!r} does not support the requested model")
         if effort is not None and (option is None or effort not in option.efforts):
-            raise ValueError(f"Adapter {self.name!r} does not support the requested effort for this model")
+            supported = option.efforts if option is not None else ()
+            raise ValueError(format_unsupported_effort_message(self.name, supported))
 
     def default_profile(self) -> AgentProfile:
         return AgentProfile(

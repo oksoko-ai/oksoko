@@ -27,7 +27,7 @@ from oksoko.panel_i18n import translate
 from oksoko.platform import PlatformUnsupportedError, UnsafePathError, WindowsPlatform, get_platform
 from oksoko.verification import is_truncated_answer
 from oksoko.security import MAX_REPLY_CHARS, sanitize_persisted_text
-from oksoko.store import LeaseConflictError, StoreError, is_sqlite_contention
+from oksoko.store import LeaseConflictError, StoreError, is_sqlite_contention, is_user_project
 from oksoko.work_folders import FolderError, WorkFolders
 
 CHAT_TIMEOUT_SECONDS = 120
@@ -563,7 +563,7 @@ class ConversationService:
         if not isinstance(workspace_id, str) or not PROJECT_ID.fullmatch(workspace_id):
             raise ConversationError(400, "Invalid workspace ID.")
         found = self.engine.store.get_project_and_directory(workspace_id)
-        if found is None or is_conversation_project(found[0].canonical_path, self.engine.paths):
+        if found is None or not is_user_project(found[0], self.engine.paths):
             raise ConversationError(404, "Workspace is not registered.")
         return found
 

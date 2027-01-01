@@ -190,6 +190,11 @@ def _bounded_reason(message: str) -> str:
     return " ".join(redact_secrets(message).split())[:300]
 
 
+def _differing_fields(checks: Sequence[tuple[str, bool]]) -> tuple[str, ...]:
+    """Return field names whose idempotency comparison differed, without values."""
+    return tuple(name for name, differed in checks if differed)
+
+
 _PROBE_DIAGNOSTIC_MESSAGE_CHARS = 600
 
 
@@ -5443,20 +5448,27 @@ class OksokoEngine:
                 for key in ("default_timeout_seconds", "idle_timeout_seconds"):
                     if key in (existing_w.execution_spec or {}):
                         worker_execution_spec[key] = existing_w.execution_spec[key]
-            if existing_w is not None and (
-                existing_w.role != Role.WORKER or existing_w.parent_task_id != parent_task_id
-                or existing_w.description != redact_secrets(spec.description)
-                or existing_w.permission_scope != spec.permission_scope
-                or existing_w.has_external_side_effects != spec.has_external_side_effects
-                or existing_w.idempotent != spec.idempotent or existing_w.mandatory != spec.mandatory
-                or existing_w.acceptance_criteria != redact_secrets(spec.acceptance_criteria)
-                or existing_w.priority != priority or existing_w.working_dir != str(working_dir)
-                or (existing_w.execution_spec != worker_execution_spec and not (
+            worker_diffs = _differing_fields((
+                ("role", existing_w.role != Role.WORKER),
+                ("parent_task_id", existing_w.parent_task_id != parent_task_id),
+                ("description", existing_w.description != redact_secrets(spec.description)),
+                ("permission_scope", existing_w.permission_scope != spec.permission_scope),
+                ("has_external_side_effects", existing_w.has_external_side_effects != spec.has_external_side_effects),
+                ("idempotent", existing_w.idempotent != spec.idempotent),
+                ("mandatory", existing_w.mandatory != spec.mandatory),
+                ("acceptance_criteria", existing_w.acceptance_criteria != redact_secrets(spec.acceptance_criteria)),
+                ("priority", existing_w.priority != priority),
+                ("working_dir", existing_w.working_dir != str(working_dir)),
+                ("execution_spec", existing_w.execution_spec != worker_execution_spec and not (
                     existing_w.execution_spec is None and spec.provider in (None, existing_w.assigned_provider)
-                ))
-                or (spec.timeout_seconds is not None and existing_w.timeout_seconds != spec.timeout_seconds)
-            ):
-                raise PolicyViolationError("Idempotency key is already bound to a different worker request")
+                )),
+                ("timeout_seconds", spec.timeout_seconds is not None and existing_w.timeout_seconds != spec.timeout_seconds),
+            )) if existing_w is not None else ()
+            if worker_diffs:
+                raise PolicyViolationError(
+                    "Idempotency key is already bound to a different worker request "
+                    f"(differing fields: {', '.join(worker_diffs)})"
+                )
             if existing_w is not None and existing_w.status in _CACHED_TASK_STATES:
                 if _director:
                     self.store.verify_admission(_director, existing_w.assigned_provider)
@@ -6993,19 +7005,30 @@ class OksokoEngine:
                     raise TaskAdmissionError("A re-run requires a fresh idempotency key")
                 if requires_original_prompt(existing_task):
                     raise PolicyViolationError(_PROMPT_REVIEW)
-                if existing_task.role != Role.DIRECTOR or existing_task.description != redact_secrets(clean_prompt):
+                request_diffs = _differing_fields((
+                    ("role", existing_task.role != Role.DIRECTOR),
+                    ("prompt", existing_task.description != redact_secrets(clean_prompt)),
+                ))
+                if request_diffs:
                     raise PolicyViolationError(
-                        f"Idempotency key {idempotency_key!r} already bound to a different request/role"
+                        f"Idempotency key {idempotency_key!r} already bound to a different request/role "
+                        f"(differing fields: {', '.join(request_diffs)})"
                     )
-                if (existing_task.permission_scope != permission_scope
-                    or existing_task.has_external_side_effects != has_external_side_effects
-                    or existing_task.idempotent != idempotent
-                    or existing_task.mode != resolved_mode
-                    or existing_task.priority != priority
-                    or existing_task.working_dir != str(target_cwd)
-                    or existing_task.acceptance_criteria != redact_secrets(acceptance_criteria)
-                    or (timeout_seconds is not None and existing_task.timeout_seconds != timeout_seconds)):
-                    raise PolicyViolationError("Idempotency key is already bound to a different task policy")
+                policy_diffs = _differing_fields((
+                    ("permission_scope", existing_task.permission_scope != permission_scope),
+                    ("has_external_side_effects", existing_task.has_external_side_effects != has_external_side_effects),
+                    ("idempotent", existing_task.idempotent != idempotent),
+                    ("mode", existing_task.mode != resolved_mode),
+                    ("priority", existing_task.priority != priority),
+                    ("working_dir", existing_task.working_dir != str(target_cwd)),
+                    ("acceptance_criteria", existing_task.acceptance_criteria != redact_secrets(acceptance_criteria)),
+                    ("timeout_seconds", timeout_seconds is not None and existing_task.timeout_seconds != timeout_seconds),
+                ))
+                if policy_diffs:
+                    raise PolicyViolationError(
+                        "Idempotency key is already bound to a different task policy "
+                        f"(differing fields: {', '.join(policy_diffs)})"
+                    )
                 if existing_task.mode == Mode.TEAM and team_recipe(existing_task.execution_spec) is None:
                     self.store.quarantine_legacy_team(existing_task.task_id, project.project_id)
                     raise PolicyViolationError("TEAM execution recipe requires manual review")
@@ -7026,15 +7049,21 @@ class OksokoEngine:
                 assert requested is not None
                 if original.get("effort") != requested["effort"]:
                     raise PolicyViolationError("Idempotency key is already bound to a different effort")
-                if (original.get("first_provider") != requested.get("first_provider")
-                        or original.get("first_registration") != requested.get("first_registration")
-                        or original.get("first_account_binding") != requested.get("first_account_binding")
-                        or original.get("subtasks", []) != requested["subtasks"]
-                        or original.get("model") != requested["model"]
-                        or original.get("working_subdir") != requested["working_subdir"]
-                        or original.get("allow_no_changes", False) != allow_no_changes
-                        or original.get("allow_paid_api_fallback", False) != effective_paid_fallback):
-                    raise PolicyViolationError("Idempotency key is already bound to a different execution plan")
+                plan_diffs = _differing_fields((
+                    ("first_provider", original.get("first_provider") != requested.get("first_provider")),
+                    ("first_registration", original.get("first_registration") != requested.get("first_registration")),
+                    ("first_account_binding", original.get("first_account_binding") != requested.get("first_account_binding")),
+                    ("subtasks", original.get("subtasks", []) != requested["subtasks"]),
+                    ("model", original.get("model") != requested["model"]),
+                    ("working_subdir", original.get("working_subdir") != requested["working_subdir"]),
+                    ("allow_no_changes", original.get("allow_no_changes", False) != allow_no_changes),
+                    ("allow_paid_api_fallback", original.get("allow_paid_api_fallback", False) != effective_paid_fallback),
+                ))
+                if plan_diffs:
+                    raise PolicyViolationError(
+                        "Idempotency key is already bound to a different execution plan "
+                        f"(differing fields: {', '.join(plan_diffs)})"
+                    )
                 if existing_task.status in _CACHED_TASK_STATES:
                     return self._cached_director_outcome(existing_task)
                 links = self.store.list_events(

@@ -1234,13 +1234,17 @@ class ProcessRunner:
             safe_log = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in log_name)
             path = self.logs_dir / f"{safe_log}.log"
             observer_line = f"observer_invalid_reason={observer_invalid_reason}\n" if observer_invalid_reason else ""
+            private_line = (
+                "output_omitted=private_agent_output next_step='oksoko task-status TASK_ID --receipt' shows the outcome\n"
+                if on_start is not None else ""
+            )
             redacted = (
                 f"=== COMMAND ===\n{safe_argv[0]} (args redacted/count={len(safe_argv) - 1})\n"
                 f"=== EXIT ===\nreturncode={proc.returncode} timed_out={timed_out} canceled={canceled} duration={duration}s\n"
                 f"=== DIAGNOSTICS ===\nstdout_bytes={out_stats['bytes']} stdout_truncated={out_stats['truncated']} "
                 f"stderr_bytes={err_stats['bytes']} stderr_truncated={err_stats['truncated']}\n"
                 f"{observer_line}"
-                f"{diagnostics.message()}\n"
+                f"{diagnostics.message()}\n{private_line}"
                 f"=== STDOUT ===\n{redact_secrets(stdout) if on_start is None else '[omitted]'}\n"
                 f"=== STDERR ===\n{redact_secrets(stderr) if on_start is None else '[omitted]'}\n"
             )
