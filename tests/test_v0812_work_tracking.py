@@ -450,6 +450,27 @@ class NeedsReviewRecoveryTests(unittest.TestCase):
         self.assertNotIn("plan", calls)
         self.assertIn("team", calls)
 
+    def test_interrupted_job_with_a_registered_folder_can_resume(self) -> None:
+        projects_root = self.root / "projects"
+        project = projects_root / "repo"
+        project.mkdir(parents=True)
+        (project / "README.md").write_text("# Usage\n", encoding="utf-8")
+        with patch.dict(os.environ, {"OKSOKO_WEB_PROJECT_ROOT": str(projects_root)}):
+            service = self._service([FakeAdapter("one", dynamic_handler=lambda request, _: FakeScriptStep(
+                stdout=json.dumps({"steps": ["Read A", "Read B"]}) if request.working_dir.name == "plan"
+                else "The first heading is Usage."))])
+            service.engine.init_project(project, allowed_providers=["one"])
+            # Sent without naming the project: a run finds it from the folder, and the recovery has to as well.
+            job = service.submit(None, {
+                "text": "Report the heading.", "mode": "analysis", "request_id": "folder-1", "folder": "repo",
+            })
+            self._simulate_killed_stage(service, job["id"], "team")
+            preview = service.resume(job["id"])
+            self.assertTrue(preview["can_resume"], preview)
+            service.resume(job["id"], confirm=True, digest=preview["digest"])
+            service._run(service._claim())
+            self.assertEqual(service.get(job["id"])["status"], "succeeded")
+
     def test_cut_answer_write_scope_and_active_lease_refuse_resume(self) -> None:
         def cut_plan(_request, _count):
             return FakeScriptStep(stdout=json.dumps({"steps": ["One", "Two"]}) + OUTPUT_TRUNCATION_MARKER)

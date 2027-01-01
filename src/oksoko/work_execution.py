@@ -1226,7 +1226,7 @@ class WorkExecution:
                 error_kind=outcome.task.error_kind, error_detail=outcome.task.error_message,
             )
         if outcome.task.status == TaskStatus.NEEDS_REVIEW:
-            if outcome.task.error_message == UNVERIFIED_INPUT_REASON:
+            if UNVERIFIED_INPUT_REASON in (outcome.task.error_message or ""):  # Also of a worker
                 raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review")
             raise WorkFailed(
                 "Bu adımın sonucu insan incelemesi gerektiriyor.",

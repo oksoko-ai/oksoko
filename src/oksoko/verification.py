@@ -391,6 +391,11 @@ _INPUT_INABILITY = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_ACCESS_VERB = re.compile(
+    r"\b(?:open|read|access|inspect|list|find|permission|nothing to)\b"
+    r"|(?:aç|oku|ulaş|eriş|incele|listele|bul)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)",
+    re.IGNORECASE,
+)
 _OPTIONAL_INPUT = re.compile(
     r"\b(?:optional(?:ly)?|if (?:available|present|it exists)|isteğe bağlı|varsa|mevcutsa)\b", re.IGNORECASE,
 )
@@ -784,6 +789,7 @@ def answer_access_problem(
                     if len(paths) == 1:
                         optional.update(paths)
     limitations = []
+    remarks = 0  # Something that could not be done with material that was read, such as a comparison
     evidence = []
     for start, end in _iter_clause_spans(output):
         clause = _denial_clause(output[start:end])
@@ -798,13 +804,18 @@ def answer_access_problem(
         if unavailable or inability or (absent and not existence_only):
             paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
             refers_to_optional = paths <= optional if paths else len(optional) == 1 and _OPTIONAL_INPUT.search(clause)
-            limitations.append(bool(refers_to_optional))
+            if inability and not (unavailable or absent or denial) and not _ACCESS_VERB.search(inability[0]):
+                remarks += 1
+            else:
+                limitations.append(bool(refers_to_optional))
         else:
             plain = clause.strip()
             if len(plain.split()) >= 4 and not _INPUT_GUIDANCE.match(plain):
                 evidence.append(plain)
 
     if not limitations:
+        if remarks and sum(len(clause.split()) for clause in evidence) < 12:
+            return "required_input", REQUIRED_INPUT_REASON
         return None
     if not needs_input:
         return "denial", ACCESS_DENIAL_REASON

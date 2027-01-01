@@ -45,6 +45,7 @@ from oksoko.store import (
 from oksoko.telegram_bot import (
     BotError, TelegramAPI, bot_binding as telegram_bot_binding, load_config as load_telegram_config,
 )
+from oksoko.verification import UNVERIFIED_INPUT_REASON
 from oksoko.work_execution import (
     DEFAULT_TOURNAMENT_CANDIDATES, INDEPENDENT_AGENT_COUNTS, MAX_TOURNAMENT_CANDIDATES,
     MIN_TOURNAMENT_CANDIDATES, MODES, WORK_ID, WORKSPACE_IDENTITY_STAGE,
@@ -931,17 +932,19 @@ class WorkService:
                     snapshot = work_workspace(self.engine, job_id, "snapshot")
                     ws = work_workspace(self.engine, job_id, phase)
                     if os.path.lexists(snapshot):
+                        # The project that a run finds for the folder, also if the job does not name one.
+                        owner = self.folder_project(
+                            folder, row["owner_project_id"], chat_workspace_id=row["chat_workspace_id"],
+                        )
                         self.folders.snapshot(
-                            folder, snapshot,
-                            project_id=row["owner_project_id"] or row["chat_workspace_id"],
-                            reuse_only=True,
+                            folder, snapshot, project_id=owner.project_id if owner else None, reuse_only=True,
                         )
                     if os.path.lexists(ws / "project"):
                         if not stage_context_intact(self.engine, ws):
                             raise FolderError("Stage context changed")
                         if os.path.isdir(snapshot) and not self._snapshot_copy_matches(snapshot, ws / "project"):
                             raise FolderError("Saved copy changed")
-                except (FolderError, ValueError, TypeError, OSError):
+                except (ConversationError, FolderError, StoreError, ValueError, TypeError, OSError):
                     context_intact = False
                     reason_key = "recovery.cannot_resume_copy_changed"
 
@@ -998,6 +1001,8 @@ class WorkService:
                         if reason_key is None:
                             # A succeeded task only enters needs_review when its output was cut or unverified.
                             if task.status == TaskStatus.SUCCEEDED or any(
+                                UNVERIFIED_INPUT_REASON in (item.error_message or "") for item in all_tasks
+                            ) or any(
                                 child.status == TaskStatus.SUCCEEDED and not store.completion_verified(child.task_id)
                                 for child in children
                             ):

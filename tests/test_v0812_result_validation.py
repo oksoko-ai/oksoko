@@ -163,6 +163,15 @@ class ResultValidationTests(unittest.TestCase):
             with self.subTest(report=report):
                 self.assertFalse(validate_work_result(request, report).passed)
 
+    def test_a_remark_about_other_work_does_not_reject_a_complete_answer(self):
+        request = "Quote the first heading in README.md and cite the file."
+        report = ("The first heading in README.md is on line 1: # Usage. It is the only heading in the file. "
+                  "The step 1 result was not included, so I could not compare it with that text.")
+        self.assertTrue(validate_work_result(request, report).passed)
+        self.assertFalse(validate_work_result(request, "I could not compare it with that text.").passed)
+        self.assertFalse(validate_work_result(request, "I could not read the file. " + "Such files usually start "
+                                              "with the name of the project and a short description of it.").passed)
+
     def test_missing_optional_input_with_substantive_work_passes(self):
         request = "Summarize README.md and use details from notes.txt if available."
         report = ("README.md explains that the server runs nightly backups. Each backup is verified "
