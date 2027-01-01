@@ -689,7 +689,8 @@ class SnapshotBoundaryTests(unittest.TestCase):
                 })
                 result = self.run_job(job)
                 self.assertEqual(result["status"], "failed")
-                self.assertIsNone(result["result"])
+                # A refusal stays readable next to the reason. Unverified claims about the files are not shown.
+                self.assertEqual(result["result"], answer if answer.startswith("I cannot") else None)
                 self.assertFalse(self.general.calls)
                 self.assertFalse(self.restricted.calls)
 
