@@ -775,8 +775,9 @@ support submission, status, cancellation, quota resume, listing, and schedule
 approval for that owner and project. Use `oksoko work status JOB_ID --attribution` or
 pass `include_attribution: true` to `oksoko_work_status` to see recorded TEAM
 attempts and cached account quota. When using a custom `OKSOKO_WEB_PROJECT_ROOT`,
-set it to the absolute directory containing the projects in the queue runner
-and the integration preview environment.
+set it to the absolute directory containing the projects in the queue runner.
+Only multi-project workflow entries carry it, so use `--multi-project` in the
+integration preview, or start the client with this variable set.
 
 For Autopilot, submit with `--run-at` and a time that includes a UTC offset.
 Present the returned schedule and approval digest to the operator. After
