@@ -471,8 +471,9 @@ class WorkPanelTests(unittest.TestCase):
         self.assertNotIn("saniye", latest["error"])
         self.assertEqual(len(launches), 1)
         self.assertEqual([call.working_dir.name for call in self.adapters[0].calls], ["plan"])
+        self.assertFalse(work.resume(job["id"])["can_resume"])  # Only a preview
         with self.assertRaises(ConversationError) as denied:
-            work.resume(job["id"])
+            work.resume(job["id"], confirm=True)
         self.assertEqual(denied.exception.status, 409)
         self.assertIsNone(work._claim())
         self.assertEqual(work.cancel(job["id"])["status"], "needs_review")

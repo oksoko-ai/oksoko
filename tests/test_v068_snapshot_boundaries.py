@@ -1063,9 +1063,14 @@ class SnapshotBoundaryTests(unittest.TestCase):
         self.general.accepts_image_input = True
         third = FakeAdapter("third-fixture")
         self.engine.registry.register(third)
+        verdict = json.dumps({"checks": [
+            {"criterion_id": name, "passed": True, "evidence": "Context checked", "reason": "Grounded"}
+            for name in ("scope", "grounding", "uncertainty")
+        ]})
         for adapter in (self.general, self.restricted, third):
             adapter._dynamic_handler = lambda request, _: FakeScriptStep(
                 stdout='{"steps":["Inspect context","Identify risks"]}' if request.working_dir.name == "plan"
+                else verdict if "verify" in request.working_dir.name or "judge" in request.working_dir.name
                 else "Context checked")
         self.engine.config.allowed_providers.extend([self.restricted.name, "third-fixture"])
         self.engine.init_project(self.parent, allowed_providers=self.engine.config.allowed_providers)

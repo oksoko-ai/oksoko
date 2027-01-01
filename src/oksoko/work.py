@@ -633,9 +633,6 @@ class WorkService:
         data["wait_reason"] = self._wait_reason(connection, row, project_id=data["project_id"])
         data["recovery"] = (self._recovery_info(connection, row, verify_copy=not listed)
                             if row["status"] == "needs_review" else None)
-        if (row["status"] == "needs_review" and data["recovery"] is not None
-                and row["error"] in (None, _RECOVERY_REVIEW)):
-            data["error"] = data["recovery"]["message"]
         return data
 
     def _review_summary(self, row: sqlite3.Row, data: dict[str, Any]) -> dict[str, Any] | None:
@@ -890,7 +887,7 @@ class WorkService:
         if row["error"] in (_RECOVERY_RUNNING, _RECOVERY_CANCELING):
             old_attempt_ended = False
             reason_key = "recovery.cannot_resume_running"
-        elif not isinstance(phase, str) or not phase:
+        elif not isinstance(phase, str) or not phase or not WORK_ID.fullmatch(job_id):
             context_intact = False
             reason_key = "recovery.cannot_resume_context"
         else:

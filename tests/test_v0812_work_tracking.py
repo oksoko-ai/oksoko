@@ -419,7 +419,7 @@ class NeedsReviewRecoveryTests(unittest.TestCase):
         self.assertTrue(guidance["may_incur_cost"])
         self.assertTrue(guidance["can_resume"])
         self.assertIn(f"oksoko work resume {job['id']}", guidance["next_command"])
-        self.assertIn("plan", english_job(dict(recovered))["error"].lower())
+        self.assertIn("plan", guidance["message_en"].lower())
 
         # CLI `work resume ID` without --confirm returns preview only.
         stream = io.StringIO()

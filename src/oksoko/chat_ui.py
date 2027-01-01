@@ -945,7 +945,8 @@ function jobCard(job, inChat) {
       ? job.review_summary.notice_en : job.review_summary.notice;
     card.append(element('p', redact(noticeText), 'work-muted'));
   }
-  if (job.error) card.append(element('p', redact(job.error), 'error'));
+  const problem = job.recovery ? (panelLocale.language === 'en' && job.recovery.message_en || job.recovery.message) : job.error;
+  if (problem) card.append(element('p', redact(problem), 'error'));
   if (job.steps.length) {
     card.append(workDetails(t('panel.progress'), job.steps.map(step => [
       step.label, t('status.' + step.status, {}, step.status), panelLocale.expert && step.provider,
