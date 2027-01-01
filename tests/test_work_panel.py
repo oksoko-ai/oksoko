@@ -1656,12 +1656,13 @@ class WorkPanelTests(unittest.TestCase):
         work.folders.root = self.root / "projects"
         (work.folders.root / "source").mkdir(parents=True)
         keys = [work.submit(None, self.data(name, folder="source"))["id"] for name in ("one", "two")]
-        older = work.engine.paths.worktrees_dir / "older"
+        places = {}
         for key in keys:
             stage = work_workspace(work.engine, key, "plan")
             for directory in (stage.parent.parent, stage.parent, stage):
                 _private_directory(directory)
             project = work.engine.init_project(stage, allowed_providers=["one"])
+            older = places[key] = work.engine.paths.worktrees_dir / project.project_id
             for name, path in (("kept", older / f"{key}-kept"), ("gone", older / f"{key}-gone"),
                                ("inside", stage.with_name("plan-checkouts") / "task")):
                 session = work.engine.store.create_director_session(project.project_id, "one", Mode.SOLO)
@@ -1678,7 +1679,7 @@ class WorkPanelTests(unittest.TestCase):
             with work.conversations._database() as db:
                 db.execute("UPDATE panel_work SET status = 'needs_review' WHERE id = ?", (key,))
         for key in keys:
-            kept = older / f"{key}-kept"
+            kept = places[key] / f"{key}-kept"
             (kept / "sample").write_bytes(b"keep")
             self.assertEqual(work.get(key)["older_copy_bytes"], [4])
             (kept / "sample").unlink()

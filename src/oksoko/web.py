@@ -81,7 +81,7 @@ from oksoko.security import SecurityError, redact_data, redact_secrets, sanitize
 from oksoko.provider_install import INSTALL_PAGES, ProviderInstaller
 from oksoko.setup_wizard import BOT_TOKEN, SetupError, SetupWizard, TelegramSetupWizard
 from oksoko.store import (
-    ANY_DIRECTORY, LeaseConflictError, ProjectDirectoryChangedError, StoreError, is_user_project, safe_error_detail,
+    ANY_DIRECTORY, LeaseConflictError, ProjectDirectoryChangedError, StoreError, safe_error_detail,
 )
 from oksoko.telegram_miniapp import summarize_quota_snapshots
 from oksoko.telegram_pairing import TelegramPairingManager, TelegramServiceController
@@ -1328,6 +1328,11 @@ class PanelServer(http.server.ThreadingHTTPServer):
                 jobs.join()
 
 
+def _user_project(project: Any, paths: Any) -> bool:
+    return (not is_conversation_project(project.canonical_path, paths)
+            and getattr(project, "internal_workspace", False) is not True)
+
+
 class _PanelHandler(http.server.BaseHTTPRequestHandler):
     server: PanelServer
 
@@ -1463,7 +1468,7 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
         if not PROJECT_ID.fullmatch(project_id):
             raise RequestError(400, "error.invalid_project")
         project = self.server.jobs.engine.store.get_project(project_id)
-        if project is None or not is_user_project(project, self.server.jobs.engine.paths):
+        if project is None or not _user_project(project, self.server.jobs.engine.paths):
             raise RequestError(404, "error.project_removed")
         return project
 
@@ -3436,7 +3441,9 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                         project = self._project(data["project_id"])
                 status, payload = 200, self.server.jobs.quota_state(project, refresh=refresh, expert=expert)
             elif self.command == "GET" and self.path == "/api/projects":
-                projects = self.server.jobs.engine.store.list_user_projects(self.server.jobs.engine.paths)
+                paths = self.server.jobs.engine.paths
+                projects = [project for project in self.server.jobs.engine.store.list_projects()
+                            if _user_project(project, paths)]
                 status, payload = 200, {"projects": [
                     {"id": project.project_id, "name": _text(project.name), "path": _text(project.canonical_path),
                      "providers": _project_providers(project), "workspace_type": project.workspace_type.value,

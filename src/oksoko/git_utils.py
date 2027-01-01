@@ -1545,8 +1545,12 @@ def _restore_move(
 
 def _rollback_restore(
     root: Path, journal: Path, plan: dict[str, Any], directories: Mapping[Path, str] | None = None,
+    *, published: int | None = None,
 ) -> None:
-    """Undo every move. If a directory was replaced meanwhile, the journal stays for the original one."""
+    """Undo every move. If a directory was replaced meanwhile, the journal stays for the original one.
+
+    A failed apply names its last published entry. After a crash this is unknown, so every entry can hold an edit.
+    """
     move_root = Path(os.path.commonpath((root, journal)))
     _require_directories(directories or {})
 
@@ -1567,7 +1571,7 @@ def _rollback_restore(
                 raise GitError(f"Concurrent change during restore recovery. Original retained in {journal}")
             _restore_move(move_root, target, staged, directories)
             staged_present = True
-        if staged_present:
+        if staged_present and (published is None or number <= published):
             # A prior rollback can have moved an edited file here before it stopped.
             staged_actual = _restore_identity(staged, plan["algorithm"], permissions=plan.get("permissions", False))
             if staged_actual is None or not matches(staged, entry, staged_actual):
@@ -1707,7 +1711,8 @@ def _read_restore_plan(journal: Path) -> tuple[dict[str, Any], str]:
 
 def _recover_restore(
     root: Path, state: Path, application: RestoreApplication | None, directories: Mapping[Path, str], *,
-    own: str | None = None, unmoved: bool = False, project_rel_path: Path = Path("."),
+    own: str | None = None, unmoved: bool = False, published: int | None = None,
+    project_rel_path: Path = Path("."),
 ) -> tuple[str, str, list[str]] | None:
     """Finish or roll back a journal. A failed apply may recover only the journal it created."""
     journal = state / "active"
@@ -1771,7 +1776,7 @@ def _recover_restore(
             application.set_pending_id(None, restore_id)
             pending_id = restore_id
         if not unmoved:
-            _rollback_restore(root, journal, plan, directories)
+            _rollback_restore(root, journal, plan, directories, published=published)
     elif committed and receipt is not None:
         # Establish durability even if the original commit marker sync failed.
         _sync_dir(journal)
@@ -2581,6 +2586,7 @@ def restore_deliverable(
         restore_id = uuid.uuid4().hex if application is not None and application.set_pending_id else None
         _require_directories(directories)
         unmoved = True
+        published = -1
         _mkdir_private(journal)
         own = _directory_identity(journal.lstat())
         _sync_dir(state)
@@ -2630,6 +2636,7 @@ def restore_deliverable(
                     if ([info.st_dev, info.st_ino] != entry["new_inode"]
                             or _restore_identity(staged_path, plan["algorithm"], permissions=True) != entry["after"]):
                         raise GitError("Approved staging changed before publication")
+                    published = number
                     _restore_move(move_root, staged_path, target, directories)
                     info = target.lstat()
                     if ([info.st_dev, info.st_ino] != entry["new_inode"]
@@ -2647,7 +2654,8 @@ def restore_deliverable(
                 # A failed sync leaves the outcome uncertain. Keep the journal.
                 raise
             try:
-                _recover_restore(root, state, application, directories, own=own, unmoved=unmoved, project_rel_path=scope)
+                _recover_restore(root, state, application, directories, own=own, unmoved=unmoved,
+                                 published=published, project_rel_path=scope)
             except (GitError, OSError):
                 _require_directories(directories)  # This reason says more than a missing file or a conflict with it.
                 raise

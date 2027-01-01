@@ -660,7 +660,7 @@ class OksokoMCPServer:
             })
         return {
             "projects": rows,
-            "access_scope": self.engine.describe_launch_access(PermissionScope.READ_ONLY),
+            **({"access_scope": self.engine.describe_launch_access(PermissionScope.READ_ONLY)} if rows else {}),
         }
 
     def _requested_scope(self, args: dict[str, Any]) -> PermissionScope:

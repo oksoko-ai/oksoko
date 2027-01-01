@@ -460,6 +460,8 @@ class BoundedJsonObserver:
                 metadata.update(models=models, model_source="modelUsage")
                 if len(models) == 1:
                     metadata["model"] = models[0]
+        elif self.mode == "claude" and "modelUsage" not in parsed and (label := model_label(parsed.get("model"))):
+            metadata["model"] = label
         if not self.session_usage and self._terminal_count == 1 and (self.mode != "claude" or completed):
             if self.mode == "claude":
                 metadata.update(reported_token_counts(parsed.get("usage"), self.mode))

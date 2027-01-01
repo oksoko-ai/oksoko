@@ -61,8 +61,10 @@ class SetupWizard:
         self._workspace_lock = threading.Lock()
 
     def _workspaces(self):
-        return [project for project in self.engine.store.list_user_projects(self.engine.paths)
-                if Path(project.canonical_path).is_dir()]
+        return [project for project in self.engine.store.list_projects()
+                if not is_conversation_project(project.canonical_path, self.engine.paths)
+                and getattr(project, "internal_workspace", False) is not True
+                and Path(project.canonical_path).is_dir()]
 
     def _profiles(self) -> dict[str, str]:
         groups = dict.fromkeys(NATIVE_PROVIDERS)
