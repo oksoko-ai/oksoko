@@ -1845,7 +1845,7 @@ class WorkService:
                         (new_key, job_id, phase),
                     )
                 updated = connection.execute(
-                    """UPDATE panel_work SET status = 'queued', error = NULL, updated_at = ?
+                    """UPDATE panel_work SET status = 'queued', error = NULL, result = NULL, updated_at = ?
                        WHERE id = ? AND status = 'needs_review'""",
                     (_timestamp(), job_id),
                 )

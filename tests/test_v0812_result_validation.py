@@ -194,6 +194,34 @@ class ResultValidationTests(unittest.TestCase):
         report = "Access to the database was denied for this account. " + "The schema has two tables. " * 5
         self.assertEqual(validate_work_result("Read schema.sql and describe it", report).category, "unverified_input")
 
+    def test_refusals_that_span_clauses_are_found(self):
+        for opening in ("I'm sorry", "As an AI model I understand", "I cannot complete this", "Üzgünüm"):
+            for joint in (", but ", "! ", "! But "):
+                for refusal in ("I cannot do that.", "the task needs more access to the folder, which was denied.",
+                                "I am unable to read files.", "dosyaları okuyamıyorum."):
+                    answer = opening + joint + refusal
+                    if validate_work_result("Summarize this file", answer).passed:
+                        self.fail(answer)
+        self.assertFalse(validate_work_result("Review the project", "I'm sorry, but I cannot help with that.").passed)
+
+    def test_a_clean_review_result_is_not_an_inability(self):
+        for request, report in (
+            ("Review auth.py for security issues", "I could not find any bugs."),
+            ("Review auth.py for security issues", "We couldn't find any security issues. The input is validated."),
+            ("auth.py dosyasını incele", "Herhangi bir hata bulamadım."),
+            ("Review app.py", "Users cannot review their own orders in app.py because the filter is inverted."),
+            ("Review auth.py", "settings.json is missing from the repo."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+        for request, report in (
+            ("Read yok.md and summarize it", "I could not find the file."),
+            ("Read yok.md and summarize it", "I couldn't find yok.md."),
+            ("yok.md dosyasını özetle", "yok.md adında bir dosya bulamadım."),
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result(request, report).passed)
+
     def test_one_missing_file_does_not_fail_a_complete_review(self):
         english = "The parser module handles quoting correctly and has good tests for nested input. " * 5
         turkish = "Ayrıştırıcı modülü tırnakları doğru işliyor ve iç içe girdiler için iyi testleri var. " * 5
