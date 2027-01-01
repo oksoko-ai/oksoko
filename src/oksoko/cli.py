@@ -2321,6 +2321,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                         f"Selection: {redact_secrets(routing_reason)}\n"
                         + (f"Effort: {'; '.join(map(_effort_text, d['effort']))}\n" if isinstance(d["effort"], list) else "")
                     ))
+                    + (f"{d['needs_human_action']}\nAnswer: " if d.get("final_message") and d["needs_human_action"] else "")
                     + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
                     + _delivery_lines(d["receipt"], d["needs_human_action"])

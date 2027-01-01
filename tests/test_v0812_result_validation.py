@@ -261,6 +261,11 @@ class WorkflowResultTests(unittest.TestCase):
                 attempt = service.engine.store.list_attempts(solo["task_id"])[-1]
                 self.assertIn(report, attempt["output_summary"])
                 self.assertEqual(attempt["error_kind"], "none")
+                with redirect_stdout(io.StringIO()) as shown:
+                    main(["--project", str(folder), "run", request, "--mode", "solo", "--scope", "read_only"],
+                         engine=service.engine)
+                self.assertIn(f"Answer: {report}", shown.getvalue())
+                self.assertIn(solo["reason"][:40], shown.getvalue())
 
                 done = self.run_claimed(service, service.submit(None, {
                     "text": request, "mode": "shadow", "request_id": uuid4().hex, "folder": folder.name,
