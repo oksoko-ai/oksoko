@@ -326,6 +326,9 @@ _REPORTED_ACCESS = re.compile(
     r"|(?:access|permission) (?:was |is )?denied|(?:erişim|izin) reddedildi)\b",
     re.IGNORECASE,
 )
+_OWN_MATERIAL = re.compile(
+    rf"\b(?:{_INPUT_NOUN}|projects?|workspaces?|repo(?:sitory)?|dosya\w*|klasör\w*|dizin\w*|proje\w*)\b|{_NAMED_INPUT}", re.I,
+)
 _EVENT_SOURCE = re.compile(
     r"(?:\b(?:at|by|around|saat)?\s*\d{1,2}[:.]\d{2}\b"  # An agent does not time its own refusal.
     r"|\b(?:logs?|records?|incident report|audit trail) (?:shows?|records?|indicates?|reports?)"
@@ -362,6 +365,7 @@ _FAILED_INPUT = re.compile(
     r"\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+(?:(?:was|were|is|are) )?"
     r"(?:unreadable|inaccessible|unavailable|not found|not accessible"
     r"|missing(?!\s+(?:(?:an?|the|its|one|two|three|several|some)\b|['\"`“‘])))\b"  # Not "missing a key"
+    rf"|missing (?:an?|the) (?:(?:[\w.-]+ ){{0,3}}?(?:{_INPUT_NOUN})\b|[`'\"]?{_NAMED_INPUT})"
     r"|\b(?:klasör|dizin|dosya) (?:bulunamadı|okunamadı|erişilemiyor|erişilemedi|eksik(?!\s+(?:bir|iki|üç)\b))\b"
     r"|\b(?:klasöre|dizine|dosyaya) (?:erişilemiyor|erişilemedi)\b",
     re.IGNORECASE,
@@ -390,9 +394,12 @@ _INPUT_OPERATION = re.compile(
 _INPUT_TARGET = re.compile(rf"\b(?:{_INPUT_NOUN}|dosya\w*|klasör\w*|dizin\w*)\b", re.IGNORECASE)
 # Only the agent itself can be unable here. "Users cannot review orders" and "could not find any bugs" are results.
 _AGENT = (r"(?:\b(?:i|we)\b(?:\s+\w+(?:['’]\w+)?){0,3}?\s+|\A\W*(?:(?:unfortunately|sorry|regrettably),?\s+)?"
-          r"|\b(?:so|therefore|and|but)\s+(?:it\s+)?)")
-_FILE_OBJECT = (rf"(?:(?:the|a|an|any|this|that|your)\s+)?(?:[\w.-]+\s+){{0,2}}?(?:{_INPUT_NOUN})\b"
-                rf"|[`'\"“‘]?{_NAMED_INPUT}")
+          r"|\b(?:i|we)\b[^.!?;]{1,120}?\b(?:but|so|and|yet)\s+)")
+# "the file" or its name, but not "any files that contain TODO" and not "auth.py issues"
+_FILE_OBJECT = (
+    rf"(?:(?:the|this|that|your|any such|an?|any)\s+(?:[\w.-]+\s+){{0,2}}?(?:{_INPUT_NOUN})|[`'\"“‘]?{_NAMED_INPUT})"
+    r"(?=\s*(?:[.,;:!?)]|$)|\s+(?:in|at|on|under|anywhere|here|so|and|or|but|named|called)\b)"
+)
 _INPUT_INABILITY = re.compile(
     rf"{_AGENT}(?:(?:was\s+|were\s+|am\s+|are\s+)?not\s+(?:able to|been able to)|(?:wasn|weren)['’]t able to"
     r"|can['’]t|cannot|could not|couldn['’]t|(?:was\s+|were\s+|am\s+|are\s+)?unable to|failed to)\s+"
@@ -401,7 +408,9 @@ _INPUT_INABILITY = re.compile(
     r"|\b(?:i|we)\s+(?:do not|don['’]t) have (?:permission|access) to\b"
     r"|\b(?:there is|there['’]s) nothing to (?:read|summari[sz]e|quote|review|analy[sz]e|translate)\b"
     r"|\b(?:aç|oku|ulaş|eriş|incele|özetle|listele|çevir|çıkar)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)\b"
-    rf"|(?:\b(?:dosya|klasör|dizin|belge)\w*|{_NAMED_INPUT})(?:\s+\w+){{0,3}}?\s+bul(?:a)?(?:madım|mıyorum|amıyorum)\b",
+    # "Dosyayı bulamadım", not "dosyada hata bulamadım"
+    rf"|(?:\b(?:dosyayı|klasörü|dizini|belgeyi)|\b(?:adında|adlı|isimli|böyle)\s+(?:bir\s+)?(?:dosya|klasör|dizin|belge)(?:yı|ü|i|yi)?"
+    rf"|{_NAMED_INPUT}(?:['’]\w+|\s+(?:dosyasını|belgesini))?)(?:\s+(?:projede|klasörde|burada|orada))?\s+bul(?:amadım|amıyorum)\b",
     re.IGNORECASE,
 )
 _ACCESS_VERB = re.compile(
@@ -751,7 +760,8 @@ def _denial_clause(clause: str) -> str:
         return visible
     visible = visible[:lead] + _DESCRIBED_CASE.sub(lambda case: _without_cases(case[0]), visible[lead:])
     if (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible)) and not _FAILED_READ_CONTEXT.search(visible):
-        visible = _REPORTED_ACCESS.sub(" ", visible)
+        # An event about a file or the project can be the failed read of the task itself.
+        visible = _REPORTED_ACCESS.sub(lambda event: event[0] if _OWN_MATERIAL.search(event[0]) else " ", visible)
     return visible
 
 
@@ -795,6 +805,8 @@ def answer_access_problem(
     output = _plan_instructions(output) or output
     # A run of hundreds of characters without a space is data. Reading all of it would only cost time.
     output = re.sub(r"(\S{300})\S+", r"\1", output)
+    # A wrapped line continues its sentence.
+    output = re.sub(r"(?<=[^\s.!?:;|])[ \t]*\r?\n[ \t]*(?=[a-zçğıöşü])", " ", output)
     if _FILESYSTEM_DIAGNOSTIC_RE.search(output):
         return "denial", ACCESS_DENIAL_REASON
 
@@ -819,8 +831,13 @@ def answer_access_problem(
     total_words = len(output.split())
     kept = []  # The answer without the exempt parts. A refusal can span clauses, so it is searched as a whole.
     cursor = 0
+    exempted = False
+    left_words = 0
     for start, end in _iter_clause_spans(output):
         clause = _denial_clause(output[start:end])
+        exempted |= len(clause.split()) < len(_neutralize_denial_clause(output[start:end]).split())
+        if not _INPUT_GUIDANCE.match(clause.strip(" ,.;")):
+            left_words += len(re.findall(r"\w[\w.'’-]*", clause))
         kept += output[cursor:start], clause
         cursor = end
         absence = _FAILED_INPUT.search(clause)
@@ -854,6 +871,8 @@ def answer_access_problem(
             return "denial", ACCESS_DENIAL_REASON
         return (("unverified_input", UNVERIFIED_INPUT_REASON) if evidence or total_words >= 15
                 else ("required_input", REQUIRED_INPUT_REASON))
+    if exempted and needs_input and left_words < 6:
+        return "required_input", REQUIRED_INPUT_REASON  # Nothing but the condition or event
     if remarks and not limited and sum(len(clause.split()) for clause in evidence) < 12:
         return "required_input", REQUIRED_INPUT_REASON
     if not limited or other_words >= _SUBSTANTIAL_WORDS or _MISSING_REQUEST.search(request):

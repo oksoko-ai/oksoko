@@ -204,6 +204,18 @@ class ResultValidationTests(unittest.TestCase):
                     self.assertFalse(validate_work_result("Summarize this file", answer).passed)
         self.assertFalse(validate_work_result("Review the project", "I'm sorry, but I cannot help with that.").passed)
 
+    def test_wrapped_lines_conditions_and_events_do_not_hide_a_failed_read(self):
+        for report in (
+            "I looked for it in the project, but the file\nwas not found.",
+            "The project folder is missing the notes.md file. Please add it.",
+            "The job failed because access to the folder was denied.",
+            "According to the log, access to notes.md was denied.",
+            "Cannot continue when the file is missing.",
+            "If the file is missing, please provide it.",
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result("Read notes.md and summarize it", report).passed)
+
     def test_a_clean_review_result_is_not_an_inability(self):
         for request, report in (
             ("Review auth.py for security issues", "I could not find any bugs."),
@@ -215,7 +227,18 @@ class ResultValidationTests(unittest.TestCase):
             with self.subTest(report=report):
                 self.assertTrue(validate_work_result(request, report).passed)
         for request, report in (
+            ("main.py dosyasını incele", "Dosyada hata bulamadım."),
+            ("main.py dosyasını incele", "main.py dosyasında güvenlik açığı bulamadım."),
+            ("src klasörünü incele", "Modül girdiyi doğruluyor. Dosyalarda herhangi bir sorun bulamadım."),
+            ("List files that contain TODO", "I could not find any files that contain TODO."),
+            ("Review the files in src", "I reviewed all modules. I could not find any files with hard-coded passwords."),
+            ("Review auth.py", "Guests can create orders but cannot review them."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+        for request, report in (
             ("Read yok.md and summarize it", "I could not find the file."),
+            ("Read yok.md and summarize it", "I searched the workspace but couldn't find yok.md."),
             ("Read yok.md and summarize it", "I couldn't find yok.md."),
             ("yok.md dosyasını özetle", "yok.md adında bir dosya bulamadım."),
         ):

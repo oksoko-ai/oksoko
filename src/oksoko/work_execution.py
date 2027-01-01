@@ -152,7 +152,7 @@ class PlannedStep:
     depends_on: tuple[str, ...] = ()
 
 
-def parse_work_plan(text: str, *, request_text: str = "") -> tuple[PlannedStep, ...]:
+def parse_work_plan(text: str) -> tuple[PlannedStep, ...]:
     """Parse and strictly validate a work plan without falling back to generic steps."""
     if is_truncated_answer(text):
         raise WorkFailed("Invalid plan: planner returned an incomplete answer.")
@@ -170,7 +170,7 @@ def parse_work_plan(text: str, *, request_text: str = "") -> tuple[PlannedStep, 
         raise WorkFailed(f"Invalid plan: {len(raw_steps)} steps exceeds capacity limit of {MAX_PLAN_STEPS}.")
 
     if all(isinstance(item, str) for item in raw_steps):
-        if any(is_denial_answer(item, request_text=request_text) for item in raw_steps):
+        if any(is_denial_answer(item) for item in raw_steps):
             raise WorkFailed("Invalid plan: a step reports an inability to use the requested material.")
         if any(not item.strip() for item in raw_steps):
             raise WorkFailed("Invalid plan: step instructions must be non-empty strings.")
@@ -216,7 +216,7 @@ def parse_work_plan(text: str, *, request_text: str = "") -> tuple[PlannedStep, 
         instruction = item.get("instruction")
         if not isinstance(instruction, str) or not instruction.strip():
             raise WorkFailed(f"Invalid plan: step {raw_id!r} is missing a non-empty 'instruction'.")
-        if is_denial_answer(instruction, request_text=request_text):
+        if is_denial_answer(instruction):
             raise WorkFailed("Invalid plan: a step reports an inability to use the requested material.")
         cleaned_instruction = _clean(instruction, 400)
         if not cleaned_instruction:
@@ -1417,7 +1417,7 @@ class WorkExecution:
             'Step IDs must be unique safe identifiers and depends_on must be acyclic.',
         ))
         try:
-            return parse_work_plan(text, request_text=self.job["text"])
+            return parse_work_plan(text)
         except WorkFailed:
             self.service.progress(self.job_id, "plan", "failed", provider=outcome.director_provider)
             raise
