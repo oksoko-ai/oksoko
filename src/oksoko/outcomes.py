@@ -33,14 +33,14 @@ _INFIX_OPERATIONS = {"plus": "+", "arti": "+", "minus": "-", "eksi": "-",
 _INTEGER_OPERATIONS = {"+": operator.add, "-": operator.sub, "*": operator.mul}
 _NAMED_OPERATIONS = (
     (re.compile(
-        rf"(?:yaln[ıi]zca |sadece )?(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER}) "
-        r"(?:toplam[ıi](?:n[ıi]n sonucunu|n[ıi]) (?:tek say[ıi] olarak )?(?:yaz|ver)|toplam[ıi] (?:nedir|kaç))",
+        rf"(?:yalnizca |sadece )?(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER}) "
+        r"(?:toplami(?:nin sonucunu|ni) (?:tek sayi olarak )?(?:yaz|ver)|toplami (?:nedir|kac))",
         re.I,
     ), "+"),
     (re.compile(rf"add (?P<left>{_INTEGER}) (?:and|to) (?P<right>{_INTEGER})", re.I), "+"),
     (re.compile(rf"subtract (?P<right>{_INTEGER}) from (?P<left>{_INTEGER})", re.I), "-"),
     (re.compile(rf"multiply (?P<left>{_INTEGER}) (?:by|and) (?P<right>{_INTEGER})", re.I), "*"),
-    (re.compile(rf"(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER})(?:['’](?:y?[ıiuü]))? topla", re.I), "+"),
+    (re.compile(rf"(?P<left>{_INTEGER}) (?:ile|ve) (?P<right>{_INTEGER})(?:['’](?:y?[iu]))? topla", re.I), "+"),
 )
 _INFIX = re.compile(
     rf"(?:(?:what is|calculate|hesapla) )?({_INTEGER})"
@@ -80,12 +80,13 @@ def single_answer(action: str) -> SingleAnswer | None:
     task = re.sub(r"^(?:please|lütfen|lutfen) ", "", action, flags=re.I).rstrip(".?!")
     if match := _LITERAL.fullmatch(task):
         return SingleAnswer("literal", match[1] or match[2])
-    if match := _INFIX.fullmatch(normalized_request(task)):
+    normalized = normalized_request(task)
+    if match := _INFIX.fullmatch(normalized):
         left, symbol, word, right = match.groups()
         op = _INFIX_OPERATIONS[word] if word else symbol.translate(str.maketrans("×−", "*-"))
         return SingleAnswer("arithmetic", str(_INTEGER_OPERATIONS[op](int(left), int(right))))
     for pattern, op in _NAMED_OPERATIONS:
-        if match := pattern.fullmatch(task):
+        if match := pattern.fullmatch(normalized):
             return SingleAnswer("arithmetic", str(_INTEGER_OPERATIONS[op](int(match["left"]), int(match["right"]))))
     return None
 

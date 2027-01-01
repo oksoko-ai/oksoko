@@ -28,9 +28,9 @@ _EXPLICIT_TRUNCATION_RE = re.compile(
 )
 # A quote by itself can surround a real cut. Only ignore matching quotes
 # in an explicit citation or definition, and check every other marker.
+_MARKER_LITERAL = r"(?:\.\.\.\[output truncated by Oksoko\]|(?:…|\.\.\.)?\[truncated(?: by Oksoko(?:: \d+ chars)?)?\])"
 _QUOTED_MARKER = re.compile(
-    r"""(?P<quote>[`'"])(?:\.\.\.\[output truncated by Oksoko\]|"""
-    r"""(?:…|\.\.\.)?\[truncated(?: by Oksoko(?:: \d+ chars)?)?\])(?P=quote)""",
+    rf"""(?P<quote>[`'"]){_MARKER_LITERAL}(?P=quote)|“{_MARKER_LITERAL}”|‘{_MARKER_LITERAL}’""",
     re.IGNORECASE,
 )
 _CITATION_BEFORE = re.compile(
@@ -283,8 +283,6 @@ _DENIAL_PATTERNS = (
         r"|\b(?:tool|permission|access) (?:denied|blocked|rejected)\b"
         r"|\b(?:could not|couldn['’]t|cannot|can['’]t|failed to|unable to) "
         r"(?:open|read|access|inspect|list|scan|enter|traverse|enumerate|write)\b"
-        r"|\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+"
-        r"(?:(?:was|were|is|are) )?(?:unreadable|inaccessible|unavailable|missing|not found|not accessible)\b"
         r"|\b(?:skipped|did not inspect|did not read|could not enter) (?:the |a |all )?"
         r"(?:nested |sub)?(?:directories|directory|folders?|files?)\b"
         r"|\b(?:no such file or directory|permission denied)\b",
@@ -294,12 +292,112 @@ _DENIAL_PATTERNS = (
         r"\b(?:erişemedim|erişemiyorum|ulaşamadım|okuyamadım|okuyamıyorum|açamadım|açamıyorum|"
         r"inceleyemedim|listeleyemedim|tarayamadım|giremedim|erişimim yok|erişim iznim yok|"
         r"(?:araç|araç çağrısı|araç kullanımı|okuma isteği|erişim isteği|erişim izni|izin|erişim) "
-        r"(?:reddedildi|engellendi|verilmedi)|(?:alt )?(?:klasör|dizin|dosya) "
-        r"(?:eksik|bulunamadı|okunamadı|erişilemiyor|erişilemedi)|"
+        r"(?:reddedildi|engellendi|verilmedi)|"
         r"alt (?:klasörleri|dizinleri) (?:atladım|tarayamadım|incelemedim))\b",
         re.IGNORECASE,
     ),
 )
+_INPUT_NOUN = r"files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies)|documents?"
+_NAMED_INPUT = rf"(?<!\w)[\w./-]+\.(?:{_PATH_EXTENSIONS})\b[`'\"’”]?"
+_INPUT_REFERENCE = rf"(?:\b(?:{_INPUT_NOUN})\b|{_NAMED_INPUT})"
+_INPUT_COPULA = r"(?:(?:was|were|is|are)\s+)?"
+_ABSENT_INPUT = re.compile(
+    rf"{_INPUT_REFERENCE}\s+{_INPUT_COPULA}"
+    r"(?:missing(?=\s*(?:[.:;!?,]|$)|\s+(?:from|and|or|so|because|but|in|on)\b)"
+    r"|not found|(?:does|do|did) not exist|(?:doesn|don|didn)['’]t exist"
+    r"|(?:isn['’]t|not) (?:present|there|(?:in|part of) (?:the|this) (?:project|folder|directory|workspace|repository)))\b"
+    rf"|\bthere (?:is|was) no (?:file |document )?(?:named |called )?[`'\"‘“]?{_NAMED_INPUT}"
+    rf"|\bno (?:{_INPUT_NOUN}) (?:named|called)\s+\S"
+    rf"|{_NAMED_INPUT}\s+(?:yok|bulunamadı|bulunmuyor|mevcut değil)\b"
+    r"|\b(?:dosya|klasör|dizin)(?:sı|si|ı|i)?\s+(?:yok|bulunamadı|bulunmuyor|mevcut değil"
+    r"|eksik(?=\s*(?:[.:;!?,]|$)|\s+(?:ve|ama|bu yüzden)\b))\b",
+    re.IGNORECASE,
+)
+_UNAVAILABLE_INPUT = re.compile(
+    rf"{_INPUT_REFERENCE}\s+{_INPUT_COPULA}"
+    r"(?:unreadable|inaccessible|unavailable|not available|not accessible"
+    r"|(?:isn|aren|wasn|weren)['’]t (?:available|accessible))\b"
+    r"|\b(?:dosya|klasör|dizin)(?:ya|a|e)?\s+"
+    r"(?:okunamadı|erişilemiyor|erişilemedi|kullanılamıyor)\b",
+    re.IGNORECASE,
+)
+_REPORTED_ACCESS = re.compile(
+    r"\b(?<!tool )(?<!read )(?:access to (?:[^\n.;!?]|\.(?=\w)){1,80}?\s+(?:(?:was|is|has been)\s+)?denied"
+    r"|(?:access|permission) (?:was |is )?denied|(?:erişim|izin) reddedildi)\b",
+    re.IGNORECASE,
+)
+_EVENT_SOURCE = re.compile(
+    r"\b(?:(?:logs?|records?|incident report|audit trail) (?:shows?|records?|indicates?|reports?)"
+    r"|according to (?:the )?(?:log|records?|report)|(?:günlüğüne|kayıtlarına?|raporuna) göre"
+    r"|(?:günlük|kayıtlar?|rapor)\b.{0,100}\b(?:gösteriyor|belirtiyor)"
+    r"|(?:job|service|deployment|pipeline|backup|build|(?:ci|build|deploy\w*) step|step)\b.{0,80}"
+    r"\b(?:failed|stopped|aborted)\s+(?:after|because|with))\b",
+    re.IGNORECASE,
+)
+_ACCESS_BEHAVIOR = re.compile(
+    r"\b(?:(?:api|service|server|endpoint|handler|route|client)\s+(?:will\s+)?(?:returns?|responds? with)\s+"
+    r"(?:http\s+)?[45]\d\d\s+(?:if|when|whenever|because)"
+    r"|(?:erişim|izin) reddedildiğinde.{0,60}\b[45]\d\d\s+döndür\w*)\b",
+    re.IGNORECASE,
+)
+_CONDITIONAL_INPUT = re.compile(
+    r"^(?:if|unless|when|whenever)\s+(?:[^,;.!?]|\.(?=\w)){1,200}?"
+    r"(?:,|(?=\s+(?:then\s+)?(?:state|say|note|report|ask|record)\b))"
+    r"|^(?:[^,;.!?]|\.(?=\w)){1,120}?\b"
+    r"(?:eksikse|yoksa|bulunamazsa|bulunmuyorsa|erişilemiyorsa|okunamazsa|mevcut değilse"
+    r"|(?:eksik|yok|bulunamadı|erişilemedi|mevcut değil) ise)\b",
+    re.IGNORECASE,
+)
+# A subordinate clause describes when something happens. It does not say that it happened.
+_DESCRIBED_CASE = re.compile(
+    r"(?<=\S)\s+(?:if|when|whenever|unless|in case)\s+(?:[^,;.!?]|\.(?=\w)){1,200}", re.IGNORECASE,
+)
+_QUALIFIED_INPUT = re.compile(rf"([\w.-]+)\s+(?:{_INPUT_NOUN}|dosya(?:sı)?|klasör[üi]?|dizin[i]?)\b", re.IGNORECASE)
+_PLAIN_QUALIFIERS = frozenset(
+    "a an the this that these those his its your my our some any all no one requested required specified given source "
+    "input referenced such following said and or but so because bir bu şu o istenen belirtilen gerekli kaynak ve ama adında diye"
+    .split()
+)
+_EXISTENCE_REQUEST = re.compile(
+    r"\b(?:does\s+.+\s+exist|is\s+there\s+.+|(?:check|tell me|confirm)\s+(?:if|whether)\s+.+\s+exists?"
+    r"|.+\s+(?:var m[ıi]|mevcut mu))\s*[?.!]*$",
+    re.IGNORECASE,
+)
+_INPUT_OPERATION = re.compile(
+    r"\b(?:read|open|inspect|summari[sz]e|quote|list|analy[sz]e|review|extract|translate|compare|"
+    r"oku(?:yun)?|aç(?:ın)?|incele(?:yin)?|özetle(?:yin)?|listele(?:yin)?|çevir(?:in)?|"
+    r"karşılaştır(?:ın)?)\b",
+    re.IGNORECASE,
+)
+_INPUT_TARGET = re.compile(rf"\b(?:{_INPUT_NOUN}|dosya\w*|klasör\w*|dizin\w*)\b", re.IGNORECASE)
+_INPUT_INABILITY = re.compile(
+    r"\b(?:(?:not (?:able to|been able to)|(?:wasn|weren)['’]t able to|"
+    r"can't|cannot|could not|couldn['’]t|unable to|failed to)\s+"
+    r"(?:open|read|access|inspect|summari[sz]e|quote|list|analy[sz]e|review|extract|translate|compare|find)"
+    r"|(?:do not|don['’]t) have (?:permission|access) to"
+    r"|(?:there is|there['’]s) nothing to (?:read|summari[sz]e|quote|review|analy[sz]e|translate)"
+    r"|(?:aç|oku|ulaş|eriş|incele|özetle|listele|bul|çevir|çıkar)(?:a|e)?(?:madım|medim|mıyorum|miyorum|yamıyorum|yemiyorum)"
+    r")\b",
+    re.IGNORECASE,
+)
+_OPTIONAL_INPUT = re.compile(
+    r"\b(?:optional(?:ly)?|if (?:available|present|it exists)|isteğe bağlı|varsa|mevcutsa)\b", re.IGNORECASE,
+)
+_INPUT_GUIDANCE = re.compile(
+    r"^(?:(?:please\s+)?(?:provide|attach|upload|share|paste|send|try|check)\b"
+    r"|(?:lütfen\s+)?(?:dosya\w*|içeriğ\w*).{0,100}\b(?:ekle\w*|paylaş\w*|gönder\w*))",
+    re.IGNORECASE,
+)
+REQUIRED_INPUT_REASON = "The agent could not use the requested input. Please provide it or check its path and access."
+UNVERIFIED_INPUT_REASON = (
+    "The answer reports an unavailable input and completion is unverified. "
+    "Review the answer and provide the required input if needed."
+)
+ACCESS_DENIAL_REASON = (
+    "The agent could not access the requested material or a tool was denied. "
+    "Check access or provide the material directly."
+)
+
 _EN_INVENTORY_VERB_RE = re.compile(
     r"\b(?:list|enumerate|inventory|output|return|show|print|give|provide|report)\b",
     re.IGNORECASE,
@@ -605,28 +703,110 @@ def _neutralize_denial_clause(clause: str) -> str:
     return result
 
 
-def is_denial_answer(output: str) -> bool:
-    """Return True when the answer refuses or claims inability to inspect the requested material.
+def _denial_clause(clause: str) -> str:
+    visible = _neutralize_denial_clause(clause)
+    lead = _CLAUSE_LEAD_RE.match(visible).end()
+    condition = _CONDITIONAL_INPUT.match(visible[lead:])
+    if condition and not _INPUT_INABILITY.search(visible[lead:lead + condition.end()]):
+        end = lead + condition.end()
+        head = _UNAVAILABLE_INPUT.sub(" ", _ABSENT_INPUT.sub(" ", visible[:end]))
+        visible = head + visible[end:]
+    if (
+        (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible))
+        and not _FAILED_READ_CONTEXT.search(visible)
+        and not re.search(r"\b(?:i|we|my|our|ben|biz|benim|bizim)\b", visible, re.I)
+    ):
+        visible = _REPORTED_ACCESS.sub(" ", visible)
+    return visible
 
-    Preserves valid no-op findings such as 'No changes needed' or 'No concrete risks found'.
-    """
+
+def _names_other_input(clause: str, start: int, request: str, targets: set[str]) -> bool:
+    """Tell whether an absent file is a finding: it has a name, and the request did not name it."""
+    paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
+    if paths:
+        return not paths & targets
+    qualified = _QUALIFIED_INPUT.match(clause, max(0, clause.rfind(" ", 0, max(0, start - 1)) + 1))
+    name = qualified[1].casefold() if qualified else ""
+    return bool(name) and name not in _PLAIN_QUALIFIERS and name not in request.casefold()
+
+
+def _plan_instructions(output: str) -> str | None:
+    """Return the instructions of a JSON work plan, one per line, so each is read as its own statement."""
+    if not output.lstrip().startswith("{"):
+        return None
+    try:
+        payload = json.loads(output, object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return None
+    steps = payload.get("steps")
+    if set(payload) != {"steps"} or not isinstance(steps, list):
+        return None
+    texts = [step.get("instruction") if isinstance(step, dict) else step for step in steps]
+    return "\n".join(texts) if all(isinstance(text, str) for text in texts) else None
+
+
+def answer_access_problem(
+    request_text: str, output: str, *, tool_denied: bool = False,
+) -> tuple[str, str] | None:
+    """Identify a failed or unverified operation on requested material."""
+    if tool_denied:
+        return "denial", ACCESS_DENIAL_REASON
     if not isinstance(output, str) or not output.strip():
-        return False
+        return None
+    output = _plan_instructions(output) or output
     if _FILESYSTEM_DIAGNOSTIC_RE.search(output):
-        return True
-    # Parse one bounded clause at a time so source descriptions never mask
-    # genuine denials in adjacent clauses or across statement boundaries.
-    pieces: list[str] = []
-    cursor = 0
+        return "denial", ACCESS_DENIAL_REASON
+
+    request = request_text.strip()
+    targets = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(request)}
+    existence_only = bool(_EXISTENCE_REQUEST.fullmatch(request)) and not _INPUT_OPERATION.search(request)
+    needs_input = bool(_INPUT_OPERATION.search(request) and (targets or _INPUT_TARGET.search(request)))
+    optional = set()
+    if len(targets) > 1:
+        for start, end in _iter_clause_spans(request):
+            for clause in re.split(r"\b(?:and|then|ve|ardından)\b", request[start:end], flags=re.I):
+                if _OPTIONAL_INPUT.search(clause):
+                    paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
+                    if len(paths) == 1:
+                        optional.update(paths)
+    limitations = []
+    evidence = []
     for start, end in _iter_clause_spans(output):
-        if start > cursor:
-            pieces.append(output[cursor:start])
-        pieces.append(_neutralize_denial_clause(output[start:end]))
-        cursor = end
-    if cursor < len(output):
-        pieces.append(output[cursor:])
-    text = "".join(pieces)
-    return any(pattern.search(text) for pattern in _DENIAL_PATTERNS)
+        clause = _denial_clause(output[start:end])
+        absent = _ABSENT_INPUT.search(_DESCRIBED_CASE.sub(" ", clause))
+        if absent and _names_other_input(absent.string, absent.start(), request, targets):
+            absent = None
+        unavailable = _UNAVAILABLE_INPUT.search(clause)
+        denial = any(pattern.search(clause) for pattern in _DENIAL_PATTERNS)
+        inability = needs_input and _INPUT_INABILITY.search(clause)
+        if denial and not inability:
+            return "denial", ACCESS_DENIAL_REASON
+        if unavailable or inability or (absent and not existence_only):
+            paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
+            refers_to_optional = paths <= optional if paths else len(optional) == 1 and _OPTIONAL_INPUT.search(clause)
+            limitations.append(bool(refers_to_optional))
+        else:
+            plain = clause.strip()
+            if len(plain.split()) >= 4 and not _INPUT_GUIDANCE.match(plain):
+                evidence.append(plain)
+
+    if not limitations:
+        return None
+    if not needs_input:
+        return "denial", ACCESS_DENIAL_REASON
+    if all(limitations) and (
+        any(target in " ".join(evidence).casefold() for target in targets - optional)
+        or sum(len(clause.split()) for clause in evidence) >= 12
+    ):
+        return None
+    if evidence:
+        return "unverified_input", UNVERIFIED_INPUT_REASON
+    return "required_input", REQUIRED_INPUT_REASON
+
+
+def is_denial_answer(output: str, *, request_text: str = "") -> bool:
+    """Return True for refusal or a failure to use material required by the request."""
+    return answer_access_problem(request_text, output) is not None
 
 
 def _normalize_candidate_path(raw: str) -> str | None:
@@ -815,11 +995,11 @@ def validate_work_result(
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )
-    if tool_denied or is_denial_answer(output):
-        reason = "The agent refused or claimed it could not inspect the requested material."
+    if problem := answer_access_problem(request_text, output, tool_denied=tool_denied):
+        category, reason = problem
         return ResultValidationReport(
             passed=False,
-            category="denial",
+            category=category,
             reason=reason,
             checks=({"label": "Sonuç doğrulaması", "passed": False, "detail": reason},),
         )

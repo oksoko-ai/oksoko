@@ -162,7 +162,7 @@ class RoundTwoPacket:
         from oksoko.council_decisions import object_pairs
 
         evaluations = set()
-        for line in response.splitlines():
+        for line in response.replace("\r\n", "\n").split("\n"):
             if not line.lstrip().startswith("{"):
                 continue
             pairs = object_pairs(line)
@@ -196,7 +196,7 @@ class RoundTwoPacket:
         from oksoko.council_decisions import object_pairs
 
         records = []
-        for line in response.splitlines():
+        for line in response.replace("\r\n", "\n").split("\n"):
             # An unescaped marker in prose still invalidates the response, as in saved reviews.
             if not _EVALUATION_MARKER.search(line) and (
                 self.version < GUIDED_EVALUATION_VERSION or not _evaluation_record_line(line)
@@ -243,8 +243,13 @@ class RoundTwoPacket:
         assessments = {}
         for source in self.sources:
             assessments[source], evidence[source] = settled[source]
-        bodies = ["\n".join(line for line in response.splitlines() if not _evaluation_record_line(line))
-                  for response in responses]
+        bodies = [
+            "\n".join(
+                line for line in response.replace("\r\n", "\n").split("\n")
+                if not _evaluation_record_line(line)
+            )
+            for response in responses
+        ]
         record = _json({"type": "ROUND_2_EVALUATION", "part": self.id,
                         "evidence": evidence, "assessments": assessments})
         return "\n\n".join([record, *(body for body in bodies if body)])

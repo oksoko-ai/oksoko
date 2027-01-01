@@ -161,7 +161,8 @@ def _arena(engine, project, directory, args):
                 raise TimeoutError
             output = result.get("final_message") or result.get("output") or ""
             if (result["status"] != TaskStatus.SUCCEEDED.value or result["provider"] != member.profile
-                    or result.get("failovers") or is_empty_answer(output) or is_denial_answer(output)
+                    or result.get("failovers") or is_empty_answer(output)
+                    or is_denial_answer(output, request_text=args.prompt)
                     or is_truncated_answer(output, joined=result.get("output"))):
                 raise WorkflowError("No complete answer from the requested option")
             return AgentResponse(output, completed=True)

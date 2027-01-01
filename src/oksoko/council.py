@@ -1707,7 +1707,7 @@ class Council:
         result["code"] = _failure_code(result, raw, process, evidence, attempt, output)
         if result["code"] is None and raw_output != output and is_truncated_answer(raw_output):
             result["code"] = "truncated_output"
-        if result["code"] is None and scope == _READ and summary["phase"] == "review" and is_denial_answer(output):
+        if result["code"] is None and scope == _READ and summary["phase"] == "review" and is_denial_answer(output, request_text=summary["brief"]):
             result["code"] = "source_unavailable"
         if result["code"] in ("timeout", "cancelled"):
             details = getattr(process, "diagnostics", None)

@@ -41,7 +41,10 @@ from oksoko.security import (
 )
 from oksoko.store import StoreError, reported_counts
 from oksoko.smart_routing import selection_line
-from oksoko.verification import ResultValidationReport, is_empty_answer, is_truncated_answer, validate_work_result
+from oksoko.verification import (
+    ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON, ResultValidationReport,
+    answer_access_problem, is_denial_answer, is_empty_answer, is_truncated_answer, validate_work_result,
+)
 from oksoko.work_folders import FolderError, snapshot_inventory_matches
 
 if TYPE_CHECKING:
@@ -146,8 +149,10 @@ class PlannedStep:
     depends_on: tuple[str, ...] = ()
 
 
-def parse_work_plan(text: str) -> tuple[PlannedStep, ...]:
+def parse_work_plan(text: str, *, request_text: str = "") -> tuple[PlannedStep, ...]:
     """Parse and strictly validate a work plan without falling back to generic steps."""
+    if is_truncated_answer(text):
+        raise WorkFailed("Invalid plan: planner returned an incomplete answer.")
     payload = _parse_json_object(text, unique_fields=True)
     if payload is None:
         raise WorkFailed("Invalid plan: planner did not return a valid JSON object.")
@@ -162,6 +167,8 @@ def parse_work_plan(text: str) -> tuple[PlannedStep, ...]:
         raise WorkFailed(f"Invalid plan: {len(raw_steps)} steps exceeds capacity limit of {MAX_PLAN_STEPS}.")
 
     if all(isinstance(item, str) for item in raw_steps):
+        if any(is_denial_answer(item, request_text=request_text) for item in raw_steps):
+            raise WorkFailed("Invalid plan: a step reports an inability to use the requested material.")
         if any(not item.strip() for item in raw_steps):
             raise WorkFailed("Invalid plan: step instructions must be non-empty strings.")
         if len(raw_steps) == 2:
@@ -206,6 +213,8 @@ def parse_work_plan(text: str) -> tuple[PlannedStep, ...]:
         instruction = item.get("instruction")
         if not isinstance(instruction, str) or not instruction.strip():
             raise WorkFailed(f"Invalid plan: step {raw_id!r} is missing a non-empty 'instruction'.")
+        if is_denial_answer(instruction, request_text=request_text):
+            raise WorkFailed("Invalid plan: a step reports an inability to use the requested material.")
         cleaned_instruction = _clean(instruction, 400)
         if not cleaned_instruction:
             raise WorkFailed(f"Invalid plan: step {raw_id!r} instruction is empty after sanitization.")
@@ -1013,6 +1022,7 @@ class WorkExecution:
                         director_performance=director_rank, worker_performance=worker_rank, input_image=image,
                         _source_project_id=self.owner.project_id if self.owner is not None else None,
                         _independent_workers=independent_workers,
+                        _work_result_request=self.job["text"] if name in ("author", "team", "watch", "final") else "",
                         _launch_guard=launch_guard if self.folder or self.cost_bounded else None,
                     )
             finally:
@@ -1043,6 +1053,8 @@ class WorkExecution:
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
             raise WorkFailed(quota_stage_message(outcome.task.error_message), status="paused_quota")
         if outcome.task.status == TaskStatus.NEEDS_REVIEW:
+            if outcome.task.error_message == UNVERIFIED_INPUT_REASON:
+                raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review")
             raise WorkFailed(
                 "Bu adımın sonucu insan incelemesi gerektiriyor.",
                 status=TaskStatus.NEEDS_REVIEW.value,
@@ -1055,6 +1067,8 @@ class WorkExecution:
         if outcome.task.error_kind == ErrorKind.POLICY_REFUSAL:
             raise WorkFailed(translate("tr", "error.member_policy_refusal"))
         if outcome.task.status != TaskStatus.SUCCEEDED:
+            if outcome.task.error_message in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON):
+                raise WorkFailed(outcome.task.error_message)
             raise WorkFailed(translate("tr", "error.step_failed"))
         output = _outcome_text(self.engine, outcome)
         if is_empty_answer(output):
@@ -1190,7 +1204,7 @@ class WorkExecution:
             'Step IDs must be unique safe identifiers and depends_on must be acyclic.',
         ))
         try:
-            return parse_work_plan(text)
+            return parse_work_plan(text, request_text=self.job["text"])
         except WorkFailed:
             self.service.progress(self.job_id, "plan", "failed", provider=outcome.director_provider)
             raise
@@ -1295,7 +1309,7 @@ class WorkExecution:
     def _require_valid_result(self, output: str, task_id: str) -> ResultValidationReport:
         report = self._validate_result(output, task_id=task_id)
         if not report.passed:
-            status = "needs_review" if report.category == "truncated" else "failed"
+            status = "needs_review" if report.category in ("truncated", "unverified_input") else "failed"
             exc_cls = IncompleteStage if status == "needs_review" else WorkFailed
             raise exc_cls(
                 report.reason or "Ajan geçerli bir sonuç döndürmedi.",
@@ -1587,11 +1601,14 @@ class WorkExecution:
             round_checks: list[dict[str, Any]] = []
             failure_reasons: list[str] = []
 
-            if self.folder or verification_mode in ("deterministic", "both"):
+            if (self.folder or verification_mode in ("deterministic", "both")
+                    or answer_access_problem(self.job["text"], last_output)):
                 report = self._validate_result(last_output, task_id=last_task_id)
                 round_checks.extend(report.checks)
                 if not report.passed:
-                    if report.category == "truncated" and _cut_report(last_output, None):
+                    if report.category in ("required_input", "unverified_input") or (
+                        report.category == "truncated" and _cut_report(last_output, None)
+                    ):
                         raise IncompleteStage(
                             report.reason or translate("tr", "error.human_review"),
                             status="needs_review",

@@ -167,7 +167,8 @@ from oksoko.store import (
 from oksoko.timeline import handoff_measurements, reset_timing
 from oksoko.heartbeat_recovery import HeartbeatInterruption, HeartbeatLoss, clean_checkout_signature
 from oksoko.verification import (
-    VerificationReport, check_delivery_acceptance, is_denial_answer, is_empty_answer, is_truncated_answer,
+    ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON, VerificationReport,
+    answer_access_problem, check_delivery_acceptance, is_empty_answer, is_truncated_answer,
 )
 from oksoko.warm_codex import ManagedWarmTurn
 from oksoko.workspace_workflows import build_workspace_workflow_prompt
@@ -263,13 +264,17 @@ def _has_usable_output(result: RunResult) -> bool:
     return not is_empty_answer(text.replace(OUTPUT_TRUNCATION_MARKER.strip(), ""))
 
 
-def _answer_problem(result: RunResult, *, writing: bool = False, workflow: bool = False) -> str | None:
+def _answer_problem(
+    result: RunResult, request_text: str = "", *, writing: bool = False, workflow: bool = False,
+) -> str | None:
     """A clean process exit can still leave an unusable result."""
     if not result.ok:
         return None
     answer = _conversation_attempt_output(result) or result.output_text
-    if result.raw_metadata.get("tool_denied") is True or is_denial_answer(answer):
-        return "The agent could not access the requested material or a tool was denied."
+    if problem := answer_access_problem(
+        request_text, answer, tool_denied=result.raw_metadata.get("tool_denied") is True,
+    ):
+        return problem[1]
     # A workflow validates its original answer before saving a stage. Keep that
     # answer available for recovery, including any visible truncation marker.
     if result.raw_metadata.get("output_truncated") is True or (not workflow and is_truncated_answer(answer)):
@@ -5868,9 +5873,18 @@ class OksokoEngine:
                 has_output = _has_usable_output(res)
                 # Council classifies missing reports separately using the original attempt.
                 writing = spec.permission_scope == PermissionScope.WORKSPACE_WRITE
-                problem = None if council_read and _council_evidence is not None else _answer_problem(res, writing=writing)
+                problem = (
+                    None if council_read and _council_evidence is not None
+                    else _answer_problem(res, spec.description, writing=writing)
+                )
+                rejected_answer = None
                 if problem:
-                    res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=problem)
+                    if not writing and problem in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON):
+                        rejected_answer = _conversation_attempt_output(res) or res.output_text
+                    res = replace(
+                        res, ok=False, output_text="", error_message=problem,
+                        error_kind=ErrorKind.NONE if rejected_answer else ErrorKind.PROCESS_ERROR,
+                    )
                 if not writing and not council_read:
                     # Some adapters return a verified answer only in structured metadata.
                     # Persist it for cached TEAM workers as well as immediate handover.
@@ -5892,8 +5906,9 @@ class OksokoEngine:
                         diag += f"\nWorker-reported tests (unverified): {_worker_test_report(res)}"
                     res = replace(res, output_text=diag if res.ok else "")
                 final = res.raw_metadata.get("final_message")
-                panel_output = (_conversation_attempt_output(res)
-                                if self.paths.is_conversation_workspace(project_root) else None)
+                panel_output = rejected_answer
+                if panel_output is None and self.paths.is_conversation_workspace(project_root):
+                    panel_output = _conversation_attempt_output(res)
                 if council_read and res.ok:
                     # Journal the report before completing the task so recovery can use the same answer.
                     panel_output = _council_worker_output(res)
@@ -5919,7 +5934,7 @@ class OksokoEngine:
                 checkout_path = worktree_handle.worktree_path if worktree_handle else None
                 if not retained and (request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id)):
                     raise TaskCanceledError(f"Worker {task_rec.task_id} is canceled")
-                if project_memory and not res.ok:
+                if project_memory and not res.ok and res.error_kind != ErrorKind.NONE:
                     self._remember_failure(task_rec, res.error_kind)
                 if opencode_selection is not None:
                     self._record_opencode_model_outcome(
@@ -6307,7 +6322,8 @@ class OksokoEngine:
                 final_status = (
                     TaskStatus.CANCELED if res.error_kind == ErrorKind.CANCELED else
                     TaskStatus.NEEDS_REVIEW if (
-                        problem == _TRUNCATED_ANSWER or (writing and problem) or quota_after_result
+                        problem in (_TRUNCATED_ANSWER, UNVERIFIED_INPUT_REASON) or (writing and problem)
+                        or quota_after_result
                         or self.store.has_uncertain_launch(task_rec.task_id) or self._is_ambiguous_replay_risk(task_rec)
                     ) else
                     TaskStatus.FAILED
@@ -6841,6 +6857,7 @@ class OksokoEngine:
         _resume_task_id: str | None = None,
         _directory_identity: str | None = None,
         _launch_guard: Callable[[], str | None] | None = None,
+        _work_result_request: str | None = None,
     ) -> RunOutcome:
         """Execute a managed task with dynamic DIRECTOR leadership, checkpoints, and safe failover."""
         self.require_control_context()
@@ -7743,16 +7760,28 @@ class OksokoEngine:
                 review_kind = ErrorKind.PROCESS_ERROR
                 has_output = _has_usable_output(res)
                 writing = permission_scope == PermissionScope.WORKSPACE_WRITE
-                problem = _answer_problem(res, writing=writing, workflow=conversation_work)
+                problem = _answer_problem(
+                    res, clean_prompt if _work_result_request is None else _work_result_request,
+                    writing=writing, workflow=conversation_work,
+                )
+                rejected_answer = None
                 partial_chat = None
                 if problem == _TRUNCATED_ANSWER and internal and resolved_mode == Mode.CHAT:
                     message = _conversation_attempt_output(res)
                     if message and is_truncated_answer(message):
                         partial_chat = redact_secrets(message)
                 if problem:
-                    if writing or problem == _TRUNCATED_ANSWER:
+                    access_problem = problem in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON)
+                    if access_problem and not writing and not private_memory_context:
+                        rejected_answer = _conversation_attempt_output(res) or res.output_text
+                    if writing or problem in (_TRUNCATED_ANSWER, UNVERIFIED_INPUT_REASON):
                         delivery_review = problem
-                    res = replace(res, ok=False, output_text="", error_kind=ErrorKind.PROCESS_ERROR, error_message=problem)
+                        if access_problem:
+                            review_kind = ErrorKind.NONE
+                    res = replace(
+                        res, ok=False, output_text="", error_message=problem,
+                        error_kind=ErrorKind.NONE if access_problem else ErrorKind.PROCESS_ERROR,
+                    )
                 director_proof = None
                 observed_changes = None
                 if (res.ok and director_worktree is not None and director_scope == PermissionScope.WORKSPACE_WRITE
@@ -7845,7 +7874,7 @@ class OksokoEngine:
                     error_kind=res.error_kind,
                     error_message=res.error_message,
                     log_path=res.log_path,
-                    output_summary=attempt_output,
+                    output_summary=rejected_answer or attempt_output,
                     completion_verified=res.ok,
                     report=res.raw_metadata,
                     quota_after_result=quota_after_result,
@@ -7884,7 +7913,7 @@ class OksokoEngine:
                         kept_checkout=existing_checkout(task_rec.worktree_path),
                     )
 
-                if not internal and not res.ok:
+                if not internal and not res.ok and res.error_kind != ErrorKind.NONE:
                     self._remember_failure(task_rec, res.error_kind)
                 if opencode_selection is not None:
                     self._record_opencode_model_outcome(

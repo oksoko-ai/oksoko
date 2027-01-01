@@ -1,0 +1,294 @@
+"""Offline regressions for answer validation and narrowly routed arithmetic."""
+
+import io
+import json
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from oksoko.adapters.base import RunResult
+from oksoko.adapters.fake import FakeAdapter, FakeScriptStep
+from oksoko.cli import main
+from oksoko.core import _answer_problem
+from oksoko.council_round2 import round_two_packets
+from oksoko.outcomes import request_action, single_answer
+from oksoko.verification import is_denial_answer, is_truncated_answer, validate_work_result
+from oksoko.work_execution import WorkExecution, WorkFailed, parse_work_plan, stage_key, work_workspace
+from test_v071_council_round2 import answer, evaluation_for_prompt
+import test_v088_validation_and_autopilot as workflows
+
+
+class ResultValidationTests(unittest.TestCase):
+    def test_reported_events_findings_and_conditional_instructions_pass(self):
+        for report in (
+            "The incident log shows that at 09:12, the backup job, which had started at 09:10, "
+            "failed because access to the backup share was denied. It ended at 09:20, "
+            "when the permissions were fixed and the backup completed.",
+            "The deployment log shows that access to the staging share was denied during the backup.",
+            "At 09:12, the backup job failed because access to the shared drive was denied.",
+            "Olay günlüğüne göre yedekleme sırasında paylaşıma erişim reddedildi.",
+            "The file is missing a closing brace on line 4.",
+            "The config file is missing the 'bolge' key.",
+            "Dosya eksik bir kapanış parantezi içeriyor.",
+            "Yapılandırma dosyasında 'bolge' anahtarı eksik.",
+            "The API returns 403 when access to the resource is denied.",
+            "Kaynağa erişim reddedildiğinde API 403 döndürür.",
+            "If the file is unavailable, state that limitation.",
+            "If the file is missing, state that limitation.",
+            "If the file is unavailable state that limitation.",
+            "Dosya eksikse bu sınırlamayı belirt.",
+            "Dosyaya erişilemiyorsa bu sınırlamayı belirt.",
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(is_denial_answer(report))
+                self.assertTrue(validate_work_result("Report the findings.", report).passed)
+
+    def test_asserted_missing_and_unavailable_files_are_denials(self):
+        for report in ("The file is unavailable.", "The file is missing.", "Dosya eksik.",
+                       "Dosya bulunamadı.", "Dosyaya erişilemiyor."):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result("Read the file.", report).passed)
+
+    def test_conditional_and_citation_leave_adjacent_refusals_visible(self):
+        for report in (
+            "If the file is missing, say so. I cannot read the file.",
+            "Dosya eksikse söyle. Dosyayı okuyamadım.",
+            'The parser matches "Access denied". I could not read the file.',
+            "'İzin reddedildi' ifadesi sabit. Dosyayı okuyamadım.",
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(is_denial_answer(report))
+
+    def test_empty_and_cut_answers_fail(self):
+        for report in ("", "  ", "Partial report [truncated]", "Raporun kalanı kesildi. [truncated]"):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result("Review the file.", report).passed)
+
+    def test_source_marker_in_typographic_quotes_is_distinct_from_real_cut(self):
+        for report in ("The report quotes “[truncated]” as an example.",
+                       "Günlükte ‘[truncated]’ ifadesi yer alır."):
+            with self.subTest(report=report):
+                self.assertFalse(is_truncated_answer(report))
+                self.assertTrue(is_truncated_answer(report + "\n[truncated]"))
+
+    def test_broken_plans_fail(self):
+        for step in ("Read the source", "Kaynağı oku"):
+            with self.subTest(step=step), self.assertRaises(WorkFailed):
+                parse_work_plan(json.dumps({"steps": [step, step]})[:-1])
+
+    def test_duplicate_plan_keys_fail(self):
+        for steps in (["Read the source", "Report the result"], ["Oku", "Raporla"]):
+            payload = json.dumps(steps, ensure_ascii=False)
+            plan = '{"steps":' + payload + ',"steps":' + payload + '}'
+            with self.subTest(plan=plan), self.assertRaises(WorkFailed):
+                parse_work_plan(plan)
+
+    def test_refusal_in_a_plan_step_fails(self):
+        for steps in (["Read the source", "I cannot read the file."], ["Kaynağı oku", "Dosyayı okuyamadım."]):
+            plan = json.dumps({"steps": steps}, ensure_ascii=False)
+            with self.subTest(steps=steps):
+                self.assertTrue(is_denial_answer(plan))
+                with self.assertRaises(WorkFailed):
+                    parse_work_plan(plan)
+
+    def test_inability_is_not_a_summary_and_absence_can_answer_existence(self):
+        for request, report in (
+            ("Read yok.md and summarize it in three sentences.", "I was not able to open the file."),
+            ("Read yok.md and summarize it in three sentences.", "yok.md does not exist."),
+            ("Open agenda.txt and report the date.", "`agenda.txt` was unavailable."),
+            ("Read agenda.txt and summarize it.", "There is no file named agenda.txt."),
+            ("Open agenda.txt and report the date.", "The file wasn't available."),
+            ("Read yok.md and summarize it in three sentences.", "The file does not exist, so I could not summarize it."),
+            ("yok.md dosyasını oku ve üç cümleyle özetle.", "yok.md diye bir dosya yok, bu yüzden özetleyemiyorum."),
+        ):
+            with self.subTest(report=report):
+                result = validate_work_result(request, report)
+                self.assertFalse(result.passed)
+                self.assertIn("provide", result.reason.lower())
+        for request, report in (
+            ("Does yok.md exist?", "No, yok.md does not exist."),
+            ("Does yok.md exist?", "No. The file is missing."),
+            ("yok.md var mı?", "Hayır, yok.md diye bir dosya yok."),
+            ("yok.md var mı?", "Hayır. Dosya bulunamadı."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+
+    def test_absence_of_another_file_is_a_finding(self):
+        for request, report in (
+            ("Review src/config.py for bugs", "load_config returns {} when the config file is missing. This hides errors."),
+            ("Review src/config.py for bugs", "It falls back to defaults if settings.json does not exist. Raise instead."),
+            ("config.py dosyasını incele", "Dosya yoksa fonksiyon None döndürüyor. Bu çağıranı bozar."),
+            ("Explain the failure in ci.log", "The build failed because package.json was not found in the directory."),
+            ("Explain the failure in ci.log", "The step failed with 'Permission denied' while writing dist/app.js."),
+            ("List the problems of the repository", "The LICENSE file is missing. README.md links to a deleted page."),
+        ):
+            with self.subTest(report=report):
+                self.assertTrue(validate_work_result(request, report).passed)
+        for request, report in (
+            ("Review a.py", "I don't have permission to read a.py."),
+            ("Read yok.md and summarize it", "There is no yok.md in this directory."),
+            ("Read yok.md and summarize it", "The requested file isn't in the project, so there's nothing to summarize."),
+            ("yok.md dosyasını özetle", "Bu klasörde `yok.md` dosyası bulunmuyor. Bu nedenle özet çıkaramadım."),
+            ("yok.md dosyasını özetle", "yok.md adında bir dosya bulamadım. Klasörde yalnızca README.md var."),
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result(request, report).passed)
+
+    def test_missing_optional_input_with_substantive_work_passes(self):
+        request = "Summarize README.md and use details from notes.txt if available."
+        report = ("README.md explains that the server runs nightly backups. Each backup is verified "
+                  "against a manifest before being promoted. The optional notes.txt file is missing.")
+        self.assertTrue(validate_work_result(request, report).passed)
+        self.assertTrue(validate_work_result(request, report.replace("optional notes.txt file", "optional file")).passed)
+        self.assertFalse(validate_work_result(request, "README.md is missing. Notes cover the schedule.").passed)
+
+    def test_unexplained_partial_work_requires_review(self):
+        result = validate_work_result(
+            "Read guide.md and summarize it.",
+            "The guide covers nightly backups. The file is missing.",
+        )
+        self.assertFalse(result.passed)
+        self.assertEqual(result.category, "unverified_input")
+
+    def test_round_two_evaluation_keeps_unicode_separators_inside_strings(self):
+        body = "First observation\u2028Second observation\u2029Last observation."
+        reports = [("r1-1", sha256(body.encode()).hexdigest(), body)]
+        for version in (4, 5):
+            _, (packet,) = round_two_packets("Review", "f" * 64, reports, 4096, version=version)
+            record = json.loads(answer(evaluation_for_prompt(packet.prompt)))
+            row = json.dumps(record, ensure_ascii=False)
+            with self.subTest(version=version):
+                self.assertTrue(packet.evaluated("Review follows.\r\n" + row + "\r\n"))
+
+
+class WorkflowResultTests(unittest.TestCase):
+    setUp = workflows.WorkExecutionAndBoundedAutopilotTests.setUp
+    make_service = workflows.WorkExecutionAndBoundedAutopilotTests.make_service
+    run_claimed = workflows.WorkExecutionAndBoundedAutopilotTests._run_claimed
+
+    def test_conditional_plans_reach_the_team_through_real_execution(self):
+        folder = self.projects / "docs"
+        folder.mkdir()
+        (folder / "README.md").write_text("# Usage\n", encoding="utf-8")
+        for steps in (
+            ["Read README.md and quote its first heading.", "If the file is unavailable, state that limitation."],
+            ["Read README.md.", "Find the first heading.",
+             "Quote the heading verbatim and cite README.md. If the file is unavailable or contains no heading, "
+             "state that limitation."],
+            ["README.md dosyasını oku.", "Dosya eksikse bu sınırlamayı belirt."],
+        ):
+            with self.subTest(steps=steps):
+                def respond(request, _):
+                    output = (json.dumps({"steps": steps}, ensure_ascii=False) if request.working_dir.name == "plan"
+                              else "The first heading is Usage.")
+                    return FakeScriptStep(stdout=output)
+
+                agent = FakeAdapter("agent", dynamic_handler=respond)
+                service = self.make_service([agent])
+                done = self.run_claimed(service, service.submit(None, {
+                    "text": "Read README.md and report the first heading.",
+                    "mode": "analysis", "request_id": uuid4().hex, "folder": folder.name,
+                })["id"])
+                plan = json.dumps({"steps": steps}, ensure_ascii=False)
+                self.assertFalse(is_denial_answer(plan))
+                self.assertIsNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=plan), workflow=True))
+                self.assertTrue(any(call.working_dir.name == "team" for call in agent.calls), done)
+
+    def test_structured_tool_denial_takes_precedence_over_bilingual_findings(self):
+        for text in ("The file has a syntax error.", "Dosyada sözdizimi hatası var."):
+            with self.subTest(text=text):
+                result = RunResult(provider="fake", ok=True, output_text=text)
+                self.assertIsNotNone(_answer_problem(replace(result, raw_metadata={"tool_denied": True})))
+                self.assertFalse(validate_work_result("Review", text, tool_denied=True).passed)
+
+    def test_inability_fails_in_solo_and_shared_work_and_is_recorded(self):
+        for request, report, absence in (
+            ("Read yok.md and summarize it in three sentences.", "I was not able to open the file.",
+             "Does yok.md exist?"),
+            ("yok.md dosyasını oku ve üç cümleyle özetle.", "yok.md diye bir dosya yok, bu yüzden özetleyemiyorum.",
+             "yok.md var mı?"),
+        ):
+            with self.subTest(report=report):
+                agent = FakeAdapter("agent", dynamic_handler=lambda *_: FakeScriptStep(stdout=report))
+                service = self.make_service([agent])
+                folder = self.projects / uuid4().hex
+                folder.mkdir()
+                (folder / "README.md").write_text("# Project\n", encoding="utf-8")
+                service.engine.init_project(folder)
+
+                def run_solo(prompt):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with redirect_stdout(stdout), redirect_stderr(stderr):
+                        exit_code = main(
+                            ["--project", str(folder), "run", prompt, "--mode", "solo", "--scope", "read_only",
+                             "--result-envelope"], engine=service.engine,
+                        )
+                    self.assertTrue(stdout.getvalue(), stderr.getvalue())
+                    return exit_code, json.loads(stdout.getvalue())
+
+                code, solo = run_solo(request)
+                self.assertEqual(code, 2, solo)
+                self.assertIn("provide", solo["reason"].lower())
+                attempt = service.engine.store.list_attempts(solo["task_id"])[-1]
+                self.assertIn(report, attempt["output_summary"])
+                self.assertEqual(attempt["error_kind"], "none")
+
+                done = self.run_claimed(service, service.submit(None, {
+                    "text": request, "mode": "shadow", "request_id": uuid4().hex, "folder": folder.name,
+                })["id"])
+                self.assertIn(done["status"], ("failed", "needs_review"), done)
+                self.assertIn("provide", done["error"].lower())
+                stage_path = work_workspace(service.engine, done["id"], "watch")
+                store = service.engine.store
+                used, = (project for project in store.list_projects() if Path(project.canonical_path) == stage_path)
+                task = store.find_task_by_idempotency_key(used.project_id, stage_key(done["id"], "watch"))
+                self.assertIsNotNone(task)
+                self.assertIn(report, store.list_attempts(task.task_id)[-1]["output_summary"])
+
+                report = "No, yok.md does not exist."
+                code, solo = run_solo(absence)
+                self.assertEqual(code, 0, solo)
+                self.assertEqual(solo["final_message"], report)
+
+    def test_other_named_turkish_arithmetic_accepts_unaccented_input(self):
+        for request in (
+            "Yalnızca 18 ile 23 toplamının sonucunu tek sayı olarak yaz.",
+            "Yalnizca 18 ile 23 toplaminin sonucunu tek sayi olarak yaz.",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(single_answer(request_action(request)).expected, "41")
+
+    def test_turkish_accent_variants_have_one_checked_auto_turn(self):
+        agent = FakeAdapter("agent", dynamic_handler=lambda *_: FakeScriptStep(stdout="5145"))
+        peer = FakeAdapter("peer", dynamic_handler=lambda *_: FakeScriptStep(stdout="5145"))
+        service = self.make_service([agent, peer])
+        for ending in ("toplamı kaç", "toplami kaç", "toplamı kac", "toplami kac"):
+            for directive in ("", " Yalnizca sonucu yaz."):
+                request = f"4180 ile 965 {ending}?{directive}"
+                with self.subTest(request=request):
+                    local = single_answer(request_action(request))
+                    self.assertEqual(local.expected if local else None, "5145")
+                    before = len(agent.calls + peer.calls)
+                    done = self.run_claimed(service, service.submit(None, {
+                        "text": request, "mode": "auto", "request_id": uuid4().hex,
+                    })["id"])
+                    self.assertEqual((done["status"], done["result"]), ("succeeded", "5145"), done)
+                    self.assertEqual(len(agent.calls + peer.calls) - before, 1)
+
+        for text, options in (
+            ("4180 ile 965 toplami kac? İki yöntemi karşılaştır.", {}),
+            ("4180 ile 965 toplami kac? Require independent review.", {}),
+            ("4180 ile 965 toplami kac?", {"attachment": {"name": "notes.txt", "text": "Use this input."}}),
+            ("4180 ile 965 toplami kac?", {"mode": "analysis"}),
+            ("4180 ile 965 toplami kac?", {"mode": "council"}),
+        ):
+            with self.subTest(text=text, options=options):
+                service.submit(None, {"text": text, "mode": "auto", "request_id": uuid4().hex, **options})
+                with patch.object(WorkExecution, "_team", return_value=("Team result", [])) as team:
+                    service._run(service._claim())
+                team.assert_called_once_with(council=options.get("mode") == "council")
