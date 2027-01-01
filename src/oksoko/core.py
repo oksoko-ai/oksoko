@@ -130,6 +130,7 @@ from oksoko.models import (
 from oksoko.observability import REPLAY_RISKS, build_timeline, export_journal, journal_timestamp, replay_risks
 from oksoko.install_evidence import MANAGED_RUN, SOURCE_READ_RECEIPT, InstallEvidence
 from oksoko.opencode_models import OpenCodeModelHistory, is_free_model
+from oksoko.client_evidence import client_action_detail, client_action_message, model_label, model_matches
 from oksoko.smart_routing import CandidateEvidence, attribution_label, best_evidence, comparable_evidence, estimate_difficulty
 from oksoko.outcomes import OutcomeEvidence, completed_attempt, director_scope, outcome_category, project_attempts
 from oksoko.panel_i18n import translate
@@ -1824,10 +1825,13 @@ class OksokoEngine:
             exclusions = excluded_delivery_paths(
                 git_checkout_root(Path(project.canonical_path)), worktree, manifest, self.config.sensitive_excludes,
             )
+        task = self.store.get_task(safe_task, project_id=project.project_id)
+        issue = client_action_detail(task.error_message) if task else None
         return {
             "project_id": project.project_id,
             "task_id": safe_task,
             "deliverable_dir": str(target),
+            **({"error_message": issue} if issue else {}),
             "verified": True,
             "unfinished": manifest.get("unfinished") is True,
             "manifest": manifest,
@@ -2611,7 +2615,7 @@ class OksokoEngine:
                 "retained_delivery": bool(record.deliverable_path),
                 "final_message": None,
                 "error_kind": error_kind,
-                "reason": None if by_id else (
+                "reason": client_action_detail(record.error_message) if by_id else (
                     safe_error_detail(error_kind, record.error_message) or (None if error_kind == "none" else error_kind)
                 ),
                 "next_retry_at": retry.isoformat().replace("+00:00", "Z") if (retry := parse_iso(record.next_retry_at)) else None,
@@ -3396,6 +3400,8 @@ class OksokoEngine:
         level = estimate_difficulty(prompt, category).level if prompt else None
         history = []
         for row in rows:
+            if row.get("reported_models"):
+                continue
             provider = row["provider"]
             if project is not None and provider not in project.allowed_providers:
                 continue
@@ -3411,9 +3417,13 @@ class OksokoEngine:
                 actual = row.get("reported_" + field)
                 if actual is None or (isinstance(actual, str) and actual.lower() in {"auto", "default", "unknown"}):
                     continue
-                if attribution_label(actual) is None or row[field] not in (None, actual):
+                compatible = (model_matches(row[field], actual) is True if field == "model"
+                              else row[field] == actual)
+                label = model_label(actual) if field == "model" else None
+                if not (label or attribution_label(actual)) or (row[field] is not None and not compatible):
                     break
-                row[field] = actual
+                if row[field] is None:
+                    row[field] = actual
             else:
                 history.append(row)
         return history
@@ -4009,6 +4019,7 @@ class OksokoEngine:
         model = result.raw_metadata.get("opencode_model")
         if (not task.has_external_side_effects and not result.ok
                 and not result.raw_metadata.get("retain_worktree")
+                and not client_action_message(result.raw_metadata)
                 and result.raw_metadata.get("opencode_retryable_model_error") is True
                 and is_free_model(model) and time.monotonic() < deadline
                 and not self.store.has_uncertain_launch(task.task_id)):
@@ -4207,10 +4218,10 @@ class OksokoEngine:
                 return replace(result, raw_metadata=metadata)
             metadata.pop("opencode_retryable_model_error", None)
             metadata["retain_worktree"] = True
-            return replace(
-                result, raw_metadata=metadata,
-                error_message="OpenCode worktree could not be verified unchanged. The checkout was retained for review.",
-            )
+            reason = client_action_message(metadata)
+            checkout_issue = "OpenCode worktree could not be verified unchanged. The checkout was retained for review."
+            return replace(result, raw_metadata=metadata,
+                           error_message=f"{reason} {checkout_issue}" if reason else checkout_issue)
 
         def evaluate_mid_turn_quota() -> None:
             """Read cached quota state only; never launch a provider probe from the monitor."""
@@ -4541,8 +4552,15 @@ class OksokoEngine:
                             is_canceled_fn=lambda: lease_lost.is_set() or canceled(),
                             **({"model_selection": opencode_selection} if opencode_selection is not None else {}),
                         )
+                    client_issue = client_action_message(result.raw_metadata)
+                    if (client_issue and result.error_kind not in (ErrorKind.CANCELED, ErrorKind.TIMEOUT)
+                            and (result.raw_metadata.get("tool_denied") is True or result.ok or not read_only)):
+                        refused = result.raw_metadata.get("tool_denied") is True
+                        result = replace(result, ok=False, output_text="", error_message=client_issue,
+                                         error_kind=ErrorKind.POLICY_REFUSAL if refused else ErrorKind.PROCESS_ERROR)
                     adapter_interrupted = bool(
                         spool_cfg is not None and processes and not processes[-1].output_incomplete
+                        and not client_issue
                         and result.error_kind in (ErrorKind.CANCELED, ErrorKind.TIMEOUT)
                         and result.returncode in (137, 143)
                     )
@@ -4590,7 +4608,12 @@ class OksokoEngine:
                 refresh_failure = classified_error_message(provider, ErrorKind.AUTH_REQUIRED, refresh_failed=True)
                 if not result.ok and result.error_kind == ErrorKind.AUTH_REQUIRED and result.error_message == refresh_failure:
                     reason = refresh_failure
+                if client_issue and result.error_message == client_issue:
+                    reason = client_issue
                 result = replace(result, error_message=reason)
+            if processes:
+                process = processes[-1]
+                report.update(passed_model=process.passed_model, passed_effort=process.passed_effort)
             if report:
                 result = replace(result, raw_metadata={**result.raw_metadata, **report})
             if check_readonly and before is not None:
@@ -4604,7 +4627,12 @@ class OksokoEngine:
                     worktree_error = "Oksoko could not verify the read-only worktree. The checkout was retained for review."
                 if worktree_error:
                     kind = result.error_kind
-                    metadata = {"retain_worktree": True}
+                    metadata = {"retain_worktree": True, **{
+                        key: result.raw_metadata[key] for key in (
+                            "tool_denied", "denied_action_names", "denied_actions_unreadable",
+                            "passed_model", "passed_effort", "model", "models", "model_source",
+                        ) if key in result.raw_metadata
+                    }}
                     if opencode_catalog and "opencode_model" in result.raw_metadata:
                         metadata["opencode_model"] = result.raw_metadata["opencode_model"]
                     if _quota_after_result(result):
@@ -4613,7 +4641,8 @@ class OksokoEngine:
                         kind = ErrorKind.PROCESS_ERROR
                     result = replace(
                         result, ok=False, output_text="", error_kind=kind,
-                        error_message=worktree_error, raw_metadata=metadata, provider_session_id=None,
+                        error_message=f"{client_issue} {worktree_error}" if client_issue else worktree_error,
+                        raw_metadata=metadata, provider_session_id=None,
                     )
             if result.ok and (result.returncode != 0 or result.error_kind != ErrorKind.NONE):
                 result = replace(result, ok=False, error_kind=ErrorKind.PROCESS_ERROR,
@@ -5116,14 +5145,15 @@ class OksokoEngine:
 
     def _capture_unfinished_delivery(
         self, project: ProjectRecord, task_id: str, handle: WorktreeHandle | None, scope: PermissionScope,
-        error_kind: ErrorKind,
+        error_kind: ErrorKind, *, client_issue: str | None = None,
     ) -> tuple[DeliverableBundle | None, str | None]:
-        """Capture the changes of a timed-out writer for review. The worktree is retained in every case.
+        """Capture changes from a writer that stopped before completing the task.
 
         Returns the delivery and why the task needs a review. Without a reason there are no changes to review.
         Call this only after record_attempt_finish, which confirms that the writer's process group stopped.
         """
-        if error_kind != ErrorKind.TIMEOUT or handle is None or scope != PermissionScope.WORKSPACE_WRITE:
+        if ((error_kind != ErrorKind.TIMEOUT and not client_issue)
+                or handle is None or scope != PermissionScope.WORKSPACE_WRITE):
             return None, None
         try:
             bundle = capture_worktree_deliverable(
@@ -5133,12 +5163,12 @@ class OksokoEngine:
             _, _, digest = self._verify_project_delivery(project, task_id)
             if not bundle.verified or digest != bundle.manifest_sha256:
                 raise GitError("Captured deliverable does not match its manifest")
-            return bundle, _UNFINISHED_DELIVERY
+            return bundle, client_issue or _UNFINISHED_DELIVERY
         except NoWorktreeChanges:
             return None, None
         except (GitError, StoreError, SecurityError, OSError, ValueError, RuntimeError) as exc:
-            _LOG.warning("Could not capture the changes of a timed-out writer (%s)", type(exc).__name__)
-            return None, _UNCAPTURED_CHANGES
+            _LOG.warning("Could not capture the unfinished changes (%s)", type(exc).__name__)
+            return None, f"{client_issue} {_UNCAPTURED_CHANGES}" if client_issue else _UNCAPTURED_CHANGES
 
     def _verify_completed_worker_deliveries(self, task_id: str) -> None:
         for child in self.store.list_child_tasks(task_id):
@@ -5942,7 +5972,8 @@ class OksokoEngine:
                 denied_before_launch = denied_before_launch and not launched
                 run_attempts += int(launched)
 
-                retained = bool(res.raw_metadata.get("retain_worktree"))
+                client_issue = client_action_message(res.raw_metadata) if writing and not res.ok else None
+                retained = bool(res.raw_metadata.get("retain_worktree") or client_issue)
                 checkout_path = worktree_handle.worktree_path if worktree_handle else None
                 if not retained and (request_canceled() or self.store.is_task_cancel_requested(task_rec.task_id)):
                     raise TaskCanceledError(f"Worker {task_rec.task_id} is canceled")
@@ -5968,6 +5999,7 @@ class OksokoEngine:
                     if not _council_stage and _patch_candidate is None:
                         deliverable_bundle, unfinished = self._capture_unfinished_delivery(
                             project, task_rec.task_id, worktree_handle, spec.permission_scope, res.error_kind,
+                            client_issue=client_issue,
                         )
                         reason = unfinished or reason
                     self.store.transition_task(
@@ -7557,7 +7589,7 @@ class OksokoEngine:
                         reason_msg += f" ({detail})"
                     if exclusions:
                         reason_msg += f" ({len(exclusions)} excluded paths)"
-                    if w_res.get("error_message") in (
+                    if client_action_detail(w_res.get("error_message")) or w_res.get("error_message") in (
                         translate("en", "error.member_failover_disabled"),
                         translate("en", "error.quota_after_result"),
                     ):
@@ -7789,6 +7821,10 @@ class OksokoEngine:
                 review_kind = ErrorKind.PROCESS_ERROR
                 has_output = _has_usable_output(res)
                 writing = permission_scope == PermissionScope.WORKSPACE_WRITE
+                client_issue = client_action_message(res.raw_metadata) if writing and not res.ok else None
+                if client_issue:
+                    delivery_review = res.error_message or client_issue
+                    review_kind = res.error_kind
                 problem = _answer_problem(
                     res, clean_prompt if _work_result_request is None else _work_result_request,
                     writing=writing, workflow=conversation_work,
@@ -7836,20 +7872,22 @@ class OksokoEngine:
                             review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                     except (GitError, OSError, SecurityError):
                         delivery_review = "Deliverable capture or verification failed. The checkout was retained for review."
-                elif res.ok and check_project_files:
+                elif (res.ok or client_issue) and check_project_files:
                     try:
                         if before is None:
                             raise GitError("Missing project file snapshot")
                         after = project_file_snapshot(project_root, **snapshot_options)
                         if before == after:
-                            review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
+                            if not client_issue:
+                                review_kind, delivery_review = ErrorKind.NO_CHANGES, _NO_CHANGES
                         else:
                             # This records differences during the attempt, including possible concurrent edits.
                             changes = sorted(path.as_posix() for path in before.keys() | after.keys()
                                              if before.get(path) != after.get(path))
                             observed_changes = {"file_count": len(changes), "changed_files": changes[:100]}
                     except (GitError, OSError):
-                        delivery_review = translate("en", "error.write_changes_unverified")
+                        if not client_issue:
+                            delivery_review = translate("en", "error.write_changes_unverified")
                 elif (res.ok and permission_scope == PermissionScope.WORKSPACE_WRITE
                         and (not allow_no_changes or not has_output)
                         and not any(child.permission_scope == PermissionScope.WORKSPACE_WRITE
@@ -8040,7 +8078,8 @@ class OksokoEngine:
 
                 # --- Failure Classification & Safe Failover ---
                 billing_denied = native_agy and res.raw_metadata.get("billing_denied") is True
-                if (not heartbeat_retry and not retain_worktree and (quota_denied or denied_before_launch or billing_denied)
+                if (not heartbeat_retry and not retain_worktree and not client_issue
+                        and (quota_denied or denied_before_launch or billing_denied)
                         and director_worktree is None and not quota_after_result
                         and res.error_kind != ErrorKind.POLICY_REFUSAL
                 ):
@@ -8270,6 +8309,7 @@ class OksokoEngine:
                 if final_status == TaskStatus.NEEDS_REVIEW and director_delivery is None:
                     director_delivery, unfinished = self._capture_unfinished_delivery(
                         project, task_rec.task_id, director_worktree, director_scope, res.error_kind,
+                        client_issue=client_issue,
                     )
                     reason = unfinished or reason
                 task_rec = self.store.transition_task(
@@ -8279,6 +8319,7 @@ class OksokoEngine:
                     error_message=reason,
                     deliverable_path=str(director_delivery.deliverable_dir) if director_delivery else None,
                     deliverable_manifest_sha256=director_delivery.manifest_sha256 if director_delivery else None,
+                    observed_changes=observed_changes,
                     expected_session_id=current_session.session_id,
                     expected_fencing_token=current_session.fencing_token,
                 )

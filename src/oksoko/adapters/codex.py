@@ -16,6 +16,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from oksoko.client_evidence import action_labels
 from oksoko import __version__
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.adapters.base import (
@@ -461,6 +462,8 @@ def _loads_tracking_duplicates(
 class CodexTurnEvidence:
     """Track one complete JSONL turn without retaining the transcript."""
 
+    mode = "codex"
+
     def __init__(self, *, session_usage: bool = False) -> None:
         self.valid = True
         self.completed = False
@@ -477,6 +480,7 @@ class CodexTurnEvidence:
         self.usage_tokens: int | None = None
         self._check_commands: list[dict[str, Any]] = []
         self._tool_denied = False
+        self._denied_action_names: list[str] = []
         self._source_reads: deque[SourceRead] = deque(maxlen=1024)
         self._messages: deque[bytes] = deque()
         self._message_bytes = 0
@@ -593,6 +597,7 @@ class CodexTurnEvidence:
             if not self.completed and not self._turn_failed and isinstance(item, dict):
                 if item.get("status") in ("declined", "denied", "rejected"):
                     self._tool_denied = True
+                    self._denied_action_names = action_labels([*self._denied_action_names, item.get("type")])
                 if item.get("type") == "command_execution":
                     status, code = item.get("status"), item.get("exit_code")
                     if status == "completed" or (status == "failed" and code != 0):
@@ -719,8 +724,8 @@ class CodexTurnEvidence:
                 metadata["usage_tokens"] = self.usage_tokens
         if self._source_reads and ok and not self._mixed_threads:
             metadata["source_reads"] = tuple(self._source_reads)
-        if self._tool_denied and ok and not self._mixed_threads:
-            metadata["tool_denied"] = True
+        if self._tool_denied and not self._mixed_threads:
+            metadata.update(tool_denied=True, denied_action_names=self._denied_action_names)
         if 0 < len(self._check_commands) <= MAX_CHECK_COMMANDS and ok and not self._mixed_threads:
             metadata["check_commands"] = list(self._check_commands)
         if not ok and self.invalid_reason is not None:
@@ -1099,8 +1104,8 @@ class CodexAdapter(BaseAdapter):
         ok = proc.returncode == 0 and err_kind == ErrorKind.NONE
         if ok and (checks := summary.metadata.get("check_commands")):
             metadata["check_commands"] = checks
-        if ok and summary.metadata.get("tool_denied") is True:
-            metadata["tool_denied"] = True
+        if summary.metadata.get("tool_denied") is True:
+            metadata.update(tool_denied=True, denied_action_names=summary.metadata.get("denied_action_names", []))
         if ok and (source_reads := summary.metadata.get("source_reads")):
             metadata["source_reads"] = source_reads
         message = summary.metadata.get("final_message")

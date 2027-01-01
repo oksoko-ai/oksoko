@@ -17,6 +17,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable
 
+from oksoko.client_evidence import model_label
 from oksoko.attempt_spool import MAX_RECEIPT_BYTES, _read_private_bounded
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.models import ErrorKind
@@ -134,14 +135,15 @@ class _TerminalReport:
             return
         from oksoko.smart_routing import attribution_label
 
-        fields = {key: label for key in ("model", "reasoning_effort")
-                  if (label := attribution_label(value.get(key))) is not None}
+        mode = getattr(self.observer, "mode", None)
+        keys = ("reasoning_effort",) if mode == "claude" else ("model", "reasoning_effort")
+        fields = {key: label for key in keys if (label := attribution_label(value.get(key))) is not None}
         if kind == "thread.started":
             if self._terminal is None:
                 self.fields.update(fields)
             return
         if not getattr(self.observer, "session_usage", False):
-            provider = "codex" if kind == "turn.completed" else getattr(self.observer, "mode", None)
+            provider = "codex" if kind == "turn.completed" else mode
             fields.update(reported_token_counts(value.get("usage"), provider))
         if self._terminal is None:
             self._terminal = fields
@@ -154,9 +156,14 @@ class _TerminalReport:
         if not self.line_oriented and not self.overflow and self.buffer:
             self._read(self.buffer, event_stream=False)
             self.buffer.clear()
+        if getattr(self.observer, "mode", None) == "claude":
+            summary = summary or self.observer.output_summary(0)
         if summary is not None and getattr(self.observer, "mode", None) == "claude":
-            # The Claude observer also validates JSONL, including ambiguous multi-result streams.
-            labels = {k: v for k, v in self.fields.items() if k in ("model", "reasoning_effort")}
+            # The observer also validates JSONL, including ambiguous multi-result streams.
+            labels = {key: summary.metadata[key] for key in ("model", "models", "model_source")
+                      if key in summary.metadata}
+            if "reasoning_effort" in self.fields:
+                labels["reasoning_effort"] = self.fields["reasoning_effort"]
             return {**labels, **reported_token_counts(summary.metadata, "claude")}
         return dict(self.fields)
 
@@ -537,6 +544,27 @@ class ProcessResult:
     stderr_retry_after_seconds: int | None = None
     stderr_refresh_failed: bool = False
     diagnostics: ProcessDiagnostics | None = None
+    passed_model: str | None = None
+    passed_effort: str | None = None
+
+
+def _client_options(argv: list[str], observer) -> tuple[str | None, str | None]:
+    mode = getattr(observer, "mode", None)
+    if mode not in ("claude", "agy", "codex"):
+        return None, None
+    options = argv[1:argv.index("--")] if "--" in argv else argv[1:]
+    model_flag = "-m" if mode == "codex" else "--model"
+    model = effort = None
+    for flag, value in zip(options, options[1:]):
+        if flag == model_flag:
+            model = model_label(value)
+        elif mode == "claude" and flag == "--effort":
+            effort = model_label(value)
+        elif mode == "codex" and flag == "-c" and value.startswith("model_reasoning_effort="):
+            quoted = value.partition("=")[2]
+            if quoted.startswith('"') and quoted.endswith('"'):
+                effort = model_label(quoted[1:-1])
+    return model, effort
 
 
 def _read_bounded(
@@ -1255,6 +1283,7 @@ class ProcessRunner:
         # With exit code 0 this is evidence only for an explicit failure on stdout.
         diagnostic = None if timed_out or canceled or output_incomplete else stderr_classifier.result()
 
+        passed_model, passed_effort = _client_options(argv, stdout_observer)
         result = ProcessResult(
             returncode=proc.returncode if proc.returncode is not None else -1,
             stdout=stdout,
@@ -1276,6 +1305,8 @@ class ProcessRunner:
             stderr_retry_after_seconds=diagnostic.retry_after_seconds if diagnostic else None,
             stderr_refresh_failed=bool(diagnostic and diagnostic.refresh_failed),
             diagnostics=diagnostics,
+            passed_model=passed_model,
+            passed_effort=passed_effort,
         )
         if (evidence := _process_evidence.get()) is not None:
             evidence[:] = [result]

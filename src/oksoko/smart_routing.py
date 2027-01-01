@@ -29,15 +29,21 @@ def attribution_label(value: Any) -> str | None:
 
 
 def selection_line(policy: str, provider: str, model: str | None, effort: str | None, reason: str,
-                   reported_model: str | None = None, reported_effort: str | None = None) -> str:
+                   reported_model: str | None = None, reported_effort: str | None = None,
+                   *, reported_models: list[str] | None = None) -> str:
     def value(planned, reported):
         text = attribution_label(planned) or "provider default"
-        actual = attribution_label(reported)
+        from oksoko.client_evidence import model_label
+
+        actual = attribution_label(reported) or model_label(reported)
         if actual and actual.lower() not in {"unknown", "auto", "default"} and actual != planned:
             text += f" (reported {actual})"
         return text
 
-    return (f"{policy} · {attribution_label(provider) or 'unknown'} · model {value(model, reported_model)} · "
+    model_text = value(model, reported_model)
+    if reported_models and len(reported_models) > 1:
+        model_text += f" (client reported mixed models: {', '.join(reported_models)})"
+    return (f"{policy} · {attribution_label(provider) or 'unknown'} · model {model_text} · "
             f"effort {value(effort, reported_effort)} · {reason}")
 
 

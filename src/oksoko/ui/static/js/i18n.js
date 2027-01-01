@@ -506,6 +506,10 @@ const copy = {
   ],
   configureAgent: ["Configure", "Yapılandır"],
   configureAgentTitle: ["Configure {name}", "{name} yapılandırması"],
+  workPlannedModel: ["Planned model {model}", "Planlanan model {model}"],
+  workPassedModel: ["Model passed to client {model}", "İstemciye iletilen model {model}"],
+  workReportedModel: ["Client reported {model}", "İstemcinin bildirdiği model {model}"],
+  workMixedModels: ["Client reported mixed models {models}", "İstemcinin bildirdiği birden çok model {models}"],
   adapterField_model: ["Model ID", "Model kimliği"],
   adapterField_base_url: ["Local endpoint URL", "Yerel uç nokta adresi"],
   adapterField_max_concurrency: ["Concurrent requests", "Eşzamanlı istek sayısı"],
@@ -838,6 +842,18 @@ export function reasonLabel(reason) {
   if (hasTranslation(blocker)) return t(blocker);
   const text = String(reason ?? "");
   return /^[a-z][a-z0-9_]*$/i.test(text) ? t("unknown") : text;
+}
+
+export function modelLabel(row) {
+  if (row.reported_models === undefined && row.reported_model === undefined) return row.model;
+  const planned = row.planned_model === undefined ? row.model : row.planned_model;
+  return [
+    planned && t("workPlannedModel", {model: planned}),
+    row.passed_model && row.passed_model !== planned && t("workPassedModel", {model: row.passed_model}),
+    row.reported_models?.length > 1
+      ? t("workMixedModels", {models: row.reported_models.join(", ")})
+      : t("workReportedModel", {model: row.reported_model || t("unknown")}),
+  ].filter(Boolean).join(" · ");
 }
 
 export function effortLabel(row) {

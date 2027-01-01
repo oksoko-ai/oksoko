@@ -1,6 +1,6 @@
 import {get, post} from "../api.js";
 import {button, copper, empty, errorBox, field, h, pill, promptCounter, run, showDialog, showError} from "../dom.js";
-import {dateLabel, effortLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
+import {dateLabel, effortLabel, modelLabel, locale, percentLabel, reasonLabel, t} from "../i18n.js";
 import {svgIcon} from "../icons.js";
 import {routeParam} from "../router.js";
 import {activeProjectSubmissions, chatQuery, isActive, markProjectSubmission, projectSubmissionUnconfirmed,
@@ -125,7 +125,9 @@ function workCard(job, open, revise) {
     pill(t(job.status), isActive(job) ? "info" : job.status === "succeeded" ? "ok" : job.status === "failed" ? "danger" : "warn")),
     h("p", {class: "muted"}, modeLabel(job.mode)), workSchedule(job),
     job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", null, step.label))),
-    job.result && h("p", {class: "wrap"}, job.result), (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
+    job.result && h("p", {class: "wrap"}, job.result),
+    job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
+    (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
     h("div", {class: "row"}, button(t("workDetails"), () => open(false)),
       job.result && job.chat_id && button(t("askRevision"), () => revise(job)),
       job.status === "failed" && button(t("workWhyFailed"), () => open(true))));
@@ -138,7 +140,8 @@ function providerLabel(ctx, id, kind) {
 function agentFields(ctx, row) {
   return [
     (row.profile ?? row.provider) && providerLabel(ctx, row.profile ?? row.provider,
-      row.profile !== row.provider ? row.provider : undefined), row.model, effortLabel(row),
+      row.profile !== row.provider ? row.provider : undefined),
+    modelLabel(row), effortLabel(row),
     row.input_tokens == null && row.output_tokens == null && row.tokens != null && t("workTokens", {count: row.tokens}),
     row.input_tokens != null && row.input_tokens !== "unknown" && t("workInputTokens", {count: row.input_tokens}),
     row.cached_input_tokens != null && row.cached_input_tokens !== "unknown" &&
@@ -289,6 +292,7 @@ export function openWorkDetails(ctx, initialJob, showFailure = false) {
       job.steps?.length > 0 && h("ul", null, job.steps.map(step => h("li", {class: "wrap"},
         step.label, " · ", t(step.status)))),
       job.result && h("p", {class: "wrap"}, job.result),
+      job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
       (job.error_detail || job.error) && h("p", {class: "wrap error"}, reasonLabel(job.error_detail || job.error)),
       job.verification?.length > 0 && h("details", null, h("summary", null, t("workVerification")),
         h("ul", null, job.verification.map(check => h("li", {class: "wrap"}, check.label, " · ",

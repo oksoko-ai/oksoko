@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from oksoko.client_evidence import action_labels
 from oksoko.adapters import opencode_macos
 from oksoko.adapters.base import (
     MANAGED_WORKER_ENV_KEYS,
@@ -202,6 +203,9 @@ class OpenCodeStreamObserver(BoundedJsonObserver):
                     if isinstance(state, dict):
                         if state.get("status") in ("denied", "rejected"):
                             metadata["tool_denied"] = True
+                            metadata["denied_action_names"] = action_labels([
+                                *metadata.get("denied_action_names", []), part.get("tool"),
+                            ])
                         if len(checks) <= MAX_CHECK_COMMANDS and (check := self._shell_check(part, state, candidate)):
                             checks.append(check)
                 work_started = True
@@ -890,6 +894,8 @@ class OpenCodeAdapter(BaseAdapter):
         if not result.ok:
             produced = result.raw_metadata.get("result_produced") is True or bool(result.output_text.strip())
             metadata = {"result_produced": True} if produced else {}
+            metadata.update({key: result.raw_metadata[key] for key in ("tool_denied", "denied_action_names")
+                             if key in result.raw_metadata})
             if (result.raw_metadata.get("opencode_early_model_failure") is True
                     and not (proc.output_incomplete or proc.canceled or proc.timed_out or produced)
                     and _is_model_failure(result.error_kind, result.error_message or "")):
@@ -899,7 +905,7 @@ class OpenCodeAdapter(BaseAdapter):
             result,
             output_text=redact_secrets(result.output_text),
             raw_metadata={key: value for key, value in result.raw_metadata.items()
-                          if key in ("usage_tokens", "check_commands", "tool_denied")},
+                          if key in ("usage_tokens", "check_commands", "tool_denied", "denied_action_names")},
         )
 
     def execute(

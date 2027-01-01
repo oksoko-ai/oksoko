@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 
+from oksoko.client_evidence import attempt_model_comparison, model_matches, reported_models
 from oksoko.models import Mode, PermissionScope, Role
 from oksoko.platform import WindowsPlatform, get_platform
 from oksoko.proof import matches_acceptance, summarize_proof
@@ -208,7 +209,11 @@ def _attribution(row: sqlite3.Row) -> dict | None:
             return None
         if value and value.lower() in {"unknown", "default", "auto"}:
             report[field] = None
+    models = reported_models(report)
+    _, warning = attempt_model_comparison(None, row["model"], report)
     return dict(reported_model=report.get("model"), reported_effort=report.get("reasoning_effort"),
+                reported_models=json.dumps(models) if len(models) > 1 else None,
+                model_warning=warning,
                 registration=route.get("registration"))
 
 
@@ -418,12 +423,16 @@ class OutcomeEvidence:
         workspace = project_id if owner_scope is None else None
         with self._database() as connection:
             connection.row_factory = sqlite3.Row
+            connection.create_function("model_matches", 2, model_matches, deterministic=True)
+            columns = {column[1] for column in connection.execute("PRAGMA table_info(panel_work_metrics)")}
+            mixed = "AND m.reported_models IS NULL" if "reported_models" in columns else ""
             rows = connection.execute(
-                """SELECT m.*, w.text AS description, w.folder
+                f"""SELECT m.*, w.text AS description, w.folder
                    FROM panel_work_metrics m JOIN panel_work w ON w.id = m.work_id
                    LEFT JOIN panel_work_dispatches d ON d.work_id = m.work_id AND d.stage = m.stage
                    WHERE m.category = ? AND m.role = ? AND m.verification IS NOT NULL
-                   AND (m.reported_model IS NULL OR m.model IS NULL OR m.reported_model = m.model)
+                   AND (m.reported_model IS NULL OR m.model IS NULL OR model_matches(m.model, m.reported_model) = 1)
+                   {mixed}
                    AND (m.reported_effort IS NULL OR m.effort IS NULL OR m.reported_effort = m.effort)
                    AND (d.work_id IS NULL OR (w.status IN ('succeeded', 'failed')
                         AND m.verifier IN ('owner', 'fixed_tests', 'independent_agent')))
@@ -460,10 +469,14 @@ class OutcomeEvidence:
             selection = ", ".join(f"{fields[field]} AS {field}" for field in by)
             groups = ", ".join(by)
             priority = _PRIORITY_SQL if "verifier" in columns else "0"
-            compatible = "".join(
-                f" AND (reported_{key} IS NULL OR {key} IS NULL OR reported_{key} = {key})"
-                for key in ("model", "effort") if {key, "reported_" + key} <= columns
-            )
+            connection.create_function("model_matches", 2, model_matches, deterministic=True)
+            compatible = ""
+            if {"model", "reported_model"} <= columns:
+                compatible += " AND (reported_model IS NULL OR model IS NULL OR model_matches(model, reported_model) = 1)"
+            if "reported_models" in columns:
+                compatible += " AND reported_models IS NULL"
+            if {"effort", "reported_effort"} <= columns:
+                compatible += " AND (reported_effort IS NULL OR effort IS NULL OR reported_effort = effort)"
             rows = connection.execute(
                 f"""WITH evidence AS (
                         SELECT {selection}, work_id, task_id, verification, duration_seconds, {priority} AS priority

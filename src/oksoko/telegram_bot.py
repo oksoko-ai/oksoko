@@ -36,6 +36,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Iterable, Iterator, Protocol
 from urllib.parse import quote, unquote, urlsplit
 
+from oksoko.client_evidence import client_action_detail
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.config import DEFAULT_SENSITIVE_EXCLUDES, OksokoPaths, load_global_config
 from oksoko.git_utils import DELIVERABLE_MANIFEST_CHANGED, _sensitive_entry
@@ -2582,7 +2583,8 @@ class Bot:
             return
         answer = ""
         reason = task.get("reason") or ""
-        if task.get("error_kind") == ErrorKind.POLICY_REFUSAL.value:
+        policy_refusal = task.get("error_kind") == ErrorKind.POLICY_REFUSAL.value
+        if policy_refusal and not client_action_detail(reason):
             reason = ErrorKind.POLICY_REFUSAL.value
         elif task.get("error_kind") == ErrorKind.NO_CHANGES.value:
             reason = translate("tr", "error.no_changes")
@@ -2603,7 +2605,7 @@ class Bot:
         if status == "needs_review" and not reason:
             reason = msg("orphan_review")
         self._finish(job, status, answer=answer, reason=reason,
-                     retry_eligible=status == "failed" and reason != ErrorKind.POLICY_REFUSAL.value)
+                     retry_eligible=status == "failed" and not (policy_refusal or client_action_detail(reason)))
 
     def _recheck_rerun(self, chat_id: int, job_id: int) -> bool:
         """Revoke a rerun that the ledger no longer supports. False means the ledger gave no answer."""
@@ -2735,7 +2737,9 @@ class Bot:
         if state == "failed" and job["retry_eligible"] and not policy_refusal:
             retry = self._button(self._new_card(), msg("btn_retry"), "rerun", {"job": job["id"]}, job["chat_id"])
             buttons = [*(buttons or []), [retry]]
-        if state == "failed" and policy_refusal:
+        if state == "failed" and client_action_detail(text):
+            body = msg("failed", job=job["id"], project=job["project_name"], output=text)
+        elif state == "failed" and policy_refusal:
             body = msg("failed", job=job["id"], project=job["project_name"],
                        output=translate("tr", "error.member_policy_refusal"))
         elif state == "failed":
@@ -2748,7 +2752,9 @@ class Bot:
             output = _shorten_paths(text, job["project_path"]) or msg("no_output")
             if state == "needs_review":
                 next_step = msg("review_risk")
-                if text in (ErrorKind.NO_CHANGES.value, translate("tr", "error.no_changes"),
+                if client_action_detail(text):
+                    next_step = ""
+                elif text in (ErrorKind.NO_CHANGES.value, translate("tr", "error.no_changes"),
                             translate("en", "error.no_changes")):
                     output = translate("tr", "error.no_changes")
                     next_step = translate("tr", "telegram.no_changes_next")
@@ -2762,7 +2768,8 @@ class Bot:
                 elif text:
                     known = _ENGINE_REASON_TR.get(text.strip().lower().removeprefix("err_"))
                     output = known or msg("technical_detail", output=output)
-                output = f"{output}\n\n{next_step}"
+                if next_step:
+                    output = f"{output}\n\n{next_step}"
             body = msg(state, job=job["id"], project=job["project_name"], output=output)
         chunks = [body]
         if text and state not in ("canceled", "failed", "needs_review"):

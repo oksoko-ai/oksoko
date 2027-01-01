@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from oksoko.client_evidence import client_action_detail
 from oksoko.adapters.base import curated_prelaunch_diagnostic
 from oksoko.adapters.local_openai import (
     DEFAULT_OLLAMA_URL, OllamaDiscoveryError, discover_ollama_models, ollama_origin,
@@ -1492,6 +1493,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
                     task = engine.store.get_task(item["task_id"], project_id=project.project_id)
                     if task is not None:
                         item["title"] = _text(task.description)
+                        if issue := client_action_detail(task.error_message):
+                            item["error_message"] = _text(issue)
                     if item["verified"]:
                         item["applied"] = _delivery_applied(engine, project, item)
                 return {"project_id": project.project_id, "deliverables": deliverables}
@@ -1506,6 +1509,8 @@ class _PanelHandler(http.server.BaseHTTPRequestHandler):
             payload["title"] = _text(task.description)
         if payload["verified"]:
             payload["applied"] = _delivery_applied(engine, project, payload)
+        if item.get("error_message"):
+            payload["error_message"] = _text(item["error_message"])
         if item.get("excluded_files"):
             payload["excluded_files"] = redact_data(item["excluded_files"])
         return {"project_id": project.project_id, **payload, "proof": item["proof"]}

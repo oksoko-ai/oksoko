@@ -26,6 +26,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any, Callable, Iterator, Self
 
+from oksoko.client_evidence import action_labels, model_label, model_labels
 from oksoko.attempt_spool import RecoveredSpool
 from oksoko.campaign_schema import ensure_campaign_schema, has_campaign_schema
 from oksoko.git_utils import GitError, active_restore_id, inspect_restore_journals
@@ -6046,6 +6047,18 @@ class StateStore:
                         label = (report or {}).get(key)
                         if isinstance(label, str) and len(label) <= 240:
                             reported[key] = sanitize_persisted_text(label, 240)
+                    for key in ("passed_model", "passed_effort"):
+                        if label := model_label((report or {}).get(key)):
+                            reported[key] = label
+                    if ((report or {}).get("model_source") == "modelUsage"
+                            and (models := model_labels((report or {}).get("models")))
+                            and reported.get("model") == (models[0] if len(models) == 1 else None)):
+                        reported.update(models=models, model_source="modelUsage")
+                    for key in ("tool_denied", "denied_actions_unreadable"):
+                        if (report or {}).get(key) is True:
+                            reported[key] = True
+                    if reported.get("tool_denied"):
+                        reported["denied_action_names"] = action_labels((report or {}).get("denied_action_names"))
                     tx.execute(
                         "UPDATE attempt_attribution SET after_quota = ?, report = ? WHERE attempt_id = ?",
                         (self._quota_evidence(quota, attempt["model"]), json.dumps(reported), attempt_id),

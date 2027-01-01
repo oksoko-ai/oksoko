@@ -6,6 +6,7 @@ import json
 import re
 from typing import Any
 
+from oksoko.client_evidence import action_labels, attempt_model_comparison, client_action_message, model_label, reported_models
 from oksoko.models import Role, RoutingPolicy, TaskRecord, parse_iso
 from oksoko.runner import reported_token_counts, unique_report_fields
 from oksoko.smart_routing import selection_line
@@ -44,7 +45,7 @@ def _reported_cache(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _selection(profile, model, effort) -> dict[str, str | None]:
-    return {"profile": _attribution_label(profile), "model": _attribution_label(model),
+    return {"profile": _attribution_label(profile), "model": model_label(model) or _attribution_label(model),
             "effort": _attribution_label(effort)}
 
 
@@ -81,6 +82,7 @@ def _observations(row: dict[str, Any], history: dict[str, Any]) -> list[dict[str
 def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
     """Separate launch plans from terminal reports. Launches do not measure API usage."""
     spec = task.execution_spec or {}
+    requested = _selection(spec.get("requested_provider"), spec.get("model"), spec.get("effort"))
     attempts = []
     history = None
     routes = {}
@@ -105,18 +107,31 @@ def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
         for key in ("model", "effort"):
             if (reported[key] or "").lower() in {"default", "unknown", "auto"}:
                 reported[key] = None
+        models = reported_models(report)
+        if report.get("model_source") == "modelUsage":
+            reported.update(models=models, model_source="modelUsage" if models else None,
+                            model=models[0] if len(models) == 1 else None,
+                            model_status="mixed" if len(models) > 1 else "single" if models else "unknown")
+        issue = client_action_message(report)
+        passed = _selection(None, report.get("passed_model"), report.get("passed_effort"))
+        match, warning = attempt_model_comparison(requested["model"], row.get("model"), report)
         start, end = parse_iso(row["started_at"]), parse_iso(row["finished_at"])
         route = routes.get(row["attempt_id"])
         attempts.append({
             "selection": selection_line(route["policy"], row["provider"], row.get("model"), row.get("effort"),
-                                        route["reason"], reported["model"], reported["effort"]) if route else None,
+                                        route["reason"], reported["model"], reported["effort"],
+                                        reported_models=models) if route else None,
             "attempt_id": row["attempt_id"], "number": row["attempt_number"], "status": row["status"],
             "launch_acknowledged": acknowledged,
             "completion_verified": acknowledged and row["status"] == "succeeded" and bool(row.get("completion_verified")),
             "started_at": row["started_at"] if start else None, "finished_at": row["finished_at"] if end else None,
             "error_kind": _attribution_label(row.get("error_kind")),
             "planned": _selection(row["provider"], row.get("model"), row.get("effort")),
-            "reported": reported,
+            "passed": passed, "reported": reported, "model_match": match, "model_warning": warning,
+            "error_message": issue,
+            "denied_actions": ({"state": "denied", "names": action_labels(report.get("denied_action_names"))}
+                               if report.get("tool_denied") is True else
+                               {"state": "unreadable", "names": []} if issue else None),
             "elapsed_seconds": (end - start).total_seconds() if start and end and end >= start else None,
             "reported_tokens": {side: _reported_count(report.get(side + "_tokens"))
                                 for side in ("input", "output")},
@@ -133,12 +148,20 @@ def task_evidence(store: StateStore, task: TaskRecord) -> dict[str, Any]:
         handover = {key: _attribution_label(payload.get(key + suffix)) for key in ("from", "to")}
     return {
         "task_id": task.task_id, "role": task.role.value, "status": task.status.value,
-        "requested": _selection(spec.get("requested_provider"), spec.get("model"), spec.get("effort")),
+        "requested": requested,
         "assigned_profile": _attribution_label(task.assigned_provider),
         "attempt_count": len(attempts), "acknowledged_launches": sum(a["launch_acknowledged"] for a in attempts),
         "provider_call_count": None, "attempts": attempts, "latest_handover": handover,
         "handover_reason": reason,
     }
+
+
+def evidence_warnings(rows: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(
+        f"{row['role']} {attempt['planned']['profile']} ({row['task_id']}, attempt {attempt['number']}). "
+        f"{attempt['model_warning']}"
+        for row in rows for attempt in row["attempts"] if attempt["model_warning"]
+    ))
 
 
 def workflow_evidence(service: WorkService, job_id: str, owner: str | None, project_id: str | None) -> list[dict[str, Any]]:

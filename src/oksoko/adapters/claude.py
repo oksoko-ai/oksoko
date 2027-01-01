@@ -12,6 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from oksoko.client_evidence import action_labels
 from oksoko.adapters.base import (
     AdapterCapabilities,
     AdapterDiscovery,
@@ -197,7 +198,7 @@ class _ClaudeJsonObserver(BoundedJsonObserver):
         if not _is_terminal(parsed):
             return False, None
         if parsed.get("type") != "result":
-            parsed = {**parsed, "type": "result", "is_error": True}
+            parsed = {**parsed, "type": "result", "is_error": True, "modelUsage": None}
         completed, error = super()._parse_object(parsed)
         if error is None:
             return completed, None
@@ -321,26 +322,40 @@ class ClaudeStreamObserver(_ClaudeJsonObserver):
     def _parse_stream(self, raw: bytes) -> tuple[bool, str | None]:
         outcome: tuple[bool, str | None] = (False, None)
         saw_result = False
+        unreadable_record = False
         for line in raw.splitlines():
             if not line.strip():
                 continue
             try:
                 event = self._decode_object(line)
             except (ValueError, RecursionError):
+                unreadable_record |= line.removeprefix(codecs.BOM_UTF8).lstrip().startswith(b"{")
                 continue
             if _is_terminal(event):
                 saw_result = True
                 try:
                     previous = self._output
                     outcome = self._parse_object(event)
-                    if previous and (previous.text.strip() or previous.metadata.get("result_produced")) and self._output:
-                        self._output.metadata["result_produced"] = True
+                    if previous and self._output:
+                        if previous.text.strip() or previous.metadata.get("result_produced"):
+                            self._output.metadata["result_produced"] = True
+                        if previous.metadata.get("denied_actions_unreadable") is True:
+                            self._output.metadata["denied_actions_unreadable"] = True
+                        if previous.metadata.get("tool_denied") is True:
+                            self._output.metadata["tool_denied"] = True
+                            self._output.metadata["denied_action_names"] = action_labels([
+                                *previous.metadata.get("denied_action_names", []),
+                                *self._output.metadata.get("denied_action_names", []),
+                            ])
                 except (ValueError, RecursionError):
                     outcome = (False, None)
                 if not outcome[0]:
                     self._incomplete_result = True
         if not saw_result:
             self._output = None
+        elif unreadable_record and self._output:
+            for key in ("model", "models", "model_source"):
+                self._output.metadata.pop(key, None)
         return outcome
 
 
@@ -406,7 +421,12 @@ class ClaudeSourceObserver(ClaudeStreamObserver):
 
     def output_summary(self, max_bytes: int) -> JsonTerminalOutput | None:
         summary = super().output_summary(max_bytes)
-        if summary is None or not self._completed or len(self._sessions) != 1:
+        if summary is None:
+            return None
+        if self._incomplete_result or len(self._sessions) != 1:
+            return replace(summary, metadata={key: value for key, value in summary.metadata.items()
+                                              if key not in ("model", "models", "model_source")})
+        if not self._completed:
             return summary
         (session,) = self._sessions
         reads = self._reads.receipts(session)
@@ -804,8 +824,9 @@ class ClaudeAdapter(BaseAdapter):
             proc, self.name, observer_factory=self.stdout_observer, diagnose_failure=_claude_diagnostic,
         )
         if result.error_kind == ErrorKind.QUOTA_EXHAUSTED:
-            evidence = {key: result.raw_metadata[key] for key in ("classification_evidence", "result_produced")
-                        if key in result.raw_metadata}
+            evidence = {key: result.raw_metadata[key] for key in ("classification_evidence", "result_produced",
+                        "tool_denied", "denied_action_names", "denied_actions_unreadable",
+                        "model", "models", "model_source") if key in result.raw_metadata}
             if result.output_text.strip():
                 evidence["result_produced"] = True
             return replace(result, output_text="", provider_session_id=None, raw_metadata=evidence)

@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
+from oksoko.client_evidence import action_evidence, model_label, model_labels, model_matches
 from oksoko.free_tier import strip_free_tier_credentials
 from oksoko.adapters.context import NativeContext, ProviderContextError
 from oksoko.adapters.install_fingerprint import InstalledFiles
@@ -389,8 +390,8 @@ class BoundedJsonObserver:
             failed = (parsed.get("type") == "result" and isinstance(subtype, str)
                       and (subtype == "error" or subtype.startswith("error_")))
             metadata = {key: parsed.get(key) for key in ("is_error", "num_turns", "subtype")}
-            if isinstance(parsed.get("permission_denials"), list) and parsed["permission_denials"]:
-                metadata["tool_denied"] = True
+            if "permission_denials" in parsed:
+                metadata.update(action_evidence(parsed["permission_denials"]))
             if parsed.get("stop_reason") in ("max_tokens", "model_context_window_exceeded"):
                 metadata["output_truncated"] = True
             completed = (
@@ -411,6 +412,8 @@ class BoundedJsonObserver:
                     None,
                 )
             metadata = {key: parsed[key] for key in ("status", "model", "is_error", "finished_reason") if key in parsed}
+            if "denied_actions" in parsed:
+                metadata.update(action_evidence(parsed["denied_actions"]))
             if parsed.get("finished_reason") in ("max_tokens", "length", "MAX_TOKENS"):
                 metadata["output_truncated"] = True
             failed = status in ("error", "failed", "failure") or parsed.get("finished_reason") == "error"
@@ -447,6 +450,16 @@ class BoundedJsonObserver:
         # A stream can have multiple result records. Its final answer may still
         # be usable, but there is no unambiguous usage for this invocation.
         self._terminal_count += 1
+        if (self.mode == "claude" and self._terminal_count == 1 and parsed.get("type") == "result"
+                and (completed or failed) and isinstance(session_id, str) and session_id):
+            usage = parsed.get("modelUsage")
+            models = model_labels(list(usage)) if isinstance(usage, dict) and len(usage) <= 8 else []
+            if (models and all(isinstance(item, dict) for item in usage.values())
+                    and ("model" not in parsed or
+                         any(model_matches(model_label(parsed["model"]), model) is True for model in models))):
+                metadata.update(models=models, model_source="modelUsage")
+                if len(models) == 1:
+                    metadata["model"] = models[0]
         if not self.session_usage and self._terminal_count == 1 and (self.mode != "claude" or completed):
             if self.mode == "claude":
                 metadata.update(reported_token_counts(parsed.get("usage"), self.mode))
@@ -468,7 +481,8 @@ class BoundedJsonObserver:
         self._output = JsonTerminalOutput(
             text, session_id if isinstance(session_id, str) else None,
             {key: value for key, value in metadata.items()
-             if value is None or isinstance(value, (bool, int, float, str))},
+             if key in ("models", "denied_action_names") or value is None
+             or isinstance(value, (bool, int, float, str))},
         )
         return completed, terminal_error[:4096] if terminal_error is not None else None
 

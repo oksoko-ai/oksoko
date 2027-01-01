@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from oksoko.client_evidence import client_action_detail
 from oksoko import __version__, preferences, workflow_cli
 from oksoko.adapters.base import ADAPTER_CONTRACT_VERSION
 from oksoko.adapters.registry import AdapterContractError
@@ -979,7 +980,7 @@ def _delivery_receipt(engine: OksokoEngine, task: TaskRecord) -> dict[str, Any]:
     if not task.deliverable_path:
         if task.permission_scope != PermissionScope.WORKSPACE_WRITE:
             return {"state": "not_applicable", "changed_files": []}
-        if task.status == TaskStatus.SUCCEEDED and task.mode == Mode.SOLO:
+        if task.mode == Mode.SOLO and (task.status == TaskStatus.SUCCEEDED or client_action_detail(task.error_message)):
             events = engine.store.list_events(project_id=task.project_id, task_id=task.task_id,
                                               event_type="task.transitioned", limit=1)
             payload = events[0]["payload"] if events else {}
@@ -1015,12 +1016,18 @@ def _run_receipt(engine: OksokoEngine, task: TaskRecord) -> list[dict[str, Any]]
 
     rows = []
     for item in (task, *engine.store.list_child_tasks(task.task_id, project_id=task.project_id)):
+        evidence = task_evidence(engine.store, item)
         delivery = _quota_result(_delivery_receipt, engine, item)
-        rows.append({**task_evidence(engine.store, item), "delivery": delivery})
+        if isinstance(delivery, dict) and delivery.get("state") != "not_applicable":
+            issue = next((attempt["error_message"] for attempt in reversed(evidence["attempts"])
+                          if attempt["error_message"]), None)
+            if issue:
+                delivery.update(error_message=issue)
+        rows.append({**evidence, "delivery": delivery})
     return rows
 
 
-def _delivery_lines(receipt: object) -> str:
+def _delivery_lines(receipt: object, shown_reason: str | None = None) -> str:
     if not isinstance(receipt, list):
         return ""
     lines = []
@@ -1032,8 +1039,10 @@ def _delivery_lines(receipt: object) -> str:
         files = delivery.get("changed_files") or []
         names = ", ".join(ascii(name) for name in files[:5])
         checks = delivery.get("checks", {})
+        reason = delivery.get("error_message")
         lines.append(f"Delivery {row['task_id']}: {state}, tests {checks.get('test', 'unknown')}"
-                     + (f", {delivery['file_count']} files ({names})" if files else ""))
+                     + (f", {delivery['file_count']} files ({names})" if files else "")
+                     + (f"\n{reason}" if reason and reason != shown_reason else ""))
     return "".join(f"\n{line}" for line in lines)
 
 
@@ -1225,8 +1234,12 @@ def _run_task_status(engine: OksokoEngine, project_path: Path, args: argparse.Na
     if key is None and data["task"] is None:
         return failure("task_not_found", "Task not found in the requested project")
     if args.receipt and data["task"]:
+        from oksoko.mcp_attribution import evidence_warnings
+
         record = engine.store.get_task(data["task"]["task_id"])
         data["receipt"] = _quota_result(_run_receipt, engine, record)
+        if isinstance(data["receipt"], list) and (warnings := evidence_warnings(data["receipt"])):
+            data["warnings"] = warnings
     _print_output(data, args.json)
     return 0
 
@@ -2226,6 +2239,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 **({"error_kind": outcome.task.error_kind.value} if outcome.task.error_message else {}),
                 **({"deliverable_path": outcome.task.deliverable_path} if outcome.task.deliverable_path else {}),
             }
+            from oksoko.mcp_attribution import evidence_warnings
             from oksoko.quota_reporting import project_history
 
             receipt = data["receipt"] = _quota_result(_run_receipt, eng, outcome.task)
@@ -2233,6 +2247,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 f"{row['role']} {attempt['selection']}" for row in receipt for attempt in row["attempts"]
                 if attempt["launch_acknowledged"] and attempt["selection"]
             ] if isinstance(receipt, list) else receipt
+            data["warnings"] = evidence_warnings(receipt) if isinstance(receipt, list) else []
             data["effort"] = _quota_result(_run_efforts, eng, outcome.task)
             data["quota_history"] = _quota_result(project_history, eng, project_path, outcome.task.task_id)
             diagnostics = [proc.diagnostics for proc in processes if (proc.timed_out or proc.canceled)
@@ -2253,6 +2268,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                 lambda d: print(
                     f"[{d['status']}] task={d['task_id']} director={d['director']} "
                     f"failovers={len(d['failovers'])}\n"
+                    + "".join(f"Warning: {warning}\n" for warning in d["warnings"])
                     + ("".join(f"Route: {line}\n" for line in d["selection"]) if isinstance(d["selection"], list) else "")
                     + ("" if args.reporting == "brief" else (
                         f"Quota: oksoko quota history {outcome.task.task_id}\n"
@@ -2261,7 +2277,7 @@ def main(argv: list[str] | None = None, engine: OksokoEngine | None = None) -> i
                     ))
                     + f"{d.get('final_message') or d['output'] or d['needs_human_action'] or ''}"
                     + (f"\nDeliverable: {d['deliverable_path']}" if d.get("deliverable_path") else "")
-                    + _delivery_lines(d["receipt"])
+                    + _delivery_lines(d["receipt"], d["needs_human_action"])
                     + _kept_checkout_lines([d, *d["worker_results"], *d["failovers"],
                                             *(entry for worker in d["worker_results"]
                                               for entry in worker.get("failovers", ()))])

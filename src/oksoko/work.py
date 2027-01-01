@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from oksoko.client_evidence import client_action_message, model_label, model_labels, reported_models
 from oksoko.auth_profiles import PROFILE_NAME_RE
 from oksoko.conversation import (
     MAX_MESSAGE_BYTES, ConversationError, ConversationService, _checked_text,
@@ -175,6 +176,8 @@ CREATE TABLE IF NOT EXISTS panel_work_metrics (
     effort TEXT,
     verifier TEXT,
     reported_model TEXT,
+    reported_models TEXT,
+    model_warning TEXT,
     reported_effort TEXT,
     selection_reason TEXT,
     registration TEXT
@@ -213,7 +216,8 @@ _SUMMARY_COLUMNS = (
 )
 _METRIC_COLUMNS = (
     "stage, role, provider, duration_seconds, quota_points, tokens, verification, model, effort, "
-    "reported_model, reported_effort, selection_reason, input_tokens, cached_input_tokens, output_tokens, "
+    "reported_model, reported_models, model_warning, reported_effort, selection_reason, "
+    "input_tokens, cached_input_tokens, output_tokens, "
     "cache_read_input_tokens, cache_creation_input_tokens"
 )
 
@@ -386,9 +390,15 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
         profile = attempt["provider"]
         report = json.loads(attempt.get("report") or "{}")
         counts = reported_counts(report)
+        models = reported_models(report)
         fields = {
             "profile": _attribution_label(profile) or "unknown",
-            "model": _attribution_label(report.get("model")) or _attribution_label(attempt.get("model")) or "unknown",
+            "model": ("mixed" if len(models) > 1 else (model_label(report.get("model"))
+                      or _attribution_label(report.get("model")) or _attribution_label(attempt.get("model")) or "unknown")),
+            "planned_model": model_label(attempt.get("model")) or _attribution_label(attempt.get("model")),
+            "reported_model": models[0] if len(models) == 1 else None,
+            "reported_models": models,
+            "passed_model": model_label(report.get("passed_model")),
             "effort": (_attribution_label(report.get("reasoning_effort")) or _attribution_label(attempt.get("effort"))
                        or "unknown"),
             **{key: counts.get(key, "unknown") for key in _TOKEN_FIELDS},
@@ -403,7 +413,7 @@ def _summarize_attempts(store: StateStore, task: TaskRecord | None, subtask: int
             })
         history.append({
             **fields, "number": attempt["attempt_number"], "status": attempt["status"],
-            "error_kind": attempt["error_kind"],
+            "error_kind": attempt["error_kind"], "error_message": client_action_message(report),
             "retry": bool(history), "provider_switch": bool(history) and profile != previous_profile,
             "account_quota_observations": observations,
         })
@@ -452,8 +462,8 @@ class WorkService:
             for column in _TOKEN_FIELDS:
                 if column not in metric_columns:
                     connection.execute(f"ALTER TABLE panel_work_metrics ADD COLUMN {column} INTEGER")
-            for column in ("model", "effort", "verifier", "reported_model", "reported_effort", "selection_reason",
-                           "registration"):
+            for column in ("model", "effort", "verifier", "reported_model", "reported_models", "model_warning", "reported_effort",
+                           "selection_reason", "registration"):
                 if column not in metric_columns:
                     connection.execute(f"ALTER TABLE panel_work_metrics ADD COLUMN {column} TEXT")
         if start:
@@ -593,6 +603,16 @@ class WorkService:
                 f"""SELECT {metric_columns} FROM panel_work_metrics
                     WHERE work_id = ? ORDER BY created_at, attempt_id""", (row["id"],),
             )]
+        data["warnings"] = list(dict.fromkeys(
+            f"{metric['stage']} · {metric['role']} {metric['provider']}. {metric['model_warning']}"
+            for metric in data["metrics"] if metric.get("model_warning")
+        ))
+        for metric in data["metrics"]:
+            try:
+                models = json.loads(metric.get("reported_models") or "null")
+            except (ValueError, TypeError, RecursionError):
+                models = None
+            metric["reported_models"] = model_labels(models)
         data["review"] = None
         if row["status"] == "succeeded" and row["mode"] not in ("court", "tournament"):
             data["review"] = {"digest": _digest(["review", row["id"], row["result"]]), "passed": row["review"]}
@@ -713,10 +733,11 @@ class WorkService:
         detailed: bool = False,
     ) -> dict[str, Any]:
         """Attach only stored evidence to an already authorized CLI or MCP receipt."""
-        from oksoko.mcp_attribution import workflow_evidence
+        from oksoko.mcp_attribution import evidence_warnings, workflow_evidence
 
         rows = workflow_evidence(self, job["id"], owner_scope, project_id)
         job["job_id"] = job["id"]
+        job["warnings"] = evidence_warnings(rows)
         if detailed:
             job["task_evidence"] = rows
         job["task_attribution"] = []
@@ -737,8 +758,8 @@ class WorkService:
                 "workflow_role": role,
                 "attempts": [{key: attempt[key] for key in (
                     "number", "status", "error_kind", "launch_acknowledged", "completion_verified",
-                    "started_at", "finished_at", "elapsed_seconds", "planned", "reported", "selection",
-                    "reported_tokens", "reported_cache", "account_quota_observations",
+                    "started_at", "finished_at", "elapsed_seconds", "planned", "passed", "reported", "selection",
+                    "model_match", "model_warning", "error_message", "denied_actions", "reported_tokens", "reported_cache", "account_quota_observations",
                 )} for attempt in row["attempts"]],
             })
         # Historical metrics contain account-wide changes and unsplit usage counts.
@@ -1893,13 +1914,14 @@ class WorkService:
         connection.executemany(
             """INSERT OR IGNORE INTO panel_work_metrics
                (attempt_id,work_id,stage,task_id,category,role,provider,duration_seconds,quota_points,
-                tokens,created_at,model,effort,reported_model,reported_effort,selection_reason,registration,
+                tokens,created_at,model,effort,reported_model,reported_models,model_warning,reported_effort,selection_reason,registration,
                 input_tokens,cached_input_tokens,output_tokens,cache_read_input_tokens,cache_creation_input_tokens)
                 VALUES (:attempt_id,:work_id,:stage,:task_id,:category,:role,
                 :provider,:duration_seconds,:quota_points,:tokens,:created_at,:model,:effort,
-                :reported_model,:reported_effort,:selection_reason,:registration,
+                :reported_model,:reported_models,:model_warning,:reported_effort,:selection_reason,:registration,
                 :input_tokens,:cached_input_tokens,:output_tokens,:cache_read_input_tokens,:cache_creation_input_tokens)""",
             ({"model": None, "effort": None, "reported_model": None, "reported_effort": None,
+              "reported_models": None, "model_warning": None,
               "selection_reason": None, "registration": None, **dict.fromkeys(_TOKEN_FIELDS), **entry} for entry in entries),
         )
 

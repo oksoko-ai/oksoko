@@ -20,6 +20,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from oksoko.client_evidence import attempt_model_comparison, client_action_detail, reported_models
 from oksoko.adapters.codex import CodexAdapter
 from oksoko.config import CONVERSATION_WORKSPACE_NAME
 from oksoko.conversation import _private_directory
@@ -1052,6 +1053,8 @@ class WorkExecution:
                               selection=selection, children=outcome.worker_results)
         if outcome.task.status == TaskStatus.PAUSED_QUOTA:
             raise WorkFailed(quota_stage_message(outcome.task.error_message), status="paused_quota")
+        if reason := client_action_detail(outcome.task.error_message):
+            raise WorkFailed(reason, status=outcome.task.status.value)
         if outcome.task.status == TaskStatus.NEEDS_REVIEW:
             if outcome.task.error_message == UNVERIFIED_INPUT_REASON:
                 raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review")
@@ -1107,6 +1110,8 @@ class WorkExecution:
                   if name in after and pools.count(after[name].effective_quota_pool) == 1}
         entries = []
         for task_id, role, tokens, duration in tasks:
+            task = self.engine.store.get_task(task_id, project_id=outcome.task.project_id)
+            requested_model = (task.execution_spec or {}).get("model") if task else None
             actual = [item for item in attempts[task_id]
                       if item.get("launch_acknowledged", item["launch_authorized"]) and item["finished_at"]]
             # A reopened stage may reuse attempts made under different history or policy.
@@ -1133,14 +1138,17 @@ class WorkExecution:
                     if (report.get(key) or "").lower() in {"default", "unknown", "auto"}:
                         report[key] = None
                 route = routes.get(item["attempt_id"])
+                models = reported_models(report)
+                _, warning = attempt_model_comparison(requested_model, item["model"], report)
                 reason = selection_line(
                     route["policy"], provider, item["model"], item["effort"],
                     route["reason"].replace("no comparable history", "Insufficient comparable history"),
-                    report.get("model"), report.get("reasoning_effort"),
+                    report.get("model"), report.get("reasoning_effort"), reported_models=models,
                 ) if route else None
                 entries.append({
                     **reported_counts(report),
                     "reported_model": report.get("model"), "reported_effort": report.get("reasoning_effort"),
+                    "reported_models": json.dumps(models) if len(models) > 1 else None, "model_warning": warning,
                     "registration": route.get("registration") if route else None,
                     "selection_reason": reason,
                     "work_id": self.job_id, "stage": stage, "task_id": task_id,

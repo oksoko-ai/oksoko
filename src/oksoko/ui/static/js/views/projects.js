@@ -1,6 +1,6 @@
 import {get, post, remove} from "../api.js";
 import {button, empty, errorBox, field, h, pill, primary, promptCounter, run, showDialog, showError} from "../dom.js";
-import {dateLabel, effortLabel, locale, reasonLabel, t} from "../i18n.js";
+import {dateLabel, effortLabel, modelLabel, locale, reasonLabel, t} from "../i18n.js";
 import {activeProjectSubmissions, jobGroup, markProjectSubmission, projectSubmissionUnconfirmed,
   projectSubmissionWasRefused, store} from "../store.js";
 import {agentLink} from "../router.js";
@@ -382,7 +382,7 @@ function artifacts(ctx, project) {
 
 export function attribution(rows) {
   return h("div", {class: "stack tight"}, rows?.length ? rows.map(item =>
-    h("p", {class: "wrap"}, [item.role, item.profile, item.model, effortLabel(item)]
+    h("p", {class: "wrap"}, [item.role, item.profile, modelLabel(item), effortLabel(item)]
       .filter(value => value && value !== "unknown").join(" · ") || t("noResults"))) : t("noResults"));
 }
 
@@ -488,6 +488,7 @@ export function jobCard(ctx, project, job, writable, delivery) {
       .filter(Boolean).join(" · ")),
     job.result && h("details", null, h("summary", null, t("result")), h("p", {class: "wrap"}, job.result)),
     reason && h("p", {class: "wrap error"}, reasonLabel(reason)),
+    job.warnings?.map(warning => h("p", {class: "wrap error"}, warning)),
     job.who_did_the_work?.length > 0 && h("details", null, h("summary", null, t("attribution")), attribution(job.who_did_the_work)),
     persisted && h("div", {class: "row"},
       job.status === "failed" && button(t("workWhyFailed"), () => trace(ctx, project.id, job.id, reason || "")),
@@ -622,7 +623,8 @@ function deliveryPreview(ctx, project, item) {
     const unrelated = preview.unrelated_changed_files?.length
       ? h("section", {class: "stack tight"}, h("h3", null, t("unrelatedLocalChanges")),
         h("ul", null, preview.unrelated_changed_files.map(path => h("li", {class: "wrap"}, path)))) : null;
-    const unfinished = delivery.unfinished ? h("p", {class: "error"}, t("deliveryUnfinishedHint")) : null;
+    const unfinished = delivery.unfinished
+      ? h("p", {class: "error wrap"}, delivery.error_message || t("deliveryUnfinishedHint")) : null;
     content.replaceChildren(proofSummary(preview.proof), ...[unfinished, exclusionDetails, unreadable, unrelated].filter(Boolean),
       renderDiff(preview),
       ...[preview.truncated && h("p", {class: "muted"}, t("clippedDiff")),
@@ -638,6 +640,7 @@ export function deliverable(ctx, project, item) {
     item.verified ? h("div", {class: "row"}, pill(t(item.applied ? "applied" : "verified"), "ok"),
       item.unfinished && !item.applied && pill(t("deliveryUnfinished"), "warn"),
       h("span", {class: "muted"}, t("files", {count: item.file_count}), " · ", t("diffSummary", item.diff_summary))) : pill(t("unverified"), "danger"),
+    item.error_message && h("p", {class: "error wrap"}, item.error_message),
     item.verified && h("details", null, h("summary", null, t("files", {count: item.file_count})),
       h("ul", null, item.files.map(file => h("li", null, t("fileChange_" + file.status), " · ", file.path)))),
     item.verified && h("div", {class: "row delivery-actions"}, button(t("preview"), () => deliveryPreview(ctx, project, item)),
