@@ -130,12 +130,12 @@ class TournamentTests(unittest.TestCase):
             ]}))
         return answer
 
-    def run_job(self, work, job_id):
+    def run_job(self, work, job_id, status="succeeded"):
         job = work._claim()
         self.assertEqual(job["id"], job_id)
         work._run(job)
         result = work.get(job_id)
-        self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual(result["status"], status, result)
         return result
 
     def test_four_candidate_handoffs_and_winner_survive_quota_resume(self):
@@ -192,7 +192,8 @@ class TournamentTests(unittest.TestCase):
                 handler = self.handler(dict(zip("ABC", votes, strict=True)), received)
                 work = self.make_work(handler, count=4)
                 job = work.submit(None, self.request(str(index), candidate_count=3))
-                result = self.run_job(work, job["id"])
+                # A missing judgement needs review, because the comparison depends on it.
+                result = self.run_job(work, job["id"], "needs_review" if None in votes else "succeeded")
                 self.assertIn(expected, result["result"])
                 self.assertEqual([materials["candidate_label"] for materials, _ in received.values()],
                                  ["Candidate A", "Candidate B", "Candidate C"])

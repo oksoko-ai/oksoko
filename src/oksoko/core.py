@@ -8613,7 +8613,8 @@ class OksokoEngine:
                     final_output="" if quota_after_result else redact_secrets(res.output_text),
                     # The owner can judge a rejected answer only if it is shown next to the reason.
                     final_message=partial_chat or (
-                        redact_secrets(rejected_answer) if rejected_answer and not internal else None),
+                        redact_secrets(rejected_answer)
+                        if rejected_answer and (not internal or _work_result_request is not None) else None),
                     worker_results=worker_results,
                     failovers=failovers,
                     checkpoint_id=cp.checkpoint_id,

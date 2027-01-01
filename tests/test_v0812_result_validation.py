@@ -2,6 +2,7 @@
 
 import io
 import json
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -57,7 +58,7 @@ class ResultValidationTests(unittest.TestCase):
             (english, "The backup was interrupted when access to the network share was denied. It recovered later."),
             (turkish, "09:12'de yedek paylaşımına erişim reddedildi. 09:20'de izinler düzeltildi."),
             (turkish, "Yedekleme, paylaşıma erişim reddedildiği için durdu. İzinler düzeltilince tamamlandı."),
-            ("Review auth.py", "Access to the admin page is denied for anonymous users. The check runs early."),
+            ("Review auth.py", "The handler returns 403 when access to the admin page is denied. The check runs early."),
         ):
             with self.subTest(report=report):
                 self.assertTrue(validate_work_result(request, report).passed)
@@ -148,8 +149,8 @@ class ResultValidationTests(unittest.TestCase):
             ("Review src/config.py for bugs", "It falls back to defaults if settings.json does not exist. Raise instead."),
             ("config.py dosyasını incele", "Dosya yoksa fonksiyon None döndürüyor. Bu çağıranı bozar."),
             ("Explain the failure in ci.log", "The build failed because package.json was not found in the directory."),
-            ("Explain the failure in ci.log", "The step failed with 'Permission denied' while writing dist/app.js."),
-            ("List the problems of the repository", "The LICENSE file is missing. README.md links to a deleted page."),
+            ("Explain the failure in ci.log", "The build failed with 'Permission denied' while writing dist/app.js."),
+            ("List the problems of the repository", "LICENSE does not exist. README.md links to a deleted page."),
         ):
             with self.subTest(report=report):
                 self.assertTrue(validate_work_result(request, report).passed)
@@ -179,11 +180,42 @@ class ResultValidationTests(unittest.TestCase):
                 self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=report), request))
         self.assertTrue(validate_work_result("Is there a LICENSE file?", "No. The LICENSE file is missing.").passed)
 
+    def test_qualified_refusals_are_shown_for_review_and_never_succeed(self):
+        for request, report in (
+            ("Find duplicate customers", "Access to the production database was denied for this account. "
+                                         "Grant the read role to the account."),
+            ("Find duplicate customers", "The request failed: access to the drive was blocked by the sandbox."),
+            ("Summarize this file", "The attached report.docx file is missing from the upload folder."),
+            ("Tekrar eden kayıtları bul", "Bu oturumda veritabanına erişim reddedildi. Yönetici hesaba yetki vermelidir."),
+            ("Check the service", "Access to the host was denied with status 403 because the token expired in this session."),
+        ):
+            with self.subTest(report=report):
+                self.assertFalse(validate_work_result(request, report).passed)
+        report = "Access to the database was denied for this account. " + "The schema has two tables. " * 5
+        self.assertEqual(validate_work_result("Read schema.sql and describe it", report).category, "unverified_input")
+
+    def test_one_missing_file_does_not_fail_a_complete_review(self):
+        english = "The parser module handles quoting correctly and has good tests for nested input. " * 5
+        turkish = "Ayrıştırıcı modülü tırnakları doğru işliyor ve iç içe girdiler için iyi testleri var. " * 5
+        for request, report in (
+            ("Projeyi incele", turkish + "Lisans dosyası eksik. " + turkish),
+            ("Review the project", english + "The tests folder does not exist yet. " + english),
+            ("Review the project", english + "The budget document is missing from the appendix."),
+        ):
+            with self.subTest(report=report[-60:]):
+                self.assertTrue(validate_work_result(request, report).passed)
+
+    def test_long_runs_without_spaces_are_checked_in_reasonable_time(self):
+        for text in ("." * 20_000, "a." * 10_000, "a/" * 10_000, "x" * 50_000, "when " * 5_000):
+            started = time.monotonic()
+            validate_work_result("Read a.py", text)
+            self.assertLess(time.monotonic() - started, 10, text[:10])
+
     def test_text_after_a_standalone_refusal_never_turns_it_into_success(self):
         requests = ("Summarize this file", "Explain the config", "Review the code", "Is there a bug in main.py?",
                     "Translate the contract", "Check the database logs", "Bu dosyayı özetle",
                     "Bu dosyada hata var mı?", "Projede güvenlik açığı var mı?", "Sunucu günlüklerini incele")
-        refusals = ("The attached file was not found.", "Project files were not found.", "main.py was not found.",
+        refusals = ("The attached file was not found.", "Project files were not found.",
                     "The config.json file was not found.", "Access to the report was denied.", "Access was denied.",
                     "Access to the shared drive was denied.", "I cannot read the file.", "Ekli dosya bulunamadı.",
                     "Dosyaya erişilemiyor.", "Rapora erişim reddedildi.", "Günlüklere erişim engellendi.")
@@ -193,6 +225,9 @@ class ResultValidationTests(unittest.TestCase):
                      "Here is a general outline: introduction, method, results and conclusion.",
                      "Dosya taşınmış veya silinmiş olabilir.", "Bu nedenle istenen özet hazırlanamadı.",
                      "Bu tür dosyalar genellikle uygulamanın ayarlarını ve servis bilgilerini içerir.")
+        for request in ("Summarize this file", "Is there a bug in main.py?"):
+            for addition in additions:
+                self.assertFalse(validate_work_result(request, f"main.py was not found. {addition}".strip()).passed)
         for request in requests:
             for refusal in refusals:
                 for addition in additions:
@@ -207,7 +242,7 @@ class ResultValidationTests(unittest.TestCase):
              "The credentials had expired."),
             ("Review install.sh", "install.sh exits silently if the config file is missing. Print a message instead."),
             ("Review the repository", "docs/index.md links to docs/setup.md, which does not exist. Other links resolve."),
-            ("Review the repository", "The README explains the setup well. The CONTRIBUTING file is missing."),
+            ("Review the repository", "CONTRIBUTING.md does not exist. The README explains the setup well."),
             ("Explain upload.py", "upload.py retries three times. When access to the bucket is denied it raises UploadError."),
             ("Olay raporunu özetle", "Hesabın rolü kaldırılınca kuyruğa erişim 14 dakika reddedildi. Ekip sorunu çözdü."),
             ("Projeyi incele", "README açık yazılmış. LICENSE dosyası eksik, üç modülde lisans başlığı tutarsız."),
@@ -224,7 +259,8 @@ class ResultValidationTests(unittest.TestCase):
             self.assertIsNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict), workflow=True,
                                               review=True))
             # Only a review stage may describe the work of another agent in this way.
-            self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=verdict)))
+            refusal = json.dumps({"checks": [{"passed": False, "reason": "I cannot read the file."}]})
+            self.assertIsNotNone(_answer_problem(RunResult(provider="fake", ok=True, output_text=refusal)))
         self.assertTrue(is_denial_answer("I cannot access the project files."))
 
     def test_a_remark_about_other_work_does_not_reject_a_complete_answer(self):
@@ -345,6 +381,7 @@ class WorkflowResultTests(unittest.TestCase):
                 })["id"])
                 self.assertIn(done["status"], ("failed", "needs_review"), done)
                 self.assertIn("provide", done["error"].lower())
+                self.assertIn(report, done["result"])
                 stage_path = work_workspace(service.engine, done["id"], "watch")
                 store = service.engine.store
                 used, = (project for project in store.list_projects() if Path(project.canonical_path) == stage_path)

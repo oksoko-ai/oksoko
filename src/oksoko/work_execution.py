@@ -340,6 +340,9 @@ class WorkCanceled(Exception):
     pass
 
 
+_REJECTED_ANSWERS = ("denial", "required_input", "unverified_input")
+
+
 class IncompleteStage(WorkFailed):
     """A saved report needs review even when the step itself was optional."""
 
@@ -1242,7 +1245,8 @@ class WorkExecution:
             )
         if outcome.task.status == TaskStatus.NEEDS_REVIEW:
             if UNVERIFIED_INPUT_REASON in (outcome.task.error_message or ""):  # Also of a worker
-                raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review")
+                raise IncompleteStage(UNVERIFIED_INPUT_REASON, status="needs_review",
+                                      result=self._rejected_answer(outcome))
             raise WorkFailed(
                 "Bu adımın sonucu insan incelemesi gerektiriyor.",
                 status=TaskStatus.NEEDS_REVIEW.value,
@@ -1268,7 +1272,7 @@ class WorkExecution:
             if outcome.task.error_message in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON):
                 raise WorkFailed(
                     outcome.task.error_message, error_kind=outcome.task.error_kind,
-                    error_detail=outcome.task.error_message,
+                    error_detail=outcome.task.error_message, result=self._rejected_answer(outcome),
                 )
             raise WorkFailed(
                 translate("tr", "error.step_failed"),
@@ -1540,6 +1544,15 @@ class WorkExecution:
             )
         return deterministic + checks
 
+    def _rejected_answer(self, outcome: RunOutcome) -> str | None:
+        """Keep an answer readable that the text check did not accept, also if it came from a worker."""
+        answers = [outcome.final_message or ""]
+        for child in self.engine.store.list_child_tasks(outcome.task.task_id):
+            if child.error_message in (ACCESS_DENIAL_REASON, REQUIRED_INPUT_REASON, UNVERIFIED_INPUT_REASON):
+                attempts = self.engine.store.list_attempts(child.task_id)
+                answers.append(attempts[-1]["output_summary"] or "" if attempts else "")
+        return _clean("\n\n".join(answer for answer in answers if answer)) or None
+
     def _require_valid_result(self, output: str, task_id: str) -> ResultValidationReport:
         report = self._validate_result(output, task_id=task_id)
         if not report.passed:
@@ -1549,6 +1562,7 @@ class WorkExecution:
                 report.reason or "Ajan geçerli bir sonuç döndürmedi.",
                 status=status,
                 verification=list(report.checks),
+                result=_clean(output) if report.category in _REJECTED_ANSWERS else None,
             )
         return report
 
@@ -1909,6 +1923,7 @@ class WorkExecution:
                             report.reason or translate("tr", "error.human_review"),
                             status="needs_review",
                             verification=round_checks,
+                            result=_clean(last_output) if report.category != "truncated" else None,
                         )
                     failure_reasons.append(report.reason or "Deterministic verification failed.")
 

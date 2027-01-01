@@ -298,7 +298,7 @@ _DENIAL_PATTERNS = (
     ),
 )
 _INPUT_NOUN = r"files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies)|documents?"
-_NAMED_INPUT = rf"(?<!\w)[\w./-]+\.(?:{_PATH_EXTENSIONS})\b[`'\"’”]?"
+_NAMED_INPUT = rf"(?<![\w./-])[\w./-]{{1,200}}\.(?:{_PATH_EXTENSIONS})\b[`'\"’”]?"
 _INPUT_REFERENCE = rf"(?:\b(?:{_INPUT_NOUN})\b|{_NAMED_INPUT})"
 _INPUT_COPULA = r"(?:(?:was|were|is|are)\s+)?"
 _ABSENT_INPUT = re.compile(
@@ -326,23 +326,13 @@ _REPORTED_ACCESS = re.compile(
     r"|(?:access|permission) (?:was |is )?denied|(?:erişim|izin) reddedildi)\b",
     re.IGNORECASE,
 )
-# Access to something other than the material of the task is what the answer reports, not a failed read.
-_OWN_MATERIAL = (r"files?|(?:sub)?folders?|(?:sub)?director(?:y|ies)|documents?|projects?|workspaces?|repo(?:sitor(?:y|ies))?|"
-                 r"sources?|code(?:base)?|materials?|contents?|tools?|checkouts?|requested|required|needed|specified|it|them|this|these")
-_OTHER_RESOURCE_DENIED = re.compile(
-    rf"\b(?<!tool )(?<!read )access to (?!(?:(?!\b(?:denied|blocked|refused|rejected)\b)(?:[^\n.;!?]|\.(?=\w))){{0,80}}?(?:\b(?:{_OWN_MATERIAL})\b|[/\\]|\w\.\w))"
-    r"[^\n.;!?,]{1,80}?\s+(?:(?:was|is|had been|has been|being)\s+)?(?:denied|blocked|refused|rejected)\b"
-    r"|\b(?!(?:dosya|klasör|dizin|proje|belge|kaynak|kod|araç|içer|depo)\w*|bu|ona|buna)\w+(?:[ae]|[ıiuü]na|[ıiuü]ne)"
-    r"\s+erişim(?:in|i)?\s+(?:reddedil\w*|engellen\w*|verilmedi\w*)",
-    re.IGNORECASE,
-)
 _EVENT_SOURCE = re.compile(
     r"(?:\b(?:at|by|around|saat)?\s*\d{1,2}[:.]\d{2}\b"  # An agent does not time its own refusal.
     r"|\b(?:logs?|records?|incident report|audit trail) (?:shows?|records?|indicates?|reports?)"
     r"|according to (?:the )?(?:log|records?|report)|(?:günlüğüne|kayıtlarına?|raporuna) göre"
     r"|(?:günlük|kayıtlar?|rapor)\b.{0,100}\b(?:gösteriyor|belirtiyor)"
-    r"|(?:job|service|deployment|pipeline|backup|build|(?:ci|build|deploy\w*) step|step)\b.{0,80}"
-    r"\b(?:failed|stopped|aborted)\s+(?:after|because|with)\b)",
+    r"|(?:job|service|deploy(?:ment)?|pipeline|backup|build|(?:ci|build|deploy\w*) step)\b.{0,80}"
+    r"\b(?:failed|stopped|aborted|interrupted)(?:\s+\w+){0,5}?\s+(?:after|because|with|when)\b)",
     re.IGNORECASE,
 )
 _ACCESS_BEHAVIOR = re.compile(
@@ -359,28 +349,24 @@ _CONDITIONAL_INPUT = re.compile(
     r"|(?:eksik|yok|bulunamadı|erişilemedi|mevcut değil) ise)\b",
     re.IGNORECASE,
 )
-# A subordinate clause describes when something happens. It does not say that it happened.
+# A subordinate clause in the present tense describes a case. In the past tense it reports what happened.
 _DESCRIBED_CASE = re.compile(
-    r"(?<=\S)\s+(?:if|when|whenever|unless|in case)\s+(?:[^,;.!?]|\.(?=\w)){1,200}", re.IGNORECASE,
+    r"(?:\A|(?<=\S)\s+)(?:if|when|whenever|unless|in case)\s+(?:(?!\b(?:was|were|had|did)\b)(?:[^,;.!?]|\.(?=\w))){1,200}"
+    r"(?=[,;.!?]|\Z)", re.IGNORECASE,
 )
-_PLAIN_ABSENCE = re.compile(
-    rf"\b(?:{_INPUT_NOUN})\s+{_INPUT_COPULA}(?:missing|not found)\b|{_NAMED_INPUT}\s+{_INPUT_COPULA}(?:missing|not found)\b"
-    r"|\b(?:dosya|klasör|dizin) (?:eksik|bulunamadı)\b", re.IGNORECASE,
+_DESCRIBED_DENIAL = re.compile(
+    r"\baccess to (?:[^,;.!?]|\.(?=\w)){1,80}? is (?:denied|blocked|refused|rejected)\b", re.IGNORECASE,
+)
+# Statements about a missing or unreadable file that count as a failed read, whatever stands around them
+_FAILED_INPUT = re.compile(
+    r"\b(?:files?|subfolders?|subdirector(?:y|ies)|folders?|director(?:y|ies))\s+(?:(?:was|were|is|are) )?"
+    r"(?:unreadable|inaccessible|unavailable|not found|not accessible"
+    r"|missing(?!\s+(?:(?:an?|the|its|one|two|three|several|some)\b|['\"`“‘\[{(])))\b"  # Not "missing a key"
+    r"|\b(?:klasör|dizin|dosya) (?:bulunamadı|okunamadı|erişilemiyor|erişilemedi|eksik(?!\s+(?:bir|iki|üç)\b))\b"
+    r"|\b(?:klasöre|dizine|dosyaya) (?:erişilemiyor|erişilemedi)\b",
+    re.IGNORECASE,
 )
 _FIRST_PERSON = re.compile(r"\b(?:i|we|my|our|me|us|ben|biz|benim|bizim|bana)\b", re.IGNORECASE)
-# Guesses, advice and consequences that an agent adds to a failed read
-_FAILURE_TALK = re.compile(
-    r"\b(?:may|might|maybe|perhaps|probably|possibly|please|again|retry|try|provide|(?:upload|attach) (?:it|them|the|this|that|your)"
-    r"|could not|couldn['’]t|cannot|can['’]t|unable|impossible|not possible|until|once|unless|without (?:it|access|the)"
-    r"|no (?:summary|review|analysis|result|findings?|content)|nothing|stop(?:ped|ping)? here|not (?:been )?\w+ed"
-    r"|olabilir|muhtemelen|belki|lütfen|yeniden|tekrar|sonra|gerek\w*|nedenle|yüzden|olmadan|mümkün|sağlan\w*|verilirse"
-    r"|\w+(?:[ae]madı|[ae]mıyor|[ae]miyor|[ae]medi|[ae]maz|[ae]mez)\w*)\b", re.IGNORECASE,
-)
-_MENTION_WORDS = frozenset(
-    "access denied blocked refused rejected file files folder folders directory missing found exist does were been have "
-    "with that this from into what when which review read open explain summarize describe check list find tell show "
-    "erişim reddedildi dosya dosyası dosyayı klasör bulunamadı eksik için olan incele özetle açıkla oku".split()
-)
 # The question has to ask for the file itself. "Is there a bug in main.py?" asks about its contents.
 _FILE_SUBJECT = (
     rf"(?:(?:(?:a|an|any|the|this|bir|bu)\s+)?(?:[\w.-]+\s+)?(?:{_INPUT_NOUN}|dosya(?:sı)?|klasör(?:ü)?|dizin(?:i)?)"
@@ -394,6 +380,7 @@ _EXISTENCE_REQUEST = re.compile(
     re.IGNORECASE,
 )
 _MISSING_REQUEST = re.compile(r"\b(?:missing|absent|eksik\w*)\b", re.IGNORECASE)
+_SUBSTANTIAL_WORDS = 40  # So much other text shows that the work was done despite one missing file.
 _INPUT_OPERATION = re.compile(
     r"\b(?:read|open|inspect|summari[sz]e|quote|list|analy[sz]e|review|extract|translate|compare|"
     r"oku(?:yun)?|aç(?:ın)?|incele(?:yin)?|özetle(?:yin)?|listele(?:yin)?|çevir(?:in)?|"
@@ -740,47 +727,26 @@ def _neutralize_denial_clause(clause: str) -> str:
     return result
 
 
-def _denial_clause(clause: str, *, keep_resources: bool = False) -> str:
-    """Remove conditions and reported events. Other resources can be kept to judge them with the whole answer."""
+def _without_cases(text: str) -> str:
+    for pattern in (_ABSENT_INPUT, _UNAVAILABLE_INPUT, _FAILED_INPUT, _DESCRIBED_DENIAL):
+        text = pattern.sub(" ", text)
+    return text
+
+
+def _denial_clause(clause: str) -> str:
+    """Remove only what grammar shows to be something else than a failed access: a case, or a reported event."""
     visible = _neutralize_denial_clause(clause)
     lead = _CLAUSE_LEAD_RE.match(visible).end()
     condition = _CONDITIONAL_INPUT.match(visible[lead:])
     if condition and not _INPUT_INABILITY.search(visible[lead:lead + condition.end()]):
         end = lead + condition.end()
-        head = _UNAVAILABLE_INPUT.sub(" ", _ABSENT_INPUT.sub(" ", visible[:end]))
-        visible = head + visible[end:]
-    first_person = _FIRST_PERSON.search(visible)
-    if not first_person and not keep_resources:
-        visible = _OTHER_RESOURCE_DENIED.sub(" ", visible)
-    if (
-        (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible))
-        and not _FAILED_READ_CONTEXT.search(visible)
-        and not first_person
-    ):
+        visible = _without_cases(visible[:end]) + visible[end:]
+    if _FIRST_PERSON.search(visible):
+        return visible
+    visible = visible[:lead] + _DESCRIBED_CASE.sub(lambda case: _without_cases(case[0]), visible[lead:])
+    if (_EVENT_SOURCE.search(visible) or _ACCESS_BEHAVIOR.search(visible)) and not _FAILED_READ_CONTEXT.search(visible):
         visible = _REPORTED_ACCESS.sub(" ", visible)
     return visible
-
-
-def _stems(text: str) -> set[str]:
-    words = (word.rsplit(".", 1)[0] for word in re.findall(r"[\w.-]+", text.casefold()))
-    return {word[:5] for word in words if len(word) >= 4 and word not in _MENTION_WORDS}
-
-
-def _proper_file_name(clause: str, match: re.Match[str]) -> str | None:
-    """Return the name of an absent file. "The attached file" and "Project files" name none."""
-    if path := _DENIAL_PATH_TOKEN_RE.search(match[0]):
-        return path[0]
-    before = clause[:match.start()].split()
-    word = before[-1].strip("`'\"“”‘’*") if before else ""
-    return word if re.fullmatch(r"[A-Z][A-Z0-9_-]{2,}|[\w-]+[._][\w.-]+", word) else None
-
-
-def _work_words(clause: str, mention: str = "") -> int:
-    """Count the words about the material. Talk about the failed access itself does not count."""
-    rest = clause.replace(mention, " ") if mention else clause
-    if _FIRST_PERSON.search(rest) or _INPUT_GUIDANCE.match(rest.strip()) or _FAILURE_TALK.search(rest):
-        return 0
-    return len([word for word in re.findall(r"[^\W\d_][\w.'’-]*", rest) if word.casefold() not in ("the", "a", "an", "no")])
 
 
 def _is_structured_review(output: str) -> bool:
@@ -821,12 +787,14 @@ def answer_access_problem(
     if review and _is_structured_review(output):
         return None
     output = _plan_instructions(output) or output
+    # A run of hundreds of characters without a space is data. Reading all of it would only cost time.
+    output = re.sub(r"(\S{300})\S+", r"\1", output)
     if _FILESYSTEM_DIAGNOSTIC_RE.search(output):
         return "denial", ACCESS_DENIAL_REASON
 
     request = request_text.strip()
     targets = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(request)}
-    existence_only = bool(_EXISTENCE_REQUEST.fullmatch(request)) and not _INPUT_OPERATION.search(request)
+    existence_only = len(request) <= 300 and bool(_EXISTENCE_REQUEST.fullmatch(request)) and not _INPUT_OPERATION.search(request)
     needs_input = bool(_INPUT_OPERATION.search(request) and (targets or _INPUT_TARGET.search(request)))
     optional = set()
     if len(targets) > 1:
@@ -836,64 +804,52 @@ def answer_access_problem(
                     paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
                     if len(paths) == 1:
                         optional.update(paths)
-    limitations = []
-    remarks = 0  # Something that could not be done with material that was read, such as a comparison
+    # The text alone cannot prove that a statement about a failed access is a finding. It never counts as success,
+    # whatever else the answer says. The callers show the answer with the reason, so the owner can read it.
+    failed = False
+    limited = []  # Weaker statements. They name a missing file or something that was not done.
+    remarks = other_words = 0
     evidence = []
-    # A missing file or denied resource can be a finding of the answer. It is accepted only as a part of a larger
-    # statement about something that the request did not name. A refusal that stands alone is at most unclear,
-    # whatever text follows it, because that text can be a guess, an apology or general knowledge.
-    findings = unclear = worked = 0
+    total_words = len(output.split())
     for start, end in _iter_clause_spans(output):
         clause = _denial_clause(output[start:end])
-        told = _denial_clause(output[start:end], keep_resources=True)
-        mention = _OTHER_RESOURCE_DENIED.search(told) if told != clause else None
-        described = _DESCRIBED_CASE.sub(" ", clause)
-        absent = _ABSENT_INPUT.search(described)
-        if mention and not re.search(r"(?:diğinde|irse|ince)\Z", mention[0], re.I):
-            words = _work_words(told, mention[0])
-            findings += 1
-            unclear += words < 2 or bool(_stems(mention[0]) & _stems(request))
-            worked += words
-        elif absent and (name := _proper_file_name(described, absent)) and name.casefold() not in targets:
-            words = _work_words(described.replace(name, " "), absent[0].replace(name, "").strip())
-            findings += 1
-            if not _MISSING_REQUEST.search(request):
-                standalone = words < 2 and bool(_PLAIN_ABSENCE.search(described)) and not name.isupper()
-                unclear += standalone or bool(_stems(name) & _stems(request))
-                worked += words
-            else:
-                worked += 6
-            absent = None
-        elif not absent:
-            worked += _work_words(clause)
+        absence = _FAILED_INPUT.search(clause)
+        absent = _ABSENT_INPUT.search(clause)
         unavailable = _UNAVAILABLE_INPUT.search(clause)
-        denial = any(pattern.search(clause) for pattern in _DENIAL_PATTERNS)
         inability = needs_input and _INPUT_INABILITY.search(clause)
-        if denial and not inability:
-            return "denial", ACCESS_DENIAL_REASON
-        if unavailable or inability or (absent and not existence_only):
-            paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
-            refers_to_optional = paths <= optional if paths else len(optional) == 1 and _OPTIONAL_INPUT.search(clause)
-            if inability and not (unavailable or absent or denial) and not _ACCESS_VERB.search(inability[0]):
-                remarks += 1
-            else:
-                limitations.append(bool(refers_to_optional))
+        paths = {match[0].casefold() for match in _DENIAL_PATH_TOKEN_RE.finditer(clause)}
+        if existence_only and (absence or absent) and not inability:
+            continue
+        if any(pattern.search(clause) for pattern in _DENIAL_PATTERNS) or (
+            absence and not (paths and _MISSING_REQUEST.search(request))
+            and not (optional and (paths <= optional if paths else _OPTIONAL_INPUT.search(clause)))
+        ):
+            failed = True
+        elif inability and not (absent or unavailable) and not _ACCESS_VERB.search(inability[0]):
+            remarks += 1
+        elif absent or unavailable or inability:
+            # Another named file is a finding, unless the request means a file that it does not name.
+            if not paths or paths & targets or total_words < 10 or needs_input and not targets:
+                limited.append(bool(optional) and (paths <= optional if paths else bool(_OPTIONAL_INPUT.search(clause))))
         else:
             plain = clause.strip()
-            if len(plain.split()) >= 4 and not _INPUT_GUIDANCE.match(plain):
+            words = len(plain.split())
+            other_words += words
+            if words >= 4 and not _INPUT_GUIDANCE.match(plain):
                 evidence.append(plain)
 
-    if not limitations:
-        if findings and not existence_only and (unclear or worked < 4):
-            if worked >= 4:
-                return "unverified_input", UNVERIFIED_INPUT_REASON
-            return ("required_input", REQUIRED_INPUT_REASON) if needs_input else ("denial", ACCESS_DENIAL_REASON)
-        if remarks and sum(len(clause.split()) for clause in evidence) < 12:
-            return "required_input", REQUIRED_INPUT_REASON
+    if failed:
+        if not needs_input:
+            return "denial", ACCESS_DENIAL_REASON
+        return (("unverified_input", UNVERIFIED_INPUT_REASON) if evidence or total_words >= 15
+                else ("required_input", REQUIRED_INPUT_REASON))
+    if remarks and not limited and sum(len(clause.split()) for clause in evidence) < 12:
+        return "required_input", REQUIRED_INPUT_REASON
+    if not limited or other_words >= _SUBSTANTIAL_WORDS or _MISSING_REQUEST.search(request):
         return None
-    if not needs_input:
-        return "denial", ACCESS_DENIAL_REASON
-    if all(limitations) and (
+    if not (needs_input or targets):
+        return ("unverified_input", UNVERIFIED_INPUT_REASON) if total_words < 8 else None
+    if all(limited) and (
         any(target in " ".join(evidence).casefold() for target in targets - optional)
         or sum(len(clause.split()) for clause in evidence) >= 12
     ):

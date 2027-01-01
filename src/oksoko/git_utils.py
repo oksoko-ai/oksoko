@@ -2468,7 +2468,15 @@ def _linked_restore_guard(marker: Path, state: Path) -> Iterator[None]:
                 if os.name == "nt":
                     _publish_move(temporary, marker)
                 else:
-                    os.link(temporary, marker, follow_symlinks=False)
+                    try:
+                        os.link(temporary, marker, follow_symlinks=False)
+                    except FileExistsError:
+                        raise
+                    except OSError:  # A file system without hard links
+                        with marker.open("xb") as output:
+                            output.write(_RESTORE_DOWNGRADE_MARKER)
+                            output.flush()
+                            os.fsync(output.fileno())
             except FileExistsError:
                 if not _is_restore_downgrade_marker(marker):
                     raise GitError("Cannot verify the linked-worktree recovery marker") from None
