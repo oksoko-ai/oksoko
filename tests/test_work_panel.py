@@ -103,12 +103,12 @@ class WorkPanelTests(unittest.TestCase):
     def data(text="Compare two approaches", mode="analysis", **kwargs):
         return {"text": text, "mode": mode, "request_id": uuid4().hex, **kwargs}
 
-    def execute(self, work, job):
+    def execute(self, work, job, status="succeeded"):
         claimed = work._claim()
         self.assertEqual(claimed["id"], job["id"])
         work._run(claimed)
         latest = work.get(job["id"])
-        self.assertEqual(latest["status"], "succeeded", latest)
+        self.assertEqual(latest["status"], status, latest)
         return latest
 
     def wait_for(self, test, description):
@@ -999,7 +999,8 @@ class WorkPanelTests(unittest.TestCase):
 
         adapters = [FakeAdapter(profile, dynamic_handler=answer) for profile in ("one", "two", "three")]
         work = self.make_service(providers=adapters)
-        result = self.execute(work, work.submit(None, self.data(mode="tournament")))
+        # The comparison depends on every judgement, so a missing one needs review. The answers stay readable.
+        result = self.execute(work, work.submit(None, self.data(mode="tournament")), status="needs_review")
         self.assertIn("Değerlendirme tamamlanamadı. Karşılaştırılabilir bir kazanan belirlenmedi.", result["result"])
         self.assertEqual(result["verification"][0],
                          {"label": "A · Değerlendirmenin dayanağı doğrulanamadı", "passed": None})
